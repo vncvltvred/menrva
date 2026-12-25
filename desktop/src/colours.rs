@@ -727,7 +727,7 @@ impl Colours {
             Mode::Harmony => shape.harmony_top + shape.harmony_radius * 2.0 + shape.harmony_gap + SLIDER_ROW,
             Mode::Value => shape.value_group * 2.0 + 6.0 + 6.0 + 44.0 + if short { 2.0 } else { 0.0 },
             Mode::Munsell => (screen.height() - pc::BAR_HEIGHT - PANEL_MARGIN - panel::ARROW_HEIGHT - header - 70.0)
-                .clamp(220.0, munsell_picker::DOCKED_BODY),
+                .clamp(munsell_picker::COMPACT_BODY + 4.0, munsell_picker::DOCKED_BODY),
         };
         let bottom = match (short, history) {
             (false, _) => 80.0 + 44.0 + 108.0,
