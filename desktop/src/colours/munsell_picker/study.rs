@@ -17,7 +17,9 @@ use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 
 mod lab;
+mod measurement;
 mod path;
+mod shadow;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StudyView {
@@ -29,11 +31,13 @@ enum StudyView {
     Context,
     Appearance,
     Path,
+    Measurement,
+    Shadow,
 }
 impl StudyView {
     fn reference(self) -> Option<Reference> {
         match self {
-            Self::Compare | Self::Context | Self::Appearance | Self::Path => None,
+            Self::Compare | Self::Context | Self::Appearance | Self::Path | Self::Measurement | Self::Shadow => None,
             Self::Value => Some(Reference::Value),
             Self::Chroma => Some(Reference::Chroma),
             Self::Hue => Some(Reference::Hue),
@@ -48,6 +52,8 @@ impl StudyView {
             Self::Context => tr("Context Lab"),
             Self::Appearance => tr("Appearance"),
             Self::Path => tr("Path"),
+            Self::Shadow => tr("Shadows"),
+            Self::Measurement => tr("Measurements"),
         }
     }
     fn description(self) -> &'static str {
@@ -59,6 +65,8 @@ impl StudyView {
             Self::Context => tr("Controlled local color-context comparison."),
             Self::Appearance => tr("Hypothetical CAM16 viewing conditions."),
             Self::Path => tr("Discrete color paths and area studies."),
+            Self::Shadow => tr("Common neutral intensity and independent artist value/chroma."),
+            Self::Measurement => tr("User-declared numerical colorimetry comparisons."),
         }
     }
 }
@@ -111,6 +119,8 @@ pub(super) struct StudyState {
     context: lab::ContextState,
     appearance: lab::AppearanceState,
     path: path::PathState,
+    shadow: shadow::ShadowState,
+    measurement: measurement::MeasurementState,
     #[cfg(test)]
     save_rect: Option<Rect>,
     #[cfg(test)]
@@ -298,12 +308,23 @@ impl MunsellPicker {
                 self.study.receipt = None;
             }
         }
+        // Preserve the first two rows' native hit rectangles. A third row
+        // leaves adequate width for actual scientific child labels in compact mode.
+        let w = rect.width() / 2.0;
+        for (i, view) in [StudyView::Measurement, StudyView::Shadow].into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top() + 82.0), vec2(w - 1.0, 26.0));
+            if control(ui, r, base.with(("extra study view", i)), view.title(), self.study.view == view, true).clicked()
+            {
+                self.study.view = view;
+                self.study.receipt = None;
+            }
+        }
         let status_height = if self.study.invalid { 20.0 } else { 0.0 };
         if self.study.invalid {
-            let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 82.0), vec2(rect.width(), 20.0));
+            let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 109.0), vec2(rect.width(), 20.0));
             label(ui, r, tr("No exact chip in this atlas; candidate unchanged."), 11.0, Weight::Medium);
         }
-        let top = rect.top() + 83.0 + status_height;
+        let top = rect.top() + 110.0 + status_height;
         let body =
             Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), (rect.bottom() - FOOTER).max(top + 20.0)));
         let Some(index) = self.candidate else {
@@ -325,6 +346,8 @@ impl MunsellPicker {
                             StudyView::Context => self.context_lab(ui, width, base, index, rgb),
                             StudyView::Appearance => self.appearance_lab(ui, width, base, index, rgb),
                             StudyView::Path => self.study.path.show(ui, index, palettes),
+                            StudyView::Shadow => self.study.shadow.show(ui, index),
+                            StudyView::Measurement => self.study.measurement.show(ui, index),
                             _ => self.compare(ui, width, base, index, rgb),
                         }
                     }
@@ -614,6 +637,59 @@ mod tests {
     use procraft_core::CanvasSession;
 
     #[test]
+    fn munsell_native_studio_measurement_extra_row_actual_click_in_compact_picker() {
+        let file = std::env::temp_dir().join(format!("procraft-measurement-route-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let prior = palettes.list();
+        let default = palettes.default_palette();
+        let current = 0x617999;
+        let mut p = MunsellPicker::default();
+        p.sync(current);
+        p.open_study();
+        let candidate = p.candidate;
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let area = Rect::from_min_size(pos2(16.0, 16.0), vec2(320.0, 430.0));
+        let frame = |p: &mut MunsellPicker, events: Vec<Event>| {
+            let mut applied = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(410.0, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    applied = p.show(ui, area, current, palettes.as_ref());
+                },
+            );
+            assert_eq!(applied, None);
+            out.textures_delta.clear();
+            out.shapes
+        };
+        frame(&mut p, vec![]);
+        frame(&mut p, vec![]);
+        let at = pos2(area.left() + area.width() * 0.25, area.top() + 95.0);
+        frame(&mut p, pointer(at, true));
+        frame(&mut p, pointer(at, false));
+        let drawn = frame(&mut p, vec![]);
+        fn heading(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Text(t) => t.galley.text() == "Measurement Lab",
+                egui::Shape::Vec(children) => children.iter().any(heading),
+                _ => false,
+            }
+        }
+        assert!(p.study.view == StudyView::Measurement);
+        assert!(drawn.iter().any(|s| heading(&s.shape)));
+        assert_eq!(p.candidate, candidate);
+        assert_eq!(p.current, Some(current));
+        assert_eq!(palettes.list(), prior);
+        assert_eq!(palettes.default_palette(), default);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn munsell_studio_exact_lookup_reference_axes_and_distinct_gamut_evidence() {
         let mut p = MunsellPicker::default();
         let current = 0x507392;
@@ -664,6 +740,90 @@ mod tests {
             Event::PointerMoved(at),
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
+    }
+
+    #[test]
+    fn munsell_native_shadow_tab_real_calculate_nonmutation() {
+        let file = std::env::temp_dir().join(format!("procraft-shadow-palette-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let before_palettes = palettes.list();
+        let default_palette = palettes.default_palette();
+        let session = CanvasSession::new(64, 64);
+        let (ctx, mut look, mut drop) =
+            (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
+        crate::look::install_fonts(&ctx);
+        let mut colours = Colours::default();
+        colours.mode = Mode::Munsell;
+        colours.palettes = palettes.clone();
+        let rgb = 0x35547B;
+        colours.set_rgb(&session, rgb);
+        colours.panel_shown(true);
+        let button = Rect::from_min_size(pos2(1000., 10.), vec2(40., 40.));
+        let mut history = true;
+        let mut step = 0;
+        let original_brush = session.current_brush();
+        let color = session.color();
+        let original_profile = session.profile();
+        let original_edits = session.edits();
+        let info = session.info();
+        let original_layers = session.layers();
+        let mut frame = |c: &mut Colours, events: Vec<Event>| {
+            step += 1;
+            let mut shown = Rect::NOTHING;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                time: Some(f64::from(step) / 60.),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                shown = c.show(ui.ctx(), &mut look, &session, &mut drop, button, &mut history, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            crate::panel::body(shown)
+        };
+        let body = frame(&mut colours, vec![]);
+        frame(&mut colours, vec![]);
+        let study_at = pos2(body.right() - 8. - 28., body.top() + HEADER_HEIGHT + 2. + 67.5);
+        frame(&mut colours, pointer(study_at, true));
+        frame(&mut colours, pointer(study_at, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.open);
+        // Actual exact source lookup in the existing candidate owner. The
+        // button presses below use real native study navigation/calculation.
+        colours.munsell.study.query = "10B 7/12".into();
+        colours.munsell.lookup();
+        let anchor = lookup_notation("10B 7/12").unwrap();
+        let area = Rect::from_min_size(
+            pos2(body.left() + 8., body.top() + HEADER_HEIGHT + 2.),
+            vec2(body.width() - 16., 440.),
+        );
+        let shadow_at = pos2(area.left() + area.width() * 0.75, area.top() + 95.);
+        frame(&mut colours, pointer(shadow_at, true));
+        frame(&mut colours, pointer(shadow_at, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.view == StudyView::Shadow);
+        let calculate = colours.munsell.study.shadow.calculate.unwrap().center();
+        frame(&mut colours, pointer(calculate, true));
+        frame(&mut colours, pointer(calculate, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.shadow.calculated());
+        assert_eq!(colours.munsell.candidate, Some(anchor));
+        assert_eq!(to_hex(colours.rgb()), rgb);
+        assert_eq!(session.current_brush(), original_brush);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.profile(), original_profile);
+        assert_eq!(session.layers(), original_layers);
+        assert_eq!(session.edits(), original_edits);
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (info.revision, info.opacity, info.can_undo, info.can_redo)
+        );
+        assert_eq!(palettes.list(), before_palettes);
+        assert_eq!(palettes.default_palette(), default_palette);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

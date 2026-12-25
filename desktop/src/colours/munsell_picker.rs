@@ -266,7 +266,7 @@ impl MunsellPicker {
             return self.show_study(ui, rect, rgb, palettes);
         }
         if self.solid.open {
-            return self.show_solid(ui, rect);
+            return self.show_solid(ui, rect, palettes);
         }
         let base = ui.scope_id().with("munsell atlas");
         let grid_id = base.with("chip");

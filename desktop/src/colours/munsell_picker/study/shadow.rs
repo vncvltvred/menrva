@@ -1,0 +1,370 @@
+//! Shadow planning: two explicit reference calculations, never a brush or
+//! palette edit. Inputs are actual selected atlas references; the preview is
+//! a hypothetical signal, not a newly admitted Munsell chip.
+use egui::{Color32, Rect, Sense, Ui, vec2};
+use procraft_core::{
+    munsell::{chips, lookup_notation, notation, shadow},
+    tr,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RatioMode {
+    Direct,
+    Anchor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RatioOrigin {
+    Direct(u8),
+    NeutralPair { light: usize, shadow: usize },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    first: usize,
+    second: Option<usize>,
+    origin: RatioOrigin,
+    ratio_bits: u64,
+    value: u8,
+}
+struct Plan {
+    key: Key,
+    ratio: Vec<shadow::RatioRow>,
+    heuristic: shadow::HeuristicRow,
+}
+pub(super) struct ShadowState {
+    mode: RatioMode,
+    percent: u8,
+    anchor_lit: u8,
+    anchor_dark: u8,
+    second: String,
+    value: u8,
+    plan: Option<Plan>,
+    #[cfg(test)]
+    pub(super) calculate: Option<Rect>,
+    #[cfg(test)]
+    pub(super) copy: Option<Rect>,
+}
+impl Default for ShadowState {
+    fn default() -> Self {
+        Self {
+            mode: RatioMode::Anchor,
+            percent: 50,
+            anchor_lit: 8,
+            anchor_dark: 5,
+            second: String::new(),
+            value: 40,
+            plan: None,
+            #[cfg(test)]
+            calculate: None,
+            #[cfg(test)]
+            copy: None,
+        }
+    }
+}
+fn name(index: usize) -> String {
+    chips().get(index).map(notation).unwrap_or_else(|| "?".into())
+}
+fn swatch(ui: &mut Ui, rgb: u32) {
+    let [r, g, b] = [16, 8, 0].map(|s| ((rgb >> s) & 255) as u8);
+    let (rect, _) = ui.allocate_exact_size(vec2(26., 18.), Sense::hover());
+    ui.painter().rect_filled(rect, 2., Color32::from_rgb(r, g, b));
+}
+fn chip(ui: &mut Ui, index: usize, extra: String) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some(c) = chips().get(index) {
+            if c.in_gamut {
+                swatch(ui, c.rgb);
+            } else {
+                ui.label(tr("Outside sRGB (not rendered)"));
+            }
+        }
+        ui.label(name(index));
+        ui.small(extra);
+    });
+}
+fn ratio_match(ui: &mut Ui, label: &str, m: shadow::Match) {
+    ui.small(label);
+    chip(ui, m.index, format!("ΔE00 {:.3} · Y_C {:.4}%", m.source_delta_e00, m.normalized_y_percent));
+}
+fn hvc_match(ui: &mut Ui, label: &str, m: shadow::HeuristicMatch) {
+    ui.small(label);
+    chip(ui, m.index, format!("V error {:+.2} · C error {:+.2}", m.value_error, m.chroma_error));
+}
+fn tsv(plan: &Plan) -> String {
+    let mut out = String::from(
+        "Shadow reference study — neutral scalar stimulus (not paint, measured light or calibrated display)\n",
+    );
+    match plan.key.origin {
+        RatioOrigin::Direct(p) => out.push_str(&format!("Direct neutral intensity factor: {p}%\n")),
+        RatioOrigin::NeutralPair { light, shadow } => {
+            out.push_str(&format!("Ratio inferred from actual neutral pair: {} → {}\n", name(light), name(shadow)))
+        }
+    }
+    out.push_str("lit\tratio\tY_C_lit_%\tY_C_shadow_%\tneutral_equivalent_V\tD65_X\tD65_Y\tD65_Z\tclosest_source\tDeltaE00_source\tclosest_in_sRGB\tDeltaE00_source\n");
+    for r in &plan.ratio {
+        let [x, y, z] = r.d65_xyz;
+        out.push_str(&format!(
+            "{}\t{:.9}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.8}\t{}\t{:.8}\n",
+            name(r.light),
+            r.ratio,
+            r.light_normalized_y_percent,
+            r.shadow_normalized_y_percent,
+            r.neutral_equivalent_value,
+            x,
+            y,
+            z,
+            name(r.closest.index),
+            r.closest.source_delta_e00,
+            name(r.closest_in_gamut.index),
+            r.closest_in_gamut.source_delta_e00
+        ));
+    }
+    let h = &plan.heuristic;
+    out.push_str("Artist heuristic (same hue, virtual V=-1 intercept; no physical prediction or continuous chip)\n");
+    out.push_str("lit\ttarget_V\ttarget_C\tclosest\tV_error\tC_error\tclosest_in_sRGB\tV_error\tC_error\n");
+    out.push_str(&format!(
+        "{}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\n",
+        name(h.light),
+        h.target_value,
+        h.target_chroma,
+        name(h.closest.index),
+        h.closest.value_error,
+        h.closest.chroma_error,
+        name(h.closest_in_gamut.index),
+        h.closest_in_gamut.value_error,
+        h.closest_in_gamut.chroma_error
+    ));
+    out
+}
+impl ShadowState {
+    fn key(&self, first: usize) -> Result<Key, String> {
+        let (ratio, origin) = match self.mode {
+            RatioMode::Direct => (f64::from(self.percent) / 100., RatioOrigin::Direct(self.percent)),
+            RatioMode::Anchor => {
+                let a = lookup_notation(&format!("N{}", self.anchor_lit))
+                    .ok_or_else(|| tr("Neutral reference unavailable.").to_owned())?;
+                let b = lookup_notation(&format!("N{}", self.anchor_dark))
+                    .ok_or_else(|| tr("Neutral reference unavailable.").to_owned())?;
+                (
+                    shadow::anchor_ratio(a, b).map_err(|e| e.to_string())?.ratio,
+                    RatioOrigin::NeutralPair { light: a, shadow: b },
+                )
+            }
+        };
+        let second = if self.second.trim().is_empty() {
+            None
+        } else {
+            let i = lookup_notation(&self.second)
+                .ok_or_else(|| tr("Second light must be an exact source notation.").to_owned())?;
+            if i == first {
+                return Err(tr("Choose a different second light reference.").to_owned());
+            }
+            Some(i)
+        };
+        Ok(Key { first, second, origin, ratio_bits: ratio.to_bits(), value: self.value })
+    }
+    fn compute(key: Key) -> Result<Plan, String> {
+        let ids = [Some(key.first), key.second].into_iter().flatten().collect::<Vec<_>>();
+        let ratio = shadow::ratio_plan(&ids, f64::from_bits(key.ratio_bits)).map_err(|e| e.to_string())?;
+        let heuristic = shadow::heuristic_row(key.first, f64::from(key.value) / 10.).map_err(|e| e.to_string())?;
+        Ok(Plan { key, ratio, heuristic })
+    }
+    #[cfg(test)]
+    pub(super) fn calculated(&self) -> bool {
+        self.plan.is_some()
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, first: usize) {
+        #[cfg(test)]
+        {
+            self.calculate = None;
+            self.copy = None;
+        }
+        let Some(source) = chips().get(first) else {
+            ui.label(tr("No exact light reference."));
+            return;
+        };
+        ui.heading(tr("Shadow & value planning"));
+        let clicked = ui.button(tr("Calculate shadow references"));
+        #[cfg(test)]
+        {
+            self.calculate = Some(clicked.rect);
+        }
+        ui.small(tr("Same matte surface, neutral unchanged light spectrum, common intensity factor; no colored bounce, gloss, physical paint or display calibration."));
+        chip(ui, first, tr("Selected light reference").to_owned());
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mode, RatioMode::Anchor, tr("Neutral pair"));
+            ui.selectable_value(&mut self.mode, RatioMode::Direct, tr("Direct ratio"));
+        });
+        match self.mode {
+            RatioMode::Anchor => {
+                ui.label(tr("Common illumination factor from actual neutral references"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.anchor_lit).range(1..=10).prefix("Light N"));
+                    self.anchor_dark = self.anchor_dark.min(self.anchor_lit);
+                    ui.add(egui::DragValue::new(&mut self.anchor_dark).range(0..=self.anchor_lit).prefix("Shadow N"));
+                });
+            }
+            RatioMode::Direct => {
+                ui.add(egui::Slider::new(&mut self.percent, 0..=100).suffix("%").text(tr("Neutral intensity factor")));
+            }
+        }
+        ui.label(tr("Optional second lit reference · exact notation"));
+        ui.add(egui::TextEdit::singleline(&mut self.second).hint_text("5R 6/8").char_limit(64));
+        ui.separator();
+        ui.label(tr("Independent artist V/C line"));
+        ui.small(tr("Approximate same-hue path toward virtual V=−1, C=0 (not an actual chip); real shadow hue can shift. Value-first table choice."));
+        let minimum = if source.hue.is_some() { 10 } else { 0 };
+        self.value = self.value.clamp(minimum, source.value_tenths);
+        let mut value = f32::from(self.value) / 10.;
+        if ui
+            .add(
+                egui::DragValue::new(&mut value)
+                    .range((f32::from(minimum) / 10.)..=(f32::from(source.value_tenths) / 10.))
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .prefix("Target V "),
+            )
+            .changed()
+        {
+            self.value = (value * 10.).round() as u8;
+        }
+        let key = match self.key(first) {
+            Ok(k) => k,
+            Err(e) => {
+                ui.label(e);
+                return;
+            }
+        };
+        ui.small(format!("{} {:.6}", tr("Common linear Y ratio"), f64::from_bits(key.ratio_bits)));
+        if clicked.clicked() {
+            self.plan = match Self::compute(key) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    ui.label(e);
+                    None
+                }
+            };
+        }
+        let Some(plan) = self.plan.as_ref().filter(|p| p.key == key) else {
+            ui.small(tr("Calculate for these inputs; previous results are not relabeled."));
+            return;
+        };
+        ui.separator();
+        ui.label(tr("Neutral scalar stimulus"));
+        for r in &plan.ratio {
+            ui.label(name(r.light));
+            ui.label(format!(
+                "Y_C {:.4}% → {:.4}% · neutral equivalent V {:.3}",
+                r.light_normalized_y_percent, r.shadow_normalized_y_percent, r.neutral_equivalent_value
+            ));
+            if let Some(rgb) = r.ideal_srgb {
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, rgb);
+                    ui.small(format!("{} #{rgb:06X}", tr("Ideal signal preview (not a chip)")));
+                });
+            } else {
+                ui.small(tr("Ideal signal outside sRGB; no clipped sample rendered."));
+            }
+            ratio_match(ui, tr("Nearest unquantized source target"), r.closest);
+            ratio_match(ui, tr("Nearest actual in-sRGB source target"), r.closest_in_gamut);
+            ui.separator();
+        }
+        let h = &plan.heuristic;
+        ui.label(tr("Artist same-hue V/C heuristic · selected first light"));
+        ui.label(format!(
+            "V {:.2} / C {:.2} ({})",
+            h.target_value,
+            h.target_chroma,
+            h.hue.map_or("N", procraft_core::munsell::hue_label)
+        ));
+        hvc_match(ui, tr("Nearest actual row (V first, C second)"), h.closest);
+        hvc_match(ui, tr("Nearest actual in-sRGB row"), h.closest_in_gamut);
+        let copy = ui.button(tr("Copy shadow study (TSV)"));
+        #[cfg(test)]
+        {
+            self.copy = Some(copy.rect);
+        }
+        if copy.clicked() {
+            ui.ctx().copy_text(tsv(plan));
+        }
+        ui.small(tr("Read-only. Brush, candidate, stored palettes and artwork remain unchanged."));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn munsell_shadow_native_controls_two_routes_and_stale_report() {
+        let mut state = ShadowState::default();
+        let ctx = Context::default();
+        let first = lookup_notation("10B 7/12").unwrap();
+        state.second = "5R 6/8".into();
+        let mut time = 0.;
+        let mut run = |s: &mut ShadowState, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 1600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    s.show(ui, first);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        fn click(
+            run: &mut impl FnMut(&mut ShadowState, Vec<Event>) -> egui::FullOutput,
+            s: &mut ShadowState,
+            p: Pos2,
+        ) -> egui::FullOutput {
+            run(s, vec![Event::PointerMoved(p)]);
+            run(
+                s,
+                vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            run(
+                s,
+                vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        }
+        run(&mut state, vec![]);
+        run(&mut state, vec![]);
+        let at = state.calculate.unwrap().center();
+        click(&mut run, &mut state, at);
+        let p = state.plan.as_ref().unwrap();
+        assert_eq!(p.ratio.len(), 2);
+        assert_eq!(p.heuristic.light, first);
+        assert_eq!(p.heuristic.target_chroma, 7.5);
+        let expected_text = tsv(p);
+        run(&mut state, vec![]);
+        let at = state.copy.unwrap().center();
+        let output = click(&mut run, &mut state, at);
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|v| matches!(v,egui::OutputCommand::CopyText(s) if s==&expected_text))
+        );
+        state.second = "5R 6.5/8".into();
+        run(&mut state, vec![]);
+        assert!(state.copy.is_none(), "invalid changed inputs must not expose stale copy");
+        state.second = "".into();
+        run(&mut state, vec![]);
+        assert!(state.copy.is_none(), "changed valid inputs also require actual calculation");
+    }
+}

@@ -452,3 +452,234 @@ impl Canvas {
         planes
     }
 }
+// Append as a cfg(test) child in crates/gpu/src/canvas/store.rs.
+// Requires sibling crates/gpu/src/shaders/oil_relief_probe.wgsl described in packet.
+// This is a GPU shader-owner experiment only. No production route or new store kind.
+#[cfg(test)]
+mod oil_relief_probe {
+    use super::*;
+    use crate::canvas::{StrokeTool, TipKind, read_texture};
+    use procraft_engine::document::Document;
+
+    fn pixel(px: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let i = (y * 32 + x) * 4;
+        px[i..i + 4].try_into().unwrap()
+    }
+
+    // Independent f64 numerical oracle. No reliance on WGSL results.
+    fn shade(dx: f64, dy: f64) -> f64 {
+        let nz = (1.0 + 16.0 * (dx * dx + dy * dy)).sqrt();
+        let lz = (1.0_f64 + 0.45 * 0.45 + 0.35 * 0.35).sqrt();
+        let dot = (1.0 + 1.8 * dx + 1.4 * dy) / (nz * lz);
+        ((0.45 + 0.55 * dot.max(0.0)) / (0.45 + 0.55 / lz)).clamp(0.45, 1.45)
+    }
+
+    fn expect_gray(c: u8, a: u8, f: f64) -> u8 {
+        let s = f64::from(c) / f64::from(a);
+        let l = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+        let l = (l * f).clamp(0.0, 1.0);
+        let rgb = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (rgb * f64::from(a)).round() as u8
+    }
+
+    #[test]
+    fn experimental_oil_amount_and_relief_actual_fragment_owner() {
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("SKIPPED OIL GPU PREREQUISITE: {e}");
+                return;
+            }
+        };
+        let device = &gpu.device;
+        let mut doc = Document::new(32, 32);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.render(&gpu, &mut doc, None);
+
+        // Original production shader stays untouched. Adapt exact entry declaration ONLY
+        // in this experimental GPU compilation to share its actual coverage sampler.
+        let original = include_str!("../shaders/store.wgsl");
+        let old = "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {";
+        assert_eq!(original.matches(old).count(), 1);
+        let source = original.replacen(old, "fn height_sample(i: HeightOut) -> vec4<f32> {", 1)
+            + include_str!("../shaders/oil_relief_probe.wgsl");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("experimental oil amount and relief"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+
+        // Actual admitted mask through Canvas's existing tip-set route, not a hand-built
+        // substitute shader sample. The selected texture is Canvas's normal selection owner.
+        let mask = vec![255_u8; 32 * 32];
+        let mut style = StrokeStyle::new(StrokeTool::Smudge, [0.5; 3], 1.0);
+        canvas.use_tip_set(&gpu, &mut style, 0xfa61, 32, &[&mask], TipKind::Mask);
+        assert_eq!(style.full_shape, Some(0xfa61));
+        canvas.put_images_due(&gpu);
+        let brush = canvas.full_grain_bind(device, &style).unwrap();
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("experimental oil amount"),
+            bind_group_layouts: &[Some(&canvas.pipelines.brush_layout)],
+            immediate_size: 0,
+        });
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let amount_pipeline = crate::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("oil amount proof"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_height"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<HeightInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &HEIGHT_ATTRIBUTES,
+                    })],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_oil_amount"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LAYER_FORMAT,
+                        blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
+        let amount = texture(&gpu, "oil test amount", 32, 32, LAYER_FORMAT);
+        let amount_view = amount.create_view(&Default::default());
+        let dab = HeightInstance {
+            a: [16.0, 16.0, 7.0, 1.0],
+            b: [0.0, 1.0, 1.0, 0.0],
+            c: [0.4, 1.0, TipKind::Mask as u32 as f32, 1.0],
+            d: [32.0, 32.0, 0.0, 0.0],
+            e: [8.0, 8.0, 24.0, 24.0],
+        };
+        let buffer = crate::canvas::buffer_init(
+            device,
+            "oil proof instance",
+            bytemuck::bytes_of(&dab),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let deposit = |clear: bool, count: u32| {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oil deposit proof") });
+            {
+                let op = if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+                let mut pass = render_pass(&mut encoder, "oil deposition proof", &amount_view, op);
+                pass.set_pipeline(&amount_pipeline);
+                pass.set_bind_group(0, &brush, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                for _ in 0..count {
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            gpu.queue.submit([encoder.finish()]);
+            read_texture(&gpu, &amount, 32, 32).unwrap()
+        };
+        let first = deposit(true, 1);
+        let next = deposit(false, 1);
+        let full = deposit(false, 8);
+        let a = pixel(&first, 16, 16);
+        let b = pixel(&next, 16, 16);
+        assert!((62..=65).contains(&a[0]), "first actual deposit: {a:?}");
+        assert!(b[0].abs_diff(2 * a[0]) <= 1, "second actual deposit: {b:?}");
+        assert_eq!(pixel(&full, 16, 16), [255; 4]);
+        for px in [&first, &next, &full] {
+            assert_eq!(pixel(px, 2, 2), [0; 4]);
+            assert!(px.chunks_exact(4).all(|x| x.iter().all(|v| *v == x[0])));
+        }
+
+        // Use actual store layout and new experimental renderer on real textures.
+        let old_store = canvas.pipelines.store(device);
+        let lit_layout = &old_store.lit_layout;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oil relief proof"),
+            bind_group_layouts: &[Some(lit_layout)],
+            immediate_size: 0,
+        });
+        let relief = blended_pipeline(
+            device,
+            None,
+            &layout,
+            &module,
+            "oil relief proof",
+            ("vs_lit", "fs_oil_relief"),
+            LAYER_FORMAT,
+            None,
+        );
+        let paint_id = procraft_engine::document::LayerId(801);
+        let height_id = procraft_engine::document::LayerId(802);
+        let paint = (0..32 * 32).flat_map(|i| if i == 0 { [0; 4] } else { [96, 96, 96, 128] }).collect::<Vec<u8>>();
+        let known = (0..32 * 32)
+            .flat_map(|i| {
+                let v = if (10..22).contains(&(i % 32)) { 128 } else { 0 };
+                [v; 4]
+            })
+            .collect::<Vec<u8>>();
+        canvas.upload_layer(&gpu, paint_id, &paint).unwrap();
+        canvas.upload_layer(&gpu, height_id, &known).unwrap();
+        // Reacquire after mutation of canvas, retaining layouts in original pipeline owner.
+        let lit_layout = &canvas.pipelines.store(device).lit_layout;
+        let output = texture(&gpu, "oil test output", 32, 32, LAYER_FORMAT);
+        let output_view = output.create_view(&Default::default());
+        let draw = |height_view: &wgpu::TextureView| {
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oil probe planes"),
+                layout: lit_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&canvas.layers.get(&paint_id).unwrap().view),
+                    },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(height_view) },
+                ],
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oil shade proof") });
+            {
+                let mut pass = render_pass(
+                    &mut encoder,
+                    "oil shade proof",
+                    &output_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                );
+                pass.set_pipeline(&relief);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            read_texture(&gpu, &output, 32, 32).unwrap()
+        };
+        let actual = draw(&canvas.layers.get(&height_id).unwrap().view);
+        assert_eq!(pixel(&actual, 0, 0), [0; 4]);
+        assert_eq!(pixel(&actual, 16, 16), [96, 96, 96, 128]);
+        let left = pixel(&actual, 9, 16);
+        let right = pixel(&actual, 22, 16);
+        let dx = 64.0 / 255.0;
+        assert!(left[0].abs_diff(expect_gray(96, 128, shade(dx, 0.0))) <= 2, "{left:?}");
+        assert!(right[0].abs_diff(expect_gray(96, 128, shade(-dx, 0.0))) <= 2, "{right:?}");
+        assert!(left[0] > right[0], "opposite slope direction matters");
+        assert!(actual.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+        // The actual raster deposit, not just prepared scalar samples, affects relief.
+        let produced = draw(&amount_view);
+        assert_eq!(pixel(&produced, 2, 2), [96, 96, 96, 128]);
+        assert_ne!(produced, paint);
+        assert_eq!(canvas.read_layer(&gpu, paint_id).unwrap(), paint);
+        assert_eq!(canvas.read_layer(&gpu, height_id).unwrap(), known);
+        assert_eq!(gpu.errors(), 0, "oil proof GPU errors");
+        eprintln!("OIL GPU PREREQUISITE EXECUTED: actual amount+relief fragment passes");
+    }
+}

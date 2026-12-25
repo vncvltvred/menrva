@@ -2,6 +2,7 @@
 //! hue section, drawn from the exact admitted renotation topology. Not an
 //! HSV sphere, continuous gamut surface, historic plate reproduction, or
 //! claim of physical sample appearance.
+mod range;
 use super::{FOOTER, MunsellPicker, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
@@ -21,6 +22,7 @@ enum View {
     Tree,
     Slice,
     Section,
+    Range,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Camera {
@@ -415,6 +417,7 @@ pub(super) struct SolidState {
     camera: Camera,
     key: Option<ViewKey>,
     geometry: Geometry,
+    range: range::RangeState,
     #[cfg(test)]
     plot: Rect,
 }
@@ -430,6 +433,7 @@ impl Default for SolidState {
             camera: Camera::default(),
             key: None,
             geometry: Geometry::default(),
+            range: Default::default(),
             #[cfg(test)]
             plot: Rect::NOTHING,
         }
@@ -449,6 +453,7 @@ impl SolidState {
         self.location(candidate);
     }
     pub(super) fn location(&mut self, candidate: Option<usize>) {
+        self.range.location(candidate);
         if let Some(c) = candidate.and_then(|i| chips().get(i)) {
             self.slice = c.value_tenths;
             if let Some(h) = c.hue {
@@ -463,7 +468,14 @@ impl SolidState {
     fn step_meridian(&mut self, right: bool) {
         self.meridian = (self.meridian + if right { 1 } else { 39 }) % 40;
     }
-    fn show(&mut self, ui: &mut Ui, rect: Rect, base: Id, candidate: Option<usize>) -> Action {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        base: Id,
+        candidate: Option<usize>,
+        palettes: &procraft_core::Palettes,
+    ) -> Action {
         let Some(source) = solid::solid() else {
             let back = Rect::from_min_size(rect.min, vec2(rect.width(), 26.));
             if control(ui, back, base.with("solid unavailable"), tr("Atlas · solid unavailable"), false, true).clicked()
@@ -473,21 +485,27 @@ impl SolidState {
             return Action::None;
         };
         let ink = argb(PANEL_TITLE);
-        let row = rect.width() / 5.;
         let button = |col: usize, y: f32| {
+            let row = rect.width() / if y == 0. { 6. } else { 5. };
             Rect::from_min_size(pos2(rect.left() + col as f32 * row, rect.top() + y), vec2((row - 1.).max(1.), 25.))
         };
         let mut answer = Action::None;
         if control(ui, button(0, 0.), base.with("back"), tr("Atlas"), false, true).clicked() {
             return Action::Atlas;
         }
-        for (i, view, label) in
-            [(1, View::Tree, tr("Tree")), (2, View::Slice, tr("Slice")), (3, View::Section, tr("Section"))]
-        {
+        for (i, view, label) in [
+            (1, View::Tree, tr("Tree")),
+            (2, View::Slice, tr("Slice")),
+            (3, View::Section, tr("Section")),
+            (4, View::Range, tr("Range")),
+        ] {
             if control(ui, button(i, 0.), base.with(("view", i)), label, self.view == view, true).clicked()
                 && self.view != view
             {
                 self.view = view;
+                if view == View::Range {
+                    self.range.location(candidate);
+                }
                 if let Some(c) = candidate.and_then(|i| chips().get(i)) {
                     if view == View::Slice {
                         self.slice = c.value_tenths;
@@ -500,8 +518,11 @@ impl SolidState {
                 }
             }
         }
-        if control(ui, button(4, 0.), base.with("study"), tr("Study"), false, candidate.is_some()).clicked() {
+        if control(ui, button(5, 0.), base.with("study"), tr("Study"), false, candidate.is_some()).clicked() {
             return Action::Study;
+        }
+        if self.view == View::Range {
+            return self.range.show(ui, rect, base.with("range study"), candidate, palettes);
         }
         for (i, flag, label) in
             [(0, Filter::All, tr("All")), (1, Filter::Displayable, tr("sRGB")), (2, Filter::Outside, tr("Outside"))]
@@ -539,6 +560,7 @@ impl SolidState {
                     self.step_meridian(true);
                 }
             }
+            View::Range => return Action::None,
         }
         // Same old picker footprint. Three more explicit views; the
         // established original footer owns Copy/Use and clipped consent.
@@ -613,6 +635,7 @@ impl SolidState {
                 View::Tree => tree(source, key),
                 View::Slice => slice(source, key),
                 View::Section => section(source, key),
+                View::Range => Geometry::default(),
             };
             self.key = Some(key);
         }
@@ -733,6 +756,7 @@ impl SolidState {
                 View::Tree=>tr("Drag to rotate. Arrows: hue/value; Page Up/Down: chroma. Shift+arrows rotate. Enter uses displayable selected chip."),
                 View::Slice=>tr("Click an actual sector. Arrows: hue/chroma; Page Up/Down: value slice. Enter uses displayable selected chip."),
                 View::Section=>tr("Click an actual cell. Arrows: signed chroma/value; Page Up/Down: hue section. Enter uses displayable selected chip."),
+                View::Range=>tr("Exact range map"),
             });
         }
         let desc = match self.view {
@@ -750,6 +774,7 @@ impl SolidState {
                 hue_label(self.meridian),
                 self.geometry.max_c
             ),
+            View::Range => String::new(),
         };
         text_in(
             ui.painter(),
@@ -813,6 +838,7 @@ impl SolidState {
                         Nav::Up | Nav::Down => value_cost(old, c, nav == Nav::Up),
                         _ => None,
                     },
+                    View::Range => None,
                 }?;
                 Some((cost, m.index))
             })
@@ -873,10 +899,10 @@ impl MunsellPicker {
     pub(super) fn open_solid(&mut self) {
         self.solid.begin(self.candidate);
     }
-    pub(super) fn show_solid(&mut self, ui: &mut Ui, rect: Rect) -> Option<u32> {
+    pub(super) fn show_solid(&mut self, ui: &mut Ui, rect: Rect, palettes: &procraft_core::Palettes) -> Option<u32> {
         let base = ui.scope_id().with("munsell solid");
         let mut result = None;
-        match self.solid.show(ui, rect, base, self.candidate) {
+        match self.solid.show(ui, rect, base, self.candidate, palettes) {
             Action::None => {}
             Action::Atlas => {
                 self.solid.open = false;
@@ -1064,8 +1090,9 @@ mod tests {
         assert_eq!(run(&mut p, ptr(end, false)), None);
         assert_ne!(p.solid.camera, camera);
         assert_eq!(p.candidate, Some(i));
-        let row =
-            |col: usize, y: f32| pos2(rect.left() + (col as f32 + 0.5) * rect.width() / 5., rect.top() + y + 12.5);
+        let row = |col: usize, y: f32| {
+            pos2(rect.left() + (col as f32 + 0.5) * rect.width() / if y == 0. { 6. } else { 5. }, rect.top() + y + 12.5)
+        };
         let slice_button = row(2, 0.);
         assert_eq!(run(&mut p, ptr(slice_button, true)), None);
         assert_eq!(run(&mut p, ptr(slice_button, false)), None);
