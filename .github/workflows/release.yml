@@ -89,6 +89,11 @@ jobs:
       nightly: ${{ steps.v.outputs.nightly }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check release and packaging contracts
+        run: |
+          bash packaging/release-test.sh
+          python3 packaging/android-release-verify.py --self-test
+          bash packaging/native-reuse-test.sh
       - id: v
         name: Resolve and validate version once
         run: |
@@ -106,29 +111,98 @@ jobs:
       PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-stock-quick-looks
       - name: Install software Vulkan
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - id: preview-inputs
+        name: Identify exact renderer inputs
+        run: |
+          set -euo pipefail
+          python3 tools/stock-preview-cache.py selftest
+          if key="$(python3 tools/stock-preview-cache.py key)"; then
+            echo "eligible=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not identify exact preview cache inputs; rendering without a reusable cache"
+            key="$(printf '%s:%s' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | sha256sum | cut -d' ' -f1)"
+            echo "eligible=false" >>"$GITHUB_OUTPUT"
+          fi
+          echo "key=$key" >>"$GITHUB_OUTPUT"
+      - id: preview-cache
+        name: Restore exact generated preview archive
+        if: steps.preview-inputs.outputs.eligible == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/stock-preview-cache
+          key: stock-preview-v1-${{ steps.preview-inputs.outputs.key }}
+      - id: preview-verified
+        name: Validate preview cache
+        env:
+          INPUT_KEY: ${{ steps.preview-inputs.outputs.key }}
+          CACHE_HIT: ${{ steps.preview-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/stock-preview-cache"
+          test ! -L "$dir"
+          mkdir -p "$dir"
+          if [ "$CACHE_HIT" = true ] && python3 tools/stock-preview-cache.py verify "$dir" "$INPUT_KEY"; then
+            echo "reused=true" >>"$GITHUB_OUTPUT"
+            echo "Verified exact generated Quick Look archive (cache hit)." >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "reused=false" >>"$GITHUB_OUTPUT"
+            rm -f -- "$dir/quick-look.zip" "$dir/receipt.json"
+            echo "Cold Quick Look render (cache missing or invalid)." >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.preview-verified.outputs.reused != 'true'
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        if: steps.preview-verified.outputs.reused != 'true'
+        with:
+          key: release-stock-quick-looks
       - name: Pack stock Quick Look PNGs
-        run: cargo run --locked -p procraft-core --example stock_quick_looks -- "$RUNNER_TEMP/quick-look.zip"
+        if: steps.preview-verified.outputs.reused != 'true'
+        env:
+          INPUT_KEY: ${{ steps.preview-inputs.outputs.key }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/stock-preview-cache"
+          cargo run --locked -p procraft-core --example stock_quick_looks -- "$dir/quick-look.zip" 2>&1 | tee "$RUNNER_TEMP/stock-preview-producer.log"
+          count="$(sed -n 's/^Packed \([0-9][0-9]*\) Quick Look PNGs$/\1/p' "$RUNNER_TEMP/stock-preview-producer.log")"
+          [[ "$count" =~ ^[0-9]+$ ]]
+          python3 tools/stock-preview-cache.py record "$dir" "$INPUT_KEY" "$count" >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: stock-quick-looks
-          path: ${{ runner.temp }}/quick-look.zip
+          path: ${{ runner.temp }}/stock-preview-cache/quick-look.zip
+          compression-level: 1
           if-no-files-found: error
+      - name: Save exact generated preview archive
+        if: steps.preview-inputs.outputs.eligible == 'true' && steps.preview-verified.outputs.reused != 'true' && steps.preview-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/stock-preview-cache
+          key: stock-preview-v1-${{ steps.preview-inputs.outputs.key }}
 
   apk:
     needs: [resolve-release, stock-quick-looks]
     name: APK
     runs-on: ubuntu-24.04
     steps:
+      - name: Require Android release signing key
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::No release key: a tagged release cannot be signed with the debug key"
+            exit 1
+          fi
+      # No key file or credentials are carried between jobs; the existing
+      # Release key step below materializes the keystore only before build.
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
@@ -151,10 +225,21 @@ jobs:
 
       - name: Install cargo-ndk and the Android NDK
         run: |
-          # the version F-Droid's build of the same tag installs, so its APKs come out the same as ours
+          # Keep Cargo's pinned registry-install metadata, lock and toolchain
+          # checks. The rust-cache action already restores installed binaries.
           cargo install cargo-ndk --version 4.1.2 --locked
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          ndk_ready() {
+            [ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ] &&
+              [ -f "$ndk/source.properties" ] &&
+              [ "$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties" | tr -d '\r')" = "$NDK_VERSION" ]
+          }
+          if ! ndk_ready; then
+            # sdkmanager is the authoritative exit status; yes may receive SIGPIPE.
+            (set +o pipefail; yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null)
+          fi
+          ndk_ready || { echo "::error::Pinned Android NDK is missing or incomplete"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >>"$GITHUB_ENV"
 
       - name: Release key
         env:
@@ -182,19 +267,25 @@ jobs:
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD"
-            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
-          done
-          # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
-          # its own app ID and version, a nightly's date and number added as the tablet app's are,
-          # and the same key
+          # Full and Pocket keep their own app IDs, resources, version codes
+          # and signed standalone APKs. They share exactly one native
+          # producer for this ABI and ProCraft version.
           pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
+          pocket_build="$(sed -n 's/^pocket\.versionCode=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD" "-Ppocket.version=$pocket"
+            started=$SECONDS
+            ./gradlew --no-daemon :app:assembleFullRelease :app:assemblePocketRelease \
+              "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD" "-Ppocket.version=$pocket"
+            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
             cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
+            echo "    ${build%:*}: paired Gradle assembly $((SECONDS-started))s" >>"$GITHUB_STEP_SUMMARY"
           done
+          # Actual package identity, ABI isolation and common native core
+          # bytes, before the existing apksigner verification and upload.
+          aapt2="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt2"
+          env -u PROCRAFT_KEYSTORE -u PROCRAFT_KEYSTORE_PASSWORD -u PROCRAFT_KEY_ALIAS -u PROCRAFT_KEY_PASSWORD \
+            python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$pocket" "$pocket_build" >>"$GITHUB_STEP_SUMMARY"
 
       - name: APK
         run: |
@@ -216,6 +307,8 @@ jobs:
         with:
           name: release-apk
           path: dist/*
+          # APKs are already Zip archives; preserve exact files without re-compressing the wrapper.
+          compression-level: 0
           if-no-files-found: error
 
       - name: Remove the release key
@@ -253,6 +346,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-desktop-${{ matrix.name }}
+
+      - name: Validate bounded PE inspection
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/pe-test.ps1
 
       - name: Install WiX v5
         if: runner.os == 'Windows'
@@ -294,6 +392,7 @@ jobs:
         with:
           name: release-desktop-${{ matrix.name }}
           path: dist/*
+          compression-level: 1
           if-no-files-found: error
 
   macos:
@@ -357,6 +456,7 @@ jobs:
         with:
           name: release-desktop-macos-universal
           path: dist/procraft-${{ needs.resolve-release.outputs.version }}-macos-universal.dmg
+          compression-level: 1
           if-no-files-found: error
 
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
@@ -428,6 +528,7 @@ jobs:
         with:
           name: release-ipados
           path: dist/procraft-${{ needs.resolve-release.outputs.version }}-ipados-unsigned.ipa
+          compression-level: 1
           if-no-files-found: error
 
       # kept apart from the release files, and briefly: it carries the team's certificate and the
@@ -437,6 +538,7 @@ jobs:
         with:
           name: ipados-signed-for-testers
           path: signed/*
+          compression-level: 1
           if-no-files-found: ignore
           retention-days: 3
 
@@ -467,6 +569,10 @@ jobs:
         with:
           key: release-desktop-windows-arm64
 
+      - name: Validate bounded PE inspection
+        shell: pwsh
+        run: ./packaging/windows/pe-test.ps1
+
       - name: Install WiX v5
         run: |
           dotnet tool install --global wix --version 5.0.2
@@ -489,6 +595,7 @@ jobs:
         with:
           name: release-desktop-windows-arm64
           path: dist/*
+          compression-level: 1
           if-no-files-found: error
 
   # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
@@ -539,6 +646,7 @@ jobs:
         with:
           name: release-desktop-linux-aarch64
           path: dist/*
+          compression-level: 1
           if-no-files-found: error
 
   platform-summary:
