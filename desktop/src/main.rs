@@ -90,6 +90,7 @@ mod startup;
 mod store_net;
 mod stroke_sound;
 mod studio;
+mod studio_skin;
 mod system_clipboard;
 mod text;
 mod textures;
@@ -104,6 +105,8 @@ mod video;
 mod web_view;
 mod window_fade;
 mod window_watch;
+mod workspace;
+mod workspace_geometry;
 mod zoom;
 
 use std::sync::Arc;

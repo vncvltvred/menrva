@@ -121,7 +121,17 @@ fn strip_tabs(
     let cells = tab_cells(window, tabs.len(), buttons);
     for ((piece, title, active), r) in tabs.iter().zip(cells) {
         if *active {
-            ui.painter().rect_filled(r, 11, Color32::from_rgba_unmultiplied(0, 118, 253, 90));
+            if let Some(s) = crate::studio_skin::current(ui.ctx()) {
+                ui.painter().rect_filled(r, crate::studio_skin::GROUP_CORNER, s.group);
+                ui.painter().rect_stroke(
+                    r,
+                    crate::studio_skin::GROUP_CORNER,
+                    egui::Stroke::new(1.0, s.focus),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().rect_filled(r, 11, Color32::from_rgba_unmultiplied(0, 118, 253, 90));
+            }
         }
         // (a title longer than its tab cut at its ends)
         let ink = argb(PANEL_TITLE);
@@ -316,8 +326,8 @@ fn panels_solid(ctx: &egui::Context) -> bool {
 }
 
 /// A panel's frost: the interface's (what is behind showing through, blurred), or wholly `solid`.
-fn frost_colour(solid: bool) -> Color32 {
-    solid_if(argb(POPOVER_FROST), solid)
+fn frost_colour(ctx: &egui::Context, solid: bool) -> Color32 {
+    crate::studio_skin::current(ctx).map_or_else(|| solid_if(argb(POPOVER_FROST), solid), |s| s.panel)
 }
 
 /// `frost`, or its tint wholly opaque while `solid`.
@@ -746,41 +756,46 @@ pub fn frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, arrow_x: 
     }
     let ppp = ui.ctx().pixels_per_point();
     let shown = to_window.mul_rect(body);
-    let edges = [shown.left(), shown.top(), shown.right(), shown.bottom(), POPOVER_CORNER * to_window.scaling];
-    backdrops.extend(edges.map(|v| v * ppp));
-    backdrops.push(1.0);
+    let sk = crate::studio_skin::current(ui.ctx());
+    let corner = if sk.is_some() { crate::studio_skin::PANEL_CORNER } else { POPOVER_CORNER };
+    let edges = [shown.left(), shown.top(), shown.right(), shown.bottom(), corner * to_window.scaling];
+    if sk.is_none() {
+        backdrops.extend(edges.map(|v| v * ppp));
+        backdrops.push(1.0);
+    }
     // only round the panel: none of it shows through
     let shadow = egui::epaint::Shadow {
         offset: [0, 0],
-        blur: POPOVER_SHADOW_RADIUS as u8,
+        blur: if sk.is_some() { crate::studio_skin::SHADOW_BLUR } else { POPOVER_SHADOW_RADIUS as u8 },
         spread: 0,
-        color: argb(POPOVER_SHADOW),
+        color: if sk.is_some() { crate::studio_skin::panel_shadow() } else { argb(POPOVER_SHADOW) },
     };
-    ui.painter().add(shadow.as_shape(body, POPOVER_CORNER));
+    ui.painter().add(shadow.as_shape(body, corner));
     let size = rect.size();
     let solid = panels_solid(ui.ctx());
-    let key = ((arrow_x * 100.0).round() as i32, side.map(|s| s as i32), solid);
+    let fill = frost_colour(ui.ctx(), solid);
+    let key = ((arrow_x * 100.0).round() as i32, side.map(|s| s as i32), solid, fill.to_array(), corner.to_bits());
     look.shape(ui, slot, key, rect, |pixmap, t| {
         let (half, tip) = (ARROW_HEIGHT, 2.0);
-        let near = |from: f32| (from - half - tip).clamp(0.0, POPOVER_CORNER);
+        let near = |from: f32| (from - half - tip).clamp(0.0, corner);
         match side {
             Some(HangSide::Left | HangSide::Right) => {
                 let left = side == Some(HangSide::Right);
-                frost(pixmap, side_outline(size, arrow_x, left, POPOVER_CORNER), t, solid);
+                frost(pixmap, side_outline(size, arrow_x, left, corner), t, fill);
                 return;
             }
             // its arrow down at the button, under it
             Some(HangSide::Above) => {
                 let mut pb = tiny_skia::PathBuilder::new();
                 let bottom = size.y - ARROW_HEIGHT;
-                let corners = [POPOVER_CORNER, POPOVER_CORNER, near(size.x - arrow_x), near(arrow_x)];
+                let corners = [corner, corner, near(size.x - arrow_x), near(arrow_x)];
                 round_rect(&mut pb, Rect::from_min_max(Pos2::ZERO, pos2(size.x, bottom)), corners);
                 pb.move_to(arrow_x - half - tip, bottom - 0.5);
                 pb.line_to(arrow_x - tip, size.y - tip);
                 pb.quad_to(arrow_x, size.y, arrow_x + tip, size.y - tip);
                 pb.line_to(arrow_x + half + tip, bottom - 0.5);
                 pb.close();
-                frost(pixmap, pb, t, solid);
+                frost(pixmap, pb, t, fill);
                 return;
             }
             Some(HangSide::Below) | None => {}
@@ -789,14 +804,14 @@ pub fn frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, arrow_x: 
         // a corner the arrow comes near is rounded less, so that the arrow rises from a straight
         // edge rather than hanging over the curve (at a small interface size, or a button near
         // the window's edge)
-        let corners = [near(arrow_x), near(size.x - arrow_x), POPOVER_CORNER, POPOVER_CORNER];
+        let corners = [near(arrow_x), near(size.x - arrow_x), corner, corner];
         round_rect(&mut pb, Rect::from_min_max(pos2(0.0, ARROW_HEIGHT), size.to_pos2()), corners);
         pb.move_to(arrow_x - half - tip, ARROW_HEIGHT + 0.5);
         pb.line_to(arrow_x - tip, tip);
         pb.quad_to(arrow_x, 0.0, arrow_x + tip, tip);
         pb.line_to(arrow_x + half + tip, ARROW_HEIGHT + 0.5);
         pb.close();
-        frost(pixmap, pb, t, solid);
+        frost(pixmap, pb, t, fill);
     });
 }
 
@@ -809,29 +824,43 @@ pub fn floating_frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, 
     let shown = Rect::from_min_size(rect.min, rect.size() * scale);
     // (no more than half its height: a folded window's tab, 36 tall, round at its ends, not pinched
     // to points where corners of 35 would cross)
-    let corner = frame_corner(rect.size());
+    let sk = crate::studio_skin::current(ui.ctx());
+    let corner = if sk.is_some() {
+        frame_corner(rect.size()).min(crate::studio_skin::PANEL_CORNER)
+    } else {
+        frame_corner(rect.size())
+    };
     let edges = [shown.left(), shown.top(), shown.right(), shown.bottom(), corner * scale];
-    backdrops.extend(edges.map(|v| v * ppp));
-    backdrops.push(1.0);
+    if sk.is_none() {
+        backdrops.extend(edges.map(|v| v * ppp));
+        backdrops.push(1.0);
+    }
     let shadow = egui::epaint::Shadow {
         offset: [0, 0],
-        blur: POPOVER_SHADOW_RADIUS as u8,
+        blur: if sk.is_some() { crate::studio_skin::SHADOW_BLUR } else { POPOVER_SHADOW_RADIUS as u8 },
         spread: 0,
-        color: argb(POPOVER_SHADOW),
+        color: if sk.is_some() { crate::studio_skin::panel_shadow() } else { argb(POPOVER_SHADOW) },
     };
     ui.painter().add(shadow.as_shape(rect, corner));
     let size = rect.size();
     let solid = panels_solid(ui.ctx());
-    look.shape(ui, slot, ((size.y * 10.0).round() as i32, solid), rect, |pixmap, t| {
-        let mut pb = tiny_skia::PathBuilder::new();
-        round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), size), [corner; 4]);
-        frost(pixmap, pb, t, solid);
-    });
+    let fill = frost_colour(ui.ctx(), solid);
+    look.shape(
+        ui,
+        slot,
+        ((size.y * 10.0).round() as i32, solid, fill.to_array(), corner.to_bits()),
+        rect,
+        |pixmap, t| {
+            let mut pb = tiny_skia::PathBuilder::new();
+            round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), size), [corner; 4]);
+            frost(pixmap, pb, t, fill);
+        },
+    );
 }
 
 /// The panels' frost this frame: what is behind them shows through as far as it isn't opaque.
 pub fn frost_now(ctx: &egui::Context) -> Color32 {
-    frost_colour(panels_solid(ctx))
+    frost_colour(ctx, panels_solid(ctx))
 }
 
 /// `colour`'s tint wholly opaque.
@@ -890,20 +919,25 @@ pub fn side_frame(
     backdrops: &mut Vec<f32>,
 ) -> Rect {
     let body = side_body(rect, left);
+    let sk = crate::studio_skin::current(ui.ctx());
+    let corner = if sk.is_some() { corner.min(crate::studio_skin::PANEL_CORNER) } else { corner };
     let ppp = ui.ctx().pixels_per_point();
-    backdrops.extend([body.left(), body.top(), body.right(), body.bottom(), corner].map(|v| v * ppp));
-    backdrops.push(1.0);
+    if sk.is_none() {
+        backdrops.extend([body.left(), body.top(), body.right(), body.bottom(), corner].map(|v| v * ppp));
+        backdrops.push(1.0);
+    }
     let shadow = egui::epaint::Shadow {
         offset: [0, 0],
-        blur: POPOVER_SHADOW_RADIUS as u8,
+        blur: if sk.is_some() { crate::studio_skin::SHADOW_BLUR } else { POPOVER_SHADOW_RADIUS as u8 },
         spread: 0,
-        color: argb(POPOVER_SHADOW),
+        color: if sk.is_some() { crate::studio_skin::panel_shadow() } else { argb(POPOVER_SHADOW) },
     };
     ui.painter().add(shadow.as_shape(body, corner));
     let size = rect.size();
     let solid = panels_solid(ui.ctx());
-    let key = ((arrow_y * 100.0).round() as i32, left, (corner * 10.0) as i32, solid);
-    look.shape(ui, slot, key, rect, |pixmap, t| frost(pixmap, side_outline(size, arrow_y, left, corner), t, solid));
+    let fill = frost_colour(ui.ctx(), solid);
+    let key = ((arrow_y * 100.0).round() as i32, left, (corner * 10.0) as i32, solid, fill.to_array());
+    look.shape(ui, slot, key, rect, |pixmap, t| frost(pixmap, side_outline(size, arrow_y, left, corner), t, fill));
     body
 }
 
@@ -1031,9 +1065,9 @@ pub fn solid_frame(
 
 /// A panel's outline filled with its frosted material (wholly `solid`, see [`frost_colour`]): the
 /// arrow and the body are one shape, filled as one, without an even-odd seam.
-fn frost(pixmap: &mut tiny_skia::Pixmap, pb: tiny_skia::PathBuilder, t: tiny_skia::Transform, solid: bool) {
+fn frost(pixmap: &mut tiny_skia::Pixmap, pb: tiny_skia::PathBuilder, t: tiny_skia::Transform, colour: Color32) {
     let mut paint = tiny_skia::Paint::default();
-    let [r, g, b, a] = frost_colour(solid).to_srgba_unmultiplied();
+    let [r, g, b, a] = colour.to_srgba_unmultiplied();
     paint.set_color_rgba8(r, g, b, a);
     paint.anti_alias = true;
     if let Some(path) = pb.finish() {
@@ -1095,6 +1129,46 @@ mod tests {
         ARROW_SHIFT, POPOVER_GAP, PanelSpace, drawing_panel, place, put_part_scales, side_bar_at, solid_if, tab_cells,
     };
     use crate::look::pc;
+
+    #[test]
+    fn native_quiet_panel_frost_texture_changes_and_restores_same_cache_slot() {
+        let ctx = egui::Context::default();
+        let mut look = crate::look::Look::default();
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(180., 120.));
+        let mut draw = |active: bool, light: bool| {
+            crate::studio_skin::configure(&ctx, active, light, "Studio", None, true);
+            super::set_panels_solid(&ctx, false);
+            let mut backdrops = Vec::new();
+            let mut out = ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 500.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    super::floating_frame(ui, &mut look, "quiet panel regression", rect, 1.0, &mut backdrops);
+                },
+            );
+            let color = out.textures_delta.set.iter().flat_map(|(_, v)| v.iter()).find_map(|d| {
+                let egui::ImageData::Color(im) = &d.image;
+                (im.size == [180, 120]).then(|| im.pixels[60 * 180 + 90])
+            });
+            out.textures_delta.clear();
+            (color.expect("actual cache texture uploaded at the same slot and size"), backdrops)
+        };
+        let (legacy, old_frost) = draw(false, false);
+        assert_eq!(old_frost.len(), 6);
+        let (dark, new_frost) = draw(true, false);
+        assert_eq!(dark, egui::Color32::from_rgb(41, 41, 41));
+        assert!(new_frost.is_empty());
+        assert_ne!(legacy, dark);
+        let (light, new_frost) = draw(true, true);
+        assert_eq!(light, egui::Color32::from_rgb(232, 232, 232));
+        assert!(new_frost.is_empty());
+        let (restored, old_frost) = draw(false, false);
+        assert_eq!(old_frost.len(), 6);
+        assert_ne!(restored, light);
+        assert!(crate::studio_skin::current(&ctx).is_none());
+    }
 
     #[test]
     fn what_has_no_room_stays_at_its_first_edge() {

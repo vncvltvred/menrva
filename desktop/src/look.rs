@@ -38,6 +38,11 @@ pub fn set_accent(rgb: Option<u32>) {
 
 /// `v` (0xAARRGGBB), or the accent a plugin gives where `v` is one of the interface's blues (its
 /// alpha kept).
+pub(crate) fn interface_accent() -> Option<u32> {
+    let v = ACCENT_GIVEN.load(Ordering::Relaxed);
+    (v != 0).then_some(v & 0x00ff_ffff)
+}
+
 fn recoloured(v: u32) -> u32 {
     recolour(v, ACCENT_GIVEN.load(Ordering::Relaxed))
 }

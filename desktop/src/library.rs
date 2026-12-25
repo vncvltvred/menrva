@@ -1321,6 +1321,7 @@ impl Library {
             Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Create new set"), ink),
             Entry::Rule(11.0),
             Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), ink),
+            Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Add 100 Oil Brushes"), ink),
         ];
         if self.recent {
             entries.remove(0);
@@ -1347,6 +1348,16 @@ impl Library {
                 self.recent = false;
                 self.renaming_set = session.brush_library().into_iter().nth(set).map(|s| (s.id, s.name, false));
                 self.library_changed();
+            }
+            "Add 100 Oil Brushes" => {
+                // Current native Brush owner only. No actual oil material /
+                // new relief layer is enabled by installing editable recipes.
+                if let Some(first) = session.add_oil_study_brushes() {
+                    self.shown_set = Some(first as usize);
+                    self.recent = false;
+                    self.opening = Some(None); // reveal the actual appended sets
+                    self.library_changed(); // ordinary native persistence
+                }
             }
             _ => {
                 let Some((path, name)) = crate::files::pick_path(tr("Import brushes")) else { return };
@@ -2529,6 +2540,57 @@ mod tests {
                 .collect();
             shown.get(shown.len() / 3).copied().unwrap_or(Pos2::ZERO)
         }
+    }
+
+    #[test]
+    fn oil_studio_native_library_plus_menu_installs_100_without_selecting_a_brush() {
+        fn label(shape: &egui::Shape) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == "Add 100 Oil Brushes" => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(children) => children.iter().find_map(label),
+                _ => None,
+            }
+        }
+        let mut f = Finger::new();
+        let initial = f.session.brush_library();
+        let chosen = f.session.current_brush();
+        let before = f.session.info();
+        let color = f.session.color();
+        let screen = panel::screen(&f.ctx);
+        let top = screen.top() + pc::BAR_HEIGHT;
+        let (left, _) = panel::place(&f.ctx, LIBRARY_WIDTH, 620.0);
+        let rect = panel::hung_rect(
+            &f.ctx,
+            Rect::from_min_size(
+                pos2(left, top),
+                vec2(LIBRARY_WIDTH, (screen.bottom() - BOTTOM_MARGIN - top).max(200.0)),
+            ),
+            f32::INFINITY,
+            BOTTOM_MARGIN,
+        );
+        let body = panel::body_in(&f.ctx, rect);
+        let plus = pos2(body.right() - 12.0 - 41.0, body.top() + 12.0) + vec2(20.5, 20.0);
+        f.down(plus);
+        f.up(plus);
+        assert!(f.library.plus_menu.is_open(), "actual brush library plus opens");
+        // Existing native test helper only removes real-time popover animation.
+        f.library.plus_menu.open_whole();
+        let shapes = f.frame_shapes(Vec::new());
+        let row = shapes.iter().find_map(|s| label(&s.shape)).expect("actual drawn Oil Study command");
+        assert_eq!(f.session.brush_library(), initial, "opening the menu is read-only");
+        f.down(row);
+        f.up(row);
+        f.frame(Vec::new());
+        let now = f.session.brush_library();
+        assert_eq!(&now[..initial.len()], initial.as_slice());
+        assert_eq!(now.len(), initial.len() + 10);
+        assert_eq!(now[initial.len()..].iter().map(|s| s.brushes.len()).sum::<usize>(), 100);
+        assert_eq!(f.session.current_brush(), chosen);
+        assert_eq!(f.session.color(), color);
+        assert_eq!(f.session.info().revision, before.revision);
+        assert!(!f.library.plus_menu.is_open());
+        assert_eq!(f.library.shown_set, Some(initial.len()));
+        assert!(f.library.changed);
     }
 
     /// The library shown in a window of a laptop's size with its sample strokes drawn on the GPU

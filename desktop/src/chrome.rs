@@ -54,6 +54,7 @@ pub struct Bar {
     pub pressed: Option<BarButton>,
     pub rects: Vec<(BarButton, Rect)>,
     pub down: Option<(BarButton, f64)>,
+    pub access: Option<crate::studio_skin::Access>,
 }
 
 impl Bar {
@@ -84,7 +85,8 @@ pub fn frost(glass: &mut Vec<f32>, rect: Rect, corner: f32, ppp: f32) {
 /// buttons are where they show.
 pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, brightness: f32, lit: &Lit) -> Bar {
     let mut bar = Bar::default();
-    let frame = egui::Frame::NONE.fill(argb(pc::BAR));
+    let skin = crate::studio_skin::current(ui.ctx());
+    let frame = egui::Frame::NONE.fill(skin.map_or_else(|| argb(pc::BAR), |s| s.bar));
     let k = crate::panel::part_scale(ui.ctx(), InterfacePart::TopBar);
     egui::Panel::top("bar").exact_size(pc::BAR_HEIGHT * k).frame(frame).show(ui, |ui| {
         let shown = ui.max_rect();
@@ -93,7 +95,11 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
         let ctx = ui.ctx().clone();
         let first = ctx.graphics(|g| g.get(ui.layer_id()).map_or(ShapeIdx(0), PaintList::next_idx));
         look.set_zoom(ui.layer_id(), k);
-        let (tool_gap, action_gap) = pc::bar_gaps(r.width());
+        let access_enabled = skin.is_some_and(|s| s.header_reflow);
+        let reflow = access_enabled && r.width() < 760.0;
+        let margin = if reflow { 12.0 } else { pc::BAR_MARGIN };
+        let (tool_gap, action_gap) =
+            if reflow { if r.width() >= 900.0 { (8.0, 8.0) } else { (2.0, 4.0) } } else { pc::bar_gaps(r.width()) };
         let cy = r.center().y;
         let button = |x: f32, width: f32| {
             Rect::from_min_size(pos2(x, cy - pc::BAR_BUTTON_HEIGHT / 2.0), vec2(width, pc::BAR_BUTTON_HEIGHT))
@@ -114,7 +120,7 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             }
         };
 
-        let mut x = r.left() + pc::BAR_MARGIN;
+        let mut x = r.left() + margin;
         let gallery = button(x, pc::GALLERY_WIDTH);
         tap(ui, BarButton::Gallery, gallery);
         let label = tr("Gallery");
@@ -140,14 +146,19 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
             tap(ui, which, rect);
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
-            let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
-            ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
-            look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+            if let Some(ink) = crate::studio_skin::control(ui, rect, on) {
+                look.icon(ui, icon, rect.center(), glyph, ink);
+            } else {
+                let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
+                ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
+                look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+            }
             x += pc::BAR_BUTTON_WIDTH + action_gap;
         }
 
         // from the colour leftwards
-        let mut x = r.right() - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH;
+        let left_end = x - action_gap;
+        let mut x = r.right() - margin - pc::BAR_BUTTON_WIDTH;
         let rect = button(x, pc::BAR_BUTTON_WIDTH);
         let colour_rect = rect;
         ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
@@ -171,9 +182,20 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             tap(ui, which, rect);
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             // a 44 frame shown as it is, over the 38 tall button
-            look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+            if let Some(ink) = crate::studio_skin::control(ui, rect, on) {
+                look.icon(ui, icon, rect.center(), 44.0, ink);
+            } else {
+                look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+            }
         }
         bar.rects.push((BarButton::Colour, to_window.mul_rect(colour_rect)));
+        if access_enabled && x - left_end > 12.0 {
+            let room = Rect::from_min_max(
+                pos2(left_end + 6.0, cy - pc::BAR_BUTTON_HEIGHT / 2.0),
+                pos2(x - 6.0, cy + pc::BAR_BUTTON_HEIGHT / 2.0),
+            );
+            bar.access = crate::studio_skin::access(ui, to_window, room);
+        }
         look.set_zoom(ui.layer_id(), 1.0);
         // what it drew, at its scale, clipped to where it shows
         if k != 1.0 {
@@ -277,12 +299,18 @@ pub fn top_bar_halves(
         let to_window = scaled_from(at, k);
         let round = pc::BAR_HEIGHT / 2.0;
         let corners = bar_corners(ctx, Id::unique("top bar half corners").with(left), sides, round);
-        frost(glass, to_window.mul_rect(past_edges(r, sides, round)), round * k, ctx.pixels_per_point());
+        if crate::studio_skin::current(ctx).is_none() {
+            frost(glass, to_window.mul_rect(past_edges(r, sides, round)), round * k, ctx.pixels_per_point());
+        }
         let gap = if left { action_gap } else { tool_gap };
         egui::Area::new(Id::unique("top bar half").with(left)).fixed_pos(at).order(Order::Middle).show(ctx, |ui| {
             ui.ctx().set_transform_layer(ui.layer_id(), to_window);
             look.set_zoom(ui.layer_id(), k);
-            ui.painter().rect_filled(r, corner_radius(corners), argb(pc::BAR));
+            ui.painter().rect_filled(
+                r,
+                corner_radius(corners),
+                crate::studio_skin::current(ctx).map_or_else(|| argb(pc::BAR), |s| s.bar),
+            );
             crate::screen::claim(ui, r);
             let mut along = HALF_END;
             let mut next = |w: f32| {
@@ -347,9 +375,13 @@ pub fn top_bar_halves(
                     let rect = next(pc::BAR_BUTTON_WIDTH);
                     tap(ui, which, rect);
                     let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
-                    let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
-                    ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
-                    look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+                    if let Some(ink) = crate::studio_skin::control(ui, rect, on) {
+                        look.icon(ui, icon, rect.center(), glyph, ink);
+                    } else {
+                        let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
+                        ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
+                        look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+                    }
                 }
             } else {
                 let tools = [
@@ -362,7 +394,17 @@ pub fn top_bar_halves(
                     let rect = next(pc::BAR_BUTTON_WIDTH);
                     tap(ui, which, rect);
                     let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
-                    look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+                    if let Some(ink) = crate::studio_skin::control(ui, rect, on) {
+                        look.icon(ui, icon, rect.center(), 44.0, ink);
+                    } else {
+                        look.icon(
+                            ui,
+                            icon,
+                            rect.center(),
+                            44.0,
+                            mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l),
+                        );
+                    }
                 }
                 let rect = next(pc::BAR_BUTTON_WIDTH);
                 ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);

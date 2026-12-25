@@ -170,7 +170,9 @@ impl Menu {
         backdrops: &mut Vec<f32>,
         content: impl FnOnce(&mut Ui),
     ) {
-        let corner = glass.corner;
+        let sk = crate::studio_skin::current(ctx)
+            .filter(|_| glass.fill == GLASS || glass.fill == OVER_PANEL || glass.fill == NAMES);
+        let corner = if sk.is_some() { glass.corner.min(crate::studio_skin::PANEL_CORNER) } else { glass.corner };
         let Some((alpha, scale)) = self.presence() else { return };
         if alpha < 1.0 || scale != 1.0 {
             ctx.request_repaint();
@@ -191,7 +193,7 @@ impl Menu {
         // from where its pivot shows: in a panel shown bigger or smaller, still at the menus' size
         let hang = crate::panel::to_window(ctx) * pivot;
         let shown = Rect::from_min_max(hang + (rect.min - pivot) * scale, hang + (rect.max - pivot) * scale);
-        if glass.frost {
+        if glass.frost && sk.is_none() {
             let ppp = ctx.pixels_per_point();
             let blur = [shown.left(), shown.top(), shown.right(), shown.bottom(), corner * scale];
             backdrops.extend(blur.map(|v| v * ppp));
@@ -211,12 +213,31 @@ impl Menu {
         menu.show(ctx, |ui| {
             ui.multiply_opacity(alpha);
             ui.allocate_rect(rect, Sense::click());
-            if glass.shadow {
-                shadow(ui.painter(), rect, corner);
-            }
-            ui.painter().rect_filled(rect, corner, argb(glass.fill));
-            if let Some(edge) = glass.edge {
-                ui.painter().rect_stroke(rect, corner, egui::Stroke::new(1.0, argb(edge)), egui::StrokeKind::Inside);
+            if let Some(s) = sk {
+                if glass.shadow {
+                    let shade = egui::epaint::Shadow {
+                        offset: [0, 0],
+                        blur: crate::studio_skin::SHADOW_BLUR,
+                        spread: 0,
+                        color: crate::studio_skin::panel_shadow(),
+                    };
+                    ui.painter().add(shade.as_shape(rect, corner));
+                }
+                ui.painter().rect_filled(rect, corner, s.panel);
+                ui.painter().rect_stroke(rect, corner, egui::Stroke::new(1.0, s.line), egui::StrokeKind::Inside);
+            } else {
+                if glass.shadow {
+                    shadow(ui.painter(), rect, corner);
+                }
+                ui.painter().rect_filled(rect, corner, argb(glass.fill));
+                if let Some(edge) = glass.edge {
+                    ui.painter().rect_stroke(
+                        rect,
+                        corner,
+                        egui::Stroke::new(1.0, argb(edge)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
             content(ui);
         });

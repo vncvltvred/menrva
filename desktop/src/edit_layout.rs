@@ -185,6 +185,7 @@ pub fn handles(
     bars: &BarLayout,
     hidden: bool,
     named: &procraft_core::NamedLayouts,
+    show_named: bool,
     belt: bool,
     collapse: Option<bool>,
 ) -> Option<Done> {
@@ -234,7 +235,10 @@ pub fn handles(
             // (and Collapse All, or Open All while any is collapsed, with Collapse to edge on)
             use procraft_core::message;
 
-            let mut labels = vec![message!("Layouts")];
+            let mut labels = Vec::new();
+            if show_named {
+                labels.push(message!("Layouts"));
+            }
             labels.extend(hidden.then_some(message!("Show Hidden")));
             labels.extend(collapse.map(|any| if any { message!("Open All") } else { message!("Collapse All") }));
             labels.extend([message!("Reset"), message!("Done")]);
@@ -273,7 +277,7 @@ pub fn handles(
     );
     // the named layouts' list over the row, while it is open
     let open = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("named layouts open"))).unwrap_or(false);
-    if open {
+    if open && show_named {
         let row = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 28.0 - 22.0), vec2(360.0, 44.0));
         if let Some(chosen) = layouts_list(ctx, named, row) {
             done = Some(chosen);

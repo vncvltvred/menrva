@@ -151,6 +151,10 @@ impl Default for QuickMenu {
 
 impl QuickMenu {
     /// Opens it at `at` (points), or closes it if it is open.
+    pub(crate) fn command_palette_blocked(&self) -> bool {
+        self.open || self.at.is_some()
+    }
+
     pub fn toggle(&mut self, at: Pos2) {
         if self.open {
             self.close();

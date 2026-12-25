@@ -27,6 +27,8 @@ use crate::look::{Look, argb, pc};
 use crate::overlays::Overlays;
 use crate::system_clipboard::{Pasted, SystemClipboard};
 
+mod command_palette;
+
 const POPOVER_FILL: Color32 = Color32::from_rgb(0x28, 0x2a, 0x2d);
 /// A tool button held this long (seconds), as a long press, takes the current brush.
 const TOOL_HOLD_S: f64 = 0.4;
@@ -183,6 +185,10 @@ pub struct Interface {
     bar_slides: [f32; 4],
     /// Edit layout's named layouts (the core's), kept with the preferences.
     named_layouts: Arc<procraft_core::NamedLayouts>,
+    workspaces: crate::workspace::Workspaces,
+    workspace_requested: bool,
+    legacy_workspace: Option<crate::workspace::Snapshot>,
+    legacy_colour_float: Option<(Option<egui::Pos2>, bool)>,
     /// The interface is hidden (full screen).
     bars_hidden: bool,
     /// Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they
@@ -201,6 +207,8 @@ pub struct Interface {
     /// Layer Select's list: where (points) and the layers drawn there, top first.
     layer_choice: Option<(egui::Pos2, Vec<u64>)>,
     actions_panel: Actions,
+    command_palette: Option<command_palette::State>,
+    commands_requested: bool,
     /// The interface on its way to a size a plugin's switch gave it.
     glide: crate::interface_glide::InterfaceGlide,
     /// The floating windows and a plugin's own panel, coming and going with the plugins.
@@ -328,7 +336,14 @@ pub struct Interface {
 
 impl Default for Interface {
     fn default() -> Interface {
-        Interface::with_prefs(crate::prefs::Prefs::kept())
+        let mut v = Interface::with_prefs(crate::prefs::Prefs::kept());
+        v.workspaces = crate::workspace::Workspaces::load(crate::files::app_dir().join("workspaces-v1"));
+        if let Some(snapshot) = v.workspaces.snapshot() {
+            v.legacy_workspace = Some(v.workspace_snapshot());
+            v.legacy_colour_float = Some(v.colours.workspace_float());
+            v.install_workspace(Some(snapshot));
+        }
+        v
     }
 }
 
@@ -368,6 +383,10 @@ impl Interface {
                 }
                 named
             },
+            workspaces: Default::default(),
+            workspace_requested: false,
+            legacy_workspace: None,
+            legacy_colour_float: None,
             editing_layout: false,
             bar_slides: [0.0; 4],
             bars_hidden: false,
@@ -379,6 +398,8 @@ impl Interface {
             copy_paste: false,
             layer_choice: None,
             actions_panel: Actions::default(),
+            command_palette: None,
+            commands_requested: false,
             glide: crate::interface_glide::InterfaceGlide::default(),
             fades: crate::window_fade::WindowFades::default(),
             panel_fades: crate::window_fade::WindowFades::default(),
@@ -503,7 +524,11 @@ impl Interface {
     /// `session` is shown now (at `scale` window pixels a point): it paints in the colour chosen.
     pub fn opened(&mut self, session: &Arc<CanvasSession>, scale: f32) {
         // each artwork its own Reference windows, none if it never had one
-        self.scientific_atelier=None;
+        self.scientific_atelier = None;
+        self.workspace_requested = false;
+        self.workspaces.open = false;
+        self.command_palette = None;
+        self.commands_requested = false;
         self.reference.restore(session);
         self.more_references =
             (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
@@ -519,7 +544,7 @@ impl Interface {
         self.layers.forget();
         self.background_pick = None;
         self.background_munsell.reset();
-            self.background_reference_lab = Default::default();
+        self.background_reference_lab = Default::default();
         self.text.forget();
         crate::text::prepare_fonts();
         self.transform.on = false;
@@ -539,7 +564,11 @@ impl Interface {
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
-        self.scientific_atelier=None;
+        self.scientific_atelier = None;
+        self.workspace_requested = false;
+        self.workspaces.open = false;
+        self.command_palette = None;
+        self.commands_requested = false;
         // what is open over the whole canvas ends with its artwork (another file, read meanwhile, comes in
         // whatever is open): the brush studio and the guide's editor keep what was done, a crop is let
         // go. They stood over the next artwork, where the guide's changed that one's guide, Cancel too late
@@ -675,11 +704,11 @@ impl Interface {
         input.flush(session);
         let typing = self.typing;
         self.gallery_button = None;
-        let studying = self.scientific_atelier.is_some();
+        let studying = self.scientific_atelier.is_some() || self.workspaces.open || self.command_palette.is_some();
         self.show_frame(ui, session, input);
         // Keep the existing pending input flush, but suspend ordinary
         // plugin/held-tool dispatch while this read-only page owns the UI.
-        if studying || self.scientific_atelier.is_some() {
+        if studying || self.scientific_atelier.is_some() || self.workspaces.open || self.command_palette.is_some() {
             self.typing = ui.ctx().memory(|m| m.focused().is_some());
             input.keys_taken = self.keys_taken();
             return;
@@ -703,14 +732,73 @@ impl Interface {
     fn show_frame(&mut self, ui: &mut Ui, session: &std::sync::Arc<CanvasSession>, input: &mut Input) {
         let ctx = ui.ctx().clone();
         self.style_once(&ctx);
-        // A dedicated read-only page suppresses ordinary painting/pen commands before they run.
-        if let Some(atelier)=self.scientific_atelier.as_mut() {
-            self.canvas_rect=Rect::NOTHING;
-            input.covered=true;
-            input.hover_shown=false;
-            if atelier.show(&ctx,session){ self.scientific_atelier=None; }
+        let desk = self.workspaces.selected();
+        let label = match desk {
+            crate::workspace::Selection::Legacy => "Legacy interface",
+            crate::workspace::Selection::Builtin(p) => p.label(),
+            crate::workspace::Selection::Custom(_) => "Custom workspace",
+        };
+        crate::studio_skin::configure(
+            &ctx,
+            desk.native(),
+            self.prefs.light_interface,
+            tr(label),
+            crate::look::interface_accent(),
+            !self.editing_layout,
+        );
+        // A request may arrive with a pen or old layout grip still down.
+        // Open only at a normal idle frame; never finish a stroke or tool.
+        let workspace_safe = |v: &Self, input: &Input| {
+            input.idle()
+                && v.floating.layout.holding().is_none()
+                && v.bars.holding().is_none()
+                && !v.editing_layout
+                && !v.text.editing()
+                && !v.transform.on
+                && !v.selection.on
+                && !v.drop.filling()
+                && !session.recolor_on()
+                && session.touch_layer_opacity().is_none()
+                && session.adjustment_shown().adjustment.is_none()
+                && !v.overlays.shape.is_some()
+        };
+        if self.workspace_requested && self.canvas_shown() && workspace_safe(self, input) {
+            self.workspace_requested = false;
+            self.workspaces.open = true;
+            self.open = None;
+        }
+        if self.workspaces.open {
+            self.commands_requested = false;
+            self.canvas_rect = Rect::NOTHING;
+            input.covered = true;
+            input.hover_shown = false;
+            if let Some(cmd) = self.workspaces.show(&ctx) {
+                if workspace_safe(self, input) {
+                    self.workspace_action(cmd);
+                } else {
+                    self.workspaces.error =
+                        Some(tr("Finish the current canvas or layout interaction first.").to_owned());
+                }
+            }
             session.set_backdrops(Vec::new());
-            self.popover_open=false;
+            self.popover_open = false;
+            return;
+        }
+        self.admit_command_palette(&ctx, session, input);
+        if self.command_palette.is_some() {
+            self.show_command_palette(&ctx, session, input);
+            return;
+        }
+        // A dedicated read-only page suppresses ordinary painting/pen commands before they run.
+        if let Some(atelier) = self.scientific_atelier.as_mut() {
+            self.canvas_rect = Rect::NOTHING;
+            input.covered = true;
+            input.hover_shown = false;
+            if atelier.show(&ctx, session) {
+                self.scientific_atelier = None;
+            }
+            session.set_backdrops(Vec::new());
+            self.popover_open = false;
             return;
         }
         // how big each part of the interface shows, as the plugins on say, before any of it draws
@@ -724,7 +812,7 @@ impl Interface {
         crate::panel::fit_part_scales(&ctx);
         // and which notices show, and which panels float
         self.overlays.follow_plugins(&self.prefs.plugins);
-        self.floating.follow(&self.prefs.plugins);
+        self.floating.follow_workspace(&self.prefs.plugins, self.workspaces.selected().native());
         self.floating.place(&ctx);
         crate::panel::set_panels_fold(&ctx, self.floating.layout.look().fold);
         crate::panel::set_panels_solid(&ctx, self.floating.layout.look().on);
@@ -820,6 +908,11 @@ impl Interface {
         }
         self.follow_brush(session, info.tool);
         self.shortcuts(&ctx, session, &info);
+        self.admit_command_palette(&ctx, session, input);
+        if self.command_palette.is_some() {
+            self.show_command_palette(&ctx, session, input);
+            return;
+        }
         self.overlays.cursor_style = self.prefs.cursor_style;
         input.hover_shown = false;
         input.covered = !self.canvas_shown() || self.text.editing();
@@ -1007,6 +1100,13 @@ impl Interface {
             ),
             None => crate::chrome::top_bar(ui, &mut self.look, info.tool, colour, self.colours.hsv[2], &lit),
         };
+        if let Some(access) = bar.access {
+            let act = match access {
+                crate::studio_skin::Access::Commands => Act::OpenCommands,
+                crate::studio_skin::Access::Workspaces => Act::Workspaces,
+            };
+            self.run_action(&ctx, session, Some(act));
+        }
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
         self.gallery_button = bar.rect(BarButton::Gallery);
@@ -1063,7 +1163,7 @@ impl Interface {
         let (mut backdrops, mut windows) = (Vec::new(), Vec::new());
         if moved.halves.is_some() {
             backdrops.extend(halves_glass);
-        } else {
+        } else if crate::studio_skin::current(&ctx).is_none() {
             let top_bar = ctx.content_rect().with_max_y(ctx.content_rect().top() + crate::panel::bar_shown(&ctx));
             crate::chrome::frost(&mut backdrops, top_bar, 0.0, ctx.pixels_per_point());
         }
@@ -1192,7 +1292,15 @@ impl Interface {
             let hidden = !self.floating.layout.hidden_pieces().is_empty();
             let belt = self.floating.layout.belt_shown().is_some();
             let collapse = self.floating.layout.look().collapse.then(|| self.any_collapsed());
-            match crate::edit_layout::handles(&ctx, &self.bars, hidden, &self.named_layouts, belt, collapse) {
+            match crate::edit_layout::handles(
+                &ctx,
+                &self.bars,
+                hidden,
+                &self.named_layouts,
+                !self.workspaces.selected().native(),
+                belt,
+                collapse,
+            ) {
                 Some(crate::edit_layout::Done::CollapseAll(collapsed)) => self.collapse_all(collapsed),
                 Some(crate::edit_layout::Done::ShowHidden) => {
                     self.floating.layout.show_hidden();
@@ -1200,7 +1308,7 @@ impl Interface {
                 }
                 Some(crate::edit_layout::Done::Choose(name)) => {
                     if self.named_layouts.choose(name, Arc::clone(&self.bars), Arc::clone(&self.floating.layout)) {
-                        self.prefs.bar_layout = Some(self.bars.kept());
+                        self.keep_bars();
                         self.keep_named();
                         self.keep_floating();
                     }
@@ -1225,14 +1333,12 @@ impl Interface {
                     }
                 }
                 Some(crate::edit_layout::Done::Kept) => {
-                    self.prefs.bar_layout = Some(self.bars.kept());
-                    self.prefs.keep();
+                    self.keep_bars();
                 }
                 Some(crate::edit_layout::Done::Ended) => {
                     self.editing_layout = false;
                     self.bars.set_editing(false);
-                    self.prefs.bar_layout = Some(self.bars.kept());
-                    self.prefs.keep();
+                    self.keep_bars();
                 }
                 None => {}
             }
@@ -3461,7 +3567,7 @@ impl Interface {
     /// goes back to the brush's.
     fn end_background_pick(&mut self, session: &CanvasSession) {
         self.background_munsell.reset();
-            self.background_reference_lab = Default::default();
+        self.background_reference_lab = Default::default();
         if let Some(rgb) = self.background_pick.take().and_then(BackgroundPick::kept) {
             let [r, g, b] = of_hex(rgb);
             session.set_background_color(r, g, b, true);
@@ -3792,8 +3898,27 @@ impl Interface {
         button: Rect,
         backdrops: &mut Vec<f32>,
     ) -> Rect {
+        let showing = self.action_showing(session);
+        let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
+        // a live slider held: what it sets shows as it goes, and is kept as it is let go
+        if let Some(keep) = self.actions_panel.hold_slider(ctx, &self.prefs, Some(session)) {
+            self.prefs.apply(session);
+            if keep {
+                self.prefs.keep();
+            }
+        }
+        let picks = (&*self.colours.palettes, self.colours.harmony, procraft_core::colours_in_p3(session.profile()));
+        if self.actions_panel.colour_wheel(ctx, &mut self.look, &mut self.prefs, picks) {
+            self.prefs.apply(session);
+            self.prefs.keep();
+        }
+        self.run_action(ctx, session, act);
+        shown
+    }
+
+    fn action_showing(&self, session: &CanvasSession) -> crate::actions::Showing {
         let assist = session.animation_settings();
-        let showing = crate::actions::Showing {
+        crate::actions::Showing {
             can_paste: self.can_paste(),
             animation: assist.as_ref().is_some_and(|a| !a.pages),
             pages: assist.as_ref().is_some_and(|a| a.pages),
@@ -3813,22 +3938,12 @@ impl Interface {
             plugin_controls: self.prefs.plugins.controls_in(procraft_core::PluginPlace::Canvas),
             plugin_actions: self.prefs.plugins.actions_in(procraft_core::PluginPlace::Canvas),
             edit_layout: self.floating.layout.look().edit,
-        };
-        let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
-        // a live slider held: what it sets shows as it goes, and is kept as it is let go
-        if let Some(keep) = self.actions_panel.hold_slider(ctx, &self.prefs, Some(session)) {
-            self.prefs.apply(session);
-            if keep {
-                self.prefs.keep();
-            }
         }
-        // a plugin's colour on the wheel, shown on the interface as it is dragged
-        let picks = (&*self.colours.palettes, self.colours.harmony, procraft_core::colours_in_p3(session.profile()));
-        if self.actions_panel.colour_wheel(ctx, &mut self.look, &mut self.prefs, picks) {
-            self.prefs.apply(session);
-            self.prefs.keep();
-        }
+    }
+
+    fn run_action(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, act: Option<Act>) {
         match act {
+            Some(Act::OpenCommands) => self.request_command_palette(),
             Some(Act::ImportPlugin) => {
                 if let Some(path) = crate::files::pick_plugin() {
                     self.offer_plugin_file(&path);
@@ -3844,7 +3959,16 @@ impl Interface {
                 session.set_touch_settings(self.prefs.touch_settings(&self.gestures));
                 self.prefs.keep();
             }
-            Some(Act::SideBar) => self.side_bar_shown = !self.side_bar_shown,
+            Some(Act::SideBar) => {
+                self.side_bar_shown = !self.side_bar_shown;
+                if self.workspaces.selected().native() {
+                    self.keep_workspace();
+                }
+            }
+            Some(Act::Workspaces) => {
+                self.open = None;
+                self.workspace_requested = true;
+            }
             Some(Act::EditLayout) => {
                 self.open = None;
                 self.editing_layout = true;
@@ -3935,14 +4059,14 @@ impl Interface {
                 self.crop.begin(session);
             }
             Some(Act::Study(mode)) => {
-                if session.set_view_study(mode) && mode==procraft_core::ViewStudy::Off {
+                if session.set_view_study(mode) && mode == procraft_core::ViewStudy::Off {
                     session.set_grey_view(false);
                 }
             }
             Some(Act::StudyGrey) => session.set_grey_view(true),
             Some(Act::ScientificAtelier) => {
-                self.open=None;
-                self.scientific_atelier=Some(Default::default());
+                self.open = None;
+                self.scientific_atelier = Some(Default::default());
             }
             Some(Act::CanvasInfo) => {
                 self.open = None;
@@ -3971,7 +4095,6 @@ impl Interface {
             )
             | None => {}
         }
-        shown
     }
 
     /// What was done to `piece`'s window strips this frame: closed, folded, moved or sized from the
@@ -4068,8 +4191,7 @@ impl Interface {
     /// Collapse All (`collapsed`) or Open All: every bar and window against a side, kept.
     fn collapse_all(&mut self, collapsed: bool) {
         if self.bars.set_all_collapsed(collapsed) {
-            self.prefs.bar_layout = Some(self.bars.kept());
-            self.prefs.keep();
+            self.keep_bars();
         }
         if self.floating.layout.set_all_collapsed(collapsed) {
             self.keep_floating();
@@ -4116,8 +4238,7 @@ impl Interface {
             }
         }
         if bars_changed {
-            self.prefs.bar_layout = Some(self.bars.kept());
-            self.prefs.keep();
+            self.keep_bars();
         }
         let layout = Arc::clone(&self.floating.layout);
         let mut windows_changed = false;
@@ -4313,6 +4434,65 @@ impl Interface {
         });
     }
 
+    fn workspace_snapshot(&self) -> crate::workspace::Snapshot {
+        crate::workspace::Snapshot::capture(&self.bars, &self.floating.layout, self.side_bar_shown)
+    }
+    fn keep_workspace(&mut self) {
+        let snapshot = self.workspace_snapshot();
+        if let Err(e) = self.workspaces.persist(&snapshot) {
+            self.workspaces.error = Some(e);
+        }
+    }
+    fn keep_bars(&mut self) {
+        if self.workspaces.selected().native() {
+            self.keep_workspace();
+        } else {
+            self.prefs.bar_layout = Some(self.bars.kept());
+            self.prefs.keep();
+        }
+    }
+    fn install_workspace(&mut self, native: Option<crate::workspace::Snapshot>) {
+        // Only existing presentation owners are rebuilt. Legacy stored
+        // positions, names and old floating fallback are never overwritten.
+        if let Some(s) = native {
+            self.floating = crate::floating_panels::Floating::kept(Some(&s.panels), [None, None]);
+            self.bars = crate::edit_layout::kept_bars(Some(&s.bars));
+            self.side_bar_shown = s.sidebar;
+            self.colours.set_workspace_float((None, false));
+        } else {
+            let prior = self.legacy_workspace.take();
+            let panels = prior.as_ref().map(|s| s.panels.as_str()).or(self.prefs.panel_layout.as_deref());
+            let bars = prior.as_ref().map(|s| s.bars.as_str()).or(self.prefs.bar_layout.as_deref());
+            self.floating = crate::floating_panels::Floating::kept(panels, self.prefs.floating);
+            self.bars = crate::edit_layout::kept_bars(bars);
+            self.side_bar_shown = prior.map_or(true, |s| s.sidebar);
+            self.colours.set_workspace_float(self.legacy_colour_float.take().unwrap_or((None, false)));
+        }
+        self.floating.follow_workspace(&self.prefs.plugins, self.workspaces.selected().native());
+        self.colours.layout = self.floating.layout.look().on.then(|| Arc::clone(&self.floating.layout));
+        self.editing_layout = false;
+        self.bar_slides = [0.; 4];
+        self.open = None;
+    }
+    fn workspace_action(&mut self, cmd: crate::workspace::Command) {
+        let before = self.workspaces.selected();
+        let current = self.workspace_snapshot();
+        match self.workspaces.execute(cmd, &current) {
+            Ok(applied) => {
+                if !before.native() && applied.selected.native() {
+                    self.legacy_workspace = Some(current.clone());
+                    self.legacy_colour_float = Some(self.colours.workspace_float());
+                }
+                if before != applied.selected || applied.snapshot.as_ref().is_some_and(|s| s != &current) {
+                    self.install_workspace(applied.snapshot);
+                }
+                self.workspaces.open = false;
+                self.workspaces.error = None;
+            }
+            Err(e) => self.workspaces.error = Some(e),
+        }
+    }
+
     /// The named layouts kept with the preferences, as they are now.
     fn keep_named(&mut self) {
         self.prefs.named_layouts = Some(self.named_layouts.kept());
@@ -4322,6 +4502,10 @@ impl Interface {
     /// The floating panels' windows kept with the preferences, as they are now.
     fn keep_floating(&mut self) {
         self.floating.changed = false;
+        if self.workspaces.selected().native() {
+            self.keep_workspace();
+            return;
+        }
         let kept = self.floating.layout.kept();
         if self.prefs.panel_layout.as_deref() != Some(kept.as_str()) {
             self.prefs.panel_layout = Some(kept);
@@ -4356,12 +4540,15 @@ impl Interface {
 
     /// A hex keypad, or text being edited, takes the keys (a text field's are egui's own).
     fn keys_taken(&self) -> bool {
-        self.scientific_atelier.is_some() || self.text.editing()
-            || ((self.open == Some(Popover::Colour)
-                || self.colours.floating_controls_visible())
+        self.command_palette.is_some()
+            || self.scientific_atelier.is_some()
+            || self.workspaces.open
+            || self.text.editing()
+            || ((self.open == Some(Popover::Colour) || self.colours.floating_controls_visible())
                 && self.colours.takes_keys())
-            || (self.background_pick.is_some() && (self.colours.takes_background_keys()
-                || self.colours.mode == crate::colours::Mode::Harmony && self.background_reference_lab.open))
+            || (self.background_pick.is_some()
+                && (self.colours.takes_background_keys()
+                    || self.colours.mode == crate::colours::Mode::Harmony && self.background_reference_lab.open))
             || self.animation.takes_keys()
             || self.actions_panel.takes_keys()
             || self.adjustments.takes_keys()
@@ -4378,6 +4565,8 @@ impl Interface {
             || self.gesture_controls.open
             || self.canvas_info.is_some()
             || self.scientific_atelier.is_some()
+            || self.workspaces.open
+            || self.command_palette.is_some()
             || self.actions_panel.store.window_open()
             || self.settings)
     }
@@ -4463,6 +4652,9 @@ impl Interface {
             if did {
                 ctx.input_mut(|i| i.consume_key(modifiers, key));
             }
+            if self.commands_requested {
+                break;
+            }
         }
     }
 
@@ -4479,6 +4671,10 @@ impl Interface {
     /// Does what `press` does (as a plugin rebinding keys took it): the desktop's own, else the
     /// core's shortcut on it. True if it did something.
     fn press(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, press: &KeyCombo) -> bool {
+        if press.command && press.shift && !press.alt && press.key == "p" {
+            self.request_command_palette();
+            return true;
+        }
         if press.command {
             // (an editor open is done or cancelled before another artwork)
             if self.editor_open() && matches!(press.key.as_str(), "n" | "o") {
@@ -4943,6 +5139,8 @@ mod fit_walk;
 mod palette_tests;
 #[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod studio_capture;
 
 #[cfg(test)]
 mod tests {
@@ -6184,6 +6382,280 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn native_quiet_shell_visible_commands_workspace_and_legacy_recovery() {
+        use crate::workspace::{Preset, Selection};
+        let mut w = Window::open_canvas(vec2(1360., 830.), (400, 300), crate::prefs::Prefs::default())
+            .expect("native shell qualification requires real headless GPU");
+        w.stroke();
+        assert!(w.painted() > 0);
+        let original = w.session.copy_canvas().expect("settled artwork");
+        let brush = w.session.current_brush();
+        let profile = w.session.profile();
+        let color = w.session.color();
+        let edits = w.session.edits();
+        assert!(crate::studio_skin::current(&w.ctx).is_none());
+        let choose = |w: &mut Window, selected: Selection| {
+            assert!(w.ui.workspaces.open);
+            let at = w.ui.workspaces.preset_rects.iter().find(|(key, _)| *key == selected).unwrap().1.center();
+            w.click(at);
+            for _ in 0..4 {
+                w.frame();
+            }
+            assert_eq!(w.ui.workspaces.selected(), selected);
+            assert!(!w.ui.workspaces.open);
+        };
+        w.ui.workspace_requested = true;
+        w.frame();
+        w.frame();
+        choose(&mut w, Selection::Builtin(Preset::Studio));
+        let skin = crate::studio_skin::current(&w.ctx).expect("active actual workspace skin");
+        fn has_bar(shape: &egui::Shape, color: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == color && r.rect.width() > 1000.0 && r.rect.height() <= 60.0,
+                egui::Shape::Vec(v) => v.iter().any(|s| has_bar(s, color)),
+                _ => false,
+            }
+        }
+        assert!(w.shapes.iter().any(|s| has_bar(&s.shape, skin.bar)), "actual standard bar rendered neutral opaque");
+        let [commands, desk] = crate::studio_skin::last_access(&w.ctx).expect("actual visible header access");
+        assert!(!commands.intersects(desk));
+        w.click(commands.center());
+        for _ in 0..4 {
+            w.frame();
+        }
+        assert!(w.ui.command_palette.is_some(), "header routed existing real command palette");
+        w.key(egui::Key::Escape, false, false);
+        for _ in 0..4 {
+            w.frame();
+        }
+        assert!(w.ui.command_palette.is_none());
+        let [_, desk] = crate::studio_skin::last_access(&w.ctx).unwrap();
+        w.click(desk.center());
+        for _ in 0..4 {
+            w.frame();
+        }
+        choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
+        assert!(!w.ui.side_bar_shown);
+        assert!(crate::studio_skin::current(&w.ctx).is_some());
+        let [_, desk] = crate::studio_skin::last_access(&w.ctx).expect("focus recovery remains visible");
+        w.click(desk.center());
+        for _ in 0..4 {
+            w.frame();
+        }
+        choose(&mut w, Selection::Legacy);
+        assert!(crate::studio_skin::current(&w.ctx).is_none());
+        assert!(crate::studio_skin::last_access(&w.ctx).is_none());
+        assert_eq!(w.session.current_brush(), brush);
+        assert_eq!(w.session.profile(), profile);
+        assert_eq!(w.session.color(), color);
+        assert_eq!(w.session.edits(), edits);
+        assert_eq!(w.session.copy_canvas().expect("same settled artwork"), original);
+    }
+
+    #[test]
+    fn native_workspace_actual_ui_switch_preserves_legacy_paint_and_reachable_commands() {
+        use crate::workspace::{Preset, Selection};
+        let mut w = Window::open_canvas(vec2(1440., 900.), (400, 300), crate::prefs::Prefs::default())
+            .expect("native workspace qualification requires an actual headless GPU");
+        let legacy = w.ui.workspace_snapshot();
+        let prior = (
+            w.ui.prefs.panel_layout.clone(),
+            w.ui.prefs.bar_layout.clone(),
+            w.ui.prefs.named_layouts.clone(),
+            w.ui.prefs.floating,
+        );
+        let paint = w.session.color();
+        let layers = w.session.layers();
+        let bg = w.session.background();
+        let revision = w.session.info().revision;
+        let choose = |w: &mut Window, selected: Selection| {
+            w.ui.workspace_requested = true;
+            w.frame();
+            w.frame();
+            assert!(w.ui.workspaces.open);
+            let at = w.ui.workspaces.preset_rects.iter().find(|(k, _)| *k == selected).unwrap().1.center();
+            w.click(at);
+            w.frame();
+            w.frame();
+            assert_eq!(w.ui.workspaces.selected(), selected);
+            assert!(!w.ui.workspaces.open);
+        };
+        choose(&mut w, Selection::Builtin(Preset::Studio));
+        let layout = &w.ui.floating.layout;
+        assert!(layout.look().edit && layout.may_float(procraft_core::LayoutPiece::Layers));
+        assert!(layout.shown(procraft_core::LayoutPiece::Layers).is_some());
+        assert!(layout.canvas_insets().right > 0.);
+        assert!(w.ui.side_bar_shown);
+        choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
+        assert!(!w.ui.side_bar_shown);
+        assert_eq!(w.ui.floating.layout.canvas_insets(), procraft_core::LayoutInsets::default());
+        assert!(w.ui.canvas_shown());
+        choose(&mut w, Selection::Legacy);
+        assert_eq!(w.ui.workspace_snapshot(), legacy);
+        assert_eq!(
+            (
+                w.ui.prefs.panel_layout.clone(),
+                w.ui.prefs.bar_layout.clone(),
+                w.ui.prefs.named_layouts.clone(),
+                w.ui.prefs.floating
+            ),
+            prior
+        );
+        assert_eq!(w.session.color(), paint);
+        assert_eq!(w.session.layers(), layers);
+        assert_eq!(w.session.background(), bg);
+        assert_eq!(w.session.info().revision, revision);
+        untouched(&w, "workspace selection");
+    }
+
+    #[test]
+    fn native_workspace_commands_visible_focus_search_roundtrip_no_artwork_mutation() {
+        use crate::workspace::{Preset, Selection};
+        let mut w = Window::open_canvas(vec2(1440., 900.), (400, 300), crate::prefs::Prefs::default())
+            .expect("workspace discoverability requires real native headless session");
+        w.stroke();
+        assert!(w.painted() > 0);
+        assert!(w.steps().0);
+        let original = w.session.copy_canvas().expect("settled actual painted source");
+        let brush = w.session.current_brush();
+        let profile = w.session.profile();
+        let color = w.session.color();
+        let layers = w.session.layers();
+        let background = w.session.background();
+        let edits = w.session.edits();
+        let info = w.session.info();
+        let painted = w.painted();
+        let legacy = w.ui.workspace_snapshot();
+        let prefs = (
+            w.ui.prefs.panel_layout.clone(),
+            w.ui.prefs.bar_layout.clone(),
+            w.ui.prefs.named_layouts.clone(),
+            w.ui.prefs.floating,
+        );
+
+        fn settle(w: &mut Window) {
+            // Existing native panel transitions run on the real monotonic
+            // clock; waiting is not a fabricated UI state.
+            for _ in 0..5 {
+                w.frame();
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            w.frame();
+        }
+        fn actions(w: &mut Window) {
+            let (_, gap) = pc::bar_gaps(w.size.x);
+            let button =
+                pos2(pc::BAR_MARGIN + pc::GALLERY_WIDTH + gap + pc::BAR_BUTTON_WIDTH / 2., pc::BAR_HEIGHT / 2.);
+            w.click(button);
+            settle(w);
+            assert_eq!(w.ui.open, Some(Popover::Actions), "actual visible top-bar Actions route");
+        }
+        fn text(w: &mut Window, label: &str) {
+            settle(w);
+            let at = w.text_at(tr(label)).unwrap_or_else(|| panic!("visible native control missing: {label}"));
+            w.click(at);
+            settle(w);
+        }
+        fn workspace_menu(w: &mut Window) {
+            actions(w);
+            if w.text_at(tr("Workspaces")).is_none() {
+                text(w, "Canvas");
+            }
+            text(w, "Workspaces");
+            assert!(w.ui.workspaces.open, "actual Canvas Workspace row");
+        }
+        fn choose(w: &mut Window, p: Selection) {
+            // Native visible labels, not a private geometry setter.
+            let label = match p {
+                Selection::Legacy => "Legacy interface",
+                Selection::Builtin(Preset::Studio) => "Professional Desktop Studio",
+                Selection::Builtin(Preset::CanvasFocus) => "Minimal Canvas-first",
+                _ => panic!("unexpected fixture workspace"),
+            };
+            assert!(w.ui.workspaces.open);
+            text(w, label);
+            assert_eq!(w.ui.workspaces.selected(), p);
+            assert!(!w.ui.workspaces.open);
+        }
+        fn visible_commands(w: &mut Window) {
+            actions(w);
+            text(w, "Commands");
+            assert!(w.ui.command_palette.is_some(), "visible Commands header reachable");
+        }
+        fn keyboard_commands(w: &mut Window) {
+            w.ctrl_key(Key::P, true);
+            settle(w);
+            assert!(w.ui.command_palette.is_some(), "native Ctrl/Command+Shift+P route");
+        }
+        fn search(w: &mut Window, query: &str) {
+            assert!(w.ui.command_palette.is_some());
+            w.events.push(Event::Text(query.to_owned()));
+            w.frame();
+            w.key(Key::Enter, false, false);
+            settle(w);
+            assert!(w.ui.command_palette.is_none(), "Enter must dispatch real query {query}");
+        }
+        workspace_menu(&mut w);
+        choose(&mut w, Selection::Builtin(Preset::Studio));
+        assert!(w.ui.floating.layout.shown(procraft_core::LayoutPiece::Layers).is_some());
+        assert!(w.ui.floating.layout.canvas_insets().right > 0.);
+        workspace_menu(&mut w);
+        choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
+        assert!(!w.ui.side_bar_shown);
+        assert_eq!(w.ui.floating.layout.canvas_insets(), procraft_core::LayoutInsets::default());
+
+        visible_commands(&mut w);
+        search(&mut w, "workspace layouts");
+        assert!(
+            w.ui.workspaces.open && !w.ui.editing_layout,
+            "the query is Workspace chooser, never legacy Edit Layout"
+        );
+        choose(&mut w, Selection::Builtin(Preset::Studio));
+
+        keyboard_commands(&mut w);
+        search(&mut w, "workspace layouts");
+        assert!(w.ui.workspaces.open && !w.ui.editing_layout);
+        choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
+        keyboard_commands(&mut w);
+        search(&mut w, "color solid");
+        assert_eq!(w.ui.open, Some(Popover::Colour));
+        assert!(
+            w.ui.colours.mode == crate::colours::Mode::Munsell,
+            "actual native Munsell/Color Solid owner, not a search result only"
+        );
+        // The user can close that ordinary panel and recover both desks.
+        w.key(Key::Escape, false, false);
+        settle(&mut w);
+        assert!(w.ui.open.is_none());
+        visible_commands(&mut w);
+        search(&mut w, "workspace layouts");
+        choose(&mut w, Selection::Legacy);
+        assert_eq!(w.ui.workspace_snapshot(), legacy);
+        assert_eq!(
+            (
+                w.ui.prefs.panel_layout.clone(),
+                w.ui.prefs.bar_layout.clone(),
+                w.ui.prefs.named_layouts.clone(),
+                w.ui.prefs.floating
+            ),
+            prefs
+        );
+        assert_eq!(w.session.current_brush(), brush);
+        assert_eq!(w.session.profile(), profile);
+        assert_eq!(w.session.color(), color);
+        assert_eq!(w.session.layers(), layers);
+        assert_eq!(w.session.background(), background);
+        let after = w.session.info();
+        assert_eq!(
+            (w.session.edits(), after.revision, after.can_undo, after.can_redo, after.tool, after.size, after.opacity),
+            (edits, info.revision, info.can_undo, info.can_redo, info.tool, info.size, info.opacity)
+        );
+        assert_eq!(w.painted(), painted);
+        assert_eq!(w.session.copy_canvas().expect("same settled artwork"), original);
+        assert!(w.ui.actions.is_empty(), "no file or artwork command escaped modal ownership");
+    }
+
     /// Nothing reached the canvas: no stroke to undo, nothing painted.
     fn untouched(w: &Window, what: &str) {
         assert!(!w.steps().0, "{what}: a stroke to undo");
@@ -6667,6 +7139,47 @@ mod tests {
         w.session.stop_autosave();
         let _ = std::fs::remove_file(&blocked);
         assert!(told, "never told");
+    }
+
+    #[test]
+    fn native_command_palette_opens_search_dispatches_and_blocks_artwork() {
+        let Some(mut w) = Window::open(vec2(1200., 800.), false) else { return };
+        w.stroke();
+        let edits = w.session.edits();
+        w.ctrl_key(Key::P, true);
+        assert!(w.ui.command_palette.is_some());
+        assert!(w.ui.canvas_rect == Rect::NOTHING && w.input.covered);
+        w.ctrl_key(Key::Z, false);
+        w.ctrl_key(Key::N, false);
+        assert_eq!(w.session.edits(), edits);
+        assert!(w.ui.actions.is_empty());
+        w.events.push(Event::Text("Munsell atlas".into()));
+        w.frame();
+        w.key(Key::Enter, false, false);
+        assert!(w.ui.command_palette.is_none());
+        assert_eq!(w.ui.open, Some(Popover::Colour));
+        assert!(w.ui.colours.mode == crate::colours::Mode::Munsell);
+        assert_eq!(w.session.edits(), edits);
+        // Close the color panel, then verify Escape closes the palette without
+        // dispatching its first search result or undoing the scene.
+        w.ui.open = None;
+        w.frame();
+        w.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        w.frame();
+        w.ctrl_key(Key::P, true);
+        assert!(w.ui.command_palette.is_some());
+        w.key(Key::Escape, false, false);
+        assert!(w.ui.command_palette.is_none());
+        assert_eq!(w.session.edits(), edits);
+        // A real page is an existing exclusive mode: do not steal its input.
+        w.ui.settings = true;
+        w.frame();
+        w.ctrl_key(Key::P, true);
+        assert!(w.ui.command_palette.is_none());
     }
 
     /// The Brush Studio, the settings and the other pages over the canvas leave the artwork alone

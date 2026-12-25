@@ -158,6 +158,7 @@ mod modes_open_tests;
 pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
+pub mod oil_studio;
 #[cfg(test)]
 mod open_cost_tests;
 mod open_marks;

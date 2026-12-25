@@ -90,6 +90,7 @@ const TAB_IN_S: f32 = 0.2;
 /// [`Act::Prefs`] tells it a setting changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
+    OpenCommands,
     TipAttachment,
     InsertFile,
     InsertPhoto,
@@ -128,6 +129,7 @@ pub enum Act {
     PluginPlaced(u8),
     /// Edit Layout, while a plugin lets the bars move: their handles show.
     EditLayout,
+    Workspaces,
     GestureControls,
     CanvasInfo,
     Study(procraft_core::ViewStudy),
@@ -235,11 +237,15 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
             ],
         ],
         1 => vec![
+            vec![Button(tr("Workspaces"), None, Some(Act::Workspaces))],
             vec![Switch(tr("Reference"), showing.reference, Some(Act::Reference))],
             vec![
                 Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
-                Button("View study", Some(if showing.study_grey {"Gray (legacy)"} else {showing.study.label()}),
-                    Some(Act::Page(Page::ViewStudy))),
+                Button(
+                    "View study",
+                    Some(if showing.study_grey { "Gray (legacy)" } else { showing.study.label() }),
+                    Some(Act::Page(Page::ViewStudy)),
+                ),
             ],
         ],
         2 => vec![
@@ -450,6 +456,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             ],
         ],
         1 => vec![
+            vec![Button(tr("Workspaces"), None, Some(Act::Workspaces))],
             vec![Button(tr("Crop & Resize"), None, Some(Act::Crop))],
             vec![
                 Switch(tr("Animation Assist"), showing.animation, Some(Act::AnimationAssist)),
@@ -465,8 +472,11 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             ],
             vec![
                 Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
-                Button("View study", Some(if showing.study_grey {"Gray (legacy)"} else {showing.study.label()}),
-                    Some(Act::Page(Page::ViewStudy))),
+                Button(
+                    "View study",
+                    Some(if showing.study_grey { "Gray (legacy)" } else { showing.study.label() }),
+                    Some(Act::Page(Page::ViewStudy)),
+                ),
             ],
         ]
         .into_iter()
@@ -573,6 +583,85 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             ],
         ],
     }
+}
+
+/// Searchable standard rows use the same current availability as the menu.
+pub(crate) fn command_rows(showing: &Showing, prefs: &Prefs) -> Vec<(String, String, Act)> {
+    let mut out = Vec::new();
+    let allowed = |a: Act| {
+        matches!(
+            a,
+            Act::InsertFile
+                | Act::InsertPhoto
+                | Act::InsertPrivateFile
+                | Act::InsertPrivatePhoto
+                | Act::PastePrivate
+                | Act::ModelFlat
+                | Act::PaintThrough
+                | Act::LightingStudio
+                | Act::AddText
+                | Act::Flip { .. }
+                | Act::Share(_)
+                | Act::AnimatedExport(_)
+                | Act::ModelAnimated(_)
+                | Act::AdvancedSettings
+                | Act::Shortcuts
+                | Act::EditLayout
+                | Act::Workspaces
+                | Act::GestureControls
+                | Act::CanvasInfo
+                | Act::AnimationAssist
+                | Act::PageAssist
+                | Act::TimeLapseReplay
+                | Act::TimeLapseRecording
+                | Act::ExportTimeLapse
+                | Act::Reference
+                | Act::DrawingGuide
+                | Act::EditGuide
+                | Act::Crop
+                | Act::Cut
+                | Act::Copy
+                | Act::CopyCanvas
+                | Act::Paste
+                | Act::SideBar
+                | Act::Page(_)
+        )
+    };
+    for tab in 0..=5 {
+        let tabname = match tab {
+            0 => "Add",
+            1 => "Canvas",
+            2 => "Export",
+            3 if showing.model => "Model",
+            3 => "Time-lapse",
+            4 => "Preferences",
+            _ => "Help",
+        };
+        for group in groups(tab, showing, prefs) {
+            let mut heading = tabname.to_owned();
+            let mut add = |name: &str, act: Option<Act>, category: &str| {
+                if let Some(a) = act.filter(|a| allowed(*a)) {
+                    let name = if a == Act::Workspaces { "Workspace layouts" } else { name };
+                    out.push((category.to_owned(), name.to_owned(), a));
+                }
+            };
+            for row in group {
+                match row {
+                    Row::Heading(label) => heading = format!("{tabname} · {label}"),
+                    Row::Button(name, _, act) => add(name, act, &heading),
+                    Row::Private(name, other, a, b) => {
+                        add(name, a, &heading);
+                        add(other, b, &heading);
+                    }
+                    Row::Switch(name, on, act) => {
+                        add(&format!("{} {name}", if on { "Disable" } else { "Enable" }), act, &heading)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// How tall the Plugins tab's list is (to its end, past what shows): Restricted mode, the store's
@@ -1390,9 +1479,27 @@ impl Actions {
                 };
                 // the page it leaves, only seen
                 if let Some((from, dx)) = leaving {
-                    let _ = self.page_view(ui, look, from, body.translate(vec2(dx, 0.0)), &groups, prefs, showing, rows_alpha);
+                    let _ = self.page_view(
+                        ui,
+                        look,
+                        from,
+                        body.translate(vec2(dx, 0.0)),
+                        &groups,
+                        prefs,
+                        showing,
+                        rows_alpha,
+                    );
                 }
-                tapped = self.page_view(ui, look, page, body.translate(vec2(shift, 0.0)), &groups, prefs, showing, rows_alpha);
+                tapped = self.page_view(
+                    ui,
+                    look,
+                    page,
+                    body.translate(vec2(shift, 0.0)),
+                    &groups,
+                    prefs,
+                    showing,
+                    rows_alpha,
+                );
                 if leaving.is_some() || shift != 0.0 {
                     tapped = None;
                 }
@@ -1557,6 +1664,16 @@ impl Actions {
             || self.store.window_open()
     }
 
+    /// Open the actual owner subpage from native command search.
+    pub(crate) fn command_page(&mut self, page: Page) {
+        self.closed();
+        let tab = if page == Page::ViewStudy { 1 } else { 4 };
+        self.tab = Some(tab);
+        self.shown_tab = Some(tab);
+        self.page = page;
+        self.last_page = page;
+    }
+
     /// Tests: the tab `tab` shown at once, on its first page.
     #[cfg(test)]
     pub(crate) fn show_tab(&mut self, tab: usize) {
@@ -1619,6 +1736,21 @@ impl Actions {
             let ink = argb(pc::ACCENT).gamma_multiply(alpha);
             text(ui.painter(), at, Align2::RIGHT_CENTER, tr("Import"), 17.0, Weight::Regular, ink);
             import = ui.interact(button, ui.scope_id().with("import plugin"), Sense::click()).clicked();
+        }
+        // One visible command entry on every ordinary Actions tab; Import retains its own slot.
+        let right = body.right() - 12. - if plugins { 84. } else { 0. };
+        let command = Rect::from_min_size(pos2(right - 108., body.top() + 22.), vec2(108., 34.));
+        text(
+            ui.painter(),
+            pos2(command.right() - 4., command.center().y),
+            Align2::RIGHT_CENTER,
+            tr("Commands"),
+            17.,
+            Weight::Regular,
+            argb(pc::ACCENT).gamma_multiply(alpha),
+        );
+        if ui.interact(command, ui.scope_id().with("native command palette entry"), Sense::click()).clicked() {
+            return Some(Tapped::Act(Act::OpenCommands));
         }
         // the tabs share the row evenly; a tab lights up as soon as it is touched
         let tabs_top = body.top() + 22.0 + 34.0;
@@ -2115,10 +2247,13 @@ impl Actions {
     /// Advanced cursor settings: when the brush cursor shows, and how it is drawn.
     fn study_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, showing: &Showing) -> Option<Tapped> {
         use procraft_core::ViewStudy;
-        if self.page_header(ui, look, body, "View study") { return None; }
-        let list = Rect::from_min_max(pos2(body.left()+12.,body.top()+64.),pos2(body.right()-12.,body.bottom()-8.));
-        let mut asked=None;
-        let pair=self.study_pair.get_or_insert_with(||["A84636".to_owned(),"506F3E".to_owned()]);
+        if self.page_header(ui, look, body, "View study") {
+            return None;
+        }
+        let list =
+            Rect::from_min_max(pos2(body.left() + 12., body.top() + 64.), pos2(body.right() - 12., body.bottom() - 8.));
+        let mut asked = None;
+        let pair = self.study_pair.get_or_insert_with(|| ["A84636".to_owned(), "506F3E".to_owned()]);
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical().id_salt("color-study-scroll").max_height(list.height().max(0.)).show(ui,|ui|{
@@ -3374,27 +3509,44 @@ pub(crate) fn radio(ui: &Ui, look: &mut Look, at: Pos2, chosen: bool) {
 /// Choices as rows of a rounded group in `rect`, the chosen one a full blue row. Returns the one
 /// tapped.
 fn choice_group(ui: &Ui, rect: Rect, labels: &[&str], chosen: usize, g: usize) -> Option<usize> {
-    ui.painter().rect_filled(rect, 18, argb(ACTIONS_GROUP));
+    let sk = crate::studio_skin::current(ui.ctx());
+    let round = if sk.is_some() { crate::studio_skin::GROUP_CORNER } else { 18 };
+    ui.painter().rect_filled(rect, round, sk.map_or_else(|| argb(ACTIONS_GROUP), |s| s.group));
     let mut tapped = None;
     let mut y = rect.top();
     for (i, label) in labels.iter().enumerate() {
         if i > 0 && i != chosen && i - 1 != chosen {
             let line = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 1.0));
-            ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
+            ui.painter().rect_filled(
+                line,
+                0,
+                sk.map_or_else(|| argb(ACTIONS_SEPARATOR), |s| s.line.gamma_multiply(0.55)),
+            );
             y += 1.0;
         }
         let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), CHOICE_HEIGHT));
         if i == chosen {
-            let corner = |at: bool| if at { 18 } else { 0 };
+            let corner = |at: bool| if at { round } else { 0 };
             let corners = egui::CornerRadius {
                 nw: corner(i == 0),
                 ne: corner(i == 0),
                 sw: corner(i + 1 == labels.len()),
                 se: corner(i + 1 == labels.len()),
             };
-            ui.painter().rect_filled(row, corners, argb(pc::ACCENT));
+            if let Some(s) = sk {
+                ui.painter().rect_filled(row, corners, s.panel);
+                ui.painter().rect_stroke(row, corners, egui::Stroke::new(1.0, s.focus), egui::StrokeKind::Inside);
+            } else {
+                ui.painter().rect_filled(row, corners, argb(pc::ACCENT));
+            }
         }
-        let ink = if i == chosen { Color32::WHITE } else { argb(PANEL_TITLE) };
+        let ink = if let Some(s) = sk {
+            if i == chosen { s.text } else { s.muted }
+        } else if i == chosen {
+            Color32::WHITE
+        } else {
+            argb(PANEL_TITLE)
+        };
         let at = pos2(row.left() + 16.0, row.center().y);
         text_in(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, ink, row.width() - 32.0);
         if ui.interact(row, ui.scope_id().with(("choice", g, i)), Sense::click()).clicked() {
@@ -3419,7 +3571,9 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
     }
     let rows: Vec<&Row> = rows.collect();
     let (area, _) = ui.allocate_exact_size(vec2(width, group_height_of(&rows)), Sense::hover());
-    ui.painter().rect_filled(area, 22, argb(ACTIONS_GROUP));
+    let sk = crate::studio_skin::current(ui.ctx());
+    let round = if sk.is_some() { crate::studio_skin::GROUP_CORNER } else { 22 };
+    ui.painter().rect_filled(area, round, sk.map_or_else(|| argb(ACTIONS_GROUP), |s| s.group));
     let mut tapped = None;
     let mut cells = Vec::new();
     let mut y = area.top();
@@ -3427,13 +3581,17 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
         let after_slide = i > 0 && matches!(rows.get(i - 1), Some(Row::Slide(..)));
         if i > 0 && !(after_slide && matches!(row, Row::Slide(..))) {
             let line = Rect::from_min_size(pos2(area.left(), y), vec2(width, 1.0));
-            ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
+            ui.painter().rect_filled(
+                line,
+                0,
+                sk.map_or_else(|| argb(ACTIONS_SEPARATOR), |s| s.line.gamma_multiply(0.55)),
+            );
             y += 1.0;
         }
         let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, row.height()));
         cells.push(cell);
         // the first and last rows follow the group's rounded corners
-        let corner = |at: bool| if at { 22 } else { 0 };
+        let corner = |at: bool| if at { round } else { 0 };
         let corners = egui::CornerRadius {
             nw: corner(i == 0),
             ne: corner(i == 0),
@@ -4539,44 +4697,59 @@ mod tests {
         assert!(groups(PLUGINS_TAB, &Showing::default(), &Prefs::default()).is_empty());
     }
 
+    #[test]
+    fn native_workspace_canvas_menu_without_a_plugin() {
+        let mut page = Page::new();
+        page.prefs.actions_tab = 1;
+        let shapes = panel_shapes(&mut page);
+        let entry = drawn(&shapes, "Workspaces").expect("actual visible native Workspace entry");
+        assert_eq!(tap_panel(&mut page, entry), Some(Act::Workspaces));
+    }
 
     #[test]
     fn view_study_actual_canvas_row_and_native_subpage_controls() {
         use procraft_core::ViewStudy;
-        let mut page=Page::new();
-        page.prefs.actions_tab=1;
-        let shapes=panel_shapes(&mut page);
-        let entry=drawn(&shapes,"View study").expect("actual canvas access");
-        assert!(tap_panel(&mut page,entry).is_none());
-        assert_eq!(page.actions.page,super::Page::ViewStudy);
-        let showing=Showing{study_available:true,study:ViewStudy::Value5,..Default::default()};
-        let run=|page:&mut Page,events:Vec<Event>|{
-            page.time+=1./60.;
-            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,1600.))),
-                time:Some(page.time),events,..Default::default()};
-            let mut act=None;
-            let mut output=page.ctx.clone().run_ui(raw,|ui|{
-                if let Some(Tapped::Act(a))=page.actions.study_page(ui,&mut page.look,body(),&showing){act=Some(a);}
+        let mut page = Page::new();
+        page.prefs.actions_tab = 1;
+        let shapes = panel_shapes(&mut page);
+        let entry = drawn(&shapes, "View study").expect("actual canvas access");
+        assert!(tap_panel(&mut page, entry).is_none());
+        assert_eq!(page.actions.page, super::Page::ViewStudy);
+        let showing = Showing { study_available: true, study: ViewStudy::Value5, ..Default::default() };
+        let run = |page: &mut Page, events: Vec<Event>| {
+            page.time += 1. / 60.;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 1600.))),
+                time: Some(page.time),
+                events,
+                ..Default::default()
+            };
+            let mut act = None;
+            let mut output = page.ctx.clone().run_ui(raw, |ui| {
+                if let Some(Tapped::Act(a)) = page.actions.study_page(ui, &mut page.look, body(), &showing) {
+                    act = Some(a);
+                }
             });
             output.textures_delta.clear();
-            (act,output.shapes)
+            (act, output.shapes)
         };
-        let _=run(&mut page,vec![]);let (_,shapes)=run(&mut page,vec![]);
-        assert!(drawn(&shapes,"Normal").is_some()&&drawn(&shapes,"Gray (legacy)").is_some());
-        assert!(drawn(&shapes,"N2.5").is_some()&&drawn(&shapes,"N7.5").is_some());
-        let target=drawn(&shapes,"11 values").expect("actual selectable 11-level study");
-        let _=run(&mut page,vec![Event::PointerMoved(target)]);
-        let a=run(&mut page,vec![press(target,true)]).0;
-        let b=run(&mut page,vec![press(target,false)]).0;
-        let c=run(&mut page,vec![]).0;
-        assert_eq!(a.or(b).or(c),Some(Act::Study(ViewStudy::Value11)));
-        let (_, shapes)=run(&mut page,vec![]);
-        let atelier=drawn(&shapes,"Scientific Atelier").expect("actual Scientific Atelier button");
-        let _=run(&mut page,vec![Event::PointerMoved(atelier)]);
-        let a=run(&mut page,vec![press(atelier,true)]).0;
-        let b=run(&mut page,vec![press(atelier,false)]).0;
-        let c=run(&mut page,vec![]).0;
-        assert_eq!(a.or(b).or(c),Some(Act::ScientificAtelier));
+        let _ = run(&mut page, vec![]);
+        let (_, shapes) = run(&mut page, vec![]);
+        assert!(drawn(&shapes, "Normal").is_some() && drawn(&shapes, "Gray (legacy)").is_some());
+        assert!(drawn(&shapes, "N2.5").is_some() && drawn(&shapes, "N7.5").is_some());
+        let target = drawn(&shapes, "11 values").expect("actual selectable 11-level study");
+        let _ = run(&mut page, vec![Event::PointerMoved(target)]);
+        let a = run(&mut page, vec![press(target, true)]).0;
+        let b = run(&mut page, vec![press(target, false)]).0;
+        let c = run(&mut page, vec![]).0;
+        assert_eq!(a.or(b).or(c), Some(Act::Study(ViewStudy::Value11)));
+        let (_, shapes) = run(&mut page, vec![]);
+        let atelier = drawn(&shapes, "Scientific Atelier").expect("actual Scientific Atelier button");
+        let _ = run(&mut page, vec![Event::PointerMoved(atelier)]);
+        let a = run(&mut page, vec![press(atelier, true)]).0;
+        let b = run(&mut page, vec![press(atelier, false)]).0;
+        let c = run(&mut page, vec![]).0;
+        assert_eq!(a.or(b).or(c), Some(Act::ScientificAtelier));
     }
 
     #[test]

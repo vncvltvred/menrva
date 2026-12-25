@@ -29,7 +29,7 @@ pub struct Floating {
     pub layout: Arc<PanelLayout>,
     /// Which the plugins let float now, as they said at their generation.
     allowed: [bool; 2],
-    allowed_for: Option<u64>,
+    allowed_for: Option<(u64, bool)>,
     /// Something changed that is kept with the preferences.
     pub changed: bool,
 }
@@ -72,12 +72,16 @@ impl Floating {
     /// Which panels float, and how they are laid out, as `plugins` say now (asked again only when
     /// they change).
     pub fn follow(&mut self, plugins: &Arc<Plugins>) {
-        let now = plugins.generation();
+        self.follow_workspace(plugins, false);
+    }
+
+    pub(crate) fn follow_workspace(&mut self, plugins: &Arc<Plugins>, native: bool) {
+        let now = (plugins.generation(), native);
         if self.allowed_for != Some(now) {
             self.allowed_for = Some(now);
-            self.allowed = PANELS.map(|p| plugins.floats(p));
+            self.allowed = PANELS.map(|p| native || plugins.floats(p));
         }
-        self.layout.follow(Arc::clone(plugins));
+        self.layout.follow_desktop(Arc::clone(plugins), native);
     }
 
     /// Whether a plugin lets `panel` float.

@@ -392,7 +392,7 @@ struct Inner {
     /// Which panels the plugins let float (by their place among those kept: the colour panel always
     /// may), as they said at their generation.
     floats: [bool; PIECES],
-    told: Option<u64>,
+    told: Option<(u64, bool)>,
     room: FloatingRoom,
     window: (f32, f32),
     bar: f32,
@@ -508,13 +508,7 @@ impl PanelLayout {
     /// What the plugins say now: which panels float, and how the layout goes (asked again only as
     /// they change).
     pub fn follow(&self, plugins: Arc<Plugins>) {
-        let now = plugins.generation();
-        let mut inner = self.lock();
-        if inner.told != Some(now) {
-            inner.told = Some(now);
-            inner.look = plugins.panel_layout();
-            inner.floats = KEPT.map(|p| p.hook_number().is_none_or(|n| plugins.floats_number(n)));
-        }
+        self.follow_desktop(plugins, false);
     }
 
     /// The look as told (for an app's tests and for what is drawn without asking the plugins).
@@ -1109,6 +1103,37 @@ impl PanelLayout {
 }
 
 impl PanelLayout {
+    /// Explicit desktop-native capability, independent of the optional plugin.
+    /// Legacy/mobile callers retain their exact existing plugin behavior.
+    pub fn follow_desktop(&self, plugins: Arc<Plugins>, native: bool) {
+        let now = (plugins.generation(), native);
+        let mut inner = self.lock();
+        if inner.told != Some(now) {
+            inner.told = Some(now);
+            inner.look = if native {
+                PanelLayoutLook {
+                    on: true,
+                    snap: 16.,
+                    fold: true,
+                    make_room: true,
+                    edit: true,
+                    belt: false,
+                    collapse: false,
+                }
+            } else {
+                plugins.panel_layout()
+            };
+            inner.floats = KEPT.map(|p| {
+                (native
+                    && matches!(
+                        p,
+                        LayoutPiece::Layers | LayoutPiece::Brushes | LayoutPiece::Actions | LayoutPiece::Adjustments
+                    ))
+                    || p.hook_number().is_none_or(|n| plugins.floats_number(n))
+            });
+        }
+    }
+
     /// The places as `kept` has them (see [`PanelLayout::kept`]), and only those: the pieces it
     /// doesn't have closed, with no place of their own (a named layout chosen).
     pub(crate) fn replace_kept(&self, kept: &str) {
