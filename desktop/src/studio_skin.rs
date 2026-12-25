@@ -18,6 +18,8 @@ pub(crate) struct Skin {
     pub focus: Color32,
     pub accent: Color32,
     pub header_reflow: bool,
+    pub quiet_layers: bool,
+    pub compact_names: bool,
 }
 fn rgba(v: u32) -> Color32 {
     let [a, r, g, b] = v.to_be_bytes();
@@ -33,6 +35,7 @@ fn name_id() -> Id {
 /// Active only for a selected real nonlegacy workspace. The neutral shell is
 /// default; a supplied existing plugin accent is decorative on this shell,
 /// while neutral outlined state and readable text remain independent.
+#[cfg(test)]
 pub(crate) fn configure(
     ctx: &Context,
     enabled: bool,
@@ -41,8 +44,20 @@ pub(crate) fn configure(
     given: Option<u32>,
     header_reflow: bool,
 ) {
+    configure_appearance(ctx, enabled, light, label, given, header_reflow, AppearancePrefs::default());
+}
+pub(crate) fn configure_appearance(
+    ctx: &Context,
+    enabled: bool,
+    light: bool,
+    label: &str,
+    given: Option<u32>,
+    header_reflow: bool,
+    appearance: AppearancePrefs,
+) {
     let chosen = enabled.then(|| {
-        let t = tokens(light, Mood::Neutral, Accent::Neutral);
+        let t = tokens(light, appearance.mood, appearance.token_accent());
+        let plugin = if appearance.accent == AccentChoice::FollowPlugin { given } else { None };
         Skin {
             bar: rgba(t.chrome),
             panel: rgba(t.panel),
@@ -51,8 +66,10 @@ pub(crate) fn configure(
             text: rgba(t.text),
             muted: rgba(t.secondary),
             focus: rgba(t.focus),
-            accent: rgba(given.map_or(t.accent, |v| 0xff00_0000 | (v & 0x00ff_ffff))),
+            accent: rgba(plugin.map_or(t.accent, |v| 0xff00_0000 | (v & 0x00ff_ffff))),
             header_reflow,
+            quiet_layers: appearance.quiet_layers,
+            compact_names: appearance.compact_names,
         }
     });
     ctx.data_mut(|d| {
@@ -183,9 +200,243 @@ pub(crate) fn access(ui: &Ui, to_window: TSTransform, room: Rect) -> Option<Acce
     pressed
 }
 
+/// An ordinary interface preference, independent of documents and the
+/// workspace geometry book. Legacy always bypasses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccentChoice {
+    FollowPlugin,
+    Neutral,
+    Oxblood,
+    Ochre,
+    Cool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AppearancePrefs {
+    pub mood: Mood,
+    pub accent: AccentChoice,
+    pub quiet_layers: bool,
+    pub compact_names: bool,
+}
+impl Default for AppearancePrefs {
+    fn default() -> Self {
+        Self { mood: Mood::Neutral, accent: AccentChoice::FollowPlugin, quiet_layers: true, compact_names: true }
+    }
+}
+impl AppearancePrefs {
+    pub(crate) fn encode(self) -> String {
+        let mood = match self.mood {
+            Mood::Neutral => "neutral",
+            Mood::Weathered => "weathered",
+        };
+        let accent = match self.accent {
+            AccentChoice::FollowPlugin => "plugin",
+            AccentChoice::Neutral => "neutral",
+            AccentChoice::Oxblood => "oxblood",
+            AccentChoice::Ochre => "ochre",
+            AccentChoice::Cool => "cool",
+        };
+        let rows = if self.quiet_layers { "quiet" } else { "classic" };
+        let names = if self.compact_names { "compact" } else { "classic" };
+        format!("1 {mood} {accent} {rows} {names}")
+    }
+    pub(crate) fn decode(s: &str) -> Option<Self> {
+        if s.len() > 80 {
+            return None;
+        }
+        let parts: Vec<_> = s.split_ascii_whitespace().collect();
+        let ["1", mood, accent, rows, names] = parts.as_slice() else { return None };
+        let mood = match *mood {
+            "neutral" => Mood::Neutral,
+            "weathered" => Mood::Weathered,
+            _ => return None,
+        };
+        let accent = match *accent {
+            "plugin" => AccentChoice::FollowPlugin,
+            "neutral" => AccentChoice::Neutral,
+            "oxblood" => AccentChoice::Oxblood,
+            "ochre" => AccentChoice::Ochre,
+            "cool" => AccentChoice::Cool,
+            _ => return None,
+        };
+        let quiet_layers = match *rows {
+            "quiet" => true,
+            "classic" => false,
+            _ => return None,
+        };
+        let compact_names = match *names {
+            "compact" => true,
+            "classic" => false,
+            _ => return None,
+        };
+        let prefs = Self { mood, accent, quiet_layers, compact_names };
+        (prefs.encode() == s).then_some(prefs)
+    }
+    fn token_accent(self) -> Accent {
+        match self.accent {
+            AccentChoice::FollowPlugin | AccentChoice::Neutral => Accent::Neutral,
+            AccentChoice::Oxblood => Accent::Oxblood,
+            AccentChoice::Ochre => Accent::Ochre,
+            AccentChoice::Cool => Accent::Cool,
+        }
+    }
+    pub(crate) fn controls(&mut self, ui: &mut Ui) {
+        ui.label(tr("These interface-only preferences apply to native workspaces. Legacy keeps its previous appearance; no painting or proof colors change."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Chrome"));
+            ui.selectable_value(&mut self.mood, Mood::Neutral, tr("Neutral"));
+            ui.selectable_value(&mut self.mood, Mood::Weathered, tr("Weathered"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Accent"));
+            for (choice, label) in [
+                (AccentChoice::FollowPlugin, "Follow plugin"),
+                (AccentChoice::Neutral, "Neutral"),
+                (AccentChoice::Oxblood, "Oxblood"),
+                (AccentChoice::Ochre, "Ochre"),
+                (AccentChoice::Cool, "Cool"),
+            ] {
+                ui.selectable_value(&mut self.accent, choice, tr(label));
+            }
+        });
+        ui.checkbox(&mut self.quiet_layers, tr("Quiet layer highlights"));
+        ui.checkbox(&mut self.compact_names, tr("More room for layer names"));
+        if ui.button(tr("Reset workspace appearance")).clicked() {
+            *self = Self::default();
+        }
+    }
+}
+
+/// These are existing layer ownership states, not an inference from color or
+/// thumbnail. Distinct marks make each legible without saturated fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerMark {
+    Current,
+    Picked,
+    Related,
+}
+impl LayerMark {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Current => "Current layer",
+            Self::Picked => "Picked layer",
+            Self::Related => "Related layer or mask",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerTreatment {
+    pub mark: LayerMark,
+    pub fill: Color32,
+    pub ink: Color32,
+    pub check: Color32,
+    focus: Color32,
+    accent: Color32,
+}
+pub(crate) fn layer_mark(current: bool, picked: bool, related: bool) -> Option<LayerMark> {
+    if current {
+        Some(LayerMark::Current)
+    } else if picked {
+        Some(LayerMark::Picked)
+    } else if related {
+        Some(LayerMark::Related)
+    } else {
+        None
+    }
+}
+pub(crate) fn layer_treatment(ctx: &Context, mark: LayerMark) -> Option<LayerTreatment> {
+    let s = current(ctx).filter(|s| s.quiet_layers)?;
+    let fill = match mark {
+        LayerMark::Current => s.group,
+        LayerMark::Picked => s.panel,
+        LayerMark::Related => crate::look::mix(s.panel, s.group, 0.5),
+    };
+    let ink = if mark == LayerMark::Related { s.muted } else { s.text };
+    Some(LayerTreatment { mark, fill, ink, check: ink, focus: s.focus, accent: s.accent })
+}
+impl LayerTreatment {
+    pub(crate) fn marker(self, painter: &egui::Painter, rect: Rect, corner: egui::CornerRadius) {
+        // Right edge is independent of the actual user/plugin label strip
+        // on the left and clear of the existing visibility checkboxes.
+        if rect.width() < 8.0 || rect.height() < 3.0 {
+            return;
+        }
+        let unit = (rect.height() / 35.0).clamp(0.25, 1.0);
+        let x = rect.right() - 3.0 * unit;
+        let cy = rect.center().y;
+        let h = 8.0 * unit;
+        let line = |a: Pos2, b: Pos2, col| painter.line_segment([a, b], Stroke::new(1.5 * unit, col));
+        match self.mark {
+            LayerMark::Current => {
+                painter.rect_stroke(
+                    rect.shrink(unit),
+                    corner,
+                    Stroke::new(1.25 * unit, self.focus),
+                    egui::StrokeKind::Inside,
+                );
+                line(Pos2::new(x, cy - h), Pos2::new(x, cy + h), self.accent);
+            }
+            LayerMark::Picked => {
+                line(Pos2::new(x, cy - h), Pos2::new(x, cy - 2.0 * unit), self.focus);
+                line(Pos2::new(x, cy + 2.0 * unit), Pos2::new(x, cy + h), self.focus);
+            }
+            LayerMark::Related => {
+                line(Pos2::new(x - 6.0 * unit, cy), Pos2::new(x, cy), self.focus);
+            }
+        }
+    }
+}
+pub(crate) fn compact_layer_names(ctx: &Context) -> bool {
+    current(ctx).is_some_and(|s| s.compact_names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_appearance_strict_codec_and_override_changes_only_native_skin() {
+        for mood in [Mood::Neutral, Mood::Weathered] {
+            for accent in [
+                AccentChoice::FollowPlugin,
+                AccentChoice::Neutral,
+                AccentChoice::Oxblood,
+                AccentChoice::Ochre,
+                AccentChoice::Cool,
+            ] {
+                for quiet_layers in [false, true] {
+                    for compact_names in [false, true] {
+                        let p = AppearancePrefs { mood, accent, quiet_layers, compact_names };
+                        assert_eq!(AppearancePrefs::decode(&p.encode()), Some(p));
+                    }
+                }
+            }
+        }
+        for invalid in [
+            "",
+            "2 neutral plugin quiet compact",
+            "1 unknown plugin quiet compact",
+            "1 neutral arbitrary quiet compact",
+            "1 neutral plugin quiet compact extra",
+            "1  neutral plugin quiet compact",
+        ] {
+            assert!(AppearancePrefs::decode(invalid).is_none(), "{invalid}");
+        }
+        let p = AppearancePrefs::decode("1 weathered oxblood classic classic").unwrap();
+        let ctx = Context::default();
+        configure_appearance(&ctx, true, false, "Studio", Some(0x12ff34), true, p);
+        let sk = current(&ctx).unwrap();
+        assert_eq!(sk.panel, Color32::from_rgb(42, 40, 38));
+        assert_eq!(sk.accent, Color32::from_rgb(225, 130, 140));
+        assert!(!sk.quiet_layers && !sk.compact_names);
+        assert!(layer_treatment(&ctx, LayerMark::Current).is_none());
+        configure_appearance(&ctx, true, true, "Studio", Some(0x12ff34), true, AppearancePrefs::default());
+        let mark = layer_treatment(&ctx, LayerMark::Current).unwrap();
+        assert_eq!(mark.ink, Color32::from_rgb(32, 32, 32), "actual light selection text stays dark");
+        assert_eq!(mark.fill, Color32::WHITE);
+        configure_appearance(&ctx, false, false, "Legacy", Some(0x12ff34), true, p);
+        assert!(current(&ctx).is_none());
+        assert!(!compact_layer_names(&ctx));
+    }
+
     #[test]
     fn skin_isolated_per_context_and_legacy_exact_off() {
         let a = Context::default();

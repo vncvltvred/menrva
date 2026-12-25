@@ -738,13 +738,14 @@ impl Interface {
             crate::workspace::Selection::Builtin(p) => p.label(),
             crate::workspace::Selection::Custom(_) => "Custom workspace",
         };
-        crate::studio_skin::configure(
+        crate::studio_skin::configure_appearance(
             &ctx,
             desk.native(),
             self.prefs.light_interface,
             tr(label),
             crate::look::interface_accent(),
             !self.editing_layout,
+            self.prefs.workspace_appearance,
         );
         // A request may arrive with a pen or old layout grip still down.
         // Open only at a normal idle frame; never finish a stroke or tool.
@@ -772,7 +773,13 @@ impl Interface {
             self.canvas_rect = Rect::NOTHING;
             input.covered = true;
             input.hover_shown = false;
-            if let Some(cmd) = self.workspaces.show(&ctx) {
+            let old_appearance = self.prefs.workspace_appearance;
+            let command = self.workspaces.show(&ctx, &mut self.prefs.workspace_appearance);
+            if old_appearance != self.prefs.workspace_appearance {
+                // Chrome-only preference: do not apply document/input settings.
+                self.prefs.keep();
+            }
+            if let Some(cmd) = command {
                 if workspace_safe(self, input) {
                     self.workspace_action(cmd);
                 } else {
@@ -6380,6 +6387,90 @@ mod tests {
         // kept with the preferences as it was left
         assert!(!w.ui.prefs.bar_layout.as_deref().unwrap_or_default().contains("collapsed"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_workspace_appearance_controls_and_legacy_override_recovery() {
+        use crate::studio_skin::{AccentChoice, AppearancePrefs};
+        use crate::workspace::{Preset, Selection};
+        use crate::workspace_geometry::Mood;
+        let mut w = Window::open_canvas(vec2(1360., 830.), (400, 300), crate::prefs::Prefs::default())
+            .expect("actual headless session for appearance controls");
+        w.stroke();
+        assert!(w.painted() > 0);
+        let picture = w.session.copy_canvas().expect("actual painted fixture");
+        let edits = w.session.edits();
+        let color = w.session.color();
+        let profile = w.session.profile();
+        fn settle(w: &mut Window) {
+            for _ in 0..5 {
+                w.frame();
+                std::thread::sleep(std::time::Duration::from_millis(65));
+            }
+            w.frame();
+        }
+        fn tap(w: &mut Window, label: &str) {
+            settle(w);
+            let at = w.text_at(tr(label)).unwrap_or_else(|| panic!("actual appearance control missing {label}"));
+            w.click(at);
+            settle(w);
+        }
+        // Use real shared search/command route from Legacy.
+        w.ctrl_key(egui::Key::P, true);
+        settle(&mut w);
+        assert!(w.ui.command_palette.is_some());
+        w.events.push(egui::Event::Text("workspace layouts".to_owned()));
+        w.frame();
+        w.key(egui::Key::Enter, false, false);
+        settle(&mut w);
+        assert!(w.ui.workspaces.open);
+        tap(&mut w, "Workspace appearance");
+        tap(&mut w, "Weathered");
+        tap(&mut w, "Oxblood");
+        tap(&mut w, "Quiet layer highlights");
+        tap(&mut w, "More room for layer names");
+        let expected = AppearancePrefs {
+            mood: Mood::Weathered,
+            accent: AccentChoice::Oxblood,
+            quiet_layers: false,
+            compact_names: false,
+        };
+        assert_eq!(w.ui.prefs.workspace_appearance, expected);
+        assert!(crate::studio_skin::current(&w.ctx).is_none(), "Legacy still exact");
+        let at =
+            w.ui.workspaces
+                .preset_rects
+                .iter()
+                .find(|(id, _)| *id == Selection::Builtin(Preset::Studio))
+                .unwrap()
+                .1
+                .center();
+        w.click(at);
+        settle(&mut w);
+        assert_eq!(w.ui.workspaces.selected(), Selection::Builtin(Preset::Studio));
+        let skin = crate::studio_skin::current(&w.ctx).unwrap();
+        assert_eq!(skin.panel, Color32::from_rgb(42, 40, 38));
+        assert_eq!(skin.accent, Color32::from_rgb(225, 130, 140));
+        assert!(!skin.quiet_layers && !skin.compact_names);
+        let [_, desk] = crate::studio_skin::last_access(&w.ctx).unwrap();
+        w.click(desk.center());
+        settle(&mut w);
+        assert!(w.ui.workspaces.open);
+        // Actual reset button in the same Appearance section.
+        if w.text_at(tr("Reset workspace appearance")).is_none() {
+            tap(&mut w, "Workspace appearance");
+        }
+        tap(&mut w, "Reset workspace appearance");
+        assert_eq!(w.ui.prefs.workspace_appearance, AppearancePrefs::default());
+        let at = w.ui.workspaces.preset_rects.iter().find(|(id, _)| *id == Selection::Legacy).unwrap().1.center();
+        w.click(at);
+        settle(&mut w);
+        assert_eq!(w.ui.workspaces.selected(), Selection::Legacy);
+        assert!(crate::studio_skin::current(&w.ctx).is_none());
+        assert_eq!(w.session.copy_canvas().expect("same artwork"), picture);
+        assert_eq!(w.session.edits(), edits);
+        assert_eq!(w.session.color(), color);
+        assert_eq!(w.session.profile(), profile);
     }
 
     #[test]

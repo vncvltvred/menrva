@@ -566,7 +566,11 @@ impl Workspaces {
     }
     /// Only geometry commands are emitted. Caller verifies native tool/input
     /// safety and applies after persisting. No code here can edit artwork.
-    pub(crate) fn show(&mut self, ctx: &Context) -> Option<Command> {
+    pub(crate) fn show(
+        &mut self,
+        ctx: &Context,
+        appearance: &mut crate::studio_skin::AppearancePrefs,
+    ) -> Option<Command> {
         let screen = ctx.content_rect();
         let mut result = None;
         #[cfg(test)]
@@ -620,6 +624,8 @@ impl Workspaces {
                                     ui.small(tr(p.help()));
                                 });
                             }
+                            ui.separator();
+                            ui.collapsing(tr("Workspace appearance"), |ui| appearance.controls(ui));
                             ui.separator();
                             ui.heading(tr("My workspaces"));
                             let selected = self.selected();

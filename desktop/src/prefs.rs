@@ -40,6 +40,7 @@ pub const RAPID_UNDO_MAX_S: f32 = 1.5;
 pub struct Prefs {
     /// Panels and bars light grey with dark text.
     pub light_interface: bool,
+    pub workspace_appearance: crate::studio_skin::AppearancePrefs,
     /// A selection drawn on a model reaches every surface under it.
     pub selection_x_ray: bool,
     /// The selection tool's Color Fill is on.
@@ -129,6 +130,7 @@ impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
             light_interface: false,
+            workspace_appearance: Default::default(),
             selection_x_ray: false,
             selection_color_fill: false,
             right_handed: false,
@@ -226,6 +228,9 @@ impl Prefs {
             let unit = number.map(|v| v.clamp(0.0, 1.0));
             match name {
                 "light_interface" => p.light_interface = on,
+                "workspace_appearance" => {
+                    if let Some(v)=crate::studio_skin::AppearancePrefs::decode(value){p.workspace_appearance=v;}
+                }
                 "selection_x_ray" => p.selection_x_ray = on,
                 "selection_color_fill" => p.selection_color_fill = on,
                 "right_handed" => p.right_handed = on,
@@ -365,7 +370,11 @@ impl Prefs {
                 procraft_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
             ),
         ];
-        lines.into()
+        let mut out:Vec<String>=lines.into();
+        if self.workspace_appearance!=crate::studio_skin::AppearancePrefs::default(){
+            out.push(format!("workspace_appearance {}",self.workspace_appearance.encode()));
+        }
+        out
     }
 
     pub fn keep(&self) {
@@ -508,6 +517,22 @@ mod tests {
         assert_eq!(language_in("light_interface true\nlanguage zh-Hant\n"), Some("zh-Hant".to_owned()));
         assert_eq!(language_in("language \n"), None);
         assert_eq!(language_in("language ../../etc\n"), None);
+    }
+
+    #[test]
+    fn optional_workspace_appearance_kept_only_when_overridden(){
+        let old=Prefs::default().kept_text();
+        assert!(!old.lines().any(|line|line.starts_with("workspace_appearance ")));
+        let p=crate::studio_skin::AppearancePrefs::decode("1 weathered ochre classic compact").unwrap();
+        let prefs=Prefs{workspace_appearance:p,..Prefs::default()};
+        let kept=prefs.kept_text();
+        let lines:Vec<_>=kept.lines().filter_map(|l|l.strip_prefix("workspace_appearance ")).collect();
+        assert_eq!(lines,vec!["1 weathered ochre classic compact"]);
+        assert_eq!(crate::studio_skin::AppearancePrefs::decode(lines[0]),Some(p));
+        // No other interface setting is rewritten due to the override.
+        let before:Vec<_>=old.lines().collect();
+        let after:Vec<_>=kept.lines().filter(|l|!l.starts_with("workspace_appearance ")).collect();
+        assert_eq!(before,after);
     }
 
     #[test]
