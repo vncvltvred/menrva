@@ -26,6 +26,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\r')}"
+[ -n "$VERSION" ] || { echo "no application version" >&2; exit 2; }
+export PROCRAFT_APP_VERSION="$VERSION"
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 ARCH="$(uname -m)"

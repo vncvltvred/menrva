@@ -54,7 +54,7 @@ enum AppLog {
     }
 
     /// A nightly's whole name (<version>-nightly.<date>.<n>), which ios/build-ipa.sh puts in the
-    /// bundle as ProCraftNightly so About and the log say which build runs; nil in a release.
+    /// bundle as ProCraftNightly so About and the log show the full suffixed version; nil for a numeric release.
     static var nightlyName: String? {
         (Bundle.main.object(forInfoDictionaryKey: "ProCraftNightly") as? String).flatMap { $0.isEmpty ? nil : $0 }
     }

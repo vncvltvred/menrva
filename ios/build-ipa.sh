@@ -18,10 +18,11 @@ PROPERTIES="$ROOT/android/gradle.properties"
 VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
 BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\r')}"
 [ -n "$VERSION" ] && [ -n "$BUILD" ] || { echo "no version: set VERSION and BUILD or see $PROPERTIES" >&2; exit 2; }
-# the bundle's own version is numbers only; a nightly's whole name (<version>-nightly.<date>.<n>)
-# goes in as ProCraftNightly too, for About and the log
+export PROCRAFT_APP_VERSION="$VERSION"
+# The bundle marketing version is numeric. Keep the complete pre-release/nightly
+# version in the existing app-display metadata for About and the log.
 SHORT="${VERSION%%-*}"
-case "$VERSION" in *-nightly.*) NIGHTLY="$VERSION" ;; *) NIGHTLY="" ;; esac
+case "$VERSION" in *-*) NIGHTLY="$VERSION" ;; *) NIGHTLY="" ;; esac
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WORK="$TARGET_DIR/ios-package"

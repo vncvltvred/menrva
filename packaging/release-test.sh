@@ -11,21 +11,21 @@ repo="$(mktemp -d)"
 trap 'rm -rf "$out" "$repo"' EXIT
 failed=0
 
-# names <ref type> <ref name>: runs the script, its names in $out
+# names <ref type> <ref name> [event]: runs canonical resolver.
 names() {
   : >"$out"
-  GITHUB_REF_TYPE="$1" GITHUB_REF_NAME="$2" "$BASH" "$HERE/release-name.sh" "$out" >/dev/null
+  GITHUB_REF_TYPE="$1" GITHUB_REF_NAME="$2" GITHUB_EVENT_NAME="${3:-push}" "$BASH" "$HERE/release-name.sh" "$out" >/dev/null 2>&1
 }
-# expect <what> <key=value>...: the last run's names are exactly these lines
 expect() {
   local what="$1"
   shift
   diff <(printf '%s\n' "$@") "$out" >/dev/null || { echo "FAIL $what: $(tr '\n' ' ' <"$out")"; failed=1; }
 }
 good() {
-  local what="$1" type="$2" name="$3"
-  shift 3
-  if names "$type" "$name"; then expect "$what" "$@"; else echo "FAIL $what: refused"; failed=1; fi
+  local what="$1" type="$2" name="$3" version="$4" build="$5" base="$6" is_nightly="$7" title="$8" event="${9:-push}"
+  if names "$type" "$name" "$event"; then
+    expect "$what" "version=$version" "build=$build" "title=$title" "prerelease=$is_nightly" "base=$base" "nightly=$is_nightly"
+  else echo "FAIL $what: refused"; failed=1; fi
 }
 bad() {
   local tag="$1"
@@ -37,23 +37,33 @@ bad() {
     failed=1
   fi
 }
-
-# a release, as before: the tag names gradle.properties' version
-good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=false"
-# a run by hand: a test build at gradle.properties' version
-good "test build" branch main "version=$v" "title=v$v" "prerelease=false"
-good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false"
-for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205.12" "v$v-nightly.20261231.3" \
-  "v$v-nightly.20270101.1" "v$v-nightly.20261130.1"; do
-  good "nightly $t" tag "$t" "version=${t#v}" "title=ProCraft $t (nightly)" "prerelease=true"
+listed_build="$(sed -n 's/^procraft\.versionCode=//p' "$HERE/../android/gradle.properties" | tr -d '\r')"
+good "tracked release v$v" tag "v$v" "$v" "$listed_build" "$v" false "v$v"
+good "manual branch" branch main "$v" "$listed_build" "$v" false "v$v" workflow_dispatch
+good "manual tag selection still dry run" tag v2.3.4 "$v" "$listed_build" "$v" false "v$v" workflow_dispatch
+# Actual newly tagged version differs from checked-in development fallback.
+# Codes agree with Android versionCodeOf, before the final ABI digit.
+good "automatic v0.0.10-beta" tag v0.0.10-beta 0.0.10-beta 1001 0.0.10-beta false v0.0.10-beta
+good "automatic v0.0.10-beta.2" tag v0.0.10-beta.2 0.0.10-beta.2 1002 0.0.10-beta.2 false v0.0.10-beta.2
+good "automatic stable v0.0.10" tag v0.0.10 0.0.10 1099 0.0.10 false v0.0.10
+good "automatic high major" tag v2.3.4 2.3.4 2030499 2.3.4 false v2.3.4
+good "max admissible build" tag v209.99.99 209.99.99 209999999 209.99.99 false v209.99.99
+good "highest prerelease ordinal" tag v1.2.3-rc.98 1.2.3-rc.98 1020398 1.2.3-rc.98 false v1.2.3-rc.98
+for t in v0.0.10-beta-nightly.20261205.1 v0.0.10-beta-nightly.20261231.3 v0.0.10-beta-nightly.20270101.12 \
+  v0.0.10-beta-nightly.20280229.1; do
+  good "nightly of fresh version $t" tag "$t" "${t#v}" 1001 0.0.10-beta true "ProCraft $t (nightly)"
 done
-# tags that are neither the version nor a nightly of it
-for t in "$v" "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \
-  "v$v-nightly." "v$v-nightly.20261205" "v$v-nightly.20261205." "v$v-nightly.2026125.1" \
-  "v$v-nightly.202612051.1" "v$v-nightly.20261305.1" "v$v-nightly.20261200.1" "v$v-nightly.20261232.1" \
-  "v$v-nightly.20261205.0" "v$v-nightly.20261205.01" "v$v-nightly.20261205.1.2" "v$v-nightly.20261205.1-x" \
-  "v$v-nightly.20261205.x" "v$v-nightly-20261205.1" "v$v-nightly.20261205.1 " "v$v-nightly.20261205.1-nightly.20261205.1" \
-  "v9.9.9" "v9.9.9-nightly.20261205.1" "vv$v" "nightly" ""; do
+good "stable nightly retains stable code" tag v2.3.4-nightly.20261205.1 2.3.4-nightly.20261205.1 2030499 2.3.4 true "ProCraft v2.3.4-nightly.20261205.1 (nightly)"
+# Invalid SemVer, downstream code limits, unsupported metadata, malformed nightly,
+# overflow and newline injection. No output may be emitted upon refusal.
+for t in 0.0.10-beta v00.1.0 v1.01.0 v1.0.01 v1.2 v1.2.3.4 vv1.2.3 v1.2.3- v1.2.3-beta.0 \
+  v1.2.3-beta.01 v1.2.3-beta.99 v1.2.3-01 v1.2.3+build v1.2.3-alpha.beta v1.2.3-1.2.3 \
+  v1.100.0 v1.0.100 v210.0.0 v999999999999999999999999.0.0 v1.2.3-beta.999999999999999 \
+  v1.2.3-nightly v1.2.3-beta-nightly v1.2.3-nightly. v1.2.3-nightly.20261205 v1.2.3-nightly.20261205.0 \
+  v1.2.3-nightly.20261205.01 v1.2.3-nightly.20261205.1.2 v1.2.3-nightly.20261301.1 \
+  v1.2.3-nightly.20260431.1 v1.2.3-nightly.20270229.1 v1.2.3-nightly.21000229.1 \
+  v1.2.3-nightly.00001201.1 v1.2.3-Nightly.20261205.1 v1.2.3-nightly.20261205.x \
+  v1.2.3-nightly.20261205.1-nightly.20261205.1 $'v1.2.3\nbuild=99' "" ; do
   bad "$t"
 done
 
@@ -114,5 +124,5 @@ GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
 
-if [ "$failed" = 0 ]; then echo "release-name.sh: all names right, every bad tag refused; nightly-notes.sh: notes right"; fi
+if [ "$failed" = 0 ]; then echo "release-name.sh: canonical tag versions/codes and dry-run defaults right, every bad tag refused; nightly-notes.sh: notes right"; fi
 exit "$failed"

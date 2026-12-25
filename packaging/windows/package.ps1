@@ -37,6 +37,7 @@ if (-not $Version) {
   $Version = ($line -replace '^procraft\.version=', '').Trim()
 }
 if (-not $Version) { throw 'no version: set VERSION or procraft.version in android\gradle.properties' }
+$env:PROCRAFT_APP_VERSION = $Version
 # the MSI's own version is numbers only: a beta's suffix is left out
 $MsiVersion = ($Version -split '-')[0]
 # the machine it is for: its Rust target and the PE header's machine number
