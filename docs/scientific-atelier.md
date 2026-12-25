@@ -50,3 +50,37 @@ The supplied books by Palmer, Livingstone, Taft and Mayer, Long and Luke,
 Cleland, and Munsell informed the ongoing wider study design. No textbook
 illustrations are copied as digital calibration targets. These are artist's
 tools and controlled demonstrations, not a physical optical laboratory.
+
+## Additional scientific studies
+
+**Structure** reuses the same immutable, explicitly admitted display source and
+alpha policy. It separates directional energy and signed polarity, connected
+value/chroma regions (with exact source-proxy pixel area and perimeter), and
+near-equal-Y chromatic boundaries. The four/eight-neighbor setting is explicit.
+This is a deterministic numerical segmentation of the image, not semantic
+recognition, eye tracking, or an estimate of perceptual attention.
+
+**Reference → Perspective construction** draws an equal-interval projected
+planar grid and optional projected circular locus on the chosen original-image
+preview. Four ordered marks define a declared coplanar parallelogram, not a
+calibrated camera. Circles additionally require an explicit rectangular aspect;
+ratios are limited to parallel lengths or same-plane areas. Independent finite
+or parallel (at-infinity) vanishing fits report residuals/conditioning and
+refuse singular or incompatible marks. See [Criminisi et al., Single View
+Metrology](https://www.robots.ox.ac.uk/~lav/Papers/criminisi_etal_ijcv2000/criminisi_etal_ijcv2000.html)
+and [Hartley and Zisserman, Multiple View Geometry, chapter 2](https://doi.org/10.1017/CBO9780511811685.005).
+
+**Film Lab** is a controlled hypothetical optical study, independent of the
+painting engine. Synthetic, dimensionless three-band reflection/transmission,
+coverage versus hiding, normal-incidence interface reflection, layer-order
+comparisons, and virtual curing/rewetting conserve their stated quantities. No
+named pigment is calibrated; these are independent linear-sRGB bands, not
+spectral reflectance or a predictive physical watercolor/oil solver.
+
+**Paper / Tooth** uses independent bounded height, absorption and axial fiber
+fields. It can import explicitly declared numeric maps, or read the actual
+active native paper height and current Paint brush stamp without changing them.
+Pressure comparisons are a separate controlled static contact/coverage model
+with explicit absorbed/surface bookkeeping. A photograph is not treated as
+measured absorption or fiber orientation, and the illustrative swatch does not
+simulate physical paint deposition. See [Paper / Tooth Studio](paper-tooth-studio.md).

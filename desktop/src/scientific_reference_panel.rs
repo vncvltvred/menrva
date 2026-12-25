@@ -1,18 +1,25 @@
 //! Session-only original reference study, reached from Scientific Atelier.
 //! No CanvasSession, file writer, brush, legacy reference or board mutation.
 use std::path::PathBuf;
-use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+};
 use std::time::Duration;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
 use procraft_core::{reference_picture_size, scientific_reference as sr, tr};
+
+mod construction;
 
 /// At most one bounded decoder across the desktop panels, including when a
 /// panel was closed during decode. The finished worker never touches UI state.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 struct CapturePermit;
 impl Drop for CapturePermit {
-    fn drop(&mut self) { CAPTURING.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        CAPTURING.store(false, Ordering::Release);
+    }
 }
 
 struct Preview {
@@ -23,22 +30,25 @@ struct Preview {
 impl Preview {
     fn from_capture(receipt: sr::CaptureReceipt, picture: image::DynamicImage) -> Result<Self, sr::ReferenceError> {
         let size = receipt.upright_dimensions();
-        if (picture.width(),picture.height()) != (size.width,size.height) {
+        if (picture.width(), picture.height()) != (size.width, size.height) {
             return Err(sr::ReferenceError::Header);
         }
-        let kept = reference_picture_size(size.width,size.height);
-        let map = receipt.proxy(kept.width,kept.height)?;
-        let picture = if (kept.width,kept.height) == (size.width,size.height) { picture }
-        else { picture.thumbnail_exact(kept.width,kept.height) };
+        let kept = reference_picture_size(size.width, size.height);
+        let map = receipt.proxy(kept.width, kept.height)?;
+        let picture = if (kept.width, kept.height) == (size.width, size.height) {
+            picture
+        } else {
+            picture.thumbnail_exact(kept.width, kept.height)
+        };
         let rgba = picture.into_rgba8().into_raw();
-        if rgba.len() as u64 != u64::from(kept.width)*u64::from(kept.height)*4 {
+        if rgba.len() as u64 != u64::from(kept.width) * u64::from(kept.height) * 4 {
             return Err(sr::ReferenceError::Proxy);
         }
-        Ok(Self { receipt,map,rgba })
+        Ok(Self { receipt, map, rgba })
     }
     fn open(path: &std::path::Path) -> Result<Self, sr::ReferenceError> {
-        let (receipt,picture) = sr::capture(path)?;
-        Self::from_capture(receipt,picture)
+        let (receipt, picture) = sr::capture(path)?;
+        Self::from_capture(receipt, picture)
     }
 }
 struct DisplayRef {
@@ -59,7 +69,7 @@ impl Mark {
     fn target(&self) -> Option<sr::Point> {
         let x = self.target_x.trim().parse::<f64>().ok()?;
         let y = self.target_y.trim().parse::<f64>().ok()?;
-        (x.is_finite() && y.is_finite()).then_some(sr::Point{x,y})
+        (x.is_finite() && y.is_finite()).then_some(sr::Point { x, y })
     }
 }
 struct Draft {
@@ -67,150 +77,195 @@ struct Draft {
     kind: sr::TransformKind,
 }
 impl Default for Draft {
-    fn default() -> Self { Self { marks:Vec::new(),kind:sr::TransformKind::Similarity } }
+    fn default() -> Self {
+        Self { marks: Vec::new(), kind: sr::TransformKind::Similarity }
+    }
 }
 impl Draft {
     fn add(&mut self, p: sr::Point, map: sr::PixelMap) -> bool {
         if self.marks.len() >= sr::MAX_LANDMARKS || map.normalized_to_proxy(p).is_none() {
             return false;
         }
-        self.marks.push(Mark {unit:Some(p),..Mark::default()});
+        self.marks.push(Mark { unit: Some(p), ..Mark::default() });
         true
     }
-    fn points(&self,map: sr::PixelMap) -> Vec<sr::Point> {
-        self.marks.iter().filter_map(|m|m.source(map)).collect()
+    fn points(&self, map: sr::PixelMap) -> Vec<sr::Point> {
+        self.marks.iter().filter_map(|m| m.source(map)).collect()
     }
-    fn registration(&self,map:sr::PixelMap) -> Result<sr::Registration,String> {
+    fn registration(&self, map: sr::PixelMap) -> Result<sr::Registration, String> {
         let mut pairs = Vec::with_capacity(self.marks.len());
         for mark in &self.marks {
-            let source = mark.source(map).ok_or_else(||tr("Source point unavailable").to_owned())?;
-            let target = mark.target().ok_or_else(||tr("Enter every target X and Y").to_owned())?;
-            pairs.push(sr::Landmark {source,target});
+            let source = mark.source(map).ok_or_else(|| tr("Source point unavailable").to_owned())?;
+            let target = mark.target().ok_or_else(|| tr("Enter every target X and Y").to_owned())?;
+            pairs.push(sr::Landmark { source, target });
         }
-        sr::fit(self.kind,&pairs).map_err(|e|e.to_string())
+        sr::fit(self.kind, &pairs).map_err(|e| e.to_string())
     }
 }
-type PreviewResult = Result<Preview,String>;
+type PreviewResult = Result<Preview, String>;
 #[derive(Default)]
 pub(crate) struct ReferencePanel {
     displayed: Option<DisplayRef>,
     pending: Option<Receiver<PreviewResult>>,
     message: Option<String>,
     draft: Draft,
+    construction: construction::Construction,
     #[cfg(test)]
     preview_at: Option<Rect>,
 }
 impl ReferencePanel {
-    fn start(&mut self,path:PathBuf) {
-        if self.pending.is_some() { return; }
-        if CAPTURING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+    fn start(&mut self, path: PathBuf) {
+        if self.pending.is_some() {
+            return;
+        }
+        if CAPTURING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.message = Some(tr("Another original reference is still being read.").to_owned());
             return;
         }
-        let (tx,rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new().name("original reference".into()).spawn(move || {
             let _permit = CapturePermit;
-            let result = Preview::open(&path).map_err(|e|e.to_string());
+            let result = Preview::open(&path).map_err(|e| e.to_string());
             let _ = tx.send(result);
         }) {
-            Ok(_) => { self.pending=Some(rx); self.message=None; }
+            Ok(_) => {
+                self.pending = Some(rx);
+                self.message = None;
+            }
             Err(e) => {
-                CAPTURING.store(false,Ordering::Release);
-                self.message=Some(e.to_string());
+                CAPTURING.store(false, Ordering::Release);
+                self.message = Some(e.to_string());
             }
         }
     }
-    fn accept(&mut self,ctx:&egui::Context,preview:Preview) {
-        let Preview{receipt,map,rgba}=preview;
-        let d=map.dimensions();
-        let image=egui::ColorImage::from_rgba_unmultiplied([d.width as usize,d.height as usize],&rgba);
-        let texture=ctx.load_texture("scientific original reference",image,TextureOptions::LINEAR);
-        self.displayed=Some(DisplayRef{receipt,map,texture});
-        self.draft=Draft::default();
-        self.message=None;
+    fn accept(&mut self, ctx: &egui::Context, preview: Preview) {
+        let Preview { receipt, map, rgba } = preview;
+        let d = map.dimensions();
+        let image = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &rgba);
+        let texture = ctx.load_texture("scientific original reference", image, TextureOptions::LINEAR);
+        self.displayed = Some(DisplayRef { receipt, map, texture });
+        self.draft = Draft::default();
+        self.construction = construction::Construction::default();
+        self.message = None;
     }
-    fn poll(&mut self,ctx:&egui::Context) {
-        let ready=self.pending.as_ref().map(Receiver::try_recv);
+    fn poll(&mut self, ctx: &egui::Context) {
+        let ready = self.pending.as_ref().map(Receiver::try_recv);
         match ready {
-            Some(Ok(Ok(preview))) => { self.pending=None; self.accept(ctx,preview); }
-            Some(Ok(Err(error))) => { self.pending=None; self.message=Some(error); }
+            Some(Ok(Ok(preview))) => {
+                self.pending = None;
+                self.accept(ctx, preview);
+            }
+            Some(Ok(Err(error))) => {
+                self.pending = None;
+                self.message = Some(error);
+            }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.pending=None;
-                self.message=Some(tr("Original reference reader stopped before finishing.").to_owned());
+                self.pending = None;
+                self.message = Some(tr("Original reference reader stopped before finishing.").to_owned());
             }
             Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(50)),
             None => {}
         }
     }
     fn clear(&mut self) {
-        if self.pending.is_some() { return; }
-        self.displayed=None;
-        self.message=None;
-        self.draft=Draft::default();
+        if self.pending.is_some() {
+            return;
+        }
+        self.displayed = None;
+        self.message = None;
+        self.draft = Draft::default();
+        self.construction = construction::Construction::default();
         #[cfg(test)]
-        { self.preview_at=None; }
+        {
+            self.preview_at = None;
+        }
     }
-    pub(crate) fn show(&mut self,ui:&mut Ui) {
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
         ui.heading(tr("Original reference study"));
         ui.label(tr("Open a separate still PNG or JPEG. Existing document references stay proxy-only; no source path, receipt, measurement or geometry is saved with the artwork."));
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new(tr("Open original…"))).clicked()
-                && let Some(path)=crate::files::dialog().set_title(tr("Open original reference"))
-                    .add_filter(tr("PNG or JPEG"),&["png","jpg","jpeg"]).pick_file() {
+            if ui.add_enabled(self.pending.is_none(), egui::Button::new(tr("Open original…"))).clicked()
+                && let Some(path) = crate::files::dialog()
+                    .set_title(tr("Open original reference"))
+                    .add_filter(tr("PNG or JPEG"), &["png", "jpg", "jpeg"])
+                    .pick_file()
+            {
                 self.start(path);
             }
-            if ui.add_enabled(self.pending.is_none() && self.displayed.is_some(),egui::Button::new(tr("Clear original"))).clicked() {
+            if ui
+                .add_enabled(
+                    self.pending.is_none() && self.displayed.is_some(),
+                    egui::Button::new(tr("Clear original")),
+                )
+                .clicked()
+            {
                 self.clear();
             }
         });
         if self.pending.is_some() {
-            ui.horizontal(|ui| {ui.spinner();ui.label(tr("Reading a bounded original…"));});
-            if self.displayed.is_some() { ui.label(tr("The previous reference remains until the new source is accepted.")); }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tr("Reading a bounded original…"));
+            });
+            if self.displayed.is_some() {
+                ui.label(tr("The previous reference remains until the new source is accepted."));
+            }
             return;
         }
-        if let Some(error)=&self.message { ui.label(error); }
-        let Some(display)=&self.displayed else {return};
-        receipt_rows(ui,display.receipt,display.map);
+        if let Some(error) = &self.message {
+            ui.label(error);
+        }
+        let Some(display) = &self.displayed else { return };
+        receipt_rows(ui, display.receipt, display.map);
         ui.separator();
         ui.label(tr("Unmanaged, upright, resized preview for landmark placement only. Not an ICC proof or calibrated color reading."));
         ui.label(tr("Click to add numbered landmarks. Measurements are in upright original-image pixels, never millimeters or inferred 3D lengths."));
-        let d=display.map.dimensions();
-        let fit=(ui.available_width().max(1.0).min(600.0)/d.width as f32).min(310.0/d.height as f32);
-        let image=egui::Image::new((display.texture.id(),vec2(d.width as f32*fit,d.height as f32*fit))).sense(Sense::click());
-        let response=ui.add(image);
+        let d = display.map.dimensions();
+        let fit = (ui.available_width().max(1.0).min(600.0) / d.width as f32).min(310.0 / d.height as f32);
+        let image = egui::Image::new((display.texture.id(), vec2(d.width as f32 * fit, d.height as f32 * fit)))
+            .sense(Sense::click());
+        let response = ui.add(image);
         #[cfg(test)]
-        {self.preview_at=Some(response.rect);}
-        let map=display.map;
-        if response.clicked() && let Some(at)=response.interact_pointer_pos()
-            && let Some(unit)=point_in_rect(response.rect,at) {
-            let _=self.draft.add(unit,map);
+        {
+            self.preview_at = Some(response.rect);
         }
-        draw_marks(ui,response.rect,&self.draft);
+        let map = display.map;
+        if response.clicked()
+            && let Some(at) = response.interact_pointer_pos()
+            && let Some(unit) = point_in_rect(response.rect, at)
+        {
+            let _ = self.draft.add(unit, map);
+        }
+        self.construction.overlay(ui, response.rect, &self.draft, map, display.receipt.upright_dimensions());
+        draw_marks(ui, response.rect, &self.draft);
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{}: {}/{}",tr("Landmarks"),self.draft.marks.len(),sr::MAX_LANDMARKS));
-            if ui.add_enabled(!self.draft.marks.is_empty(),egui::Button::new(tr("Remove last"))).clicked() {
-                let _=self.draft.marks.pop();
+            ui.label(format!("{}: {}/{}", tr("Landmarks"), self.draft.marks.len(), sr::MAX_LANDMARKS));
+            if ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Remove last"))).clicked() {
+                let _ = self.draft.marks.pop();
             }
-            if ui.add_enabled(!self.draft.marks.is_empty(),egui::Button::new(tr("Clear landmarks"))).clicked() {
+            if ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Clear landmarks"))).clicked() {
                 self.draft.marks.clear();
             }
         });
-        measurements(ui,&self.draft,map);
-        ui.collapsing(tr("Manual planar registration"),|ui| {
-            self.registration(ui,map);
+        measurements(ui, &self.draft, map);
+        ui.collapsing(tr("Perspective construction"), |ui| {
+            self.construction.controls(ui, &self.draft, map);
+        });
+        ui.collapsing(tr("Manual planar registration"), |ui| {
+            self.registration(ui, map);
         });
     }
-    fn registration(&mut self,ui:&mut Ui,map:sr::PixelMap) {
+    fn registration(&mut self, ui: &mut Ui, map: sr::PixelMap) {
         ui.label(tr("Enter matching target X/Y pixel coordinates manually. Fit is analytical only: no canvas alignment, warp, camera calibration or paint changes."));
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.draft.kind,sr::TransformKind::Similarity,tr("Similarity"));
-            ui.selectable_value(&mut self.draft.kind,sr::TransformKind::Affine,tr("Affine"));
+            ui.selectable_value(&mut self.draft.kind, sr::TransformKind::Similarity, tr("Similarity"));
+            ui.selectable_value(&mut self.draft.kind, sr::TransformKind::Affine, tr("Affine"));
         });
-        for (i,mark) in self.draft.marks.iter_mut().enumerate() {
-            ui.push_id(("reference correspondence",i),|ui| {
-                if let Some(source)=mark.source(map) {
-                    ui.label(format!("#{}  {} {:.2}, {:.2}",i+1,tr("Source"),source.x,source.y));
+        for (i, mark) in self.draft.marks.iter_mut().enumerate() {
+            ui.push_id(("reference correspondence", i), |ui| {
+                if let Some(source) = mark.source(map) {
+                    ui.label(format!("#{}  {} {:.2}, {:.2}", i + 1, tr("Source"), source.x, source.y));
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Target X"));
@@ -222,82 +277,158 @@ impl ReferencePanel {
         }
         match self.draft.registration(map) {
             Ok(fit) => {
-                ui.label(format!("{}: {}   {}: {:.4} px   {}: {:.4} px",tr("Pairs"),fit.point_count(),tr("RMS residual"),fit.rms(),tr("Max residual"),fit.max_error()));
-                if let Some(last)=self.draft.marks.last().and_then(|m|m.source(map))
-                    && let Some(at)=fit.apply(last) {
-                    ui.label(format!("{}: {:.3}, {:.3}",tr("Last source mapped to target"),at.x,at.y));
+                ui.label(format!(
+                    "{}: {}   {}: {:.4} px   {}: {:.4} px",
+                    tr("Pairs"),
+                    fit.point_count(),
+                    tr("RMS residual"),
+                    fit.rms(),
+                    tr("Max residual"),
+                    fit.max_error()
+                ));
+                if let Some(last) = self.draft.marks.last().and_then(|m| m.source(map))
+                    && let Some(at) = fit.apply(last)
+                {
+                    ui.label(format!("{}: {:.3}, {:.3}", tr("Last source mapped to target"), at.x, at.y));
                 }
-                ui.label(tr("Residual is error against the entered targets, not calibration confidence or a judgment of art."));
+                ui.label(tr(
+                    "Residual is error against the entered targets, not calibration confidence or a judgment of art.",
+                ));
             }
-            Err(e) => {ui.label(e);}
+            Err(e) => {
+                ui.label(e);
+            }
         }
     }
 }
-fn receipt_rows(ui:&mut Ui,receipt:sr::CaptureReceipt,map:sr::PixelMap) {
-    let raw=receipt.file_dimensions();
-    let upright=receipt.upright_dimensions();
-    let proxy=map.dimensions();
-    let file=receipt.fingerprint();
-    let format=match receipt.format(){sr::CaptureFormat::Png=>"PNG",sr::CaptureFormat::Jpeg=>"JPEG"};
-    ui.label(format!("{format} · {} × {} {} · {} {}",
-        raw.width,raw.height,tr("encoded pixels"),file.bytes,tr("source bytes")));
-    ui.label(format!("{} {} × {} · {} {} × {}",
-        tr("Upright"),upright.width,upright.height,tr("Preview"),proxy.width,proxy.height));
-    ui.label(format!("{}: {} · {}: {} · {}: {}",
-        tr("Encoded bits per sample/index"),receipt.encoded_bits_per_component(),
-        tr("Encoded components"),receipt.encoded_components(),
-        tr("Decoded bits per pixel"),receipt.decoded_bits_per_pixel()));
-    let metadata=receipt.orientation().map_or_else(||tr("not reported").to_owned(),|o|o.to_string());
-    ui.label(format!("{}: {} · {}: {}",tr("EXIF orientation"),metadata,tr("Applied orientation"),receipt.applied_orientation()));
-    ui.label(format!("{}: {}",tr("ICC bytes"),receipt.icc().map_or_else(||tr("not reported / unknown").to_owned(), |f|format!("{} {}",f.bytes,tr("bytes (not interpreted)")))));
-    ui.collapsing(tr("Source fingerprints"),|ui| {
-        ui.label(format!("{}: {}",tr("Original SHA-256"),file.hex()));
-        for (name,stamp) in [(tr("ICC SHA-256"),receipt.icc()),(tr("EXIF SHA-256"),receipt.exif())] {
-            ui.label(format!("{name}: {}",stamp.map_or_else(||tr("not reported").to_owned(),|f|format!("{} · {} {}",f.hex(),f.bytes,tr("bytes")))));
+fn receipt_rows(ui: &mut Ui, receipt: sr::CaptureReceipt, map: sr::PixelMap) {
+    let raw = receipt.file_dimensions();
+    let upright = receipt.upright_dimensions();
+    let proxy = map.dimensions();
+    let file = receipt.fingerprint();
+    let format = match receipt.format() {
+        sr::CaptureFormat::Png => "PNG",
+        sr::CaptureFormat::Jpeg => "JPEG",
+    };
+    ui.label(format!(
+        "{format} · {} × {} {} · {} {}",
+        raw.width,
+        raw.height,
+        tr("encoded pixels"),
+        file.bytes,
+        tr("source bytes")
+    ));
+    ui.label(format!(
+        "{} {} × {} · {} {} × {}",
+        tr("Upright"),
+        upright.width,
+        upright.height,
+        tr("Preview"),
+        proxy.width,
+        proxy.height
+    ));
+    ui.label(format!(
+        "{}: {} · {}: {} · {}: {}",
+        tr("Encoded bits per sample/index"),
+        receipt.encoded_bits_per_component(),
+        tr("Encoded components"),
+        receipt.encoded_components(),
+        tr("Decoded bits per pixel"),
+        receipt.decoded_bits_per_pixel()
+    ));
+    let metadata = receipt.orientation().map_or_else(|| tr("not reported").to_owned(), |o| o.to_string());
+    ui.label(format!(
+        "{}: {} · {}: {}",
+        tr("EXIF orientation"),
+        metadata,
+        tr("Applied orientation"),
+        receipt.applied_orientation()
+    ));
+    ui.label(format!(
+        "{}: {}",
+        tr("ICC bytes"),
+        receipt.icc().map_or_else(
+            || tr("not reported / unknown").to_owned(),
+            |f| format!("{} {}", f.bytes, tr("bytes (not interpreted)"))
+        )
+    ));
+    ui.collapsing(tr("Source fingerprints"), |ui| {
+        ui.label(format!("{}: {}", tr("Original SHA-256"), file.hex()));
+        for (name, stamp) in [(tr("ICC SHA-256"), receipt.icc()), (tr("EXIF SHA-256"), receipt.exif())] {
+            ui.label(format!(
+                "{name}: {}",
+                stamp.map_or_else(
+                    || tr("not reported").to_owned(),
+                    |f| format!("{} · {} {}", f.hex(), f.bytes, tr("bytes"))
+                )
+            ));
         }
-        ui.label(tr("These identify the read bytes; they do not validate a camera, profile or later replacement file."));
+        ui.label(tr(
+            "These identify the read bytes; they do not validate a camera, profile or later replacement file.",
+        ));
     });
 }
-fn point_in_rect(rect:Rect,at:Pos2)->Option<sr::Point> {
-    if !rect.contains(at) || rect.width()<=0.0 || rect.height()<=0.0 {return None;}
-    let x=f64::from((at.x-rect.left())/rect.width());
-    let y=f64::from((at.y-rect.top())/rect.height());
-    (x.is_finite() && y.is_finite()).then_some(sr::Point{x:x.clamp(0.0,1.0),y:y.clamp(0.0,1.0)})
+fn point_in_rect(rect: Rect, at: Pos2) -> Option<sr::Point> {
+    if !rect.contains(at) || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let x = f64::from((at.x - rect.left()) / rect.width());
+    let y = f64::from((at.y - rect.top()) / rect.height());
+    (x.is_finite() && y.is_finite()).then_some(sr::Point { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0) })
 }
-fn draw_marks(ui:&Ui,rect:Rect,draft:&Draft) {
-    let painter=ui.painter().with_clip_rect(rect);
-    let mut previous=None;
-    for (i,mark) in draft.marks.iter().enumerate() {
-        let Some(p)=mark.unit else {continue};
-        let at=Pos2::new(rect.left()+p.x as f32*rect.width(),rect.top()+p.y as f32*rect.height());
-        if let Some(last)=previous {
-            painter.line_segment([last,at],Stroke::new(2.5,Color32::BLACK));
-            painter.line_segment([last,at],Stroke::new(1.0,Color32::WHITE));
+fn draw_marks(ui: &Ui, rect: Rect, draft: &Draft) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let mut previous = None;
+    for (i, mark) in draft.marks.iter().enumerate() {
+        let Some(p) = mark.unit else { continue };
+        let at = Pos2::new(rect.left() + p.x as f32 * rect.width(), rect.top() + p.y as f32 * rect.height());
+        if let Some(last) = previous {
+            painter.line_segment([last, at], Stroke::new(2.5, Color32::BLACK));
+            painter.line_segment([last, at], Stroke::new(1.0, Color32::WHITE));
         }
-        painter.circle_filled(at,5.0,Color32::BLACK);
-        painter.circle_stroke(at,4.0,Stroke::new(1.5,Color32::WHITE));
-        painter.text(at+vec2(7.0,4.0),Align2::LEFT_TOP,(i+1).to_string(),FontId::proportional(12.0),Color32::WHITE);
-        previous=Some(at);
+        painter.circle_filled(at, 5.0, Color32::BLACK);
+        painter.circle_stroke(at, 4.0, Stroke::new(1.5, Color32::WHITE));
+        painter.text(
+            at + vec2(7.0, 4.0),
+            Align2::LEFT_TOP,
+            (i + 1).to_string(),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+        previous = Some(at);
     }
 }
-fn measurements(ui:&mut Ui,draft:&Draft,map:sr::PixelMap) {
-    let points=draft.points(map);
-    if let [a,b,..]=points.as_slice()
-        && let Some(length)=sr::distance(*a,*b) {
-        ui.label(format!("{}: {:.3} px",tr("Length #1–2"),length));
+fn measurements(ui: &mut Ui, draft: &Draft, map: sr::PixelMap) {
+    let points = draft.points(map);
+    if let [a, b, ..] = points.as_slice()
+        && let Some(length) = sr::distance(*a, *b)
+    {
+        ui.label(format!("{}: {:.3} px", tr("Length #1–2"), length));
     }
-    if let [a,b,c,..]=points.as_slice() {
-        ui.label(format!("{}: {}",tr("Angle #1–2–3"),sr::angle_degrees(*b,*a,*c).map_or_else(||tr("undefined").to_owned(),|v|format!("{v:.3}°"))));
+    if let [a, b, c, ..] = points.as_slice() {
+        ui.label(format!(
+            "{}: {}",
+            tr("Angle #1–2–3"),
+            sr::angle_degrees(*b, *a, *c).map_or_else(|| tr("undefined").to_owned(), |v| format!("{v:.3}°"))
+        ));
     }
-    if let [a,b,c,d,..]=points.as_slice() {
-        ui.label(format!("{}: {}",tr("Length ratio #1–2 / #3–4"),sr::length_ratio(*a,*b,*c,*d).map_or_else(||tr("undefined").to_owned(),|v|format!("{v:.4}"))));
+    if let [a, b, c, d, ..] = points.as_slice() {
+        ui.label(format!(
+            "{}: {}",
+            tr("Length ratio #1–2 / #3–4"),
+            sr::length_ratio(*a, *b, *c, *d).map_or_else(|| tr("undefined").to_owned(), |v| format!("{v:.4}"))
+        ));
     }
-    if points.len()>=3 {
-        ui.label(format!("{}: {}",tr("Polygon area (all marks, closed)"),
-            sr::polygon_area(&points).map_or_else(||tr("intersecting or degenerate").to_owned(),|v|format!("{v:.3} px²"))));
+    if points.len() >= 3 {
+        ui.label(format!(
+            "{}: {}",
+            tr("Polygon area (all marks, closed)"),
+            sr::polygon_area(&points)
+                .map_or_else(|| tr("intersecting or degenerate").to_owned(), |v| format!("{v:.3} px²"))
+        ));
     }
-    if let Some(last)=points.last() {
-        ui.label(format!("{}: {:.3}, {:.3} px",tr("Last original upright point"),last.x,last.y));
+    if let Some(last) = points.last() {
+        ui.label(format!("{}: {:.3}, {:.3} px", tr("Last original upright point"), last.x, last.y));
     }
 }
 
@@ -305,65 +436,80 @@ fn measurements(ui:&mut Ui,draft:&Draft,map:sr::PixelMap) {
 mod tests {
     use super::*;
     use image::ImageEncoder as _;
-    fn preview(width:u32,height:u32)->Preview {
-        let rgba=image::RgbaImage::from_pixel(width,height,image::Rgba([20,110,200,255]));
-        let mut bytes=Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes).write_image(rgba.as_raw(),width,height,image::ColorType::Rgba8.into()).unwrap();
-        let (receipt,picture)=sr::capture_bytes(&bytes).unwrap();
+    fn preview(width: u32, height: u32) -> Preview {
+        let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([20, 110, 200, 255]));
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(rgba.as_raw(), width, height, image::ColorType::Rgba8.into())
+            .unwrap();
+        let (receipt, picture) = sr::capture_bytes(&bytes).unwrap();
         assert!(receipt.matches_bytes(&bytes));
-        Preview::from_capture(receipt,picture).unwrap()
+        Preview::from_capture(receipt, picture).unwrap()
     }
-    fn p(x:f64,y:f64)->sr::Point{sr::Point{x,y}}
+    fn p(x: f64, y: f64) -> sr::Point {
+        sr::Point { x, y }
+    }
     #[test]
     fn original_preview_geometry_and_manual_correspondence() {
-        let preview=preview(3001,5);
-        assert_eq!(preview.map.dimensions(),sr::Dimensions{width:2048,height:3});
-        assert_eq!(preview.rgba.len(),2048*3*4);
+        let preview = preview(3001, 5);
+        assert_eq!(preview.map.dimensions(), sr::Dimensions { width: 2048, height: 3 });
+        assert_eq!(preview.rgba.len(), 2048 * 3 * 4);
         assert!(!preview.map.is_proxy_only());
-        let mut draft=Draft::default();
-        for (x,y) in [(0.,0.),(1.,0.),(1.,1.),(0.,1.)] {
-            assert!(draft.add(p(x,y),preview.map));
+        let mut draft = Draft::default();
+        for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+            assert!(draft.add(p(x, y), preview.map));
         }
-        assert_eq!(draft.points(preview.map),vec![p(0.,0.),p(3001.,0.),p(3001.,5.),p(0.,5.)]);
-        assert_eq!(sr::polygon_area(&draft.points(preview.map)),Some(15005.));
+        assert_eq!(draft.points(preview.map), vec![p(0., 0.), p(3001., 0.), p(3001., 5.), p(0., 5.)]);
+        assert_eq!(sr::polygon_area(&draft.points(preview.map)), Some(15005.));
         assert!(draft.registration(preview.map).is_err());
         for mark in &mut draft.marks {
-            let s=mark.source(preview.map).unwrap();
-            mark.target_x=(2.*s.x+3.).to_string();
-            mark.target_y=(2.*s.y-7.).to_string();
+            let s = mark.source(preview.map).unwrap();
+            mark.target_x = (2. * s.x + 3.).to_string();
+            mark.target_y = (2. * s.y - 7.).to_string();
         }
-        let fit=draft.registration(preview.map).unwrap();
-        assert!(fit.rms()<1e-8);
-        let q=fit.apply(p(10.,4.)).unwrap();
-        assert!((q.x-23.).abs()<1e-8 && (q.y-1.).abs()<1e-8);
-        draft.marks[0].target_x="NaN".to_owned();
+        let fit = draft.registration(preview.map).unwrap();
+        assert!(fit.rms() < 1e-8);
+        let q = fit.apply(p(10., 4.)).unwrap();
+        assert!((q.x - 23.).abs() < 1e-8 && (q.y - 1.).abs() < 1e-8);
+        draft.marks[0].target_x = "NaN".to_owned();
         assert!(draft.registration(preview.map).is_err());
     }
     #[test]
     fn native_preview_click_maps_real_original_and_replacement_clears() {
         use egui::{Event, Modifiers, PointerButton, RawInput};
-        let ctx=egui::Context::default();
-        let mut panel=ReferencePanel::default();
-        panel.accept(&ctx,preview(3001,1001));
-        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.,1200.));
-        let mut at=Pos2::ZERO;
+        let ctx = egui::Context::default();
+        let mut panel = ReferencePanel::default();
+        panel.accept(&ctx, preview(3001, 1001));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 1200.));
+        let mut at = Pos2::ZERO;
         for step in 0..6 {
-            let press=|pressed|Event::PointerButton{pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
-            let events=match step{2=>vec![Event::PointerMoved(at)],3=>vec![press(true)],4=>vec![press(false)],_=>Vec::new()};
-            let raw=RawInput{screen_rect:Some(screen),time:Some(f64::from(step)/60.),events,..Default::default()};
-            let mut output=ctx.clone().run_ui(raw,|ui|panel.show(ui));
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let events = match step {
+                2 => vec![Event::PointerMoved(at)],
+                3 => vec![press(true)],
+                4 => vec![press(false)],
+                _ => Vec::new(),
+            };
+            let raw =
+                RawInput { screen_rect: Some(screen), time: Some(f64::from(step) / 60.), events, ..Default::default() };
+            let mut output = ctx.clone().run_ui(raw, |ui| panel.show(ui));
             output.textures_delta.clear();
-            at=panel.preview_at.unwrap().center();
+            at = panel.preview_at.unwrap().center();
         }
-        assert_eq!(panel.draft.marks.len(),1);
-        let map=panel.displayed.as_ref().unwrap().map;
-        let point=panel.draft.marks[0].source(map).unwrap();
-        assert!((point.x-1500.5).abs()<0.01 && (point.y-500.5).abs()<0.01,"{point:?}");
-        let last=panel.displayed.as_ref().unwrap().receipt.fingerprint();
-        panel.accept(&ctx,preview(11,7));
-        assert_ne!(last,panel.displayed.as_ref().unwrap().receipt.fingerprint());
+        assert_eq!(panel.draft.marks.len(), 1);
+        let map = panel.displayed.as_ref().unwrap().map;
+        let point = panel.draft.marks[0].source(map).unwrap();
+        assert!((point.x - 1500.5).abs() < 0.01 && (point.y - 500.5).abs() < 0.01, "{point:?}");
+        let last = panel.displayed.as_ref().unwrap().receipt.fingerprint();
+        panel.accept(&ctx, preview(11, 7));
+        assert_ne!(last, panel.displayed.as_ref().unwrap().receipt.fingerprint());
         assert!(panel.draft.marks.is_empty());
-        assert_eq!(panel.displayed.as_ref().unwrap().map.dimensions(),sr::Dimensions{width:11,height:7});
+        assert_eq!(panel.displayed.as_ref().unwrap().map.dimensions(), sr::Dimensions { width: 11, height: 7 });
         panel.clear();
         assert!(panel.displayed.is_none());
     }

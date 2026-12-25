@@ -324,7 +324,7 @@ impl MunsellPicker {
                         match self.study.view {
                             StudyView::Context => self.context_lab(ui, width, base, index, rgb),
                             StudyView::Appearance => self.appearance_lab(ui, width, base, index, rgb),
-                            StudyView::Path => self.study.path.show(ui,index,palettes),
+                            StudyView::Path => self.study.path.show(ui, index, palettes),
                             _ => self.compare(ui, width, base, index, rgb),
                         }
                     }

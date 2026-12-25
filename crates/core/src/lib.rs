@@ -62,7 +62,6 @@ mod colour;
 mod colour_blob;
 mod colour_drag;
 pub mod colour_education;
-pub mod optical_study;
 #[cfg(test)]
 mod colour_fill_tests;
 mod colour_models;
@@ -166,8 +165,10 @@ mod open_marks;
 mod open_memory_tests;
 #[cfg(test)]
 mod open_twice_tests;
+pub mod optical_study;
 mod pacing;
 mod palettes;
+pub mod paper_tooth;
 #[cfg(test)]
 mod pen_pressure_tests;
 mod perceptual_palette;
@@ -175,11 +176,11 @@ mod pick;
 mod pickers;
 #[cfg(test)]
 mod psd_fit_tests;
+pub mod scientific_analysis;
 mod scroll;
 #[cfg(test)]
 mod vector_cut_speed_tests;
 pub mod viewing_conditions;
-pub mod scientific_analysis;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 mod app_api;
@@ -194,6 +195,7 @@ mod laid_beside_tests;
 mod layer_fingers;
 #[cfg(test)]
 mod outline_tests;
+pub mod paint_film_lab;
 mod paper_picture;
 mod plugin_api;
 mod plugin_artwork;
@@ -223,6 +225,7 @@ mod pressure;
 mod previous;
 mod project;
 mod projection;
+pub mod projective_study;
 mod quick_menu;
 mod quickshape;
 #[cfg(test)]
@@ -236,7 +239,6 @@ mod quickshape_undo_tests;
 mod recolor;
 mod reference_view;
 mod reference_window;
-pub mod scientific_reference;
 #[cfg(test)]
 mod refused_work_tests;
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -247,6 +249,7 @@ mod round_trip_tests;
 mod row_drag;
 mod run_ends;
 mod scene3d;
+pub mod scientific_reference;
 #[cfg(test)]
 mod select_finger_tests;
 mod selection;
@@ -366,8 +369,7 @@ pub use brush_library::{
 pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
-pub use colour::{ProfileProof,ProfileCapabilityProof};
-pub use procraft_engine::cms::IccCapability;
+pub use colour::{ProfileCapabilityProof, ProfileProof};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
 };
@@ -474,6 +476,7 @@ pub use presets::{
     preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
+pub use procraft_engine::cms::IccCapability;
 pub use procraft_engine::message;
 pub use procraft_gpu::ViewStudy;
 pub use project::{
@@ -494,8 +497,8 @@ pub use reference_view::{
     reference_picture_rect, reference_view_pinched,
 };
 pub use reference_window::{
-    ScientificSource, ScientificRoute, ScientificStamp, ScientificSnapshot, ScientificSnapshotError,
-    ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, reference_picture_size,
+    ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, ScientificRoute,
+    ScientificSnapshot, ScientificSnapshotError, ScientificSource, ScientificStamp, reference_picture_size,
     reference_window_first_size, reference_window_fitted, reference_window_size,
 };
 pub use row_drag::{ROW_HOLD_EDGE, ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
@@ -1199,7 +1202,8 @@ pub(crate) struct State {
     pub(crate) board: Box<board::Board>,
     /// The picture the Reference windows showed of the canvas last: the edits, the composites
     /// drawn and the size it was read at, and it ([`CanvasSession::reference_canvas`]).
-    pub(crate) reference_canvas: Option<(u64, u64, u32, Arc<crate::ThumbnailImage>, reference_window::ReferenceCanvasProfile)>,
+    pub(crate) reference_canvas:
+        Option<(u64, u64, u32, Arc<crate::ThumbnailImage>, reference_window::ReferenceCanvasProfile)>,
     /// The eyedropper picks from the current layer alone, not the canvas as composited.
     /// Where the middle of one of the surround grid's lines is, across and down (window pixels);
     /// none given, half a point in from the top-left corner.

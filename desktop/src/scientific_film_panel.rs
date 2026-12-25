@@ -1,0 +1,358 @@
+//! Hypothetical virtual-film experiments. No CanvasSession, layer, brush,
+//! pigment identity, document or file owner is reachable from this panel.
+use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
+use procraft_core::{
+    paint_film_lab::{self as lab, Film, LabError, MediumState},
+    tr,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+enum Page {
+    #[default]
+    Hiding,
+    Interface,
+    Order,
+    Rewet,
+}
+impl Page {
+    const ALL: [Self; 4] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hiding => tr("Hiding & coverage"),
+            Self::Interface => tr("Clear interface"),
+            Self::Order => tr("Layer order"),
+            Self::Rewet => tr("Rewet & lock"),
+        }
+    }
+}
+pub(crate) struct FilmPanel {
+    page: Page,
+    film: Film,
+    indices: [f64; 2],
+    one_way: [f64; 3],
+    backing: [f64; 3],
+    a: Film,
+    b: Film,
+    ground: [f64; 3],
+    amount: [f64; 3],
+    mosaic: f64,
+    lift: f64,
+    #[cfg(test)]
+    targets: Vec<(Page, Rect)>,
+}
+impl Default for FilmPanel {
+    fn default() -> Self {
+        Self {
+            page: Page::Hiding,
+            film: Film { coverage: 0.72, ..Default::default() },
+            indices: [1., 1.5],
+            one_way: [0.8, 0.4, 0.7],
+            backing: [0.65, 0.20, 0.45],
+            a: Film { absorption: [0.2, 1.8, 2.5], scattering: [0.8, 0.8, 0.8], thickness: 0.8, coverage: 1. },
+            b: Film { absorption: [2., 0.45, 0.2], scattering: [0.4, 1.2, 1.4], thickness: 0.6, coverage: 1. },
+            ground: [0.85; 3],
+            amount: [4., 8., 5.],
+            mosaic: 0.5,
+            lift: 0.55,
+            #[cfg(test)]
+            targets: Vec::new(),
+        }
+    }
+}
+impl FilmPanel {
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
+        ui.heading(tr("Paint Film Lab"));
+        ui.label(tr("Hypothetical virtual three-band terms, not measured artist pigments, actual film chemistry or a calibrated display. No changes to the painting."));
+        #[cfg(test)]
+        self.targets.clear();
+        ui.horizontal_wrapped(|ui| {
+            for page in Page::ALL {
+                let response = ui.selectable_label(self.page == page, page.name());
+                #[cfg(test)]
+                self.targets.push((page, response.rect));
+                if response.clicked() {
+                    self.page = page;
+                }
+            }
+            if ui.button(tr("Reset virtual examples")).clicked() {
+                let page = self.page;
+                *self = Self::default();
+                self.page = page;
+            }
+        });
+        ui.separator();
+        match self.page {
+            Page::Hiding => self.hiding(ui),
+            Page::Interface => self.interface(ui),
+            Page::Order => self.order(ui),
+            Page::Rewet => self.rewet(ui),
+        }
+    }
+    fn hiding(&mut self, ui: &mut Ui) {
+        ui.small(tr("A finite diffuse two-flux film on black/white backings. Optical transmission and geometric area coverage are separate variables."));
+        film_knobs(ui, tr("Film"), &mut self.film, true);
+        ui.separator();
+        match lab::hiding_study(self.film) {
+            Err(e) => error(ui, e),
+            Ok(s) => {
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, tr("Full film on black"), s.dark_full);
+                    swatch(ui, tr("Full film on white"), s.light_full);
+                    swatch(ui, tr("Area coverage / black"), s.dark_covered);
+                    swatch(ui, tr("Area coverage / white"), s.light_covered);
+                });
+                ui.label(format!("{} {:.1}%", tr("Geometric coverage"), s.coverage * 100.));
+                ratio_line(ui, tr("Full-film hiding ratio"), s.hiding_ratio_full, s.delta_y_full);
+                ratio_line(ui, tr("With area coverage"), s.hiding_ratio_covered, s.delta_y_covered);
+                ui.small(tr("Ratio = relative Y on black / Y on white; undefined if white-backed Y is zero. It is not universal opacity."));
+                ui.separator();
+                ui.label(tr("Isolated film energy split (per virtual band)"));
+                for (name, band) in ["R", "G", "B"].into_iter().zip(s.bands) {
+                    energy(ui, name, [band.reflectance, band.transmittance, band.absorption]);
+                }
+            }
+        }
+    }
+    fn interface(&mut self, ui: &mut Ui) {
+        ui.small(tr("A deliberately limited normal-incidence dielectric boundary with separate internal attenuation. No angular gloss, roughness, BRDF or real varnish prediction."));
+        let [n1, n2] = &mut self.indices;
+        ui.horizontal_wrapped(|ui| {
+            scalar(ui, tr("Incident index"), n1, 1.0..=4., 0.01);
+            scalar(ui, tr("Second index"), n2, 1.0..=4., 0.01);
+        });
+        triple(ui, tr("One-way internal transmission"), &mut self.one_way, 1., 0.01);
+        triple(ui, tr("Opaque backing · linear terms"), &mut self.backing, 1., 0.01);
+        match lab::interface_study(*n1, *n2, self.one_way, self.backing) {
+            Err(e) => error(ui, e),
+            Ok(s) => {
+                ui.separator();
+                ui.label(format!("{} {:.3}%", tr("Boundary reflectance at normal incidence"), 100. * s.f0));
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, tr("Virtual backing"), self.backing);
+                    swatch(ui, tr("Total reflected terms"), s.total);
+                });
+                numbers(ui, tr("Interface contribution"), s.surface);
+                numbers(ui, tr("Body return contribution"), s.body);
+                numbers(ui, tr("Unreturned terms"), s.loss);
+                ui.small(tr("Contribution vectors are linear terms; the total swatch is their encoded display preview, not a surface measurement."));
+            }
+        }
+    }
+    fn order(&mut self, ui: &mut Ui) {
+        ui.small(tr("Two full-coverage diffuse films on one identical opaque ground. Reverse layer order, then compare with an independent spatial patch average."));
+        ui.collapsing(tr("Film A coefficients"), |ui| film_knobs(ui, "A", &mut self.a, false));
+        ui.collapsing(tr("Film B coefficients"), |ui| film_knobs(ui, "B", &mut self.b, false));
+        triple(ui, tr("Shared opaque ground · linear terms"), &mut self.ground, 1., 0.01);
+        scalar(ui, tr("Separate patch area A"), &mut self.mosaic, 0.0..=1., 0.01);
+        match lab::order_study(self.a, self.b, self.ground, self.mosaic) {
+            Err(e) => error(ui, e),
+            Ok(s) => {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, tr("A alone on ground"), s.a_over_ground);
+                    swatch(ui, tr("B alone on ground"), s.b_over_ground);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, tr("A above B"), s.a_over_b);
+                    swatch(ui, tr("B above A"), s.b_over_a);
+                    swatch(ui, tr("Separate-patch area average"), s.spatial_mix);
+                });
+                ui.label(format!("{} {:+.5}", tr("Y(A above B) − Y(B above A)"), s.delta_y_order));
+                ui.label(format!(
+                    "{} {:.1}% / {:.1}%",
+                    tr("Area average A/B"),
+                    100. * s.mosaic_fraction,
+                    100. * (1. - s.mosaic_fraction)
+                ));
+                ui.small(tr("Patch averaging is an electronic linear-light area calculation, not intimate pigment mixing or a third layer order."));
+            }
+        }
+    }
+    fn rewet(&mut self, ui: &mut Ui) {
+        ui.small(tr("A conserved virtual event ledger: dry into a re-dispersible deposit or a locked film; add water, then move a chosen fraction of the re-dispersible deposit into suspension. Not a real medium recipe or predicted drying time."));
+        let [p, w, add] = &mut self.amount;
+        scalar(ui, tr("Initial pigment amount"), p, 0.0..=lab::MAX_VIRTUAL_AMOUNT, 0.25);
+        scalar(ui, tr("Initial water amount (>0)"), w, 0.01..=lab::MAX_VIRTUAL_AMOUNT, 0.25);
+        scalar(ui, tr("Water added after drying"), add, 0.0..=lab::MAX_VIRTUAL_AMOUNT, 0.25);
+        scalar(ui, tr("Fraction re-dispersed from available deposit"), &mut self.lift, 0.0..=1., 0.01);
+        match lab::rewet_study(*p, *w, *add, self.lift) {
+            Err(e) => error(ui, e),
+            Ok(s) => {
+                ui.separator();
+                let max = (*p + (*w).max(*add)).max(1.);
+                ui.small(tr("Bars share a single virtual amount scale; colors are category keys only."));
+                medium_bar(ui, tr("Initial"), s.initial, max);
+                ui.separator();
+                medium_bar(ui, tr("Re-dispersible / dry"), s.rewettable_dry, max);
+                medium_bar(ui, tr("Re-dispersible / water returned"), s.rewettable_after, max);
+                ui.separator();
+                medium_bar(ui, tr("Locked / dry"), s.locked_dry, max);
+                medium_bar(ui, tr("Locked / water returned"), s.locked_after, max);
+                ui.label(format!(
+                    "{} {:.3} · {} {:.3}",
+                    tr("Water evaporated"),
+                    s.evaporated_water,
+                    tr("Water supplied"),
+                    s.supplied_water
+                ));
+                ui.label(format!("{} {:.1}%", tr("Requested re-dispersible fraction"), s.lift_fraction * 100.));
+            }
+        }
+    }
+}
+fn error(ui: &mut Ui, e: LabError) {
+    ui.label(e.to_string());
+}
+fn scalar(ui: &mut Ui, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.add(egui::DragValue::new(v).range(range).speed(speed).max_decimals(4));
+    });
+}
+fn triple(ui: &mut Ui, label: &str, v: &mut [f64; 3], maximum: f64, speed: f64) {
+    ui.label(label);
+    ui.horizontal_wrapped(|ui| {
+        for (ch, x) in ["R", "G", "B"].into_iter().zip(v.iter_mut()) {
+            ui.add(egui::DragValue::new(x).range(0.0..=maximum).speed(speed).prefix(format!("{ch} ")).max_decimals(4));
+        }
+    });
+}
+fn film_knobs(ui: &mut Ui, label: &str, film: &mut Film, coverage: bool) {
+    ui.strong(label);
+    triple(ui, tr("Illustrative absorption K"), &mut film.absorption, lab::MAX_COEFFICIENT, 0.05);
+    triple(ui, tr("Illustrative scattering S"), &mut film.scattering, lab::MAX_COEFFICIENT, 0.05);
+    scalar(ui, tr("Virtual thickness"), &mut film.thickness, 0.0..=lab::MAX_THICKNESS, 0.05);
+    if coverage {
+        scalar(ui, tr("Geometric coverage"), &mut film.coverage, 0.0..=1., 0.01);
+    } else {
+        ui.small(tr("Full coverage fixed for this ordered-film study."));
+    }
+}
+fn swatch(ui: &mut Ui, label: &str, linear: [f64; 3]) {
+    ui.vertical(|ui| {
+        ui.label(label);
+        match lab::srgb_hex(linear) {
+            Ok(rgb) => {
+                let [_, r, g, b] = rgb.to_be_bytes();
+                let [lr, lg, lb] = linear;
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width().clamp(30., 112.), 54.), Sense::hover());
+                ui.painter().rect_filled(rect, 3., Color32::from_rgb(r, g, b));
+                ui.monospace(format!("#{rgb:06X}"));
+                ui.small(format!("{lr:.3}, {lg:.3}, {lb:.3}"));
+            }
+            Err(e) => error(ui, e),
+        }
+    });
+}
+fn numbers(ui: &mut Ui, label: &str, [r, g, b]: [f64; 3]) {
+    ui.label(format!("{label}: {r:.4}, {g:.4}, {b:.4}"));
+}
+fn ratio_line(ui: &mut Ui, label: &str, ratio: Option<f64>, delta: f64) {
+    let ratio = ratio.map_or_else(|| tr("undefined").to_owned(), |x| format!("{x:.4}"));
+    ui.label(format!("{label}: {ratio} · ΔY {delta:.4}"));
+}
+fn stacked(ui: &mut Ui, parts: &[(f64, Color32)], max: f64) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 480.), 13.), Sense::hover());
+    ui.painter().rect_filled(r, 2., ui.visuals().extreme_bg_color);
+    let mut x = r.left();
+    for &(f, c) in parts {
+        let end = (x + r.width() * (f / max.max(1e-9)).clamp(0., 1.) as f32).min(r.right());
+        ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.top()), pos2(end, r.bottom())), 0., c);
+        x = end;
+    }
+}
+fn energy(ui: &mut Ui, name: &str, [r, t, a]: [f64; 3]) {
+    ui.label(format!(
+        "{name}: {} {:.3} · {} {:.3} · {} {:.3}",
+        tr("Reflection"),
+        r,
+        tr("Transmission"),
+        t,
+        tr("Absorption"),
+        a
+    ));
+    stacked(
+        ui,
+        &[
+            (r, Color32::from_rgb(118, 187, 154)),
+            (t, Color32::from_rgb(112, 160, 221)),
+            (a, Color32::from_rgb(213, 139, 92)),
+        ],
+        1.,
+    );
+}
+fn medium_bar(ui: &mut Ui, label: &str, m: MediumState, max: f64) {
+    ui.strong(label);
+    ui.label(format!(
+        "{} {:.3} · {} {:.3} · {} {:.3} · {} {:.3} · {} {:.3}",
+        tr("Water"),
+        m.water,
+        tr("Suspended"),
+        m.suspended,
+        tr("Deposited"),
+        m.deposited,
+        tr("Locked"),
+        m.locked,
+        tr("Total pigment"),
+        m.pigment()
+    ));
+    stacked(
+        ui,
+        &[
+            (m.water, Color32::from_rgb(112, 160, 221)),
+            (m.suspended, Color32::from_rgb(118, 187, 154)),
+            (m.deposited, Color32::from_rgb(213, 165, 94)),
+            (m.locked, Color32::from_rgb(143, 120, 185)),
+        ],
+        max,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scientific_film_panel_native_selection_and_distinct_studies() {
+        let mut panel = FilmPanel::default();
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1100.));
+        let mut time = 0.;
+        let mut run = |panel: &mut FilmPanel, events: Vec<egui::Event>| {
+            time += 1. / 60.;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() },
+                |ui| panel.show(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let before = panel.film;
+        let _ = run(&mut panel, vec![]);
+        let output = run(&mut panel, vec![]);
+        assert!(!output.shapes.is_empty());
+        let hiding = lab::hiding_study(panel.film).unwrap();
+        assert_ne!(hiding.dark_full, hiding.dark_covered);
+        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Hiding] {
+            let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let _ = run(&mut panel, vec![egui::Event::PointerMoved(p)]);
+            let _ = run(&mut panel, vec![pointer(true)]);
+            let output = run(&mut panel, vec![pointer(false)]);
+            assert!(!output.shapes.is_empty());
+            assert_eq!(panel.page, target);
+            assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+        }
+        let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();
+        assert_ne!(s.a_over_b, s.b_over_a);
+        assert_ne!(s.spatial_mix, s.a_over_b);
+        let r = lab::rewet_study(4., 8., 5., 0.55).unwrap();
+        assert_eq!(r.rewettable_after.pigment(), r.locked_after.pigment());
+        assert!(r.rewettable_after.suspended > r.locked_after.suspended);
+    }
+}

@@ -6099,6 +6099,80 @@ mod tests {
     }
 
     #[test]
+    fn paper_tooth_native_active_plugin_height_capture_preserves_live_paper_and_other_maps() {
+        use crate::paper_tooth::{Error, Field, Fingerprint, Maps, Origin, Preset, Settings, response};
+        const PAPER: &str = INFINITE;
+        let dir = store("paper-tooth-scientific-native");
+        let plugins = featured_app(&dir, PAPER, "paper");
+        let s = crate::CanvasSession::new(64, 48);
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(matches!(s.capture_tooth_paper(), Err(Error::NoPaper)));
+        assert!(plugins.set_on(PAPER.to_owned(), true));
+        // Genuine native Paper plugin includes a real existing stock
+        // grain, not a fabricated CanvasPaper record.
+        assert!(plugins.set_slider(format!("{PAPER}.kind"), 7.0).is_some());
+        assert_eq!(plugins.set_texture(format!("{PAPER}.texture"), 19), Some(19));
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 0.5).is_some());
+        s.use_plugins(Arc::clone(&plugins));
+        let actual = s.shared.lock().plugin_paper.clone().unwrap();
+        let original = procraft_engine::textures::grain_at(18, procraft_engine::textures::TEXTURE_SIZE).unwrap();
+        assert_eq!(actual.tile, original);
+        let info = s.info();
+        let layers = s.layers();
+        let brush = s.current_brush();
+        let color = s.color();
+        let background = s.background();
+        let shot = s.capture_tooth_paper().unwrap();
+        assert_eq!(shot.receipt.original_tile, Fingerprint::of(&actual.tile));
+        assert_eq!(
+            (shot.receipt.strength, shot.receipt.scale, shot.receipt.depth, shot.receipt.tooth),
+            (actual.strength, actual.scale, actual.depth, actual.tooth)
+        );
+        assert!(!shot.receipt.picture_derived);
+        assert!(
+            matches!(shot.height.origin(),Origin::NativeHeight{source_sha256,source_side:256,picture_derived:false}
+            if *source_sha256==Fingerprint::of(&actual.tile))
+        );
+        let mut fields = Maps::synthetic(Preset::Granular);
+        let previous = fields.clone();
+        fields.replace(Field::Height, shot.height).unwrap();
+        assert_eq!(fields.get(Field::Absorption), previous.get(Field::Absorption));
+        assert_eq!(fields.get(Field::Fiber), previous.get(Field::Fiber));
+        let stamp = s.capture_tooth_brush().unwrap();
+        let preview = response(&fields, &stamp, Settings::default()).unwrap();
+        assert_eq!(preview.totals.delivered, preview.totals.absorbed + preview.totals.surface);
+        assert_eq!(s.shared.lock().plugin_paper.as_ref(), Some(&actual));
+        assert_eq!(s.layers(), layers);
+        assert_eq!(s.current_brush(), brush);
+        assert_eq!(s.color(), color);
+        assert_eq!(s.background(), background);
+        let after = s.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (info.revision, info.opacity, info.can_undo, info.can_redo)
+        );
+        // Independent original user-picture route, a tiny generated
+        // numeric fixture through the application's existing owner.
+        let side = 40_usize;
+        let rgba: Vec<u8> = (0..side * side)
+            .flat_map(|i| if i % side < side / 2 { [60, 60, 60, 255] } else { [220, 220, 220, 255] })
+            .collect();
+        let png = crate::project::png_of(side as u32, side as u32, &rgba).unwrap();
+        assert!(plugins.set_picture_file(format!("{PAPER}.picture"), "paper-test.png".to_owned(), png));
+        assert!(plugins.set_slider(format!("{PAPER}.kind"), 6.0).is_some());
+        s.use_plugins(Arc::clone(&plugins));
+        let live = s.shared.lock().plugin_paper.clone().unwrap();
+        let a = s.capture_tooth_paper().unwrap();
+        assert!(a.receipt.picture_derived);
+        assert_eq!(a.receipt.original_tile, Fingerprint::of(&live.tile));
+        assert_ne!(a.receipt.original_tile, shot.receipt.original_tile);
+        assert_eq!(fields.get(Field::Absorption), previous.get(Field::Absorption));
+        assert_eq!(fields.get(Field::Fiber), previous.get(Field::Fiber));
+        assert_eq!(s.shared.lock().plugin_paper.as_ref(), Some(&live));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn paper_of_your_own_picture_any_colour_and_a_tooth_reach_the_canvas_and_off_leave_it_as_it_was() {
         const PAPER: &str = INFINITE;
         let dir = store("bundled-paper-own");

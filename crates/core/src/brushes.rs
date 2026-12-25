@@ -210,6 +210,40 @@ fn pictured_stamp(key: StampKey, own: Option<procraft_engine::brush::Pixels>) ->
     out
 }
 
+impl CanvasSession {
+    /// Capture the real current Paint brush's actual native stamp
+    /// source and slider/color identity under one read lock. The
+    /// existing CPU stamp machinery produces the known-size mask after
+    /// the lock is released, with no canvas mutation or layer rendering.
+    pub fn capture_tooth_brush(&self) -> Result<crate::paper_tooth::BrushStamp, crate::paper_tooth::Error> {
+        use crate::paper_tooth::{self as tooth, BrushReceipt, BrushStamp, Error};
+        let (key, own, receipt) = {
+            let st = self.shared.lock();
+            if st.tool != ToolKind::Paint {
+                return Err(Error::NoBrush);
+            }
+            let (set, index) = st.brush_ref(st.tool);
+            let name = st
+                .brush_display_name((set, index))
+                .unwrap_or_else(|| crate::i18n::stock_brush_name(&st.brush(st.tool).name, false));
+            let sliders = st.shown_sliders();
+            let diameter = st.brush(st.tool).diameter(sliders.size) * st.brush_scale();
+            let receipt = BrushReceipt {
+                id: st.brush_id((set, index)),
+                name: tooth::bounded_label(&name),
+                profile: tooth::bounded_label(&st.doc.profile_name()),
+                stored_rgb: tooth::rgb(st.color).ok_or(Error::Controls)?,
+                opacity_slider: sliders.opacity,
+                pressure_slider: sliders.pressure,
+                diameter,
+            };
+            let (key, own) = st.stamp_source(tooth::SIDE);
+            (key, own, receipt)
+        };
+        BrushStamp::admitted(pictured_stamp(key, own), receipt)
+    }
+}
+
 /// Held while a brush's sample stroke is drawn (see [`CanvasSession::brush_preview`]).
 static PREVIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

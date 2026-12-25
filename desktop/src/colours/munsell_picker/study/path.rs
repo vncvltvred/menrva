@@ -1,105 +1,201 @@
 //! Original path and area study; uses exact source IDs, not book plates.
+use crate::colours::{of_hex, srgb};
 use egui::{Color32, Sense, Ui, vec2};
-use procraft_core::{Palettes, munsell::{chips, notation, path::{Kind,Spec,Step,compose,inverse_area,study_receipt}}};
-use crate::colours::{of_hex,srgb};
+use procraft_core::{
+    Palettes,
+    munsell::{
+        chips, notation,
+        path::{Kind, Spec, Step, compose, inverse_area, study_receipt},
+    },
+};
 
 pub(super) struct PathState {
-    kind:Kind, steps:u8, travel:i8, value:i8, chroma:i8, displayable:bool,
-    cache:Option<(Spec,Option<Vec<Step>>)>, receipt:Option<String>,
-    area:bool, a:usize,b:usize, fraction:u8,
-    #[cfg(test)] save_rect:Option<egui::Rect>,
+    kind: Kind,
+    steps: u8,
+    travel: i8,
+    value: i8,
+    chroma: i8,
+    displayable: bool,
+    cache: Option<(Spec, Option<Vec<Step>>)>,
+    receipt: Option<String>,
+    area: bool,
+    a: usize,
+    b: usize,
+    fraction: u8,
+    #[cfg(test)]
+    save_rect: Option<egui::Rect>,
 }
 impl Default for PathState {
-    fn default()->Self {Self{kind:Kind::Flat,steps:8,travel:12,value:6,chroma:2,displayable:false,
-        cache:None,receipt:None,area:false,a:0,b:1,fraction:50,#[cfg(test)] save_rect:None}}
-}
-impl PathState {
-    fn refresh(&mut self,anchor:usize) {
-        let spec=Spec{anchor,kind:self.kind,steps:self.steps,hue_travel:self.travel,
-            value:self.value,chroma:self.chroma,displayable:self.displayable};
-        if self.cache.as_ref().is_none_or(|(old,_)|*old!=spec) {
-            self.cache=Some((spec,compose(spec))); self.receipt=None;
+    fn default() -> Self {
+        Self {
+            kind: Kind::Flat,
+            steps: 8,
+            travel: 12,
+            value: 6,
+            chroma: 2,
+            displayable: false,
+            cache: None,
+            receipt: None,
+            area: false,
+            a: 0,
+            b: 1,
+            fraction: 50,
+            #[cfg(test)]
+            save_rect: None,
         }
     }
-    pub(super) fn show(&mut self,ui:&mut Ui,anchor:usize,palettes:&Palettes) {
+}
+impl PathState {
+    fn refresh(&mut self, anchor: usize) {
+        let spec = Spec {
+            anchor,
+            kind: self.kind,
+            steps: self.steps,
+            hue_travel: self.travel,
+            value: self.value,
+            chroma: self.chroma,
+            displayable: self.displayable,
+        };
+        if self.cache.as_ref().is_none_or(|(old, _)| *old != spec) {
+            self.cache = Some((spec, compose(spec)));
+            self.receipt = None;
+        }
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, anchor: usize, palettes: &Palettes) {
         ui.label("Compose paths from the selected atlas reference. Coordinate ranking uses chart steps (2.5 H, 1 V, 2 C), not ΔE. Neutral requests match only neutrals; chromatic requests only chromatic chips.");
         ui.horizontal_wrapped(|ui| {
-            for k in [Kind::Flat,Kind::Cylindrical,Kind::Conical,Kind::Circuit] {
-                if ui.selectable_value(&mut self.kind,k,k.label()).changed() && k==Kind::Circuit {
-                    self.travel=40;self.value=1;self.chroma=2;
+            for k in [Kind::Flat, Kind::Cylindrical, Kind::Conical, Kind::Circuit] {
+                if ui.selectable_value(&mut self.kind, k, k.label()).changed() && k == Kind::Circuit {
+                    self.travel = 40;
+                    self.value = 1;
+                    self.chroma = 2;
                 }
             }
         });
-        ui.add(egui::Slider::new(&mut self.steps,3..=24).text("Steps"));
-        if self.kind==Kind::Circuit {
-            ui.horizontal(|ui|{ui.selectable_value(&mut self.travel,40,"Forward");ui.selectable_value(&mut self.travel,-40,"Reverse");});
+        ui.add(egui::Slider::new(&mut self.steps, 3..=24).text("Steps"));
+        if self.kind == Kind::Circuit {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.travel, 40, "Forward");
+                ui.selectable_value(&mut self.travel, -40, "Reverse");
+            });
             ui.label("Closed full turn. V/C controls are signed excursions from start.");
-            ui.add(egui::Slider::new(&mut self.value,-10..=10).text("V excursion"));
-            ui.add(egui::Slider::new(&mut self.chroma,-38..=38).text("C excursion"));
+            ui.add(egui::Slider::new(&mut self.value, -10..=10).text("V excursion"));
+            ui.add(egui::Slider::new(&mut self.chroma, -38..=38).text("C excursion"));
         } else {
-            ui.add(egui::Slider::new(&mut self.travel,-40..=40).text("Hue travel (page steps)"));
-            if self.kind!=Kind::Flat {ui.add(egui::Slider::new(&mut self.value,0..=10).text("End V"));}
-            if self.kind!=Kind::Cylindrical {ui.add(egui::Slider::new(&mut self.chroma,0..=38).text("End C"));}
+            ui.add(egui::Slider::new(&mut self.travel, -40..=40).text("Hue travel (page steps)"));
+            if self.kind != Kind::Flat {
+                ui.add(egui::Slider::new(&mut self.value, 0..=10).text("End V"));
+            }
+            if self.kind != Kind::Cylindrical {
+                ui.add(egui::Slider::new(&mut self.chroma, 0..=38).text("End C"));
+            }
         }
-        ui.checkbox(&mut self.displayable,"Constrain chosen references to sRGB");
+        ui.checkbox(&mut self.displayable, "Constrain chosen references to sRGB");
         self.refresh(anchor);
-        let Some((spec,Some(steps)))=self.cache.as_ref() else {
+        let Some((spec, Some(steps))) = self.cache.as_ref() else {
             ui.label("No valid path: choose a chromatic anchor, nonzero hue travel and V/C within the atlas bounds.");
             return;
         };
-        let can_save=steps.iter().all(|s|chips()[s.selected].in_gamut);
+        let can_save = steps.iter().all(|s| chips()[s.selected].in_gamut);
         if ui.button("Copy path coordinates").clicked() {
-            let mut report=study_receipt(*spec,steps);
+            let mut report = study_receipt(*spec, steps);
             report.push_str("Requested H(0–100) | V | C\tchosen\tΔH | ΔV | ΔC\tnearest overall\n");
             for s in steps {
-                report.push_str(&format!("{:?} | {:.3} | {:.3}\t{}\t{:?} | {:+.3} | {:+.3}\t{}\n",s.requested.hue,s.requested.value,s.requested.chroma,notation(&chips()[s.selected]),s.hue_delta,s.value_delta,s.chroma_delta,notation(&chips()[s.nearest])));
+                report.push_str(&format!(
+                    "{:?} | {:.3} | {:.3}\t{}\t{:?} | {:+.3} | {:+.3}\t{}\n",
+                    s.requested.hue,
+                    s.requested.value,
+                    s.requested.chroma,
+                    notation(&chips()[s.selected]),
+                    s.hue_delta,
+                    s.value_delta,
+                    s.chroma_delta,
+                    notation(&chips()[s.nearest])
+                ));
             }
             ui.ctx().copy_text(report);
         }
-        let save=ui.add_enabled(can_save,egui::Button::new("Save ordered native palette"));
-        #[cfg(test)] {self.save_rect=Some(save.rect);}
-        if save.clicked() {
-            self.receipt=palettes.add_munsell_path(*spec).map(|r|if r.added{"Saved order and source notation in the palette note.".into()}else{"This exact path is already in palettes.".into()});
+        let save = ui.add_enabled(can_save, egui::Button::new("Save ordered native palette"));
+        #[cfg(test)]
+        {
+            self.save_rect = Some(save.rect);
         }
-        if !can_save {ui.label("Some targets are outside sRGB. Choose sRGB-constrained references explicitly before exporting (no silent clipping or omitted steps).");}
-        if let Some(r)=&self.receipt {ui.label(r);}
-        ui.checkbox(&mut self.area,"Area and accent composition study");
+        if save.clicked() {
+            self.receipt = palettes.add_munsell_path(*spec).map(|r| {
+                if r.added {
+                    "Saved order and source notation in the palette note.".into()
+                } else {
+                    "This exact path is already in palettes.".into()
+                }
+            });
+        }
+        if !can_save {
+            ui.label("Some targets are outside sRGB. Choose sRGB-constrained references explicitly before exporting (no silent clipping or omitted steps).");
+        }
+        if let Some(r) = &self.receipt {
+            ui.label(r);
+        }
+        ui.checkbox(&mut self.area, "Area and accent composition study");
         if self.area {
-            self.a=self.a.min(steps.len()-1);self.b=self.b.min(steps.len()-1);
-            ui.add(egui::Slider::new(&mut self.a,0..=steps.len()-1).text("A step (zero-based)"));
-            ui.add(egui::Slider::new(&mut self.b,0..=steps.len()-1).text("B step (zero-based)"));
-            let (a,b)=(steps[self.a].selected,steps[self.b].selected);
-            ui.label(format!("A {} · B {}",notation(&chips()[a]),notation(&chips()[b])));
-            if !chips()[a].in_gamut||!chips()[b].in_gamut {ui.label("Area plate contains clipped display previews.");}
-            ui.add(egui::Slider::new(&mut self.fraction,0..=100).text("A %"));
-            ui.label(format!("A {}% · B {}%",self.fraction,100-self.fraction));
-            let plate=|ui:&mut Ui,p:f64| {
-                let (r,_)=ui.allocate_exact_size(vec2(ui.available_width().max(80.),26.),Sense::hover());
-                let x=r.left()+r.width()*p as f32/100.;
-                let l=egui::Rect::from_min_max(r.min,egui::pos2(x,r.bottom()));
-                let rr=egui::Rect::from_min_max(egui::pos2(x,r.top()),r.max);
-                ui.painter().rect_filled(l,0,srgb(of_hex(chips()[a].rgb)));
-                ui.painter().rect_filled(rr,0,srgb(of_hex(chips()[b].rgb)));
+            self.a = self.a.min(steps.len() - 1);
+            self.b = self.b.min(steps.len() - 1);
+            ui.add(egui::Slider::new(&mut self.a, 0..=steps.len() - 1).text("A step (zero-based)"));
+            ui.add(egui::Slider::new(&mut self.b, 0..=steps.len() - 1).text("B step (zero-based)"));
+            let (a, b) = (steps[self.a].selected, steps[self.b].selected);
+            ui.label(format!("A {} · B {}", notation(&chips()[a]), notation(&chips()[b])));
+            if !chips()[a].in_gamut || !chips()[b].in_gamut {
+                ui.label("Area plate contains clipped display previews.");
+            }
+            ui.add(egui::Slider::new(&mut self.fraction, 0..=100).text("A %"));
+            ui.label(format!("A {}% · B {}%", self.fraction, 100 - self.fraction));
+            let plate = |ui: &mut Ui, p: f64| {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(80.), 26.), Sense::hover());
+                let x = r.left() + r.width() * p as f32 / 100.;
+                let l = egui::Rect::from_min_max(r.min, egui::pos2(x, r.bottom()));
+                let rr = egui::Rect::from_min_max(egui::pos2(x, r.top()), r.max);
+                ui.painter().rect_filled(l, 0, srgb(of_hex(chips()[a].rgb)));
+                ui.painter().rect_filled(rr, 0, srgb(of_hex(chips()[b].rgb)));
             };
-            ui.label("Equal areas");plate(ui,50.);
-            ui.label("Your proportions");plate(ui,f64::from(self.fraction));
-            if let Some(p)=inverse_area(a,b) {ui.label(format!("Historical inverse V×C heuristic: A {p:.2}% · B {:.2}%",100.-p));plate(ui,p);}
-            else {ui.label("Inverse V×C unavailable for neutral or zero nominal weight.");}
+            ui.label("Equal areas");
+            plate(ui, 50.);
+            ui.label("Your proportions");
+            plate(ui, f64::from(self.fraction));
+            if let Some(p) = inverse_area(a, b) {
+                ui.label(format!("Historical inverse V×C heuristic: A {p:.2}% · B {:.2}%", 100. - p));
+                plate(ui, p);
+            } else {
+                ui.label("Inverse V×C unavailable for neutral or zero nominal weight.");
+            }
             ui.label("Compare emphasis, dominance and contrast. Historical composition exercise only: not a beauty criterion or optical law.");
         }
-        for (n,s) in steps.iter().enumerate() {
-            let c=&chips()[s.selected];
-            ui.horizontal(|ui|{
-                let (r,_)=ui.allocate_exact_size(vec2(24.,24.),Sense::hover());
-                ui.painter().rect_filled(r,2,srgb(of_hex(c.rgb)));
-                if !c.in_gamut {ui.painter().line_segment([r.left_top(),r.right_bottom()],egui::Stroke::new(2.,Color32::BLACK));}
-                ui.label(format!("{} · {}{}{}",n+1,notation(c),if s.exact{" (exact)"}else{" (nearest chart)"},if s.repeated{" · repeat"}else{""}));
+        for (n, s) in steps.iter().enumerate() {
+            let c = &chips()[s.selected];
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                ui.painter().rect_filled(r, 2, srgb(of_hex(c.rgb)));
+                if !c.in_gamut {
+                    ui.painter().line_segment([r.left_top(), r.right_bottom()], egui::Stroke::new(2., Color32::BLACK));
+                }
+                ui.label(format!(
+                    "{} · {}{}{}",
+                    n + 1,
+                    notation(c),
+                    if s.exact { " (exact)" } else { " (nearest chart)" },
+                    if s.repeated { " · repeat" } else { "" }
+                ));
             });
-            if !c.in_gamut {ui.label("Outside sRGB; clipped preview.");}
-            let h=s.requested.hue.map_or("N".into(),|h|format!("{h:.2}"));
-            let dh=s.hue_delta.map_or("n/a".into(),|h|format!("{h:+.2}"));
-            ui.label(format!("Request H {h} V {:.2} C {:.2}\nΔH {dh} ΔV {:+.2} ΔC {:+.2}",s.requested.value,s.requested.chroma,s.value_delta,s.chroma_delta));
-            if s.selected!=s.nearest {ui.label(format!("Unconstrained nearest: {}",notation(&chips()[s.nearest])));}
+            if !c.in_gamut {
+                ui.label("Outside sRGB; clipped preview.");
+            }
+            let h = s.requested.hue.map_or("N".into(), |h| format!("{h:.2}"));
+            let dh = s.hue_delta.map_or("n/a".into(), |h| format!("{h:+.2}"));
+            ui.label(format!(
+                "Request H {h} V {:.2} C {:.2}\nΔH {dh} ΔV {:+.2} ΔC {:+.2}",
+                s.requested.value, s.requested.chroma, s.value_delta, s.chroma_delta
+            ));
+            if s.selected != s.nearest {
+                ui.label(format!("Unconstrained nearest: {}", notation(&chips()[s.nearest])));
+            }
         }
     }
 }
@@ -109,30 +205,52 @@ mod tests {
     use super::*;
     #[test]
     fn native_path_panel_explicit_save_preserves_repeat_indices() {
-        let file=std::env::temp_dir().join(format!("procraft-path-panel-{}.json",std::process::id()));
-        let _=std::fs::remove_file(&file);
-        let palettes=Palettes::open(file.to_string_lossy().into_owned());
-        let before=palettes.list();let default=palettes.default_palette();
-        let anchor=procraft_core::munsell::lookup_notation("5R 5/2").unwrap();
-        let mut state=PathState{steps:24,travel:1,chroma:2,displayable:true,..Default::default()};
-        let ctx=egui::Context::default();
-        let frame=|s:&mut PathState,events:Vec<egui::Event>|{
-            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(720.,1200.))),events,..Default::default()},|ui|s.show(ui,anchor,palettes.as_ref()));
+        let file = std::env::temp_dir().join(format!("procraft-path-panel-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let before = palettes.list();
+        let default = palettes.default_palette();
+        let anchor = procraft_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let mut state = PathState { steps: 24, travel: 1, chroma: 2, displayable: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let frame = |s: &mut PathState, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 1200.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, anchor, palettes.as_ref()),
+            );
             output.textures_delta.clear();
         };
-        frame(&mut state,vec![]);frame(&mut state,vec![]);
-        let p=state.save_rect.unwrap().center();
-        let expected=state.cache.as_ref().unwrap().1.as_ref().unwrap();
-        assert!(expected.iter().any(|p|p.repeated));
-        let colors:Vec<u32>=expected.iter().map(|p|chips()[p.selected].rgb).collect();
-        assert_eq!(palettes.list(),before);
-        for pressed in [true,false] {frame(&mut state,vec![egui::Event::PointerMoved(p),egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);}
-        let saved=palettes.list();
-        assert_eq!(saved.len(),before.len()+1);
-        assert_eq!(saved.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>(),colors);
-        assert_eq!(palettes.default_palette(),default);
-        let draft=palettes.note_draft((saved.len()-1) as u32).unwrap();
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        let p = state.save_rect.unwrap().center();
+        let expected = state.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert!(expected.iter().any(|p| p.repeated));
+        let colors: Vec<u32> = expected.iter().map(|p| chips()[p.selected].rgb).collect();
+        assert_eq!(palettes.list(), before);
+        for pressed in [true, false] {
+            frame(
+                &mut state,
+                vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let saved = palettes.list();
+        assert_eq!(saved.len(), before.len() + 1);
+        assert_eq!(saved.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>(), colors);
+        assert_eq!(palettes.default_palette(), default);
+        let draft = palettes.note_draft((saved.len() - 1) as u32).unwrap();
         assert!(draft.note().contains("[repeat]"));
-        let _=std::fs::remove_file(file);
+        let _ = std::fs::remove_file(file);
     }
 }
