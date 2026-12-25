@@ -29,7 +29,10 @@ VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.pr
 [ -n "$VERSION" ] || { echo "no application version" >&2; exit 2; }
 export PROCRAFT_APP_VERSION="$VERSION"
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Cargo and the packager must resolve the same target directory, even when the
+# caller uses a relative path or invokes this script outside the checkout.
+TARGET_DIR="$(cd "$ROOT" && mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd)"
+export CARGO_TARGET_DIR="$TARGET_DIR"
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64) DEB_ARCH=amd64 ;;
@@ -42,7 +45,9 @@ echo "==> ProCraft $VERSION for Linux $ARCH ($FORMATS)"
 
 if [ "$SKIP_BUILD" = 0 ]; then
   pkg-config --exists webkit2gtk-4.1 || { echo "error: WebKitGTK's headers missing (libwebkit2gtk-4.1-dev)" >&2; exit 1; }
+  start=$SECONDS
   (cd "$ROOT" && cargo build --release --locked -p procraft-desktop -p procraft-web-view)
+  echo "==> Linux Cargo build: $((SECONDS-start))s"
 fi
 
 # ---- the tree every format holds -----------------------------------------------------------------
@@ -67,9 +72,13 @@ fi
 # ---- .tar.gz -------------------------------------------------------------------------------------
 if has tar; then
   mkdir -p "$WORK/tar"
-  cp -R "$STAGE/usr" "$WORK/tar/$BASENAME"
+  # Both paths are under WORK: rename the staged tree instead of copying
+  # the executable a second time. The archive has exactly its former root.
+  mv "$STAGE/usr" "$WORK/tar/$BASENAME"
+  start=$SECONDS
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
-  echo "wrote $DIST/$BASENAME.tar.gz"
+  mv "$WORK/tar/$BASENAME" "$STAGE/usr"
+  echo "wrote $DIST/$BASENAME.tar.gz (tar: $((SECONDS-start))s)"
 fi
 
 # ---- .deb ----------------------------------------------------------------------------------------
@@ -84,7 +93,9 @@ fi
 # ---- AppImage ------------------------------------------------------------------------------------
 if has appimage; then
   APPDIR="$WORK/ProCraft.AppDir"
-  cp -R "$STAGE" "$APPDIR"
+  # AppImage is last: all formats needing the shared tree are complete.
+  # Transfer its ownership, rather than retaining a second large copy.
+  mv "$STAGE" "$APPDIR"
   rm -rf "$APPDIR/usr/share/doc"
   install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   cp "$HERE/procraft.desktop" "$APPDIR/procraft.desktop"

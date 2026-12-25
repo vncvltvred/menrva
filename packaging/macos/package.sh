@@ -34,7 +34,10 @@ export PROCRAFT_APP_VERSION="$VERSION"
 # the bundle's own version is numbers only
 SHORT="${VERSION%%-*}"
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Cargo and the packager must resolve the same target directory, even when the
+# caller uses a relative path or invokes this script outside the checkout.
+TARGET_DIR="$(cd "$ROOT" && mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd)"
+export CARGO_TARGET_DIR="$TARGET_DIR"
 TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 DMG="$DIST/procraft-$VERSION-macos-universal.dmg"
 echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for macOS, universal"
@@ -43,7 +46,9 @@ echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for macOS, universal"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ "$SKIP_BUILD" = 0 ]; then
   for target in $TARGETS; do
+    start=$SECONDS
     (cd "$ROOT" && cargo build --release --locked -p procraft-desktop --target "$target")
+    echo "==> $target Cargo build: $((SECONDS-start))s"
   done
 fi
 
@@ -58,6 +63,7 @@ for target in $TARGETS; do slices+=("$TARGET_DIR/$target/release/procraft"); don
 lipo -create -output "$APP/Contents/MacOS/procraft" "${slices[@]}"
 strip -x "$APP/Contents/MacOS/procraft"
 lipo -info "$APP/Contents/MacOS/procraft"
+lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/procraft"
 sed -e "s|@VERSION@|$SHORT|g" -e "s|@BUILD@|$BUILD|g" "$HERE/Info.plist" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
@@ -80,7 +86,10 @@ codesign --verify --strict --verbose=2 "$APP"
 # ---- .dmg ----------------------------------------------------------------------------------------
 STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/ProCraft.app"
+# Same-volume rename keeps the signed bundle's contents and metadata intact.
+# Restore its original working path after hdiutil (no duplicate app tree).
+mv "$APP" "$STAGE/ProCraft.app"
+codesign --verify --strict "$STAGE/ProCraft.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 # hdiutil's own guess at the image's size can fall short of a large app (no space left on the
@@ -93,6 +102,7 @@ for try in 1 2 3; do
   [ "$try" = 3 ] && { echo "error: hdiutil failed" >&2; exit 1; }
   sleep 5
 done
+mv "$STAGE/ProCraft.app" "$APP"
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$DMG"
 fi

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 IOS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT="${1:-$IOS/Generated/Localizations}"
+DEST="${1:-$IOS/Generated/Localizations}"
 TARGET="${2:-all}"
+# XcodeGen generates all resources, then the app and widget each run this
+# again before building. Generate the exact original text in scratch, and
+# update only changed resources (never touch the other target's files).
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/procraft-localizations.XXXXXX")"
+trap 'rm -rf "$OUT"' EXIT
 
 if [ "$TARGET" != widget ]; then
   mkdir -p "$OUT/App/ar.lproj" "$OUT/Settings.bundle/ar.lproj"
@@ -1259,3 +1264,12 @@ STRINGS
 "Opens ProCraft at the artwork you worked on last." = "在 ProCraft 中開啟上次編輯的作品。";
 STRINGS
 fi
+
+# Keep the existing merge semantics: only files this invocation produces
+# belong to it. In particular, an app-only build leaves widget outputs alone.
+find "$OUT" -type f -print0 | while IFS= read -r -d '' file; do
+  relative="${file#"$OUT"/}"
+  dest="$DEST/$relative"
+  mkdir -p "$(dirname "$dest")"
+  cmp -s "$file" "$dest" || cp "$file" "$dest"
+done

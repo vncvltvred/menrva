@@ -24,7 +24,10 @@ export PROCRAFT_APP_VERSION="$VERSION"
 SHORT="${VERSION%%-*}"
 case "$VERSION" in *-*) NIGHTLY="$VERSION" ;; *) NIGHTLY="" ;; esac
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Cargo and the packager must resolve the same target directory, even when the
+# caller uses a relative path or invokes this script outside the checkout.
+TARGET_DIR="$(cd "$ROOT" && mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd)"
+export CARGO_TARGET_DIR="$TARGET_DIR"
 WORK="$TARGET_DIR/ios-package"
 IPA="$DIST/procraft-$VERSION-ipados-unsigned.ipa"
 echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"

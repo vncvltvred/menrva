@@ -24,11 +24,14 @@
 param([switch] $SkipBuild)
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+. (Join-Path $PSScriptRoot 'pe.ps1')
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
   Write-Output "==> $What"
+  $timer = [System.Diagnostics.Stopwatch]::StartNew()
   & $Block
   if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
+  Write-Output ("==> {0}: {1:F1}s" -f $What, $timer.Elapsed.TotalSeconds)
 }
 
 $Version = $env:VERSION
@@ -53,6 +56,8 @@ if ($Arch -eq 'x64') {
 }
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist' }
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
+$TargetDir = [System.IO.Path]::GetFullPath($TargetDir, $Root)
+$env:CARGO_TARGET_DIR = $TargetDir
 # WIX_EXE, not WIX: Windows runners set WIX to an old WiX 3's folder
 $Wix = if ($env:WIX_EXE) { $env:WIX_EXE } else { 'wix' }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
@@ -61,18 +66,20 @@ Write-Output "ProCraft $Version for Windows $Arch"
 if (-not $SkipBuild) {
   # the C runtime linked in; only for this target, so build scripts and proc-macros are as ever
   Set-Item -Path ('env:CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS') -Value '-C target-feature=+crt-static'
-  Invoke-Native 'cargo build' { cargo build --release --locked -p procraft-desktop --target $Target }
+  Push-Location $Root
+  try {
+    Invoke-Native 'cargo build' { cargo build --release --locked -p procraft-desktop --target $Target }
+  } finally { Pop-Location }
 }
 $Exe = Join-Path $TargetDir "$Target\release\procraft.exe"
 
 # the .exe: for this machine, a windowed program (no console), and needing no Visual C++ runtime
-$bytes = [System.IO.File]::ReadAllBytes($Exe)
-$pe = [BitConverter]::ToInt32($bytes, 0x3C)
-$machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
-$subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+$pe = Get-PeFields $Exe
+$machine = $pe.Machine
+$subsystem = $pe.Subsystem
 if ($machine -ne $PeMachine) { throw ('procraft.exe is for machine 0x{0:X}, not {1}' -f $machine, $Arch) }
 if ($subsystem -ne 2) { throw "procraft.exe has PE subsystem $subsystem, not 2 (a window)" }
-if ([System.Text.Encoding]::ASCII.GetString($bytes).Contains('VCRUNTIME140.dll')) {
+if (Test-AsciiMarker $Exe 'VCRUNTIME140.dll') {
   throw 'procraft.exe needs VCRUNTIME140.dll: the C runtime should be linked in (+crt-static)'
 }
 Write-Output "ok procraft.exe: $Arch, a window, no Visual C++ runtime needed"
@@ -113,8 +120,7 @@ try {
   foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
     $to = Join-Path $Stage $dll
     [System.IO.Compression.ZipFileExtensions]::ExtractToFile((& $entry "bin/$Arch/$dll"), $to, $true)
-    $bytes = [System.IO.File]::ReadAllBytes($to)
-    $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+    $machine = (Get-PeFields $to).Machine
     if ($machine -ne $PeMachine) { throw ('{0} is for machine 0x{1:X}, not {2}' -f $dll, $machine, $Arch) }
   }
   foreach ($licence in 'LICENSE-LLVM.txt', 'LICENCE-MIT.txt', 'LICENSE-MS.txt') {
@@ -152,9 +158,14 @@ Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Ms
 $Name = "procraft-$Version-windows-$Arch-portable"
 $Portable = Join-Path $TargetDir "windows-package\$Name"
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
-Copy-Item -Recurse $Stage $Portable
+# The validated MSI has finished reading Stage. Rename on the same volume
+# for the portable zip's exact existing top-level name, not a second copy.
+Move-Item $Stage $Portable
 $Zip = Join-Path $Dist "$Name.zip"
 Remove-Item -Force $Zip -ErrorAction SilentlyContinue
-Compress-Archive -Path $Portable -DestinationPath $Zip
+$timer = [System.Diagnostics.Stopwatch]::StartNew()
+try { Compress-Archive -Path $Portable -DestinationPath $Zip }
+finally { Move-Item $Portable $Stage }
+Write-Output ("==> portable zip: {0:F1}s" -f $timer.Elapsed.TotalSeconds)
 
 Get-Item $Msi, $Zip | Format-Table Name, Length
