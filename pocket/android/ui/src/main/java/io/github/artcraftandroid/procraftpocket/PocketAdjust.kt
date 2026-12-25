@@ -1152,7 +1152,7 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
     var made by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
     val list = remember(made, vm.revision) { vm.gradients.list() }
-    val chosen = shown.gradient.toInt().coerceIn(0, (list.size - 1).coerceAtLeast(0))
+    val chosen = if (shown.gradient == UInt.MAX_VALUE) -1 else shown.gradient.toInt().coerceIn(0, (list.size - 1).coerceAtLeast(0))
     val k = cardColors()
     val light = LocalPocketColors.current.light
     val glyph = if (light) k.ink else GradientDark.Glyph
@@ -1186,7 +1186,7 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
             .border(if (light) AdjustSize.LibraryEdge else 1.dp, if (light) Color(0xFFD9D9D9) else GradientDark.Rim, shape)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text(if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+        Text(if (chosen < 0) tr("Document gradient") else if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
         Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
         if (!editing) {
             Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
@@ -1218,7 +1218,7 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
             }
         } else {
             val state = rememberLazyListState()
-            LaunchedEffect(chosen, list.size) { if (list.isNotEmpty()) state.animateScrollToItem(chosen) }
+            LaunchedEffect(chosen, list.size) { if (chosen >= 0 && list.isNotEmpty()) state.animateScrollToItem(chosen) }
             LazyRow(
                 Modifier.offset(AdjustSize.StripX, AdjustSize.StripTop).size(stretched(AdjustSize.StripWidth, extra), AdjustSize.StripHeight).clip(SmoothCornerShape(16.dp)).background(a.strip),
                 state = state,
@@ -1237,11 +1237,11 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
                                 gradientCardMenu(
                                     list.size,
                                     delete = {
-                                        val next = chosenAfterDelete(chosen, i, list.size)
+                                        val next = if (chosen < 0) -1 else chosenAfterDelete(chosen, i, list.size)
                                         vm.gradients.delete(i.toUInt())
                                         // the next card takes a deleted chosen one's place; the canvas
                                         // keeps its map until another card is picked (as measured)
-                                        if (i < chosen || chosen >= list.size - 1) session.adjustmentGradient(next.toUInt())
+                                        if (chosen >= 0 && (i < chosen || chosen >= list.size - 1)) session.adjustmentGradient(next.toUInt())
                                         made++
                                         read()
                                     },

@@ -23,6 +23,8 @@ use crate::look::{Look, Shade, Themed, Weight, argb, pc, text};
 use crate::panel::{self, PANEL_TITLE};
 
 mod floating;
+pub(crate) mod munsell_picker;
+pub(crate) mod reference_lab;
 
 const PANEL_WIDTH: f32 = 376.0;
 /// How far the grabber is dragged before the panel floats, points.
@@ -198,6 +200,7 @@ pub enum Mode {
     Harmony,
     Value,
     Palettes,
+    Munsell,
 }
 
 /// Which colours go with the colour in Harmony: the hues turned from it (degrees).
@@ -260,6 +263,7 @@ pub struct Colours {
     /// The palettes, kept by the shared core (the default one shows here).
     pub palettes: Arc<Palettes>,
     pickers: Pickers,
+    munsell: munsell_picker::MunsellPicker,
     /// The mode shown.
     pub mode: Mode,
     pub harmony: HarmonyKind,
@@ -271,6 +275,7 @@ pub struct Colours {
     /// menu; a swatch held (which palette and slot, since when, whether the hold has acted).
     palette_cards: bool,
     renaming_palette: Option<(u32, String, bool)>,
+    palette_note: Option<PaletteNoteEditor>,
     palette_menu: crate::menu::Menu,
     palette_menu_for: Option<(u32, Rect)>,
     new_palette_menu: crate::menu::Menu,
@@ -351,6 +356,7 @@ impl Default for Colours {
             },
             palettes: Palettes::open(crate::files::app_dir().join("palettes.json").to_string_lossy().into_owned()),
             pickers: Pickers::default(),
+            munsell: munsell_picker::MunsellPicker::default(),
             steps: false,
             before_shown: false,
             before: None,
@@ -360,6 +366,7 @@ impl Default for Colours {
             hex: None,
             palette_cards: false,
             renaming_palette: None,
+            palette_note: None,
             palette_menu: crate::menu::Menu::default(),
             palette_menu_for: None,
             new_palette_menu: crate::menu::Menu::default(),
@@ -390,6 +397,12 @@ impl Default for Colours {
             background_done: false,
         }
     }
+}
+
+struct PaletteNoteEditor {
+    draft: procraft_core::PaletteNoteDraft,
+    text: String,
+    failed: bool,
 }
 
 impl Colours {
@@ -603,11 +616,31 @@ impl Colours {
         self.history.chose(before, to_hex(self.rgb()), self.on_mask);
     }
 
+    /// The Layers background popover owns its own staged atlas. Swap that
+    /// state alongside its HSV for the duration of the shared picker draw.
+    /// A simultaneous floating brush picker keeps its separate candidate.
+    pub(crate) fn swap_munsell(&mut self, other: &mut munsell_picker::MunsellPicker) {
+        std::mem::swap(&mut self.munsell, other);
+    }
+    pub(crate) fn swap_reference_lab(&mut self, other: &mut reference_lab::ReferenceLab) {
+        std::mem::swap(&mut self.pickers.reference_lab, other);
+    }
+    /// Layers has a real docked picker even if a plugin-only floating
+    /// brush picker intentionally does not display the selected mode.
+    pub(crate) fn takes_background_keys(&self) -> bool {
+        self.mode == Mode::Munsell || self.mode == Mode::Value && self.hex.is_some()
+    }
+
     /// Whether the colour panel shows (docked, `docked`, or floating), told each frame: closed on
     /// another colour than it opened on, that one is the previous colour.
     pub fn panel_shown(&mut self, docked: bool) {
         let shown = docked || self.floating.is_some();
         self.history.panel_shown(shown, to_hex(self.rgb()), self.on_mask);
+        // The atlas is a staged candidate, never a persistent second color.
+        // While the Layers background picker is active it owns this panel too.
+        if !shown && !self.background {
+            self.munsell.reset();
+        }
         // the colour as it opened, while it is open
         self.before = if shown { self.before.or(Some(to_hex(self.rgb()))) } else { None };
     }
@@ -693,6 +726,8 @@ impl Colours {
             Mode::Classic => shape.square + SLIDER_ROW * 3.0,
             Mode::Harmony => shape.harmony_top + shape.harmony_radius * 2.0 + shape.harmony_gap + SLIDER_ROW,
             Mode::Value => shape.value_group * 2.0 + 6.0 + 6.0 + 44.0 + if short { 2.0 } else { 0.0 },
+            Mode::Munsell => (screen.height() - pc::BAR_HEIGHT - PANEL_MARGIN - panel::ARROW_HEIGHT - header - 70.0)
+                .clamp(220.0, munsell_picker::DOCKED_BODY),
         };
         let bottom = match (short, history) {
             (false, _) => 80.0 + 44.0 + 108.0,
@@ -701,6 +736,10 @@ impl Colours {
         };
         let whole = if self.mode == Mode::Palettes {
             panel::ARROW_HEIGHT + HEADER_HEIGHT + 36.0 + 8.0 + shape.palette_list + 70.0
+        } else if self.mode == Mode::Munsell {
+            // The discrete chart gets the picker viewport; history/palettes
+            // remain on their existing tabs, not in the chart's own scroll.
+            panel::ARROW_HEIGHT + header + picker_height + 70.0
         } else {
             panel::ARROW_HEIGHT + header + picker_height + bottom + 8.0 + 70.0
         };
@@ -743,7 +782,7 @@ impl Colours {
             let first = second.translate(vec2(-(swatch.x + 7.0), 0.0));
             if self.mode != Mode::Palettes && !self.background {
                 // the colour model, for the pages that work in one
-                if self.mode != Mode::Harmony {
+                if !matches!(self.mode, Mode::Harmony | Mode::Munsell) {
                     let model = Rect::from_min_size(pos2(first.left() - 8.0 - 70.0, first.top()), vec2(70.0, swatch.y));
                     self.model_button(ui, model);
                 }
@@ -837,9 +876,16 @@ impl Colours {
                 Mode::Classic => self.classic(ui, session, body, top, shape.square),
                 Mode::Harmony => self.harmony(ui, session, body, top, shape),
                 Mode::Value => hex_row = self.value(ui, session, body, top, shape),
+                Mode::Munsell => {
+                    let area = Rect::from_min_size(pos2(body.left()+8.0,top+2.0),vec2(body.width()-16.0,picker_height-4.0));
+                    let current = to_hex(self.rgb());
+                    if let Some(rgb) = self.munsell.show(ui,area,current,self.palettes.as_ref()) {
+                        self.set_rgb(session,rgb);
+                    }
+                }
             }
 
-            if self.mode != Mode::Palettes && short {
+            if !matches!(self.mode,Mode::Palettes|Mode::Munsell) && short {
                 // the history or the palette, as the "•••" beside its title says
                 let y = top + picker_height;
                 let band = if history { 44.0 } else { 34.0 };
@@ -863,7 +909,7 @@ impl Colours {
                 if ui.interact(dots, ui.scope_id().with("short menu"), Sense::click()).clicked() {
                     self.short_menu.open();
                 }
-            } else if self.mode != Mode::Palettes {
+            } else if !matches!(self.mode,Mode::Palettes|Mode::Munsell) {
                 let mut y = top + picker_height;
                 // the history: its title, Clear, and the last ten colours
                 let ink = argb(PANEL_TITLE);
@@ -910,6 +956,9 @@ impl Colours {
             ui.set_clip_rect(clip);
             let tabs = Rect::from_min_max(pos2(body.left(), body.bottom() - 70.0), body.max);
             if let Some(mode) = mode_tabs(ui, look, tabs, self.mode) {
+                if mode != self.mode {
+                    self.munsell.reset();
+                }
                 self.mode = mode;
                 self.hex = None;
                 self.scrolled = ScrollOffset::default();
@@ -918,7 +967,7 @@ impl Colours {
         if self.mode == Mode::Harmony {
             self.harmony_menu(ctx, look, rect, backdrops);
         }
-        if self.mode != Mode::Palettes {
+        if !matches!(self.mode,Mode::Palettes|Mode::Munsell) {
             self.model_menu(ctx, look, backdrops);
         }
         if self.mode == Mode::Classic {
@@ -933,7 +982,7 @@ impl Colours {
         if self.mode == Mode::Palettes {
             self.palette_menu(ctx, look, backdrops);
             self.new_palette_menu(ctx, look, backdrops);
-        } else if short {
+        } else if short && self.mode != Mode::Munsell {
             self.short_menu(ctx, look, history, history_shown, backdrops);
         }
         self.swatch_menu(ctx, look, backdrops);
@@ -1094,7 +1143,10 @@ pub struct Pickers {
     /// Harmony's hue, saturation and brightness (Display P3) as dragged to, with the colour they
     /// made: kept while that is the colour, not worked out again from it (a dark or greyish
     /// colour's would wander, and black's be lost).
-    harmony_held: Option<(u32, [f32; 3])>,
+    harmony_held: Option<(u32, bool, [f32; 3])>,
+    /// Study-only overlay; default leaves the geometric wheel and its
+    /// complete ordinary interactive region unchanged.
+    pub(crate) reference_lab: reference_lab::ReferenceLab,
 }
 
 /// The disc picker pinched: how large its disc shows (1 its own size; the core's rule says how far
@@ -1473,7 +1525,7 @@ impl Pickers {
     /// colour, else worked out from it.
     fn harmony_hsv(&self, rgb: u32, p3: bool) -> [f32; 3] {
         match self.harmony_held {
-            Some((held, p3_hsv)) if held == rgb => p3_hsv,
+            Some((held, held_p3, p3_hsv)) if held == rgb && held_p3 == p3 => p3_hsv,
             _ => p3_hsv_of(rgb, p3),
         }
     }
@@ -1482,7 +1534,7 @@ impl Pickers {
     fn harmony_set(&mut self, hsv: &mut [f32; 3], p3_hsv: [f32; 3], p3: bool) {
         let [h, s, v] = p3_hsv;
         take_rgb(hsv, p3_hsv_to_rgb(h, s, v, p3));
-        self.harmony_held = Some((to_hex(hsv_to_rgb(*hsv)), p3_hsv));
+        self.harmony_held = Some((to_hex(hsv_to_rgb(*hsv)), p3, p3_hsv));
     }
 }
 
@@ -1580,6 +1632,13 @@ impl Colours {
         if ui.interact(button, ui.scope_id().with("harmony kind"), Sense::click()).clicked() {
             self.harmony_menu.open();
         }
+        let left=(body.right()-116.).max(button.right()+4.);
+        let width=(body.right()-20.-left).max(0.);
+        let compact=width<44.;
+        let alternative=if compact{
+            Rect::from_min_size(pos2(body.left()+4.,body.top()+81.),vec2(26.,28.))
+        }else{Rect::from_min_size(pos2(left,body.top()+51.),vec2(width,26.))};
+        self.pickers.reference_lab.toggle(ui,alternative,compact);
     }
 
     /// Harmony's kinds: a menu left of the panel, its top level with the wheel; the kind shown
@@ -1608,18 +1667,25 @@ impl Colours {
 
     /// Harmony: a 298 wheel (hue round it, saturation out, in Display P3) with a knob for the
     /// colour and one for each of its companions, then a brightness slider.
-    fn harmony(&mut self, ui: &Ui, session: &CanvasSession, body: Rect, top: f32, shape: Shape) {
+    fn harmony(&mut self, ui: &mut Ui, session: &CanvasSession, body: Rect, top: f32, shape: Shape) {
         let r = shape.harmony_radius;
         let wheel = Rect::from_min_size(
             pos2(body.left() + PANEL_WIDTH / 2.0 - r, top + shape.harmony_top),
             vec2(r * 2.0, r * 2.0),
         );
         let p3 = colours_in_p3(session.profile());
-        let mut changed = self.pickers.harmony(ui, &mut self.hsv, wheel, self.harmony, p3);
         let row = Rect::from_min_size(
             pos2(body.left() + 20.0, wheel.bottom() + shape.harmony_gap),
             vec2(body.width() - 40.0, SLIDER_ROW),
         );
+        if self.pickers.reference_lab.open{
+            let current=to_hex(self.rgb());let second=to_hex(self.secondary);let b=session.background();
+            let backing=Some((to_hex([b.r,b.g,b.b]),b.visible));
+            let area=Rect::from_min_max(pos2(body.left()+36.,top+2.),pos2(body.right()-12.,row.bottom()));
+            self.pickers.reference_lab.show(ui,area,current,self.harmony,backing,Some(second));
+            return;
+        }
+        let mut changed = self.pickers.harmony(ui, &mut self.hsv, wheel, self.harmony, p3);
         changed |= self.pickers.harmony_brightness(ui, row, &mut self.hsv, p3);
         if changed {
             self.send(session);
@@ -1835,21 +1901,26 @@ pub(crate) fn hex_pad(ctx: &egui::Context, look: &mut Look, typed: &mut Option<S
 }
 
 impl Colours {
-    /// The hex keypad is open: the keyboard types on it, not the app's shortcuts.
+    /// The hex keypad or discrete atlas receives keys, not canvas shortcuts.
     pub fn takes_keys(&self) -> bool {
-        self.mode == Mode::Value && self.hex.is_some()
+        self.palette_note.is_some()
+            || self.mode == Mode::Munsell || self.mode == Mode::Harmony && self.pickers.reference_lab.open
+            || self.mode == Mode::Value && self.hex.is_some()
     }
 
     /// A menu of the panel's is up: a press elsewhere only closes it.
     pub fn modal(&self) -> bool {
-        self.palette_menu.is_open()
+        self.palette_note.is_some()
+            || self.palette_menu.is_open()
             || self.new_palette_menu.is_open()
             || self.swatch_menu.is_open()
             || self.short_menu.is_open()
             || self.harmony_menu.is_open()
             || self.model_menu.is_open()
             || self.classic_menu.is_open()
-            || self.takes_keys()
+            // The atlas itself is a page, not a modal child-menu. Outside
+            // clicks and Escape close the normal color panel as before.
+            || self.mode == Mode::Value && self.hex.is_some()
     }
 
     /// Palettes: the Compact/Cards switch, then every palette as a card, the default ticked: its
@@ -2074,6 +2145,10 @@ impl Colours {
     /// A palette's menu, left of its button: Set as active (unless it is), Duplicate, Share;
     /// Delete (unless it is the only one).
     fn palette_menu(&mut self, ctx: &egui::Context, look: &mut Look, backdrops: &mut Vec<f32>) {
+        if self.palette_note.is_some() {
+            self.palette_note_dialog(ctx);
+            return;
+        }
         let Some((i, button)) = self.palette_menu_for else { return };
         let ink = crate::menu::INK;
         let mut entries = Vec::new();
@@ -2085,6 +2160,7 @@ impl Colours {
             ));
         }
         entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Palette notes"), ink));
         entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
         if self.palettes.list().len() > 1 {
             entries.push(crate::menu::DIVIDER);
@@ -2113,13 +2189,59 @@ impl Colours {
         match *label {
             "Set as active" => self.palettes.choose_default(i),
             "Duplicate" => self.palettes.duplicate(i),
+            "Palette notes" => {
+                self.begin_palette_note(i);
+                ctx.request_repaint();
+            }
             "Share" => {
                 let name = self.palettes.list().get(i as usize).map(|p| p.name.clone()).unwrap_or_default();
                 if let Some(bytes) = self.palettes.swatches_file(i) {
                     crate::files::save_file(&bytes, &name, "swatches", tr("Palette"));
                 }
             }
-            _ => self.palettes.delete(i),
+            "Delete" => self.palettes.delete(i),
+            _ => {}
+        }
+    }
+
+    fn begin_palette_note(&mut self, index: u32) {
+        if let Some(draft) = self.palettes.note_draft(index) {
+            let text = draft.note().to_owned();
+            self.palette_note = Some(PaletteNoteEditor { draft, text, failed: false });
+        }
+    }
+    fn save_palette_note(&mut self) {
+        let Some(editor) = self.palette_note.as_mut() else { return };
+        if self.palettes.commit_note(&editor.draft, &editor.text) {
+            self.palette_note = None;
+        } else {
+            editor.failed = true; // Keep the user's unsaved text visible and copyable.
+        }
+    }
+    fn palette_note_dialog(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.palette_note.as_mut() else { return };
+        let response = egui::Modal::new(egui::Id::new("palette notes")).show(ctx, |ui| {
+            ui.set_min_width(260.0);
+            ui.set_max_width(420.0);
+            ui.heading(tr("Palette notes"));
+            ui.label(editor.draft.name());
+            ui.label(tr("Local notes are not included in shared swatches."));
+            ui.add(egui::TextEdit::multiline(&mut editor.text)
+                .desired_width(320.0).desired_rows(5).char_limit(Palettes::NOTE_CHARS_MAX));
+            if editor.failed {
+                ui.label(tr("The palette changed, or the notes are invalid. Copy your text if needed and reopen."));
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button(tr("Cancel")).clicked();
+                let save = ui.button(tr("Save")).clicked();
+                (cancel, save)
+            }).inner
+        });
+        let (cancel, save) = response.inner;
+        if save {
+            self.save_palette_note();
+        } else if cancel || response.should_close() {
+            self.palette_note = None; // Escape or outside click never writes.
         }
     }
 
@@ -2171,6 +2293,7 @@ impl Colours {
             crate::menu::Entry::Item(&MENU_GRID, procraft_core::message!("Create new palette"), ink),
             crate::menu::Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("New from file"), ink),
             crate::menu::Entry::Item(&icons::MENU_PHOTO, procraft_core::message!("New from photos"), ink),
+            crate::menu::Entry::Item(&icons::MENU_PHOTO, procraft_core::message!("Perceptual image palette"), ink),
             crate::menu::DIVIDER,
             crate::menu::Entry::Item(&icons::MENU_RESTORE, procraft_core::message!("Restore example palettes"), ink),
         ];
@@ -2203,7 +2326,21 @@ impl Colours {
                 let Some((bytes, _)) = crate::files::pick_file(tr("New palette from a picture")) else { return };
                 self.palette_from_picture(&bytes);
             }
+            3 => {
+                let Some((bytes, _)) = crate::files::pick_file(tr("Perceptual image palette")) else { return };
+                self.palette_from_picture_perceptual(&bytes);
+            }
             _ => self.palettes.restore_examples(),
+        }
+    }
+
+    fn palette_from_picture_perceptual(&mut self, bytes: &[u8]) {
+        let pixels = match crate::files::picture_pixels_bounded(bytes) {
+            Ok(pixels) => pixels,
+            Err(reason) => { crate::files::say(&reason); return; }
+        };
+        if !self.palettes.add_from_pixels_perceptual(&pixels) {
+            crate::files::say(tr("No visible colors were found."));
         }
     }
 
@@ -2408,13 +2545,21 @@ pub(crate) fn paint_row(
     placed
 }
 
+/// A small hue-leaf silhouette: irregular chroma extent and value rows.
+const MODE_MUNSELL: icons::Icon = icons::Icon {
+    name:"mode-munsell", width:40.0,height:40.0,parts:&[icons::Part {
+        d:"M8 10h6v6H8z M8 18h6v6H8z M16 18h6v6h-6z M24 18h6v6h-6z M8 26h6v6H8z M16 26h6v6h-6z",
+        stroke:0.0,fill:true,even_odd:false,
+    }],
+};
 /// The modes, as their tabs list them.
-pub(crate) const MODE_TABS: [(&icons::Icon, &str, Mode); 5] = [
+pub(crate) const MODE_TABS: [(&icons::Icon, &str, Mode); 6] = [
     (&icons::MODE_DISC, "Disc", Mode::Disc),
     (&icons::MODE_CLASSIC, "Classic", Mode::Classic),
     (&icons::MODE_HARMONY, "Harmony", Mode::Harmony),
     (&icons::MODE_VALUE, "Value", Mode::Value),
     (&icons::MODE_PALETTES, "Palettes", Mode::Palettes),
+    (&MODE_MUNSELL, "Munsell", Mode::Munsell),
 ];
 
 /// The mode tabs: Disc, Classic, Harmony, Value and Palettes.
@@ -2424,9 +2569,9 @@ fn mode_tabs(ui: &Ui, look: &mut Look, rect: Rect, mode: Mode) -> Option<Mode> {
     for (i, (icon, label, m)) in MODE_TABS.into_iter().enumerate() {
         let selected = m == mode;
         let tab = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
-        if ui.interact(tab, ui.scope_id().with(("mode tab", i)), Sense::click()).clicked() {
-            chosen = Some(m);
-        }
+        let response = ui.interact(tab, ui.scope_id().with(("mode tab", i)), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button,true,selected,tr(label)));
+        if response.clicked() { chosen = Some(m); }
         let x = rect.left() + w * (i as f32 + 0.5);
         // a 36 frame centred 27 down
         look.icon(
@@ -2438,7 +2583,7 @@ fn mode_tabs(ui: &Ui, look: &mut Look, rect: Rect, mode: Mode) -> Option<Mode> {
         );
         let ink = if selected { argb(pc::MENU_INK) } else { argb(PANEL_TITLE) };
         let at = pos2(x, rect.top() + 41.0);
-        crate::look::text_in(ui.painter(), at, Align2::CENTER_TOP, label, 13.0, Weight::Medium, ink, w - 4.0);
+        crate::look::text_in(ui.painter(), at, Align2::CENTER_TOP, tr(label), 13.0, Weight::Medium, ink, w - 4.0);
     }
     chosen
 }
@@ -2548,6 +2693,62 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_perceptual_image_png_and_native_palette_note_modal_owner() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let file = std::env::temp_dir().join(format!(
+            "desktop-perceptual-palette-{}-{}.json",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let mut colours = Colours { palettes, ..Colours::default() };
+        colours.palettes.choose_default(1);
+        let mut rgba = Vec::new();
+        for b in 0..31u8 { for _ in 0..10 { rgba.extend([0xCC,0x20,b,255]); }}
+        rgba.extend([0,0x10,0xEE,255]);rgba.extend([0,0xFF,0,0]);
+        let mut bytes=Vec::new();
+        {
+            let mut encoder=png::Encoder::new(&mut bytes,(rgba.len()/4)as u32,1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer=encoder.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        // Actual desktop action owner: bounded PNG decoder and new core
+        // path, not a mocked swatch result or changed default picker.
+        colours.palette_from_picture_perceptual(&bytes);
+        let list=colours.palettes.list();assert_eq!(list.len(),3);
+        assert_eq!(colours.palettes.default_palette(),1);
+        assert!(list[2].colors.contains(&Some(0x0010EE)));
+        assert!(!list[2].colors.contains(&Some(0x00FF00)));
+
+        colours.mode=Mode::Palettes;
+        colours.begin_palette_note(2);
+        assert!(colours.modal()&&colours.takes_keys());
+        colours.palette_note.as_mut().unwrap().text="Unsaved draft".into();
+        let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
+        let rect=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
+        let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+            colours.palette_note_dialog(ui.ctx());
+        });
+        output.textures_delta.clear();
+        let mut output=ctx.clone().run_ui(RawInput{
+            screen_rect:Some(rect),events:vec![Event::Key{key:Key::Escape,physical_key:Some(Key::Escape),
+                pressed:true,repeat:false,modifiers:Modifiers::NONE}],..Default::default()
+        },|ui|{colours.palette_note_dialog(ui.ctx());});
+        output.textures_delta.clear();
+        assert!(colours.palette_note.is_none());
+        assert_eq!(colours.palettes.note_draft(2).unwrap().note(),"");
+        colours.begin_palette_note(2);
+        colours.palette_note.as_mut().unwrap().text="Actual artist annotation".into();
+        colours.save_palette_note();assert!(!colours.modal());
+        assert_eq!(colours.palettes.note_draft(2).unwrap().note(),"Actual artist annotation");
+        let reopen=Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopen.list(),list);assert_eq!(reopen.default_palette(),1);
+        assert_eq!(reopen.note_draft(2).unwrap().note(),"Actual artist annotation");
+        let _=std::fs::remove_file(file);
+    }
 
     /// Let go, the pinched disc springs to where it settles in about a third of a second, at any
     /// frame rate, overshooting a little (half damped) and coming to rest exactly there.

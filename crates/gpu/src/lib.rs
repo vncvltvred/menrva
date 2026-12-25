@@ -5,6 +5,8 @@
 //! nothing relies on reading the render target in the shader (Android GPUs have no portable way).
 
 mod canvas;
+mod view_study;
+pub use view_study::ViewStudy;
 mod choice;
 #[cfg(windows)]
 mod compiler;

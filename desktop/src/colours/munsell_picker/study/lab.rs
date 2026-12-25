@@ -1,0 +1,748 @@
+//! Original controlled display studies. Context fields show unmodified
+//! sRGB colors; CAM16 predicts appearance under shared hypothetical
+//! conditions, not the spatial induction of those context fields.
+use egui::{Id, Rect, Ui, pos2, vec2};
+use procraft_core::{
+    munsell::{Reference, chips, notation, reference_indices},
+    tr,
+    viewing_conditions::{Appearance, Surround, ViewingConditions, appearance},
+};
+
+use super::{MunsellPicker, control, label, line, row};
+use crate::colours::{of_hex, srgb};
+use crate::look::Weight;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Centers {
+    #[default]
+    Candidate,
+    Pair,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Fields {
+    #[default]
+    Split,
+    Common,
+    Neutral,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Side {
+    #[default]
+    A,
+    B,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CenterSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+impl CenterSize {
+    fn ratio(self) -> f32 {
+        match self {
+            Self::Small => 0.25,
+            Self::Medium => 0.44,
+            Self::Large => 0.65,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct ContextField {
+    center: u32,
+    ground: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ContextState {
+    a: Option<usize>,
+    b: Option<usize>,
+    centers: Centers,
+    fields: Fields,
+    side: Side,
+    size: CenterSize,
+    steps: Option<(usize, [Option<usize>; 6])>,
+    #[cfg(test)]
+    hits: ContextHits,
+}
+#[cfg(test)]
+#[derive(Default)]
+struct ContextHits {
+    pair: Option<Rect>,
+    common: Option<Rect>,
+    neutral: Option<Rect>,
+    assign_a: Option<Rect>,
+}
+
+fn admitted(index: usize) -> bool {
+    chips().get(index).is_some_and(|c| c.in_gamut)
+}
+fn neutral_index(value: u8) -> Option<usize> {
+    static NEUTRALS: std::sync::OnceLock<[Option<usize>; 11]> = std::sync::OnceLock::new();
+    if value % 10 != 0 {
+        return None;
+    }
+    NEUTRALS
+        .get_or_init(|| {
+            let mut table = [None; 11];
+            for (i, c) in chips().iter().enumerate() {
+                if c.hue.is_none()
+                    && c.in_gamut
+                    && c.value_tenths % 10 == 0
+                    && let Some(slot) = table.get_mut(usize::from(c.value_tenths / 10))
+                {
+                    *slot = Some(i);
+                }
+            }
+            table
+        })
+        .get(usize::from(value / 10))
+        .copied()
+        .flatten()
+}
+
+impl ContextState {
+    fn ensure(&mut self) {
+        if self.a.is_none() {
+            self.a = neutral_index(30);
+        }
+        if self.b.is_none() {
+            self.b = neutral_index(80);
+        }
+    }
+    fn selected(&self) -> Option<usize> {
+        match self.side {
+            Side::A => self.a,
+            Side::B => self.b,
+        }
+    }
+    fn assign(&mut self, id: usize) -> bool {
+        if !admitted(id) {
+            return false;
+        }
+        match self.side {
+            Side::A => self.a = Some(id),
+            Side::B => self.b = Some(id),
+        }
+        true
+    }
+    fn reset_grounds(&mut self) {
+        self.a = None;
+        self.b = None;
+        self.ensure();
+    }
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.a, &mut self.b);
+    }
+    fn samples(&self, current: u32, candidate: u32) -> Option<[ContextField; 2]> {
+        let (a, b) = match self.fields {
+            Fields::Split => (self.a?, self.b?),
+            Fields::Common => (self.a?, self.a?),
+            Fields::Neutral => {
+                let mid = neutral_index(50)?;
+                (mid, mid)
+            }
+        };
+        let left = if self.centers == Centers::Candidate { candidate } else { current };
+        Some([ContextField { center: left, ground: a }, ContextField { center: candidate, ground: b }])
+    }
+    fn neighbors(&mut self, index: usize) -> [Option<usize>; 6] {
+        if let Some((i, steps)) = self.steps
+            && i == index
+        {
+            return steps;
+        }
+        let ordered = |kind: Reference, higher: bool| -> Option<usize> {
+            let chip = chips().get(index)?;
+            let refs = reference_indices(index, kind);
+            let v = |i: usize| -> Option<u8> {
+                let sample = chips().get(i)?;
+                Some(match kind {
+                    Reference::Value => sample.value_tenths,
+                    Reference::Chroma => sample.chroma,
+                    _ => return None,
+                })
+            };
+            let base = match kind {
+                Reference::Value => chip.value_tenths,
+                Reference::Chroma => chip.chroma,
+                _ => return None,
+            };
+            refs.into_iter()
+                .filter(|&i| admitted(i))
+                .filter_map(|i| {
+                    let next = v(i)?;
+                    ((higher && next > base) || (!higher && next < base)).then_some((i, next.abs_diff(base)))
+                })
+                .min_by_key(|&(i, distance)| (distance, i))
+                .map(|(i, _)| i)
+        };
+        let adjacent = |kind| reference_indices(index, kind).into_iter().find(|&i| admitted(i));
+        let steps = [
+            ordered(Reference::Value, false),
+            ordered(Reference::Value, true),
+            ordered(Reference::Chroma, false),
+            ordered(Reference::Chroma, true),
+            adjacent(Reference::AdjacentHueLower),
+            adjacent(Reference::AdjacentHueHigher),
+        ];
+        self.steps = Some((index, steps));
+        steps
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AppearanceState {
+    conditions: ViewingConditions,
+    cache: Option<(u32, u32, ViewingConditions, [Option<Appearance>; 2])>,
+    #[cfg(test)]
+    dark_rect: Option<Rect>,
+}
+impl AppearanceState {
+    fn preset(&mut self, surround: Surround) {
+        self.conditions = match surround {
+            Surround::Average => ViewingConditions::default(),
+            Surround::Dim => ViewingConditions {
+                adapting_luminance: 20.0,
+                background_luminance: 20.0,
+                surround,
+                discount_illuminant: false,
+            },
+            Surround::Dark => ViewingConditions {
+                adapting_luminance: 5.0,
+                background_luminance: 10.0,
+                surround,
+                discount_illuminant: false,
+            },
+        };
+    }
+    fn predictions(&mut self, current: u32, candidate: u32) -> [Option<Appearance>; 2] {
+        if let Some((a, b, c, result)) = self.cache
+            && (a, b, c) == (current, candidate, self.conditions)
+        {
+            return result;
+        }
+        let result = [appearance(current, self.conditions), appearance(candidate, self.conditions)];
+        self.cache = Some((current, candidate, self.conditions, result));
+        result
+    }
+}
+
+fn halves(r: Rect) -> [Rect; 2] {
+    let w = (r.width() - 2.0) / 2.0;
+    [
+        Rect::from_min_size(r.min, vec2(w, r.height())),
+        Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, r.height())),
+    ]
+}
+fn choices<const N: usize>(r: Rect) -> [Rect; N] {
+    let w = r.width() / N as f32;
+    std::array::from_fn(|i| Rect::from_min_size(pos2(r.left() + w * i as f32, r.top()), vec2(w - 1.0, r.height())))
+}
+fn sample_label(ui: &mut Ui, width: f32, name: &str, index: usize) {
+    if let Some(c) = chips().get(index) {
+        line(ui, width, 17.0, &format!("{name}: {} · #{:06X}", notation(c), c.rgb), 11.0, Weight::Regular);
+    }
+}
+
+impl MunsellPicker {
+    pub(super) fn context_lab(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, current: u32) {
+        let Some(chip) = chips().get(index) else {
+            return;
+        };
+        let s = &mut self.study.context;
+        s.ensure();
+        let base = base.with("context lab");
+        let [a, b] = halves(row(ui, width, 26.0));
+        #[cfg(test)]
+        {
+            s.hits.pair = Some(b);
+        }
+        if control(ui, a, base.with("same center"), tr("Same candidate"), s.centers == Centers::Candidate, true)
+            .clicked()
+        {
+            s.centers = Centers::Candidate;
+        }
+        if control(ui, b, base.with("pair center"), tr("Current / candidate"), s.centers == Centers::Pair, true)
+            .clicked()
+        {
+            s.centers = Centers::Pair;
+        }
+        let [a, b, c] = choices(row(ui, width, 26.0));
+        #[cfg(test)]
+        {
+            s.hits.common = Some(b);
+            s.hits.neutral = Some(c);
+        }
+        for (i, (r, mode, label)) in [
+            (a, Fields::Split, tr("Split grounds")),
+            (b, Fields::Common, tr("Same ground A")),
+            (c, Fields::Neutral, tr("Isolate N 5/")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if control(ui, r, base.with(("grounds", i)), label, s.fields == mode, true).clicked() {
+                s.fields = mode;
+            }
+        }
+        let [a, b] = halves(row(ui, width, 26.0));
+        #[cfg(test)]
+        {
+            s.hits.assign_a = Some(a);
+        }
+        for (r, side, name) in [(a, Side::A, tr("Candidate → ground A")), (b, Side::B, tr("Candidate → ground B"))]
+        {
+            let response = control(ui, r, base.with(("assign", side == Side::B)), name, false, chip.in_gamut);
+            if response.clicked() {
+                s.side = side;
+                s.assign(index);
+            }
+            response.on_hover_text(tr("Find or choose a displayable atlas chip first. Only sets the ground."));
+        }
+        let Some(samples) = s.samples(current, chip.rgb) else {
+            line(ui, width, 24.0, tr("Context references unavailable."), 11.0, Weight::Medium);
+            return;
+        };
+        // Two separate, equal-area circular fields. All four fills are
+        // the real source sRGB bytes; no color filter or blending.
+        let radius = (width * 0.20).clamp(26.0, 53.0);
+        let plate = row(ui, width, radius * 2.0 + 6.0);
+        for (i, f) in samples.into_iter().enumerate() {
+            if let Some(ground) = chips().get(f.ground) {
+                let at = pos2(plate.left() + plate.width() * (0.25 + i as f32 * 0.5), plate.center().y);
+                ui.painter().circle_filled(at, radius, srgb(of_hex(ground.rgb)));
+                ui.painter().circle_filled(at, radius * s.size.ratio(), srgb(of_hex(f.center)));
+            }
+        }
+        let [left, right] = samples;
+        let [a, b] = halves(row(ui, width, 17.0));
+        label(ui, a, &format!("{} #{:06X}", tr("A center"), left.center), 11.0, Weight::Medium);
+        label(ui, b, &format!("{} #{:06X}", tr("B center"), right.center), 11.0, Weight::Medium);
+        sample_label(ui, width, tr("A ground"), left.ground);
+        sample_label(ui, width, tr("B ground"), right.ground);
+        if !chip.in_gamut {
+            line(ui, width, 17.0, tr("Candidate center is a clipped sRGB preview."), 10.5, Weight::Medium);
+        }
+        line(ui, width, 17.0, tr("Center RGB is unchanged; observe its surroundings."), 10.5, Weight::Regular);
+        line(ui, width, 15.0, tr("Center size (both fields)"), 10.5, Weight::Regular);
+        for (i, (r, size, name)) in choices::<3>(row(ui, width, 25.0))
+            .into_iter()
+            .zip([
+                (CenterSize::Small, tr("Small")),
+                (CenterSize::Medium, tr("Medium")),
+                (CenterSize::Large, tr("Large")),
+            ])
+            .map(|(r, (s, n))| (r, s, n))
+            .enumerate()
+        {
+            if control(ui, r, base.with(("size", i)), name, s.size == size, true).clicked() {
+                s.size = size;
+            }
+        }
+        let [a, b] = halves(row(ui, width, 26.0));
+        for (r, side, name) in [(a, Side::A, tr("Edit ground A")), (b, Side::B, tr("Edit ground B"))] {
+            if control(ui, r, base.with(("ground side", side == Side::B)), name, s.side == side, true).clicked() {
+                s.side = side;
+            }
+        }
+        if let Some(id) = s.selected() {
+            sample_label(ui, width, tr("Stored ground"), id);
+            // Real same-axis coordinates only. Missing or outside-sRGB
+            // neighbors are never synthesized. Hue is an exact adjacent
+            // leaf; V/C take the nearest visible reference in direction.
+            let steps = s.neighbors(id);
+            for (r, (name, next)) in choices::<6>(row(ui, width, 26.0))
+                .into_iter()
+                .zip(["−V", "+V", "−C", "+C", "−H", "+H"].into_iter().zip(steps))
+            {
+                let button = control(ui, r, base.with(("step ground", name)), name, false, next.is_some());
+                if button.clicked()
+                    && let Some(i) = next
+                {
+                    s.assign(i);
+                }
+                button.on_hover_text(
+                    next.and_then(|i| chips().get(i))
+                        .map_or_else(|| tr("No displayable matching reference in this direction").to_owned(), notation),
+                );
+            }
+            line(ui, width, 17.0, tr("V/C next available · H exact neighboring leaf"), 10.5, Weight::Regular);
+        }
+        let [swap, reset] = halves(row(ui, width, 26.0));
+        if control(ui, swap, base.with("swap"), tr("Swap A/B grounds"), false, true).clicked() {
+            s.swap();
+        }
+        if control(ui, reset, base.with("reset grounds"), tr("Reset grounds"), false, true).clicked() {
+            s.reset_grounds();
+        }
+        line(ui, width, 17.0, tr("Compare without changing paint or predicting an illusion."), 10.5, Weight::Regular);
+    }
+
+    pub(super) fn appearance_lab(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, current: u32) {
+        let Some(chip) = chips().get(index) else {
+            return;
+        };
+        let s = &mut self.study.appearance;
+        let base = base.with("appearance lab");
+        line(ui, width, 17.0, tr("CAM16 · sRGB D65 · white Y = 100"), 11.5, Weight::Medium);
+        line(ui, width, 17.0, tr("Hypothetical viewing conditions; no screen calibration."), 10.5, Weight::Regular);
+        line(ui, width, 15.0, tr("Example condition presets"), 10.5, Weight::Medium);
+        let modes = [(Surround::Average, tr("Average")), (Surround::Dim, tr("Dim")), (Surround::Dark, tr("Dark"))];
+        for (i, (r, (mode, name))) in choices::<3>(row(ui, width, 26.0)).into_iter().zip(modes).enumerate() {
+            #[cfg(test)]
+            if mode == Surround::Dark {
+                s.dark_rect = Some(r);
+            }
+            if control(ui, r, base.with(("preset", i)), name, false, true).clicked() {
+                s.preset(mode);
+            }
+        }
+        line(ui, width, 15.0, tr("Surround category (independent)"), 10.5, Weight::Medium);
+        for (i, (r, (mode, name))) in choices::<3>(row(ui, width, 26.0)).into_iter().zip(modes).enumerate() {
+            if control(ui, r, base.with(("surround", i)), name, s.conditions.surround == mode, true).clicked() {
+                s.conditions.surround = mode;
+            }
+        }
+        let numeric = |ui: &mut Ui, label_text: &str, value: &mut f64, max: f64| {
+            let r = row(ui, width, 26.0);
+            let w = 86.0_f32.min(r.width() * 0.4);
+            label(
+                ui,
+                Rect::from_min_max(r.min, pos2(r.right() - w - 3.0, r.bottom())),
+                label_text,
+                11.0,
+                Weight::Regular,
+            );
+            let entry = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, r.height()));
+            ui.put(entry, egui::DragValue::new(value).range(1.0..=max).speed(1.0).max_decimals(1));
+        };
+        numeric(ui, tr("Adapting LA (cd/m²)"), &mut s.conditions.adapting_luminance, 1000.0);
+        numeric(ui, tr("Background Yb (white = 100)"), &mut s.conditions.background_luminance, 100.0);
+        let discount = row(ui, width, 26.0);
+        let name = if s.conditions.discount_illuminant {
+            tr("Discount illuminant: on")
+        } else {
+            tr("Discount illuminant: off")
+        };
+        if control(ui, discount, base.with("discount"), name, s.conditions.discount_illuminant, true).clicked() {
+            s.conditions.discount_illuminant = !s.conditions.discount_illuminant;
+        }
+        let [a, b] = halves(row(ui, width, 22.0));
+        ui.painter().rect_filled(a, 3, srgb(of_hex(current)));
+        ui.painter().rect_filled(b, 3, srgb(of_hex(chip.rgb)));
+        let [a, b] = halves(row(ui, width, 17.0));
+        label(ui, a, &format!("{} #{current:06X}", tr("Current")), 11.0, Weight::Medium);
+        label(ui, b, &format!("{} #{:06X}", tr("Candidate"), chip.rgb), 11.0, Weight::Medium);
+        if !chip.in_gamut {
+            line(ui, width, 17.0, tr("Candidate prediction uses clipped preview RGB."), 10.5, Weight::Medium);
+        }
+        let [a, b] = s.predictions(current, chip.rgb);
+        if let (Some(a), Some(b)) = (a, b) {
+            let fields = [
+                (tr("J · Lightness"), Some(a.j), Some(b.j)),
+                (tr("C · Chroma"), Some(a.c), Some(b.c)),
+                (tr("h · Hue angle (°)"), a.h, b.h),
+                (tr("Q · Brightness"), Some(a.q), Some(b.q)),
+                (tr("M · Colorfulness"), Some(a.m), Some(b.m)),
+                (tr("s · Saturation"), Some(a.s), Some(b.s)),
+            ];
+            let fmt = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |n| format!("{n:.2}"));
+            let table_row = |ui: &mut Ui, title: &str, a: &str, b: &str| {
+                let r = row(ui, width, 19.0);
+                let split = r.left() + r.width() * 0.46;
+                let mid = split + (r.right() - split) * 0.5;
+                label(ui, Rect::from_min_max(r.min, pos2(split, r.bottom())), title, 11.0, Weight::Regular);
+                label(ui, Rect::from_min_max(pos2(split, r.top()), pos2(mid, r.bottom())), a, 11.5, Weight::Medium);
+                label(ui, Rect::from_min_max(pos2(mid, r.top()), r.max), b, 11.5, Weight::Medium);
+            };
+            table_row(ui, "", tr("Current"), tr("Candidate"));
+            for (name, av, bv) in fields {
+                table_row(ui, name, &fmt(av), &fmt(bv));
+            }
+        } else {
+            line(ui, width, 22.0, tr("Appearance prediction is unavailable."), 11.0, Weight::Medium);
+        }
+        if let Some(m) = procraft_core::munsell::source_metrics(index) {
+            let [x, y] = m.illuminant_c_xy;
+            let [dx, dy, dz] = m.d65_xyz;
+            let [l, a, b] = m.d65_lab;
+            let raw = m.raw_y_percent_mgo.map_or_else(|| tr("n/a").to_owned(), |v| format!("{v:.5}"));
+            line(ui, width, 19.0, tr("Reference source · separate from CAM16"), 11.5, Weight::Medium);
+            line(ui, width, 17.0, &format!("C xy: {x:.6}, {y:.6}"), 11.0, Weight::Regular);
+            line(
+                ui,
+                width,
+                17.0,
+                &format!("MgO Y: {raw} · {} {:.5}%", tr("normalized Y"), m.normalized_y_percent),
+                11.0,
+                Weight::Regular,
+            );
+            line(ui, width, 17.0, &format!("D65 XYZ: {dx:.4}, {dy:.4}, {dz:.4}"), 11.0, Weight::Regular);
+            line(ui, width, 17.0, &format!("D65 Lab: {l:.4}, {a:.4}, {b:.4}"), 11.0, Weight::Regular);
+            let r = row(ui, width, 26.0);
+            if control(ui, r, base.with("copy source data"), tr("Copy source data"), false, true).clicked() {
+                let raw = m.raw_y_percent_mgo.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+                ui.ctx().copy_text(format!("Munsell\tC x\tC y\tMgO Y percent\tNormalized Y percent\tD65 X (Yw=100)\tD65 Y\tD65 Z\tD65 L*\tD65 a*\tD65 b*\n{}\t{x}\t{y}\t{raw}\t{}\t{dx}\t{dy}\t{dz}\t{l}\t{a}\t{b}\n",notation(chip),m.normalized_y_percent));
+            }
+        }
+        line(ui, width, 17.0, tr("Predicted correlates only; both RGB values stay fixed."), 10.5, Weight::Regular);
+        line(ui, width, 17.0, tr("Not a prediction of Context Lab spatial contrast."), 10.5, Weight::Regular);
+        line(ui, width, 17.0, tr("Studies assume sRGB."), 10.5, Weight::Regular);
+        line(ui, width, 17.0, tr("Other profiles may interpret RGB differently."), 10.5, Weight::Regular);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::colours::{Colours, HEADER_HEIGHT, Mode, to_hex};
+    use egui::{
+        Context, Event, Modifiers, PointerButton, Pos2, RawInput,
+        epaint::{ClippedShape, Shape},
+    };
+    use procraft_core::{CanvasSession, munsell::lookup_notation};
+
+    #[test]
+    fn munsell_context_exact_surround_coordinates_and_appearance_assumptions() {
+        let mut s = ContextState::default();
+        s.ensure();
+        let id = lookup_notation("5R 5/4").unwrap();
+        let other = lookup_notation("5G 5/2").unwrap();
+        assert!(s.assign(id));
+        let base = chips()[id];
+        let steps = s.neighbors(id);
+        assert!(steps.iter().all(Option::is_some));
+        for (i, step) in steps.into_iter().enumerate() {
+            let c = chips()[step.unwrap()];
+            assert!(c.in_gamut);
+            match i {
+                0 | 1 => {
+                    assert_eq!((c.hue, c.chroma), (base.hue, base.chroma));
+                    assert_eq!(c.value_tenths > base.value_tenths, i == 1);
+                }
+                2 | 3 => {
+                    assert_eq!((c.hue, c.value_tenths), (base.hue, base.value_tenths));
+                    assert_eq!(c.chroma > base.chroma, i == 3);
+                }
+                4 | 5 => {
+                    assert_eq!((c.value_tenths, c.chroma), (base.value_tenths, base.chroma));
+                    assert_eq!(c.hue, Some((base.hue.unwrap() + if i == 4 { 39 } else { 1 }) % 40));
+                }
+                _ => unreachable!(),
+            }
+        }
+        s.side = Side::B;
+        assert!(s.assign(other));
+        let outside = lookup_notation("10RP 1/12").unwrap();
+        assert!(!s.assign(outside));
+        let rgb = 0x35547B;
+        let cand = chips()[id].rgb;
+        let [a, b] = s.samples(rgb, cand).unwrap();
+        assert_eq!((a.center, b.center), (cand, cand));
+        assert_eq!((a.ground, b.ground), (id, other));
+        s.centers = Centers::Pair;
+        let [a, b] = s.samples(rgb, cand).unwrap();
+        assert_eq!((a.center, b.center), (rgb, cand));
+        s.fields = Fields::Common;
+        let [a, b] = s.samples(rgb, cand).unwrap();
+        assert_eq!((a.ground, b.ground), (id, id));
+        s.fields = Fields::Neutral;
+        let [a, b] = s.samples(rgb, cand).unwrap();
+        assert_eq!((a.center, b.center), (rgb, cand));
+        assert_eq!((a.ground, b.ground), (neutral_index(50).unwrap(), neutral_index(50).unwrap()));
+        s.swap();
+        s.fields = Fields::Split;
+        let [a, b] = s.samples(rgb, cand).unwrap();
+        assert_eq!((a.ground, b.ground), (other, id));
+        // CAM16 conditions are independent of local Context grounds.
+        let mut ap = AppearanceState::default();
+        let original = ap.predictions(rgb, cand);
+        assert_eq!(
+            original,
+            [appearance(rgb, ViewingConditions::default()), appearance(cand, ViewingConditions::default())]
+        );
+        ap.preset(Surround::Dark);
+        let dark = ap.predictions(rgb, cand);
+        assert!(ap.conditions.valid());
+        assert!(dark.iter().all(Option::is_some) && dark != original);
+        assert_eq!(dark, [appearance(rgb, ap.conditions), appearance(cand, ap.conditions)]);
+        ap.conditions.discount_illuminant = true;
+        assert_ne!(ap.predictions(rgb, cand), dark);
+        ap.conditions.adapting_luminance = 0.0;
+        assert_eq!(ap.predictions(rgb, cand), [None, None]);
+        ap.preset(Surround::Average);
+        assert_eq!(ap.predictions(rgb, cand), original);
+    }
+
+    fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ]
+    }
+
+    // Inspect the actual egui primitives, not a parallel mock of the
+    // display calculation. Each inner fill must match its source bytes,
+    // each outer fill the exact stored atlas reference, and both circles
+    // have identical relative extent.
+    fn verify_plate(shapes: &[ClippedShape], fields: [ContextField; 2], ratio: f32) {
+        let mut circles = Vec::new();
+        fn collect(shape: &Shape, clip: Rect, out: &mut Vec<(Pos2, f32, egui::Color32)>) {
+            match shape {
+                Shape::Circle(c) if clip.contains(c.center) => out.push((c.center, c.radius, c.fill)),
+                Shape::Vec(children) => {
+                    for child in children {
+                        collect(child, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            collect(&shape.shape, shape.clip_rect, &mut circles);
+        }
+        let mut centers: Vec<Pos2> = Vec::new();
+        for f in fields {
+            let fill = srgb(of_hex(chips()[f.ground].rgb));
+            let inner = srgb(of_hex(f.center));
+            let mut hits: Vec<_> = circles
+                .iter()
+                .filter_map(|&(at, r, c)| {
+                    (r >= 26.0
+                        && c == fill
+                        && !centers.contains(&at)
+                        && circles.iter().any(|&(p, t, d)| p == at && d == inner && (t / r - ratio).abs() < 1e-5))
+                    .then_some(at)
+                })
+                .collect();
+            hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+            centers.push(*hits.first().expect("real context field fills"));
+        }
+        assert_eq!(centers.len(), 2);
+        assert!(centers[0].x < centers[1].x);
+        assert!((centers[0].y - centers[1].y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn munsell_native_context_and_appearance_are_non_committing() {
+        let (ctx, mut look, mut drop) =
+            (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
+        crate::look::install_fonts(&ctx);
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours::default();
+        colours.mode = Mode::Munsell;
+        let current = 0x35547B;
+        colours.set_rgb(&session, current);
+        session.set_brush_opacity(0.37);
+        let opacity = session.info().opacity;
+        let initial_brush = session.color();
+        let initial_history = colours.history.colours();
+        let initial_palettes = colours.palettes.list();
+        colours.panel_shown(true);
+        let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
+        let mut history = true;
+        let mut step = 0;
+        let mut frame = |colours: &mut Colours, events: Vec<Event>| {
+            let mut shown = Rect::NOTHING;
+            step += 1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 850.0))),
+                time: Some(f64::from(step) / 60.0),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                shown = colours.show(ui.ctx(), &mut look, &session, &mut drop, button, &mut history, &mut Vec::new());
+            });
+            (crate::panel::body(shown), output.shapes)
+        };
+        let (body, _) = frame(&mut colours, vec![]);
+        frame(&mut colours, vec![]);
+        let study_at = pos2(body.right() - 8.0 - 28.0, body.top() + HEADER_HEIGHT + 2.0 + 67.5);
+        frame(&mut colours, pointer(study_at, true));
+        frame(&mut colours, pointer(study_at, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.open);
+        colours.munsell.study.query = "5G 5/2".to_owned();
+        let find = colours.munsell.study.find_rect.unwrap().center();
+        frame(&mut colours, pointer(find, true));
+        frame(&mut colours, pointer(find, false));
+        frame(&mut colours, vec![]);
+        let ground = lookup_notation("5G 5/2").unwrap();
+        assert_eq!(colours.munsell.candidate, Some(ground));
+        let area = Rect::from_min_size(
+            pos2(body.left() + 8.0, body.top() + HEADER_HEIGHT + 2.0),
+            vec2(body.width() - 16.0, 440.0),
+        );
+        let context = pos2(area.left() + area.width() * 0.25, area.top() + 68.0);
+        let appearance_at = pos2(area.left() + area.width() * 0.75, area.top() + 68.0);
+        frame(&mut colours, pointer(context, true));
+        frame(&mut colours, pointer(context, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.view == super::super::StudyView::Context);
+        let assign = colours.munsell.study.context.hits.assign_a.unwrap().center();
+        frame(&mut colours, pointer(assign, true));
+        frame(&mut colours, pointer(assign, false));
+        frame(&mut colours, vec![]);
+        assert_eq!(colours.munsell.study.context.a, Some(ground));
+        // The next genuine Find changes only the candidate, retaining
+        // the separately selected actual chromatic ground.
+        colours.munsell.study.query = "5R 5/2".to_owned();
+        frame(&mut colours, pointer(find, true));
+        frame(&mut colours, pointer(find, false));
+        let (_, shapes) = frame(&mut colours, vec![]);
+        let candidate = lookup_notation("5R 5/2").unwrap();
+        assert_eq!(colours.munsell.candidate, Some(candidate));
+        let cand_rgb = chips()[candidate].rgb;
+        assert_ne!(cand_rgb, current);
+        let state = &colours.munsell.study.context;
+        let samples = state.samples(current, cand_rgb).unwrap();
+        assert_eq!(samples[0].ground, ground);
+        assert_ne!(samples[0].ground, samples[1].ground);
+        assert_eq!((samples[0].center, samples[1].center), (cand_rgb, cand_rgb));
+        verify_plate(&shapes, samples, state.size.ratio());
+        let pair = state.hits.pair.unwrap().center();
+        frame(&mut colours, pointer(pair, true));
+        frame(&mut colours, pointer(pair, false));
+        let common = colours.munsell.study.context.hits.common.unwrap().center();
+        frame(&mut colours, pointer(common, true));
+        frame(&mut colours, pointer(common, false));
+        let (_, shapes) = frame(&mut colours, vec![]);
+        let state = &colours.munsell.study.context;
+        let samples = state.samples(current, cand_rgb).unwrap();
+        assert_eq!((samples[0].center, samples[1].center), (current, cand_rgb));
+        assert_eq!(samples[0].ground, samples[1].ground);
+        verify_plate(&shapes, samples, state.size.ratio());
+        let neutral = state.hits.neutral.unwrap().center();
+        frame(&mut colours, pointer(neutral, true));
+        frame(&mut colours, pointer(neutral, false));
+        let (_, shapes) = frame(&mut colours, vec![]);
+        let state = &colours.munsell.study.context;
+        let samples = state.samples(current, cand_rgb).unwrap();
+        assert_eq!(samples[0].ground, neutral_index(50).unwrap());
+        verify_plate(&shapes, samples, state.size.ratio());
+        frame(&mut colours, pointer(appearance_at, true));
+        frame(&mut colours, pointer(appearance_at, false));
+        frame(&mut colours, vec![]);
+        assert!(colours.munsell.study.view == super::super::StudyView::Appearance);
+        let before = colours.munsell.study.appearance.cache.unwrap();
+        assert_eq!((before.0, before.1), (current, cand_rgb));
+        let dark = colours.munsell.study.appearance.dark_rect.unwrap().center();
+        frame(&mut colours, pointer(dark, true));
+        frame(&mut colours, pointer(dark, false));
+        frame(&mut colours, vec![]);
+        let state = &colours.munsell.study.appearance;
+        assert_eq!(state.conditions.surround, Surround::Dark);
+        let after = state.cache.unwrap();
+        assert_eq!((after.0, after.1), (before.0, before.1));
+        assert_ne!(after.3, before.3);
+        assert_eq!(after.3, [appearance(current, state.conditions), appearance(cand_rgb, state.conditions)]);
+        assert_eq!(colours.munsell.candidate, Some(candidate));
+        assert_eq!(to_hex(colours.rgb()), current);
+        assert_eq!(session.color(), initial_brush);
+        assert_eq!(session.info().opacity, opacity);
+        assert_eq!(colours.history.colours(), initial_history);
+        assert_eq!(colours.palettes.list(), initial_palettes);
+    }
+}

@@ -49,7 +49,7 @@ class PocketMeasured31Test {
     @Test
     fun theBarRunsFlatBeyondItsOutermostStops() {
         // a stop left alone at 0.5 by the left end's delete: its colour runs flat to the bar's left end
-        val g = GradientInfo("Gradient", listOf(GradientStop(1f, 0xFFFFFFu), GradientStop(0.5f, 0x818185u)))
+        val g = GradientInfo("Gradient", listOf(GradientStop(1f, 0xFFFFFFu), GradientStop(0.5f, 0x818185u)), 0u)
         assertEquals(listOf(0.5f to 0x818185, 1f to 0xFFFFFF), gradientColourStops(g))
         // drawn from the end stops' middles, so each stop sits on its own colour
         assertTrue(File("$dir/PocketAdjust.kt").readText().contains("gradientBrush(g, s.StopEnd.toPx(), size.width - s.StopEnd.toPx())"))

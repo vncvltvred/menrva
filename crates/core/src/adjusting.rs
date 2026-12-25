@@ -612,7 +612,7 @@ enum Redraw {
     Hsb([f32; 3]),
     Balance([f32; 9]),
     Curves([Vec<f32>; CURVES]),
-    Gradient(Vec<f32>, f32),
+    Gradient(Vec<f32>, f32, u32),
     Noise(NoiseKind, f32, [f32; 3], bool, bool),
     Bloom(f32, [f32; 3]),
     Halftone(HalftoneKind, f32),
@@ -645,7 +645,7 @@ impl Adjusting {
             Some(Adjustment::GradientMap) => {
                 let list = self.gradients.as_ref().map(|g| g.list()).unwrap_or_default();
                 match list.get(self.gradient) {
-                    Some(g) => Redraw::Gradient(Gradients::map_stops(g), a),
+                    Some(g) => Redraw::Gradient(Gradients::map_stops(g), a, g.interpolation),
                     None => Redraw::None,
                 }
             }
@@ -778,7 +778,7 @@ impl CanvasSession {
         // a filter layer's editor sets the layer, not pixels
         let set = match &redraw {
             Redraw::Curves(curves) => self.set_layer_curves(curves),
-            Redraw::Gradient(stops, _) => self.set_layer_gradient(stops),
+            Redraw::Gradient(stops, _, mode) => self.set_layer_gradient(stops, *mode),
             _ => false,
         };
         if set {
@@ -794,7 +794,7 @@ impl CanvasSession {
                 self.adjust_color_balance(tone(0), tone(1), tone(2));
             }
             Redraw::Curves([all, red, green, blue, _]) => self.adjust_curves(all, red, green, blue),
-            Redraw::Gradient(stops, amount) => self.adjust_gradient_map(stops, amount),
+            Redraw::Gradient(stops, amount, mode) => self.adjust_gradient_map_mode(stops, amount, mode),
             Redraw::Noise(kind, amount, [scale, octaves, turbulence], multi, added) => {
                 self.adjust_noise(kind, amount, scale, octaves, turbulence, multi, added);
             }
@@ -901,6 +901,9 @@ impl CanvasSession {
             a.perspective = Perspective { origin: None, arrow: up };
             a.perspective_before.clear();
             a.perspective_after.clear();
+            if a.gradient == u32::MAX as usize {
+                a.gradient = 0;
+            }
             // a gradient map and a glitch show at once
             if shows_as_it_opens(adjustment) { a.redraw() } else { Redraw::None }
         });
@@ -1048,6 +1051,9 @@ impl CanvasSession {
     /// The gradient (by its place in the library) mapped by; also redraws after the library
     /// changed.
     pub fn adjustment_gradient(&self, index: u32) {
+        if index == u32::MAX {
+            return;
+        } // unmatched document: no preset selected
         self.change_adjustment(|a, _| {
             let count = a.gradients.as_ref().map_or(1, |g| g.list().len()).max(1);
             a.gradient = (index as usize).min(count - 1);

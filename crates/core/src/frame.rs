@@ -19,6 +19,13 @@ impl State {
     /// stays plain sRGB: the layer screens' compositors handle best (a wide one has blurred the
     /// interface over the canvas, or dulled the canvas while nothing moved, on some tablets).
     pub(crate) fn wide_colour(&self) -> bool {
+        let flat_study = self.view_study != crate::ViewStudy::Off && !self.scene_shown() && self.sphere.is_none();
+        !flat_study && self.projected_wide_colour()
+    }
+
+    /// Projection is a separately owned normal view. A temporary
+    /// main-window study must not narrow the second display's gamut.
+    pub(crate) fn projected_wide_colour(&self) -> bool {
         self.wide_colour_allowed && (self.doc.profile.is_p3() || self.doc.icc.is_some())
     }
 
@@ -71,6 +78,7 @@ impl State {
                 lut,
                 crisp_from,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -262,6 +270,7 @@ impl State {
                     lut,
                     crisp_from,
                     look: shown_look,
+                    study: if screen.is_p3() { procraft_gpu::ViewStudy::Off } else { self.view_study },
                     traced: true,
                 }),
             );

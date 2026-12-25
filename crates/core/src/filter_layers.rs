@@ -536,6 +536,15 @@ impl CanvasSession {
 
 /// `edit` open in the app's `editor` on its layer, which keeps `filter`: its curves as the layer
 /// keeps them, or the library's gradient with its stops chosen (the first, with none).
+fn gradient_preset_index(list:&[crate::gradients::GradientInfo],filter:&LayerFilter)->Option<usize>{
+    let kept=filter.table("gradient").unwrap_or_default();
+    let mode=procraft_engine::tone::GradientInterpolation::from_table(filter.table("gradient.interpolation")).code();
+    list.iter().position(|g|{
+        let stops=crate::gradients::Gradients::map_stops(g);
+        g.interpolation==mode&&stops.len()==kept.len()&&stops.iter().zip(kept).all(|(a,b)|
+            if mode==0{(a-b).abs()<1e-3}else{a.to_bits()==b.to_bits()})
+    })
+}
 fn open_editor(st: &mut State, edit: LayerEdit, editor: FilterEditor, filter: &LayerFilter) {
     match editor {
         FilterEditor::Curves => {
@@ -547,11 +556,8 @@ fn open_editor(st: &mut State, edit: LayerEdit, editor: FilterEditor, filter: &L
             st.adjust.open_layer_curves(curves);
         }
         FilterEditor::Gradient => {
-            let kept = filter.table("gradient").unwrap_or_default();
-            let same =
-                |stops: &[f32]| stops.len() == kept.len() && stops.iter().zip(kept).all(|(a, b)| (a - b).abs() < 1e-3);
-            let list = st.adjust.gradient_list();
-            let at = list.iter().position(|g| same(&crate::gradients::Gradients::map_stops(g))).unwrap_or(0);
+            let list=st.adjust.gradient_list();
+            let at=gradient_preset_index(&list,filter).unwrap_or(u32::MAX as usize);
             st.adjust.open_layer_gradient(at);
         }
     }
@@ -575,11 +581,19 @@ impl CanvasSession {
 
     /// The filter layer whose gradient is open given `stops` (place, red, green, blue each), shown
     /// at once; false if none is open.
-    pub(crate) fn set_layer_gradient(&self, stops: &[f32]) -> bool {
+    pub(crate) fn set_layer_gradient(&self, stops: &[f32],mode:u32) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let Some(layer) = st.filters.layer.as_ref().map(|e| e.layer) else { return false };
-        st.doc.set_filter_table(layer, "gradient", stops);
+        // Stage both keys atomically. Never publish new stops with an old
+        // interpolation if a bounded table rejects the edit. Preserve the
+        // exact old legacy record (no added key).
+        let Some(mut next)=st.doc.layer(layer).and_then(|l|l.filter.clone())else{return true;};
+        if !next.set_table("gradient",stops){return true;}
+        let mode=procraft_engine::tone::GradientInterpolation::from_code(mode).code();
+        if mode==0{next.tables.remove("gradient.interpolation");}
+        else if !next.set_table("gradient.interpolation",&[mode as f32]){return true;}
+        if !st.doc.put_filter(layer,next){return true;}
         st.layer_editor_drawn();
         self.shared.frame(st);
         true
@@ -676,6 +690,31 @@ mod tests {
             text: Arc::from("fn pixel(c: vec4<f32>, at: vec2<f32>) -> vec4<f32> { return c; }"),
             store: None,
         }
+    }
+
+    #[test]
+    fn gradient_layer_interpolation_document_roundtrip_and_exact_preset_match(){
+        use crate::gradients::{GradientInfo,GradientStop};
+        let stops=vec![GradientStop{position:0.,rgb:0},GradientStop{position:1.,rgb:0xFFFFFF}];
+        let list=[GradientInfo{name:"Encoded".into(),stops:stops.clone(),interpolation:0},
+            GradientInfo{name:"Perceptual".into(),stops,interpolation:2}];
+        let mut d=Document::new(8,8);
+        let id=d.add_filter_layer(LayerFilter::new("fixture.gradient",[]),"Gradient");
+        let numbers=crate::gradients::Gradients::map_stops(&list[1]);
+        assert!(d.set_filter_table(id,"gradient",&numbers));
+        let old=d.layer(id).unwrap().filter.as_ref().unwrap();
+        assert!(old.table("gradient.interpolation").is_none());
+        assert_eq!(gradient_preset_index(&list,old),Some(0));
+        assert!(d.set_filter_table(id,"gradient.interpolation",&[2.]));
+        let saved=serde_json::to_string(&d).unwrap();
+        let again:Document=serde_json::from_str(&saved).unwrap();
+        let filter=again.layer(id).unwrap().filter.as_ref().unwrap();
+        assert_eq!(filter.table("gradient"),Some(numbers.as_slice()));
+        assert_eq!(filter.table("gradient.interpolation"),Some(&[2.][..]));
+        assert_eq!(gradient_preset_index(&list,filter),Some(1));
+        assert_eq!(gradient_preset_index(&list[..1],filter),None);
+        let mut changed=filter.clone();assert!(changed.set_table("gradient.interpolation",&[1.]));
+        assert_eq!(gradient_preset_index(&list,&changed),None);
     }
 
     #[test]

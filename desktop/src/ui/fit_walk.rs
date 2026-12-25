@@ -82,7 +82,7 @@ fn views() -> Vec<View> {
     let mut views = vec![View::Bare];
     views.extend((0..7).map(View::Actions));
     views.extend([View::Adjustments, View::Brushes, View::Layers]);
-    views.extend([Mode::Disc, Mode::Classic, Mode::Harmony, Mode::Value, Mode::Palettes].map(View::Colours));
+    views.extend([Mode::Disc, Mode::Classic, Mode::Harmony, Mode::Value, Mode::Palettes, Mode::Munsell].map(View::Colours));
     views.extend([View::Selection, View::Transform]);
     views.extend((0..crate::studio::Studio::PAGE_COUNT).map(View::Studio));
     views.extend([View::Gallery, View::Settings]);

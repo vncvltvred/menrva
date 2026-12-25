@@ -1446,6 +1446,7 @@ impl PadTwin {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );

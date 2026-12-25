@@ -230,6 +230,8 @@ pub struct Toolbars {
 }
 
 impl Toolbars {
+    pub(crate) fn takes_keys(&self) -> bool { self.gradient_map.takes_keys() }
+    pub(crate) fn shut_gradient(&mut self) { self.gradient_map.shut(); }
     /// The open adjustment's toolbar, if it has one.
     pub fn show(
         &mut self,
@@ -243,6 +245,9 @@ impl Toolbars {
     ) {
         let screen = ctx.content_rect();
         let wide = screen.width() > screen.height();
+        if shown.adjustment != Some(procraft_core::Adjustment::GradientMap) {
+            self.gradient_map.shut();
+        }
         match shown.adjustment {
             Some(procraft_core::Adjustment::Glitch) => glitch(ctx, look, session, shown, screen, wide),
             Some(procraft_core::Adjustment::Noise) => self.noise(ctx, look, session, shown, screen, wide),

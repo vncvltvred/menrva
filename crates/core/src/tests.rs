@@ -8082,6 +8082,25 @@ fn perspective_blur_opens_positional_and_directional_blurs_only_ahead_of_its_arr
 }
 
 #[test]
+fn gradient_interpolation_actual_adjustment_gpu_midpoints_and_undo(){
+    let Some(s)=session(100,100)else{return;};
+    s.set_brush_size(0.4);s.set_color(0.5,0.5,0.5);
+    s.stroke_begin(PointerKind::Finger,vec![sample(50.,50.,0.)]);s.stroke_end(vec![]);
+    let before=pixel(&s,50,50);
+    assert_eq!(before[3],255);assert!(before[..3].iter().all(|&v|v.abs_diff(128)<=1));
+    assert!(s.adjust_begin());let stops=vec![0.,0.,0.,0.,1.,1.,1.,1.];
+    s.adjust_gradient_map(stops.clone(),1.);
+    let legacy=pixel(&s,50,50);assert!(legacy[..3].iter().all(|&v|v.abs_diff(128)<=2));
+    for (mode,mid) in [(1,188u8),(2,99u8),(3,99u8)]{
+        s.adjust_gradient_map_mode(stops.clone(),1.,mode);
+        let after=pixel(&s,50,50);
+        assert_eq!(after[3],255);assert!(after[..3].iter().all(|&v|v.abs_diff(mid)<=3),"{mode}: {after:?}");
+    }
+    s.adjust_gradient_map(stops,1.);assert_eq!(pixel(&s,50,50),legacy);
+    s.adjust_end(false);assert_eq!(pixel(&s,50,50),before);
+}
+
+#[test]
 fn adjustments_change_the_layer_as_one_undo_step() {
     let Some(s) = session(100, 100) else { return };
     s.set_brush_size(0.4);
@@ -31848,4 +31867,62 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
     assert_eq!(current(&s), Some(true));
     assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
     assert_eq!(current(&s), Some(false));
+}
+
+#[test]
+fn view_study_is_transient_and_keeps_legacy_grey_and_display_profile_preference() {
+    use crate::ViewStudy;
+    use procraft_engine::profile::Profile;
+    let s = CanvasSession::new(8,8);
+    assert_eq!(s.view_study(),ViewStudy::Off);assert!(!s.grey_view());
+    assert!(s.set_new_profile(Profile::DisplayP3.name().to_owned()));
+    assert!(s.shows_wide_colour());
+    let original=s.profile();let colour=s.color();
+    assert!(s.set_view_study(ViewStudy::Value5));assert!(!s.shows_wide_colour());
+    assert!(s.shared.lock().projected_wide_colour(),"main study cannot clip the independent projection");
+    assert_eq!(s.profile(),original);assert_eq!(s.color(),colour);
+    s.set_grey_view(true);
+    assert!(s.grey_view()&&s.shows_wide_colour()&&s.view_study()==ViewStudy::Off);
+    assert!(s.set_view_study(ViewStudy::Deutan100));assert!(!s.grey_view()&&!s.shows_wide_colour());
+    assert!(s.set_view_study(ViewStudy::Off));assert!(s.shows_wide_colour());
+    s.set_wide_colour(false);
+    assert!(s.set_view_study(ViewStudy::Protan50));assert!(s.set_view_study(ViewStudy::Off));
+    assert!(!s.shows_wide_colour(),"study must not overwrite existing display preference");
+    assert_eq!(s.profile(),original);assert_eq!(s.color(),colour);
+}
+
+#[test]
+fn view_study_actual_paint_pick_png_history_and_save_unchanged() {
+    use crate::ViewStudy;
+    let Some(s)=session(64,64) else{return;};
+    s.set_color(1.,0.,0.);s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Finger,vec![sample(32.,32.,0.)]);s.stroke_end(vec![]);
+    let _=pixel(&s,32,32);
+    let art=s.copy_canvas().unwrap();
+    let pick=s.pick(32.,32.,7).expect("real eyedropper");
+    let history=||s.shared.lock().canvas.as_ref().unwrap().history_at();
+    let original_steps=history();
+    let root=std::env::temp_dir().join(format!("procraft-view-study-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&root);std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    let root=Cleanup(root);
+    let before_file=root.0.join("before.png");s.export_png(before_file.to_string_lossy().into_owned()).unwrap();
+    let original_png=std::fs::read(&before_file).unwrap();
+    for mode in ViewStudy::ALL {
+        assert!(s.set_view_study(mode));assert_eq!(s.copy_canvas().unwrap(),art);
+        let after=s.pick(32.,32.,7).unwrap();
+        assert_eq!((after.rgb,after.pixels,after.from_layer),(pick.rgb,pick.pixels.clone(),pick.from_layer));
+        assert_eq!(history(),original_steps);
+        assert_eq!(s.color(),vec![1.,0.,0.]);
+    }
+    assert!(s.set_view_study(ViewStudy::Protan100));
+    let after_file=root.0.join("after.png");s.export_png(after_file.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(std::fs::read(&after_file).unwrap(),original_png);
+    let saved=root.0.join("art");s.save(saved.to_string_lossy().into_owned()).unwrap();
+    let reopened=CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(reopened.view_study(),ViewStudy::Off);assert!(!reopened.grey_view());
+    assert_eq!(s.copy_canvas().unwrap(),art);assert_eq!(history(),original_steps);
+    let metadata=std::fs::read_to_string(saved.join("artwork.json")).unwrap();
+    assert!(!metadata.contains("view_study")&&!metadata.contains("Protan100"));
 }

@@ -128,6 +128,7 @@ fn frame_behind(
             lut: None,
             crisp_from: f32::INFINITY,
             look: shown.grey.then_some(GREY_LOOK),
+            study: procraft_gpu::ViewStudy::Off,
             traced: true,
         }),
     );

@@ -17,7 +17,7 @@ use procraft_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
 use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 
 use crate::stale::ClearedTogether;
-use crate::{Gpu, GpuError};
+use crate::{Gpu, GpuError, ViewStudy};
 
 mod board;
 mod carry_check;
@@ -901,6 +901,9 @@ pub struct Target<'a> {
     /// alone: the target's view only, never what is read or recorded from the canvas. None: as
     /// they are.
     pub look: Option<ViewLook>,
+    /// Optional reference study of final sRGB display colours; not document pixels.
+    /// Only a caller presenting an actual sRGB target may enable it.
+    pub study: ViewStudy,
     /// Whether it shows the canvas traced while the layers but the current one are dimmed
     /// ([`Canvas::set_dim_others`]): the window's own view does; a second display or a loupe shows
     /// the canvas as it is.
@@ -1000,6 +1003,7 @@ struct FrostMade {
     /// The colour table's (see [`DisplayLut::id`]).
     lut: Option<u64>,
     look: Option<ViewLook>,
+    study: ViewStudy,
     /// The pictures over the canvas (see [`board::BoardDraw::id`]).
     board: u64,
 }
@@ -2646,6 +2650,13 @@ struct DisplayUniform {
 
 impl DisplayUniform {
     /// Showing the canvas through `look`, if there is one.
+    fn studying(mut self, study: ViewStudy) -> DisplayUniform {
+        // The last component of the third conversion row was reserved.
+        // The three linear matrix coefficients and LUT flag are unchanged.
+        self.c2[3] = study.uniform();
+        self
+    }
+
     fn looking(mut self, look: Option<ViewLook>) -> DisplayUniform {
         if let Some(look) = look {
             self.look = look;
@@ -17629,7 +17640,7 @@ impl Canvas {
                     target.convert,
                     target.lut.is_some(),
                 )
-                .looking(target.look),
+                .looking(target.look).studying(target.study),
             );
             pass.set_bind_group(0, &sharp.bind, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
@@ -17686,7 +17697,7 @@ impl Canvas {
                     target.convert,
                     target.lut.is_some(),
                 )
-                .looking(target.look)
+                .looking(target.look).studying(target.study)
                 .spanning(1.0 / target.to_screen.scale_factor().max(1e-6)),
             );
             pass.set_pipeline(pipeline);
@@ -17969,6 +17980,7 @@ impl Canvas {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: ViewStudy::Off,
             traced: false,
         };
         let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, backdrop, Some(scene));
@@ -18038,6 +18050,7 @@ impl Canvas {
             convert: target.convert,
             lut: target.lut.map(|l| l.id),
             look: target.look,
+            study: target.study,
             board: self.board.id(),
         };
         // the scene as drawn last still shows where the glass is: kept (another's scene never is)
@@ -18067,7 +18080,7 @@ impl Canvas {
             target.convert,
             target.lut.is_some(),
         )
-        .looking(target.look)
+        .looking(target.look).studying(target.study)
         .smoothed(&m, (w, h));
         // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
         // blurred: see `Copies`)
@@ -18213,6 +18226,7 @@ impl Canvas {
                 convert: target.convert,
                 lut: target.lut.map(|l| l.id),
                 look: target.look,
+            study: target.study,
                 board: self.board.id(),
             },
             origin,
@@ -18237,7 +18251,7 @@ impl Canvas {
             target.convert,
             target.lut.is_some(),
         )
-        .looking(target.look)
+        .looking(target.look).studying(target.study)
         .smoothed(&m, (tw, th));
         // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
         // blurred: see `Copies`)
@@ -20490,7 +20504,7 @@ fn shown_uniform(size: (u32, u32), target: &Target<'_>) -> (Affine, DisplayUnifo
     let srgb = if target.format.is_srgb() { 1.0 } else { 0.0 };
     let uniform =
         DisplayUniform::new([m.a, m.b, m.c, m.d], [m.e, m.f, srgb, 0.0], target.convert, target.lut.is_some())
-            .looking(target.look)
+            .looking(target.look).studying(target.study)
             .smoothed(&m, (w, h));
     (m, uniform)
 }

@@ -76,6 +76,14 @@ impl Colours {
         Some(Ok(pos2(shown.x, shown.y)))
     }
 
+    /// A hidden/folded plugin layout or Classic-only utility picker
+    /// must not intercept canvas keys on behalf of invisible color tabs.
+    pub(crate) fn floating_controls_visible(&self) -> bool {
+        self.floating.is_some() && !self.floating_picker_only && !self.layout.as_ref().is_some_and(|layout|
+            layout.look().on && (layout.is_hidden(LayoutPiece::Colours)
+                || layout.shown(LayoutPiece::Colours).is_some_and(|p| p.folded)))
+    }
+
     /// The floating window, while there is one: returns where it is.
     pub fn show_floating(
         &mut self,
@@ -242,10 +250,24 @@ impl Colours {
                     if ui.interact(kind_button, ui.scope_id().with("floating harmony kind"), Sense::click()).clicked() {
                         self.harmony_menu.open();
                     }
+                    let left=(at.x+WIDTH-72.).max(kind_button.right()+4.);
+                    let width=(at.x+WIDTH-10.-left).max(0.);
+                    let compact=width<44.;
+                    let alternative=if compact{
+                        Rect::from_min_size(pos2(at.x+1.,at.y+76.),vec2(22.,28.))
+                    }else{Rect::from_min_size(pos2(left,at.y+45.),vec2(width,26.))};
+                    self.pickers.reference_lab.toggle(ui,alternative,compact);
                     let wheel = Rect::from_min_size(pos2(at.x + 24.0, at.y + 75.0), vec2(212.0, 212.0));
-                    self.pickers.harmony(ui, &mut self.hsv, wheel, self.harmony, p3);
                     let row = Rect::from_min_size(pos2(at.x + 10.0, at.y + 298.0), vec2(240.0, 40.0));
-                    self.pickers.harmony_brightness(ui, row, &mut self.hsv, p3);
+                    if self.pickers.reference_lab.open{
+                        let current=super::to_hex(self.rgb());let second=super::to_hex(self.secondary);let b=session.background();
+                        let backing=Some((super::to_hex([b.r,b.g,b.b]),b.visible));
+                        let area=Rect::from_min_max(pos2(at.x+if compact{30.}else{10.},at.y+75.),row.right_bottom());
+                        self.pickers.reference_lab.show(ui,area,current,self.harmony,backing,Some(second));
+                    }else{
+                        self.pickers.harmony(ui, &mut self.hsv, wheel, self.harmony, p3);
+                        self.pickers.harmony_brightness(ui, row, &mut self.hsv, p3);
+                    }
                 }
                 Mode::Value => {
                     hex_row = value_view(
@@ -258,9 +280,17 @@ impl Colours {
                     );
                 }
                 Mode::Palettes => self.floating_palettes(ui, look, session, rect),
+                Mode::Munsell => {
+                    let area = Rect::from_min_size(pos2(at.x+6.0,at.y+48.0),vec2(WIDTH-12.0,super::munsell_picker::COMPACT_BODY));
+                    let current = super::to_hex(self.rgb());
+                    if let Some(rgb) = self.munsell.show(ui,area,current,self.palettes.as_ref()) {
+                        take_rgb(&mut self.hsv,rgb);
+                    }
+                }
             }
             let tabs = Rect::from_min_size(pos2(at.x, rect.bottom() - TABS), vec2(WIDTH, TABS));
             if let Some(mode) = tabs_row(ui, look, tabs, self.mode) {
+                if mode != self.mode { self.munsell.reset(); }
                 self.mode = mode;
                 self.hex = None;
             }
@@ -288,6 +318,7 @@ impl Colours {
             self.floating = None;
             self.floating_grab = None;
             self.hex = None;
+            self.munsell.reset();
             self.harmony_menu.close();
             if let Some(layout) = &self.layout {
                 layout.close(LayoutPiece::Colours);

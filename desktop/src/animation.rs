@@ -241,7 +241,7 @@ impl AnimationBar {
         });
         // Escape closes the onion skins' colours, else the popover (the hex keypad takes it first)
         if (self.settings_open || self.options_open)
-            && !self.takes_keys()
+            && !self.colours.as_ref().is_some_and(|(_,c)| c.takes_escape())
             && crate::ui::escape(ctx)
             && self.colours.take().is_none()
         {

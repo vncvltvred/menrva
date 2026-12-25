@@ -23,6 +23,11 @@ Third-party material
 
 This product bundles third-party material under its own licenses, listed below.
 
+- Munsell renotation numeric data (crates/core/src/munsell-real.tsv), derived from Colour
+  v0.4.6, Copyright 2013 Colour Developers — BSD 3-Clause. Full license in
+  crates/core/src/munsell-data-LICENSE.txt; scientific sources, immutable data revision,
+  and conversion details in crates/core/src/munsell-data-PROVENANCE.md.
+
 - Inter typeface (android/app/src/main/assets/fonts/Inter-*.ttf), by The Inter
   Project Authors — SIL Open Font License 1.1. See Inter-OFL.txt and SOURCE.md beside the fonts.
 - Lucide icons (lucide.dev, lucide-static 1.63.0), by Lucide Icons and Contributors: ISC License; the

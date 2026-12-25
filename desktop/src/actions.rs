@@ -130,6 +130,8 @@ pub enum Act {
     EditLayout,
     GestureControls,
     CanvasInfo,
+    Study(procraft_core::ViewStudy),
+    StudyGrey,
     AnimationAssist,
     PageAssist,
     TimeLapseReplay,
@@ -163,6 +165,7 @@ pub enum Page {
     Cursor,
     /// What the pen's side buttons do.
     PenButtons,
+    ViewStudy,
 }
 
 impl Page {
@@ -170,7 +173,7 @@ impl Page {
     fn depth(self) -> u8 {
         match self {
             Page::Tabs => 0,
-            Page::Pressure | Page::Cursor | Page::PenButtons => 1,
+            Page::Pressure | Page::Cursor | Page::PenButtons | Page::ViewStudy => 1,
         }
     }
 }
@@ -232,7 +235,11 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
         ],
         1 => vec![
             vec![Switch(tr("Reference"), showing.reference, Some(Act::Reference))],
-            vec![Button(tr("Canvas information"), None, Some(Act::CanvasInfo))],
+            vec![
+                Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
+                Button("View study", Some(if showing.study_grey {"Gray (legacy)"} else {showing.study.label()}),
+                    Some(Act::Page(Page::ViewStudy))),
+            ],
         ],
         2 => vec![
             vec![
@@ -330,6 +337,9 @@ pub struct Showing {
     pub time_lapse_recorded: bool,
     pub reference: bool,
     pub guide: bool,
+    pub study: procraft_core::ViewStudy,
+    pub study_grey: bool,
+    pub study_available: bool,
     pub side_bar: bool,
     /// The artwork paints on a model: whether its 2D texture shows flat, and strokes reach
     /// through it.
@@ -452,7 +462,11 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Flip horizontal"), None, Some(Act::Flip { horizontal: true })),
                 Button(tr("Flip vertical"), None, Some(Act::Flip { horizontal: false })),
             ],
-            vec![Button(tr("Canvas information"), None, Some(Act::CanvasInfo))],
+            vec![
+                Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
+                Button("View study", Some(if showing.study_grey {"Gray (legacy)"} else {showing.study.label()}),
+                    Some(Act::Page(Page::ViewStudy))),
+            ],
         ]
         .into_iter()
         // what plugins put here
@@ -640,6 +654,8 @@ pub struct Actions {
     shown_tab: Option<usize>,
     tab_fade: Option<(Instant, usize)>,
     page: Page,
+    /// Explicit independent sRGB reference pair, never the canvas brush.
+    study_pair: Option<[String; 2]>,
     /// The page last shown, and a page pushed in or going back: the page it leaves, since when,
     /// and whether it went forward.
     last_page: Page,
@@ -1298,6 +1314,7 @@ impl Actions {
                             22.0 + 34.0 + 60.0 + 20.0 + rows.min(MOST_ROWS) + 11.0
                         }
                     },
+                    Page::ViewStudy => header + 540.0,
                     Page::Cursor => {
                         let heading = 21.0 + 8.0;
                         header
@@ -1372,9 +1389,9 @@ impl Actions {
                 };
                 // the page it leaves, only seen
                 if let Some((from, dx)) = leaving {
-                    let _ = self.page_view(ui, look, from, body.translate(vec2(dx, 0.0)), &groups, prefs, rows_alpha);
+                    let _ = self.page_view(ui, look, from, body.translate(vec2(dx, 0.0)), &groups, prefs, showing, rows_alpha);
                 }
-                tapped = self.page_view(ui, look, page, body.translate(vec2(shift, 0.0)), &groups, prefs, rows_alpha);
+                tapped = self.page_view(ui, look, page, body.translate(vec2(shift, 0.0)), &groups, prefs, showing, rows_alpha);
                 if leaving.is_some() || shift != 0.0 {
                     tapped = None;
                 }
@@ -1487,11 +1504,13 @@ impl Actions {
         body: Rect,
         groups: &[Vec<Row>],
         prefs: &mut Prefs,
+        showing: &Showing,
         rows_alpha: f32,
     ) -> Option<Tapped> {
         match page {
             Page::Tabs => self.tabs(ui, look, body, groups, prefs, rows_alpha),
             Page::Cursor => self.cursor_page(ui, look, body, prefs),
+            Page::ViewStudy => self.study_page(ui, look, body, showing),
             Page::Pressure => self.pressure_page(ui, look, body, prefs),
             Page::PenButtons => self.pen_buttons_page(ui, look, body, prefs),
         }
@@ -2093,6 +2112,95 @@ impl Actions {
     }
 
     /// Advanced cursor settings: when the brush cursor shows, and how it is drawn.
+    fn study_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, showing: &Showing) -> Option<Tapped> {
+        use procraft_core::ViewStudy;
+        if self.page_header(ui, look, body, "View study") { return None; }
+        let list = Rect::from_min_max(pos2(body.left()+12.,body.top()+64.),pos2(body.right()-12.,body.bottom()-8.));
+        let mut asked=None;
+        let pair=self.study_pair.get_or_insert_with(||["A84636".to_owned(),"506F3E".to_owned()]);
+        ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+            ui.set_clip_rect(list.intersect(ui.clip_rect()));
+            egui::ScrollArea::vertical().id_salt("color-study-scroll").max_height(list.height().max(0.)).show(ui,|ui|{
+                ui.label("Display only · does not change painting, saved colours or export");
+                if !showing.study_available {
+                    ui.label("Flat canvas only. Current model/sphere view suspends this study.");
+                }
+                ui.horizontal_wrapped(|ui|{
+                    if ui.selectable_label(showing.study==ViewStudy::Off&&!showing.study_grey,"Normal").clicked() {
+                        asked=Some(Act::Study(ViewStudy::Off));
+                    }
+                    if ui.selectable_label(showing.study_grey,"Gray (legacy)").clicked() { asked=Some(Act::StudyGrey); }
+                });
+                ui.separator();ui.label("Value massing • approximate Munsell neutral reference");
+                ui.add_enabled_ui(showing.study_available,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        for mode in [ViewStudy::Value3, ViewStudy::Value5, ViewStudy::Value11] {
+                            let Some(bands)=mode.bands() else { continue; };
+                            let label=format!("{} {}",bands,tr("values"));
+                            if ui.selectable_label(showing.study==mode,label).clicked(){asked=Some(Act::Study(mode));}
+                        }
+                    });
+                });
+                if let Some(n)=showing.study.bands(){
+                    ui.horizontal_wrapped(|ui|{
+                        for i in 0..n {
+                            let Some((v,y))=showing.study.reference(i) else { continue; };
+                            ui.vertical(|ui|{
+                                let (r,_)=ui.allocate_exact_size(vec2(24.,16.),Sense::hover());
+                                ui.painter().rect_filled(r,2,Color32::from_gray(y));
+                                ui.small(if v.fract()==0. {format!("N{v:.0}")}else{format!("N{v:.1}")});
+                            });
+                        }
+                    });
+                }
+                ui.small("Nearest value; thresholds halfway on the neutral value scale, not RGB. Display-relative, not measured surface value.");
+                ui.separator();ui.label("Color-vision model • Machado et al. (2009)");
+                ui.add_enabled_ui(showing.study_available,|ui|{
+                    for (name,modes) in [("Protan",[ViewStudy::Protan50,ViewStudy::Protan100]),
+                        ("Deutan",[ViewStudy::Deutan50,ViewStudy::Deutan100]),
+                        ("Tritan anomaly",[ViewStudy::Tritan50,ViewStudy::Tritan100])]{
+                        ui.horizontal(|ui|{
+                            ui.label(name);
+                            for (m,caption) in modes.into_iter().zip(["0.5","1.0"]){
+                                if ui.selectable_label(showing.study==m,caption).clicked(){asked=Some(Act::Study(m));}
+                            }
+                        });
+                    }
+                });
+                ui.small("Generic model severities, not an individual's experience or a diagnosis. Tritan anomaly is approximate, not complete tritanopia.");
+                ui.small("New studies use the flat sRGB display rendering (wide colours can clip). Normal restores the existing display preference.");
+                ui.separator();ui.label("Independent sRGB reference pair");
+                let [first,second]=pair;
+                ui.horizontal(|ui|{
+                    ui.label("A #");ui.add(egui::TextEdit::singleline(&mut *first).desired_width(76.).char_limit(6));
+                    ui.label("B #");ui.add(egui::TextEdit::singleline(&mut *second).desired_width(76.).char_limit(6));
+                });
+                let parse=|s:&str| (s.len()==6&&s.bytes().all(|b|b.is_ascii_hexdigit())).then(||u32::from_str_radix(s,16).ok()).flatten();
+                if let (Some(a),Some(b))=(parse(first),parse(second)){
+                    let paint=|ui:&mut Ui,rgb:u32|{
+                        let [_,r,g,b]=rgb.to_be_bytes();
+                        let (rect,_)=ui.allocate_exact_size(vec2(46.,22.),Sense::hover());
+                        ui.painter().rect_filled(rect,2,Color32::from_rgb(r,g,b));
+                        ui.monospace(format!("#{rgb:06X}"));
+                    };
+                    let transformed=|rgb:u32|{
+                        let [_,r,g,b]=rgb.to_be_bytes();
+                        let [r,g,b]=showing.study.swatch([r,g,b]);
+                        u32::from_be_bytes([0,r,g,b])
+                    };
+                    let (x,y)=(transformed(a),transformed(b));
+                    ui.horizontal_wrapped(|ui|{ui.label("Original");paint(ui,a);paint(ui,b);});
+                    ui.horizontal_wrapped(|ui|{ui.label("Model");paint(ui,x);paint(ui,y);});
+                    let before=procraft_core::munsell::display_difference(a,b);
+                    let after=procraft_core::munsell::display_difference(x,y);
+                    ui.label(format!("Display ΔE00 {before:.2} → {after:.2}"));
+                    ui.small("Descriptive colour-distance comparison, not a legibility/pass threshold. Independent of brush colours and legacy Gray.");
+                }else{ui.label("Enter two exact six-digit sRGB HEX values.");}
+            });
+        });
+        asked.map(Tapped::Act)
+    }
+
     fn cursor_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, prefs: &mut Prefs) -> Option<Tapped> {
         if self.page_header(ui, look, body, tr("Advanced cursor")) {
             return None;
@@ -4427,6 +4535,38 @@ mod tests {
         assert_eq!(drawn_all(&shapes, "Plugins").len(), 1);
         // and the tab's groups are none: its list shows in their place
         assert!(groups(PLUGINS_TAB, &Showing::default(), &Prefs::default()).is_empty());
+    }
+
+
+    #[test]
+    fn view_study_actual_canvas_row_and_native_subpage_controls() {
+        use procraft_core::ViewStudy;
+        let mut page=Page::new();
+        page.prefs.actions_tab=1;
+        let shapes=panel_shapes(&mut page);
+        let entry=drawn(&shapes,"View study").expect("actual canvas access");
+        assert!(tap_panel(&mut page,entry).is_none());
+        assert_eq!(page.actions.page,super::Page::ViewStudy);
+        let showing=Showing{study_available:true,study:ViewStudy::Value5,..Default::default()};
+        let run=|page:&mut Page,events:Vec<Event>|{
+            page.time+=1./60.;
+            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,1600.))),
+                time:Some(page.time),events,..Default::default()};
+            let mut act=None;
+            let output=page.ctx.clone().run_ui(raw,|ui|{
+                if let Some(Tapped::Act(a))=page.actions.study_page(ui,&mut page.look,body(),&showing){act=Some(a);}
+            });
+            (act,output.shapes)
+        };
+        let _=run(&mut page,vec![]);let (_,shapes)=run(&mut page,vec![]);
+        assert!(drawn(&shapes,"Normal").is_some()&&drawn(&shapes,"Gray (legacy)").is_some());
+        assert!(drawn(&shapes,"N2.5").is_some()&&drawn(&shapes,"N7.5").is_some());
+        let target=drawn(&shapes,"11 values").expect("actual selectable 11-level study");
+        let _=run(&mut page,vec![Event::PointerMoved(target)]);
+        let a=run(&mut page,vec![press(target,true)]).0;
+        let b=run(&mut page,vec![press(target,false)]).0;
+        let c=run(&mut page,vec![]).0;
+        assert_eq!(a.or(b).or(c),Some(Act::Study(ViewStudy::Value11)));
     }
 
     #[test]

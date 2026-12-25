@@ -349,6 +349,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.brush_on_screen, &mut old.brush_on_screen);
     swap(&mut st.reduce_motion, &mut old.reduce_motion);
     swap(&mut st.grey_view, &mut old.grey_view);
+    swap(&mut st.view_study, &mut old.view_study);
     swap(&mut st.grid_origin, &mut old.grid_origin);
     swap(&mut st.light, &mut old.light);
     swap(&mut st.x_ray, &mut old.x_ray);

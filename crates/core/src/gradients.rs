@@ -21,12 +21,16 @@ pub struct GradientStop {
 pub struct GradientInfo {
     pub name: String,
     pub stops: Vec<GradientStop>,
+    /// 0 legacy encoded, 1 linear, 2 OKLab/sRGB, 3 OKLab/Display P3.
+    #[uniffi(default = 0)]
+    pub interpolation: u32,
 }
 
 /// ProCraft's own gradients.
 fn ours() -> Vec<GradientInfo> {
     let g = |name: &str, stops: &[(f32, u32)]| GradientInfo {
         name: name.to_owned(),
+        interpolation: 0,
         stops: stops.iter().map(|&(position, rgb)| GradientStop { position, rgb }).collect(),
     };
     vec![
@@ -42,7 +46,7 @@ fn ours() -> Vec<GradientInfo> {
 /// A new gradient: black to white, named "Gradient".
 fn fresh() -> GradientInfo {
     let stops = vec![GradientStop { position: 0.0, rgb: 0x000000 }, GradientStop { position: 1.0, rgb: 0xFFFFFF }];
-    GradientInfo { name: "Gradient".into(), stops }
+    GradientInfo { name: "Gradient".into(), stops, interpolation: 0 }
 }
 
 /// The colour gradient `g` has at `p` (0..1): its stops' colours mixed between them.
@@ -57,6 +61,15 @@ pub fn colour_at(g: &GradientInfo, p: f32) -> u32 {
         let &[a, b] = pair else { continue };
         if p <= b.position {
             let t = if b.position > a.position { (p - a.position) / (b.position - a.position) } else { 1.0 };
+            if g.interpolation != 0 {
+                let rgb = |v: u32| [16, 8, 0].map(|shift| ((v >> shift) & 255) as f32 / 255.);
+                let mode = procraft_engine::tone::GradientInterpolation::from_code(g.interpolation);
+                if mode != procraft_engine::tone::GradientInterpolation::Encoded {
+                    let [r, g, b] = procraft_engine::tone::gradient_mix(rgb(a.rgb), rgb(b.rgb), t, mode)
+                        .map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
+                    return (r << 16) | (g << 8) | b;
+                }
+            }
             let mix = |shift: u32| {
                 let (ca, cb) = (((a.rgb >> shift) & 0xFF) as f32, ((b.rgb >> shift) & 0xFF) as f32);
                 ((ca + (cb - ca) * t) as i32).clamp(0, 255) as u32
@@ -85,7 +98,12 @@ fn read(text: &str) -> Option<Vec<GradientInfo>> {
                     Some(GradientStop { position: position.clamp(0.0, 1.0), rgb: (colour & 0xFF_FFFF) as u32 })
                 })
                 .collect::<Vec<_>>();
-            (stops.len() >= 2).then_some(GradientInfo { name, stops })
+            let interpolation = g
+                .get("interpolation")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .map_or(0, |v| procraft_engine::tone::GradientInterpolation::from_code(v).code());
+            (stops.len() >= 2).then_some(GradientInfo { name, stops, interpolation })
         })
         .collect();
     (!list.is_empty()).then_some(list)
@@ -102,7 +120,11 @@ fn write(list: &[GradientInfo]) -> String {
         .map(|g| {
             let stops: Vec<serde_json::Value> =
                 g.stops.iter().map(|s| serde_json::json!([s.position, i64::from(s.rgb) | 0xFF00_0000])).collect();
-            serde_json::json!({ "name": g.name, "stops": stops })
+            if g.interpolation == 0 {
+                serde_json::json!({ "name": g.name, "stops": stops })
+            } else {
+                serde_json::json!({"name":g.name,"stops":stops,"interpolation":g.interpolation})
+            }
         })
         .collect();
     serde_json::json!({ "gradients": gradients }).to_string()
@@ -154,7 +176,7 @@ impl Gradients {
     pub fn add_after(&self, after: u32) -> u32 {
         let mut at = 0;
         self.change(|list| {
-            at = (after as usize + 1).min(list.len());
+            at = (after as usize).saturating_add(1).min(list.len());
             list.insert(at, fresh());
         });
         at as u32
@@ -195,6 +217,19 @@ impl Gradients {
         self.change(|list| {
             if let Some(g) = list.get_mut(index as usize) {
                 g.name = name;
+            }
+        });
+    }
+
+    /// Change only this gradient's interpolation; following preview,
+    /// inserted stops and map use its saved choice. Unknown codes are ignored.
+    pub fn set_interpolation(&self, index: u32, interpolation: u32) {
+        if interpolation > 3 {
+            return;
+        }
+        self.change(|list| {
+            if let Some(g) = list.get_mut(index as usize) {
+                g.interpolation = interpolation;
             }
         });
     }
@@ -380,6 +415,37 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("gradients.json.unreadable")).unwrap(), cut);
         assert_eq!(names().len(), ours().len() + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradient_interpolation_library_reopens_duplicates_and_inserts_actual_colour() {
+        let dir = std::env::temp_dir().join(format!("procraft-gradient-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gradients.json");
+        let prior = r#"{"gradients":[{"name":"Old","stops":[[0,4278190080],[1,4294967295]]}]}"#;
+        std::fs::write(&path, prior).unwrap();
+        let lib = Gradients::open(path.to_string_lossy().into_owned());
+        assert_eq!(lib.list()[0].interpolation, 0);
+        assert_eq!(lib.colour_at(0, 0.5), 0x7F7F7F);
+        assert!(!write(&lib.list()).contains("interpolation"));
+        for (mode, expected) in [(1, 0xBCBCBC), (2, 0x636363), (3, 0x636363)] {
+            lib.set_interpolation(0, mode);
+            assert_eq!(lib.colour_at(0, 0.5), expected);
+            let again = Gradients::open(path.to_string_lossy().into_owned());
+            assert_eq!(again.list(), lib.list());
+            assert_eq!(again.colour_at(0, 0.5), expected);
+        }
+        lib.set_interpolation(0, 99);
+        assert_eq!(lib.list()[0].interpolation, 3);
+        let duplicate = lib.duplicate(0);
+        assert_eq!(lib.list()[duplicate as usize].interpolation, 3);
+        let added = lib.add_stop(duplicate, 0.5);
+        assert_eq!(lib.list()[duplicate as usize].stops[added as usize].rgb, 0x636363);
+        assert_eq!(lib.list()[0].stops.len(), 2);
+        lib.set_interpolation(0, 0);
+        assert_eq!(lib.colour_at(0, 0.5), 0x7F7F7F);
+        assert_eq!(Gradients::open(path.to_string_lossy().into_owned()).list(), lib.list());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

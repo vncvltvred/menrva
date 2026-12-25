@@ -58,23 +58,23 @@ pub struct GradientMap {
 
 /// A gradient's colour at `t` (0..1).
 fn colour_at(g: &GradientInfo, t: f32) -> Color32 {
-    let mut stops = g.stops.clone();
-    stops.sort_by(|a, b| a.position.total_cmp(&b.position));
-    let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-    let Some(first) = stops.first() else { return Color32::BLACK };
-    if t <= first.position {
-        return rgb(first.rgb);
+    let c = procraft_core::gradient_colour_at(g, t);
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+fn interpolation_label(mode: u32) -> &'static str {
+    match mode {
+        1 => "Linear light",
+        2 => "OKLab (sRGB)",
+        3 => "OKLab (P3)",
+        _ => "Encoded RGB",
     }
-    for pair in stops.windows(2) {
-        let &[a, b] = pair else { continue };
-        if t <= b.position {
-            let f = if b.position > a.position { (t - a.position) / (b.position - a.position) } else { 1.0 };
-            let (ca, cb) = (rgb(a.rgb), rgb(b.rgb));
-            let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f) as u8;
-            return Color32::from_rgb(ch(ca.r(), cb.r()), ch(ca.g(), cb.g()), ch(ca.b(), cb.b()));
-        }
-    }
-    stops.last().map_or(Color32::BLACK, |s| rgb(s.rgb))
+}
+/// Only this control changes the interpolation, not a stop location or
+/// colour. The actual panel uses the same click to persist and redraw.
+fn interpolation_button(ui: &mut Ui, rect: Rect, current: u32) -> Option<u32> {
+    let response=ui.put(rect,egui::Button::new(format!("{}: {}",tr("Interpolation"),tr(interpolation_label(current)))))
+        .on_hover_text(tr("Click to cycle: encoded RGB (legacy), linear light (sRGB/P3 transfer), OKLab sRGB, OKLab Display P3. OKLab clips only final output; pick the basis of your RGB stop numbers, not a custom ICC conversion."));
+    response.clicked().then_some((current.min(3) + 1) % 4)
 }
 
 /// The gradient across `rect`, from `from` to `to` of its width, its bottom corners rounded by
@@ -96,6 +96,9 @@ fn strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32)
 }
 
 impl GradientMap {
+    pub(crate) fn takes_keys(&self) -> bool {
+        self.colouring.as_ref().is_some_and(|(_, _, picker, _)| picker.takes_keys())
+    }
     /// The panel, while Gradient Map is open.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -109,13 +112,14 @@ impl GradientMap {
         backdrops: &mut Vec<f32>,
     ) {
         let screen = ctx.content_rect();
-        let width = if screen.width() > screen.height() { 835.0 } else { 544.0 };
+        let desired: f32 = if screen.width() > screen.height() { 835.0 } else { 544.0 };
+        let width = desired.min((screen.width() - 16.0).max(240.0));
         let rect = Rect::from_min_size(
             pos2(screen.center().x - width / 2.0, screen.bottom() - PANEL_RISE - 159.0),
             vec2(width, 159.0),
         );
         let list = gradients.list();
-        if self.editing.is_some_and(|i| i as usize >= list.len()) {
+        if shown.gradient == u32::MAX || self.editing.is_some_and(|i| i as usize >= list.len()) {
             self.editing = None;
         }
         egui::Area::new(Id::unique("gradient map")).fixed_pos(rect.min).order(Order::Foreground).show(ctx, |ui| {
@@ -123,9 +127,24 @@ impl GradientMap {
             ui.painter().rect_filled(rect, 33, argb(PANEL_FILL));
             let inner = Rect::from_min_max(rect.min + vec2(14.0, 12.0), rect.max - vec2(14.0, 12.0));
             let header = Rect::from_min_size(inner.min, vec2(inner.width(), 40.0));
-            let title = if self.editing.is_some() { tr("Gradient Map") } else { tr("Gradient Library") };
+            let title = if shown.gradient == u32::MAX {
+                tr("Document gradient (choose a preset to change)")
+            } else if self.editing.is_some() {
+                tr("Gradient Map")
+            } else {
+                tr("Gradient Library")
+            };
             let at = pos2(header.left() + 14.0, header.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, title, 20.0, Weight::Bold, argb(MENU_TEXT));
+            crate::look::text_in(
+                ui.painter(),
+                at,
+                Align2::LEFT_CENTER,
+                title,
+                20.0,
+                Weight::Bold,
+                argb(MENU_TEXT),
+                (header.width() - 60.0).max(0.0),
+            );
             let button = Rect::from_min_size(pos2(header.right() - 40.0, header.top()), vec2(40.0, 40.0));
             if self.editing.is_some() {
                 ui.painter().rect_filled(button, 20, argb(DONE));
@@ -139,7 +158,11 @@ impl GradientMap {
                 look.icon(ui, &icons::ADD, button.center(), 34.0, argb(PLUS_GLYPH));
                 if ui.interact(button, ui.scope_id().with("new gradient"), Sense::click()).clicked() {
                     // a new gradient, black to white, just after the chosen one: chosen and opened
-                    let at = gradients.add_after(shown.gradient);
+                    let at = gradients.add_after(if shown.gradient == u32::MAX {
+                        list.len().saturating_sub(1) as u32
+                    } else {
+                        shown.gradient
+                    });
                     session.adjustment_gradient(at);
                     self.edit(at, gradients);
                 }
@@ -158,7 +181,8 @@ impl GradientMap {
         if let Some((index, stop, pick, tip)) = &mut self.colouring {
             let size = pick.size();
             let left = (tip.x - size.x / 2.0).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
-            let rect = Rect::from_min_size(pos2(left, tip.y - size.y), size);
+            let top = (tip.y - size.y).clamp(screen.top(), (screen.bottom() - size.y).max(screen.top()));
+            let rect = Rect::from_min_size(pos2(left, top), size);
             let p3 = procraft_core::colours_in_p3(session.profile());
             match pick.show(ctx, look, rect, tip.x, &colours.palettes, colours.harmony, p3) {
                 Some(Picked::Colour(rgb)) => {
@@ -264,7 +288,15 @@ impl GradientMap {
         g: &GradientInfo,
     ) {
         ui.painter().rect_filled(body, 12, argb(EDITOR_CARD));
-        let name_rect = Rect::from_min_size(body.min + vec2(14.0, 8.0), vec2(body.width() - 28.0, 28.0));
+        let mode_width = 205.;
+        let name_rect = Rect::from_min_size(body.min + vec2(14.0, 8.0), vec2(body.width() - 36.0 - mode_width, 28.0));
+        let mode_rect =
+            Rect::from_min_size(pos2(body.right() - 14. - mode_width, name_rect.top()), vec2(mode_width, 28.));
+        if let Some(mode) = interpolation_button(ui, mode_rect, g.interpolation) {
+            gradients.set_interpolation(index, mode);
+            session.adjustment_gradient(index);
+            ui.ctx().request_repaint();
+        }
         let mut name = self.name.clone();
         let edit = egui::TextEdit::singleline(&mut name)
             .frame(egui::Frame::NONE)
@@ -383,7 +415,9 @@ impl GradientMap {
                     } else {
                         shown.gradient
                     };
-                    session.adjustment_gradient(chosen);
+                    if shown.gradient != u32::MAX {
+                        session.adjustment_gradient(chosen);
+                    }
                 }
                 (Pressed::Card(i), _) => session.adjustment_gradient(gradients.duplicate(i)),
                 (Pressed::Stop(s), _) => {
@@ -393,6 +427,54 @@ impl GradientMap {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::*;
+    #[test]
+    fn gradient_interpolation_desktop_actual_button_clicks_change_owned_preview() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(30., 30.), vec2(205., 28.));
+        let mut g = GradientInfo {
+            name: "Graphite".into(),
+            interpolation: 0,
+            stops: vec![
+                procraft_core::GradientStop { position: 0., rgb: 0 },
+                procraft_core::GradientStop { position: 1., rgb: 0xFFFFFF },
+            ],
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events, time, g: &mut GradientInfo| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 160.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                if let Some(mode) = interpolation_button(ui, rect, g.interpolation) {
+                    g.interpolation = mode;
+                }
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![], 0., &mut g);
+        assert_eq!(colour_at(&g, 0.5), Color32::from_gray(127));
+        for (i, expected) in [188, 99, 99, 127].into_iter().enumerate() {
+            let t = 1. + i as f64;
+            frame(vec![egui::Event::PointerMoved(rect.center())], t, &mut g);
+            frame(vec![button(true)], t + 0.01, &mut g);
+            frame(vec![button(false)], t + 0.02, &mut g);
+            assert_eq!(g.interpolation, (i as u32 + 1) % 4);
+            assert_eq!(colour_at(&g, 0.5), Color32::from_gray(expected));
         }
     }
 }

@@ -88,7 +88,7 @@ final class GradientMapTool {
         let chosen = index
         library.delete(index: UInt32(i))
         gradients = library.list()
-        apply(chosen > i || chosen >= gradients.count ? chosen - 1 : chosen)
+        if chosen != Int(UInt32.max) { apply(chosen > i || chosen >= gradients.count ? chosen - 1 : chosen) }
     }
 
     /// A copy of gradient `i` just after it, chosen.
@@ -151,7 +151,7 @@ struct GradientMapPanel: View {
         // wider on a wide screen, showing more of the library
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Text(verbatim: editing != nil ? tr("Gradient Map") : tr("Gradient Library"))
+                Text(verbatim: tool.index == Int(UInt32.max) ? tr("Document gradient") : (editing != nil ? tr("Gradient Map") : tr("Gradient Library")))
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(ToolbarInk.menuText)
                     .lineLimit(1)

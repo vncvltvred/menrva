@@ -61,6 +61,7 @@ mod clipboard;
 mod colour;
 mod colour_blob;
 mod colour_drag;
+pub mod colour_education;
 #[cfg(test)]
 mod colour_fill_tests;
 mod colour_models;
@@ -154,6 +155,7 @@ mod memory_tests;
 mod modes;
 #[cfg(test)]
 mod modes_open_tests;
+pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
 #[cfg(test)]
@@ -167,6 +169,7 @@ mod pacing;
 mod palettes;
 #[cfg(test)]
 mod pen_pressure_tests;
+mod perceptual_palette;
 mod pick;
 mod pickers;
 #[cfg(test)]
@@ -174,6 +177,7 @@ mod psd_fit_tests;
 mod scroll;
 #[cfg(test)]
 mod vector_cut_speed_tests;
+pub mod viewing_conditions;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 mod app_api;
@@ -359,6 +363,7 @@ pub use brush_library::{
 pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
+pub use colour::ProfileProof;
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
 };
@@ -397,7 +402,7 @@ pub use gestures::{
     gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
     modify_lit, stroke_turned_notice, tool_after_pick,
 };
-pub use gradients::{GradientInfo, GradientStop, Gradients};
+pub use gradients::{GradientInfo, GradientStop, Gradients, colour_at as gradient_colour_at};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
@@ -432,7 +437,7 @@ pub use open_marks::{
     opening_ended_app_said, opening_ended_app_said_after, opening_ended_app_title, opening_ended_run,
     set_open_marks_file,
 };
-pub use palettes::{PaletteInfo, Palettes, colour_name};
+pub use palettes::{MunsellPaletteReceipt, PaletteInfo, PaletteNoteDraft, Palettes, colour_name};
 pub use pick::Pick;
 pub use pickers::{
     disc_picture, disc_pinch_scale, disc_pinch_settle, disc_ring_knob, disc_to_square, disc_to_square_point, disc_zoom,
@@ -466,6 +471,7 @@ pub use presets::{
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
 pub use procraft_engine::message;
+pub use procraft_gpu::ViewStudy;
 pub use project::{
     ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
 };
@@ -1153,6 +1159,8 @@ pub(crate) struct State {
     pub(crate) interface_size: f32,
     /// The canvas shown in perceptual greys (the window's view only).
     pub(crate) grey_view: bool,
+    /// Transient analysis of the flat window's displayed sRGB colours.
+    pub(crate) view_study: ViewStudy,
     /// The look the plugins on the view look's hook show the canvas through (the window's view
     /// only), as they said when the session last took them up.
     pub(crate) plugin_look: Option<ViewLook>,
@@ -3958,6 +3966,7 @@ impl CanvasSession {
             display_scale: 2.0,
             interface_size: 1.0,
             grey_view: false,
+            view_study: ViewStudy::Off,
             plugin_look: None,
             plugin_dim: 0.0,
             plugin_smooth: false,
@@ -4987,8 +4996,15 @@ impl CanvasSession {
     /// the window shows it, not as it is exported, recorded or picked from.
     pub fn set_grey_view(&self, on: bool) {
         let mut st = self.shared.lock();
-        if st.grey_view != on {
+        if st.grey_view != on || (on && st.view_study != ViewStudy::Off) {
+            let was_wide = st.wide_colour();
             st.grey_view = on;
+            if on {
+                st.view_study = ViewStudy::Off;
+            }
+            if st.wide_colour() != was_wide {
+                st.reconfigure = true;
+            }
             self.shared.frame(&mut st);
         }
     }
@@ -5959,4 +5975,40 @@ pub(crate) fn grain_start(seed: u32) -> [f32; 2] {
     let a = mix(seed);
     let b = mix(a ^ 0x9e37_79b9);
     [(a >> 8) as f32 / (1 << 24) as f32, (b >> 8) as f32 / (1 << 24) as f32]
+}
+
+/// Desktop-native viewport studies. Kept outside the exported mobile
+/// and plugin ABI; no document field, history entry or pixel operation.
+impl CanvasSession {
+    pub fn view_study(&self) -> ViewStudy {
+        self.shared.lock().view_study
+    }
+
+    pub fn view_study_available(&self) -> bool {
+        let st = self.shared.lock();
+        !st.scene_shown() && st.sphere.is_none()
+    }
+
+    /// The original display configuration is preserved as a preference:
+    /// a flat study presents through the existing sRGB display path, and
+    /// leaving it restores normal profile choice. Gray is mutually
+    /// exclusive with new studies but retains its historical shortcut.
+    pub fn set_view_study(&self, study: ViewStudy) -> bool {
+        let mut st = self.shared.lock();
+        if study != ViewStudy::Off && (st.scene_shown() || st.sphere.is_some()) {
+            return false;
+        }
+        if st.view_study != study || (study != ViewStudy::Off && st.grey_view) {
+            let was_wide = st.wide_colour();
+            st.view_study = study;
+            if study != ViewStudy::Off {
+                st.grey_view = false;
+            }
+            if st.wide_colour() != was_wide {
+                st.reconfigure = true;
+            }
+            self.shared.frame(&mut st);
+        }
+        true
+    }
 }

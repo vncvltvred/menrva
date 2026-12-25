@@ -9,6 +9,13 @@ use crate::zip::{ZipReader, ZipWriter};
 
 /// The swatches a palette holds: ten across, three down.
 pub const SLOTS: usize = 30;
+/// Native artist annotation, not included in interoperable swatches.
+pub const NOTE_CHARS_MAX: usize = 1024;
+pub const NOTE_BYTES_MAX: usize = NOTE_CHARS_MAX * 4;
+pub fn valid_note(note: &str) -> bool {
+    note.len() <= NOTE_BYTES_MAX && note.chars().count() <= NOTE_CHARS_MAX
+        && note.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
 /// A swatches file's extension, and the entry it keeps the palette in.
 pub const SWATCHES_EXTENSION: &str = "swatches";
 /// The entry a swatches file keeps its palette in.
@@ -19,6 +26,7 @@ pub const SWATCHES_ENTRY: &str = "Swatches.json";
 pub struct Palette {
     pub name: String,
     pub colors: Vec<Option<u32>>,
+    pub note: Option<String>,
 }
 
 impl Palette {
@@ -26,7 +34,7 @@ impl Palette {
     pub fn new(name: impl Into<String>, colors: impl IntoIterator<Item = Option<u32>>) -> Palette {
         let mut colors: Vec<Option<u32>> = colors.into_iter().take(SLOTS).map(|c| c.map(|v| v & 0xFF_FFFF)).collect();
         colors.resize(SLOTS, None);
-        Palette { name: name.into(), colors }
+        Palette { name: name.into(), colors, note: None }
     }
 
     /// An empty palette.
@@ -64,7 +72,10 @@ pub fn read_store(text: &str) -> Option<(Vec<Palette>, usize)> {
             let name = p.get("name").and_then(Value::as_str).unwrap_or("Untitled Palette").to_owned();
             let colors = p.get("colors").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
             // a colour kept with its alpha, as a signed 32-bit number, keeps its red, green and blue
-            Some(Palette::new(name, colors.iter().map(|c| c.as_i64().map(|v| (v as u32) & 0xFF_FFFF))))
+            let mut q = Palette::new(name, colors.iter().map(|c| c.as_i64().map(|v| (v as u32) & 0xFF_FFFF)));
+            q.note = p.get("notes").and_then(Value::as_str)
+                .filter(|v| !v.is_empty() && valid_note(v)).map(str::to_owned);
+            Some(q)
         })
         .collect();
     if palettes.is_empty() {
@@ -76,7 +87,14 @@ pub fn read_store(text: &str) -> Option<(Vec<Palette>, usize)> {
 
 /// The store's JSON for `palettes`, `default` the default one.
 pub fn write_store(palettes: &[Palette], default: usize) -> String {
-    let list: Vec<Value> = palettes.iter().map(|p| json!({ "name": p.name, "colors": p.colors })).collect();
+    let list: Vec<Value> = palettes.iter().map(|p| {
+        let mut row = json!({ "name": p.name, "colors": p.colors });
+        if let Some(note) = p.note.as_ref().filter(|v| !v.is_empty() && valid_note(v))
+            && let Some(object) = row.as_object_mut() {
+            object.insert("notes".into(), Value::String(note.clone()));
+        }
+        row
+    }).collect();
     json!({ "default": default, "palettes": list }).to_string()
 }
 
@@ -639,6 +657,28 @@ mod tests {
     fn other_files_are_not_palettes() {
         assert!(read_other(&[1, 2, 3], Some("notes.txt")).is_none());
         assert!(read_other(&[0, 1], Some("broken.aco")).is_none());
+    }
+
+    #[test]
+    fn native_palette_local_notes_are_optional_and_old_wire_unchanged() {
+        let mut q = Palette::new("Artist", [Some(0x3366CC), None, Some(0xFAD012)]);
+        let old = json!({ "default": 0, "palettes": [{ "name": q.name, "colors": q.colors }] }).to_string();
+        assert_eq!(write_store(&[q.clone()], 0), old);
+        assert_eq!(read_store(&old), Some((vec![q.clone()], 0)));
+        q.note = Some("Evening light — 青\nKeep these separate.".into());
+        let new = write_store(&[q.clone()], 0);
+        assert!(new.contains("notes"));
+        assert_eq!(read_store(&new), Some((vec![q.clone()], 0)));
+        let shared = read_swatches(&write_swatches(&q, b"icc")).unwrap();
+        assert_eq!(shared.name, q.name);
+        assert_eq!(shared.colors, q.colors);
+        assert!(shared.note.is_none(), "private native notes never enter shared swatches");
+        for bad in [json!(9), json!("\u{0000}"), json!("x".repeat(NOTE_CHARS_MAX+1))] {
+            let malformed = json!({ "default": 0, "palettes": [{ "name": q.name, "colors": q.colors, "notes": bad }] });
+            let recovered = read_store(&malformed.to_string()).unwrap().0.remove(0);
+            assert_eq!(recovered.colors, q.colors);
+            assert_eq!(recovered.note, None);
+        }
     }
 
     #[test]

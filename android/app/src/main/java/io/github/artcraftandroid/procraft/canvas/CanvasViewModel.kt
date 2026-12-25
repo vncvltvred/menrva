@@ -9631,6 +9631,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         curveChannels = a.curveChannels.toInt()
         curves = a.curves.map { c -> List(c.size / 2) { Offset(c[it * 2], c[it * 2 + 1]) } }
         gradientIndex = a.gradient.toInt()
+        if (gradientIndex < 0) gradientEditing = null
         noiseKind = a.noiseKind
         noiseScale = a.noise.getOrElse(0) { 0f }
         noiseOctaves = a.noise.getOrElse(1) { 0f }
@@ -9948,6 +9949,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Gradient Map maps by the gradient chosen (also after the library changed). */
     private fun applyGradient() {
+        if (gradientIndex < 0) return
         session?.adjustmentGradient(gradientIndex.toUInt())
     }
 

@@ -716,7 +716,7 @@ impl Input {
                 false
             }
             WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::Space) => {
-                self.space_key(session, event.state == ElementState::Pressed && !consumed);
+                self.space_key(session, event.state == ElementState::Pressed && !consumed && !self.keys_taken);
                 true
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } if is_r(event) => {

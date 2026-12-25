@@ -68,6 +68,8 @@ pub struct CanvasInfo {
     new_photo: Option<image::RgbaImage>,
     /// The profile picked to change to.
     profile: String,
+    /// Independent preview target, never assigned to the artwork.
+    proof_target: String,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
     /// The time-lapse recorded so far: its frames and what they take on disk (bytes), and its
@@ -99,6 +101,7 @@ impl CanvasInfo {
             photo_read: false,
             new_photo: None,
             profile: session.profile(),
+            proof_target: session.profile(),
             lapse,
             video: procraft_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),
@@ -254,9 +257,9 @@ impl CanvasInfo {
                 // another profile is asked about first, as measured (a time-lapse recorded or not)
                 if changed.is_some() {
                     self.asking.ask(crate::alert::Asking {
-                        title: tr("Change color profile?").into(),
-                        message: tr("Its colours keep their values and look as the new profile shows them, in the time-lapse recording too.").into(),
-                        action: tr("Change").into(),
+                        title: tr("Assign color profile?").into(),
+                        message: tr("Assigning keeps artwork color numbers and changes their interpretation, including the time-lapse. It does not convert artwork pixels.").into(),
+                        action: tr("Assign").into(),
                         icon: None,
                         destructive: false,
                         extra: None,
@@ -355,6 +358,10 @@ impl CanvasInfo {
             3 => {
                 let current = session.profile();
                 rows(ui, width, &[(tr("Current color profile"), current.clone())], 44.0);
+                ui.add_space(18.0);
+                egui::CollapsingHeader::new(tr("Color-proof inspector (sample only)")).show(ui, |ui| {
+                    self.proof_inspector(ui, session);
+                });
                 ui.add_space(32.0);
                 let (heading, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
                 text(
@@ -430,6 +437,65 @@ impl CanvasInfo {
                 rows(ui, width, &stats, 50.0);
             }
         }
+    }
+
+    /// Single actual brush color, with independently selected target. No
+    /// profile assignment, conversion of artwork, paint or history changes.
+    fn proof_inspector(&mut self, ui: &mut Ui, session: &CanvasSession) {
+        ui.label(tr("Inspect current brush bytes through the native profile transforms. Assigning an artwork profile preserves its color numbers; conversion changes the sample numbers to approximate the same color."));
+        let mut targets = color_profiles();
+        targets.extend(cmyk_profiles());
+        let current = session.profile();
+        if !targets.contains(&current) {
+            targets.push(current);
+        }
+        egui::ComboBox::from_id_salt("proof target profile").selected_text(&self.proof_target).show_ui(ui, |ui| {
+            for name in targets {
+                ui.selectable_value(&mut self.proof_target, name.clone(), name);
+            }
+        });
+        let color = session.color();
+        let [r, g, b] = color.as_slice() else {
+            ui.label(tr("Sample unavailable"));
+            return;
+        };
+        let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let rgb = (byte(*r) << 16) | (byte(*g) << 8) | byte(*b);
+        let Some(report) = session.profile_proof(rgb, &self.proof_target) else {
+            ui.label(tr("Profile transform unavailable"));
+            return;
+        };
+        ui.label(format!("{}: {}", tr("Source canvas"), report.source_profile));
+        ui.label(format!("{}: #{:06X} ({})", tr("Input encoded RGB"), report.input_rgb, report.source_encoding));
+        ui.label(format!("{}: {}", tr("Proof target"), report.target_profile));
+        if let Some(encoded) = report.converted_rgb {
+            ui.label(format!("{}: #{encoded:06X}", tr("Converted target RGB")));
+        }
+        if let Some([c, m, y, k]) = report.inks {
+            ui.label(format!(
+                "{}: C {:.1}%  M {:.1}%  Y {:.1}%  K {:.1}%",
+                tr("Native proof device values"),
+                100.0 * c,
+                100.0 * m,
+                100.0 * y,
+                100.0 * k
+            ));
+        }
+        if let Some(encoded) = report.returned_rgb {
+            ui.label(format!("{}: #{encoded:06X}", tr("Press round-trip in source RGB")));
+        }
+        let patch = |ui: &mut Ui, label: &str, rgb: u32| {
+            let (rect, _) = ui.allocate_exact_size(vec2(48.0, 25.0), Sense::hover());
+            ui.painter().rect_filled(rect, 3.0, Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+            ui.label(format!("{label}: #{rgb:06X}"));
+        };
+        ui.horizontal_wrapped(|ui| patch(ui, tr("Before (sRGB preview)"), report.before_srgb));
+        ui.horizontal_wrapped(|ui| patch(ui, tr("After (sRGB preview)"), report.after_srgb));
+        if let Some(assigned) = report.assigned_srgb {
+            ui.horizontal_wrapped(|ui| patch(ui, tr("Assign same RGB numbers (sRGB preview)"), assigned));
+        }
+        ui.label(format!("{}: {:.2}", tr("Display ΔE00 (round-trip proxy, not gamut test)"), report.display_delta_e00));
+        ui.label(tr("Common 8-bit sRGB previews may clip. The profile engine chooses its available transform; these are not calibrated monitor or printer measurements, paper simulation, or an exact gamut boundary."));
     }
 
     /// The author: a photo (a tap picks another), "Made by" and the name, and a signature drawn
@@ -635,4 +701,53 @@ fn folder_size(dir: &Path) -> u64 {
 /// The colour the canvas's current colour becomes in profile `to` (from `from`), 0xRRGGBB.
 pub fn colour_in(rgb: u32, from: &str, to: &str) -> u32 {
     convert_color(rgb, from.to_owned(), to.to_owned())
+}
+
+#[cfg(test)]
+mod native_profile_proof_tests {
+    use super::*;
+    use egui::{Context, Pos2, RawInput, Shape};
+
+    fn has_text(shape: &Shape, needle: &str) -> bool {
+        match shape {
+            Shape::Text(t) => t.galley.text().contains(needle),
+            Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, needle)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn native_profile_proof_inspector_preserves_document_and_reports_conversion() {
+        let session = CanvasSession::new(8, 8);
+        assert!(session.set_new_profile("sRGB IEC61966-2.1".to_owned()));
+        session.set_color(0.71, 0.29, 0.15);
+        let profile = session.profile();
+        let color = session.color();
+        let edits = session.edits();
+        let mut info = CanvasInfo::new(&session, None, (0, 0), procraft_core::TimeLapseSettings::default());
+        info.proof_target = "Display P3".to_owned();
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let raw =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(650.0, 700.0))), ..RawInput::default() };
+        let mut output = ctx.run_ui(raw, |ui| info.proof_inspector(ui, &session));
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, tr("Converted target RGB"))));
+        assert!(
+            output.shapes.iter().any(|s| has_text(&s.shape, tr("Display ΔE00 (round-trip proxy, not gamut test)")))
+        );
+        assert_eq!(info.profile, profile);
+        assert_eq!(session.profile(), profile);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.edits(), edits);
+        // Native proof target being nonexistent is an explicit unavailable
+        // diagnostic, not an accidental assignment or identity conversion.
+        info.proof_target = "missing proof profile".to_owned();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| info.proof_inspector(ui, &session));
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, tr("Profile transform unavailable"))));
+        assert_eq!(session.profile(), profile);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.edits(), edits);
+    }
 }

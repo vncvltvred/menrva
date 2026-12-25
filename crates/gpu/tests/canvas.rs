@@ -463,6 +463,7 @@ fn draws_to_a_target_through_the_view() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -513,6 +514,7 @@ fn zoomed_in_to_its_mark_the_canvas_shows_each_pixel_as_a_square() {
                 lut: None,
                 crisp_from,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -575,6 +577,7 @@ fn zoomed_out_the_canvas_averages_its_pixels() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -634,6 +637,7 @@ fn shown_zoomed_from(
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
+                    study: procraft_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -892,6 +896,7 @@ fn shown_through(
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1039,6 +1044,7 @@ fn from_copies_zoomed_out_cost() {
         lut: None,
         crisp_from: f32::INFINITY,
         look: None,
+        study: procraft_gpu::ViewStudy::Off,
         traced: false,
     };
     // a frame's cost at `span`: of ten sent and waited for at once, the middle of 12 tries
@@ -1168,6 +1174,7 @@ fn zoomed_out_cost() {
                         lut: None,
                         crisp_from: f32::INFINITY,
                         look: None,
+                        study: procraft_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -1242,6 +1249,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1277,6 +1285,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1336,6 +1345,7 @@ fn a_line_round_the_canvas_shows_just_outside_its_edge() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -1411,6 +1421,7 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1474,6 +1485,7 @@ fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -1564,6 +1576,7 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1634,6 +1647,7 @@ fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1717,6 +1731,7 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1764,6 +1779,7 @@ fn shown_on_black(gpu: &Gpu, view: &View) -> Vec<u8> {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1871,6 +1887,7 @@ fn glass_cost() {
                         lut: None,
                         crisp_from: f32::INFINITY,
                         look: None,
+                        study: procraft_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -1930,6 +1947,7 @@ fn the_canvas_is_shown_in_the_targets_colour_space() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1985,6 +2003,7 @@ fn a_colour_table_moves_the_canvas_colours() {
             lut: Some(&lut),
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -2053,6 +2072,7 @@ fn the_canvas_s_display_is_checked_before_it_is_first_shown() {
                         lut: lut.as_ref(),
                         crisp_from: f32::INFINITY,
                         look: None,
+                        study: procraft_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -2146,6 +2166,7 @@ fn the_predicted_tail_shows_but_never_paints() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -2207,6 +2228,7 @@ fn a_predicted_tail_shows_a_tiny_stamp_as_strong_as_the_stamp_that_replaces_it()
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
+                    study: procraft_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -2786,6 +2808,7 @@ fn a_selection_keeps_paint_inside_and_stripes_the_rest() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -2840,6 +2863,7 @@ fn a_feathered_selection_shows_a_line_where_it_fades_to_a_tenth() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -7633,6 +7657,7 @@ fn a_shape_at_its_own_size_lays_as_the_brush_images_do_where_they_hold_enough() 
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -7724,6 +7749,7 @@ fn a_predicted_tail_shows_a_shape_at_its_own_size() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -8257,6 +8283,7 @@ fn the_grey_view_shows_each_colour_as_the_grey_of_its_luminance() {
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: grey.then_some(procraft_gpu::GREY_LOOK),
+                    study: procraft_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -8314,6 +8341,7 @@ fn a_look_shows_the_canvas_through_its_matrix_on_the_screen_alone() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -9498,6 +9526,7 @@ fn shown_on<'a>(
         lut: None,
         crisp_from: f32::INFINITY,
         look,
+        study: procraft_gpu::ViewStudy::Off,
         traced: true,
     }
 }
@@ -9898,6 +9927,7 @@ fn a_veil_drawn_a_cell_at_a_time_shows_its_hole_as_testing_every_pixel_does() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -11029,6 +11059,7 @@ fn outlined(gpu: &Gpu, format: wgpu::TextureFormat, traced: bool, outlines: &[(&
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced,
         }),
     );
@@ -11717,6 +11748,7 @@ fn glaze_frame_cut(gpu: &Gpu, across: f32, kept: u64, (proven, about, whole): (b
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -11956,6 +11988,7 @@ fn glaze_shown_by_frames(
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -12079,6 +12112,7 @@ fn rendered_quarter(gpu: &Gpu, canvas: &mut Canvas, doc: &mut Document, screen: 
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
+            study: procraft_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -12590,6 +12624,7 @@ fn dual_strokes_shown(
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -13333,4 +13368,86 @@ fn a_small_second_doesnt_wait_and_takes_no_longer_and_a_big_one_takes_less() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
     assert!(!waited[0].1 && waited.last().unwrap().1, "the smallest doesn't wait, the biggest does: {waited:?}");
+}
+
+#[test]
+fn view_study_real_gpu_post_profile_values_and_cvd_keep_source_alpha_and_pixels() {
+    use procraft_engine::geom::Affine;
+    use procraft_gpu::ViewStudy;
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let size = (64u32, 8u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (tex, view) = window_target(&gpu, size, format);
+    let mut doc = Document::new(size.0, size.1);
+    doc.background_visible = false;
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // Solid primary/mixed and known Munsell neutral, actual half
+    // alpha in a premultiplied layer, clear, and white.
+    let samples = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [125, 70, 200, 255],
+        [121, 121, 121, 255],
+        [128, 0, 0, 128],
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+    ];
+    let layer: Vec<u8> = (0..size.1).flat_map(|_| (0..size.0).flat_map(|x| samples[(x / 8) as usize])).collect();
+    canvas.upload_layer(&gpu, doc.current(), &layer).unwrap();
+    let draw = |canvas: &mut Canvas,
+                doc: &mut Document,
+                mode: ViewStudy,
+                look: Option<procraft_gpu::ViewLook>,
+                convert: Option<[[f32; 3]; 3]>,
+                lut: Option<&procraft_gpu::DisplayLut>| {
+        let target = Target { study: mode, convert, lut, ..shown_on(&view, format, size, Affine::IDENTITY, look) };
+        canvas.render(&gpu, doc, Some(target));
+        read(&gpu, &tex, size.0, size.1)
+    };
+    let normal = draw(&mut canvas, &mut doc, ViewStudy::Off, None, None, None);
+    let actual_layer = canvas.read_layer(&gpu, doc.current()).unwrap();
+    let composite = canvas.read_composite(&gpu).unwrap();
+    let steps = canvas.history_at();
+    assert_eq!(actual_layer, layer);
+    assert_eq!(pixel(&composite, size.0, 44, 4), [128, 0, 0, 128]);
+    assert_eq!(pixel(&composite, size.0, 52, 4), [0; 4]);
+    let surround = pixel(&normal, size.0, 52, 4);
+    for mode in ViewStudy::ALL {
+        let got = draw(&mut canvas, &mut doc, mode, None, None, None);
+        for k in [0, 1, 2, 3, 4, 7] {
+            let [r, g, b, _] = samples[k];
+            let [r, g, b] = mode.swatch([r, g, b]);
+            assert!(within(pixel(&got, size.0, k as u32 * 8 + 4, 4), [r, g, b, 255], 2), "{mode:?} {k}");
+        }
+        let red = mode.swatch([255, 0, 0]);
+        let half = std::array::from_fn(|i| {
+            if i == 3 { 255 } else { ((u16::from(red[i]) * 128 + u16::from(surround[i]) * 127 + 127) / 255) as u8 }
+        });
+        assert!(within(pixel(&got, size.0, 44, 4), half, 2), "{mode:?}: actual half-alpha");
+        assert_eq!(pixel(&got, size.0, 52, 4), surround);
+        assert_eq!(canvas.read_layer(&gpu, doc.current()).unwrap(), actual_layer);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), composite);
+        assert_eq!(canvas.history_at(), steps);
+    }
+    // The selected model must see final display RGB, not encoded
+    // primary channels or pre-profile document coordinates. The
+    // deliberately simple red/blue swap has a closed-form oracle.
+    let swap = [[0., 0., 1.], [0., 1., 0.], [1., 0., 0.]];
+    let mode = ViewStudy::Protan100;
+    let [r, g, b] = mode.swatch([0, 0, 255]);
+    let expected = [r, g, b, 255];
+    let converted = draw(&mut canvas, &mut doc, mode, None, Some(swap), None);
+    assert!(within(pixel(&converted, size.0, 4, 4), expected, 2));
+    let values = (0..8).flat_map(|i| [i & 1, (i >> 1) & 1, (i >> 2) & 1].map(|n| n as f32)).collect();
+    let lut = canvas.display_lut(&gpu, &procraft_engine::cms::Lut { grid: 2, outputs: 3, values });
+    let converted = draw(&mut canvas, &mut doc, mode, None, None, Some(&lut));
+    assert!(within(pixel(&converted, size.0, 4, 4), expected, 2), "actual post-LUT CVD");
+    let legacy = draw(&mut canvas, &mut doc, ViewStudy::Off, Some(procraft_gpu::GREY_LOOK), None, None);
+    let [r, g, b, _] = pixel(&legacy, size.0, 4, 4);
+    assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1 && r > 120 && r < 132);
+    assert_eq!(draw(&mut canvas, &mut doc, ViewStudy::Off, None, None, None), normal);
+    assert_eq!(canvas.read_composite(&gpu).unwrap(), composite);
+    assert_eq!(canvas.history_at(), steps);
 }

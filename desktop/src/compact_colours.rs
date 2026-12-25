@@ -40,6 +40,7 @@ pub struct CompactColours {
     pub hsv: [f32; 3],
     mode: Mode,
     pickers: Pickers,
+    munsell: colours::munsell_picker::MunsellPicker,
     /// Value shows red, green and blue (else hue, saturation and brightness); the hex keypad's
     /// digits typed, while it is open.
     rgb_shown: bool,
@@ -60,6 +61,7 @@ impl CompactColours {
             hsv,
             mode: Mode::Disc,
             pickers: Pickers::default(),
+            munsell: colours::munsell_picker::MunsellPicker::default(),
             rgb_shown: false,
             hex: None,
             arrow_below: true,
@@ -71,8 +73,15 @@ impl CompactColours {
         to_hex(hsv_to_rgb(self.hsv))
     }
 
-    /// The hex keypad is open: it takes the keys.
+    /// The hex keypad or atlas takes the hardware keys.
     pub fn takes_keys(&self) -> bool {
+        self.hex.is_some()
+            || self.mode == Mode::Munsell
+            || self.mode == Mode::Harmony && self.pickers.reference_lab.open
+    }
+
+    /// Only the hex keypad intercepts Escape; the atlas page may close.
+    pub(crate) fn takes_escape(&self) -> bool {
         self.hex.is_some()
     }
 
@@ -84,6 +93,7 @@ impl CompactColours {
             Mode::Harmony => 10.0 + 200.0 + 8.0 + 36.0,
             Mode::Value => 36.0 + 6.0 + 188.0 + 6.0 + 44.0 + 10.0,
             Mode::Palettes => 240.0,
+            Mode::Munsell => colours::munsell_picker::COMPACT_BODY,
         }
     }
 
@@ -105,6 +115,9 @@ impl CompactColours {
         p3: bool,
     ) -> Option<Picked> {
         let screen = ctx.content_rect();
+        let left = rect.left().clamp(screen.left(), (screen.right() - rect.width()).max(screen.left()));
+        let top = rect.top().clamp(screen.top(), (screen.bottom() - rect.height()).max(screen.top()));
+        let rect = Rect::from_min_size(pos2(left, top), rect.size());
         let before = self.hsv;
         let mut closed = false;
         let mut value_hex = Rect::NOTHING;
@@ -155,6 +168,11 @@ impl CompactColours {
             },
         );
         self.keypad(ctx, look, value_hex);
+        if (self.mode == Mode::Munsell || self.mode == Mode::Harmony && self.pickers.reference_lab.open)
+            && crate::ui::escape(ctx)
+        {
+            closed = true;
+        }
         if closed {
             Some(Picked::Closed)
         } else if self.hsv != before {
@@ -189,15 +207,36 @@ impl CompactColours {
                 hue_slider(ui, row, "compact hue", &mut self.hsv);
             }
             Mode::Harmony => {
+                // This fixed margin is wholly outside the old wheel
+                // and brightness hit rectangles, including the embedded
+                // compact animation tint picker.
+                let toggle = Rect::from_min_size(pos2(left + 2., top + 10.), vec2(26., 28.));
+                self.pickers.reference_lab.toggle(ui, toggle, true);
                 let wheel = Rect::from_min_size(pos2(left + 30.0, top + 10.0), vec2(200.0, 200.0));
-                self.pickers.harmony(ui, &mut self.hsv, wheel, harmony, p3);
                 let row = Rect::from_min_size(pos2(left + 10.0, wheel.bottom() + 8.0), vec2(240.0, 36.0));
-                self.pickers.harmony_brightness(ui, row, &mut self.hsv, p3);
+                if self.pickers.reference_lab.open {
+                    let rgb = self.rgb();
+                    let area = Rect::from_min_max(pos2(left + 30., top + 4.), pos2(left + WIDTH - 6., row.bottom()));
+                    self.pickers.reference_lab.show(ui, area, rgb, harmony, None, None);
+                } else {
+                    self.pickers.harmony(ui, &mut self.hsv, wheel, harmony, p3);
+                    self.pickers.harmony_brightness(ui, row, &mut self.hsv, p3);
+                }
             }
             Mode::Value => return self.value(ui, left + 10.0, top),
             Mode::Palettes => {
                 let list = Rect::from_min_size(pos2(left, top), vec2(WIDTH, 240.0));
                 self.palettes(ui, list, palettes);
+            }
+            Mode::Munsell => {
+                let area = Rect::from_min_size(
+                    pos2(left + 6.0, top),
+                    vec2(WIDTH - 12.0, colours::munsell_picker::COMPACT_BODY),
+                );
+                let current = self.rgb();
+                if let Some(rgb) = self.munsell.show(ui, area, current, palettes) {
+                    take_rgb(&mut self.hsv, rgb);
+                }
             }
         }
         Rect::NOTHING
@@ -206,6 +245,9 @@ impl CompactColours {
     /// The modes as icons at `rect` (260 by [`TABS`]); a tap shows that mode.
     pub fn tabs(&mut self, ui: &Ui, look: &mut Look, rect: Rect) {
         if let Some(mode) = tabs_row(ui, look, rect, self.mode) {
+            if mode != self.mode {
+                self.munsell.reset();
+            }
             self.mode = mode;
             self.hex = None;
         }
@@ -272,14 +314,32 @@ impl CompactColours {
 pub(crate) fn tabs_row(ui: &Ui, look: &mut Look, rect: Rect, mode: Mode) -> Option<Mode> {
     let w = rect.width() / colours::MODE_TABS.len() as f32;
     let mut chosen = None;
-    for (i, (icon, _, m)) in colours::MODE_TABS.into_iter().enumerate() {
+    for (i, (icon, label, m)) in colours::MODE_TABS.into_iter().enumerate() {
         let tab = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
-        if ui.interact(tab, ui.scope_id().with(("compact tab", i)), Sense::click()).clicked() {
+        let response = ui.interact(tab, ui.scope_id().with(("compact tab", i)), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, m == mode, tr(label)));
+        if response.clicked() {
             chosen = Some(m);
         }
-        // the tabs' 36 glyphs, a little smaller here
+        // the tabs' 36 glyphs, a little smaller here. The new atlas also
+        // carries its name in the compact strip so it is discoverable.
         let ink = if m == mode { argb(pc::ACCENT) } else { argb(PANEL_TITLE) };
-        look.icon(ui, icon, tab.center(), 33.0, ink);
+        if m == Mode::Munsell {
+            look.icon(ui, icon, pos2(tab.center().x, tab.top() + 18.0), 27.0, ink);
+            crate::look::text_in(
+                ui.painter(),
+                pos2(tab.center().x, tab.top() + 40.0),
+                Align2::CENTER_CENTER,
+                tr(label),
+                10.0,
+                Weight::Medium,
+                ink,
+                w - 2.0,
+            );
+        } else {
+            look.icon(ui, icon, tab.center(), 33.0, ink);
+        }
+        response.on_hover_text(tr(label));
     }
     chosen
 }
@@ -358,4 +418,54 @@ pub(crate) fn value_view(
     let row = Rect::from_min_size(pos2(left, group.bottom() + 6.0), vec2(240.0, 44.0));
     hex_row(ui, row, rgb, hex, group_fill, field_fill);
     row
+}
+
+#[cfg(test)]
+mod reference_lab_tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn colour_education_native_compact_harmony_margin_is_nondestructive() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let file = std::env::temp_dir().join(format!("procraft-compact-reference-{}.json", std::process::id()));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let rgb = 0x31547b;
+        let mut c = CompactColours::new(rgb, 0.5);
+        c.mode = Mode::Harmony;
+        let mut step = 0;
+        let mut run = |c: &mut CompactColours, events: Vec<Event>| {
+            step += 1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 320.))),
+                time: Some(f64::from(step) / 60.),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.clone().run_ui(raw, |ui| {
+                c.picker(ui, 10., 10., palettes.as_ref(), HarmonyKind::SplitComplementary, false);
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut c, vec![]);
+        run(&mut c, vec![]);
+        assert!(!c.pickers.reference_lab.open && !c.takes_keys());
+        let at = pos2(25., 34.);
+        let press = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        run(&mut c, press(true));
+        run(&mut c, press(false));
+        run(&mut c, vec![]);
+        assert!(c.pickers.reference_lab.open && c.takes_keys());
+        assert_eq!(c.rgb(), rgb);
+        run(&mut c, press(true));
+        run(&mut c, press(false));
+        run(&mut c, vec![]);
+        assert!(!c.pickers.reference_lab.open && !c.takes_keys());
+        assert_eq!(c.rgb(), rgb);
+    }
 }

@@ -7,7 +7,7 @@ struct BoardView {
     // ... (e, f); 1 when the target encodes sRGB itself; how many target pixels a picture's pixel
     // takes before each shows as a square of its own
     m1: vec4<f32>,
-    // 2 / the target's width and height; 1 to show colours through the look below
+    // 2 / the target's width and height; 1 to show colours through the look below; final sRGB study
     size: vec4<f32>,
     // sRGB to the target's colours, in linear light: three rows, c0.w 1 to apply them
     c0: vec4<f32>,
@@ -34,6 +34,46 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let hi = 1.055 * pow(max(c, vec3<f32>(1e-9)), vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
+
+// BEGIN VIEW STUDY
+// Centore (2011), Eq.12, corrected diffuser-relative neutral Y.
+// Classification uses the midpoints in Munsell VALUE; <= 4 comparisons
+// for the 11-level study. No per-pixel document allocation/readback.
+fn study_neutral_y(v: f32) -> f32 {
+    return v * (1.1914 + v * (-0.22533 + v * (0.23352 + v * (-0.020484 + v * 0.00081939)))) / 100.0;
+}
+fn studied(rgb: vec3<f32>, mode: u32) -> vec3<f32> {
+    if (mode == 0u || mode > 9u) { return rgb; }
+    let lin = srgb_to_linear(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var changed = lin;
+    if (mode <= 3u) {
+        let n = select(select(11u, 5u, mode == 2u), 3u, mode == 1u);
+        let y = dot(lin, vec3<f32>(0.2126390058715104, 0.7151686787677560, 0.0721923153607337));
+        var lo = 0u;
+        var hi = n - 1u;
+        for (var i = 0u; i < 4u; i++) {
+            if (lo >= hi) { break; }
+            let mid = (lo + hi) / 2u;
+            let boundary = study_neutral_y(10.0 * (f32(mid) + 0.5) / f32(n - 1u));
+            if (y >= boundary) { lo = mid + 1u; } else { hi = mid; }
+        }
+        changed = vec3<f32>(study_neutral_y(10.0 * f32(lo) / f32(n - 1u)));
+    } else {
+        // Machado et al. (2009) tabulated 0.5 and 1.0 linear-sRGB
+        // matrices. Tritan anomaly is not complete S-cone loss.
+        switch mode {
+        case 4u: { changed = vec3<f32>(dot(vec3<f32>(0.458064, 0.679578, -0.137642), lin), dot(vec3<f32>(0.092785, 0.846313, 0.060902), lin), dot(vec3<f32>(-0.007494, -0.016807, 1.024301), lin)); }
+        case 5u: { changed = vec3<f32>(dot(vec3<f32>(0.152286, 1.052583, -0.204868), lin), dot(vec3<f32>(0.114503, 0.786281, 0.099216), lin), dot(vec3<f32>(-0.003882, -0.048116, 1.051998), lin)); }
+        case 6u: { changed = vec3<f32>(dot(vec3<f32>(0.547494, 0.607765, -0.155259), lin), dot(vec3<f32>(0.181692, 0.781742, 0.036566), lin), dot(vec3<f32>(-0.010410, 0.027275, 0.983136), lin)); }
+        case 7u: { changed = vec3<f32>(dot(vec3<f32>(0.367322, 0.860646, -0.227968), lin), dot(vec3<f32>(0.280085, 0.672501, 0.047413), lin), dot(vec3<f32>(-0.011820, 0.042940, 0.968881), lin)); }
+        case 8u: { changed = vec3<f32>(dot(vec3<f32>(1.017277, 0.027029, -0.044306), lin), dot(vec3<f32>(-0.006113, 0.958479, 0.047634), lin), dot(vec3<f32>(0.006379, 0.248708, 0.744913), lin)); }
+        case 9u: { changed = vec3<f32>(dot(vec3<f32>(1.255528, -0.076749, -0.178779), lin), dot(vec3<f32>(-0.078411, 0.930809, 0.147602), lin), dot(vec3<f32>(0.004733, 0.691367, 0.303900), lin)); }
+            default: {}
+        }
+    }
+    return linear_to_srgb(clamp(changed, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+// END VIEW STUDY
 
 fn to_clip(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(p.x * view.size.x - 1.0, 1.0 - p.y * view.size.y, 0.0, 1.0);
@@ -134,6 +174,7 @@ fn fs_picture(i: PictureOut) -> @location(0) vec4<f32> {
         let moved = vec3<f32>(dot(view.c0.xyz, lin), dot(view.c1.xyz, lin), dot(view.c2.xyz, lin));
         rgb = linear_to_srgb(clamp(moved, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
+    rgb = studied(rgb, u32(view.size.w));
     if (view.m1.z > 0.5) {
         rgb = srgb_to_linear(rgb);
     }

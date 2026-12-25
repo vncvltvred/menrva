@@ -823,6 +823,69 @@ pub fn picture_pixels(bytes: &[u8]) -> Option<Vec<u32>> {
     Some(rgba.as_raw().as_chunks::<4>().0.iter().map(argb).collect())
 }
 
+/// Maximum decoded pixels for the opt-in perceptual palette tool.
+const PALETTE_PIXELS_MAX: u64 = 32_000_000;
+const PALETTE_ENCODED_MAX: usize = 128 * 1024 * 1024;
+
+fn palette_dimensions_allowed((w, h): (u32, u32)) -> bool {
+    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PALETTE_PIXELS_MAX
+}
+
+/// Exact existing straight decoded RGB/alpha bytes, with a bounded
+/// opt-in perceptual-palette decode. No implicit resize or subsampling;
+/// encoded image profiles are not normalized by this decoder.
+pub fn picture_pixels_bounded(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let too_large =
+        || tr("Image exceeds the perceptual palette size limit (32 million pixels or 128 MiB encoded).").to_owned();
+    let unreadable = || tr("This picture can't be read.").to_owned();
+    if bytes.len() > PALETTE_ENCODED_MAX {
+        return Err(too_large());
+    }
+    let reader = || -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+        let mut r =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| unreadable())?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(32_000_000);
+        limits.max_image_height = Some(32_000_000);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        r.limits(limits);
+        Ok(r)
+    };
+    let dims = reader()?.into_dimensions().map_err(|_| unreadable())?;
+    if !palette_dimensions_allowed(dims) {
+        return Err(too_large());
+    }
+    let rgba = reader()?.decode().map_err(|_| unreadable())?.to_rgba8();
+    if !palette_dimensions_allowed(rgba.dimensions()) || rgba.dimensions() != dims {
+        return Err(too_large());
+    }
+    let argb = |&[r, g, b, a]: &[u8; 4]| u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+    Ok(rgba.as_raw().as_chunks::<4>().0.iter().map(argb).collect())
+}
+
+#[cfg(test)]
+mod perceptual_palette_decode_tests {
+    use super::*;
+    #[test]
+    fn palette_decode_bounds_and_exact_alpha() {
+        assert!(palette_dimensions_allowed((8000, 4000)));
+        assert!(!palette_dimensions_allowed((8001, 4000)));
+        assert!(!palette_dimensions_allowed((0, 1)));
+        assert!(!palette_dimensions_allowed((u32::MAX, u32::MAX)));
+        assert!(picture_pixels_bounded(b"not an image").is_err());
+        let mut bytes = Vec::new();
+        {
+            let mut e = png::Encoder::new(&mut bytes, 2, 1);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut writer = e.write_header().unwrap();
+            writer.write_image_data(&[17, 34, 51, 255, 210, 120, 80, 0]).unwrap();
+        }
+        assert_eq!(picture_pixels_bounded(&bytes).unwrap(), vec![0xFF112233, 0x00D27850]);
+        assert_eq!(picture_pixels_bounded(&bytes).ok(), picture_pixels(&bytes));
+    }
+}
+
 /// A PNG's size and pixels (in `bytes`), straight RGBA; none if it isn't one.
 pub fn png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));

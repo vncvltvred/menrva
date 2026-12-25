@@ -152,6 +152,7 @@ impl CanvasSession {
                     lut: None,
                     crisp_from,
                     look: None,
+                    study: procraft_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );

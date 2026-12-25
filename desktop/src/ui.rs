@@ -166,6 +166,8 @@ pub struct Interface {
     /// The background's colour being picked, in the colour panel shown in the Layers panel's
     /// place.
     background_pick: Option<BackgroundPick>,
+    background_munsell: crate::colours::munsell_picker::MunsellPicker,
+    background_reference_lab: crate::colours::reference_lab::ReferenceLab,
     pub(crate) colours: Colours,
     drop: ColourDrop,
     library: Library,
@@ -350,6 +352,8 @@ impl Interface {
             inserting: Vec::new(),
             open: None,
             background_pick: None,
+            background_munsell: crate::colours::munsell_picker::MunsellPicker::default(),
+            background_reference_lab: crate::colours::reference_lab::ReferenceLab::default(),
             colours: Colours::default(),
             drop: ColourDrop::default(),
             library: Library::default(),
@@ -511,6 +515,8 @@ impl Interface {
         }
         self.layers.forget();
         self.background_pick = None;
+        self.background_munsell.reset();
+            self.background_reference_lab = Default::default();
         self.text.forget();
         crate::text::prepare_fonts();
         self.transform.on = false;
@@ -3400,6 +3406,8 @@ impl Interface {
         self.colours.set_picker(picker);
         let brush = std::mem::replace(&mut self.colours.hsv, pick.hsv);
         self.colours.background = true;
+        self.colours.swap_munsell(&mut self.background_munsell);
+        self.colours.swap_reference_lab(&mut self.background_reference_lab);
         let history = self.prefs.colour_history_shown;
         let shown = self.colours.show(
             ctx,
@@ -3413,6 +3421,8 @@ impl Interface {
         if self.prefs.colour_history_shown != history {
             self.prefs.keep();
         }
+        self.colours.swap_munsell(&mut self.background_munsell);
+        self.colours.swap_reference_lab(&mut self.background_reference_lab);
         self.colours.background = false;
         let picked = std::mem::replace(&mut self.colours.hsv, brush);
         if let Some(rgb) = pick.follow(picked) {
@@ -3428,6 +3438,8 @@ impl Interface {
     /// The background's colour picked is kept, as one undo step (if it changed), and the panel
     /// goes back to the brush's.
     fn end_background_pick(&mut self, session: &CanvasSession) {
+        self.background_munsell.reset();
+            self.background_reference_lab = Default::default();
         if let Some(rgb) = self.background_pick.take().and_then(BackgroundPick::kept) {
             let [r, g, b] = of_hex(rgb);
             session.set_background_color(r, g, b, true);
@@ -3586,6 +3598,8 @@ impl Interface {
         // button, from a floating one too), on the background's
         if std::mem::take(&mut self.layers.pick_background) {
             let b = session.background();
+            self.background_munsell.reset();
+            self.background_reference_lab = Default::default();
             self.background_pick = Some(BackgroundPick::new(to_hex([b.r, b.g, b.b]), self.colours.hsv[0]));
             self.open = Some(Popover::Layers);
         }
@@ -3765,6 +3779,9 @@ impl Interface {
             time_lapse_recorded: self.time_lapse.recorded(),
             reference: self.reference.on,
             guide: session.guide().on,
+            study: session.view_study(),
+            study_grey: session.grey_view(),
+            study_available: session.view_study_available(),
             side_bar: self.side_bar_shown,
             model: self.model,
             model_flat: self.model && session.model_flat(),
@@ -3895,6 +3912,12 @@ impl Interface {
                 self.open = None;
                 self.crop.begin(session);
             }
+            Some(Act::Study(mode)) => {
+                if session.set_view_study(mode) && mode==procraft_core::ViewStudy::Off {
+                    session.set_grey_view(false);
+                }
+            }
+            Some(Act::StudyGrey) => session.set_grey_view(true),
             Some(Act::CanvasInfo) => {
                 self.open = None;
                 self.canvas_info = Some(crate::canvas_info::CanvasInfo::new(
@@ -4309,11 +4332,13 @@ impl Interface {
     fn keys_taken(&self) -> bool {
         self.text.editing()
             || ((self.open == Some(Popover::Colour)
-                || self.colours.floating.is_some()
-                || self.background_pick.is_some())
+                || self.colours.floating_controls_visible())
                 && self.colours.takes_keys())
+            || (self.background_pick.is_some() && (self.colours.takes_background_keys()
+                || self.colours.mode == crate::colours::Mode::Harmony && self.background_reference_lab.open))
             || self.animation.takes_keys()
             || self.actions_panel.takes_keys()
+            || self.adjustments.takes_keys()
     }
 
     /// Nothing covers the canvas: no full-screen page or editor is open.

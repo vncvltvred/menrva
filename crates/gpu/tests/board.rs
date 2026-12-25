@@ -45,6 +45,7 @@ struct Shown {
     to_screen: Affine,
     crisp_from: f32,
     look: Option<procraft_gpu::ViewLook>,
+    study: procraft_gpu::ViewStudy,
 }
 
 const SIZE: (u32, u32) = (300, 200);
@@ -75,7 +76,17 @@ impl Shown {
         });
         let view = texture.create_view(&Default::default());
         let to_screen = Affine::translate(Vec2::new(100.0, 50.0));
-        Some(Shown { gpu, doc, canvas, texture, view, to_screen, crisp_from: f32::INFINITY, look: None })
+        Some(Shown {
+            gpu,
+            doc,
+            canvas,
+            texture,
+            view,
+            to_screen,
+            crisp_from: f32::INFINITY,
+            look: None,
+            study: procraft_gpu::ViewStudy::Off,
+        })
     }
 
     fn frame(&mut self) {
@@ -92,6 +103,7 @@ impl Shown {
             lut: None,
             crisp_from: self.crisp_from,
             look: self.look,
+            study: self.study,
             traced: true,
         };
         self.canvas.render(&self.gpu, &mut self.doc, Some(target));
@@ -399,6 +411,7 @@ fn frame_time_with_no_pictures_and_with_twenty() {
                 lut: None,
                 crisp_from: 2.0,
                 look: None,
+                study: procraft_gpu::ViewStudy::Off,
                 traced: true,
             };
             canvas.render(&gpu, &mut doc, Some(target));
@@ -417,4 +430,29 @@ fn frame_time_with_no_pictures_and_with_twenty() {
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     let without = none.max(again);
     assert!(twenty < without * 1.5 + 2.0, "{twenty} ms, {without} without");
+}
+
+#[test]
+fn view_study_actual_reference_board_render_and_transparency_only() {
+    use procraft_gpu::ViewStudy;
+    let Some(mut s) = Shown::new() else {
+        return;
+    };
+    let sample = s.picture(40, 40, |x, _| if x < 20 { RED } else { [0; 4] });
+    s.put(vec![quad(&sample, Affine::translate(Vec2::new(-20., 30.)))]);
+    let before = s.window();
+    let composite = s.canvas.read_composite(&s.gpu).unwrap();
+    assert_eq!(at(&before, 85, 100), RED);
+    assert_eq!(at(&before, 115, 100), WHITE);
+    for mode in [ViewStudy::Protan100, ViewStudy::Value5, ViewStudy::Tritan100] {
+        s.study = mode;
+        let shown = s.window();
+        let [r, g, b] = mode.swatch([255, 0, 0]);
+        assert!(near(at(&shown, 85, 100), [r, g, b, 255], 2));
+        assert_eq!(at(&shown, 115, 100), WHITE);
+        assert_eq!(at(&shown, 75, 100), GREY);
+        assert_eq!(s.canvas.read_composite(&s.gpu).unwrap(), composite);
+    }
+    s.study = ViewStudy::Off;
+    assert_eq!(s.window(), before);
 }

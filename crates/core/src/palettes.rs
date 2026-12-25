@@ -59,6 +59,29 @@ fn with_other_runs(
     Ok(palette::write_store(&all, theirs.or_else(|| place(default_of(ours))).unwrap_or(0)))
 }
 
+/// Rust-only native edit ticket, holding the exact old palette, not a
+/// foreign palette index/name alias. UniFFI PaletteInfo is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteNoteDraft {
+    index: u32,
+    old: Palette,
+}
+impl PaletteNoteDraft {
+    pub fn name(&self) -> &str { &self.old.name }
+    pub fn note(&self) -> &str { self.old.note.as_deref().unwrap_or("") }
+}
+
+/// Outcome of a Munsell study export to ordinary sRGB palettes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MunsellPaletteReceipt {
+    /// True if at least one new palette was appended.
+    pub added: bool,
+    pub swatches: usize,
+    pub excluded_out_of_gamut: usize,
+    /// Number of new palette pages; a forty-hue study can require two.
+    pub palettes_added: usize,
+}
+
 /// The palettes and which one is the default.
 #[derive(uniffi::Object)]
 pub struct Palettes {
@@ -156,11 +179,12 @@ impl Palettes {
 
     /// A copy right after it.
     pub fn duplicate(&self, index: u32) {
-        self.change(|p, _| {
+        self.change_if(|p, default| {
             let i = index as usize;
-            if let Some(q) = p.get(i).cloned() {
-                p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &q.name)]), ..q });
-            }
+            let Some(q) = p.get(i).cloned() else { return false; };
+            p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &q.name)]), ..q });
+            if *default > i { *default += 1; }
+            true
         });
     }
 
@@ -184,11 +208,8 @@ impl Palettes {
     /// same palette wherever it ends up. Places past the end do nothing.
     pub fn move_palette(&self, from: u32, to: u32) {
         let (from, to) = (from as usize, to as usize);
-        let len = self.kept().0.len();
-        if from == to || from >= len || to >= len {
-            return;
-        }
-        self.change(|p, default| {
+        self.change_if(|p, default| {
+            if from == to || from >= p.len() || to >= p.len() { return false; }
             let q = p.remove(from);
             p.insert(to, q);
             let d = *default;
@@ -201,6 +222,7 @@ impl Palettes {
             } else {
                 d
             };
+            true
         });
     }
 
@@ -256,6 +278,110 @@ impl Palettes {
 }
 
 impl Palettes {
+    /// Export the exact discrete study to the existing native palette owner.
+    /// All in-gamut display RGBs are retained in canonical study order, with
+    /// no implicit clipping, interpolation, deduplication or truncation.
+    /// A long study is split into 30-slot palette pages in one transaction.
+    pub fn add_munsell_study(&self, anchor: usize, kind: crate::munsell::Reference) -> Option<MunsellPaletteReceipt> {
+        use crate::munsell::{Reference, chips, hue_label, notation, reference_indices};
+        let source = chips().get(anchor)?;
+        let mut references = reference_indices(anchor, kind);
+        if references.is_empty() {
+            return None;
+        }
+        if !references.contains(&anchor) {
+            references.insert(0, anchor);
+        }
+        let mut excluded = 0;
+        let mut colors = Vec::with_capacity(references.len());
+        for i in references {
+            let c = chips().get(i)?;
+            if c.in_gamut {
+                colors.push(c.rgb);
+            } else {
+                excluded += 1;
+            }
+        }
+        if colors.is_empty() {
+            return None;
+        }
+        // Name by the locked study axes, so saving the same ramp from a
+        // different swatch on that ramp has exactly the same identity.
+        let hue = source.hue.map_or("N", hue_label);
+        let value = if source.value_tenths.is_multiple_of(10) {
+            (source.value_tenths / 10).to_string()
+        } else {
+            format!("{}.{}", source.value_tenths / 10, source.value_tenths % 10)
+        };
+        let (axis, study) = match kind {
+            Reference::Chroma => (format!("{hue} V{value}"), tr("Chroma")),
+            Reference::Value => (format!("{hue} C{}", source.chroma), tr("Value")),
+            Reference::Hue => (format!("V{value}/C{}", source.chroma), tr("Hue")),
+            Reference::AdjacentHueLower => (notation(source), tr("Previous hue")),
+            Reference::AdjacentHueHigher => (notation(source), tr("Next hue")),
+            Reference::OppositeHue => (notation(source), tr("Opposite hue")),
+            Reference::NeutralAtValue => (notation(source), tr("Neutral at value")),
+        };
+        let base = format!("Munsell {axis} · {study}");
+        let count = colors.len().div_ceil(palette::SLOTS);
+        let mut added = 0;
+        let mut candidate = colors
+            .chunks(palette::SLOTS)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let name = if count > 1 { format!("{base} {}/{count}", i + 1) } else { base.clone() };
+                Palette::new(name, chunk.iter().copied().map(Some))
+            })
+            .collect::<Vec<_>>();
+        self.change_if(|list, _| {
+            for p in candidate.drain(..) {
+                if !list.iter().any(|q| q.name == p.name && q.colors == p.colors) {
+                    list.push(p);
+                    added += 1;
+                }
+            }
+            added != 0
+        });
+        Some(MunsellPaletteReceipt {
+            added: added != 0,
+            swatches: colors.len(),
+            excluded_out_of_gamut: excluded,
+            palettes_added: added,
+        })
+    }
+
+    /// Notes remain native-local metadata, not interoperable swatches.
+    pub const NOTE_CHARS_MAX: usize = palette::NOTE_CHARS_MAX;
+    pub fn note_draft(&self, index: u32) -> Option<PaletteNoteDraft> {
+        Some(PaletteNoteDraft { index, old: self.kept().0.get(index as usize)?.clone() })
+    }
+    /// Refuse a stale/changed/deleted target or invalid text, no mutation.
+    /// A successful unchanged edit performs no redundant disk write.
+    /// Persistence failures are still reported by the existing take_failure.
+    pub fn commit_note(&self, draft: &PaletteNoteDraft, text: &str) -> bool {
+        if !palette::valid_note(text) { return false; }
+        let note = (!text.is_empty()).then(|| text.to_owned());
+        let mut accepted = false;
+        self.change_if(|list, _| {
+            let Some(p) = list.get_mut(draft.index as usize) else { return false; };
+            if *p != draft.old { return false; }
+            accepted = true;
+            if p.note == note { return false; }
+            p.note = note;
+            true
+        });
+        accepted
+    }
+
+    /// Explicit desktop alternative: actual visible source representatives
+    /// in perceptual Oklab. Legacy methods and all mobile call sites are unchanged.
+    pub fn add_from_pixels_perceptual(&self, pixels: &[u32]) -> bool {
+        let colours = crate::perceptual_palette::extract(pixels, palette::SLOTS);
+        if colours.is_empty() { return false; }
+        self.change(|p, _| p.push(Palette::new(tr("Perceptual palette from image"), colours.into_iter().map(Some))));
+        true
+    }
+
     fn add_picture_colours(&self, pixels: impl Iterator<Item = u32>) -> bool {
         let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
         let colours = palette::main_colours(&opaque, palette::SLOTS);
@@ -365,30 +491,34 @@ impl Palettes {
 
     /// Changes the palettes and writes them out at once.
     fn change(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize)) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let ours = {
-            let mut kept = self.kept();
-            let (list, default) = &mut *kept;
+        self.change_if(|list, default| {
             f(list, default);
-            *default = (*default).min(list.len().saturating_sub(1));
-            kept.clone()
-        };
+            true
+        });
+    }
+
+    /// A false return means the owner was unchanged: avoid a redundant write.
+    fn change_if(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool) {
+        self.change_if_with(f, write_palette_file);
+    }
+
+    // Keep the upstream cross-window merge transaction and the native
+    // note editor's same-owner mutation/publication order together.
+    // Read/recovery takes these locks in the same held -> kept order.
+    fn change_if_with(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
+        write: impl FnOnce(&std::path::Path, String) -> std::io::Result<()>) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = self.kept();
+        let (list, default) = &mut *kept;
+        if !f(list, default) { return; }
+        *default = (*default).min(list.len().saturating_sub(1));
         if let Some(file) = &self.file {
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = file.with_extension("json.tmp");
+            let ours = kept.clone();
             let stands_in = self.unread.load(Relaxed) && storage::holds_something(file);
-            // on the disk before they take the last ones' place: the machine stopping just after
-            // could otherwise leave the palettes' name on a file never written
             let written = if stands_in {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             } else {
-                with_other_runs(file, &held, &ours).and_then(|text| {
-                    storage::write(&tmp, text)?;
-                    storage::flush(&tmp)?;
-                    std::fs::rename(&tmp, file)
-                })
+                with_other_runs(file, &held, &ours).and_then(|text| write(file, text))
             };
             let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
             match written {
@@ -404,12 +534,200 @@ impl Palettes {
                 }
             }
         }
+        // Explicitly hold until after rename and failure reporting.
+        drop(kept);
     }
+}
+
+fn write_palette_file(file: &std::path::Path, text: String) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = file.with_extension("json.tmp");
+    storage::write(&tmp, text)?;
+    storage::flush(&tmp)?;
+    std::fs::rename(&tmp, file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn munsell_study_exports_exact_40_hue_palette_in_two_pages_without_replacing_default() {
+        use crate::munsell::{Reference, chips, lookup_notation, reference_indices};
+        let p = Palettes::in_memory();
+        let before = p.list();
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        let expected: Vec<u32> = reference_indices(anchor, Reference::Hue)
+            .into_iter()
+            .map(|id| {
+                let c = &chips()[id];
+                assert!(c.in_gamut);
+                c.rgb
+            })
+            .collect();
+        assert_eq!(expected.len(), 40);
+        let r = p.add_munsell_study(anchor, Reference::Hue).unwrap();
+        assert_eq!(r, MunsellPaletteReceipt { added: true, swatches: 40, excluded_out_of_gamut: 0, palettes_added: 2 });
+        let list = p.list();
+        assert_eq!(&list[..before.len()], &before);
+        assert_eq!(list.len(), before.len() + 2);
+        assert_eq!(p.default_palette(), 0);
+        assert_eq!(
+            list[before.len()..].iter().flat_map(|q| q.colors.iter().flatten().copied()).collect::<Vec<_>>(),
+            expected
+        );
+        // Same fixed V/C study, changed selected hue, remains one export.
+        let again = lookup_notation("5B 5/2").unwrap();
+        let r = p.add_munsell_study(again, Reference::Hue).unwrap();
+        assert!(!r.added);
+        assert_eq!(r.palettes_added, 0);
+        assert_eq!(p.list(), list);
+    }
+
+    #[test]
+    fn munsell_study_excludes_actual_out_of_gamut_and_keeps_real_persistent_order() {
+        use crate::munsell::{Reference, chips, lookup_notation, reference_indices};
+        let path = std::env::temp_dir().join(format!(
+            "procraft-munsell-study-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let p = Palettes::open(path.to_string_lossy().into_owned());
+        let anchor = lookup_notation("10RP 1/12").unwrap();
+        let ids = reference_indices(anchor, Reference::Chroma);
+        let expected = ids
+            .iter()
+            .filter_map(|&id| {
+                let c = &chips()[id];
+                c.in_gamut.then_some(c.rgb)
+            })
+            .collect::<Vec<_>>();
+        assert!(!expected.is_empty() && expected.len() < ids.len());
+        assert!(p.add_munsell_study(usize::MAX, Reference::Value).is_none());
+        let r = p.add_munsell_study(anchor, Reference::Chroma).unwrap();
+        assert_eq!(r.excluded_out_of_gamut, ids.len() - expected.len());
+        assert_eq!(r.swatches, expected.len());
+        assert!(r.added);
+        let kept = p.list();
+        assert_eq!(kept.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(p.default_palette(), 0);
+        drop(p);
+        let reopen = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopen.list(), kept);
+        assert_eq!(reopen.default_palette(), 0);
+        assert!(!reopen.add_munsell_study(anchor, Reference::Chroma).unwrap().added);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn palette_test_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "procraft-palette-{label}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ))
+    }
+
+    #[test]
+    fn native_perceptual_image_palette_real_owner_and_persistent_default() {
+        let path = palette_test_path("perceptual");
+        let p = Palettes::open(path.to_string_lossy().into_owned());
+        p.choose_default(1);
+        let before = p.list();
+        let mut pixels = Vec::new();
+        for b in 0..31 { pixels.extend(std::iter::repeat_n(0xFF_CC2000 | b, 10)); }
+        pixels.push(0xFF_0010EE);pixels.push(0x00_00FF00);
+        assert!(p.add_from_pixels_perceptual(&pixels));
+        let list = p.list();
+        assert_eq!(&list[..before.len()], &before);
+        assert_eq!(p.default_palette(), 1);
+        assert!(list.last().unwrap().colors.contains(&Some(0x0010EE)));
+        assert!(!list.last().unwrap().colors.contains(&Some(0x00FF00)));
+        assert!(!p.add_from_pixels_perceptual(&[0x00_123456, 0x80_FFFFFF]));
+        assert_eq!(p.list(), list);
+        // Old default remains independently available and intentionally
+        // keeps its own original frequency/truncation algorithm.
+        assert!(p.add_from_pixels(pixels));
+        assert!(!p.list().last().unwrap().colors.contains(&Some(0x0010EE)));
+        let final_list = p.list();drop(p);
+        let reopened = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopened.list(), final_list);assert_eq!(reopened.default_palette(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_palette_note_stale_edit_duplicate_move_and_reopen() {
+        let path = palette_test_path("note");
+        let p = Palettes::open(path.to_string_lossy().into_owned());
+        p.choose_default(1);
+        let draft = p.note_draft(1).unwrap();
+        let original_name = draft.name().to_owned();
+        let note = "Paint after dusk — 青\nKeep swatches separate.";
+        assert!(p.commit_note(&draft, note));
+        assert!(!p.commit_note(&draft, "stale overwrite"));
+        let current = p.note_draft(1).unwrap();
+        assert!(!p.commit_note(&current, &"x".repeat(Palettes::NOTE_CHARS_MAX+1)));
+        assert!(!p.commit_note(&current, "\u{0000}"));
+        p.duplicate(0);
+        assert_eq!(p.default_palette(), 2);
+        assert_eq!(p.note_draft(2).unwrap().note(), note);
+        p.move_palette(2, 0);
+        assert_eq!(p.default_palette(), 0);
+        assert_eq!(p.note_draft(0).unwrap().name(), original_name);
+        assert!(!p.commit_note(&current, "stale after move"));
+        p.duplicate(0);
+        assert_eq!(p.note_draft(1).unwrap().note(), note);
+        let copy = p.note_draft(1).unwrap();
+        assert!(p.commit_note(&copy, ""));
+        assert_eq!(p.note_draft(0).unwrap().note(), note);
+        assert_eq!(p.note_draft(1).unwrap().note(), "");
+        assert!(p.import_file(p.swatches_file(0).unwrap(), Some("artist.swatches".into())));
+        let index = p.list().len() as u32 - 1;
+        assert_eq!(p.note_draft(index).unwrap().note(), "");
+        let kept = p.list();drop(p);
+        let reopened = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopened.list(), kept);
+        assert_eq!(reopened.note_draft(0).unwrap().note(), note);
+        assert_eq!(reopened.note_draft(1).unwrap().note(), "");
+        assert_eq!(reopened.default_palette(), 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_palette_write_is_serialized_through_actual_atomic_rename() {
+        use std::sync::mpsc;
+        let path = palette_test_path("concurrent");
+        let p = Palettes::open(path.to_string_lossy().into_owned());
+        let (writing_tx, writing_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = p.clone();
+        let writer = std::thread::spawn(move || {
+            first.change_if_with(|list, _| {
+                list.push(Palette::new("first", [Some(0x11FF00)])); true
+            }, |file, text| {
+                writing_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                write_palette_file(file, text)
+            });
+        });
+        writing_rx.recv().unwrap();
+        // Exact internal discriminator, no timing/sleep assumption:
+        // ownership must still be held while first snapshot is being written.
+        assert!(matches!(p.kept.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        let second = p.clone();
+        let other = std::thread::spawn(move || {
+            second.change(|list, default| {
+                list.push(Palette::new("second", [Some(0x22CC00)]));
+                *default = list.len()-1;
+            });
+        });
+        release_tx.send(()).unwrap();writer.join().unwrap();other.join().unwrap();
+        assert!(p.take_failure().is_none());
+        let list=p.list();assert_eq!(list.len(),4);assert_eq!(p.default_palette(),3);
+        assert_eq!(list[2].name,"first");assert_eq!(list[3].name,"second");
+        let reopened=Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopened.list(),list);assert_eq!(reopened.default_palette(),3);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn palettes_that_cant_be_written_say_so_once() {

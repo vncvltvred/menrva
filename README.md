@@ -9,6 +9,9 @@
   Pressure-sensitive brushes, layers with blend modes, adjustments, selection and transform, animation and 3D painting, written from scratch.
 </p>
 
+## Fork deviations
+Fork pretty much features a [Munsell Colour system](https://en.wikipedia.org/wiki/Munsell_color_system) and small changes based on Colour Theory and Perception. May get PR'ed. Separated from main repo incase I would like to add more features; don't want CI to bother them!
+
 <p align="center">
   <a href="https://github.com/bearcraft-studios/procraft/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/bearcraft-studios/procraft"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>
@@ -184,6 +187,7 @@ The AppImage and the `.deb` look for their libraries where NixOS doesn't keep th
 * Make sure you have at least 6 GB of free disk space
 * enter `android` and run `./gradlew assembleFullRelease -Pprocraft.abis=arm64-v8a` (`assemblePocketRelease` for ProCraft Pocket), or open that folder in Android Studio and press Run.
 * the desktop app: `cargo run --release -p procraft-desktop` from the repository's root; its installer and packages with `packaging/windows/package.ps1` (WiX v5) and `packaging/linux/package.sh` (nfpm, appimagetool).
+  The desktop Colors panel also includes the [Munsell colour atlas](docs/munsell-colour-atlas.md), with all 40 hue leaves, a neutral axis and gamut-aware HEX inspection.
 * the iPad app, on a Mac with Xcode and XcodeGen: `ios/build-ipa.sh` makes the unsigned .ipa.
 
 Build time dependencies:

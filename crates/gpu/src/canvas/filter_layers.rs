@@ -70,7 +70,16 @@ impl FilterTable {
                 }
                 (channels, out)
             }
-            FilterTable::Gradient => (1, gradient_row(filter.table(key).unwrap_or_default())),
+            FilterTable::Gradient => {
+                let numbers=filter.table(key).unwrap_or_default();
+                let mode=tone::GradientInterpolation::from_table(filter.table(&format!("{key}.interpolation")));
+                if mode==tone::GradientInterpolation::Encoded{(1,gradient_row(numbers))}
+                else{
+                    let stops:Vec<_>=numbers.as_chunks::<4>().0.iter().map(|&[p,r,g,b]|(p,[r,g,b])).collect();
+                    let row=tone::gradient_table_with(&stops,mode).iter().flat_map(|&[r,g,b]|[r,g,b,255]).collect();
+                    (1,row)
+                }
+            },
         }
     }
 }
@@ -544,6 +553,25 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_interpolation_layer_rows_share_nonlegacy_and_preserve_legacy(){
+        let numbers=[0.,0.,0.,0.,1.,1.,1.,1.];
+        let mut filter=LayerFilter::new("fixture.gradient",[]);
+        assert!(filter.set_table("gradient",&numbers));
+        assert_eq!(FilterTable::Gradient.rows(&filter,"gradient"),(1,gradient_row(&numbers)));
+        for mode in [1,2,3]{
+            assert!(filter.set_table("gradient.interpolation",&[mode as f32]));
+            let (rows,bytes)=FilterTable::Gradient.rows(&filter,"gradient");
+            assert_eq!(rows,1);
+            let table=tone::gradient_table_with(&[(0.,[0.;3]),(1.,[1.;3])],tone::GradientInterpolation::from_code(mode));
+            let expected:Vec<_>=table.iter().flat_map(|&[r,g,b]|[r,g,b,255]).collect();
+            assert_eq!(bytes,expected);
+            assert_ne!(bytes,gradient_row(&numbers));
+        }
+        filter.tables.remove("gradient.interpolation");
+        assert_eq!(FilterTable::Gradient.rows(&filter,"gradient"),(1,gradient_row(&numbers)));
+    }
 
     #[test]
     fn a_gradient_s_stops_make_a_row_of_its_colours_and_curves_a_row_each() {

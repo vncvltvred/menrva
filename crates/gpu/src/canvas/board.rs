@@ -462,7 +462,12 @@ impl Canvas {
                 if target.format.is_srgb() { 1.0 } else { 0.0 },
                 if crisp.is_finite() { crisp } else { 1e9 },
             ],
-            size: [2.0 / size.0.max(1) as f32, 2.0 / size.1.max(1) as f32, if look.is_some() { 1.0 } else { 0.0 }, 0.0],
+            size: [
+                2.0 / size.0.max(1) as f32,
+                2.0 / size.1.max(1) as f32,
+                if look.is_some() { 1.0 } else { 0.0 },
+                target.study.uniform(),
+            ],
             c: [row(convert.map(|c| c[0]), 1.0), row(convert.map(|c| c[1]), 0.0), row(convert.map(|c| c[2]), 0.0)],
             l: look.unwrap_or_default(),
         };

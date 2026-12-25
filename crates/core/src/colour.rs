@@ -185,6 +185,82 @@ pub fn convert_color(rgb: u32, from: String, to: String) -> u32 {
     }
 }
 
+
+/// Read-only single-color diagnostic. All RGB integers are encoded bytes in
+/// the field's explicitly documented color space, never interchangeable HEX.
+#[derive(Clone,Debug,PartialEq)]
+pub struct ProfileProof {
+    pub source_profile:String,
+    pub source_encoding:String,
+    pub target_profile:String,
+    pub input_rgb:u32,
+    /// Target's actual encoded RGB sample after conversion; absent for CMYK.
+    pub converted_rgb:Option<u32>,
+    /// Actual native press pipeline's four device values (0..1), not a recipe.
+    pub inks:Option<[f64;4]>,
+    /// CMYK target's round-trip encoded original canvas RGB sample.
+    pub returned_rgb:Option<u32>,
+    /// Both common sRGB display references (may be clipped).
+    pub before_srgb:u32,
+    pub after_srgb:u32,
+    pub display_delta_e00:f64,
+    /// RGB-only sample if assigning target encoding without changing numbers.
+    pub assigned_srgb:Option<u32>,
+}
+fn proof_pack(rgb:&[f64])->Option<u32>{
+    if rgb.len()!=3||!rgb.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)){return None;}
+    Some(pack(rgb))
+}
+fn proof_convert(rgb:u32,from:&IccProfile,to:&IccProfile,from_builtin:Option<Profile>,to_builtin:Option<Profile>)->Option<u32>{
+    if let (Some(a),Some(b))=(from_builtin,to_builtin){return Some(a.convert_rgb(rgb,b));}
+    if from==to{return Some(rgb&0xFF_FFFF);}
+    proof_pack(&from.convert(&unpack(rgb),to))
+}
+fn proof_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileProof>{
+    let rgb=rgb&0xFF_FFFF;
+    let source_name=doc.profile_name();
+    let source=doc.rgb_profile();
+    let source_builtin=if doc.press().is_some(){Some(Profile::DisplayP3)}else if doc.icc.is_none(){Some(doc.profile)}else{None};
+    // Exact currently owned profile beats a newly imported same-name profile.
+    let (to,to_builtin,target_press)=if source_name==target{
+        (source.clone(),source_builtin,doc.press())
+    }else{
+        let (p,icc)=resolve(target)?;
+        match icc {
+            Some(i) if i.0.space==Space::Cmyk=>(procraft_engine::cms::builtin(Profile::DisplayP3),Some(Profile::DisplayP3),Some(i.0)),
+            Some(i) if i.0.space==Space::Rgb=>(i.0,None,None),
+            None=>(procraft_engine::cms::builtin(p),Some(p),None),
+            _=>return None,
+        }
+    };
+    let srgb=procraft_engine::cms::builtin(Profile::Srgb);
+    let common=|v:u32,profile:&IccProfile,builtin|proof_convert(v,profile,&srgb,builtin,Some(Profile::Srgb));
+    let before=common(rgb,&source,source_builtin)?;
+    let (converted,inks,returned,after,assigned)=if let Some(press)=target_press {
+        if !press.can_receive(){return None;}
+        // Exact existing proof_color chain: source RGB -> press -> source RGB.
+        // Report native values, not a separate white/ink recipe.
+        let device=source.convert(&unpack(rgb),&press);
+        let [c,m,y,k]=device.as_slice() else{return None;};
+        if !device.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)){return None;}
+        let returned=proof_pack(&press.convert(&device,&source))?;
+        (None,Some([*c,*m,*y,*k]),Some(returned),common(returned,&source,source_builtin)?,None)
+    }else{
+        if !to.can_receive(){return None;}
+        let converted=proof_convert(rgb,&source,&to,source_builtin,to_builtin)?;
+        (Some(converted),None,None,common(converted,&to,to_builtin)?,Some(common(rgb,&to,to_builtin)?))
+    };
+    Some(ProfileProof{source_profile:source_name,source_encoding:source_builtin.map_or_else(||source.name.clone(),|p|p.name().to_owned()),
+        target_profile:target.to_owned(),input_rgb:rgb,converted_rgb:converted,inks,returned_rgb:returned,before_srgb:before,after_srgb:after,
+        display_delta_e00:crate::munsell::display_difference(before,after),assigned_srgb:assigned})
+}
+impl CanvasSession {
+    /// Does not change the canvas, brush, history or pending profile choice.
+    pub fn profile_proof(&self,rgb:u32,target:&str)->Option<ProfileProof>{
+        proof_sample(&self.shared.lock().doc,rgb,target)
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// Whether the canvas prints to a CMYK profile.
@@ -227,6 +303,39 @@ impl CanvasSession {
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_proof_distinguishes_assignment_conversion_and_press_without_mutation(){
+        let session=CanvasSession::new(8,8);
+        assert!(session.set_new_profile(Profile::Srgb.name().to_owned()));
+        session.set_color(1.0,0.0,0.0);
+        let before_profile=session.profile();
+        let before_color=session.color();
+        let report=session.profile_proof(0xFF0000,Profile::DisplayP3.name()).unwrap();
+        assert_eq!(report.source_profile,before_profile);
+        assert_eq!(report.source_encoding,Profile::Srgb.name());
+        assert_eq!(report.converted_rgb,Some(Profile::Srgb.convert_rgb(0xFF0000,Profile::DisplayP3)));
+        assert_eq!(report.assigned_srgb,Some(Profile::DisplayP3.convert_rgb(0xFF0000,Profile::Srgb)));
+        // A less extreme color demonstrates assignment and conversion differ in common display.
+        let color=0xB54A25;
+        let distinct=session.profile_proof(color,Profile::DisplayP3.name()).unwrap();
+        assert_ne!(distinct.assigned_srgb,Some(distinct.after_srgb));
+        assert_eq!(distinct.before_srgb,color);
+        assert!(distinct.display_delta_e00.is_finite());
+        let identity=session.profile_proof(color,Profile::Srgb.name()).unwrap();
+        assert_eq!(identity.converted_rgb,Some(color));assert_eq!(identity.display_delta_e00,0.0);
+        assert!(session.profile_proof(color,"no actual profile").is_none());
+        let press=session.profile_proof(color,procraft_engine::cmyk::NAME).unwrap();
+        assert!(press.converted_rgb.is_none()&&press.assigned_srgb.is_none());
+        assert!(press.inks.unwrap().iter().all(|v|(0.0..=1.0).contains(v)));
+        assert!(press.returned_rgb.is_some());
+        assert_eq!(session.profile(),before_profile);assert_eq!(session.color(),before_color);
+        // Actual CMYK canvas uses the same native press proof_color route.
+        assert!(session.set_new_profile(procraft_engine::cmyk::NAME.to_owned()));
+        let current=session.profile_proof(0x00FF00,procraft_engine::cmyk::NAME).unwrap();
+        assert_eq!(current.source_encoding,Profile::DisplayP3.name());
+        assert_eq!(current.returned_rgb,Some(session.proof_color(0x00FF00)));
+        assert_eq!(current.display_delta_e00,crate::munsell::display_difference(current.before_srgb,current.after_srgb));
+    }
     #[test]
     fn our_cmyk_profile_is_offered_and_resolves() {
         assert_eq!(cmyk_profiles().first().map(String::as_str), Some(procraft_engine::cmyk::NAME));

@@ -393,7 +393,7 @@ pub(crate) fn project(shared: Arc<Shared>, window: Window) {
             if st.projection_stop {
                 break;
             }
-            (st.projection_size, st.frames, st.wide_colour())
+            (st.projection_size, st.frames, st.projected_wide_colour())
         };
         if wanted != size || config.is_none() || wants_wide != wide {
             size = wanted;

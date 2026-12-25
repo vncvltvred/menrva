@@ -484,6 +484,7 @@ fn a_growing_fill_composited_in_its_parts_shows_as_in_the_rectangle_about_them()
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
+                    study: procraft_gpu::ViewStudy::Off,
                     traced: false,
                 };
                 canvas.render(&gpu, &mut doc, Some(target));
