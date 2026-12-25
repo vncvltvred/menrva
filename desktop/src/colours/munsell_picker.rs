@@ -3,6 +3,7 @@
 //! science, canonical notation, gamut status and perceptual nearest match.
 use std::sync::OnceLock;
 
+mod solid;
 mod study;
 
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
@@ -128,6 +129,7 @@ pub(crate) struct MunsellPicker {
     candidate: Option<usize>,
     reveal: bool,
     study: study::StudyState,
+    solid: solid::SolidState,
     #[cfg(test)]
     visible: Vec<(usize, Rect)>,
     #[cfg(test)]
@@ -155,6 +157,9 @@ impl MunsellPicker {
         }
         self.reveal = true;
         self.study.candidate_changed(self.candidate);
+        if self.solid.open {
+            self.solid.location(self.candidate);
+        }
     }
 
     fn page(&mut self, hue: Option<u8>) {
@@ -260,6 +265,9 @@ impl MunsellPicker {
         if self.study.open {
             return self.show_study(ui, rect, rgb, palettes);
         }
+        if self.solid.open {
+            return self.show_solid(ui, rect);
+        }
         let base = ui.scope_id().with("munsell atlas");
         let grid_id = base.with("chip");
         let apply = self.keyboard(ui, grid_id);
@@ -303,6 +311,13 @@ impl MunsellPicker {
         ui.painter().rect_stroke(swatch, 4, Stroke::new(1.0, argb(PANEL_TITLE)), StrokeKind::Inside);
         let ink = argb(PANEL_TITLE);
         let study_button = Rect::from_min_size(pos2(rect.right() - 56.0, rect.top() + 54.0), vec2(56.0, 27.0));
+        if control(ui, solid::entry_rect(rect), base.with("solid"), tr("Solid"), false, true)
+            .on_hover_text(tr("Explore the actual Munsell color tree, horizontal slices and opposing hue sections."))
+            .clicked()
+        {
+            self.open_solid();
+            ui.ctx().request_repaint();
+        }
         if control(ui, study_button, base.with("study"), tr("Study"), false, self.candidate.is_some()).clicked() {
             self.open_study();
         }
@@ -315,7 +330,7 @@ impl MunsellPicker {
             12.0,
             Weight::Medium,
             ink,
-            rect.width() - 94.0,
+            (rect.width() - 146.0).max(1.0),
         );
         let closest = self.closest.and_then(|(i, d)| chips().get(i).map(|chip| (chip, d))).map_or_else(
             || tr("No atlas match").to_owned(),
@@ -329,8 +344,12 @@ impl MunsellPicker {
             11.0,
             Weight::Regular,
             ink,
-            rect.width() - 94.0,
+            (rect.width() - 146.0).max(1.0),
         );
+        let current_details =
+            Rect::from_min_size(pos2(rect.left() + 34., rect.top() + 54.), vec2((rect.width() - 146.).max(1.), 27.));
+        ui.interact(current_details, base.with("solid current detail"), Sense::hover())
+            .on_hover_text(format!("{current}\n{closest}"));
         text(
             ui.painter(),
             pos2(rect.left() + 2.0, rect.top() + 88.0),
