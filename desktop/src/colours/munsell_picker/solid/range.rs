@@ -2,6 +2,7 @@
 //! working-color key. Inspired by Munsell's single-attribute studies and
 //! Long/Luke's color-control discussion, not copied charts or prescriptions
 //! of harmony. Constraints guide selection; they never lock the brush.
+mod substitute;
 use super::{Action, FOOTER, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
@@ -22,6 +23,7 @@ enum Pane {
     Map,
     Key,
     Pins,
+    Match,
 }
 pub(super) struct RangeState {
     pane: Pane,
@@ -34,6 +36,7 @@ pub(super) struct RangeState {
     pins: Vec<usize>,
     cursor: Option<usize>,
     status: Option<String>,
+    substitute: substitute::SubstituteState,
     #[cfg(test)]
     chart: Rect,
     #[cfg(test)]
@@ -58,6 +61,7 @@ impl Default for RangeState {
             pins: Vec::new(),
             cursor: None,
             status: None,
+            substitute: Default::default(),
             #[cfg(test)]
             chart: Rect::NOTHING,
             #[cfg(test)]
@@ -88,7 +92,7 @@ impl RangeState {
         candidate: Option<usize>,
         palettes: &Palettes,
     ) -> Action {
-        let row = rect.width() / 5.;
+        let row = rect.width() / 6.;
         let button = |i: usize| {
             Rect::from_min_size(pos2(rect.left() + i as f32 * row, rect.top() + 27.), vec2((row - 1.).max(1.), 25.))
         };
@@ -102,20 +106,15 @@ impl RangeState {
                 }
                 Filter::Outside => tr("Actual key-qualified outside-sRGB sample count."),
             };
-            if control(
-                ui,
-                button(i),
-                base.with(("range metric", i)),
-                label,
-                self.pane == Pane::Map && self.filter == filter,
-                true,
-            )
-            .on_hover_text(hint)
-            .clicked()
+            if control(ui, button(5), base.with("match source"), tr("Match"), self.pane == Pane::Match, true)
+                .on_hover_text(tr(
+                    "Find distinct displayable alternatives inside your current key with exact H/V/C locks.",
+                ))
+                .clicked()
             {
-                self.filter = filter;
-                self.pane = Pane::Map;
+                self.pane = Pane::Match;
                 self.status = None;
+                self.substitute.begin(candidate);
             }
         }
         if control(ui, button(3), base.with("key edit"), tr("Key"), self.pane == Pane::Key, true).clicked() {
@@ -149,6 +148,7 @@ impl RangeState {
                 Action::None
             }
             Pane::Pins => self.pins_page(ui, body, base, candidate, palettes),
+            Pane::Match => self.substitute.show(ui, body, base.with("source substitution"), candidate, self.accepted),
         }
     }
     fn map(&mut self, ui: &mut Ui, body: Rect, base: Id, candidate: Option<usize>) -> Action {
@@ -796,7 +796,7 @@ mod tests {
                 assert_eq!(run(p, vec![]), None);
             };
         let top = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 12.5);
-        let lower = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 5., rect.top() + 39.5);
+        let lower = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 39.5);
         for _ in 0..3 {
             assert_eq!(run(&mut picker, vec![]), None);
         }

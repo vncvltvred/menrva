@@ -16,6 +16,7 @@ use crate::colours::{MODEL_BUTTON, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 
+mod estimate;
 mod lab;
 mod measurement;
 mod path;
@@ -121,6 +122,7 @@ pub(super) struct StudyState {
     path: path::PathState,
     shadow: shadow::ShadowState,
     measurement: measurement::MeasurementState,
+    estimate: estimate::EstimateState,
     #[cfg(test)]
     save_rect: Option<Rect>,
     #[cfg(test)]
@@ -347,7 +349,19 @@ impl MunsellPicker {
                             StudyView::Appearance => self.appearance_lab(ui, width, base, index, rgb),
                             StudyView::Path => self.study.path.show(ui, index, palettes),
                             StudyView::Shadow => self.study.shadow.show(ui, index),
-                            StudyView::Measurement => self.study.measurement.show(ui, index),
+                            StudyView::Measurement => {
+                                // Separate tool within the existing measurements subsection:
+                                // no fourth header row or loss of compact scrollable body.
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut self.study.estimate.open, false, "Measurements");
+                                    ui.selectable_value(&mut self.study.estimate.open, true, "Local estimate");
+                                });
+                                if self.study.estimate.open {
+                                    self.study.estimate.show(ui, index);
+                                } else {
+                                    self.study.measurement.show(ui, index);
+                                }
+                            }
                             _ => self.compare(ui, width, base, index, rgb),
                         }
                     }
@@ -682,6 +696,23 @@ mod tests {
         }
         assert!(p.study.view == StudyView::Measurement);
         assert!(drawn.iter().any(|s| heading(&s.shape)));
+        fn find(s: &egui::Shape, words: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(children) => children.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        let at = drawn.iter().find_map(|s| find(&s.shape, "Local estimate")).expect("visible separate tool");
+        frame(&mut p, pointer(at, true));
+        frame(&mut p, pointer(at, false));
+        let drawn = frame(&mut p, vec![]);
+        assert!(p.study.estimate.open);
+        assert!(drawn.iter().any(|s| find(&s.shape, "Local HVC ↔ xyY estimate").is_some()));
+        assert_eq!(p.candidate, candidate);
+        assert_eq!(p.current, Some(current));
+        assert_eq!(palettes.list(), prior);
+        assert_eq!(palettes.default_palette(), default);
         assert_eq!(p.candidate, candidate);
         assert_eq!(p.current, Some(current));
         assert_eq!(palettes.list(), prior);

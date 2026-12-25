@@ -4,11 +4,14 @@
 //! A display HEX is an approximate sRGB rendering of a surface-color target.
 //! Out-of-gamut entries preserve their notation and carry an explicit flag.
 use std::sync::OnceLock;
+pub mod estimate;
 pub mod measurement;
 pub mod path;
 pub mod range;
 pub mod shadow;
 pub mod solid;
+pub mod spectral;
+pub mod substitute;
 
 pub const HUE_LABELS: [&str; 40] = [
     "2.5R", "5R", "7.5R", "10R", "2.5YR", "5YR", "7.5YR", "10YR", "2.5Y", "5Y", "7.5Y", "10Y", "2.5GY", "5GY", "7.5GY",

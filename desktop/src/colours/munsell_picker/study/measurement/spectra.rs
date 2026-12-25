@@ -1,0 +1,340 @@
+//! Local Spectral Pair study inside Measurements; no document/brush,
+//! palette, external fetch, or inferred spectrum. Each successful explicit
+//! import replaces only that admitted typed slot. Failure leaves the old
+//! source and report attached to their exact prior receipts.
+
+use std::path::PathBuf;
+use egui::{Color32,ComboBox,Pos2,Rect,Sense,Stroke,TextEdit,Ui,pos2,vec2};
+#[cfg(test)] use egui::RawInput;
+use procraft_core::munsell::{
+    measurement::{Backing,Geometry,Method,Origin,Uv},
+    spectral::{Error,Illuminant,Observer,Official,PairResult,Reflectance,N,compare_pair,read_file},
+};
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum Slot {
+    #[default] A,B,ReferenceLight,AlternateLight,ReferenceObserver,AlternateObserver,
+}
+impl Slot{
+    const ALL:[Self;6]=[Self::A,Self::B,Self::ReferenceLight,Self::AlternateLight,Self::ReferenceObserver,Self::AlternateObserver];
+    fn index(self)->usize{match self{Self::A=>0,Self::B=>1,Self::ReferenceLight=>2,Self::AlternateLight=>3,Self::ReferenceObserver=>4,Self::AlternateObserver=>5}}
+    fn label(self)->&'static str{match self{
+        Self::A=>"A reflectance",Self::B=>"B reflectance",Self::ReferenceLight=>"Reference SPD",Self::AlternateLight=>"Alternate SPD",
+        Self::ReferenceObserver=>"Reference observer",Self::AlternateObserver=>"Alternate observer",
+    }}
+    fn reflectance(self)->bool{matches!(self,Self::A|Self::B)}
+    fn help(self)->&'static str{match self{
+        Self::A|Self::B=>"Header: wavelength_nm,reflectance_fraction OR wavelength_nm,reflectance_percent",
+        Self::ReferenceLight|Self::AlternateLight=>"Header: wavelength_nm,relative_spd (nonnegative relative power)",
+        Self::ReferenceObserver|Self::AlternateObserver=>"Header: wavelength_nm,x_bar,y_bar,z_bar (nonnegative matching functions; not a CIE observer by name alone)",
+    }}
+}
+struct Draft{
+    path:String,selected_path:Option<PathBuf>,name:String,
+    geometry:Geometry,backing:Backing,uv:Uv,setup:String,
+    confirmed:bool,origin:Origin,
+}
+impl Default for Draft{
+    fn default()->Self{Self{
+        path:String::new(),selected_path:None,name:String::new(),
+        geometry:Geometry::Unknown,backing:Backing::Unknown,uv:Uv::Unknown,setup:String::new(),
+        confirmed:false,origin:Origin::Declared,
+    }}
+}
+impl Draft{
+    fn path(&self)->PathBuf{self.selected_path.clone().unwrap_or_else(||PathBuf::from(&self.path))}
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct Results{
+    reference:Result<PairResult,Error>,
+    light:Option<Result<PairResult,Error>>,
+    observer:Option<Result<PairResult,Error>>,
+}
+#[derive(Default)]
+pub(super) struct SpectralState{
+    active:Slot,drafts:[Draft;6],samples:[Option<Reflectance>;2],
+    lights:[Option<Illuminant>;2],observers:[Option<Observer>;2],
+    notice:[Option<String>;6],report:Option<Results>,
+    #[cfg(test)] hits:Hits,
+}
+#[cfg(test)]
+#[derive(Default)]
+struct Hits{slots:[Option<Rect>;6],import:Option<Rect>,calculate:Option<Rect>,clear:Option<Rect>}
+
+fn field(ui:&mut Ui,label:&str,text:&mut String,bound:usize)->egui::Response{
+    ui.label(label);
+    ui.add(TextEdit::singleline(text).char_limit(bound).desired_width((ui.available_width()-4.0).max(65.0)))
+}
+fn select<T:Copy+PartialEq>(ui:&mut Ui,id:&str,value:&mut T,all:&[T],label:impl Fn(T)->&'static str){
+    ComboBox::from_id_salt(id).width((ui.available_width()-4.0).max(65.0)).selected_text(label(*value)).show_ui(ui,|ui|{
+        for &t in all{ui.selectable_value(value,t,label(t));}
+    });
+}
+
+impl SpectralState{
+    fn import(&mut self,slot:Slot)->Result<(),String>{
+        let i=slot.index();let d=&self.drafts[i];
+        let bytes=read_file(&d.path()).map_err(|e|e.message().to_owned())?;
+        let err=|e:Error|e.message().to_owned();
+        // Construct the entire newly admitted typed value before assigning.
+        match slot{
+            Slot::A|Slot::B=>{
+                let method=Method::new(d.geometry,d.backing,d.uv,&d.setup).map_err(|e|e.message().to_owned())?;
+                let value=Reflectance::from_csv(&d.name,&bytes,method,d.origin,d.confirmed).map_err(err)?;
+                self.samples[i]=Some(value);
+            }
+            Slot::ReferenceLight|Slot::AlternateLight=>{
+                let value=Illuminant::from_csv(&d.name,&bytes).map_err(err)?;
+                self.lights[i-2]=Some(value);
+            }
+            Slot::ReferenceObserver|Slot::AlternateObserver=>{
+                let value=Observer::from_csv(&d.name,&bytes).map_err(err)?;
+                self.observers[i-4]=Some(value);
+            }
+        }
+        self.report=None;
+        Ok(())
+    }
+    fn clear(&mut self,slot:Slot){
+        let i=slot.index();
+        match slot{
+            Slot::A|Slot::B=>self.samples[i]=None,
+            Slot::ReferenceLight|Slot::AlternateLight=>self.lights[i-2]=None,
+            Slot::ReferenceObserver|Slot::AlternateObserver=>self.observers[i-4]=None,
+        }
+        self.notice[i]=None;self.drafts[i]=Draft::default();self.report=None;
+    }
+    fn source(&self,slot:Slot)->Option<String>{
+        let i=slot.index();
+        match slot{
+            Slot::A|Slot::B=>Some(self.samples[i].as_ref()?.description()),
+            Slot::ReferenceLight|Slot::AlternateLight=>Some(self.lights[i-2].as_ref()?.receipt().description()),
+            Slot::ReferenceObserver|Slot::AlternateObserver=>Some(self.observers[i-4].as_ref()?.receipt().description()),
+        }
+    }
+    fn present(&self,slot:Slot)->bool{
+        let i=slot.index();
+        match slot{
+            Slot::A|Slot::B=>self.samples[i].is_some(),
+            Slot::ReferenceLight|Slot::AlternateLight=>self.lights[i-2].is_some(),
+            Slot::ReferenceObserver|Slot::AlternateObserver=>self.observers[i-4].is_some(),
+        }
+    }
+    fn calculate(&self)->Option<Results>{
+        let (a,b,l,o)=(self.samples[0].as_ref()?,self.samples[1].as_ref()?,self.lights[0].as_ref()?,self.observers[0].as_ref()?);
+        Some(Results{
+            reference:compare_pair(a,b,l,o),
+            light:self.lights[1].as_ref().map(|alt|compare_pair(a,b,alt,o)),
+            observer:self.observers[1].as_ref().map(|alt|compare_pair(a,b,l,alt)),
+        })
+    }
+    pub(super) fn show(&mut self,ui:&mut Ui){
+        #[cfg(test)]{self.hits=Hits::default();}
+        ui.strong("Spectral Pair Lab");
+        ui.label("User-supplied local numerical spectra only. Compare a passive surface pair beneath the same reference illuminant/functions, then change one spectral condition at a time. No built-in physical samples, no RGB-to-spectrum or pigment mixing, no current atlas relighting.");
+        ui.label("Strict common 380–780 nm grid, every 5 nm (81 rows, one header). No gaps or resampling. Official CIE original table imports require exact separately published SHA256 and full source grid; generic matching functions remain user-declared even when named CIE.");
+        ui.collapsing("Optional original CIE sources (local import only)",|ui|{
+            ui.label("Official datasets are separately licensed CC BY-SA 4.0. These DOI links open source pages only on your explicit click; the app does not fetch tables or embed their data. Import the original file if its exact version matches the documented metadata digest.");
+            for o in Official::ALL{ui.hyperlink_to(o.label(),format!("https://doi.org/{}",o.doi()));}
+        });
+        ui.horizontal_wrapped(|ui|{
+            for slot in Slot::ALL{
+                let text=format!("{} {}",if self.present(slot){"✓"}else{"○"},slot.label());
+                let r=ui.selectable_value(&mut self.active,slot,text);
+                #[cfg(test)]{self.hits.slots[slot.index()]=Some(r.rect);}
+            }
+        });
+        let slot=self.active;let i=slot.index();
+        ui.push_id(("spectral import",i),|ui|{
+            ui.strong(slot.label());ui.label(slot.help());
+            let d=&mut self.drafts[i];
+            if ui.button("Choose local CSV").clicked(){
+                if let Some((path,name))=crate::files::pick_path("Import local spectral CSV"){
+                    d.path=path.to_string_lossy().into_owned();d.selected_path=Some(path);
+                    if d.name.trim().is_empty(){d.name=name.chars().take(64).collect();}
+                }
+            }
+            if field(ui,"File path (local only)",&mut d.path,4096).changed(){d.selected_path=None;}
+            field(ui,"Source label",&mut d.name,64);
+            if slot.reflectance(){
+                ui.label("Declare reflectance source");
+                ui.horizontal_wrapped(|ui|{
+                    ui.selectable_value(&mut d.origin,Origin::Declared,"Declared measured values");
+                    ui.selectable_value(&mut d.origin,Origin::Synthetic,"Authored synthetic exercise");
+                });
+                ui.label("Reported geometry");select(ui,"geometry",&mut d.geometry,&Geometry::ALL,Geometry::label);
+                ui.label("Backing");select(ui,"backing",&mut d.backing,&Backing::ALL,Backing::label);
+                ui.label("UV");select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
+                field(ui,"Same specific instrument/setup, reference, aperture and finish ID",&mut d.setup,96);
+                ui.checkbox(&mut d.confirmed,"Confirm bounded opaque passive nonfluorescent, non-emissive reflectance");
+            }
+            ui.label("Editing the draft does not replace an admitted table. Import explicitly; a failed replacement preserves the old receipt.");
+            let import=ui.button("Import / replace admitted CSV");
+            #[cfg(test)]{self.hits.import=Some(import.rect);}
+            if import.clicked(){
+                let notice=match self.import(slot){
+                    Ok(())=>"Admitted replacement. Calculate the new pair explicitly.".into(),
+                    Err(e)=>e,
+                };
+                self.notice[i]=Some(notice);
+            }
+            let clear=ui.button("Clear this source");
+            #[cfg(test)]{self.hits.clear=Some(clear.rect);}
+            if clear.clicked(){self.clear(slot);}
+            if let Some(n)=&self.notice[i]{ui.label(n);}
+        });
+        ui.separator();
+        ui.strong("Current admitted source (not the draft)");
+        if let Some(r)=self.source(slot){ui.label(r);}else{ui.label("No admitted source in this slot.");}
+        self.plots(ui);
+        ui.separator();
+        ui.strong("Compare admitted spectral pair");
+        ui.label("Reference calculation requires A, B, reference SPD and reference observer. Optional alternate SPD and observer are computed separately, changing only one factor. Normalizing the perfect diffuser to second channel 100 is sampled numerical colorimetry, not instrument calibration; generic functions cannot yield standardized CIE Lab/ΔE.");
+        let ready=self.present(Slot::A)&&self.present(Slot::B)&&self.present(Slot::ReferenceLight)&&self.present(Slot::ReferenceObserver);
+        let r=ui.add_enabled(ready,egui::Button::new("Calculate admitted pair"));
+        #[cfg(test)]{self.hits.calculate=Some(r.rect);}
+        if r.clicked(){self.report=self.calculate();}
+        if let Some(report)=self.report{
+            ui.label("Only the unchanged admitted sources below enter this report.");
+            let result=|ui:&mut Ui,title:&str,p:Result<PairResult,Error>|{
+                ui.strong(title);
+                match p{Ok(v)=>{ui.label(v.description());},Err(e)=>{ui.label(e.message());}}
+            };
+            result(ui,"Reference SPD and observer",report.reference);
+            match report.light{
+                Some(v)=>result(ui,"Alternate SPD, same reference observer",v),
+                None=>{ui.label("No alternate SPD admitted.");}
+            }
+            match report.observer{
+                Some(v)=>result(ui,"Alternate observer, same reference SPD",v),
+                None=>{ui.label("No alternate observer admitted.");}
+            }
+            ui.label("Different functions or illuminants can yield different relative-white responses. Residual match and alternate mismatch are numeric, not a certification of exact metamerism, commercial tolerance, actual vision, or official metamerism index.");
+            if ui.button("Copy spectral calculation receipt").clicked(){
+                let mut s=String::from("Spectral pair — equal 5 nm sampled sum, no extrapolation, no calibration or color commit\n");
+                for slot in Slot::ALL{
+                    if let Some(r)=self.source(slot){s.push_str(&format!("\n{}\n{}\n",slot.label(),r));}
+                }
+                let text=|r:Result<PairResult,Error>|match r{Ok(v)=>v.description(),Err(e)=>e.message().to_owned()};
+                s.push_str(&format!("\nReference: {}\n",text(report.reference)));
+                if let Some(r)=report.light{s.push_str(&format!("\nAlternate SPD only: {}\n",text(r)));}
+                if let Some(r)=report.observer{s.push_str(&format!("\nAlternate observer only: {}\n",text(r)));}
+                ui.ctx().copy_text(s);
+            }
+        }
+    }
+    fn plots(&self,ui:&mut Ui){
+        if self.samples.iter().any(Option::is_some){
+            ui.label("Reflectance fractions: A amber, B cyan; horizontal 380 → 780 nm, vertical 0 → 1.");
+            let rect=plot_rect(ui);
+            for (i,s) in self.samples.iter().enumerate(){
+                if let Some(s)=s{plot(ui,rect,s.values(),1.0,colors(i));}
+            }
+        }
+        if self.lights.iter().any(Option::is_some){
+            ui.label("SPD shape diagrams only: reference amber, alternate cyan; each displayed with its own maximum as 1 (actual import units retained).");
+            let rect=plot_rect(ui);
+            for (i,s) in self.lights.iter().enumerate(){
+                if let Some(s)=s{plot(ui,rect,s.values(),s.values().iter().copied().fold(0.0_f64,f64::max),colors(i));}
+            }
+        }
+        for (i,o) in self.observers.iter().enumerate(){
+            let Some(o)=o else{continue};
+            ui.label(if i==0{"Reference matching functions: x red, y green, z blue; common display scale."}else{"Alternate matching functions: x red, y green, z blue; common display scale."});
+            let rect=plot_rect(ui);
+            let max=o.values().iter().flatten().copied().fold(0.0_f64,f64::max);
+            for (j,c) in [Color32::from_rgb(252,115,104),Color32::from_rgb(121,231,141),Color32::from_rgb(116,161,255)].into_iter().enumerate(){
+                let vals=std::array::from_fn(|i|o.values()[i][j]);
+                plot(ui,rect,&vals,max,c);
+            }
+        }
+    }
+}
+fn colors(i:usize)->Color32{if i==0{Color32::from_rgb(255,200,92)}else{Color32::from_rgb(93,220,243)}}
+fn plot_rect(ui:&mut Ui)->Rect{
+    let (r,_)=ui.allocate_exact_size(vec2(ui.available_width().max(80.0),54.0),Sense::hover());
+    ui.painter().rect_filled(r,3,Color32::from_rgb(32,37,42));
+    r.shrink(5.0)
+}
+fn plot(ui:&mut Ui,r:Rect,values:&[f64;N],max:f64,c:Color32){
+    if !max.is_finite()||max<=0.0{return}
+    let points:Vec<Pos2>=values.iter().enumerate().map(|(i,v)|{
+        pos2(r.left()+r.width()*i as f32/(N-1)as f32,r.bottom()-r.height()*(v/max).clamp(0.0,1.0)as f32)
+    }).collect();
+    ui.painter().add(egui::Shape::line(points,Stroke::new(1.5,c)));
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use procraft_core::munsell::spectral::wavelengths;
+    use egui::{Context,Event,Modifiers,PointerButton};
+    fn pointer(p:Pos2,pressed:bool)->Vec<Event>{vec![
+        Event::PointerMoved(p),Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}
+    ]}
+    fn csv_scalar(h:&str,v:[f64;N])->String{
+        let mut t=format!("{h}\n");
+        for (nm,x) in wavelengths().into_iter().zip(v){t.push_str(&format!("{nm},{x}\n"));}t
+    }
+    fn csv_obs(v:[[f64;3];N])->String{
+        let mut t="wavelength_nm,x_bar,y_bar,z_bar\n".to_string();
+        for (nm,[x,y,z]) in wavelengths().into_iter().zip(v){t.push_str(&format!("{nm},{x},{y},{z}\n"))}t
+    }
+    #[test]
+    fn munsell_native_spectral_pair_actual_files_failed_replace_and_independent_conditions(){
+        let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("procraft-spectral-native-{}-{tick}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut b=[0.5;N];b[..4].copy_from_slice(&[0.75,0.75,0.75,0.25]);
+        let mut l2=[1.0;N];l2[3]=2.0;
+        let mut f=[[0.0;3];N];f[0]=[1.0,0.0,0.0];f[1]=[0.0,1.0,0.0];f[2]=[0.0,0.0,1.0];f[3]=[1.0;3];
+        let mut f2=f;f2[3][0]=2.0;
+        let files=[
+            csv_scalar("wavelength_nm,reflectance_fraction",[0.5;N]),
+            csv_scalar("wavelength_nm,reflectance_fraction",b),
+            csv_scalar("wavelength_nm,relative_spd",[1.0;N]),
+            csv_scalar("wavelength_nm,relative_spd",l2),csv_obs(f),csv_obs(f2)
+        ];
+        let ctx=Context::default();let mut s=SpectralState::default();
+        let frame=|s:&mut SpectralState,events:Vec<Event>|{
+            let mut o=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(540.0,1900.0))),events,..Default::default()},|ui|s.show(ui));o.textures_delta.clear();
+        };
+        let click=|s:&mut SpectralState,p:Pos2|{frame(s,pointer(p,true));frame(s,pointer(p,false));frame(s,vec![]);};
+        frame(&mut s,vec![]);frame(&mut s,vec![]);
+        assert!(s.calculate().is_none()&&s.samples.iter().all(Option::is_none));
+        for (i,slot) in Slot::ALL.into_iter().enumerate(){
+            let path=dir.join(format!("source{i}.csv"));std::fs::write(&path,&files[i]).unwrap();
+            let p=s.hits.slots[i].unwrap().center();click(&mut s,p);assert_eq!(s.active,slot);
+            // Fixture is original synthetic numerical data, not purported physical or CIE data.
+            s.drafts[i]=Draft{path:path.to_string_lossy().into_owned(),name:format!("Synthetic source {i}"),
+                geometry:Geometry::FortyFive0,backing:Backing::Opaque,uv:Uv::Controlled,
+                setup:"Numerical test protocol".into(),confirmed:true,origin:Origin::Synthetic,..Default::default()};
+            frame(&mut s,vec![]);
+            let p=s.hits.import.unwrap().center();click(&mut s,p);
+            assert!(s.present(slot),"{}: {:?}",slot.label(),s.notice[i]);
+            assert!(s.source(slot).unwrap().contains("SHA256"));
+        }
+        let p=s.hits.calculate.unwrap().center();click(&mut s,p);
+        let before=s.report.unwrap();let r=before.reference.unwrap();assert_eq!(r.response_l2,0.0);assert!(r.cie.is_none());
+        let r2=before.light.unwrap().unwrap();assert!((r2.b[0]-125.0/3.0).abs()<1e-12);
+        let r3=before.observer.unwrap().unwrap();assert_eq!(r3.delta,[-12.5,0.0,0.0]);
+        let p=s.hits.slots[3].unwrap().center();click(&mut s,p);
+        let held=s.lights[1].clone();
+        let invalid=dir.join("invalid.csv");std::fs::write(&invalid,"wavelength_nm,relative_spd\n380,NaN\n").unwrap();
+        s.drafts[3].path=invalid.to_string_lossy().into_owned();
+        frame(&mut s,vec![]);
+        let p=s.hits.import.unwrap().center();click(&mut s,p);
+        assert_eq!(s.lights[1],held);
+        assert_eq!(s.report,Some(before));
+        // The actual valid replacement invalidates the previous report,
+        // and only the alternate SPD changes.
+        let valid=dir.join("valid-replace.csv");std::fs::write(&valid,&files[2]).unwrap();
+        s.drafts[3].path=valid.to_string_lossy().into_owned();frame(&mut s,vec![]);
+        let p=s.hits.import.unwrap().center();click(&mut s,p);
+        assert!(s.report.is_none()&&s.samples.iter().all(Option::is_some)&&s.observers.iter().all(Option::is_some));
+        let p=s.hits.calculate.unwrap().center();click(&mut s,p);
+        assert_eq!(s.report.unwrap().light.unwrap().unwrap().response_l2,0.0);
+        let p=s.hits.clear.unwrap().center();click(&mut s,p);
+        assert!(s.lights[1].is_none()&&s.report.is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
+}

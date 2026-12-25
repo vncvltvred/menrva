@@ -1,7 +1,7 @@
 //! Native, local, read-only measurement study. User-declared numerical
 //! values are not captured from the canvas or a camera. No color commit,
 //! palette, profile, adaptation, pigment or sensor owner is modified.
-
+mod spectra;
 use crate::colours::{of_hex, srgb};
 use egui::{ComboBox, Sense, TextEdit, Ui, vec2};
 use procraft_core::munsell::{
@@ -131,6 +131,8 @@ pub(super) struct MeasurementState {
     slots: [Slot; 2],
     active: usize,
     report: Option<AtlasReport>,
+    spectral_open: bool,
+    spectra: spectra::SpectralState,
     #[cfg(test)]
     hits: Hits,
 }
@@ -140,6 +142,8 @@ struct Hits {
     demo: Option<egui::Rect>,
     atlas: Option<egui::Rect>,
     first_value: Option<egui::Rect>,
+    spectral_entry: Option<egui::Rect>,
+    spectral_back: Option<egui::Rect>,
     record: Option<egui::Rect>,
     b: Option<egui::Rect>,
     declared: Option<egui::Rect>,
@@ -167,7 +171,29 @@ impl MeasurementState {
         {
             self.hits = Hits::default();
         }
+        if self.spectral_open {
+            let back = ui.button("Back to Measurement Lab");
+            #[cfg(test)]
+            {
+                self.hits.spectral_back = Some(back.rect);
+            }
+            if back.clicked() {
+                self.spectral_open = false;
+            } else {
+                self.spectra.show(ui);
+                return;
+            }
+        }
         ui.strong("Measurement Lab");
+        let open = ui.button("Spectral Pair Lab");
+        #[cfg(test)]
+        {
+            self.hits.spectral_entry = Some(open.rect);
+        }
+        if open.clicked() {
+            self.spectral_open = true;
+            return;
+        }
         ui.label("Enter user-declared object colorimetry (relative XYZ Yw=100 or CIELAB with the reported reference white). No camera or screen-pixel measurement. Numerical comparison only; not calibration, spectrum recovery or pigment matching.");
         ui.label("The existing footer still applies the atlas candidate only, not a measurement.");
         let can_example = self.slots.iter().all(|s| s.draft == Draft::default() || s.draft.origin == Origin::Synthetic);
@@ -379,6 +405,47 @@ mod tests {
             Event::PointerMoved(p),
             Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
+    }
+    #[test]
+    fn munsell_native_spectral_pair_child_opens_and_returns_without_inventing_samples() {
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        let frame = |s: &mut MeasurementState, events: Vec<Event>| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 850.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        fn heading(shape: &egui::Shape, words: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == words,
+                egui::Shape::Vec(children) => children.iter().any(|s| heading(s, words)),
+                _ => false,
+            }
+        }
+        frame(&mut s, vec![]);
+        frame(&mut s, vec![]);
+        let entry = s.hits.spectral_entry.unwrap().center();
+        frame(&mut s, pointer(entry, true));
+        frame(&mut s, pointer(entry, false));
+        let shown = frame(&mut s, vec![]);
+        assert!(s.spectral_open);
+        assert!(shown.iter().any(|p| heading(&p.shape, "Spectral Pair Lab")));
+        assert!(s.slots.iter().all(|slot| slot.record.is_none()));
+        let back = s.hits.spectral_back.unwrap().center();
+        frame(&mut s, pointer(back, true));
+        frame(&mut s, pointer(back, false));
+        let shown = frame(&mut s, vec![]);
+        assert!(!s.spectral_open);
+        assert!(shown.iter().any(|p| heading(&p.shape, "Measurement Lab")));
+        assert!(s.slots.iter().all(|slot| slot.record.is_none()));
     }
     #[test]
     fn munsell_native_measurement_lab_actual_record_demo_buttons_stale_and_no_condition_guess() {

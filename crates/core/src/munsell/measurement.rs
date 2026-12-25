@@ -316,7 +316,7 @@ fn lab_xyz(lab: Triple, white: Triple) -> Triple {
     let f = |t: f64| if t > D { t.powi(3) } else { 3.0 * D.powi(2) * (t - 4.0 / 29.0) };
     [f(y + a / 500.0) * white[0], f(y) * white[1], f(y - b / 200.0) * white[2]]
 }
-fn xyz_lab(values: Triple, white: Triple) -> Triple {
+pub(super) fn xyz_lab(values: Triple, white: Triple) -> Triple {
     let f = |t: f64| if t > D.powi(3) { t.cbrt() } else { t / (3.0 * D.powi(2)) + 4.0 / 29.0 };
     let [x, y, z] = std::array::from_fn(|i| f(values[i] / white[i]));
     [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
