@@ -3920,6 +3920,8 @@ const HELD_OWED_MOST: usize = 4;
 struct ActiveStroke {
     layer: LayerId,
     style: StrokeStyle,
+    /// First-party native oil adapter's immutable per-stroke pickup/amount.
+    oil_pick: Option<PickUp>,
     bounds: IRect,
     /// Which stroke ended here it is, counted as [`Canvas::strokes_ended`] (0 while it is open).
     number: u64,
@@ -3949,7 +3951,7 @@ impl ActiveStroke {
     /// A stroke on `layer` in `style` with nothing drawn yet.
     fn new(layer: LayerId, style: StrokeStyle, pencil: bool, within: Option<IRect>) -> ActiveStroke {
         let (bounds, first, second_reach) = (IRect::EMPTY, IRect::EMPTY, IRect::EMPTY);
-        ActiveStroke { layer, style, bounds, number: 0, first, second_reach, pencil, second: None, within }
+        ActiveStroke { layer, style, oil_pick: None, bounds, number: 0, first, second_reach, pencil, second: None, within }
     }
 }
 
@@ -8027,7 +8029,9 @@ impl Canvas {
         }
         let wet: Vec<[f32; 8]> =
             drawn.iter().map(|s| s.wet.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })).collect();
-        let picks: Vec<Option<PickUp>> = drawn.iter().map(|s| s.pick_up).collect();
+        // All ordinary native builder placements, including restart/finish, receive the
+        // exact same bound pickup. Direct explicit oil backend dabs still keep their own picks.
+        let picks: Vec<Option<PickUp>> = drawn.iter().map(|s| active.oil_pick.or(s.pick_up)).collect();
         let times: Vec<Paced> = drawn
             .iter()
             .map(|s| Paced {

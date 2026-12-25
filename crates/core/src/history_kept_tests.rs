@@ -825,3 +825,75 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     drop(o);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// Append to crates/core/src/history_kept_tests.rs.
+#[test]
+fn first_party_live_oil_actual_pen_path_pressure_preset_and_explicit_exit() {
+    use crate::{PenSample,PointerKind,ToolKind,live_oil::OilReliefPreset};
+    let Some(gpu)=gpu() else{eprintln!("SKIPPED FIRST PARTY LIVE OIL PEN");return};
+    let s=new_canvas(&gpu,64,64);
+    pick(&s,INK,9.0);
+    s.set_brush_size(0.30);
+    s.set_brush_opacity(0.6);
+    s.set_color(0.7,0.3,0.4);
+    let chosen=s.current_brush();
+    let recipes=s.brush_library();
+    let layer=procraft_engine::document::LayerId(current(&s));
+    let actual=|s:&CanvasSession|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,layer).unwrap();
+        let planes=c.store(layer).map(|o|{
+            assert_eq!(o.kind,procraft_gpu::STORE_OIL_RELIEF);
+            o.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
+        });
+        (visible,planes)
+    };
+    let sample=|x:f32,y:f32,pressure:f32,time_ms:f64|PenSample{x,y,pressure,time_ms,tilt:0.0,orientation:0.0,roll:0.0};
+    let tap=|x:f32,y:f32,p:f32,t:f64|{
+        s.stroke_begin(PointerKind::Stylus,vec![sample(x,y,p,t)]);
+        s.stroke_add(vec![sample(x+0.2,y,p,t+5.)]);
+        s.stroke_end(vec![sample(x+0.3,y,p,t+10.)]);
+    };
+    let initial=actual(&s);
+    assert_eq!(s.live_oil_preset(),None);
+    assert!(s.set_live_oil_preset(Some(OilReliefPreset::Low)));
+    assert_eq!(s.current_brush(),chosen);
+    assert_eq!(s.brush_library(),recipes);
+    assert_eq!(actual(&s),initial,"mode does not make paint");
+    assert_eq!(s.live_oil_preset(),Some(OilReliefPreset::Low));
+    let _=s.take_live_oil_notice();
+    tap(16.,20.,0.20,10.);
+    tap(46.,20.,0.90,30.);
+    let low=actual(&s);
+    let mask=low.1.as_ref().unwrap().get(1).unwrap();
+    let maximum=|p:&[u8],x0:usize,x1:usize,y0:usize,y1:usize|{
+        (y0..y1).flat_map(|y|(x0..x1).map(move|x|p[(y*64+x)*4])).max().unwrap()
+    };
+    let p_low=maximum(mask,5,27,8,31);
+    let p_high=maximum(mask,35,58,8,31);
+    assert!(p_high>p_low && p_low>0,"real native pen pressure {p_low} vs {p_high}");
+    assert!(s.set_live_oil_preset(Some(OilReliefPreset::Ridge)));
+    s.stroke_begin(PointerKind::Stylus,vec![sample(16.,46.,0.9,50.)]);
+    s.stroke_predict(vec![sample(56.,58.,0.9,55.)]);
+    s.stroke_add(vec![sample(16.2,46.,0.9,56.)]);
+    s.stroke_end(vec![sample(16.3,46.,0.9,60.)]);
+    let ridge=actual(&s);
+    let amounts=ridge.1.as_ref().unwrap().get(1).unwrap();
+    assert!(maximum(amounts,5,27,35,58)>p_high,"actual preset deposit stronger");
+    assert_eq!(maximum(amounts,49,63,50,64),0,"prediction not persistent material");
+    s.set_tool(ToolKind::Erase);
+    tap(16.,46.,1.0,70.);
+    assert_eq!(actual(&s),ridge,"unsupported tool cannot silently flatten");
+    assert!(s.take_live_oil_notice().is_some_and(|(_,warning)|warning));
+    s.set_tool(ToolKind::Paint);
+    assert!(s.set_live_oil_preset(None));
+    assert_eq!(actual(&s),ridge,"exit alone is not flatten");
+    tap(16.,46.,0.9,90.);
+    assert!(actual(&s).1.is_none(),"normal edit follows original flatten policy");
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s),ridge);
+    assert_eq!(gpu.errors(),0);
+    eprintln!("FIRST PARTY LIVE OIL PEN EXECUTED: actual user-path pressure, presets, prediction, refusal, exit and undo");
+}

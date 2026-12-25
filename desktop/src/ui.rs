@@ -835,6 +835,9 @@ impl Interface {
         if seen && let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
             self.overlays.notice(said, true);
         }
+        if seen && let Some((message,warning))=session.take_live_oil_notice(){
+            self.overlays.notice(message,warning);
+        }
         // a crop or a smudge the GPU had no memory for
         if seen && let Some(why) = session.take_failure() {
             self.overlays.notice(why, true);
@@ -1041,6 +1044,11 @@ impl Interface {
         if self.bars_hidden {
             // full screen: the canvas alone (the overlays still show)
             self.canvas_rect = Rect::EVERYTHING;
+            if let Some(preset)=session.live_oil_preset(){
+                let p=ui.painter();
+                p.text(ui.max_rect().left_top()+egui::vec2(8.0,8.0),egui::Align2::LEFT_TOP,
+                    format!("LIVE {}",preset.short()),egui::FontId::proportional(11.0),Color32::from_rgb(255,210,128));
+            }
             self.hover_cursor(&ctx, session, &info, input);
             self.overlays.show(ui, &mut self.look, colour, false);
             self.drop.show(&ctx, session, to_hex(self.colours.rgb()), 0.0);
@@ -1117,6 +1125,17 @@ impl Interface {
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
         self.gallery_button = bar.rect(BarButton::Gallery);
+        if let Some(preset)=session.live_oil_preset()
+            && let Some(r)=bar.rect(BarButton::Paint)
+        {
+            // Passive badge, within the existing actual button, no overlay hit target.
+            let badge=Rect::from_center_size(r.center_bottom()-egui::vec2(0.0,5.0),
+                egui::vec2(r.width().min(36.0),10.0));
+            let p=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("live oil badge")));
+            p.rect_filled(badge,2.0,Color32::from_rgb(36,24,18));
+            p.text(badge.center(),egui::Align2::CENTER_CENTER,preset.short(),
+                egui::FontId::proportional(8.0),Color32::from_rgb(255,210,128));
+        }
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
             Some(BarButton::Gallery) => self.actions.push(Action::Gallery),

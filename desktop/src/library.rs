@@ -1322,6 +1322,11 @@ impl Library {
             Entry::Rule(11.0),
             Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), ink),
             Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Add 100 Oil Brushes"), ink),
+            Entry::Rule(11.0),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Low"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Body"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Ridge"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Exit Live Oil"), ink),
         ];
         if self.recent {
             entries.remove(0);
@@ -1349,6 +1354,10 @@ impl Library {
                 self.renaming_set = session.brush_library().into_iter().nth(set).map(|s| (s.id, s.name, false));
                 self.library_changed();
             }
+            "Live Oil / Low" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Low));}
+            "Live Oil / Body" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Body));}
+            "Live Oil / Ridge" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Ridge));}
+            "Exit Live Oil" => {session.set_live_oil_preset(None);}
             "Add 100 Oil Brushes" => {
                 // Current native Brush owner only. No actual oil material /
                 // new relief layer is enabled by installing editable recipes.
@@ -2596,6 +2605,40 @@ mod tests {
     /// The library shown in a window of a laptop's size with its sample strokes drawn on the GPU
     /// (one device) and shown through egui-wgpu as the window shows them (another, whose memory is
     /// the interface's alone), scrolled by a finger.
+    #[test]
+    fn live_oil_native_plus_menu_refuses_unready_canvas_without_changing_brushes() {
+        fn label(shape:&egui::Shape)->Option<Pos2>{
+            match shape {
+                egui::Shape::Text(t) if t.galley.text()=="Live Oil / Body"=>Some(t.pos+t.galley.size()/2.0),
+                egui::Shape::Vec(children)=>children.iter().find_map(label),
+                _=>None,
+            }
+        }
+        let mut f=Finger::new();
+        let initial=f.session.brush_library();
+        let chosen=f.session.current_brush();
+        let before=f.session.info();
+        let screen=panel::screen(&f.ctx);let top=screen.top()+pc::BAR_HEIGHT;
+        let (left,_)=panel::place(&f.ctx,LIBRARY_WIDTH,620.0);
+        let rect=panel::hung_rect(&f.ctx,Rect::from_min_size(pos2(left,top),vec2(LIBRARY_WIDTH,(screen.bottom()-BOTTOM_MARGIN-top).max(200.0))),f32::INFINITY,BOTTOM_MARGIN);
+        let body=panel::body_in(&f.ctx,rect);
+        let plus=pos2(body.right()-12.0-41.0,body.top()+12.0)+vec2(20.5,20.0);
+        f.down(plus);f.up(plus);
+        assert!(f.library.plus_menu.is_open());
+        f.library.plus_menu.open_whole();
+        let shapes=f.frame_shapes(Vec::new());
+        let row=shapes.iter().find_map(|s|label(&s.shape)).expect("actual drawn live oil command");
+        assert_eq!(f.session.live_oil_preset(),None);
+        f.down(row);f.up(row);f.frame(Vec::new());
+        assert_eq!(f.session.live_oil_preset(),None,"unready canvas cannot switch modes");
+        assert!(f.session.take_live_oil_notice().is_some_and(|(_,warning)|warning));
+        assert_eq!(f.session.current_brush(),chosen);
+        assert_eq!(f.session.brush_library(),initial);
+        assert_eq!(f.session.info().revision,before.revision);
+        assert!(!f.library.plus_menu.is_open());
+    }
+
+
     struct Shown {
         ctx: egui::Context,
         look: Look,

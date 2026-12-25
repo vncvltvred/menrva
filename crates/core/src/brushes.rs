@@ -708,6 +708,15 @@ impl CanvasSession {
         let (diameter, outline, fill, (shape_key, shape_own), (stamp_key, stamp_own)) = {
             let st = self.shared.try_lock()?;
             let zoom = st.view.map_or(1.0, |v| v.zoom());
+            if st.live_oil.is_some() {
+                let diameter=crate::live_oil::diameter(st.shown_sliders().size,st.brush_scale())*zoom;
+                let key=0x5043_4F49_4C4F_5554_u64;
+                let shape=(key!=have_shape).then(||vec![(0..=48).flat_map(|i|{
+                    let a=i as f32*std::f32::consts::TAU/48.0; [0.5*a.cos(),0.449*a.sin()]
+                }).collect::<Vec<f32>>()]);
+                return Some(CursorLook{diameter,outline:1,shape_key:key,shape,fill:None,
+                    side:0,stamp_key:0,stamp:None});
+            }
             let diameter = st.brush(st.tool).diameter(st.shown_sliders().size) * st.brush_scale() * zoom;
             let diameter = if diameter.is_finite() { diameter.max(0.0) } else { 0.0 };
             let outline = st.brush(st.tool).setting("cursor_outline").round();

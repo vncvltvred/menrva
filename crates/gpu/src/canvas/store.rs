@@ -265,10 +265,25 @@ impl Canvas {
         true
     }
 
+    /// Explicit first-party native builder adapter. Each raw stamp queued through the
+    /// ordinary Canvas stroke path receives this immutable pickup, including restart/finish.
+    pub fn begin_configured_oil_relief(&mut self, doc:&procraft_engine::document::Document,
+        style:StrokeStyle, deposit:f32, paint_share:f32)->bool {
+        if !deposit.is_finite() || !(0.0..=1.0).contains(&deposit)
+            || !paint_share.is_finite() || !(0.0..=1.0).contains(&paint_share)
+            || (deposit>0.0 && paint_share<=0.0)
+        {return false;}
+        if !self.begin_oil_relief(doc,style){return false;}
+        let Some(active)=self.active.as_mut() else {return false;};
+        active.oil_pick=Some(PickUp{paint_share,height:Some(deposit),over:true,here:true,..PickUp::default()});
+        true
+    }
+
     /// Places actual picked dabs in a previously admitted relief stroke. Amount is an
     /// expressly virtual deposit hint; dabs' real alpha carries pressure and flow.
     pub fn add_oil_dabs(&mut self, dabs: &[procraft_engine::stroke::Stamp], deposit: f32, paint_share: f32) -> bool {
         if self.stroke_style().is_none_or(|s| s.store != STORE_OIL_RELIEF)
+            || self.active.as_ref().is_some_and(|a|a.oil_pick.is_some())
             || !deposit.is_finite() || !(0.0..=1.0).contains(&deposit)
             || !paint_share.is_finite() || !(0.0..=1.0).contains(&paint_share)
             || (deposit > 0.0 && paint_share <= 0.0)

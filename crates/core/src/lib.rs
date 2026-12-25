@@ -143,6 +143,7 @@ mod limited_gpu_tests;
 mod liquify;
 mod liquify_steps;
 mod list_slider;
+pub mod live_oil;
 mod log_notes;
 mod lost;
 #[cfg(test)]
@@ -1048,6 +1049,8 @@ pub(crate) struct State {
     /// The app's colour history, which paint strokes add to.
     colour_history: Option<std::sync::Arc<ColourHistory>>,
     stroke: Option<Box<StrokeBuilder>>,
+    live_oil: Option<live_oil::OilReliefPreset>,
+    live_oil_notice: Option<(String, bool)>,
     /// The open stroke's second, a dual brush's (drawn along the same input).
     second: Option<Box<StrokeBuilder>>,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -2082,7 +2085,8 @@ impl State {
         let size = canvas.size();
         let oil_encoding = layer_store::oil_encoding(&self.doc);
         for (id, bytes) in stores {
-            let opened = layer_store::decode(&bytes, size).filter(|o| hashes.get(&id) == Some(&o.layer_hash))
+            let opened = layer_store::decode(&bytes, size)
+                .filter(|o| hashes.get(&id) == Some(&o.layer_hash))
                 .filter(|o| o.kind != procraft_gpu::STORE_OIL_RELIEF || oil_encoding);
             match opened {
                 Some(o) if canvas.put_store(gpu, id, o.kind, &o.planes) => {}
@@ -2254,6 +2258,10 @@ fn show_ahead(
     samples: &[Sample],
     guide: &procraft_engine::guide::Guide,
 ) -> bool {
+    // Oil pressure deposits cannot display or commit a speculative prediction.
+    if canvas.stroke_style().is_some_and(|s| s.store == procraft_gpu::STORE_OIL_RELIEF) {
+        return false;
+    }
     // (with the stamps it holds back until they no longer change, see `hold_start`; and how many
     // of them those are that its end holds back, which stay laid from frame to frame, see
     // `Canvas::set_dual_tip_held`)
@@ -3925,6 +3933,8 @@ impl CanvasSession {
             secondary: [1.0, 1.0, 1.0],
             colour_history: None,
             stroke: None,
+            live_oil: None,
+            live_oil_notice: None,
             second: None,
             gpu: None,
             canvas: None,
@@ -4388,6 +4398,19 @@ impl CanvasSession {
         // pressed as plugins say, before anything takes them
         let mut samples = samples;
         st.press(Some(pointer), &mut samples);
+        let live_oil = st.live_oil;
+        if live_oil.is_some() {
+            let refusal = if pointer == PointerKind::StylusEraser {
+                Some("Exit Live Oil to erase. Ordinary layer edits can flatten material.")
+            } else {
+                st.live_oil_why()
+            };
+            if let Some(why) = refusal {
+                st.live_oil_refuse(why);
+                self.shared.frame(st);
+                return;
+            }
+        }
         // a plugin's own artwork takes its strokes itself
         if st.plugin_touch(plugin_artwork::Phase::Down, &samples) {
             self.shared.frame(st);
@@ -4395,6 +4418,11 @@ impl CanvasSession {
         }
         // radial symmetry in as many parts as a plugin says, for this stroke
         st.doc.guide.radial = st.hooks.as_ref().and_then(|hooks| hooks.radial_segments());
+        if live_oil.is_some() && !st.doc.stroke_guide().copies(Vec2::ZERO).is_empty() {
+            st.live_oil_refuse("Live Oil Relief does not yet support symmetry.");
+            self.shared.frame(st);
+            return;
+        }
         // a fill still spreading in shows all of itself before anything is drawn over it
         st.end_reveal();
         // the graphics stopped (perhaps while the app was away, its notice long gone): nothing
@@ -4443,10 +4471,18 @@ impl CanvasSession {
             return;
         }
         let tool = if pointer == PointerKind::StylusEraser { ToolKind::Erase } else { st.tool };
-        let (brush, mut style, diameter) = st.stroke_brush(tool, current);
+        let (brush, mut style, diameter) = if live_oil.is_some() {
+            let b = live_oil::brush();
+            let sliders = st.sliders(tool);
+            let scale = st.brush_scale();
+            let paint = StrokePaint { colour: st.color, secondary: st.secondary, alpha_lock: false };
+            st.stroke_brush_from(b, sliders, tool, paint, false, scale)
+        } else {
+            st.stroke_brush(tool, current)
+        };
         // one a plugin says fills what it encloses is laid as a plain stroke's paint, alone, at
         // the brush's opacity times the slider's
-        let fill = st.fill_asked(tool, pointer, current);
+        let fill = if live_oil.is_some() { None } else { st.fill_asked(tool, pointer, current) };
         if fill.is_some() {
             style = style.as_fill();
             style.opacity = st.brush(tool).opacity(st.sliders(tool).opacity);
@@ -4456,10 +4492,16 @@ impl CanvasSession {
             }
         }
         let second = st.second_brush(tool, current, &brush, &style).filter(|_| fill.is_none());
-        let diameter = diameter * st.brush_scale();
+        let diameter = if live_oil.is_some() {
+            (diameter * st.brush_scale()).clamp(2.0, 120.0)
+        } else {
+            diameter * st.brush_scale()
+        };
         st.strokes = st.strokes.wrapping_add(1);
         // the tool's brush is one of the Recent set's now (unless pinned there)
-        st.note_recent(st.brush_ref(tool));
+        if live_oil.is_none() {
+            st.note_recent(st.brush_ref(tool));
+        }
         st.info.strokes = st.info.strokes.saturating_add(1);
         let seed = st.strokes.wrapping_mul(0x9e37_79b9);
         // a fill whose brush starts its grain somewhere new each stroke (Offset jitter) starts it
@@ -4510,7 +4552,7 @@ impl CanvasSession {
         // a brush a plugin's brush engine made is drawn by it while it is on: its stamps, how they
         // are laid and its second stroke are the engine's
         let first = st.to_canvas(samples.get(..1).unwrap_or_default()).first().map(|s| (s.pos.x, s.pos.y));
-        let outside = if fill.is_none() {
+        let outside = if fill.is_none() && live_oil.is_none() {
             st.outside_stroke(&brush, tool, current, pointer, diameter, seed, first)
         } else {
             None
@@ -4536,7 +4578,10 @@ impl CanvasSession {
         let canvas_samples = st.assisted(canvas_samples);
         // on a plugin's layer it is recorded as it goes (not on the brush studio's pad)
         st.recording = None;
-        if st.pad_strokes.is_none() {
+        if live_oil.is_some() {
+            st.engine_asking = plugin_brushes::Asking::default();
+        }
+        if st.pad_strokes.is_none() && live_oil.is_none() {
             st.begin_recording(current, tool, pointer, seed, whole_pixels, &canvas_samples);
         }
         st.drawn.clear();
@@ -4554,7 +4599,10 @@ impl CanvasSession {
             }
             _ => None,
         };
-        st.began = (matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase) && fill.is_none()).then(|| {
+        st.began = (live_oil.is_none()
+            && matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase)
+            && fill.is_none())
+        .then(|| {
             Box::new(quickshape::LastStroke {
                 layer: current,
                 // as it was laid: a brush engine's, its tips
@@ -4586,9 +4634,30 @@ impl CanvasSession {
             Some(laid) => laid,
             None => (style, second.map(|(_, s, _)| s)),
         };
-        match second {
-            Some(second) => canvas.begin_dual_stroke(current, style, second),
-            None => canvas.begin_stroke(current, style),
+        if let Some(preset) = live_oil {
+            let Some(gpu) = st.gpu.as_ref() else {
+                return;
+            };
+            let mut oil_style = style;
+            canvas.use_tip_set(
+                gpu,
+                &mut oil_style,
+                0x5043_4F49_4C52_3634,
+                64,
+                &[live_oil::mask()],
+                procraft_gpu::TipKind::Mask,
+            );
+            let (deposit, paint_share) = preset.amounts();
+            if !canvas.begin_configured_oil_relief(&st.doc, oil_style, deposit, paint_share) {
+                st.live_oil_refuse("Live Oil Relief could not admit this stroke; no ordinary paint was substituted.");
+                self.shared.frame(st);
+                return;
+            }
+        } else {
+            match second {
+                Some(second) => canvas.begin_dual_stroke(current, style, second),
+                None => canvas.begin_stroke(current, style),
+            }
         }
         canvas.brush_across(diameter);
         if let Some(across) = second_across {
@@ -4745,6 +4814,9 @@ impl Shared {
         let mut samples = samples;
         st.press(None, &mut samples);
         st.airbrush = None;
+        if st.live_oil.is_some() && st.stroke.is_none() {
+            return false;
+        }
         if st.plugin_touch(plugin_artwork::Phase::Up, &samples) {
             self.frame(st);
             return false;
@@ -4842,6 +4914,9 @@ impl Shared {
         self.stroke_lag.lock().taken(samples.len());
         let mut samples = samples;
         st.press(None, &mut samples);
+        if st.live_oil.is_some() && st.stroke.is_none() {
+            return;
+        }
         if st.plugin_touch(plugin_artwork::Phase::Moved, &samples) {
             self.frame(st);
             return;
@@ -5802,7 +5877,11 @@ impl CanvasSession {
             tool: st.tool,
             size: sliders.size,
             opacity: sliders.opacity,
-            brush_diameter: st.brush(st.tool).diameter(sliders.size) * st.brush_scale(),
+            brush_diameter: if st.live_oil.is_some() {
+                live_oil::diameter(sliders.size, st.brush_scale())
+            } else {
+                st.brush(st.tool).diameter(sliders.size) * st.brush_scale()
+            },
             // an open shape is kept, then undone; a plugin's artwork goes by its own steps
             // Liquify open: its first step undone closes it
             // a freehand selection being drawn: its own stretches and points first
