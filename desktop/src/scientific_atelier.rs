@@ -1,0 +1,541 @@
+//! Read-only painter's scientific studio, on actual bounded Reference
+//! snapshots. No session setters, layer operations, history, export or
+//! automatic brush selection. All quantities are display-referred.
+use egui::{Color32, ColorImage, Context, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
+use procraft_core::{
+    CanvasSession, ScientificSnapshot, ScientificSnapshotError, ScientificSource, tr,
+    scientific_analysis::{self as analysis, AlphaPolicy, AnalysisOptions, Encoding, Level, Region, RegionContrast, Report},
+};
+use std::{
+    sync::{Arc, atomic::{AtomicBool,Ordering},mpsc},
+    time::{Duration,Instant},
+};
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
+enum Tab { #[default] Scale, Values, Edges, Regions, Reference }
+impl Tab {
+    const ALL:[Self;5]=[Self::Scale,Self::Values,Self::Edges,Self::Regions,Self::Reference];
+    fn name(self)->&'static str{match self{
+        Self::Scale=>tr("Scale"),Self::Values=>tr("Values"),Self::Edges=>tr("Edges"),
+        Self::Regions=>tr("Regions"),Self::Reference=>tr("Reference"),
+    }}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct RegionBox { x:u32,y:u32,w:u32,h:u32 }
+impl RegionBox {
+    fn as_region(self)->Region{Region{x:self.x,y:self.y,width:self.w,height:self.h}}
+    fn kept(self,w:u32,h:u32)->Self{
+        let x=self.x.min(w.saturating_sub(1));let y=self.y.min(h.saturating_sub(1));
+        Self{x,y,w:self.w.clamp(1,w.saturating_sub(x).max(1)),h:self.h.clamp(1,h.saturating_sub(y).max(1))}
+    }
+    fn defaults(w:u32,h:u32)->[Self;2]{
+        let split=(w/2).max(1);
+        [Self{x:0,y:0,w:split,h},Self{x:split.min(w.saturating_sub(1)),y:0,w:w.saturating_sub(split).max(1),h}]
+    }
+    fn between(rect:Rect,a:Pos2,b:Pos2,w:u32,h:u32)->Self{
+        let x=|p:Pos2| ((p.x-rect.left())/rect.width().max(1e-6)).clamp(0.,1.)*w as f32;
+        let y=|p:Pos2| ((p.y-rect.top())/rect.height().max(1e-6)).clamp(0.,1.)*h as f32;
+        let (left,right)=(x(a).min(x(b)),x(a).max(x(b)));
+        let (top,bottom)=(y(a).min(y(b)),y(a).max(y(b)));
+        let (i,j)=(left.floor()as u32,top.floor()as u32);
+        Self{x:i,y:j,w:(right.ceil()as u32).saturating_sub(i).max(1),
+            h:(bottom.ceil()as u32).saturating_sub(j).max(1)}.kept(w,h)
+    }
+    fn drawn(self,rect:Rect,w:u32,h:u32)->Rect{
+        let at=|x:u32,y:u32|pos2(rect.left()+x as f32/w.max(1)as f32*rect.width(),
+                                    rect.top()+y as f32/h.max(1)as f32*rect.height());
+        Rect::from_min_max(at(self.x,self.y),at(self.x+self.w,self.y+self.h))
+    }
+}
+#[derive(Clone,Debug)]
+struct Config{neutral:Option<u8>,cuts:Vec<f32>,regions:Option<[RegionBox;2]>}
+impl Default for Config{fn default()->Self{Self{neutral:None,cuts:equal_cuts(5),regions:None}}}
+fn equal_cuts(n:u32)->Vec<f32>{(1..n).map(|i|i as f32/n as f32).collect()}
+fn custom_cuts(s:&str)->Option<Vec<f32>>{
+    if s.len()>160{return None;}
+    if s.trim().is_empty(){return Some(Vec::new());}
+    let v=s.split(',').map(|x|x.trim().parse::<f32>().ok()).collect::<Option<Vec<_>>>()?;
+    if v.len()>15||v.iter().any(|&c|!c.is_finite()||!(0.<c&&c<1.))
+        ||v.windows(2).any(|p|!matches!(p,[a,b] if a<b)){return None;}
+    Some(v)
+}
+fn options(region:RegionBox,config:&Config)->AnalysisOptions{
+    let mut opts=AnalysisOptions::new(region.as_region());
+    opts.alpha=config.neutral.map_or(AlphaPolicy::ExcludeTransparent,AlphaPolicy::CompositeOnNeutral);
+    opts.bands=config.cuts.clone();opts
+}
+
+struct RegionRead { n:u32,weight:u64,mean:f32,min:f32,max:f32,luma:f32,chroma:f32 }
+impl RegionRead {
+    fn of(r:&Report)->Self{
+        Self{n:r.included,weight:r.contrasts.weight,mean:r.contrasts.mean_luminance,
+            min:r.contrasts.min_luminance,max:r.contrasts.max_luminance,
+            luma:r.contrasts.mean_luma_edge,chroma:r.contrasts.mean_chroma_edge}
+    }
+}
+struct AnalysisSet{
+    full:Result<Report,String>,regions:[RegionBox;2],
+    a:Result<RegionRead,String>,b:Result<RegionRead,String>,compare:Option<RegionContrast>,
+}
+fn compute(source:&ScientificSnapshot,config:&Config)->AnalysisSet{
+    let (w,h)=(source.pixels.width,source.pixels.height);
+    let regs=config.regions.unwrap_or_else(||RegionBox::defaults(w,h)).map(|r|r.kept(w,h));
+    let run=|r|analysis::analyze(w,h,&source.pixels.rgba,source.encoding,&options(r,config))
+        .map_err(|e|e.to_string());
+    let full=run(RegionBox{x:0,y:0,w,h});
+    let [ra,rb]=regs;
+    // Compare one same explicit source and alpha policy. Keep only region
+    // numeric summaries, not two more persistent full-size pyramids.
+    let (a,b)=(run(ra),run(rb));
+    let compare=match (&a,&b){(Ok(a),Ok(b))=>Some(analysis::compare_regions(a,b)),_=>None};
+    AnalysisSet{full,regions:regs,a:a.as_ref().map(RegionRead::of).map_err(Clone::clone),
+        b:b.as_ref().map(RegionRead::of).map_err(Clone::clone),compare}
+}
+struct Work { snapshot:Arc<ScientificSnapshot>, data:AnalysisSet }
+struct Reading { generation:u64, receiver:mpsc::Receiver<Result<Work,ScientificSnapshotError>> }
+
+/// Relative linear luminance to neutral *encoded sRGB*, not raw RGB/HSV.
+fn gray(y:f32)->u8{
+    let y=y.clamp(0.,1.);
+    let v=if y<=0.0031308{12.92*y}else{1.055*y.powf(1./2.4)-0.055};
+    (v*255.).round().clamp(0.,255.) as u8
+}
+fn coverage(a:f32)->u8{(a.clamp(0.,1.)*255.).round()as u8}
+fn source_texture(ctx:&Context,s:&ScientificSnapshot)->TextureHandle{
+    let dims=[s.pixels.width as usize,s.pixels.height as usize];
+    let pic=match s.encoding {
+        Encoding::SrgbPremultipliedRgba8=>ColorImage::from_rgba_premultiplied(dims,&s.pixels.rgba),
+        _=>ColorImage::from_rgba_unmultiplied(dims,&s.pixels.rgba),
+    };
+    ctx.load_texture("scientific original snapshot",pic,TextureOptions::LINEAR)
+}
+fn texture_plane(ctx:&Context,name:&str,level:&Level,values:impl Fn(usize)->f32)->TextureHandle{
+    let n=level.width as usize*level.height as usize;
+    let pixels=(0..n).map(|i|{
+        let v=gray(values(i));
+        let a=coverage(level.coverage.get(i).copied().unwrap_or(0.));
+        // Missing coverage is transparent, never black data.
+        Color32::from_rgba_unmultiplied(v,v,v,a)
+    }).collect();
+    ctx.load_texture(name,ColorImage::new([level.width as usize,level.height as usize],pixels),TextureOptions::NEAREST)
+}
+struct Textures{original:TextureHandle,scales:Vec<TextureHandle>,bands:Option<TextureHandle>,luma:Option<TextureHandle>,chroma:Option<TextureHandle>,max_chroma:f32}
+impl Textures{
+    fn of(ctx:&Context,w:&Work)->Self{
+        let original=source_texture(ctx,&w.snapshot);
+        let mut t=Self{original,scales:Vec::new(),bands:None,luma:None,chroma:None,max_chroma:0.};
+        let Ok(report)=&w.data.full else{return t;};
+        for (i,z) in report.levels.iter().take(4).enumerate(){
+            t.scales.push(texture_plane(ctx,&format!("scientific Y scale {i}"),z,|n|z.luminance.get(n).copied().unwrap_or(0.)));
+        }
+        if let Some(z)=report.levels.first(){
+            t.bands=Some(texture_plane(ctx,"scientific value intervals",z,|n|{
+                report.band_indices.get(n).and_then(|&idx|report.bands.get(usize::from(idx)))
+                    .map_or(0.,|b|(b.lower+b.upper)*0.5)
+            }));
+            t.luma=Some(texture_plane(ctx,"scientific luminance edges",z,|n|z.luma_edge.get(n).copied().unwrap_or(0.)));
+            t.max_chroma=z.chroma_edge.iter().copied().filter(|v|v.is_finite()).fold(0.0_f32,f32::max);
+            let max=t.max_chroma.max(1e-9);
+            t.chroma=Some(texture_plane(ctx,"scientific chroma edge relative display scale",z,
+                |n|z.chroma_edge.get(n).copied().unwrap_or(0.)/max));
+        }
+        t
+    }
+}
+struct Ready{work:Work,textures:Textures}
+#[derive(Clone,Copy)]
+enum PickRegion{A,B}
+struct Drag{start:Pos2,end:Pos2}
+
+pub(crate) struct Atelier {
+    tab:Tab,source:ScientificSource,config:Config,custom:String,
+    generation:u64,queued:bool,fresh:bool,read:Option<Reading>,
+    snapshot:Option<Arc<ScientificSnapshot>>,ready:Option<Ready>,
+    error:Option<String>,retry:bool,next_try:Instant,last_probe:Instant,
+    cancel:Arc<AtomicBool>,pick:PickRegion,drag:Option<Drag>,
+    reference: crate::scientific_reference_panel::ReferencePanel,
+}
+impl Default for Atelier{
+    fn default()->Self{let now=Instant::now();Self{
+        tab:Tab::Scale,source:ScientificSource::Canvas,config:Config::default(),custom:"0.2, 0.4, 0.6, 0.8".into(),
+        generation:1,queued:true,fresh:true,read:None,snapshot:None,ready:None,
+        error:None,retry:false,next_try:now,last_probe:now,cancel:Arc::new(AtomicBool::new(false)),
+        pick:PickRegion::A,drag:None,reference:Default::default(),
+    }}
+}
+impl Drop for Atelier{fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
+impl Atelier {
+    fn queue(&mut self,fresh:bool){
+        self.generation=self.generation.wrapping_add(1);self.queued=true;self.fresh|=fresh;
+        self.error=None;self.retry=false;self.next_try=Instant::now();
+        if fresh{self.snapshot=None;}
+        self.ready=None;
+    }
+    fn source(&mut self,s:ScientificSource){
+        if s!=self.source{self.source=s;self.config.regions=None;self.drag=None;self.queue(true);}
+    }
+    fn read(&mut self,ctx:&Context,session:&Arc<CanvasSession>){
+        if let Some(r)=&self.read{
+            match r.receiver.try_recv(){
+                Ok(result)=>{
+                    let current=r.generation==self.generation;
+                    self.read=None;
+                    if current{
+                        match result{
+                            Ok(work)=>{
+                                if !matches!(work.snapshot.encoding,Encoding::SrgbStraightRgba8|Encoding::SrgbPremultipliedRgba8){
+                                    self.error=Some(tr("Unsupported study encoding; no report was shown.").into());
+                                }else if session.scientific_stamp(self.source).ok().as_ref()!=Some(&work.snapshot.stamp){
+                                    self.queue(true);
+                                }else{
+                                    self.config.regions=Some(work.data.regions);
+                                    self.snapshot=Some(work.snapshot.clone());
+                                    let textures=Textures::of(ctx,&work);
+                                    self.ready=Some(Ready{work,textures});self.error=None;self.retry=false;
+                                }
+                            }
+                            Err(ScientificSnapshotError::Changed) if !self.retry=>{
+                                self.retry=true;self.fresh=true;self.queued=true;
+                                self.next_try=Instant::now()+Duration::from_millis(250);
+                            }
+                            Err(e)=>self.error=Some(e.to_string()),
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty)=>{ctx.request_repaint_after(Duration::from_millis(50));return;}
+                Err(mpsc::TryRecvError::Disconnected)=>{self.read=None;self.error=Some(tr("The study read stopped. Refresh to try again.").into());}
+            }
+        }
+        // Poll the identity at a bounded rate, not the pixels. No GPU copy
+        // occurs unless the exact source actually changed or Refresh is used.
+        if self.last_probe.elapsed()>=Duration::from_millis(250){
+            self.last_probe=Instant::now();
+            if let Some(snapshot)=&self.snapshot{
+                if session.scientific_stamp(self.source).ok().as_ref()!=Some(&snapshot.stamp){self.queue(true);}
+            }
+        }
+        if self.queued&&Instant::now()>=self.next_try&&self.tab!=Tab::Reference{
+            let (generation,source,settings)=(self.generation,self.source,self.config.clone());
+            let retained=if self.fresh{None}else{self.snapshot.clone()};
+            let cancel=self.cancel.clone();let session=session.clone();
+            let(done,receiver)=mpsc::channel();
+            let handle=std::thread::Builder::new().name("procraft-scientific-read".into()).spawn(move||{
+                if cancel.load(Ordering::Acquire){return;}
+                let captured=if let Some(s)=retained{Ok(s)}else{
+                    // Same desktop serialization owner as the native
+                    // Reference window, held only for actual source read.
+                    let _one=crate::reference::READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cancel.load(Ordering::Acquire){return;}
+                    session.scientific_snapshot(source).map(Arc::new)
+                };
+                if cancel.load(Ordering::Acquire){return;}
+                let answer=captured.map(|snapshot|{
+                    let data=compute(&snapshot,&settings);Work{snapshot,data}
+                });
+                if !cancel.load(Ordering::Acquire){let _=done.send(answer);}
+            });
+            self.queued=false;self.fresh=false;
+            if handle.is_ok(){self.read=Some(Reading{generation,receiver});}
+            else{self.error=Some(tr("The study worker could not start.").into());}
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Full-screen native tool; Close returns to the unchanged artwork.
+    pub(crate) fn show(&mut self,ctx:&Context,session:&Arc<CanvasSession>)->bool{
+        self.read(ctx,session);
+        let screen=ctx.content_rect();
+        let mut close=!ctx.egui_wants_keyboard_input()&&crate::ui::escape(ctx);
+        egui::Area::new(Id::unique("scientific atelier"))
+            .fixed_pos(screen.min).order(Order::Foreground).show(ctx,|ui|{
+            ui.allocate_rect(screen,Sense::click());
+            ui.painter().rect_filled(screen,0.,ui.visuals().panel_fill);
+            let short=screen.width().min(screen.height()).max(0.);let pad=(short*0.025).clamp(2.,16.).min(short*0.25);
+            let body=screen.shrink(pad);
+            ui.scope_builder(UiBuilder::new().max_rect(body),|ui|{
+                ui.set_clip_rect(body.intersect(ui.clip_rect()));
+                ui.horizontal_wrapped(|ui|{
+                    ui.heading(tr("Scientific Atelier"));
+                    if ui.button(tr("Close")).clicked(){close=true;}
+                });
+                ui.small(tr("Read-only display study · original painting, undo, brush and export unchanged."));
+                ui.horizontal_wrapped(|ui|for tab in Tab::ALL{
+                    if ui.selectable_label(self.tab==tab,tab.name()).clicked(){self.tab=tab;}
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(("scientific atelier content",self.tab))
+                    .max_height((body.bottom()-ui.cursor().top()).max(1.)).show(ui,|ui|{
+                    if self.tab==Tab::Reference{self.reference.show(ui);return;}
+                    self.source_bar(ui,session);
+                    self.settings(ui);
+                    if self.read.is_some()||self.queued{ui.label(tr("Reading native source / analyzing…"));}
+                    if let Some(error)=&self.error{ui.label(error);}
+                    let Some(ready)=&self.ready else{return;};
+                    let src=&ready.work.snapshot;
+                    ui.separator();
+                    ui.label(tr(src.stamp.route.label()));
+                    let [sw,sh]=src.source_dimensions;
+                    ui.small(format!("{}  ·  {}×{} → {}×{}",
+                        src.stamp.profile,sw,sh,src.pixels.width,src.pixels.height));
+                    ui.small(tr("Numbers describe the bounded display snapshot, not full-resolution artwork or calibrated physical paint."));
+                    match self.tab{
+                        Tab::Scale=>self.scale_page(ui),
+                        Tab::Values=>self.value_page(ui),
+                        Tab::Edges=>self.edge_page(ui),
+                        Tab::Regions=>self.region_page(ui),
+                        Tab::Reference=>{}
+                    }
+                });
+            });
+        });
+        close
+    }
+    fn source_bar(&mut self,ui:&mut Ui,session:&CanvasSession){
+        ui.horizontal_wrapped(|ui|{
+            if ui.selectable_label(self.source==ScientificSource::Canvas,tr("Canvas")).clicked(){
+                self.source(ScientificSource::Canvas);
+            }
+            for i in 0..session.reference_window_count(){
+                let src=ScientificSource::Reference(i);
+                let admitted=session.scientific_stamp(src).is_ok();
+                if ui.add_enabled_ui(admitted,|ui|ui.selectable_label(self.source==src,format!("{} {}",tr("Reference"),i+1))).inner.clicked(){
+                    self.source(src);
+                }
+            }
+            if ui.button(tr("Refresh source")).clicked(){self.queue(true);}
+        });
+    }
+    fn settings(&mut self,ui:&mut Ui){
+        let mut neutral=self.config.neutral.is_some();
+        let mut value=self.config.neutral.unwrap_or(128);
+        let mut changed=false;
+        ui.horizontal_wrapped(|ui|{
+            if ui.checkbox(&mut neutral,tr("Composite on a neutral sRGB backing")).changed(){changed=true;}
+            if neutral&&ui.add(egui::DragValue::new(&mut value).range(0..=255).prefix("N code ")).changed(){changed=true;}
+        });
+        ui.small(if neutral{tr("Linear-light source over selected opaque backing.")}else{tr("Exclude clear pixels; partial alpha contributes proportional sample weight.")});
+        if changed{self.config.neutral=neutral.then_some(value);self.queue(false);}
+        ui.horizontal_wrapped(|ui|{
+            ui.label(tr("Linear-Y intervals (not Munsell value)"));
+            for n in [3,5,11]{
+                let cuts=equal_cuts(n);
+                if ui.selectable_label(self.config.cuts==cuts,n.to_string()).clicked(){
+                    self.config.cuts=cuts;self.queue(false);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui|{
+            ui.label(tr("Custom internal cuts"));
+            ui.add(egui::TextEdit::singleline(&mut self.custom).desired_width(190.).char_limit(160));
+            let cuts=custom_cuts(&self.custom);
+            if ui.add_enabled(cuts.is_some(),egui::Button::new(tr("Apply cuts"))).clicked(){
+                if let Some(cuts)=cuts{self.config.cuts=cuts;self.queue(false);}
+            }
+        });
+    }
+    fn scale_page(&self,ui:&mut Ui){
+        let Some(ready)=&self.ready else{return;};
+        ui.heading(tr("Scale ladder"));
+        ui.small(tr("Linear luminance Y from snapshot, reduced by exact covered area. Small scales reveal large value masses; this is not a visual acuity prediction."));
+        ui.label(tr("Actual source display thumbnail · original RGB and alpha"));
+        picture(ui,&ready.textures.original,560.,250.,Sense::hover());
+        match &ready.work.data.full {
+            Err(e)=>{ui.label(e);}
+            Ok(report)=>{
+                for (i,(z,image)) in report.levels.iter().zip(&ready.textures.scales).enumerate(){
+                    ui.label(format!("1/{} · {}×{}",1u32<<i,z.width,z.height));
+                    picture(ui,image,460.,170.,Sense::hover());
+                }
+            }
+        }
+    }
+    fn value_page(&self,ui:&mut Ui){
+        let Some(ready)=&self.ready else{return;};
+        let r=match &ready.work.data.full{Ok(r)=>r,Err(e)=>{ui.label(e);return;}};
+        ui.heading(tr("Weighted luminance distribution"));
+        ui.small(tr("Relative linear sRGB Y, not HSV brightness, CAM16 J or measured reflectance."));
+        ui.label(format!("{} {} · {} {}",r.included,tr("admitted samples"),r.contrasts.weight,tr("alpha-byte weight")));
+        histogram(ui,&r.histogram_weight);
+        let [q0,q1,q2,q3,q4]=r.quantiles;
+        ui.monospace(format!("Y min/Q1/median/Q3/max: {:.3} / {:.3} / {:.3} / {:.3} / {:.3}",
+            q0,q1,q2,q3,q4));
+        ui.label(format!("{} {:.3} · {} {:.3}",tr("Mean Y"),r.contrasts.mean_luminance,tr("RMS contrast"),r.contrasts.rms_contrast));
+        for (i,band) in r.bands.iter().enumerate(){
+            let pct=100.*band.weight as f64/r.contrasts.weight.max(1)as f64;
+            ui.horizontal_wrapped(|ui|{
+                let (swatch,_)=ui.allocate_exact_size(vec2(20.,14.),Sense::hover());
+                ui.painter().rect_filled(swatch,2.,Color32::from_gray(gray((band.lower+band.upper)*0.5)));
+                ui.monospace(format!("{}: {:.2}–{:.2} · {:.1}% · {}",i+1,band.lower,band.upper,pct,band.count));
+            });
+        }
+        if let Some(img)=&ready.textures.bands{picture(ui,img,620.,270.,Sense::hover());}
+        ui.small(tr("Band swatches represent linear-Y midpoints. All changes here are preview only."));
+    }
+    fn edge_page(&self,ui:&mut Ui){
+        let Some(ready)=&self.ready else{return;};
+        let r=match &ready.work.data.full{Ok(r)=>r,Err(e)=>{ui.label(e);return;}};
+        ui.heading(tr("Separate luminance and chromatic edges"));
+        ui.label(format!("{} {:.4}",tr("Luma · mean maximum neighbor |ΔY|"),r.contrasts.mean_luma_edge));
+        ui.small(tr("Map display range 0–1 Y; four admitted neighbors. Bright is larger difference, not a focal score."));
+        if let Some(img)=&ready.textures.luma{picture(ui,img,600.,250.,Sense::hover());}
+        ui.separator();
+        ui.label(format!("{} {:.4} · {} {:.4}",tr("Chroma · mean max OKLab a,b distance"),r.contrasts.mean_chroma_edge,tr("Map max"),ready.textures.max_chroma));
+        ui.small(tr("Chroma map is scaled to its own maximum (zero field remains dark), not ΔE00 or a visibility threshold. Absent samples are transparent."));
+        if let Some(img)=&ready.textures.chroma{picture(ui,img,600.,250.,Sense::hover());}
+    }
+    fn region_page(&mut self,ui:&mut Ui){
+        let Some(ready)=&self.ready else{return;};
+        let (w,h)=(ready.work.snapshot.pixels.width,ready.work.snapshot.pixels.height);
+        let [mut a,mut b]=self.config.regions.unwrap_or(ready.work.data.regions);
+        let mut changed=false;let mut picked=None;let mut immediate=false;
+        ui.heading(tr("Compare two chosen regions"));
+        ui.small(tr("Drag on the actual snapshot or enter exact preview pixel bounds. Regions share source and alpha policy."));
+        ui.horizontal_wrapped(|ui|{
+            if ui.selectable_label(matches!(self.pick,PickRegion::A),"A").clicked(){self.pick=PickRegion::A;}
+            if ui.selectable_label(matches!(self.pick,PickRegion::B),"B").clicked(){self.pick=PickRegion::B;}
+            if ui.button(tr("Reset regions")).clicked(){let [x,y]=RegionBox::defaults(w,h);a=x;b=y;changed=true;immediate=true;}
+        });
+        let (rect,response)=picture(ui,&ready.textures.original,760.,330.,Sense::click_and_drag());
+        let mark=|p:&egui::Painter,r:RegionBox,label:&str,color:Color32|{
+            let at=r.drawn(rect,w,h);
+            p.rect_stroke(at,0.,Stroke::new(2.,color),StrokeKind::Inside);
+            p.text(at.left_top()+vec2(2.,2.),egui::Align2::LEFT_TOP,label,egui::FontId::proportional(16.),color);
+        };
+        mark(ui.painter(),a,"A",Color32::from_rgb(248,190,93));
+        mark(ui.painter(),b,"B",Color32::from_rgb(108,218,242));
+        if response.drag_started(){
+            if let Some(pos)=response.interact_pointer_pos(){self.drag=Some(Drag{start:pos,end:pos});}
+        }
+        if let Some(drag)=&mut self.drag{
+            if let Some(pos)=response.interact_pointer_pos(){drag.end=pos;}
+            let r=RegionBox::between(rect,drag.start,drag.end,w,h);
+            mark(ui.painter(),r,"+",Color32::WHITE);
+            if response.drag_stopped(){picked=Some(r);}
+        }
+        if let Some(r)=picked{
+            self.drag=None;
+            match self.pick{PickRegion::A=>a=r,PickRegion::B=>b=r}
+            changed=true;immediate=true;
+        }
+        changed|=region_inputs(ui,"A",&mut a,w,h);
+        changed|=region_inputs(ui,"B",&mut b,w,h);
+        // Current report only; changing bounds queues a fresh calculation.
+        let read=|ui:&mut Ui,name:&str,r:&Result<RegionRead,String>|match r{
+            Ok(x)=>{ui.label(format!("{name}: {} samples · weight {} · Y {:.3} [{:.3},{:.3}] · edges Y {:.3}, ab {:.3}",
+                x.n,x.weight,x.mean,x.min,x.max,x.luma,x.chroma));}
+            Err(e)=>{ui.label(format!("{name}: {e}"));}
+        };
+        let regs=[a.kept(w,h),b.kept(w,h)];
+        let pending=regs!=ready.work.data.regions;
+        if !pending{
+            read(ui,"A",&ready.work.data.a);read(ui,"B",&ready.work.data.b);
+            if let Some(diff)=&ready.work.data.compare{
+                ui.label(format!("{} {:+.4} · {} {:.4} · {} {:.4}",tr("Mean ΔY B−A"),diff.delta_luminance,
+                    tr("Michelson of means"),diff.michelson_mean,tr("Mean OKLab-vector distance"),diff.mean_oklab_distance));
+            }
+            ui.small(tr("Descriptive metrics for artist-selected areas; not perceptual causation, a score, or a claim about viewer gaze."));
+        }
+        if changed{self.config.regions=Some(regs);}
+        if pending {
+            ui.label(tr("Pending region bounds; apply to recompute."));
+            if ui.button(tr("Apply regions")).clicked()||immediate{self.queue(false);}
+        }
+    }
+}
+
+fn picture(ui:&mut Ui,t:&TextureHandle,max_w:f32,max_h:f32,sense:Sense)->(Rect,egui::Response){
+    let [w,h]=t.size();let scale=(ui.available_width().min(max_w).max(1.)/w.max(1)as f32)
+        .min(max_h/h.max(1)as f32);
+    let size=Vec2::new(w as f32*scale,h as f32*scale);
+    let (rect,response)=ui.allocate_exact_size(size,sense);
+    ui.painter().rect_filled(rect,0.,ui.visuals().extreme_bg_color);
+    ui.painter().image(t.id(),rect,Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
+    (rect,response)
+}
+fn histogram(ui:&mut Ui,weights:&[u64;256]){
+    let (rect,_)=ui.allocate_exact_size(vec2(ui.available_width().min(700.).max(1.),100.),Sense::hover());
+    let max=weights.iter().copied().max().unwrap_or(0).max(1)as f32;
+    let ink=ui.visuals().text_color();
+    for(i,&weight)in weights.iter().enumerate(){
+        let x=rect.left()+i as f32/256.*rect.width();let right=rect.left()+(i+1)as f32/256.*rect.width();
+        let y=rect.bottom()-weight as f32/max*rect.height();
+        ui.painter().rect_filled(Rect::from_min_max(pos2(x,y),pos2(right,rect.bottom())),0.,ink);
+    }
+    ui.label("Y: 0 · 0.5 · 1");
+}
+fn region_inputs(ui:&mut Ui,name:&str,r:&mut RegionBox,w:u32,h:u32)->bool{
+    let mut changed=false;
+    ui.horizontal_wrapped(|ui|{
+        ui.label(name);
+        changed|=ui.add(egui::DragValue::new(&mut r.x).range(0..=w.saturating_sub(1)).prefix("x ")).changed();
+        changed|=ui.add(egui::DragValue::new(&mut r.y).range(0..=h.saturating_sub(1)).prefix("y ")).changed();
+        changed|=ui.add(egui::DragValue::new(&mut r.w).range(1..=w.max(1)).prefix("w ")).changed();
+        changed|=ui.add(egui::DragValue::new(&mut r.h).range(1..=h.max(1)).prefix("h ")).changed();
+    });
+    changed
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn scientific_atelier_roi_uses_half_open_actual_proxy_pixels(){
+        let rect=Rect::from_min_size(pos2(10.,20.),vec2(200.,100.));
+        let r=RegionBox::between(rect,pos2(60.,45.),pos2(160.,95.),400,200);
+        assert_eq!(r,RegionBox{x:100,y:50,w:200,h:100});
+        assert_eq!(r.drawn(rect,400,200),Rect::from_min_max(pos2(60.,45.),pos2(160.,95.)));
+        assert_eq!(RegionBox::between(rect,pos2(-10.,0.),pos2(999.,999.),400,200),
+            RegionBox{x:0,y:0,w:400,h:200});
+        for invalid in ["0,0.2","0.2,0.2","0.8,0.1","NaN","1"]{assert!(custom_cuts(invalid).is_none());}
+        assert_eq!(custom_cuts(""),Some(Vec::new()));
+        assert_eq!(custom_cuts(".1,.3,.8"),Some(vec![0.1,0.3,0.8]));
+        assert_eq!(gray(0.5),188);
+    }
+    #[test]
+    fn scientific_atelier_actual_band_texture_agrees_with_unrounded_report(){
+        let session=CanvasSession::new(4,4);
+        let image=image::RgbaImage::from_raw(3,1,vec![128,128,128,255,129,129,129,255,199,5,229,0]).unwrap();
+        let mut png=std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png,image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(png.into_inner());
+        let snapshot=Arc::new(session.scientific_snapshot(ScientificSource::Reference(0)).unwrap());
+        let cut=0.2158605_f32;
+        let config=Config{cuts:vec![cut],..Config::default()};
+        let data=compute(&snapshot,&config);
+        let report=data.full.as_ref().unwrap();
+        assert_eq!(report.levels[0].luminance[0],cut);
+        assert_eq!(report.band_indices,[0,1,255]);
+        assert_eq!(report.bands.iter().map(|b|b.count).collect::<Vec<_>>(),[1,1]);
+        let work=Work{snapshot,data};
+        let ctx=Context::default();
+        let mut textures=None;
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            textures=Some(Textures::of(ui.ctx(),&work));
+        });
+        let textures=textures.unwrap();
+        let id=textures.bands.as_ref().unwrap().id();
+        let (_,deltas)=output.textures_delta.set.iter().find(|(i,_)|**i==id).unwrap();
+        let egui::ImageData::Color(texels)=&deltas.first().unwrap().image;
+        let expected=[Color32::from_gray(gray(cut*0.5)),
+            Color32::from_gray(gray((cut+1.)*0.5)),Color32::TRANSPARENT];
+        let actual_size=texels.size;
+        let actual_texels=texels.pixels.clone();
+        output.textures_delta.clear();
+        assert_eq!(actual_size,[3,1]);
+        assert_eq!(actual_texels.as_slice(),expected.as_slice(),
+            "native palette-band texture must use exact owner id, not rounded source Y");
+    }
+    #[test]
+    fn scientific_atelier_reference_tab_is_independent_and_reachable(){
+        let session=CanvasSession::new(4,4);
+        let mut a=Atelier::default();a.tab=Tab::Reference;
+        let ctx=Context::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(720.,480.))),..Default::default()},|ui|{
+            assert!(!a.show(ui.ctx(),&session));
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+        assert!(a.read.is_none(),"reference receipt tab does not read canvas source");
+    }
+}

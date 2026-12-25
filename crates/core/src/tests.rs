@@ -31926,3 +31926,147 @@ fn view_study_actual_paint_pick_png_history_and_save_unchanged() {
     let metadata=std::fs::read_to_string(saved.join("artwork.json")).unwrap();
     assert!(!metadata.contains("view_study")&&!metadata.contains("Protan100"));
 }
+
+
+// Scientific Atelier actual native canvas owner proof. Unlike most GPU
+// fixtures this selector MUST fail if the test host has no headless adapter.
+#[test]
+fn scientific_canvas_actual_native_profiles_readback_and_nonmutation(){
+    use crate::{ScientificSnapshot,ScientificSnapshotError,ScientificSource,ScientificRoute};
+    use crate::scientific_analysis::{self,AnalysisOptions,Region,Encoding};
+    use procraft_engine::profile::Profile;
+    use std::time::Instant;
+    let gpu=Gpu::headless().expect("Scientific Atelier qualification requires an actual GPU backend");
+    let info=gpu.adapter.get_info();
+    println!("Scientific Atelier native adapter: {} ({:?})",info.name,info.backend);
+    let root=std::env::temp_dir().join(format!("procraft-scientific-canvas-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    let root=Cleanup(root);
+    for (i,(name,route)) in [
+        (Profile::Srgb.name(),ScientificRoute::BuiltinSrgb),
+        (Profile::DisplayP3.name(),ScientificRoute::P3ToSrgb),
+        (procraft_engine::cmyk::NAME,ScientificRoute::PressProofP3ToSrgb),
+    ].into_iter().enumerate(){
+        let s=session_on(gpu.clone(),64,64);
+        assert!(s.set_new_profile(name.to_owned()));
+        let purple=if route==ScientificRoute::BuiltinSrgb {0xD404F2}
+            else {Profile::Srgb.convert_rgb(0xD404F2,Profile::DisplayP3)};
+        let [r,g,b]=[16,8,0].map(|k|((purple>>k)&255) as f32/255.);
+        assert!(s.set_background_color(r,g,b,true));
+        s.set_color(0.07,0.8,0.25);
+        s.set_brush_size(0.15);
+        s.stroke_begin(PointerKind::Finger,vec![sample(16.,16.,0.)]);
+        s.stroke_end(vec![]);
+        let _=pixel(&s,16,16);
+        let view=window_view(&s,64);
+        let draw=||{
+            for _ in 0..2{
+                s.draw(&view,procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,(64,64),
+                    if route==ScientificRoute::BuiltinSrgb{Profile::Srgb}else{Profile::DisplayP3},
+                    Instant::now());
+                gpu.flush();
+            }
+        };
+        draw();
+        let art=s.copy_canvas().expect("original settled artwork");
+        let pick=s.pick(56.,56.,7).expect("actual original eyedropper");
+        let saved=root.0.join(format!("art-{i}"));
+        s.save(saved.to_string_lossy().into_owned()).unwrap();
+        let metadata=std::fs::read(saved.join("artwork.json")).unwrap();
+        let before_path=root.0.join(format!("original-{i}.png"));
+        s.export_png(before_path.to_string_lossy().into_owned()).unwrap();
+        let original_png=std::fs::read(before_path).unwrap();
+        draw();
+        let old_info=s.info();let old_color=s.color();let old_layers=s.layers();
+        let old_background=s.background();let old_profile=s.profile();
+        let old_edits=s.edits();let old_saved=s.edits_saved();
+        let history=||s.shared.lock().canvas.as_ref().unwrap().history_at();
+        let old_history=history();
+        // No synthetic cached tuple and no prewarming via reference_canvas.
+        // A first read that itself causes a newly laid composite is allowed
+        // only a single actual retry, as the native page does. Never accept
+        // an unrelated error or return without the real snapshot.
+        let capture=||->ScientificSnapshot{
+            match s.scientific_snapshot(ScientificSource::Canvas){
+                Ok(v)=>v,
+                Err(ScientificSnapshotError::Changed)=>{
+                    draw();
+                    s.scientific_snapshot(ScientificSource::Canvas)
+                        .expect("actual laid native canvas snapshot after one genuine frame retry")
+                }
+                Err(e)=>panic!("actual Scientific Atelier snapshot failed: {e}"),
+            }
+        };
+        let snap=capture();
+        assert_eq!(snap.stamp.route,route);assert_eq!(snap.stamp.profile,name);
+        assert_eq!(snap.encoding,Encoding::SrgbPremultipliedRgba8);
+        assert_eq!(snap.source_dimensions,[64,64]);assert_eq!((snap.pixels.width,snap.pixels.height),(64,64));
+        assert_eq!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),snap.stamp);
+        let raw=s.reference_canvas(512).expect("actual existing Reference owner comparison");
+        let mut expected=raw.clone();
+        if route!=ScientificRoute::BuiltinSrgb{
+            Profile::DisplayP3.convert_pixels(&mut expected.rgba,Profile::Srgb);
+        }
+        assert_eq!(snap.pixels,expected);
+        // Actual old Reference press route owns proofed P3, not unproofed
+        // document channels. Compare a far opaque sample and the existing
+        // independent point-proof owner, as the old native CMYK test does.
+        let k=(56*64+56)*4;
+        let at=&raw.rgba[k..k+4];assert_eq!(at[3],255);
+        let reported=(u32::from(at[0])<<16)|(u32::from(at[1])<<8)|u32::from(at[2]);
+        if route==ScientificRoute::PressProofP3ToSrgb{
+            let proof=s.proof_color(purple);
+            assert_ne!(proof,purple);
+            assert!([16,8,0].iter().all(|shift|((reported>>shift)&255).abs_diff((proof>>shift)&255)<=6));
+        }else{
+            assert_eq!(reported,purple);
+        }
+        let report=scientific_analysis::analyze(64,64,&snap.pixels.rgba,snap.encoding,
+            &AnalysisOptions::new(Region{x:0,y:0,width:64,height:64})).unwrap();
+        assert_eq!(report.included,64*64);
+        assert_eq!(report.contrasts.weight,64*64*255);
+        assert!(report.contrasts.max_luminance>report.contrasts.min_luminance,
+            "real brush mark and background produce distinct values");
+        let cached=capture();
+        assert_eq!(cached.stamp,snap.stamp);assert_eq!(cached.pixels,snap.pixels);
+        let now=s.info();
+        assert_eq!((now.revision,now.opacity,now.can_undo,now.can_redo),
+            (old_info.revision,old_info.opacity,old_info.can_undo,old_info.can_redo));
+        assert_eq!(s.layers(),old_layers);assert_eq!(s.background(),old_background);
+        assert_eq!(s.profile(),old_profile);assert_eq!(s.color(),old_color);
+        assert_eq!(s.edits(),old_edits);assert_eq!(s.edits_saved(),old_saved);
+        assert_eq!(history(),old_history);
+        assert_eq!(std::fs::read(saved.join("artwork.json")).unwrap(),metadata);
+        let after_pick=s.pick(56.,56.,7).expect("unchanged actual eyedropper");
+        assert_eq!((after_pick.rgb,after_pick.pixels,after_pick.from_layer),(pick.rgb,pick.pixels,pick.from_layer));
+        assert_eq!(s.copy_canvas().unwrap(),art);
+        let after_path=root.0.join(format!("after-{i}.png"));
+        s.export_png(after_path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(std::fs::read(after_path).unwrap(),original_png);
+        assert_eq!(history(),old_history);assert_eq!(s.edits(),old_edits);
+        // A later real ordinary artwork edit makes the previous receipt
+        // stale. It cannot be silently re-attributed to the new composite.
+        assert!(s.set_background_color(0.1,0.2,0.3,true));
+        draw();
+        assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),snap.stamp);
+        let changed=capture();
+        assert_ne!(changed.stamp,snap.stamp);assert_ne!(changed.pixels,snap.pixels);
+        if route==ScientificRoute::BuiltinSrgb{
+            // Actual ordinary profile reassignment is an undo step on an
+            // admitted artwork. The old raw bytes must not retain the prior
+            // colorimetric route. No assertion of physical appearance.
+            let before_profile=changed.stamp;
+            assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+            draw();
+            assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),before_profile);
+            let p=capture();assert_eq!(p.stamp.route,ScientificRoute::P3ToSrgb);
+            let mut raw=s.reference_canvas(512).unwrap();
+            Profile::DisplayP3.convert_pixels(&mut raw.rgba,Profile::Srgb);
+            assert_eq!(p.pixels,raw);
+        }
+        assert_eq!(gpu.errors(),0,"native GPU validation errors");
+    }
+}

@@ -13,11 +13,14 @@ use procraft_core::{
     tr,
 };
 
+mod optical;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum View {
     #[default]
     Harmony,
     Layer,
+    Optics,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Backing {
@@ -44,11 +47,14 @@ pub(crate) struct ReferenceLab {
     view: View,
     backing: Backing,
     opacity: u8,
+    optical: optical::OpticalState,
     cache: Option<(u32, HarmonyKind, Option<Anchor>)>,
     #[cfg(test)]
     toggle_rect: Option<Rect>,
     #[cfg(test)]
     layer_rect: Option<Rect>,
+    #[cfg(test)]
+    optics_rect: Option<Rect>,
     #[cfg(test)]
     black_rect: Option<Rect>,
     #[cfg(test)]
@@ -63,11 +69,14 @@ impl Default for ReferenceLab {
             view: View::Harmony,
             backing: Backing::Canvas,
             opacity: 50,
+            optical: optical::OpticalState::default(),
             cache: None,
             #[cfg(test)]
             toggle_rect: None,
             #[cfg(test)]
             layer_rect: None,
+            #[cfg(test)]
+            optics_rect: None,
             #[cfg(test)]
             black_rect: None,
             #[cfg(test)]
@@ -131,7 +140,7 @@ impl ReferenceLab {
         let description = if self.open {
             tr("Return to the geometric harmony wheel")
         } else {
-            tr("Open the Munsell harmony and layer opacity lab")
+            tr("Open the Munsell harmony, opacity and optical studies lab")
         };
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.open, description));
         let response = response.on_hover_text(description);
@@ -173,7 +182,7 @@ impl ReferenceLab {
             ui.set_clip_rect(ui.clip_rect().intersect(rect));
             ui.set_max_width(rect.width());
             ui.set_min_width(rect.width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(self.view == View::Harmony, tr("Munsell")).clicked() {
                     self.view = View::Harmony;
                 }
@@ -185,6 +194,9 @@ impl ReferenceLab {
                 if layer.clicked() {
                     self.view = View::Layer;
                 }
+                let optics = ui.selectable_label(self.view == View::Optics,tr("Optics"));
+                #[cfg(test)]{self.optics_rect=Some(optics.rect);}
+                if optics.clicked(){self.view=View::Optics;}
             });
             let remaining = (rect.bottom() - ui.cursor().top()).max(10.);
             egui::ScrollArea::vertical()
@@ -194,6 +206,10 @@ impl ReferenceLab {
                 .show(ui, |ui| match self.view {
                     View::Harmony => self.harmony(ui, rgb, kind),
                     View::Layer => self.layer(ui, rgb, canvas, secondary),
+                    View::Optics => {
+                        #[cfg(test)]{self.last=None;}
+                        self.optical.show(ui,rgb,canvas,secondary);
+                    }
                 });
         });
     }
@@ -466,5 +482,157 @@ mod tests {
         run(&mut lab, vec![]);
         assert_eq!(lab.last, compare_over(0, 0xffffff, 50).map(Report::Layer));
         assert_eq!(lab.backing, Backing::White);
+    }
+
+    #[test]
+    fn colour_education_native_optics_docked_tab_and_pin_leave_the_actual_document_unchanged(){
+        use crate::colours::{Colours,Mode,to_hex};
+        use procraft_core::optical_study::{self as optics,Pattern,Fraction};
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let(mut look,mut drop)=(crate::look::Look::default(),crate::colour_drop::ColourDrop::default());
+        let session=CanvasSession::new(64,64);let mut colours=Colours::default();
+        colours.mode=Mode::Harmony;let original=0x35547b;
+        colours.set_rgb(&session,original);session.set_brush_opacity(0.37);
+        let[r,g,b]=of_hex(0xcc4099);assert!(session.set_background_color(r,g,b,true));session.set_background_visible(false);
+        colours.panel_shown(true);
+        let initial=session.info();let layers=session.layers();let background=session.background();
+        let paint=session.color();let secondary=colours.secondary;let history=colours.history.colours();
+        let palettes=colours.palettes.list();let default=colours.palettes.default_palette();
+        let button=Rect::from_min_size(pos2(1000.,10.),vec2(40.,40.));let mut history_shown=true;let mut step=0;
+        let mut run=|colours:&mut Colours,events:Vec<Event>|{
+            step+=1;
+            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,900.))),
+                time:Some(f64::from(step)/60.),events,..Default::default()};
+            let mut out=ctx.clone().run_ui(raw,|ui|{
+                colours.show(ui.ctx(),&mut look,&session,&mut drop,button,&mut history_shown,&mut Vec::new());
+            });
+            out.textures_delta.clear();
+        };
+        fn press(run:&mut impl FnMut(&mut Colours,Vec<Event>),c:&mut Colours,at:Pos2){
+            run(c,vec![Event::PointerMoved(at)]);run(c,pointer(at,true));run(c,pointer(at,false));run(c,vec![]);
+        }
+        run(&mut colours,vec![]);run(&mut colours,vec![]);
+        assert!(!colours.pickers.reference_lab.open&&!colours.takes_keys());
+        let at=colours.pickers.reference_lab.toggle_rect.unwrap().center();
+        press(&mut run,&mut colours,at);
+        let at=colours.pickers.reference_lab.optics_rect.unwrap().center();
+        press(&mut run,&mut colours,at);
+        assert_eq!(colours.pickers.reference_lab.view,View::Optics);
+        assert!(colours.takes_keys()&&!colours.modal());
+        let l=optics::counts(&optics::context_cells(Pattern::Checker,Fraction::Half,false));
+        let r=optics::counts(&optics::context_cells(Pattern::Checker,Fraction::Half,true));
+        assert_eq!(colours.pickers.reference_lab.optical.last,Some(optical::Report::Context{
+            target:original,a:0,b:0xffffff,pattern:Pattern::Checker,fraction:Fraction::Half,
+            comparison:optical::Comparison::Distance,left:l,right:r
+        }));
+        // Opening and drawing the laboratory does not reach any
+        // paint/undo/history/palette owner.
+        let now=session.info();
+        assert_eq!((now.revision,now.opacity,now.can_undo,now.can_redo),(initial.revision,initial.opacity,initial.can_undo,initial.can_redo));
+        assert_eq!(session.layers(),layers);assert_eq!(session.background(),background);
+        assert_eq!(session.color(),paint);assert_eq!(to_hex(colours.rgb()),original);
+        assert_eq!(colours.secondary,secondary);assert_eq!(colours.history.colours(),history);
+        assert_eq!(colours.palettes.list(),palettes);assert_eq!(colours.palettes.default_palette(),default);
+
+        // Independent ordinary brush change may happen while the lab
+        // is open. The target stays pinned until an actual explicit UI
+        // click. Pinning itself changes no document color or history.
+        let explicit=0xa94317;
+        colours.set_rgb(&session,explicit);
+        run(&mut colours,vec![]);
+        assert!(matches!(colours.pickers.reference_lab.optical.last.as_ref(),Some(optical::Report::Context{target,..}) if *target==original));
+        let after_brush=session.info();let brush=session.color();let history=colours.history.colours();
+        let at=colours.pickers.reference_lab.optical.hits.pin.unwrap().center();
+        press(&mut run,&mut colours,at);
+        assert!(matches!(colours.pickers.reference_lab.optical.last.as_ref(),Some(optical::Report::Context{target,..}) if *target==explicit));
+        let at=colours.pickers.reference_lab.toggle_rect.unwrap().center();press(&mut run,&mut colours,at);
+        assert!(!colours.pickers.reference_lab.open&&!colours.takes_keys());
+        let final_info=session.info();
+        assert_eq!((final_info.revision,final_info.opacity,final_info.can_undo,final_info.can_redo),
+            (after_brush.revision,after_brush.opacity,after_brush.can_undo,after_brush.can_redo));
+        assert_eq!(session.color(),brush);assert_eq!(to_hex(colours.rgb()),explicit);
+        assert_eq!(session.layers(),layers);assert_eq!(session.background(),background);
+        assert_eq!(colours.history.colours(),history);assert_eq!(colours.secondary,secondary);
+        assert_eq!(colours.palettes.list(),palettes);assert_eq!(colours.palettes.default_palette(),default);
+    }
+
+    #[test]
+    fn colour_education_native_optics_real_cells_pattern_fraction_planes_and_missing_inputs(){
+        use procraft_core::optical_study::{self as optics,Fraction,Pattern,Scale};
+        use egui::epaint::ClippedShape;
+        let ctx=Context::default();crate::look::install_fonts(&ctx);let mut lab=ReferenceLab::default();lab.open=true;
+        // Same native ReferenceLab used by all picker placements. A
+        // tall viewport gives all controls and plates a visible clip
+        // without a test-only way to mutate local study state.
+        let rect=Rect::from_min_size(pos2(18.,18.),vec2(340.,800.));
+        let current=0x35547b;let secondary=0x2da231;let canvas=0xcc4099;
+        let mut step=0;
+        let mut frame=|lab:&mut ReferenceLab,events:Vec<Event>,available:bool|->Vec<ClippedShape>{
+            step+=1;
+            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(400.,850.))),
+                time:Some(f64::from(step)/60.),events,..Default::default()};
+            let mut out=ctx.clone().run_ui(raw,|ui|{
+                lab.show(ui,rect,current,HarmonyKind::Complementary,
+                    available.then_some((canvas,false)),available.then_some(secondary));
+            });
+            out.textures_delta.clear();out.shapes
+        };
+        fn click(frame:&mut impl FnMut(&mut ReferenceLab,Vec<Event>,bool)->Vec<ClippedShape>,lab:&mut ReferenceLab,at:Pos2,available:bool)->Vec<ClippedShape>{
+            frame(lab,vec![Event::PointerMoved(at)],available);
+            frame(lab,pointer(at,true),available);frame(lab,pointer(at,false),available);
+            frame(lab,vec![],available)
+        }
+        frame(&mut lab,vec![],true);frame(&mut lab,vec![],true);
+        let at=lab.optics_rect.unwrap().center();
+        let shapes=click(&mut frame,&mut lab,at,true);
+        let plates=lab.optical.hits.plates.unwrap();
+        // Read the actual emitted native egui rectangles, not just the
+        // mathematical report. Each same-color center occupies 4 x 4
+        // cells of both complete 16 x 16 plates, with the same exact
+        // RGB code and size. Distinct black/white grounds disambiguate
+        // the target from all surrounding cells.
+        let target=srgb(of_hex(current));
+        for plate in plates{
+            let inner=Rect::from_min_max(plate.min+plate.size()*(6./16.),plate.min+plate.size()*(10./16.));
+            let mut area=0.;let mut count=0;
+            for c in &shapes{
+                if let egui::Shape::Rect(r)=&c.shape{
+                    if r.fill==target&&plate.contains(r.rect.center())&&c.clip_rect.intersects(r.rect){
+                        assert!(inner.expand(0.05).contains_rect(r.rect));
+                        area+=r.rect.width()*r.rect.height();count+=1;
+                    }
+                }
+            }
+            assert_eq!(count,4,"four exact equal-area target row runs in actual native painter");
+            assert!((area-inner.width()*inner.height()).abs()<0.1);
+        }
+        let at=lab.optical.hits.quarter.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.dots.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.arrangement.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let a=optics::counts(&optics::context_cells(Pattern::Dots,Fraction::Quarter,false));
+        let b=optics::counts(&optics::context_cells(Pattern::Dots.next(),Fraction::Quarter,false));
+        assert_eq!(lab.optical.last,Some(optical::Report::Context{target:current,a:0,b:0xffffff,
+            pattern:Pattern::Dots,fraction:Fraction::Quarter,comparison:optical::Comparison::Arrangement,left:a,right:b}));
+        let at=lab.optical.hits.brush_pair.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.spatial.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.coarse.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let average=optics::area_average(current,secondary,Fraction::Quarter).unwrap();
+        assert_eq!(lab.optical.last,Some(optical::Report::Spatial{target:current,pattern:Pattern::Dots,scale:Scale::Coarse,average}));
+        let at=lab.optical.hits.canvas_pair.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let average=optics::area_average(current,canvas,Fraction::Quarter).unwrap();
+        assert_eq!(lab.optical.last,Some(optical::Report::Spatial{target:current,pattern:Pattern::Dots,scale:Scale::Coarse,average}));
+        // The separate missing-context view cannot silently invent a
+        // prior canvas source. It shows no numerical result until the
+        // user chooses an explicit available study pair.
+        frame(&mut lab,vec![],false);assert!(lab.optical.last.is_none());
+        let at=lab.optical.hits.neutral_pair.unwrap().center();click(&mut frame,&mut lab,at,false);
+        let average=optics::area_average(0,0xffffff,Fraction::Quarter).unwrap();
+        assert_eq!(lab.optical.last,Some(optical::Report::Spatial{target:current,pattern:Pattern::Dots,scale:Scale::Coarse,average}));
+        let at=lab.optical.hits.planes.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.brush_pair.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let at=lab.optical.hits.alpha_a_quarter.unwrap().center();click(&mut frame,&mut lab,at,true);
+        let result=optics::plane_order(current,secondary,0xffffff,25,50).unwrap();
+        assert_eq!(lab.optical.last,Some(optical::Report::Planes{target:current,result}));
+        assert_ne!(result.a_over_b,result.b_over_a);
     }
 }

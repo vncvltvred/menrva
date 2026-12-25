@@ -55,7 +55,7 @@ const REFRESH: Duration = Duration::from_millis(50);
 /// How often the window looks whether a read on its way has come.
 const READ_LOOK: Duration = Duration::from_millis(16);
 /// Held by a read of the windows' picture while it is made.
-static READS: Mutex<()> = Mutex::new(());
+pub(crate) static READS: Mutex<()> = Mutex::new(());
 /// The side of the picture of a model it shows.
 const MODEL_PIXELS: u32 = 720;
 

@@ -350,6 +350,24 @@ impl Palettes {
         })
     }
 
+    /// Append one complete ordered, displayable trajectory; preserve repeated
+    /// steps and exact source notation in the native-local note.
+    pub fn add_munsell_path(&self, spec:crate::munsell::path::Spec)->Option<MunsellPaletteReceipt> {
+        use crate::munsell::{chips,path::{compose,study_receipt}};
+        let refs=compose(spec)?;
+        if refs.len()>palette::SLOTS || refs.iter().any(|s|!chips()[s.selected].in_gamut) {return None}
+        let note=study_receipt(spec,&refs);
+        if note.chars().count()>palette::NOTE_CHARS_MAX || note.len()>palette::NOTE_BYTES_MAX {return None}
+        let mut p=Palette::new(format!("Munsell {}",spec.kind.label()),refs.iter().map(|s|Some(chips()[s.selected].rgb)));
+        p.note=Some(note);
+        let mut added=false;
+        self.change_if(|list,_|{
+            if list.contains(&p) {return false}
+            list.push(p);added=true;true
+        });
+        Some(MunsellPaletteReceipt{added,swatches:refs.len(),excluded_out_of_gamut:0,palettes_added:usize::from(added)})
+    }
+
     /// Notes remain native-local metadata, not interoperable swatches.
     pub const NOTE_CHARS_MAX: usize = palette::NOTE_CHARS_MAX;
     pub fn note_draft(&self, index: u32) -> Option<PaletteNoteDraft> {

@@ -132,6 +132,7 @@ pub enum Act {
     CanvasInfo,
     Study(procraft_core::ViewStudy),
     StudyGrey,
+    ScientificAtelier,
     AnimationAssist,
     PageAssist,
     TimeLapseReplay,
@@ -2121,6 +2122,7 @@ impl Actions {
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical().id_salt("color-study-scroll").max_height(list.height().max(0.)).show(ui,|ui|{
+                if ui.button(tr("Scientific Atelier")).clicked() { asked=Some(Act::ScientificAtelier); }
                 ui.label("Display only · does not change painting, saved colours or export");
                 if !showing.study_available {
                     ui.label("Flat canvas only. Current model/sphere view suspends this study.");
@@ -4553,9 +4555,10 @@ mod tests {
             let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,1600.))),
                 time:Some(page.time),events,..Default::default()};
             let mut act=None;
-            let output=page.ctx.clone().run_ui(raw,|ui|{
+            let mut output=page.ctx.clone().run_ui(raw,|ui|{
                 if let Some(Tapped::Act(a))=page.actions.study_page(ui,&mut page.look,body(),&showing){act=Some(a);}
             });
+            output.textures_delta.clear();
             (act,output.shapes)
         };
         let _=run(&mut page,vec![]);let (_,shapes)=run(&mut page,vec![]);
@@ -4567,6 +4570,13 @@ mod tests {
         let b=run(&mut page,vec![press(target,false)]).0;
         let c=run(&mut page,vec![]).0;
         assert_eq!(a.or(b).or(c),Some(Act::Study(ViewStudy::Value11)));
+        let (_, shapes)=run(&mut page,vec![]);
+        let atelier=drawn(&shapes,"Scientific Atelier").expect("actual Scientific Atelier button");
+        let _=run(&mut page,vec![Event::PointerMoved(atelier)]);
+        let a=run(&mut page,vec![press(atelier,true)]).0;
+        let b=run(&mut page,vec![press(atelier,false)]).0;
+        let c=run(&mut page,vec![]).0;
+        assert_eq!(a.or(b).or(c),Some(Act::ScientificAtelier));
     }
 
     #[test]

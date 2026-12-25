@@ -3978,6 +3978,7 @@ dependencies = [
  "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2",
  "swash",
  "syn 2.0.119",
  "thiserror 2.0.21",

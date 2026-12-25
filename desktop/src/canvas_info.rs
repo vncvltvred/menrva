@@ -17,6 +17,28 @@ use procraft_core::{
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
 
+fn profile_capability_rows(ui:&mut Ui,title:&str,p:&procraft_core::IccCapability){
+    ui.separator();
+    ui.label(format!("{title}: {} ({:?}, {})",p.name,p.device,p.pcs));
+    let header=match p.header_intent{Some(0)=>"0 perceptual",Some(1)=>"1 media-relative colorimetric",
+        Some(2)=>"2 saturation",Some(3)=>"3 ICC-absolute colorimetric",_=>"unknown"};
+    ui.label(format!("{}: {header} ({})",tr("Header intent"),tr("informational, not selected")));
+    ui.label(format!("{}: {}; {}: {}",tr("Device to PCS"),p.to_pcs.label(),tr("PCS to device"),p.from_pcs.label()));
+    ui.label(format!("A2B0/1/2: {} / {} / {}",p.a2b[0].label(),p.a2b[1].label(),p.a2b[2].label()));
+    ui.label(format!("B2A0/1/2: {} / {} / {}",p.b2a[0].label(),p.b2a[1].label(),p.b2a[2].label()));
+    ui.label(format!("{} XYZ: {:.5}, {:.5}, {:.5}",tr("PCS white (D50, Y=1)"),p.pcs_white[0],p.pcs_white[1],p.pcs_white[2]));
+    if let Some(w)=p.media_white{
+        ui.label(format!("{} XYZ: {:.5}, {:.5}, {:.5}",tr("Declared media white tag (not measured here)"),w[0],w[1],w[2]));
+    }else{ui.label(tr("Media white tag unavailable"));}
+    if p.modern_tags>0||p.gamut_tag{
+        ui.label(format!("{}: {}; gamut tag {}",tr("Unsupported modern transform tag declarations"),p.modern_tags,
+            if p.gamut_tag{"declared, not evaluated"}else{"absent"}));
+    }
+    if p.directory_limited{ui.label(tr("Profile directory inspection capped at 200 entries"));}
+    if p.generated_fallback{ui.label(tr("Generated fallback: original built-in ICC bytes unavailable"));}
+    if !p.legacy_can_receive{ui.label(tr("No usable PCS-to-device transform"));}
+}
+
 const SCREEN: Themed = Themed(0xFF1F1F1F, 0xFFF3F3F3);
 const RAIL: Themed = Themed(0xFF272727, 0xFFEBEBEB);
 const CARD: Themed = Themed(0xFF252525, 0xFFEBEBEB);
@@ -461,6 +483,30 @@ impl CanvasInfo {
         };
         let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
         let rgb = (byte(*r) << 16) | (byte(*g) << 8) | byte(*b);
+        ui.collapsing(tr("Matrix gamut and ICC capability (diagnostic)"),|ui|{
+            if let Some(proof)=session.profile_capability_proof(rgb,&self.proof_target){
+                ui.label(proof.route);
+                ui.label(format!("{}: {} → {}",tr("Actual sample encodings"),proof.source_encoding,proof.target_encoding));
+                if let Some(matrix)=proof.matrix{
+                    ui.label(tr("Known built-in linear RGB cube, common D65 white. Raw channels before clipping:"));
+                    for (i,ch) in ["R","G","B"].into_iter().enumerate(){
+                        let state=if matrix.below[i]{"below zero"}else if matrix.above[i]{"above one"}else{"inside tolerance"};
+                        ui.label(format!("{ch} {:+.7}  {} {:+.7} ({state})",
+                            matrix.target_linear[i],tr("signed margin"),matrix.margin[i]));
+                    }
+                    ui.label(format!("{}: {}",tr("Known encoding boundary"),if matrix.outside(){"outside"}else{"inside tolerance"}));
+                    ui.label(format!("{}: {:.1e}",tr("Float round-off tolerance"),matrix.epsilon));
+                }else{
+                    ui.label(tr("No known built-in RGB matrix boundary for this pair. A clipped ICC/press result is not a gamut test."));
+                }
+                profile_capability_rows(ui,tr("RGB source profile"),&proof.source_rgb);
+                if let Some(press)=&proof.source_press{
+                    profile_capability_rows(ui,tr("Current canvas press"),press);
+                }
+                profile_capability_rows(ui,tr("Selected target profile"),&proof.target);
+                ui.label(tr("ICC file metadata is informational. The current engine picks its first usable A2B/B2A table; header intent, other declared intent tables, modern D2B/B2D and gamut tags do not select a transform here. No black-point compensation, calibrated device or exact press gamut claim."));
+            }else{ui.label(tr("Profile capability unavailable"));}
+        });
         let Some(report) = session.profile_proof(rgb, &self.proof_target) else {
             ui.label(tr("Profile transform unavailable"));
             return;

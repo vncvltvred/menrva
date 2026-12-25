@@ -652,9 +652,10 @@ mod tests {
                 events,
                 ..RawInput::default()
             };
-            let output = ctx.run_ui(raw, |ui| {
+            let mut output = ctx.run_ui(raw, |ui| {
                 shown = colours.show(ui.ctx(), &mut look, &session, &mut drop, button, &mut history, &mut Vec::new());
             });
+            output.textures_delta.clear();
             (crate::panel::body(shown), output.shapes)
         };
         let (body, _) = frame(&mut colours, vec![]);
@@ -675,8 +676,8 @@ mod tests {
             pos2(body.left() + 8.0, body.top() + HEADER_HEIGHT + 2.0),
             vec2(body.width() - 16.0, 440.0),
         );
-        let context = pos2(area.left() + area.width() * 0.25, area.top() + 68.0);
-        let appearance_at = pos2(area.left() + area.width() * 0.75, area.top() + 68.0);
+        let context = pos2(area.left() + area.width() / 6.0, area.top() + 68.0);
+        let appearance_at = pos2(area.left() + area.width() / 2.0, area.top() + 68.0);
         frame(&mut colours, pointer(context, true));
         frame(&mut colours, pointer(context, false));
         frame(&mut colours, vec![]);

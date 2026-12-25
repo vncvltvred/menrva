@@ -237,6 +237,95 @@ enum Pipe {
     Table(Vec<Stage>, Encoding),
 }
 
+/// Status of a declared intent table in this application's actual
+/// parser. Later present tables are not parsed merely for the audit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum IccTagState {
+    Absent,
+    Selected,
+    PresentNotEvaluated,
+    Unavailable,
+}
+impl IccTagState{
+    pub const fn label(self)->&'static str{match self{
+        Self::Absent=>"Absent in inspected directory",
+        Self::Selected=>"Selected by current parser",
+        Self::PresentNotEvaluated=>"Present; not evaluated",
+        Self::Unavailable=>"Declared; unavailable to current parser",
+    }}
+}
+
+/// Actual selected conversion branch, not a claim of ICC conformance,
+/// selectable rendering intent, calibrated device accuracy or gamut.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum IccPath{
+    Table{tag:&'static str,kind:[u8;4]},
+    MatrixTrc,
+    MatrixInverse,
+    MatrixIdentityFallback,
+    GrayTrc,
+    GrayInverse,
+    Unavailable,
+}
+impl IccPath{
+    pub const fn label(self)->&'static str{match self{
+        Self::Table{tag,..}=>tag,
+        Self::MatrixTrc=>"RGB matrix + TRCs",
+        Self::MatrixInverse=>"Inverse RGB matrix + inverse TRCs",
+        Self::MatrixIdentityFallback=>"Singular matrix: legacy identity inverse fallback",
+        Self::GrayTrc=>"Gray TRC",
+        Self::GrayInverse=>"Inverse gray TRC",
+        Self::Unavailable=>"No usable reverse transform",
+    }}
+}
+
+/// Read-only capability receipt for the exact admitted profile bytes.
+/// The PCS white is a normalized theoretical D50 reference, not paper
+/// or monitor measurement. Media white is only an explicitly present
+/// raw XYZ tag. A declared gamut tag or CLUT does not prove a boundary.
+#[derive(Clone,Debug,PartialEq)]
+pub struct IccCapability{
+    pub name:String,
+    pub device:Space,
+    pub pcs:&'static str,
+    pub pcs_white:[f64;3],
+    pub media_white:Option<[f64;3]>,
+    pub header_intent:Option<u32>,
+    pub to_pcs:IccPath,
+    pub from_pcs:IccPath,
+    /// Index 0 perceptual, 1 media-relative colorimetric, 2 saturation.
+    pub a2b:[IccTagState;3],
+    pub b2a:[IccTagState;3],
+    /// Declared D2B/B2D tags inspected in the bounded directory; this
+    /// version does not support selecting them.
+    pub modern_tags:usize,
+    pub gamut_tag:bool,
+    pub directory_limited:bool,
+    pub generated_fallback:bool,
+    /// Historical can_receive() result; even a singular matrix inverse
+    /// fallback remains accepted by that legacy API.
+    pub legacy_can_receive:bool,
+}
+#[derive(Clone,Copy,Debug)]
+struct IccAudit{
+    media_white:Option<[f64;3]>,header_intent:Option<u32>,
+    to_pcs:IccPath,from_pcs:IccPath,a2b:[IccTagState;3],b2a:[IccTagState;3],
+    modern_tags:usize,gamut_tag:bool,directory_limited:bool,generated_fallback:bool,
+}
+impl IccAudit{
+    fn generated()->Self{
+        Self{media_white:None,header_intent:None,to_pcs:IccPath::MatrixTrc,
+            from_pcs:IccPath::MatrixInverse,a2b:[IccTagState::Absent;3],b2a:[IccTagState::Absent;3],
+            modern_tags:0,gamut_tag:false,directory_limited:false,generated_fallback:true}
+    }
+}
+fn audit_inverse(m:[[f64;3];3])->IccPath{
+    let [[a,b,c],[d,e,f],[g,h,i]]=m;
+    // The exact determinant decision from the incumbent invert().
+    let det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
+    if det.abs()<1e-12{IccPath::MatrixIdentityFallback}else{IccPath::MatrixInverse}
+}
+
 /// An ICC profile as read: what its device colours are and how they reach the connection space.
 #[derive(Clone, Debug)]
 pub struct IccProfile {
@@ -246,6 +335,7 @@ pub struct IccProfile {
     pcs: Pcs,
     to_pcs: Pipe,
     from_pcs: Option<Pipe>,
+    audit:IccAudit,
     /// The file, to embed where the profile goes.
     pub bytes: Arc<Vec<u8>>,
 }
@@ -277,6 +367,7 @@ pub fn builtin(profile: crate::profile::Profile) -> Arc<IccProfile> {
                 [[0.4361, 0.3851, 0.1431], [0.2225, 0.7169, 0.0606], [0.0139, 0.0971, 0.7141]],
             ),
             from_pcs: None,
+            audit:IccAudit::generated(),
             bytes: Arc::new(Vec::new()),
         })
     })
@@ -357,20 +448,42 @@ impl IccProfile {
         };
         let count = b.u32(128)? as usize;
         let mut tags = std::collections::HashMap::new();
+        let mut declared=std::collections::HashSet::new();
         for i in 0..count.min(200) {
             let at = 132 + 12 * i;
             let (sig, offset, size) = (b.sig(at)?, b.u32(at + 4)? as usize, b.u32(at + 8)? as usize);
+            declared.insert(sig);
             if offset.checked_add(size).is_some_and(|end| end <= bytes.len()) {
                 tags.insert(sig, (offset, size));
             }
         }
         let tag = |name: &[u8; 4]| tags.get(name).copied();
         let name = tag(b"desc").and_then(|(o, s)| text(&b, o, s)).unwrap_or_default();
-        let table = |names: [&[u8; 4]; 3], inputs: usize, outputs: usize, to_pcs: bool| {
-            names.iter().find_map(|n| tag(n).and_then(|(o, _)| read_table(&b, o, inputs, outputs, to_pcs, pcs)))
+        let table = |names: [&'static [u8; 4]; 3], inputs: usize, outputs: usize, to_pcs: bool| {
+            // Preserve the incumbent first-usable order. Capture which
+            // branch was actually read; do not parse additional CLUTs
+            // after selection, change tag precedence or infer gamut.
+            let mut states=[IccTagState::Absent;3];
+            let mut found=None;
+            let mut path=IccPath::Unavailable;
+            for (i,n) in names.into_iter().enumerate(){
+                let Some((o,_))=tag(n) else{
+                    if declared.contains(n){states[i]=IccTagState::Unavailable;}
+                    continue;
+                };
+                if found.is_some(){states[i]=IccTagState::PresentNotEvaluated;continue;}
+                if let Some(pipe)=read_table(&b,o,inputs,outputs,to_pcs,pcs){
+                    states[i]=IccTagState::Selected;
+                    path=IccPath::Table{tag:std::str::from_utf8(n).expect("fixed ASCII signature"),
+                        kind:b.sig(o).expect("selected table has signature")};
+                    found=Some(pipe);
+                }else{states[i]=IccTagState::Unavailable;}
+            }
+            (found,states,path)
         };
         let n = space.channels();
-        let to_pcs = match table([b"A2B0", b"A2B1", b"A2B2"], n, 3, true) {
+        let (selected,a2b,to_path)=table([b"A2B0", b"A2B1", b"A2B2"],n,3,true);
+        let to_pcs = match selected {
             Some(p) => p,
             None => match space {
                 Space::Rgb => {
@@ -385,8 +498,35 @@ impl IccProfile {
                 Space::Cmyk => return None,
             },
         };
-        let from_pcs = table([b"B2A0", b"B2A1", b"B2A2"], 3, n, false);
-        Some(IccProfile { name, space, pcs, to_pcs, from_pcs, bytes: Arc::new(bytes.to_vec()) })
+        let (from_pcs,b2a,from_path)=table([b"B2A0", b"B2A1", b"B2A2"],3,n,false);
+        let to_path=match &to_pcs{
+            Pipe::Matrix(..)=>IccPath::MatrixTrc,Pipe::Gray(..)=>IccPath::GrayTrc,Pipe::Table(..)=>to_path,
+        };
+        let from_path=if from_pcs.is_some(){from_path}else{match &to_pcs{
+            Pipe::Matrix(_,m)=>audit_inverse(*m),Pipe::Gray(..)=>IccPath::GrayInverse,
+            Pipe::Table(..)=>IccPath::Unavailable,
+        }};
+        let media_white=tag(b"wtpt").and_then(|(o,size)|{
+            if size<20||b.sig(o)?!=*b"XYZ "{return None;}
+            Some([b.s15(o+8)?,b.s15(o+12)?,b.s15(o+16)?])
+        });
+        let modern_tags=[b"D2B0",b"D2B1",b"D2B2",b"D2B3",b"B2D0",b"B2D1",b"B2D2",b"B2D3"]
+            .into_iter().filter(|n|declared.contains(*n)).count();
+        let audit=IccAudit{media_white,header_intent:b.u32(64),to_pcs:to_path,from_pcs:from_path,
+            a2b,b2a,modern_tags,gamut_tag:declared.contains(b"gamt"),directory_limited:count>200,generated_fallback:false};
+        Some(IccProfile { name, space, pcs, to_pcs, from_pcs, audit, bytes: Arc::new(bytes.to_vec()) })
+    }
+
+    /// Exact parser capability receipt. No raw LUT re-reading or color
+    /// conversion on demand; legacy CMS behavior remains unchanged.
+    pub fn capability(&self)->IccCapability{
+        let a=self.audit;
+        IccCapability{name:self.name.clone(),device:self.space,
+            pcs:match self.pcs{Pcs::Xyz=>"CIE XYZ (D50)",Pcs::Lab=>"CIE Lab (D50)"},
+            pcs_white:D50,media_white:a.media_white,header_intent:a.header_intent,
+            to_pcs:a.to_pcs,from_pcs:a.from_pcs,a2b:a.a2b,b2a:a.b2a,modern_tags:a.modern_tags,
+            gamut_tag:a.gamut_tag,directory_limited:a.directory_limited,generated_fallback:a.generated_fallback,
+            legacy_can_receive:self.can_receive()}
     }
 
     /// `device` (0..1 each) in the connection space, as D50 XYZ (white's Y 1).
@@ -816,6 +956,54 @@ mod tests {
 
     fn ours(p: Profile) -> IccProfile {
         IccProfile::parse(&crate::icc::icc(p)).unwrap()
+    }
+
+    fn tag_row(bytes:&[u8],tag:&[u8;4])->usize{
+        let n=u32::from_be_bytes(bytes[128..132].try_into().unwrap())as usize;
+        (0..n).map(|i|132+12*i).find(|&i|&bytes[i..i+4]==tag).unwrap()
+    }
+    #[test]
+    fn actual_icc_capabilities_distinguish_selected_refused_and_header_intent(){
+        let builtin=ours(Profile::Srgb).capability();
+        assert_eq!(builtin.to_pcs,IccPath::MatrixTrc);
+        assert_eq!(builtin.from_pcs,IccPath::MatrixInverse);
+        assert_eq!(builtin.pcs_white,D50);
+        assert!(builtin.media_white.is_some()&&builtin.legacy_can_receive&&!builtin.generated_fallback);
+        assert_eq!(builtin.a2b,[IccTagState::Absent;3]);
+        let mut bytes=crate::cmyk::profile();
+        let original=IccProfile::parse(&bytes).unwrap().capability();
+        assert_eq!(original.to_pcs,IccPath::Table{tag:"A2B0",kind:*b"mft2"});
+        assert_eq!(original.from_pcs,IccPath::Table{tag:"B2A0",kind:*b"mft2"});
+        assert_eq!(original.a2b,[IccTagState::Selected,IccTagState::PresentNotEvaluated,IccTagState::PresentNotEvaluated]);
+        bytes[64..68].copy_from_slice(&3u32.to_be_bytes());
+        let i=tag_row(&bytes,b"A2B0");bytes[i+4..i+8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let i=tag_row(&bytes,b"B2A0");bytes[i..i+4].copy_from_slice(b"gamt");
+        let i=tag_row(&bytes,b"A2B2");bytes[i..i+4].copy_from_slice(b"D2B3");
+        let shifted=IccProfile::parse(&bytes).unwrap().capability();
+        assert_eq!(shifted.header_intent,Some(3));
+        assert_eq!(shifted.to_pcs,IccPath::Table{tag:"A2B1",kind:*b"mft2"});
+        assert_eq!(shifted.from_pcs,IccPath::Table{tag:"B2A1",kind:*b"mft2"});
+        assert_eq!(shifted.a2b,[IccTagState::Unavailable,IccTagState::Selected,IccTagState::Absent]);
+        assert_eq!(shifted.b2a,[IccTagState::Absent,IccTagState::Selected,IccTagState::PresentNotEvaluated]);
+        assert_eq!(shifted.modern_tags,1);assert!(shifted.gamut_tag);
+        let i=tag_row(&bytes,b"B2A1");bytes[i..i+4].copy_from_slice(b"Bxxx");
+        let i=tag_row(&bytes,b"B2A2");bytes[i..i+4].copy_from_slice(b"Byyy");
+        let input=IccProfile::parse(&bytes).unwrap().capability();
+        assert_eq!(input.from_pcs,IccPath::Unavailable);assert!(!input.legacy_can_receive);
+    }
+    #[test]
+    fn singular_matrix_reports_actual_legacy_identity_fallback(){
+        let mut bytes=crate::icc::icc(Profile::Srgb);
+        let r=tag_row(&bytes,b"rXYZ");
+        let off=|b:&[u8],row:usize|u32::from_be_bytes(b[row+4..row+8].try_into().unwrap())as usize;
+        let red=bytes[off(&bytes,r)+8..off(&bytes,r)+20].to_vec();
+        for tag in [b"gXYZ",b"bXYZ"]{
+            let o=off(&bytes,tag_row(&bytes,tag));
+            bytes[o+8..o+20].copy_from_slice(&red);
+        }
+        let p=IccProfile::parse(&bytes).unwrap();
+        assert!(p.can_receive()); // incumbent behavior, audit does not repair it
+        assert_eq!(p.capability().from_pcs,IccPath::MatrixIdentityFallback);
     }
 
     #[test]

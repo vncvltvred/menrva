@@ -234,6 +234,7 @@ pub struct Interface {
     gesture_controls: crate::gesture_controls::GestureControls,
     /// Canvas information, while it is open.
     canvas_info: Option<crate::canvas_info::CanvasInfo>,
+    scientific_atelier: Option<crate::scientific_atelier::Atelier>,
     /// The reference window.
     reference: crate::reference::Reference,
     /// The Reference windows opened besides the artwork's own, while a plugin lets more be open.
@@ -397,6 +398,7 @@ impl Interface {
             gestures: procraft_core::GestureSettings::new(crate::files::kept_gestures()),
             gesture_controls: crate::gesture_controls::GestureControls::default(),
             canvas_info: None,
+            scientific_atelier: None,
             reference: crate::reference::Reference::default(),
             more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
@@ -501,6 +503,7 @@ impl Interface {
     /// `session` is shown now (at `scale` window pixels a point): it paints in the colour chosen.
     pub fn opened(&mut self, session: &Arc<CanvasSession>, scale: f32) {
         // each artwork its own Reference windows, none if it never had one
+        self.scientific_atelier=None;
         self.reference.restore(session);
         self.more_references =
             (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
@@ -536,6 +539,7 @@ impl Interface {
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
+        self.scientific_atelier=None;
         // what is open over the whole canvas ends with its artwork (another file, read meanwhile, comes in
         // whatever is open): the brush studio and the guide's editor keep what was done, a crop is let
         // go. They stood over the next artwork, where the guide's changed that one's guide, Cancel too late
@@ -671,7 +675,15 @@ impl Interface {
         input.flush(session);
         let typing = self.typing;
         self.gallery_button = None;
+        let studying = self.scientific_atelier.is_some();
         self.show_frame(ui, session, input);
+        // Keep the existing pending input flush, but suspend ordinary
+        // plugin/held-tool dispatch while this read-only page owns the UI.
+        if studying || self.scientific_atelier.is_some() {
+            self.typing = ui.ctx().memory(|m| m.focused().is_some());
+            input.keys_taken = self.keys_taken();
+            return;
+        }
         let ctx = ui.ctx().clone();
         self.plugin_commands(&ctx, session);
         // the colour as it now is kept (written only as it changes)
@@ -691,6 +703,16 @@ impl Interface {
     fn show_frame(&mut self, ui: &mut Ui, session: &std::sync::Arc<CanvasSession>, input: &mut Input) {
         let ctx = ui.ctx().clone();
         self.style_once(&ctx);
+        // A dedicated read-only page suppresses ordinary painting/pen commands before they run.
+        if let Some(atelier)=self.scientific_atelier.as_mut() {
+            self.canvas_rect=Rect::NOTHING;
+            input.covered=true;
+            input.hover_shown=false;
+            if atelier.show(&ctx,session){ self.scientific_atelier=None; }
+            session.set_backdrops(Vec::new());
+            self.popover_open=false;
+            return;
+        }
         // how big each part of the interface shows, as the plugins on say, before any of it draws
         crate::panel::set_part_scales(&ctx, &self.prefs.plugins);
         if let Some((Some(part), size)) = self.actions_panel.held_size() {
@@ -3918,6 +3940,10 @@ impl Interface {
                 }
             }
             Some(Act::StudyGrey) => session.set_grey_view(true),
+            Some(Act::ScientificAtelier) => {
+                self.open=None;
+                self.scientific_atelier=Some(Default::default());
+            }
             Some(Act::CanvasInfo) => {
                 self.open = None;
                 self.canvas_info = Some(crate::canvas_info::CanvasInfo::new(
@@ -4330,7 +4356,7 @@ impl Interface {
 
     /// A hex keypad, or text being edited, takes the keys (a text field's are egui's own).
     fn keys_taken(&self) -> bool {
-        self.text.editing()
+        self.scientific_atelier.is_some() || self.text.editing()
             || ((self.open == Some(Popover::Colour)
                 || self.colours.floating_controls_visible())
                 && self.colours.takes_keys())
@@ -4351,6 +4377,7 @@ impl Interface {
             || self.guide_editor.open
             || self.gesture_controls.open
             || self.canvas_info.is_some()
+            || self.scientific_atelier.is_some()
             || self.actions_panel.store.window_open()
             || self.settings)
     }

@@ -74,6 +74,8 @@ mod questions;
 mod quick_menu;
 mod recolor;
 mod reference;
+mod scientific_atelier;
+mod scientific_reference_panel;
 mod screen;
 mod scroll;
 mod selection;

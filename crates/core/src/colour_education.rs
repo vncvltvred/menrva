@@ -80,10 +80,10 @@ pub struct LayerComparison {
     pub encoded: u32,
     pub linear: u32,
 }
-fn decode(c: f64) -> f64 {
+pub(crate) fn decode(c: f64) -> f64 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
-fn encode(c: f64) -> f64 {
+pub(crate) fn encode(c: f64) -> f64 {
     if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 fn byte(rgb: u32, shift: u32) -> u32 {

@@ -149,6 +149,28 @@ pub struct ReferencePictureSize {
     pub height: u32,
 }
 
+
+/// Exact profile owner of the Reference cache. In particular a plain
+/// assignment on a newly-made canvas need not create an undo step. Retain
+/// the actual ICC Arc to prevent pointer reuse and stale proof attribution.
+#[derive(Clone)]
+pub(crate) struct ReferenceCanvasProfile {
+    builtin: procraft_engine::profile::Profile,
+    icc: Option<Arc<procraft_engine::cms::IccProfile>>,
+}
+impl ReferenceCanvasProfile {
+    fn of(doc:&procraft_engine::document::Document)->Self{
+        Self{builtin:doc.profile,icc:doc.icc.as_ref().map(|icc|icc.0.clone())}
+    }
+    fn matches(&self,doc:&procraft_engine::document::Document)->bool{
+        self.builtin==doc.profile&&match (&self.icc,&doc.icc){
+            (None,None)=>true,
+            (Some(a),Some(b))=>Arc::ptr_eq(a,&b.0),
+            _=>false,
+        }
+    }
+}
+
 /// How many times the canvas's composite has been drawn: a stroke under way draws it again as it
 /// goes.
 fn composites(st: &crate::State) -> u64 {
@@ -320,13 +342,13 @@ impl CanvasSession {
         let edits = self.edits();
         {
             let st = self.shared.lock();
-            if let Some((at, drawn, side, picture)) = &st.reference_canvas
-                && (*at, *drawn, *side) == (edits, composites(&st), max_side)
+            if let Some((at, drawn, side, picture, profile)) = &st.reference_canvas
+                && (*at, *drawn, *side) == (edits, composites(&st), max_side) && profile.matches(&st.doc)
             {
                 return Some(picture.as_ref().clone());
             }
         }
-        let (pending, laid, drawn, proof) = {
+        let (pending, laid, drawn, proof, profile) = {
             let (mut guard, laid) = self.shared.lock_beside_frames();
             let st = &mut *guard;
             // (none rather than a composite never made: a canvas made anew, its first frame to come)
@@ -334,6 +356,7 @@ impl CanvasSession {
                 return None;
             }
             let proof = proof_table(&st.doc);
+            let profile=ReferenceCanvasProfile::of(&st.doc);
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
             let pending = if laid {
                 canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side, &[])
@@ -341,7 +364,7 @@ impl CanvasSession {
                 canvas.start_composite_thumbnail_as_laid(gpu, max_side)
             };
             // (what it read: the composite as drawn up to now)
-            (pending, laid, canvas.composites(), proof)
+            (pending, laid, canvas.composites(), proof, profile)
         };
         let mut t = pending.pixels().ok()?;
         if let Some(table) = proof {
@@ -349,7 +372,7 @@ impl CanvasSession {
         }
         let picture = crate::ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba };
         if laid {
-            self.shared.lock().reference_canvas = Some((edits, drawn, max_side, Arc::new(picture.clone())));
+            self.shared.lock().reference_canvas = Some((edits, drawn, max_side, Arc::new(picture.clone()), profile));
         }
         Some(picture)
     }
@@ -361,7 +384,8 @@ impl CanvasSession {
     pub fn reference_canvas_changed(&self) -> bool {
         let edits = self.edits();
         let st = self.shared.lock();
-        st.reference_canvas.as_ref().is_none_or(|(at, drawn, ..)| (*at, *drawn) != (edits, composites(&st)))
+        st.reference_canvas.as_ref().is_none_or(|(at, drawn, _, _, profile)|
+            (*at, *drawn) != (edits, composites(&st)) || !profile.matches(&st.doc))
     }
 
     /// How many Reference windows the artwork has: its own (shown or not), then those opened
@@ -449,9 +473,316 @@ impl CanvasSession {
     }
 }
 
+
+// Scientific Atelier: bounded Rust-only source receipts. The ordinary
+// Reference window/cache is unchanged; these types do not enter UniFFI,
+// a document, history, plug-in API, a brush or any export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScientificSource { Canvas, Reference(u32) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScientificRoute {
+    BuiltinSrgb,
+    P3ToSrgb,
+    PressProofP3ToSrgb,
+    ReferenceProxySrgb,
+}
+impl ScientificRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BuiltinSrgb => "Native Reference canvas · sRGB display codes",
+            Self::P3ToSrgb => "Native Reference canvas · Display P3 → clipped sRGB",
+            Self::PressProofP3ToSrgb => "Native Reference press-proof preview · P3 → clipped sRGB",
+            Self::ReferenceProxySrgb => "Stored Reference picture · sRGB display interpretation; original ICC and extent unverified",
+        }
+    }
+}
+
+/// Transient receipt, only meaningful with this currently held session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScientificStamp {
+    pub source: ScientificSource,
+    pub edits: u64,
+    pub composite: u64,
+    pub route: ScientificRoute,
+    pub profile: String,
+    revision: u64,
+    profile_key: usize,
+    dimensions: [u32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct ScientificSnapshot {
+    pub stamp: ScientificStamp,
+    pub pixels: crate::ThumbnailImage,
+    pub encoding: crate::scientific_analysis::Encoding,
+    /// Original canvas extent or actual retained reference proxy extent.
+    /// This never purports to know the original imported photo's extent.
+    pub source_dimensions: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScientificSnapshotError {
+    Unavailable,
+    FlatOnly,
+    UnsupportedProfile,
+    TooLarge,
+    InvalidImage,
+    Changed,
+}
+impl std::fmt::Display for ScientificSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "No current canvas or stored Reference picture.",
+            Self::FlatOnly => "Scientific Atelier reads flat artwork only, not a lit 3D view.",
+            Self::UnsupportedProfile => "This profile has no verified sRGB study route. No colorimetric report was made.",
+            Self::TooLarge => "Stored Reference exceeds the bounded study input limit.",
+            Self::InvalidImage => "Stored Reference could not be decoded as a bounded picture.",
+            Self::Changed => "Source changed during capture; refresh the study.",
+        })
+    }
+}
+impl std::error::Error for ScientificSnapshotError {}
+
+const SCIENTIFIC_SIDE: u32 = 512;
+const SCIENTIFIC_REFERENCE_BYTES: usize = 32 * 1024 * 1024;
+
+fn scientific_reference(st: &crate::State, index: u32) -> Option<Arc<Vec<u8>>> {
+    match index.checked_sub(1) {
+        None => st.reference_picture.clone(),
+        Some(i) => st.more_references.get(i as usize)?.picture.clone(),
+    }
+}
+
+fn scientific_stamp(st: &crate::State, source: ScientificSource) -> Result<ScientificStamp, ScientificSnapshotError> {
+    use procraft_engine::profile::Profile;
+    use ScientificSnapshotError as E;
+    let (route, profile, key, dimensions, revision) = match source {
+        ScientificSource::Reference(index) => {
+            let picture = scientific_reference(st, index).ok_or(E::Unavailable)?;
+            if picture.len() > SCIENTIFIC_REFERENCE_BYTES { return Err(E::TooLarge); }
+            (ScientificRoute::ReferenceProxySrgb, "Stored Reference proxy".to_owned(),
+             Arc::as_ptr(&picture) as usize, [0, 0], st.revision)
+        }
+        ScientificSource::Canvas => {
+            if st.scene_shown() || st.sphere.is_some() { return Err(E::FlatOnly); }
+            if st.canvas.is_none() || st.gpu.is_none() { return Err(E::Unavailable); }
+            let profile = st.doc.profile_name();
+            let (route, key) = if let Some(press) = st.doc.press() {
+                // Existing Reference readback already applies exactly this
+                // owned press proof into built-in P3. Do not apply it twice.
+                if !press.can_receive() || st.doc.profile != Profile::DisplayP3 {
+                    return Err(E::UnsupportedProfile);
+                }
+                (ScientificRoute::PressProofP3ToSrgb, Arc::as_ptr(&press) as usize)
+            } else if st.doc.icc.is_some() {
+                // Custom RGB ICC routes need their own independently
+                // validated display receipt; a similarly named ICC is not
+                // the built-in matrix. Fail closed this tranche.
+                return Err(E::UnsupportedProfile);
+            } else if st.doc.profile.is_p3() {
+                (ScientificRoute::P3ToSrgb, 0)
+            } else {
+                (ScientificRoute::BuiltinSrgb, 0)
+            };
+            (route, profile, key, [st.doc.width(), st.doc.height()], 0)
+        }
+    };
+    Ok(ScientificStamp {
+        source, route, profile, profile_key: key, dimensions, revision,
+        edits: if source == ScientificSource::Canvas { st.edits() } else { 0 },
+        composite: if source == ScientificSource::Canvas { composites(st) } else { 0 },
+    })
+}
+
+fn bounded_reference_image(bytes: &[u8]) -> Result<image::RgbaImage, ScientificSnapshotError> {
+    use ScientificSnapshotError as E;
+    if bytes.len() > SCIENTIFIC_REFERENCE_BYTES { return Err(E::TooLarge); }
+    let reader = || {
+        let mut r = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| E::InvalidImage)?;
+        // Existing native reference windows retain PNG/JPEG display pixels.
+        if !matches!(r.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+            return Err(E::InvalidImage);
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(PICTURE_MOST);
+        limits.max_image_height = Some(PICTURE_MOST);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        r.limits(limits);
+        Ok(r)
+    };
+    let (w,h) = reader()?.into_dimensions().map_err(|_| E::InvalidImage)?;
+    if w==0 || h==0 || w>PICTURE_MOST || h>PICTURE_MOST { return Err(E::TooLarge); }
+    let decoded=reader()?.decode().map_err(|_| E::InvalidImage)?.into_rgba8();
+    if decoded.dimensions()!=(w,h) { return Err(E::InvalidImage); }
+    Ok(decoded)
+}
+
+/// Scale the actual stored reference proxy in linear sRGB with fractional
+/// box area and alpha-weighted unassociated output. No encoded averaging,
+/// no color from a transparent texel, never an enlargement. The existing
+/// saved reference bytes are not altered.
+fn scientific_reference_resize(source: image::RgbaImage, max_side:u32)->image::RgbaImage {
+    let (sw,sh)=source.dimensions();
+    let side=sw.max(sh);
+    if side<=max_side{return source;}
+    let scaled=|n:u32| ((u64::from(n)*u64::from(max_side)+u64::from(side)/2)/u64::from(side)).max(1) as u32;
+    let (dw,dh)=(scaled(sw),scaled(sh));
+    let decode:[f64;256]=std::array::from_fn(|i|{
+        let v=i as f64/255.;
+        if v<=0.04045 {v/12.92}else{((v+0.055)/1.055).powf(2.4)}
+    });
+    let encode=|v:f64|{
+        let v=v.clamp(0.,1.);
+        let e=if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055};
+        (e*255.).round().clamp(0.,255.)as u8
+    };
+    let mut output=image::RgbaImage::new(dw,dh);
+    for y in 0..dh {
+        let (top,bottom)=(y*sh,(y+1)*sh);
+        for x in 0..dw {
+            let (left,right)=(x*sw,(x+1)*sw);
+            let mut alpha=0.;
+            let mut rgb=[0.;3];
+            for sy in top/dh..bottom.div_ceil(dh) {
+                let wy=bottom.min((sy+1)*dh)-top.max(sy*dh);
+                for sx in left/dw..right.div_ceil(dw) {
+                    let wx=right.min((sx+1)*dw)-left.max(sx*dw);
+                    let area=f64::from(wx)*f64::from(wy);
+                    let [r,g,b,a]=source.get_pixel(sx,sy).0;
+                    let weight=area*f64::from(a)/255.;
+                    alpha+=weight;
+                    for (out,c) in rgb.iter_mut().zip([r,g,b]) {*out+=weight*decode.get(usize::from(c)).copied().unwrap_or(0.);}
+                }
+            }
+            let a=(alpha/(f64::from(sw)*f64::from(sh))*255.).round().clamp(0.,255.)as u8;
+            let [r,g,b]=rgb;
+            let p=if a==0||alpha==0.{[0;4]}else{[encode(r/alpha),encode(g/alpha),encode(b/alpha),a]};
+            output.put_pixel(x,y,image::Rgba(p));
+        }
+    }
+    output
+}
+
+fn scientific_cached_canvas(st:&crate::State,stamp:&ScientificStamp,pixels:&crate::ThumbnailImage)->bool{
+    st.reference_canvas.as_ref().is_some_and(|(edits,drawn,side,picture,profile)|
+        (*edits,*drawn,*side)==(stamp.edits,stamp.composite,SCIENTIFIC_SIDE)
+        &&profile.matches(&st.doc)&&picture.as_ref()==pixels)
+}
+
+impl CanvasSession {
+    /// Lightweight current identity/provenance; does not draw or read GPU.
+    pub fn scientific_stamp(&self, source:ScientificSource)->Result<ScientificStamp,ScientificSnapshotError>{
+        scientific_stamp(&self.shared.lock(),source)
+    }
+    /// Off the frame thread only. At most a 512px longest side; ordinary
+    /// Reference cache/as-laid owner for canvas; bounded actual stored
+    /// proxy for an image. A changed generation refuses, not relabels.
+    pub fn scientific_snapshot(&self,source:ScientificSource)->Result<ScientificSnapshot,ScientificSnapshotError>{
+        use procraft_engine::profile::Profile;
+        use crate::scientific_analysis::Encoding;
+        use ScientificSnapshotError as E;
+        let before=self.scientific_stamp(source)?;
+        let (mut pixels,encoding,source_dimensions)=match source {
+            ScientificSource::Canvas=>{
+                let picture=self.reference_canvas(SCIENTIFIC_SIDE).ok_or(E::Unavailable)?;
+                (picture,Encoding::SrgbPremultipliedRgba8,before.dimensions)
+            }
+            ScientificSource::Reference(index)=>{
+                let bytes=scientific_reference(&self.shared.lock(),index).ok_or(E::Unavailable)?;
+                let decoded=bounded_reference_image(bytes.as_slice())?;
+                let size=[decoded.width(),decoded.height()];
+                let image=scientific_reference_resize(decoded,SCIENTIFIC_SIDE);
+                (crate::ThumbnailImage{width:image.width(),height:image.height(),rgba:image.into_raw()},
+                 Encoding::SrgbStraightRgba8,size)
+            }
+        };
+        if pixels.width==0 || pixels.height==0 || pixels.width.max(pixels.height)>SCIENTIFIC_SIDE
+            || pixels.rgba.len()!=pixels.width as usize*pixels.height as usize*4 {return Err(E::InvalidImage);}
+        if source==ScientificSource::Canvas {
+            // The ordinary Reference owner can return an older as-laid
+            // composite while a stroke is pending. Only its actual cached
+            // laid tuple with the same captured profile owns our receipt.
+            let st=self.shared.lock();
+            if scientific_stamp(&st,source)?!=before || !scientific_cached_canvas(&st,&before,&pixels){
+                return Err(E::Changed);
+            }
+        }
+        if matches!(before.route,ScientificRoute::P3ToSrgb|ScientificRoute::PressProofP3ToSrgb){
+            Profile::DisplayP3.convert_pixels(&mut pixels.rgba,Profile::Srgb);
+        }
+        if self.scientific_stamp(source)?!=before{return Err(E::Changed);}
+        Ok(ScientificSnapshot{stamp:before,pixels,encoding,source_dimensions})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scientific_canvas_refuses_non_cached_as_laid_and_foreign_profile_receipt() {
+        // Guard-only fixture: no synthetic pixels are accepted as a
+        // successful scientific_snapshot or presented as a GPU read.
+        let session=CanvasSession::new(1,1);
+        let mut st=session.shared.lock();
+        let stamp=ScientificStamp{source:ScientificSource::Canvas,edits:st.edits(),
+            composite:composites(&st),route:ScientificRoute::BuiltinSrgb,profile:st.doc.profile_name(),
+            revision:0,profile_key:0,dimensions:[1,1]};
+        let pixels=crate::ThumbnailImage{width:1,height:1,rgba:vec![7,9,11,255]};
+        assert!(!scientific_cached_canvas(&st,&stamp,&pixels));
+        let profile=ReferenceCanvasProfile::of(&st.doc);
+        st.reference_canvas=Some((stamp.edits,stamp.composite,SCIENTIFIC_SIDE,Arc::new(pixels.clone()),profile));
+        assert!(scientific_cached_canvas(&st,&stamp,&pixels));
+        let wrong=crate::ThumbnailImage{width:1,height:1,rgba:vec![7,9,12,255]};
+        assert!(!scientific_cached_canvas(&st,&stamp,&wrong));
+        st.doc.profile=procraft_engine::profile::Profile::DisplayP3;
+        assert!(!scientific_cached_canvas(&st,&stamp,&pixels));
+        st.reference_canvas=None;
+    }
+
+
+    #[test]
+    fn scientific_reference_real_proxy_receipt_color_alpha_and_nonmutation() {
+        use crate::scientific_analysis::Encoding;
+        let session = CanvasSession::new(64,48);
+        let image=image::RgbaImage::from_raw(2,2,vec![255,0,0,255,0,255,0,128,0,0,255,0,50,60,70,255]).unwrap();
+        let mut bytes=Cursor::new(Vec::new());
+        image.write_to(&mut bytes,image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(bytes.into_inner());
+        let before=(session.edits(),session.reference_picture(),session.reference_window());
+        let src=ScientificSource::Reference(0);
+        let stamp=session.scientific_stamp(src).unwrap();
+        let snapshot=session.scientific_snapshot(src).unwrap();
+        assert_eq!(snapshot.stamp,stamp);
+        assert_eq!(snapshot.source_dimensions,[2,2]);
+        assert_eq!(snapshot.pixels.rgba,image.into_raw());
+        assert!(matches!(snapshot.encoding,Encoding::SrgbStraightRgba8));
+        assert_eq!(snapshot.stamp.route,ScientificRoute::ReferenceProxySrgb);
+        assert_eq!((session.edits(),session.reference_picture(),session.reference_window()),before);
+        assert!(matches!(session.scientific_snapshot(ScientificSource::Reference(7)),Err(ScientificSnapshotError::Unavailable)));
+        session.clear_reference_picture();
+        assert!(matches!(session.scientific_stamp(src),Err(ScientificSnapshotError::Unavailable)));
+        session.set_reference_picture(b"invalid PNG".to_vec());
+        assert_ne!(session.scientific_stamp(src).unwrap(),stamp);
+        assert!(matches!(session.scientific_snapshot(src),Err(ScientificSnapshotError::InvalidImage)));
+    }
+
+    #[test]
+    fn scientific_reference_fractional_box_uses_linear_light_and_alpha() {
+        let rgba=image::RgbaImage::from_raw(2,1,vec![0,0,0,255,255,255,255,255]).unwrap();
+        let out=scientific_reference_resize(rgba,1);
+        assert_eq!(out.dimensions(),(1,1));
+        assert_eq!(out.into_raw(),vec![188,188,188,255]);
+        let rgba=image::RgbaImage::from_raw(2,1,vec![255,0,0,255,0,0,255,0]).unwrap();
+        let out=scientific_reference_resize(rgba,1);
+        assert_eq!(out.into_raw(),vec![255,0,0,128]);
+        let rgba=image::RgbaImage::from_raw(3,1,vec![0,0,0,255,255,255,255,255,0,0,0,255]).unwrap();
+        let out=scientific_reference_resize(rgba,2);
+        assert_eq!(out.dimensions(),(2,1));
+        assert_eq!(out.into_raw(),vec![156,156,156,255,156,156,156,255]);
+    }
+
 
     fn state() -> ReferenceWindowState {
         ReferenceWindowState {

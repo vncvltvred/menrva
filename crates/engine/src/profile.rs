@@ -26,6 +26,34 @@ const SRGB_TO_P3: [[f32; 3]; 3] =
 
 const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+/// Round-off guard for the actual f32 D65 matrix coefficients. Raw
+/// channels and margins are still reported, without clamping. This is
+/// not a display calibration tolerance or perceptual difference metric.
+pub const MATRIX_GAMUT_EPSILON:f32=2.0e-6;
+
+/// A geometric encoding-boundary sample in the app's *known built-in*
+/// linear-light RGB cube. Both spaces use D65 and the sRGB transfer curve.
+/// This says nothing about an actual monitor, printer or ICC LUT gamut.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct MatrixGamutProof {
+    pub source:Profile,
+    pub target:Profile,
+    pub input_encoded:[f32;3],
+    /// Exactly the current conversion's linear-light result before clipping.
+    pub target_linear:[f32;3],
+    /// min(channel, 1-channel): negative means a raw cube-boundary excess.
+    pub margin:[f32;3],
+    /// Significant excursions, using the explicitly reported epsilon.
+    pub below:[bool;3],
+    pub above:[bool;3],
+    pub epsilon:f32,
+    /// Existing encoded output; no conversion behavior is modified.
+    pub legacy_encoded:[f32;3],
+}
+impl MatrixGamutProof {
+    pub fn outside(self)->bool {self.below.into_iter().any(|x|x)||self.above.into_iter().any(|x|x)}
+}
+
 impl Profile {
     /// The RGB profiles, in the order lists show them.
     pub const ALL: [Profile; 5] = [
@@ -64,6 +92,19 @@ impl Profile {
             (false, true) => SRGB_TO_P3,
             _ => IDENTITY,
         }
+    }
+
+    /// Inspect the exact built-in matrix result without clipping or
+    /// changing the artwork. Reject invalid encoded inputs, and retain
+    /// sub-epsilon float excursions instead of pretending they are zero.
+    pub fn preclip_gamut(self,rgb:[f32;3],to:Profile)->Option<MatrixGamutProof>{
+        if !rgb.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)){return None;}
+        let target_linear=apply(self.matrix_to(to),rgb.map(decode));
+        Some(MatrixGamutProof{source:self,target:to,input_encoded:rgb,target_linear,
+            margin:target_linear.map(|v|v.min(1.0-v)),
+            below:target_linear.map(|v|v< -MATRIX_GAMUT_EPSILON),
+            above:target_linear.map(|v|v>1.0+MATRIX_GAMUT_EPSILON),
+            epsilon:MATRIX_GAMUT_EPSILON,legacy_encoded:self.convert(rgb,to)})
     }
 
     /// `rgb` (encoded, 0..1) in this profile as encoded values in `to`, clipped to its gamut.
@@ -142,6 +183,30 @@ pub fn encode(c: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_matrix_preclip_proof_keeps_signed_channels_and_legacy_conversion(){
+        let x=Profile::DisplayP3.preclip_gamut([1.,0.,0.],Profile::Srgb).unwrap();
+        assert_eq!(x.target_linear,[1.224_940_2,-0.042_056_955,-0.019_637_555]);
+        assert_eq!(x.above,[true,false,false]);assert_eq!(x.below,[false,true,true]);
+        assert!(x.outside()&&x.margin.iter().all(|m|*m<0.));
+        assert_eq!(x.legacy_encoded,Profile::DisplayP3.convert([1.,0.,0.],Profile::Srgb));
+        let red=Profile::Srgb.preclip_gamut([1.,0.,0.],Profile::DisplayP3).unwrap();
+        assert_eq!(red.target_linear,[0.822_462_1,0.033_194_2,0.017_082_67]);
+        assert!(!red.outside()&&red.margin.iter().all(|m|*m>0.));
+        for from in Profile::ALL{for to in Profile::ALL{
+            for g in [0.,0.18,0.5,1.]{
+                let r=from.preclip_gamut([g;3],to).unwrap();
+                assert!(!r.outside(),"{from:?} -> {to:?} {g}: {:?}",r.target_linear);
+                assert_eq!(r.legacy_encoded,from.convert([g;3],to));
+            }
+        }}
+        let white=Profile::Srgb.preclip_gamut([1.;3],Profile::DisplayP3).unwrap();
+        assert!(white.target_linear.iter().all(|v|(*v-1.).abs()<=white.epsilon));
+        assert!(Profile::Srgb.preclip_gamut([f32::NAN,0.,0.],Profile::DisplayP3).is_none());
+        assert!(Profile::Srgb.preclip_gamut([-0.01,0.,1.],Profile::DisplayP3).is_none());
+        assert!(Profile::Srgb.preclip_gamut([0.,0.,1.01],Profile::DisplayP3).is_none());
+    }
 
     #[test]
     fn colours_go_between_the_profiles() {

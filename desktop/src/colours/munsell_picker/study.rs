@@ -17,6 +17,7 @@ use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 
 mod lab;
+mod path;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StudyView {
@@ -27,11 +28,12 @@ enum StudyView {
     Hue,
     Context,
     Appearance,
+    Path,
 }
 impl StudyView {
     fn reference(self) -> Option<Reference> {
         match self {
-            Self::Compare | Self::Context | Self::Appearance => None,
+            Self::Compare | Self::Context | Self::Appearance | Self::Path => None,
             Self::Value => Some(Reference::Value),
             Self::Chroma => Some(Reference::Chroma),
             Self::Hue => Some(Reference::Hue),
@@ -45,6 +47,7 @@ impl StudyView {
             Self::Hue => tr("Hue"),
             Self::Context => tr("Context Lab"),
             Self::Appearance => tr("Appearance"),
+            Self::Path => tr("Path"),
         }
     }
     fn description(self) -> &'static str {
@@ -55,6 +58,7 @@ impl StudyView {
             Self::Hue => tr("Same value and chroma · ordered hue circle"),
             Self::Context => tr("Controlled local color-context comparison."),
             Self::Appearance => tr("Hypothetical CAM16 viewing conditions."),
+            Self::Path => tr("Discrete color paths and area studies."),
         }
     }
 }
@@ -106,6 +110,7 @@ pub(super) struct StudyState {
     alternatives: Option<GamutAlternatives>,
     context: lab::ContextState,
     appearance: lab::AppearanceState,
+    path: path::PathState,
     #[cfg(test)]
     save_rect: Option<Rect>,
     #[cfg(test)]
@@ -285,8 +290,8 @@ impl MunsellPicker {
                 self.study.receipt = None;
             }
         }
-        let w = rect.width() / 2.0;
-        for (i, view) in [StudyView::Context, StudyView::Appearance].into_iter().enumerate() {
+        let w = rect.width() / 3.0;
+        for (i, view) in [StudyView::Context, StudyView::Appearance, StudyView::Path].into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top() + 55.0), vec2(w - 1.0, 26.0));
             if control(ui, r, base.with(("lab view", i)), view.title(), self.study.view == view, true).clicked() {
                 self.study.view = view;
@@ -319,6 +324,7 @@ impl MunsellPicker {
                         match self.study.view {
                             StudyView::Context => self.context_lab(ui, width, base, index, rgb),
                             StudyView::Appearance => self.appearance_lab(ui, width, base, index, rgb),
+                            StudyView::Path => self.study.path.show(ui,index,palettes),
                             _ => self.compare(ui, width, base, index, rgb),
                         }
                     }
