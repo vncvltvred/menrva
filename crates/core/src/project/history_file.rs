@@ -321,12 +321,7 @@ pub(crate) struct CropHistory {
 
 impl ProjectHistory {
     pub(crate) fn contains_oil(&self) -> bool {
-        let has = |h:&HistoryKept| {
-            h.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_RELIEF)
-                || h.undo.iter().chain(&h.redo).any(|(_,step)|step.stores.iter().any(|(_,s)|
-                    s.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_RELIEF)))
-        };
-        has(&self.canvas) || self.crop.as_ref().is_some_and(|c|has(&c.canvas))
+        history_contains_oil(&self.canvas) || self.crop.as_ref().is_some_and(CropHistory::contains_oil)
     }
     pub(crate) fn steps_made(&self) -> u64 {
         self.canvas.steps_made
@@ -398,7 +393,19 @@ pub(crate) struct RestoredSteps {
     redo: HashSet<u64>,
 }
 
+/// Includes inactive stores held on either side of an undoable edit.
+fn history_contains_oil(h: &HistoryKept) -> bool {
+    h.stores.iter().any(|(_, s)| s.kind == procraft_gpu::STORE_OIL_RELIEF)
+        || h.undo.iter().chain(&h.redo).any(|(_, step)| {
+            step.stores.iter().any(|(_, s)| s.as_ref().is_some_and(|s| s.kind == procraft_gpu::STORE_OIL_RELIEF))
+        })
+}
+
 impl CropHistory {
+    pub(crate) fn contains_oil(&self) -> bool {
+        history_contains_oil(&self.canvas)
+    }
+
     /// Its document given what the index leaves out of it, from what the history's files hold;
     /// false where that isn't all there. One written before that was named is whole only if it
     /// leaves nothing out ([`kept_whole`]).

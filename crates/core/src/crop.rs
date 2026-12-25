@@ -260,9 +260,7 @@ impl CanvasSession {
         let Some((profile, icc)) = crate::colour::resolve(&name) else { return false };
         let mut st = self.shared.lock();
         if (st.doc.profile != profile || st.doc.icc != icc)
-            && (st.canvas.as_ref().is_some_and(|c|c.has_oil_state())
-                || st.pending_stores.iter().any(|(_,b)|crate::layer_store::is_oil_header(b))
-                || st.opened_history.as_ref().is_some_and(|h|h.contains_oil()))
+            && st.retains_oil_material()
         { return false; }
         st.doc.profile = profile;
         st.doc.icc = icc;

@@ -101,6 +101,19 @@ pub(crate) fn is_oil_header(bytes:&[u8])->bool {
     bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
         .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes)==Some(procraft_gpu::STORE_OIL_RELIEF)
 }
+impl crate::State {
+    /// Oil's encoding requirement belongs to every durable carrier, including material
+    /// reachable only through redo, a crop, or an asynchronously opening project.
+    pub(crate) fn retains_oil_material(&self) -> bool {
+        self.canvas.as_ref().is_some_and(|c| c.has_oil_state())
+            || self.pending_stores.iter().any(|(_, bytes)| is_oil_header(bytes))
+            || self.crop_undo.as_ref().is_some_and(|(c, _)| c.has_oil_state())
+            || self.crop_redo.as_ref().is_some_and(|(c, _, _)| c.has_oil_state())
+            || self.opened_crop.as_ref().is_some_and(|c| c.contains_oil())
+            || self.opened_history().is_some_and(|h| h.contains_oil())
+    }
+}
+
 /// Where layer `id`'s store is kept in the artwork's folder `dir`.
 pub(crate) fn store_path(dir: &std::path::Path, id: LayerId) -> std::path::PathBuf {
     dir.join("layers").join(format!("{}.store", id.0))

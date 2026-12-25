@@ -816,6 +816,17 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     assert!(o.undo().is_some());
     assert_eq!(state(&o),blank);
     assert!(!o.change_profile("Display P3".to_owned()),"redo still holds oil material");
+    // Save while only redo owns the oil. A newly opened, not-yet-shown canvas
+    // must not reinterpret those pixels even before its asynchronous history
+    // carrier is installed in the GPU.
+    assert!(o.save_if_idle(text(&dir)).unwrap());
+    assert!(!store_file.exists(), "blank visible layer has no active material");
+    let unshown = CanvasSession::open(text(&dir)).unwrap();
+    assert!(unshown.shared.lock().history_reading.is_some());
+    assert!(!unshown.set_new_profile("Display P3".to_owned()));
+    assert!(!unshown.change_profile("Display P3".to_owned()));
+    assert_eq!(unshown.profile(),o.profile());
+    drop(unshown);
     assert!(o.redo().is_some());
     assert_eq!(state(&o),first);
     assert!(o.redo().is_some());
