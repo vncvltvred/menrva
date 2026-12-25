@@ -12,3 +12,4 @@ replay_pid*.log
 /ios/ProCraft.xcodeproj/
 # Python bytecode from the tools
 __pycache__/
+docs/release-workflow.md
