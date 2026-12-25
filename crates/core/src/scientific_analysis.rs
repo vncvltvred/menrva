@@ -5,6 +5,7 @@ use std::fmt;
 pub const MAX_ROI_SIDE: u32 = 512;
 pub const MAX_BAND_CUTS: usize = 15;
 
+pub mod ground;
 pub mod structure;
 
 /// The explicit owner of the RGB numbers. Premultiplied here specifically

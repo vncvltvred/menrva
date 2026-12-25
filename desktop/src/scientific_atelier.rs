@@ -32,9 +32,10 @@ enum Tab {
     Reference,
     Film,
     Paper,
+    Ground,
 }
 impl Tab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Scale,
         Self::Values,
         Self::Edges,
@@ -43,9 +44,10 @@ impl Tab {
         Self::Reference,
         Self::Film,
         Self::Paper,
+        Self::Ground,
     ];
     fn uses_snapshot(self) -> bool {
-        matches!(self, Self::Scale | Self::Values | Self::Edges | Self::Regions | Self::Structure)
+        matches!(self, Self::Scale | Self::Values | Self::Edges | Self::Regions | Self::Structure | Self::Ground)
     }
     fn name(self) -> &'static str {
         match self {
@@ -57,6 +59,7 @@ impl Tab {
             Self::Reference => tr("Reference"),
             Self::Film => tr("Film Lab"),
             Self::Paper => tr("Paper / Tooth"),
+            Self::Ground => tr("Backings"),
         }
     }
 }
@@ -315,6 +318,7 @@ pub(crate) struct Atelier {
     structure: crate::scientific_structure_panel::StructurePanel,
     film: crate::scientific_film_panel::FilmPanel,
     paper_tooth: crate::scientific_paper_tooth_panel::PaperToothStudio,
+    ground: crate::scientific_ground_panel::GroundPanel,
 }
 impl Default for Atelier {
     fn default() -> Self {
@@ -341,6 +345,7 @@ impl Default for Atelier {
             structure: Default::default(),
             film: Default::default(),
             paper_tooth: Default::default(),
+            ground: Default::default(),
         }
     }
 }
@@ -504,7 +509,8 @@ impl Atelier {
                     if self.tab==Tab::Film{self.film.show(ui);return;}
                     if self.tab==Tab::Paper{self.paper_tooth.show(ui,session);return;}
                     self.source_bar(ui,session);
-                    self.settings(ui);
+                    // The paired backing proof has its own explicit alpha model.
+                    if self.tab!=Tab::Ground{self.settings(ui);}
                     if self.read.is_some()||self.queued{ui.label(tr("Reading native source / analyzing…"));}
                     if let Some(error)=&self.error{ui.label(error);}
                     let Some(ready)=&self.ready else{return;};
@@ -525,6 +531,15 @@ impl Atelier {
                             let full=options(RegionBox{x:0,y:0,w:source.pixels.width,h:source.pixels.height},&self.config);
                             let [a,b]=ready.work.data.regions;
                             self.structure.show(ui,&source,&full,[a.as_region(),b.as_region()]);
+                        }
+                        Tab::Ground=>{
+                            // Exact live receipt at presentation, in addition to the
+                            // bounded parent polling. No stale ground proof can be
+                            // shown while the source changes.
+                            let source=ready.work.snapshot.clone();
+                            if session.scientific_stamp(self.source).ok().as_ref()==Some(&source.stamp){
+                                self.ground.show(ui,&source);
+                            }else{ui.label(tr("Source changed; refresh before rendering a backing proof."));}
                         }
                         Tab::Reference|Tab::Film|Tab::Paper=>{}
                     }
@@ -929,6 +944,81 @@ mod tests {
         assert!(a.read.is_none(), "hypothetical film lab never requests artwork pixels");
         assert!(a.snapshot.is_none());
         assert_eq!(session.edits(), initial);
+    }
+
+    #[test]
+    fn scientific_atelier_backings_actual_tab_reads_reference_without_artwork_mutation() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let session = CanvasSession::new(64, 64);
+        let image = image::RgbaImage::from_raw(3, 1, vec![128, 128, 128, 255, 99, 240, 72, 0, 255, 0, 0, 128]).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(png.into_inner());
+        let before = session.info();
+        let edits = session.edits();
+        let profile = session.profile();
+        let mut a = Atelier::default();
+        a.tab = Tab::Reference;
+        a.source(ScientificSource::Reference(0));
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |a: &mut Atelier, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 900.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!a.show(ui.ctx(), &session));
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        frame(&mut a, vec![]);
+        let out = frame(&mut a, vec![]);
+        let at = out.shapes.iter().find_map(|s| find(&s.shape, tr("Backings"))).expect("actual native Backings tab");
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        frame(&mut a, pointer(true));
+        frame(&mut a, pointer(false));
+        assert_eq!(a.tab, Tab::Ground);
+        let mut shown = false;
+        for _ in 0..200 {
+            let out = frame(&mut a, vec![]);
+            if out.shapes.iter().any(|s| find(&s.shape, tr("Paired backing proof")).is_some()) {
+                shown = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shown, "native selected tab must open current real snapshot, not a synthetic exercise");
+        assert_eq!(
+            a.snapshot.as_ref().unwrap().stamp,
+            session.scientific_stamp(ScientificSource::Reference(0)).unwrap()
+        );
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (before.revision, before.opacity, before.can_undo, before.can_redo)
+        );
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.profile(), profile);
     }
 
     #[test]

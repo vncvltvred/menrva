@@ -76,6 +76,7 @@ mod recolor;
 mod reference;
 mod scientific_atelier;
 mod scientific_film_panel;
+mod scientific_ground_panel;
 mod scientific_paper_tooth_panel;
 mod scientific_reference_panel;
 mod scientific_structure_panel;
