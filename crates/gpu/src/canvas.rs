@@ -62,7 +62,7 @@ pub(crate) use rule_check::RuleCheck;
 pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
-pub use store::{LayerStore, STORE_LIT};
+pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
 
@@ -11855,7 +11855,13 @@ impl Canvas {
                     let uniforms = (&mut smudge_uniforms, &mut wet_uniforms);
                     let how = (clear, tip, false, defer_synthesis);
                     self.pass_is(&mut encoder, crate::pass_times::Pass::InPlace);
-                    self.smudge_stamps(gpu, &mut encoder, uniforms, stamps, &style, layer, how);
+                    if style.store == STORE_OIL_RELIEF && !store::oil_document(doc) {
+                        if let Some(s) = self.smudge.as_mut() { s.stalled = true; }
+                        self.smudge_refused = true;
+                        self.smudge_untold = true;
+                    } else {
+                        self.smudge_stamps(gpu, &mut encoder, uniforms, stamps, &style, layer, how);
+                    }
                 }
                 // (not `on`: its tip isn't laid, nor its second's put together)
                 Op::SaveInPlaceTip { on: false, .. } => self.tip_synthesis = IRect::EMPTY,
@@ -12576,6 +12582,7 @@ impl Canvas {
                     };
                     self.push_step(step);
                     self.encode_flip(gpu, &mut encoder, &layers, horizontal);
+                    self.relight_oil_flips(device, &mut encoder, &layers);
                     self.dirty = self.full();
                     history_changed = true;
                 }
@@ -13382,6 +13389,11 @@ impl Canvas {
         }
         // painting into the layer's store: what it works in is the store's paint
         let store = (style.store != 0).then(|| self.store_for_stroke(gpu, encoder, target, style.store)).flatten();
+        if style.store == STORE_OIL_RELIEF && store.is_none() {
+            self.smudge_refused = true;
+            self.smudge_untold = true;
+            return false;
+        }
         // its tiles sized to its brush
         let tile = self.smudge_tiles.unwrap_or_else(|| smudge::tile_for(self.brush_across, gpu.is_gl()));
         let may_reside_wet = self.use_wet_textures
@@ -13450,6 +13462,24 @@ impl Canvas {
         let device = &gpu.device;
         // a tip laid in place, only over the stroke under way where what it writes is kept (see
         // `Canvas::save_in_place_tip`)
+        if style.store == STORE_OIL_RELIEF {
+            if self.smudge_refused { return; }
+            // Only explicit normal picked stamps. Unsupported calls cannot fall through to
+            // ordinary wet/flat behavior. Host validates the entire proposed batch first.
+            let valid = style.tool == StrokeTool::Smudge && !style.preserve_alpha && !style.from_image
+                && !style.paints_in_place() && style.shape.is_some() && style.full_shape.is_some()
+                && style.grain.is_none() && !tip && picks.len() == instances.len()
+                && picks.iter().all(|p| p.is_some_and(|p| !p.clear && p.thin == 0.0 && p.over && p.here
+                    && p.from.is_none() && !p.before && p.warp.is_none() && p.dull.is_none()
+                    && p.blur == 0.0 && p.sharpen == 0.0 && p.paint.is_none()
+                    && p.paint_share.is_finite() && (0.0..=1.0).contains(&p.paint_share)
+                    && p.height.is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))));
+            if !valid {
+                if let Some(s)=self.smudge.as_mut(){s.stalled=true;}
+                self.smudge_refused = true; self.smudge_untold = true;
+                return;
+            }
+        }
         if tip && !self.keeps_in_place_tip(target) {
             return;
         }
@@ -13462,6 +13492,7 @@ impl Canvas {
                 }
                 // (what was put together where its second reaches past the paint is gone too)
                 smudge.stale_whole = true;
+                if let Some(store) = smudge.store.as_mut() { store.oil_drawn = IRect::EMPTY; }
                 if let Some(wet) = &smudge.wet_textures {
                     wet.clear(encoder);
                     smudge.tiles.clear();
@@ -13617,7 +13648,15 @@ impl Canvas {
             laid.push((uniform, bbox, blur > 0.0 || uniform.sharpen > 0.0, copy));
         }
         let pieces = self.smudged_pieces(laid);
+        if style.store == STORE_OIL_RELIEF {
+            let rects: Vec<_> = instances.iter().map(|s| store::oil_rect(s, full)).filter(|r| !r.is_empty()).collect();
+            if !self.smudge_keep(gpu, encoder, &rects) { self.smudge_refused=true; return; }
+        }
         self.lay_pieces(gpu, encoder, params, &pieces, (&brush, None));
+        if style.store==STORE_OIL_RELIEF && self.smudge.as_ref().is_some_and(|s|s.stalled) {
+            self.smudge_refused=true;
+            return;
+        }
         // into a store: the stamps' heights after their paint, and the layer drawn from them
         if self.smudge.as_ref().is_some_and(|s| s.store.is_some()) {
             self.lay_store(gpu, encoder, &brush, (instances, picks), style);
@@ -14198,7 +14237,9 @@ impl Canvas {
             self.smudge = None;
             return;
         }
-        let rect = bounds.intersect(self.full());
+        let oil = self.smudge.as_ref().and_then(|s| s.store.as_ref()).filter(|s| s.kind == STORE_OIL_RELIEF);
+        let rect = oil.map_or(bounds, |s| s.oil_drawn).intersect(self.full());
+        let cancel = cancel || (oil.is_some() && (rect.is_empty() || self.smudge.as_ref().is_some_and(|s|s.stalled)));
         if cancel || rect.is_empty() {
             if cancel {
                 self.smudge_put_back(gpu, encoder);
@@ -14744,6 +14785,7 @@ impl Canvas {
         if let Some((layers, horizontal)) = &step_flip {
             self.restore_all(gpu, layers.iter().copied(), true);
             self.encode_flip(gpu, encoder, layers, *horizontal);
+            self.relight_oil_flips(&gpu.device, encoder, layers);
             self.dirty = self.full();
         }
         self.keys.step_changed(made);
@@ -14771,6 +14813,17 @@ impl Canvas {
         pass.set_pipeline(&self.pipelines.invert);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    fn relight_oil_flips(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, layers: &[LayerId]) {
+        let actual: Vec<_> = layers.iter().filter_map(|&layer| {
+            let s = self.stores.get(&layer)?;
+            if s.kind != STORE_OIL_RELIEF { return None; }
+            let [a,b] = s.planes.as_slice() else { return None; };
+            Some((layer,[*a,*b]))
+        }).collect();
+        let full = self.full();
+        for (layer, planes) in actual { self.draw_lit(device, encoder, layer, planes, &[full]); }
     }
 
     /// Draws `layers` mirrored (across when `horizontal`, else down) into themselves.

@@ -309,7 +309,7 @@ fn read_range(value: &[u8]) -> Option<[f32; 2]> {
 
 /// A look's store's kind, as its field says: 0 for none, or for one there isn't.
 fn store_kind(value: &[u8]) -> u32 {
-    value.first().map(|&k| u32::from(k)).filter(|&k| procraft_gpu::LayerStore::planes_of(k) > 0).unwrap_or(0)
+    value.first().map(|&k| u32::from(k)).filter(|&k| k == procraft_gpu::STORE_LIT).unwrap_or(0)
 }
 
 /// The most samples a brush engine is handed at once.

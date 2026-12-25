@@ -750,3 +750,78 @@ fn a_store_a_step_dried_comes_back_with_it() {
     drop((s, o));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+// Append to crates/core/src/history_kept_tests.rs; relies on its existing native helpers.
+#[test]
+fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
+    use procraft_engine::{document::LayerId, geom::Vec2, stroke::Stamp};
+    use procraft_gpu::{StrokeStyle,StrokeTool,TipKind};
+    let Some(gpu)=gpu() else {eprintln!("SKIPPED OIL CARRIER");return};
+    let dir=folder("oil-live-carrier");
+    let s=new_canvas(&gpu,64,48);
+    let layer=LayerId(current(&s));
+    let state=|session:&CanvasSession| {
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let (canvas,gpu)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        canvas.render(gpu,&mut st.doc,None);
+        let visible=canvas.read_layer(gpu,layer).unwrap();
+        let planes=canvas.store(layer).map(|store|{
+            assert_eq!(store.kind,procraft_gpu::STORE_OIL_RELIEF);
+            store.planes.iter().map(|p|canvas.read_layer(gpu,*p).unwrap()).collect::<Vec<_>>()
+        });
+        (visible,planes)
+    };
+    let paint=|session:&CanvasSession,colour:[f32;3],amount:f32|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let (canvas,gpu)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        let mut style=StrokeStyle::new(StrokeTool::Paint,colour,1.0);
+        let tip=vec![255_u8;32*32];
+        canvas.use_tip_set(gpu,&mut style,0xfa65,32,&[&tip],TipKind::Mask);
+        assert!(canvas.begin_oil_relief(&st.doc,style));
+        let mut dab=Stamp::round(Vec2::new(24.0,24.0),8.0,1.0);
+        dab.alpha=0.7;
+        assert!(canvas.add_oil_dabs(&[dab],amount,0.8));
+        canvas.name_next_step("Oil deposit proof");
+        canvas.end_stroke();canvas.render(gpu,&mut st.doc,None);
+        canvas.mark_changed([layer]);
+        assert!(!canvas.take_smudge_refused());
+    };
+    let blank=state(&s);
+    paint(&s,[0.7,0.2,0.4],0.4);
+    let first=state(&s);
+    assert!(first.1.is_some());assert_ne!(first.0,blank.0);
+    paint(&s,[0.3,0.4,0.7],0.8);
+    let last=state(&s);
+    assert_ne!(first,last);
+    assert!(!s.change_profile("Display P3".to_owned()),"no reinterpretation while relief or its history exists");
+    assert!(!s.set_new_profile("Display P3".to_owned()));
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let store_file=crate::layer_store::store_path(&dir,layer);
+    let bytes=std::fs::read(&store_file).unwrap();
+    let decoded=crate::layer_store::decode(&bytes,(64,48)).unwrap();
+    assert_eq!(decoded.kind,procraft_gpu::STORE_OIL_RELIEF);
+    assert_eq!(Some(decoded.planes.clone()),last.1);
+    let mut trailing=bytes.clone();trailing.push(0);
+    assert!(crate::layer_store::decode(&trailing,(64,48)).is_none());
+    let mut malformed=decoded.planes;
+    let at=malformed[1].chunks_exact_mut(4).find(|q|q[3]>=8).unwrap();
+    at[0]=0;
+    let bytes=crate::layer_store::encode(procraft_gpu::STORE_OIL_RELIEF,(64,48),decoded.layer_hash,&malformed).unwrap();
+    assert!(crate::layer_store::decode(&bytes,(64,48)).is_none(),"non-scalar premult amount");
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(state(&o),last);
+    // Genuine checkpoint retained history including amount plane and visible halo.
+    assert!(o.undo().is_some());
+    assert_eq!(state(&o),first);
+    assert!(o.undo().is_some());
+    assert_eq!(state(&o),blank);
+    assert!(!o.change_profile("Display P3".to_owned()),"redo still holds oil material");
+    assert!(o.redo().is_some());
+    assert_eq!(state(&o),first);
+    assert!(o.redo().is_some());
+    assert_eq!(state(&o),last);
+    assert_eq!(gpu.errors(),0);
+    eprintln!("LIVE OIL CARRIER EXECUTED: actual checkpoint, durable undo/redo and scalar/profile refusal");
+    drop(o);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

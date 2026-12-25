@@ -83,9 +83,24 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         at = rest.get(len..)?;
         planes.push(crate::project::png_pixels(png, width, height).ok()?);
     }
+    if kind == procraft_gpu::STORE_OIL_RELIEF {
+        if !at.is_empty() || u64::from(width)*u64::from(height)>2048*2048
+            || planes.get(1).is_none_or(|p| p.chunks_exact(4).any(|q| {
+                let [r,g,b,a]=q else {return true;}; r!=a || g!=a || b!=a
+            }))
+        { return None; }
+    }
     Some(OpenedStore { kind, layer_hash, planes })
 }
 
+pub(crate) fn oil_encoding(doc: &procraft_engine::document::Document) -> bool {
+    doc.profile == procraft_engine::profile::Profile::Srgb && doc.icc.is_none()
+}
+/// Cheap conservative header check before a pending store is decoded.
+pub(crate) fn is_oil_header(bytes:&[u8])->bool {
+    bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
+        .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes)==Some(procraft_gpu::STORE_OIL_RELIEF)
+}
 /// Where layer `id`'s store is kept in the artwork's folder `dir`.
 pub(crate) fn store_path(dir: &std::path::Path, id: LayerId) -> std::path::PathBuf {
     dir.join("layers").join(format!("{}.store", id.0))

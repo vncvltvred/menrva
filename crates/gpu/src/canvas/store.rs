@@ -29,6 +29,9 @@ use super::{
 
 /// A store keeping the paint laid and a height that lights it (see the module).
 pub const STORE_LIT: u32 = 1;
+/// Experimental bounded virtual deposited amount plus unlit paint; not real pigment chemistry.
+pub const STORE_OIL_RELIEF: u32 = 2;
+const OIL_PIXELS_MAX: u64 = 2048 * 2048;
 
 /// The ids planes take, counted on from here: no document numbers a layer so high.
 const PLANE_IDS: u64 = 1 << 62;
@@ -45,7 +48,7 @@ impl LayerStore {
     /// How many planes a store of `kind` keeps: none for a kind there isn't.
     pub fn planes_of(kind: u32) -> usize {
         match kind {
-            STORE_LIT => 2,
+            STORE_LIT | STORE_OIL_RELIEF => 2,
             _ => 0,
         }
     }
@@ -56,6 +59,8 @@ impl LayerStore {
 #[derive(Clone, Debug)]
 pub(super) struct StoreStroke {
     pub(super) planes: [LayerId; 2],
+    pub(super) kind: u32,
+    pub(super) oil_drawn: IRect,
     pub(super) made: Option<Option<LayerStore>>,
 }
 
@@ -65,6 +70,12 @@ pub(super) struct StorePipelines {
     height: wgpu::RenderPipeline,
     lit: wgpu::RenderPipeline,
     lit_layout: wgpu::BindGroupLayout,
+    oil: std::sync::OnceLock<OilPipelines>,
+}
+
+struct OilPipelines {
+    amount: wgpu::RenderPipeline,
+    relief: wgpu::RenderPipeline,
 }
 
 /// A stamp's grey laid over a store's height, as the shader reads it (see `store.wgsl`).
@@ -151,12 +162,142 @@ impl Pipelines {
                 LAYER_FORMAT,
                 None,
             );
-            StorePipelines { height, lit, lit_layout }
+            StorePipelines { height, lit, lit_layout, oil: std::sync::OnceLock::new() }
         })
     }
 }
 
+impl Pipelines {
+    fn oil_store(&self, device: &wgpu::Device) -> &OilPipelines {
+        let store = self.store(device);
+        store.oil.get_or_init(|| {
+            // Compile the independently proven exact shader variation only when oil is actually
+            // selected. Existing STORE_LIT shader/module and old render paths remain unchanged.
+            let base = include_str!("../shaders/store.wgsl");
+            let source = base.replacen(
+                "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {",
+                "fn height_sample(i: HeightOut) -> vec4<f32> {",
+                1,
+            ) + include_str!("../shaders/oil_relief_probe.wgsl");
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("oil relief store"), source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let layout = |label, group: &wgpu::BindGroupLayout| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label), bind_group_layouts: &[Some(group)], immediate_size: 0,
+                })
+            };
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let amount = crate::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+                label: Some("oil amount"),
+                layout: Some(&layout("oil amount", &self.brush_layout)),
+                vertex: wgpu::VertexState {
+                    module: &module, entry_point: Some("vs_height"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<HeightInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance, attributes: &HEIGHT_ATTRIBUTES,
+                    })],
+                },
+                primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module, entry_point: Some("fs_oil_amount"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: LAYER_FORMAT,
+                        blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                        write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None, cache: self.cache.as_ref(),
+            });
+            let relief = blended_pipeline(device, self.cache.as_ref(), &layout("oil relief", &store.lit_layout),
+                &module, "oil relief", ("vs_lit", "fs_oil_relief"), LAYER_FORMAT, None);
+            OilPipelines { amount, relief }
+        })
+    }
+}
+
+/// Exact actual stamp box shared by deposition and its neighbouring normal samples.
+pub(super) fn oil_rect(s: &StampInstance, full: IRect) -> IRect {
+    let center = Vec2::new(s.center[0], s.center[1]);
+    let r = IRect::around(center, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
+        .intersect(full);
+    if r.is_empty() || s.radius <= 0.0 { return IRect::EMPTY; }
+    IRect::new(r.x0.saturating_sub(1), r.y0.saturating_sub(1), r.x1.saturating_add(1), r.y1.saturating_add(1))
+        .intersect(full)
+}
+
+pub(super) fn oil_document(doc: &procraft_engine::document::Document) -> bool {
+    doc.profile == procraft_engine::profile::Profile::Srgb && doc.icc.is_none()
+}
+
 impl Canvas {
+    /// Begins the explicit bounded native oil backend on a real current plain layer.
+    /// The caller supplies an already admitted brush mask; no arbitrary stock brush is changed.
+    /// Use add_oil_dabs for actual dabs. This entry does not itself alter any pixels.
+    pub fn begin_oil_relief(&mut self, doc: &procraft_engine::document::Document, mut style: StrokeStyle) -> bool {
+        let layer = doc.current();
+        let plain = doc.layer(layer).is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Paint
+            && !l.drawn_from_data() && !l.alpha_lock);
+        if !oil_document(doc) || !plain || doc.is_locked(layer) || doc.unseen(layer).is_some()
+            || self.full().area() > OIL_PIXELS_MAX || style.shape.is_none() || style.full_shape.is_none()
+            || style.preserve_alpha || style.preview || style.sample || style.from_image || style.grain.is_some()
+            || style.color.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+            || !style.opacity.is_finite() || !(0.0..=1.0).contains(&style.opacity)
+            || self.stores.get(&layer).is_some_and(|s| s.kind != STORE_OIL_RELIEF)
+            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == STORE_OIL_RELIEF)
+        { return false; }
+        style = style.dry();
+        style.tool = super::StrokeTool::Smudge;
+        style.rendering = procraft_engine::brush::Rendering::BuildUp;
+        style.store = STORE_OIL_RELIEF;
+        style.blend = 0;
+        style.alpha_threshold = -1.0;
+        style.wet_edges = 0.0;
+        style.burnt_edges = 0.0;
+        style.laid_in_place = false;
+        style.mixes = false;
+        style.luminance = false;
+        style.pull = 0.0;
+        self.begin_stroke(layer, style);
+        true
+    }
+
+    /// Places actual picked dabs in a previously admitted relief stroke. Amount is an
+    /// expressly virtual deposit hint; dabs' real alpha carries pressure and flow.
+    pub fn add_oil_dabs(&mut self, dabs: &[procraft_engine::stroke::Stamp], deposit: f32, paint_share: f32) -> bool {
+        if self.stroke_style().is_none_or(|s| s.store != STORE_OIL_RELIEF)
+            || !deposit.is_finite() || !(0.0..=1.0).contains(&deposit)
+            || !paint_share.is_finite() || !(0.0..=1.0).contains(&paint_share)
+            || (deposit > 0.0 && paint_share <= 0.0)
+            || dabs.len() > 4096 || dabs.iter().any(|d| !d.center.is_finite() || !d.radius.is_finite()
+                || d.radius <= 0.0 || !d.alpha.is_finite() || !(0.0..=1.0).contains(&d.alpha)
+                || d.pick_up.is_some() || d.tip != 0 || !d.angle.is_finite() || !d.roundness.is_finite()
+                || !(0.01..=1.0).contains(&d.roundness))
+        { return false; }
+        let prepared: Vec<_> = dabs.iter().map(|d| procraft_engine::stroke::Stamp {
+            pick_up: Some(PickUp { paint_share, height: Some(deposit), over: true, here: true, ..PickUp::default() }),
+            ..*d
+        }).collect();
+        self.add_stamps(&prepared);
+        true
+    }
+
+    /// Whether any active/pending/history operation has a live oil owner that would
+    /// require its exact sRGB encoding to continue or be restored.
+    pub fn has_oil_state(&self) -> bool {
+        self.stores.values().any(|s| s.kind == STORE_OIL_RELIEF)
+            || self.stroke_style().is_some_and(|s|s.store == STORE_OIL_RELIEF)
+            || self.undo.iter().chain(&self.redo)
+                .any(|step|step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(|s|s.kind == STORE_OIL_RELIEF)))
+            || self.ops.iter().any(|op| match op {
+                super::Op::Stamps {style,..} => style.store == STORE_OIL_RELIEF,
+                super::Op::Commit(stroke) => stroke.style.store == STORE_OIL_RELIEF,
+                _ => false,
+            })
+    }
     /// The layers that keep a store, each with its store, in the order of their ids.
     pub fn stores(&self) -> Vec<(LayerId, LayerStore)> {
         let mut out: Vec<(LayerId, LayerStore)> = self.stores.iter().map(|(l, s)| (*l, s.clone())).collect();
@@ -178,6 +319,13 @@ impl Canvas {
         if !known || planes.len() != LayerStore::planes_of(kind) || planes.iter().any(|p| p.len() != size) {
             return false;
         }
+        if kind == STORE_OIL_RELIEF && (self.full().area() > OIL_PIXELS_MAX
+            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == STORE_OIL_RELIEF)
+            || planes.get(1).is_none_or(|p| p.chunks_exact(4).any(|q| {
+                let [r,g,b,a] = q else { return true; };
+                r != a || g != a || b != a
+            })))
+        { return false; }
         let ids: Vec<LayerId> = planes.iter().map(|_| self.next_plane()).collect();
         for (id, pixels) in ids.iter().zip(planes) {
             if self.upload_layer(gpu, *id, pixels).is_err() {
@@ -208,17 +356,20 @@ impl Canvas {
         kind: u32,
     ) -> Option<StoreStroke> {
         let device = &gpu.device;
-        if kind != STORE_LIT {
-            return None;
-        }
+        if kind != STORE_LIT && kind != STORE_OIL_RELIEF { return None; }
+        if kind == STORE_OIL_RELIEF && (self.full().area() > OIL_PIXELS_MAX
+            || self.stores.get(&layer).is_some_and(|s| s.kind != kind)
+            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == kind))
+        { return None; }
         if let Some(s) = self.stores.get(&layer)
             && s.kind == kind
             && let [paint, height] = s.planes[..]
             && self.layers.contains_key(&paint)
             && self.layers.contains_key(&height)
         {
-            return Some(StoreStroke { planes: [paint, height], made: None });
+            return Some(StoreStroke { planes: [paint, height], made: None, kind, oil_drawn: IRect::EMPTY });
         }
+        if kind == STORE_OIL_RELIEF && self.stores.contains_key(&layer) { return None; }
         let from = &self.layers.get(&layer)?.texture;
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -226,7 +377,9 @@ impl Canvas {
             texture(gpu, "store paint", self.width, self.height, LAYER_FORMAT),
             texture(gpu, "store height", self.width, self.height, LAYER_FORMAT),
         ];
-        if let Some(e) = pollster::block_on(invalid.pop()).or(pollster::block_on(memory.pop())) {
+        let invalid = pollster::block_on(invalid.pop());
+        let memory = pollster::block_on(memory.pop());
+        if let Some(e) = invalid.or(memory) {
             log::error!("a layer's store: {e}");
             return None;
         }
@@ -244,7 +397,7 @@ impl Canvas {
         self.layers.insert(ids[0], LayerGpu { texture: paint, view: paint_view });
         self.layers.insert(ids[1], LayerGpu { texture: height, view: height_view });
         let before = self.stores.insert(layer, LayerStore { kind, planes: ids.to_vec() });
-        Some(StoreStroke { planes: ids, made: Some(before) })
+        Some(StoreStroke { planes: ids, made: Some(before), kind, oil_drawn: IRect::EMPTY })
     }
 
     /// The open smudge stroke's `instances` (with what each picks up) laid into its layer's store
@@ -259,8 +412,8 @@ impl Canvas {
         style: &StrokeStyle,
     ) {
         let device = &gpu.device;
-        let Some((layer, [paint, height])) =
-            self.smudge.as_ref().and_then(|s| Some((s.layer, s.store.as_ref()?.planes)))
+        let Some((layer, [paint, height], kind)) =
+            self.smudge.as_ref().and_then(|s| { let store=s.store.as_ref()?; Some((s.layer, store.planes, store.kind)) })
         else {
             return;
         };
@@ -275,10 +428,11 @@ impl Canvas {
             if bbox.is_empty() || s.radius <= 0.0 {
                 continue;
             }
-            rects.push(bbox);
+            rects.push(if kind == STORE_OIL_RELIEF { oil_rect(s, full) } else { bbox });
             // (the stroke's opacity in it, as in the paint it lays)
             let opacity = pick.and_then(|p| p.height).filter(|o| o.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0)
                 * style.opacity.clamp(0.0, 1.0);
+            let opacity = if kind == STORE_OIL_RELIEF { opacity * s.alpha.clamp(0.0,1.0) } else { opacity };
             if opacity <= 0.0 || style.shape.is_none() {
                 continue;
             }
@@ -306,12 +460,17 @@ impl Canvas {
             let buffer =
                 super::buffer_init(device, "store heights", bytemuck::cast_slice(&laid), wgpu::BufferUsages::VERTEX);
             let mut pass = render_pass(encoder, "store heights", &target.view, wgpu::LoadOp::Load);
-            pass.set_pipeline(&store.height);
+            pass.set_pipeline(if kind == STORE_OIL_RELIEF { &pipelines.oil_store(device).amount } else { &store.height });
             pass.set_bind_group(0, brush, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..laid.len() as u32);
         }
         self.draw_lit(device, encoder, layer, [paint, height], &rects);
+        if kind == STORE_OIL_RELIEF
+            && let Some(store) = self.smudge.as_mut().and_then(|s| s.store.as_mut())
+        {
+            store.oil_drawn = rects.iter().fold(store.oil_drawn, |all, r| all.union(*r));
+        }
     }
 
     /// Layer `layer` drawn from its store's planes (`planes`: the paint, the height) within `rects`.
@@ -343,7 +502,9 @@ impl Canvas {
             ],
         });
         let mut pass = render_pass(encoder, "store lit", &target.view, wgpu::LoadOp::Load);
-        pass.set_pipeline(&store.lit);
+        pass.set_pipeline(if self.stores.get(&layer).is_some_and(|s| s.kind == STORE_OIL_RELIEF) {
+            &self.pipelines.oil_store(device).relief
+        } else { &store.lit });
         pass.set_bind_group(0, &bind, &[]);
         for rect in &rects {
             scissor(&mut pass, *rect);
@@ -418,7 +579,7 @@ impl Canvas {
             .collect();
         let mut lit = Vec::new();
         for layer in &moving {
-            let Some(store) = self.stores.get(layer).filter(|s| s.kind == STORE_LIT) else { continue };
+            let Some(store) = self.stores.get(layer).filter(|s| matches!(s.kind, STORE_LIT | STORE_OIL_RELIEF)) else { continue };
             let [paint, height] = store.planes[..] else { continue };
             for plane in [paint, height] {
                 if !moving.contains(&plane)
@@ -681,5 +842,129 @@ mod oil_relief_probe {
         assert_eq!(canvas.read_layer(&gpu, height_id).unwrap(), known);
         assert_eq!(gpu.errors(), 0, "oil proof GPU errors");
         eprintln!("OIL GPU PREREQUISITE EXECUTED: actual amount+relief fragment passes");
+    }
+}
+// Append cfg(test) module to crates/gpu/src/canvas/store.rs after GPU probe and live transcriber.
+#[cfg(test)]
+mod live_oil_backend_tests {
+    use super::*;
+    use procraft_engine::{document::Document, geom::Vec2, stroke::Stamp};
+    use crate::canvas::{StrokeTool, TipKind};
+
+    fn read_three(gpu: &Gpu, canvas: &Canvas, layer: LayerId) -> (Vec<u8>,Vec<u8>,Vec<u8>) {
+        let store = canvas.store(layer).unwrap();
+        assert_eq!(store.kind, STORE_OIL_RELIEF);
+        let [paint, amount] = store.planes.as_slice() else { panic!("missing exact two planes") };
+        (canvas.read_layer(gpu,layer).unwrap(),canvas.read_layer(gpu,*paint).unwrap(),canvas.read_layer(gpu,*amount).unwrap())
+    }
+    fn px(bytes:&[u8],x:usize,y:usize)->[u8;4] {
+        let at=(y*64+x)*4;
+        bytes[at..at+4].try_into().unwrap()
+    }
+    #[test]
+    fn actual_native_oil_backend_dabs_relief_undo_and_refusals() {
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("SKIPPED LIVE OIL BACKEND: {e}"); return; }
+        };
+        let mut doc=Document::new(64,64);
+        let mut canvas=Canvas::new(&gpu,&doc).unwrap();
+        canvas.render(&gpu,&mut doc,None);
+        let layer=doc.current();
+        let blank=canvas.read_layer(&gpu,layer).unwrap();
+        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.5;3],1.0);
+        let mask=vec![255_u8;32*32];
+        canvas.use_tip_set(&gpu,&mut style,0xfa62,32,&[&mask],TipKind::Mask);
+        // Native controlled pressure alpha: first mark at quarter, another at three quarters.
+        let mut a=Stamp::round(Vec2::new(20.0,32.0),8.0,1.0);
+        a.alpha=0.25;
+        let mut b=Stamp::round(Vec2::new(44.0,32.0),8.0,1.0);
+        b.alpha=0.75;
+        assert!(canvas.begin_oil_relief(&doc,style));
+        assert!(!canvas.add_oil_dabs(&[a], f32::NAN,1.0));
+        let mut forged=a;
+        forged.pick_up=Some(PickUp{clear:true,..PickUp::default()});
+        assert!(!canvas.add_oil_dabs(&[forged],0.8,1.0));
+        assert!(canvas.add_oil_dabs(&[a,b],0.8,1.0));
+        canvas.end_stroke();canvas.render(&gpu,&mut doc,None);
+        let first=read_three(&gpu,&canvas,layer);
+        assert!(!canvas.take_smudge_refused());
+        assert_ne!(first.0,blank);
+        let low=px(&first.2,20,32);
+        let high=px(&first.2,44,32);
+        assert!(low[0]>0 && high[0]>low[0],"actual pressure deposit {low:?} vs {high:?}");
+        assert_eq!(px(&first.2,2,2),[0;4]);
+        assert!(first.2.chunks_exact(4).all(|p|p.iter().all(|v|*v==p[0])));
+        assert_ne!(first.0,first.1,"visible layer must differ from unlit paint");
+        assert!(first.0.chunks_exact(4).zip(first.1.chunks_exact(4)).all(|(v,p)|v[3]==p[3]));
+        // A subsequent actual stroke changes material and reads the existing unlit owner,
+        // never the baked shadow. This fixture proves persistent amount, not conserved mass.
+        let mut second_style=style;second_style.color=[0.2,0.5,0.8];
+        assert!(canvas.begin_oil_relief(&doc,second_style));
+        assert!(canvas.add_oil_dabs(&[a],0.8,0.5));
+        canvas.end_stroke();canvas.render(&gpu,&mut doc,None);
+        let second=read_three(&gpu,&canvas,layer);
+        assert!(px(&second.2,20,32)[0]>low[0]);
+        assert_ne!(second.1,first.1);
+        assert_eq!(px(&second.2,44,32),high);
+        canvas.undo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),first);
+        canvas.redo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),second);
+        // Actual flip rerenders fixed canvas illumination. Material mirrors exactly; the
+        // rendered image need not be the ordinary pixel reflection.
+        canvas.flip_layers(vec![layer],true);canvas.render(&gpu,&mut doc,None);
+        let flipped=read_three(&gpu,&canvas,layer);
+        for y in 0..64 { for x in 0..64 {
+            assert_eq!(px(&flipped.1,x,y),px(&second.1,63-x,y));
+            assert_eq!(px(&flipped.2,x,y),px(&second.2,63-x,y));
+        }}
+        canvas.undo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),second);
+        // Non-sRGB document admission refuses rather than interpreting encoded P3 as sRGB.
+        doc.profile=procraft_engine::profile::Profile::DisplayP3;
+        assert!(!canvas.begin_oil_relief(&doc,style));
+        doc.profile=procraft_engine::profile::Profile::Srgb;
+        canvas.undo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),first);
+        canvas.undo();canvas.render(&gpu,&mut doc,None);
+        assert!(canvas.store(layer).is_none());
+        assert_eq!(canvas.read_layer(&gpu,layer).unwrap(),blank);
+        assert_eq!(gpu.errors(),0);
+        eprintln!("LIVE OIL NATIVE BACKEND EXECUTED: actual picked pressure dabs, two planes and history");
+    }
+
+    // Authored real neighbouring texels on either side of a tile seam. Requirement: a
+    // relit normal outside deposit bounds cannot escape the actual undo snapshot.
+    #[test]
+    fn actual_oil_halo_undo_across_tile_boundary() {
+        let gpu = match Gpu::headless() { Ok(g)=>g, Err(e)=>{eprintln!("SKIPPED OIL HALO: {e}");return} };
+        let mut doc=Document::new(520,32);
+        let mut canvas=Canvas::new(&gpu,&doc).unwrap();
+        canvas.render(&gpu,&mut doc,None);
+        let layer=doc.current();
+        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.5;3],1.0);
+        let tip=vec![255_u8;32*32];
+        canvas.use_tip_set(&gpu,&mut style,0xfa63,32,&[&tip],TipKind::Mask);
+        assert!(canvas.begin_oil_relief(&doc,style));
+        let broad=Stamp::round(Vec2::new(511.0,16.0),7.0,1.0);
+        assert!(canvas.add_oil_dabs(&[broad],0.2,1.0));
+        canvas.end_stroke();canvas.render(&gpu,&mut doc,None);
+        let before=read_three(&gpu,&canvas,layer);
+        assert!(canvas.begin_oil_relief(&doc,style));
+        let fine=Stamp::round(Vec2::new(511.0,16.0),0.8,1.0);
+        assert!(canvas.add_oil_dabs(&[fine],1.0,1.0));
+        canvas.end_stroke();canvas.render(&gpu,&mut doc,None);
+        let after=read_three(&gpu,&canvas,layer);
+        assert_ne!(before.2,after.2);
+        assert_ne!(before.0,after.0);
+        // Stronger than checking only the brush centre: all bytes of visible and both
+        // material planes must return. Save history later takes this exact Step.
+        canvas.undo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),before);
+        canvas.redo();canvas.render(&gpu,&mut doc,None);
+        assert_eq!(read_three(&gpu,&canvas,layer),after);
+        assert_eq!(gpu.errors(),0);
+        eprintln!("LIVE OIL HALO EXECUTED: actual cross-tile native history");
     }
 }

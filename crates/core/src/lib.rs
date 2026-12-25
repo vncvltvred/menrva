@@ -2080,8 +2080,10 @@ impl State {
         let stores = std::mem::take(&mut self.pending_stores);
         let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
         let size = canvas.size();
+        let oil_encoding = layer_store::oil_encoding(&self.doc);
         for (id, bytes) in stores {
-            let opened = layer_store::decode(&bytes, size).filter(|o| hashes.get(&id) == Some(&o.layer_hash));
+            let opened = layer_store::decode(&bytes, size).filter(|o| hashes.get(&id) == Some(&o.layer_hash))
+                .filter(|o| o.kind != procraft_gpu::STORE_OIL_RELIEF || oil_encoding);
             match opened {
                 Some(o) if canvas.put_store(gpu, id, o.kind, &o.planes) => {}
                 _ => log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since"),

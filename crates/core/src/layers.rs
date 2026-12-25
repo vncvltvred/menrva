@@ -1678,6 +1678,14 @@ impl CanvasSession {
         st.settle_but_beside();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
+        if (st.doc.profile != before.profile || st.doc.icc != before.icc)
+            && (st.canvas.as_ref().is_some_and(|c|c.has_oil_state())
+                || st.pending_stores.iter().any(|(_,b)|crate::layer_store::is_oil_header(b))
+                || st.opened_history.as_ref().is_some_and(|h|h.contains_oil()))
+        {
+            st.doc = before;
+            return None;
+        }
         note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);

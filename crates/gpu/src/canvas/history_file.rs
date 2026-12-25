@@ -483,6 +483,43 @@ impl Canvas {
         let steps = || history.undo.iter().chain(&history.redo).map(|(_, s)| s);
         let masks = steps().filter(|s| matches!(&s.selection, Some(file::Selection::Mask(_)))).count() as u64;
         let made: HashSet<u64> = steps().map(|s| s.made).collect();
+        if history.undo.len().saturating_add(history.redo.len()) > MAX_UNDO {return Err(invalid());}
+        let oil_kind = super::STORE_OIL_RELIEF;
+        let all_stores = || history.stores.iter().map(|(_,s)|s)
+            .chain(steps().flat_map(|step|step.stores.iter().filter_map(|(_,s)|s.as_ref())));
+        let mut oil_amounts = HashSet::new();
+        for s in all_stores().filter(|s|s.kind == oil_kind) {
+            let [paint, amount] = s.planes.as_slice() else { return Err(invalid()); };
+            if paint == amount || full.area() > 2048*2048 { return Err(invalid()); }
+            oil_amounts.insert(*amount);
+        }
+        if !oil_amounts.is_empty() {
+            // A given amount-plane ID must not also serve as any paint/legacy plane.
+            if all_stores().any(|s| s.planes.iter().enumerate().any(|(i,id)|
+                oil_amounts.contains(id) && (s.kind != oil_kind || i != 1)))
+                || history.stores.iter().filter(|(_,s)|s.kind == oil_kind).count() > 1
+            { return Err(invalid()); }
+            let scalar = |p:&[u8]|p.chunks_exact(4).all(|q| {
+                let [r,g,b,a] = q else { return false; }; r==a && g==a && b==a
+            });
+            let mut checked_bytes=0_u64;
+            let mut check_room=|pixels:u64| {
+                checked_bytes=checked_bytes.saturating_add(pixels.saturating_mul(4));
+                checked_bytes <= MAX_UNDO_BYTES
+            };
+            for (_,_,p) in history.layers.iter().filter(|(id,_,_)|oil_amounts.contains(id)) {
+                if !check_room(full.area()) || p.unpack(area*4).is_none_or(|bytes|!scalar(&bytes)){return Err(invalid());}
+            }
+            // Existing restore already checks region geometry; perform same bounds first
+            // here to avoid unsafe decoding of oversized/corrupt optional amount regions.
+            for p in steps().flat_map(|step|step.pixels.iter()).filter(|p|oil_amounts.contains(&p.layer)) {
+                let [x0,y0,x1,y1]=p.rect;
+                let r=IRect::new(x0,y0,x1,y1);
+                if x0<0 || y0<0 || x1>full.x1 || y1>full.y1 || r.is_empty()
+                    || !check_room(r.area()) || p.pixels.region(r.width(),r.height()).is_none_or(|v|!scalar(&v.rows))
+                { return Err(invalid()); }
+            }
+        }
         if history.undo.len().saturating_add(history.redo.len()) > MAX_UNDO
             || made.len() != history.undo.len() + history.redo.len()
             || masks.saturating_mul(area as u64) > MAX_UNDO_BYTES

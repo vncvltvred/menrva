@@ -320,6 +320,14 @@ pub(crate) struct CropHistory {
 }
 
 impl ProjectHistory {
+    pub(crate) fn contains_oil(&self) -> bool {
+        let has = |h:&HistoryKept| {
+            h.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_RELIEF)
+                || h.undo.iter().chain(&h.redo).any(|(_,step)|step.stores.iter().any(|(_,s)|
+                    s.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_RELIEF)))
+        };
+        has(&self.canvas) || self.crop.as_ref().is_some_and(|c|has(&c.canvas))
+    }
     pub(crate) fn steps_made(&self) -> u64 {
         self.canvas.steps_made
     }
@@ -1444,6 +1452,11 @@ impl State {
             None => self.opened_history.take(),
         };
         let Some(history) = opened else { return false };
+        if history.contains_oil() && (!crate::layer_store::oil_encoding(&self.doc)
+            || history.documents().any(|d|!crate::layer_store::oil_encoding(d))) {
+            log::warn!("oil history incompatible with document encoding; retain ordinary saved pixels");
+            return false;
+        }
         if history.hashes.iter().any(|(id, hash)| hashes.get(id) != Some(hash)) {
             log::warn!("undo history does not match the saved layers");
             return false;
