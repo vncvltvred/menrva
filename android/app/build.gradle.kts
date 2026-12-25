@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.Properties
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
@@ -156,6 +157,7 @@ abstract class UniffiBindgen : DefaultTask() {
     @get:Input abstract val cargo: Property<String>
     @get:Input abstract val workspaceDir: Property<String>
     @get:InputFile @get:PathSensitive(PathSensitivity.NONE) abstract val library: RegularFileProperty
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE) abstract val generatorSources: ConfigurableFileCollection
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
@@ -320,41 +322,75 @@ abstract class LocalizedResources : DefaultTask() {
     }
 }
 
+// The selected ABI list determines the actual native source and the UniFFI
+// input library. Separate ordered groups avoid any stale foreign-ABI output
+// when one checkout is used for several releases, debug builds or IDE runs.
+// The same native release profile and ProCraft version are deliberately used
+// by Full, Pocket, Debug and Release. AGP's generated source provider wiring
+// carries the dependency to every consumer, rather than copying by filename.
+val abiGroup = MessageDigest.getInstance("SHA-256")
+    .digest(rustAbis.joinToString(",").toByteArray(Charsets.UTF_8))
+    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+val generated = layout.buildDirectory.dir("generated/procraft")
+
 androidComponents {
+    // ProCraft's version in both editions: plugins say the oldest ProCraft
+    // they run on; Pocket's own number must not replace the library version.
+    val libraryVersion = appVersion
+    val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuildShared") {
+        group = "rust"
+        description = "Builds libprocraft_core.so for $rustAbis"
+        cargo.set(cargoExecutable)
+        workspaceDir.set(cargoWorkspaceDir.absolutePath)
+        ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
+        abis.set(rustAbis)
+        apiLevel.set(minApi)
+        appVersion.set(libraryVersion)
+        // Explicit output assignment: AGP's per-variant registration sets a
+        // convention, which must not redirect a shared producer.
+        outputDir.set(generated.map { it.dir("jni/$abiGroup") })
+        // Cargo, not Gradle, knows what changed in the full Rust workspace,
+        // its features, target, build scripts, environment and external tools.
+        outputs.upToDateWhen { false }
+    }
+    val bindgen = tasks.register<UniffiBindgen>("uniffiBindgenShared") {
+        group = "rust"
+        description = "Generates the Kotlin bindings of libprocraft_core.so"
+        cargo.set(cargoExecutable)
+        workspaceDir.set(cargoWorkspaceDir.absolutePath)
+        library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libprocraft_core.so") })
+        // The exact selected library bytes plus the real generator code
+        // and locked dependency selection remain binding inputs.
+        generatorSources.from(
+            fileTree(cargoWorkspaceDir.resolve("android/bindgen")) { include("Cargo.toml", "src/**") },
+            cargoWorkspaceDir.resolve("Cargo.toml"),
+            cargoWorkspaceDir.resolve("Cargo.lock"),
+            cargoWorkspaceDir.resolve("crates/core/uniffi.toml"),
+            cargoWorkspaceDir.resolve("crates/core/Cargo.toml"),
+        )
+        outputDir.set(generated.map { it.dir("bindings/$abiGroup") })
+    }
+    val pocketSources = tasks.register<PocketSources>("pocketSourcesShared") {
+        description = "Copies the phone interface's sources"
+        from.set(rootProject.layout.projectDirectory.dir("../pocket/android/ui/src/main/java"))
+        outputDir.set(generated.map { it.dir("pocket-sources") })
+    }
+    val localized = tasks.register<LocalizedResources>("localizedResourcesShared") {
+        outputDir.set(generated.map { it.dir("localized") })
+    }
     onVariants { variant ->
-        val name = variant.name.replaceFirstChar { it.uppercase() }
-        // (the task's own appVersion hides the script's inside the block) ProCraft's version in both
-        // editions: plugins say the oldest ProCraft they run on, and Pocket's own number, behind it,
-        // had the library refuse the bundled ones
-        val libraryVersion = appVersion
-        val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuild$name") {
-            group = "rust"
-            description = "Builds libprocraft_core.so for $rustAbis"
-            cargo.set(cargoExecutable)
-            workspaceDir.set(cargoWorkspaceDir.absolutePath)
-            ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
-            abis.set(rustAbis)
-            apiLevel.set(minApi)
-            appVersion.set(libraryVersion)
-            // cargo knows what changed
-            outputs.upToDateWhen { false }
-        }
-        val bindgen = tasks.register<UniffiBindgen>("uniffiBindgen$name") {
-            group = "rust"
-            description = "Generates the Kotlin bindings of libprocraft_core.so"
-            cargo.set(cargoExecutable)
-            workspaceDir.set(cargoWorkspaceDir.absolutePath)
-            library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libprocraft_core.so") })
-        }
-        val pocketSources = tasks.register<PocketSources>("pocketSources$name") {
-            description = "Copies the phone interface's sources"
-            from.set(rootProject.layout.projectDirectory.dir("../pocket/android/ui/src/main/java"))
-        }
         variant.sources.java?.addGeneratedSourceDirectory(pocketSources, PocketSources::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdkBuild::outputDir)
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
-        val localized = tasks.register<LocalizedResources>("localizedResources$name")
         variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
+
+        // Keep the prior named entrypoints callable. They are lifecycle
+        // aliases, not extra generators scheduled by Android variants.
+        val name = variant.name.replaceFirstChar { it.uppercase() }
+        tasks.register("cargoBuild$name") { group = "rust"; dependsOn(cargoBuild) }
+        tasks.register("uniffiBindgen$name") { group = "rust"; dependsOn(bindgen) }
+        tasks.register("pocketSources$name") { dependsOn(pocketSources) }
+        tasks.register("localizedResources$name") { dependsOn(localized) }
     }
 }
 
