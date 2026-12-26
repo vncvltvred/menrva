@@ -3890,16 +3890,11 @@ mod tests {
 
     impl Shown {
         fn frame(&mut self, events: Vec<Event>) -> Option<Asked> {
-            self.frame_with_modifiers(events, egui::Modifiers::NONE)
-        }
-
-        fn frame_with_modifiers(&mut self, events: Vec<Event>, modifiers: egui::Modifiers) -> Option<Asked> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
-                modifiers,
                 ..RawInput::default()
             };
             let Shown { ctx, look, gallery, .. } = self;
@@ -4042,7 +4037,7 @@ mod tests {
         // second invitation to open the currently focused artwork.
         if !cfg!(target_os = "macos") {
             let alt = egui::Modifiers { alt: true, ..egui::Modifiers::NONE };
-            assert!(shown.frame_with_modifiers(key_tap(egui::Key::Enter, alt), alt).is_none());
+            assert!(shown.frame(key_tap(egui::Key::Enter, alt)).is_none());
             assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
         }
 

@@ -3353,8 +3353,45 @@ mod tests {
         session.add_layer();
         session.add_layer();
         session.undo();
-        let history = session.steps_ahead();
-        assert!(history.0 > 0 && history.1 > 0);
+        // Query the actual public native undo/redo route, not core-private
+        // counters. This fixture has deliberately distinct layer states at
+        // every history step. Replay both directions and return to the exact
+        // current document; compare the complete sequences after Studio exits.
+        fn history(session: &CanvasSession) -> (Vec<Vec<(u64, bool)>>, Vec<Vec<(u64, bool)>>) {
+            let state = || session.layers().iter().map(|l| (l.id, l.current)).collect::<Vec<_>>();
+            let current = state();
+            let mut past = Vec::new();
+            while session.info().can_undo {
+                assert!(past.len() < 16, "unexpectedly long layer-add history");
+                let before = state();
+                session.undo();
+                let after = state();
+                assert_ne!(before, after, "undo must move the actual layer document");
+                past.push(after);
+            }
+            for _ in 0..past.len() {
+                assert!(session.info().can_redo);
+                session.redo();
+            }
+            assert_eq!(state(), current);
+            let mut future = Vec::new();
+            while session.info().can_redo {
+                assert!(future.len() < 16, "unexpectedly long layer-add redo history");
+                let before = state();
+                session.redo();
+                let after = state();
+                assert_ne!(before, after, "redo must move the actual layer document");
+                future.push(after);
+            }
+            for _ in 0..future.len() {
+                assert!(session.info().can_undo);
+                session.undo();
+            }
+            assert_eq!(state(), current);
+            (past, future)
+        }
+        let original_history = history(&session);
+        assert!(!original_history.0.is_empty() && !original_history.1.is_empty());
         session.studio_begin();
         for (key, value) in [("spacing", 0.35), ("max_size", 0.8), ("min_size", 0.6)] {
             session.set_studio_setting(key.into(), value);
@@ -3510,7 +3547,7 @@ mod tests {
         open.frame(vec![button(next, false)]);
         open.studio.close(&open.session, false);
         assert_eq!(open.session.saved_brush_library(), before);
-        assert_eq!(open.session.steps_ahead(), history);
+        assert_eq!(history(&open.session), original_history);
         open.studio.begin(&open.ctx, &open.session, None);
         assert_eq!(engine(&open).map(f32::to_bits), initial.map(f32::to_bits));
         open.studio.set(&open.session, "max_size", 0.3);
@@ -3519,7 +3556,7 @@ mod tests {
         open.studio.begin(&open.ctx, &open.session, None);
         assert_eq!(engine(&open).map(f32::to_bits), kept.map(f32::to_bits));
         open.studio.close(&open.session, false);
-        assert_eq!(open.session.steps_ahead(), history);
+        assert_eq!(history(&open.session), original_history);
         assert_eq!(gpu.errors(), 0);
     }
 
