@@ -62,7 +62,7 @@ fn exact_routes(p:Option<Arc<crate::spectral_palette::Palette>>){
     let spare=current(&s);let lower=s.add_layer();let upper=s.add_layer();
     set(&s,&p);paint(&s);let wet=actual(&s,upper).unwrap();verify_kind(&wet,bound);
     let before=steps(&s);
-    assert!(s.merge_down(upper));assert_eq!(active(&s),vec![]);close_assert(&s);
+    assert!(s.merge_down(upper));assert!(active(&s).is_empty());close_assert(&s);
     assert_eq!(steps(&s),before+1);assert_eq!(current(&s),lower);
     assert!(!s.layers().iter().any(|l|l.id==upper));assert!(actual(&s,lower).is_none());
     assert!(s.has_private_oil_material_for_export(),"history still retains exact private material");
@@ -82,7 +82,7 @@ fn exact_routes(p:Option<Arc<crate::spectral_palette::Palette>>){
     assert!(s.undo().is_some());assert!(active(&s).is_empty());
     assert!(s.undo().is_some());assert_eq!(current(&s),lower); // choose spare
     assert!(s.undo().is_some());assert_eq!(active(&s),vec![upper]);assert_eq!(actual(&s,upper),Some(wet.clone()));
-    assert!(s.redo().is_some());assert_eq!(active(&s),vec![]);
+    assert!(s.redo().is_some());assert!(active(&s).is_empty());
     assert!(s.redo().is_some());assert_eq!(current(&s),spare);
     assert!(s.redo().is_some());assert_eq!(actual(&s,spare),Some(new));
     drop(s);std::fs::remove_dir_all(dir).unwrap();

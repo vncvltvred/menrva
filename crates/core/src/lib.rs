@@ -3859,6 +3859,57 @@ pub struct CanvasSession {
 }
 
 impl CanvasSession {
+    /// Shared ordinary Clear owner; Cut calls this while still holding the
+    /// same settled state it used for the visible copy. Explicit ordinary
+    /// Clear retains its original rasterization/history policy.
+    fn clear_layer_locked(&self, st: &mut State) -> bool {
+        let current = st.doc.current();
+        st.finish_stroke();
+        st.settle_but_beside();
+        // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
+        if st.plugin_layer_kind(current).is_some() {
+            let ok = st.delete_taken_items(current);
+            if ok {
+                self.shared.frame(st);
+            }
+            return ok;
+        }
+        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| l.drawn_from_data()) {
+            return false;
+        }
+        // with a selection, only what is selected is cleared
+        if let Some(mask) = st.reach_selection() {
+            let Some(rect) = layer_ops::mask_rect(&mask) else { return false };
+            let pixels = st.layer_part(current, rect);
+            if let (Some(mut pixels), Some(canvas)) = (pixels, st.canvas.as_mut()) {
+                for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&layer_ops::mask_part(&mask, rect)) {
+                    let keep = 255 - u16::from(m);
+                    px.iter_mut().for_each(|c| *c = ((u16::from(*c) * keep + 127) / 255) as u8);
+                }
+                canvas.write_layer_part(current, rect, pixels);
+                self.shared.frame(st);
+                return true;
+            }
+            return false;
+        }
+        // the undo step keeps only what was painted, where the GPU can tell
+        st.flush();
+        let painted = match (st.canvas.as_ref(), st.gpu.as_ref()) {
+            (Some(canvas), Some(gpu)) => canvas.painted_boxes(gpu, &[current]).pop().flatten(),
+            _ => None,
+        };
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("clear layer"));
+            match painted {
+                Some(painted) => canvas.clear_layer_within(current, painted),
+                None => canvas.clear_layer(current),
+            }
+            self.shared.frame(st);
+            return true;
+        }
+        false
+    }
+
     /// Tells the plugins on `hook` (an event's) that it happened: each acts at once, as one step
     /// of its own. Not while a plugin is changing the artwork itself: its changes tell nothing.
     /// Version 2 plugins subscribed to `event` are sent it, with what `fields` makes; never while a
@@ -5951,57 +6002,6 @@ impl CanvasSession {
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let _ = self.clear_layer_locked(&mut guard);
-    }
-
-    /// Shared ordinary Clear owner; Cut calls this while still holding the
-    /// same settled state it used for the visible copy. Explicit ordinary
-    /// Clear retains its original rasterization/history policy.
-    fn clear_layer_locked(&self, st: &mut State) -> bool {
-        let current = st.doc.current();
-        st.finish_stroke();
-        st.settle_but_beside();
-        // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
-        if st.plugin_layer_kind(current).is_some() {
-            let ok = st.delete_taken_items(current);
-            if ok {
-                self.shared.frame(st);
-            }
-            return ok;
-        }
-        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| l.drawn_from_data()) {
-            return false;
-        }
-        // with a selection, only what is selected is cleared
-        if let Some(mask) = st.reach_selection() {
-            let Some(rect) = layer_ops::mask_rect(&mask) else { return false };
-            let pixels = st.layer_part(current, rect);
-            if let (Some(mut pixels), Some(canvas)) = (pixels, st.canvas.as_mut()) {
-                for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&layer_ops::mask_part(&mask, rect)) {
-                    let keep = 255 - u16::from(m);
-                    px.iter_mut().for_each(|c| *c = ((u16::from(*c) * keep + 127) / 255) as u8);
-                }
-                canvas.write_layer_part(current, rect, pixels);
-                self.shared.frame(st);
-                return true;
-            }
-            return false;
-        }
-        // the undo step keeps only what was painted, where the GPU can tell
-        st.flush();
-        let painted = match (st.canvas.as_ref(), st.gpu.as_ref()) {
-            (Some(canvas), Some(gpu)) => canvas.painted_boxes(gpu, &[current]).pop().flatten(),
-            _ => None,
-        };
-        if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step(crate::message!("clear layer"));
-            match painted {
-                Some(painted) => canvas.clear_layer_within(current, painted),
-                None => canvas.clear_layer(current),
-            }
-            self.shared.frame(st);
-            return true;
-        }
-        false
     }
 
     pub fn info(&self) -> CanvasInfo {
