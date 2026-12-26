@@ -1244,8 +1244,8 @@ fn storage_folder_pending_message_and_job_refuse_newly_selected_destination() {
     let key = format!("{ID}.folder");
     assert!(app.plugins.clear_file(key.clone()));
     assert!(app.plugins.set_folder(key, app.folder.to_string_lossy().into_owned(), "Again".into()));
-    assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).map_err(|e| e.code), Err("refused"));
-    assert_eq!(crate::plugin_api::call(&mut state, "timers.after", json!({ "ms": 10 })).map_err(|e| e.code), Err("refused"));
+    assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
+    assert_eq!(crate::plugin_api::call(&mut state, "timers.after", json!({ "ms": 10 })).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
     let dir = app.artwork("Stale job", [1, 2, 3, 255]);
     let job = Job { work: Work::Artwork { dir, session: Weak::new(), first: Instant::now(), tries: 0 },
         due: Instant::now(), generation: old };

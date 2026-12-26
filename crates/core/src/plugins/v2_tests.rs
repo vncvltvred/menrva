@@ -642,9 +642,9 @@ fn plugin_message_cannot_adopt_a_reissued_generic_folder_handle_mid_message() {
     assert!(plugins.set_folder(key.clone(), a_location, "A again".into()));
     assert!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "f1" })).is_ok());
     assert!(plugins.set_folder(key, b_location, "B".into()));
-    assert_eq!(crate::plugin_api::call(&mut state, "files.set_note", json!({ "folder": "f1", "note": [2] })).map_err(|e| e.code), Err("refused"));
+    assert_eq!(crate::plugin_api::call(&mut state, "files.set_note", json!({ "folder": "f1", "note": [2] })).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
     let write = json!({ "folder": "f1", "path": "Cat.txt", "data": crate::plugin_api::base64(b"cat") });
-    assert_eq!(crate::plugin_api::call(&mut state, "files.write", write.clone()).map_err(|e| e.code), Err("refused"));
+    assert_eq!(crate::plugin_api::call(&mut state, "files.write", write.clone()).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
     assert!(!a.join("Cat.txt").exists() && !b.join("Cat.txt").exists());
     state.begin_message();
     assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "f1" })).unwrap()["note"], serde_json::Value::Null);

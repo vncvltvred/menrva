@@ -3202,7 +3202,7 @@ impl ArtworkStore {
             if destination.verify().is_ok() { let _ = fs::remove_dir(&stack); }
             return 0;
         }
-        let moved = lost.iter().filter(|a| {
+        let moved_count = lost.iter().filter(|a| {
             let source = a.path();
             let into = stack.join(name_of(source));
             if root.verify().is_err() || destination.verify().is_err() || !a.verify(&self.root)
@@ -3213,7 +3213,7 @@ impl ArtworkStore {
             mend_artwork(source) && root.verify().is_ok() && destination.verify().is_ok()
                 && a.verify(&self.root) && duplicate_missing(&into) && fs::rename(source, into).is_ok()
         }).count();
-        if moved == 0 {
+        if moved_count == 0 {
             // If still a verified, empty owned stack, the existing nonrecursive prune is safe.
             if destination.verify().is_ok() { let _ = self.prune_empty_stack(&stack); }
             return 0;
@@ -3222,7 +3222,7 @@ impl ArtworkStore {
         if let Some(snapshot) = self.order(&self.root) {
             snapshot.commit(&moved(&snapshot.names, &name_of(&stack), 0), None);
         }
-        moved as u32
+        moved_count as u32
     }
 
     /// The folders of the artworks kept in the gallery and its stacks that it can't show: their
