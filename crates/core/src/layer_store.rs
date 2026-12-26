@@ -10,6 +10,8 @@
 //! (a save cut short between the two) is no store, and the layer's paint has dried as it shows.
 
 use procraft_engine::document::LayerId;
+use procraft_engine::material_binding::{MaterialBinding,BlobRef,BlobKind};
+use std::sync::Arc;
 use sha2::{Digest,Sha256};
 
 use crate::MobileError;
@@ -17,6 +19,7 @@ use crate::MobileError;
 const MAGIC: &[u8; 8] = b"PCSTORE\0";
 pub(crate) const VERSION: u32 = 1;
 const MATERIAL_VERSION:u32=2;
+const BOUND_VERSION:u32=3;
 const MATERIAL_MAX_FILE:usize=64*1024*1024;
 
 /// A store read from its file: its kind, the hash of the layer's pixels it goes with, and its
@@ -26,27 +29,68 @@ pub(crate) struct OpenedStore {
     pub kind: u32,
     pub layer_hash: u64,
     pub planes: Vec<Vec<u8>>,
+    pub bound_owner: Option<LayerId>,
+    pub material: Option<MaterialBinding>,
 }
 
 /// The file of a store of `kind` on a canvas `width` × `height` whose layer's pixels hash to
 /// `layer_hash`, its planes' pixels `planes` (premultiplied RGBA8, the canvas's size each).
 pub(crate) fn encode(
     kind: u32,
-    (width, height): (u32, u32),
+    size: (u32, u32),
     layer_hash: u64,
     planes: &[Vec<u8>],
 ) -> Result<Vec<u8>, MobileError> {
-    let material=kind==procraft_gpu::STORE_OIL_MATERIAL;
+    encode_inner(kind,size,layer_hash,planes,None)
+}
+pub(crate) fn encode_bound(owner:LayerId,size:(u32,u32),layer_hash:u64,planes:&[Vec<u8>],binding:&MaterialBinding)->Result<Vec<u8>,MobileError>{
+    encode_inner(procraft_gpu::STORE_OIL_BOUND,size,layer_hash,planes,Some((owner,binding)))
+}
+fn bound_error()->MobileError{
+    crate::project::file_error(crate::message!("saving a layer's store"),"invalid or unsupported bound material receipt")
+}
+fn typed_palette(binding:&MaterialBinding)->bool{
+    binding.validate().is_ok()
+        && binding.palette().bytes().is_some_and(|b|crate::spectral_palette::Palette::decode(b).is_ok())
+}
+/// Exact current raw/owner/revision equality, not just a valid standalone age book.
+pub(crate) fn typed_cohort(owner:LayerId,size:(u32,u32),binding:&MaterialBinding,planes:&[Vec<u8>])->bool{
+    let Some(c)=binding.cohorts() else{return true};
+    let Ok(extent)=crate::oil_transport_planes::Extent::new(size.0,size.1)else{return false};
+    let Ok(expected)=crate::oil_transport_planes::Owner::new(owner.0,binding.revision(),extent,1)else{return false};
+    c.bytes().is_some_and(|body|crate::oil_curing_cohorts::Layer::decode_checked(expected,body,planes).is_ok())
+}
+fn typed_binding(owner:LayerId,size:(u32,u32),binding:&MaterialBinding,planes:&[Vec<u8>])->bool{
+    typed_palette(binding)&&typed_cohort(owner,size,binding,planes)
+}
+fn encode_inner(kind:u32,(width,height):(u32,u32),layer_hash:u64,planes:&[Vec<u8>],bound:Option<(LayerId,&MaterialBinding)>)->Result<Vec<u8>,MobileError>{
+    let material=procraft_gpu::is_material_kind(kind);
+    let is_bound=kind==procraft_gpu::STORE_OIL_BOUND;
+    if is_bound!=bound.is_some() || bound.is_some_and(|(owner,b)|!typed_binding(owner,(width,height),b,planes)){return Err(bound_error());}
     if material && material_extent(width,height).is_none_or(|pixels|!procraft_gpu::valid_oil_material_planes(planes,pixels)){
         return Err(crate::project::file_error(crate::message!("saving a layer's store"),"invalid material plane payload"));
     }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    for v in [if material{MATERIAL_VERSION}else{VERSION}, kind, width, height] {
+    for v in [if is_bound{BOUND_VERSION}else if material{MATERIAL_VERSION}else{VERSION}, kind, width, height] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&layer_hash.to_le_bytes());
     out.extend_from_slice(&u32::try_from(planes.len()).unwrap_or(u32::MAX).to_le_bytes());
+    if let Some((owner,b))=bound{
+        out.extend_from_slice(&owner.0.to_le_bytes());
+        out.extend_from_slice(&b.revision().to_le_bytes());
+        let palette=b.palette().bytes().ok_or_else(bound_error)?;
+        out.extend_from_slice(&(palette.len() as u32).to_le_bytes());
+        out.extend_from_slice(&b.palette().id());
+        out.extend_from_slice(palette);
+        if let Some(c)=b.cohorts(){
+            let bytes=c.bytes().ok_or_else(bound_error)?;
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&c.id());out.extend_from_slice(bytes);
+        }else{out.extend_from_slice(&0u32.to_le_bytes());}
+        out.extend_from_slice(&b.receipt_id());
+    }
     for plane in planes {
         if material {out.extend_from_slice(&Sha256::digest(plane));}
         let png = crate::project::png_of(width, height, plane)?;
@@ -71,8 +115,9 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         Some(u32::from_le_bytes(*w))
     };
     let (version, kind, w, h) = (word()?, word()?, word()?, word()?);
-    let material=kind==procraft_gpu::STORE_OIL_MATERIAL;
-    if version != (if material{MATERIAL_VERSION}else{VERSION}) || (w, h) != (width, height) {
+    let material=procraft_gpu::is_material_kind(kind);
+    let is_bound=kind==procraft_gpu::STORE_OIL_BOUND;
+    if version != (if is_bound{BOUND_VERSION}else if material{MATERIAL_VERSION}else{VERSION}) || (w, h) != (width, height) {
         return None;
     }
     if material && (material_extent(w,h).is_none()||bytes.len()>MATERIAL_MAX_FILE) {return None;}
@@ -88,6 +133,33 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
     if count == 0 || word()? as usize != count {
         return None;
     }
+    let (bound_owner,binding)=if is_bound{
+        let (owner,rest)=at.split_first_chunk::<8>()?;
+        let (revision,rest)=rest.split_first_chunk::<8>()?;
+        let (len,rest)=rest.split_first_chunk::<4>()?;
+        let len=u32::from_le_bytes(*len) as usize;
+        if len>544*1024{return None}
+        let (digest,rest)=rest.split_first_chunk::<32>()?;
+        let palette=rest.get(..len)?;
+        let rest=rest.get(len..)?;
+        let (cohort_len,rest)=rest.split_first_chunk::<4>()?;
+        let n=u32::from_le_bytes(*cohort_len) as usize;
+        if n>procraft_engine::material_binding::COHORTS_MAX{return None}
+        let (cohorts,rest)=if n==0{(None,rest)}else{
+            let (digest,rest)=rest.split_first_chunk::<32>()?;
+            let raw=rest.get(..n)?;let rest=rest.get(n..)?;
+            let c=BlobRef::from_body(BlobKind::Cohorts,Arc::from(raw)).ok()?;
+            if &c.id()!=digest{return None}
+            (Some(c),rest)
+        };
+        let (receipt,rest)=rest.split_first_chunk::<32>()?;
+        at=rest;
+        let p=BlobRef::from_body(BlobKind::Palette,Arc::from(palette)).ok()?;
+        if &p.id()!=digest{return None}
+        let b=MaterialBinding::new(u64::from_le_bytes(*revision),p,cohorts).ok()?;
+        if &b.receipt_id()!=receipt || !typed_palette(&b){return None}
+        (Some(LayerId(u64::from_le_bytes(*owner))),Some(b))
+    }else{(None,None)};
     let mut planes = Vec::with_capacity(count);
     for _ in 0..count {
         let digest=if material {
@@ -114,7 +186,10 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
             }))
         { return None; }
     }
-    Some(OpenedStore { kind, layer_hash, planes })
+    if let Some((owner,b))=bound_owner.zip(binding.as_ref()){
+        if !typed_cohort(owner,(width,height),b,&planes){return None}
+    }
+    Some(OpenedStore { kind, layer_hash, planes, bound_owner, material:binding })
 }
 
 fn material_extent(w:u32,h:u32)->Option<usize>{
@@ -143,7 +218,7 @@ pub(crate) fn oil_encoding(doc: &procraft_engine::document::Document) -> bool {
 }
 pub(crate) fn is_material_header(bytes:&[u8])->bool{
     bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
-        .and_then(|p|<[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes)==Some(procraft_gpu::STORE_OIL_MATERIAL)
+        .and_then(|p|<[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(procraft_gpu::is_material_kind)
 }
 /// Cheap conservative header check before a pending store is decoded.
 pub(crate) fn is_oil_header(bytes:&[u8])->bool {
@@ -255,7 +330,7 @@ mod tests {
         let planes = vec![(0..24).collect::<Vec<u8>>(), vec![7; 24]];
         let bytes = encode(1, (w, h), 0xfeed, &planes).unwrap();
         let back = decode(&bytes, (w, h)).unwrap();
-        assert_eq!(back, OpenedStore { kind: 1, layer_hash: 0xfeed, planes: planes.clone() });
+        assert_eq!(back, OpenedStore { kind: 1, layer_hash: 0xfeed, planes: planes.clone(),bound_owner:None,material:None });
         // another size, a kind there isn't, a later version, cut short: none
         assert!(decode(&bytes, (2, 3)).is_none());
         assert!(decode(&encode(9, (w, h), 1, &planes).unwrap(), (w, h)).is_none());

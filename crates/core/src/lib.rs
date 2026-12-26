@@ -160,6 +160,7 @@ pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
 pub mod oil_curing;
+pub mod oil_curing_cohorts;
 mod oil_native_path;
 pub mod oil_render;
 pub mod oil_studio;
@@ -186,6 +187,7 @@ pub mod pigment_mixture;
 mod psd_fit_tests;
 pub mod scientific_analysis;
 mod scroll;
+pub mod spectral_palette;
 #[cfg(test)]
 mod vector_cut_speed_tests;
 pub mod viewing_conditions;
@@ -1062,6 +1064,9 @@ pub(crate) struct State {
     wet_pending: Option<wet_material::Pending>,
     wet_notice: Option<(String, bool)>,
     wet_receipt: Option<wet_material::WetReceipt>,
+    wet_preparation: Option<wet_material::Preparation>,
+    wet_info_cache: Option<wet_material::InfoCache>,
+    wet_cohort_receipt: Option<wet_material::WetCohortReceipt>,
     wet_renderer: Option<oil_render::Renderer>,
     /// The open stroke's second, a dual brush's (drawn along the same input).
     second: Option<Box<StrokeBuilder>>,
@@ -2100,9 +2105,15 @@ impl State {
         for (id, bytes) in stores {
             let opened = layer_store::decode(&bytes, size)
                 .filter(|o| hashes.get(&id) == Some(&o.layer_hash))
-                .filter(|o| !procraft_gpu::is_oil_kind(o.kind) || oil_encoding);
+                .filter(|o| !procraft_gpu::is_oil_kind(o.kind) || oil_encoding)
+                .filter(|o| o.bound_owner.is_none_or(|owner| owner == id));
             match opened {
-                Some(o) if canvas.put_store(gpu, id, o.kind, &o.planes) => {}
+                Some(o)
+                    if if let Some(b) = o.material.as_ref() {
+                        canvas.put_bound_oil_material_store(gpu, id, &o.planes, b.clone())
+                    } else {
+                        canvas.put_store(gpu, id, o.kind, &o.planes)
+                    } => {}
                 _ => {
                     log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since");
                     if layer_store::is_material_header(&bytes) {
@@ -3958,6 +3969,9 @@ impl CanvasSession {
             wet_notice: None,
             wet_receipt: None,
             wet_renderer: None,
+            wet_preparation: None,
+            wet_info_cache: None,
+            wet_cohort_receipt: None,
             second: None,
             gpu: None,
             canvas: None,

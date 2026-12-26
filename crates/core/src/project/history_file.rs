@@ -78,6 +78,8 @@ const STEPS_MOST: usize = 1024;
 /// An index some of whose steps give back what their documents and pixels leave out.
 const VERSION: u32 = 3;
 const MATERIAL_VERSION:u32=4;
+const BOUND_MATERIAL_VERSION:u32=5;
+use procraft_engine::material_binding::{BlobTable,BlobKind,BlobId,HISTORY_METADATA_MAX,HISTORY_METADATA_REFS_MAX};
 /// One with no such step, as every version since 0.0.9 opens it.
 const PLAIN_VERSION: u32 = 2;
 const OLD_VERSION: u32 = 1;
@@ -107,7 +109,13 @@ struct Index {
     /// layer of the canvas across a crop), each by the hash of what it holds.
     #[serde(default)]
     held: Vec<(u64, String)>,
+    /// Version5 only: unique content-addressed raw bodies in the index tail.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    material_parts:Vec<MaterialPart>,
 }
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialPart{kind:BlobKind,id:BlobId,len:u32}
 
 /// A canvas's part of the index. The last step of each stack is the next applied.
 #[derive(Serialize, Deserialize)]
@@ -521,11 +529,17 @@ impl HistoryFiles {
 /// artwork opens without it. A step whose file is missing or damaged goes, with those beyond it.
 pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFiles)> {
     let at = dir.join(FOLDER);
-    let index = fs::read(at.join(index_name(save)))
-        .ok()
-        .and_then(|bytes| decode::<Index>(INDEX, &bytes).map(|(index, _)| index))
-        .filter(|index| matches!(index.version,VERSION|PLAIN_VERSION|MATERIAL_VERSION));
-    let Some(index) = index else {
+    let file=at.join(index_name(save));
+    let index=fs::metadata(&file).ok()
+        .filter(|m|m.len()<=SAYS_MOST as u64+HISTORY_METADATA_MAX as u64+(1<<20))
+        .and_then(|_|fs::read(file).ok())
+        .and_then(|bytes|{
+            let (index,parts)=decode::<Index>(INDEX,&bytes)?;
+            if !matches!(index.version,VERSION|PLAIN_VERSION|MATERIAL_VERSION|BOUND_MATERIAL_VERSION){return None}
+            let table=decode_material_table(&index,parts)?;
+            Some((index,table))
+        });
+    let Some((index,material_table)) = index else {
         log::warn!("opening without undo history: its index is missing or damaged");
         return None;
     };
@@ -544,18 +558,32 @@ pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFil
         names.iter().zip(read).filter_map(|(name, bytes)| Some((*name, bytes??))).collect();
     let mut on_disk = HistoryFiles::default();
     let mut lists = HashMap::new();
-    let (canvas, _) = side_of(&index.canvas, &files, &mut on_disk, &mut lists)?;
+    let (mut canvas, _) = side_of(&index.canvas, &files, &mut on_disk, &mut lists)?;
     let undo_whole = canvas.undo.len() == index.canvas.undo.len();
     let redo_whole = canvas.redo.len() == index.canvas.redo.len();
     // (the canvas across a crop comes after every step on this side of it, and is nothing without
     // its layers, which no other file has)
     let crop = index.crop.as_ref().filter(|c| if c.redo_after.is_none() { undo_whole } else { redo_whole });
-    let crop = crop.and_then(|c| {
+    let mut crop = crop.and_then(|c| {
         let (canvas, lost) = side_of(&c.canvas, &files, &mut on_disk, &mut lists)?;
         let whole = !c.document.pixel_layer_ids().any(|id| lost.contains(&id));
         let (document, redo_after, gives) = (c.document.clone(), c.redo_after, c.gives.clone());
         whole.then(|| CropHistory { document, canvas, redo_after, gives, waiting: Vec::new() })
     });
+    // A bound history is one integrity unit. No partial step fallback
+    // can silently detach a recipe from the raw owner; current .store
+    // remains the independent recovery authority on any failure.
+    if index.version==BOUND_MATERIAL_VERSION{
+        if !undo_whole||!redo_whole||index.crop.is_some()!=crop.is_some(){return None}
+        let mut used=HashSet::new();
+        hydrate_material_history(&mut canvas,&material_table,&mut used)?;
+        if let Some(c)=&mut crop{
+            let declared=index.crop.as_ref()?;
+            if c.canvas.undo.len()!=declared.canvas.undo.len()||c.canvas.redo.len()!=declared.canvas.redo.len(){return None}
+            hydrate_material_history(&mut c.canvas,&material_table,&mut used)?;
+        }
+        if used.len()!=material_table.len(){return None}
+    }
     // what steps give back whole, each file only if it holds what its hash says
     let mut held = HashMap::new();
     for (hash, name) in &index.held {
@@ -576,6 +604,131 @@ pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFil
     let (hashes, data) = (index.hashes.clone(), index.data.clone());
     let (waiting, unlisted) = (Vec::new(), HashSet::new());
     Some((ProjectHistory { canvas, crop, hashes, data, read: lists, held, waiting, unlisted }, on_disk))
+}
+
+fn decode_material_table(index:&Index,mut tail:&[u8])->Option<BlobTable>{
+    let mut table=BlobTable::default();
+    if index.version!=BOUND_MATERIAL_VERSION{
+        return (index.material_parts.is_empty()&&tail.is_empty()).then_some(table)
+    }
+    if index.material_parts.is_empty()||index.material_parts.len()>HISTORY_METADATA_REFS_MAX
+        ||tail.len()>HISTORY_METADATA_MAX{return None}
+    let mut last=None;
+    for p in &index.material_parts{
+        let key=(p.kind,p.id);
+        if last.is_some_and(|old|old>=key){return None}last=Some(key);
+        let (body,rest)=tail.split_at_checked(p.len as usize)?;tail=rest;
+        // Exact core canonical palette admission, not opaque hash alone.
+        if p.kind==BlobKind::Palette{
+            crate::spectral_palette::Palette::decode(body).ok()?;
+        }
+        table.insert(p.kind,p.id,std::sync::Arc::from(body)).ok()?;
+    }
+    tail.is_empty().then_some(table)
+}
+fn hydrate_material_history(h:&mut HistoryKept,table:&BlobTable,used:&mut HashSet<(BlobKind,BlobId)>)->Option<()>{
+    let stores=h.stores.iter_mut().map(|(_,s)|s).chain(
+        h.undo.iter_mut().chain(&mut h.redo).flat_map(|(_,step)|step.stores.iter_mut().filter_map(|(_,s)|s.as_mut())));
+    for s in stores{
+        if s.kind==procraft_gpu::STORE_OIL_BOUND{
+            let b=s.material.as_mut()?;b.hydrate(table).ok()?;
+            used.extend(b.refs().map(|(kind,r)|(kind,r.id())));
+        }else if s.material.is_some(){return None}
+    }
+    Some(())
+}
+
+/// Validate every material state reachable in either inverse stack before
+/// handing history to the GPU. Process groups separately so only two copies
+/// of one seven-plane field are needed; cumulative decoded bytes are bounded
+/// by the native material-history pixel budget. The raw group is retained
+/// while its store is absent (an undone creation or a flattened edit).
+fn typed_material_timeline(h:&HistoryKept,size:(u32,u32))->bool{
+    fn check(h:&HistoryKept,size:(u32,u32))->Option<()>{
+        let steps=||h.undo.iter().chain(&h.redo).map(|(_,s)|s);
+        let stores=h.stores.iter().map(|(owner,s)|(*owner,s)).chain(steps().flat_map(|step|
+            step.stores.iter().filter_map(|(owner,s)|s.as_ref().map(|s|(*owner,s)))));
+        let mut groups:Vec<(LayerId,Vec<LayerId>)>=Vec::new();
+        for (owner,s) in stores.filter(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND){
+            if s.material.as_ref().is_none_or(|b|b.validate().is_err())||s.planes.len()!=7{return None}
+            if !groups.iter().any(|(o,p)|*o==owner&&p==&s.planes){groups.push((owner,s.planes.clone()));}
+        }
+        if groups.is_empty(){return Some(())}
+        if size.0==0||size.1==0||size.0>1024||size.1>1024||h.undo.len()+h.redo.len()>100{return None}
+        let area=size.0 as usize*size.1 as usize;
+        let n=area*4;
+        let full=[0,0,size.0 as i32,size.1 as i32];
+        let mut budget=768usize<<20;
+        let mut charge=|bytes:usize|{budget=budget.checked_sub(bytes)?;Some(())};
+        for (owner,ids) in &groups{
+            let mut initial=Vec::with_capacity(7);
+            for id in ids{
+                let mut pieces=h.layers.iter().filter(|(p,_,_)|p==id);
+                let (_,_,piece)=pieces.next()?;
+                if pieces.next().is_some(){return None}
+                charge(n)?;
+                initial.push(piece.unpack(n)?);
+            }
+            if !procraft_gpu::valid_oil_material_planes(&initial,area){return None}
+            let mut current=h.stores.iter().filter(|(o,_)|o==owner);
+            let start=current.next().map(|(_,s)|s);
+            if current.next().is_some(){return None}
+            let relevant=|s:&&kept::Store|s.kind==procraft_gpu::STORE_OIL_BOUND&&&s.planes==ids;
+            let validate=|s:Option<&kept::Store>,raw:&[Vec<u8>]|->Option<()>{
+                if let Some(s)=s.filter(relevant){
+                    let b=s.material.as_ref()?;
+                    if !crate::layer_store::typed_cohort(*owner,size,b,raw){return None}
+                }
+                Some(())
+            };
+            validate(start,&initial)?;
+            for (undo,side) in [(true,&h.undo),(false,&h.redo)]{
+                let mut raw=initial.clone();
+                let mut active=start;
+                for (_,step) in side.iter().rev(){
+                    let old=active;
+                    let mut swaps=step.stores.iter().filter(|(o,_)|o==owner);
+                    if let Some((_,s))=swaps.next(){active=s.as_ref();}
+                    if swaps.next().is_some(){return None}
+                    if step.flip.as_ref().is_some_and(|(p,_)|p.iter().any(|id|ids.contains(id))){return None}
+                    let from=old.filter(relevant).and_then(|s|s.material.as_ref());
+                    let to=active.filter(relevant).and_then(|s|s.material.as_ref());
+                    let newly_aged=from.zip(to).is_some_and(|(a,b)|{
+                        let (prior,next)=if undo{(b,a)}else{(a,b)};
+                        prior.cohorts().is_none()&&next.cohorts().is_some()
+                    });
+                    let nonempty=|raw:&[Vec<u8>]|raw.iter().any(|p|p.chunks_exact(4).any(|q|q[..3]!=[0,0,0]));
+                    if newly_aged&&!undo&&nonempty(&raw){return None}
+                    let mut counts=[0usize;7];
+                    let mut changed=false;
+                    for region in &step.pixels{
+                        let Some(i)=ids.iter().position(|id|*id==region.layer)else{continue};
+                        if region.rect!=full{return None}
+                        charge(n)?;
+                        let restored=region.pixels.region(size.0,size.1)?;
+                        if !restored.as_it_is.is_empty()||restored.rows.len()!=n{return None}
+                        changed|=restored.rows!=raw[i];
+                        raw[i]=restored.rows;counts[i]+=1;
+                    }
+                    if counts.iter().any(|&v|v!=counts[0]){return None}
+                    if counts[0]>0&&!step.pixels.iter().any(|r|r.layer==*owner&&r.rect==full){return None}
+                    if newly_aged&&undo&&nonempty(&raw){return None}
+                    if changed||from!=to{
+                        if !procraft_gpu::valid_oil_material_planes(&raw,area){return None}
+                        if let (Some(a),Some(b))=(from,to){
+                            if a.palette().id()!=b.palette().id()||
+                                (undo && b.revision()>=a.revision())||(!undo && b.revision()<=a.revision()){return None}
+                            let (prior,next)=if undo{(b,a)}else{(a,b)};
+                            if prior.cohorts().is_some()&&next.cohorts().is_none(){return None}
+                        }
+                        validate(active,&raw)?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+    check(h,size).is_some()
 }
 
 /// A canvas's part of an index read from its `files`, noted in `on_disk`, with the layers that
@@ -982,6 +1135,21 @@ struct Chosen {
 fn nearest(stack: &[StepNow], kept: usize) -> impl DoubleEndedIterator<Item = &StepNow> {
     stack.iter().rev().take(kept)
 }
+
+fn chosen_material_table(now:&Now,chosen:Chosen)->Result<BlobTable,procraft_engine::material_binding::Error>{
+    let mut table=BlobTable::default();
+    let mut add=|side:&HistoryNow,kept:Steps|->Result<(),procraft_engine::material_binding::Error>{
+        for b in side.stores.iter().filter_map(|(_,s)|s.material.as_ref())
+            .chain(nearest(&side.undo,kept.undo).chain(nearest(&side.redo,kept.redo)).flat_map(|s|&s.material_bindings)){
+            table.add_binding(b)?;
+        }
+        Ok(())
+    };
+    add(&now.canvas,chosen.canvas)?;
+    if let (Some(crop),Some(kept))=(&now.crop,chosen.crop){add(&crop.canvas,kept)?;}
+    Ok(table)
+}
+
 
 /// Pieces counted into what the history may take, each once, its bytes as `size` has them from its
 /// key and what it is raw.
@@ -1502,8 +1670,24 @@ impl State {
         // (the board's pictures it names: the board was told the artwork's as it opened, this not waited for)
         let pictures: Vec<u64> = history.documents().flat_map(|d| d.board.iter().map(|p| p.file)).collect();
         let ProjectHistory { canvas: mut history, crop, waiting, unlisted, .. } = Arc::unwrap_or_clone(history);
+        // Main history's parked pieces are for non-current layers and private
+        // planes. Never let a coherent but malformed bound history overwrite
+        // a separately verified current visible PNG. The crop carrier has
+        // its own whole-canvas contract, and is deliberately not restricted.
+        let has_bound=history.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND)
+            ||history.undo.iter().chain(&history.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
+                v.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND)));
+        if has_bound&&history.layers.iter().any(|(id,_,_)|self.doc.pixel_layer_ids().any(|p|p==*id)){
+            log::warn!("Bound history contains a parked current visible layer; retain independent saved state");
+            return false;
+        }
         let (undo, redo) = (history.undo.len(), history.redo.len());
         if !planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size){return false;}
+        if !typed_material_timeline(&history,size)||crop.as_ref().is_some_and(|c|
+            !typed_material_timeline(&c.canvas,(c.document.width(),c.document.height()))){
+            log::warn!("Bound material history failed exact typed owner/raw timeline; retain current independent .store");
+            return false;
+        }
         let crop = crop.filter(|c| match c.redo_after {
             None => history.undo.len() == undo,
             Some(_) => history.redo.len() == redo,
@@ -1691,8 +1875,10 @@ fn planes_from_stores(
     // because a history receipt is missing or corrupted.
     for (id,bytes) in files {
         if crate::layer_store::is_material_header(bytes) {
-            let valid=crate::layer_store::decode(bytes,size).is_some_and(|o|hashes.get(id)==Some(&o.layer_hash));
-            if valid&&!history.stores.iter().any(|(layer,s)|layer==id&&s.kind==procraft_gpu::STORE_OIL_MATERIAL){
+            let opened=crate::layer_store::decode(bytes,size).filter(|o|
+                hashes.get(id)==Some(&o.layer_hash)&&o.bound_owner.is_none_or(|owner|owner==*id));
+            if opened.as_ref().is_some_and(|o|!history.stores.iter().any(|(layer,s)|
+                layer==id&&s.kind==o.kind&&s.material==o.material)){
                 log::warn!("Current material store has no matching history owner; preserve current material without history");
                 return false;
             }
@@ -1702,7 +1888,7 @@ fn planes_from_stores(
     let mut dried = Vec::new();
     let mut lost = Vec::new();
     for (id, store) in &history.stores {
-        let material=store.kind==procraft_gpu::STORE_OIL_MATERIAL;
+        let material=procraft_gpu::is_material_kind(store.kind);
         let present=store.planes.iter().filter(|plane|here.contains(plane)).count();
         if doc.layer(*id).is_none() || (!material&&present==store.planes.len()) {
             continue;
@@ -1711,7 +1897,8 @@ fn planes_from_stores(
         let opened = file
             .and_then(|(_, bytes)| crate::layer_store::decode(bytes, size))
             .filter(|o| hashes.get(id) == Some(&o.layer_hash))
-            .filter(|o| o.kind == store.kind && o.planes.len() == store.planes.len());
+            .filter(|o| o.kind == store.kind && o.planes.len() == store.planes.len()
+                &&o.bound_owner.is_none_or(|owner|owner==*id)&&o.material==store.material);
         if material {
             // Current raw state comes from the exact versioned .store file or
             // from a complete history group that must agree with it. Never
@@ -1813,13 +2000,31 @@ impl Capture {
         now.name_paint();
         let made = made_files(&now, &mut pieces, beside)?;
         // which are kept, now that each one's size is known (those not packed are past what fits)
-        let chosen = now.choose(most(), |key, _| match (made.get(&key), files.pieces.get(&key)) {
+        let size_of=|key, _|match (made.get(&key), files.pieces.get(&key)){
             (Some((_, bytes)), _) => bytes.len() as u64,
             (None, Some(OnDisk { file: Some(_), bytes })) => *bytes,
             _ => u64::MAX,
-        });
+        };
+        // Reserve exact distinct metadata bodies against the existing
+        // history budget. Reduce the normal pixel-history choice, never
+        // silently omit a selected step's palette. Valid current material
+        // remains in its independent PCSTORE even if history cannot fit.
+        let mut room=most();
+        let (chosen,material_table)=loop{
+            let chosen=now.choose(room,&size_of);
+            match chosen_material_table(&now,chosen){
+                Ok(table)=>{
+                    let needed=table.bytes() as u64;
+                    let limit=most().checked_sub(needed).ok_or_else(||writing_failed("material history metadata exceeds history budget"))?;
+                    if room<=limit{break(chosen,table)}
+                    room=limit;
+                }
+                Err(procraft_engine::material_binding::Error::Capacity) if room>0=>room/=2,
+                Err(e)=>return Err(writing_failed(e.to_string())),
+            }
+        };
         let mut written = Written { files, index: index_name(save), new: Vec::new() };
-        match written.write_all(&at, save, &now, chosen, made, selections, beside) {
+        match written.write_all(&at, save, &now, chosen, made, selections, beside,material_table) {
             Ok(()) => Ok(written),
             Err(e) => {
                 written.take_back();
@@ -1839,6 +2044,7 @@ impl Written {
         made: HashMap<u64, (&'static str, Vec<u8>)>,
         selections: [Option<PiecePixels>; 2],
         beside: &Beside<'_>,
+        material_table:BlobTable,
     ) -> Result<(), MobileError> {
         let wanted: HashSet<u64> = now.pieces(chosen).into_iter().map(|(key, _)| key).collect();
         for (key, (kind, bytes)) in made {
@@ -1945,14 +2151,16 @@ impl Written {
         // (the versions before open an index of theirs: only where no step kept needs what they
         // don't read)
         let material=!now.canvas.material_planes.is_empty()||now.crop.as_ref().is_some_and(|c|!c.canvas.material_planes.is_empty());
-        let version = if material {MATERIAL_VERSION} else if carries { VERSION } else { PLAIN_VERSION };
+        let version = if !material_table.is_empty(){BOUND_MATERIAL_VERSION}else if material {MATERIAL_VERSION} else if carries { VERSION } else { PLAIN_VERSION };
         let plugins = beside.doc.layers().iter().filter_map(|l| Some((l.id, l.plugin.as_ref()?)));
         let data = plugins
             .filter(|_| now.gives.listed)
             .map(|(id, plugin)| (id, super::pixels_hash(plugin.data.as_deref().map_or(&[][..], Vec::as_slice))));
+        let material_parts=material_table.entries().map(|(kind,id,body)|MaterialPart{kind,id,len:body.len() as u32}).collect();
+        let parts=material_table.entries().map(|(_,_,body)|body).collect::<Vec<_>>();
         let index =
-            Index { version, hashes: beside.hashes.clone(), data: data.collect(), canvas, crop, held: held_names };
-        let bytes = encode(INDEX, &index, &[]).map_err(writing_failed)?;
+            Index { version, hashes: beside.hashes.clone(), data: data.collect(), canvas, crop, held: held_names,material_parts };
+        let bytes = encode(INDEX, &index, &parts).map_err(writing_failed)?;
         self.write(at.join(&self.index), &bytes)
     }
 
@@ -2395,7 +2603,7 @@ mod tests {
 
     fn step(key: u64, raw: u64, needs: &[(u64, u64)]) -> StepNow {
         let needs = needs.iter().map(|&(id, key)| (LayerId(id), key)).collect();
-        StepNow { key, raw, changes: vec![LayerId(1)], needs }
+        StepNow { key, raw, changes: vec![LayerId(1)], needs,material_bindings:Vec::new() }
     }
 
     /// A history with nothing in it.
@@ -2480,7 +2688,7 @@ mod tests {
             pixels: vec![kept::Region { layer: LayerId(1), rect: [1, 2, 11, 7], pixels: pixels.clone() }],
             selection: Some(kept::Selection::Mask(Pixels::bytes(&[255; 200]))),
             flip: None,
-            stores: vec![(LayerId(1), Some(kept::Store { kind: 1, planes: vec![LayerId(5), LayerId(6)] }))],
+            stores: vec![(LayerId(1), Some(kept::Store { kind: 1, planes: vec![LayerId(5), LayerId(6)],material:None }))],
         };
         let file = step_file(&step, None).unwrap();
         let (back, gives) = step_of(&file).unwrap();
@@ -2580,7 +2788,7 @@ mod tests {
             stores: Vec::new(),
         };
         let data = vec![(id, hash(&top))];
-        let index = Index { version: VERSION, hashes: Vec::new(), data, canvas, crop: None, held: Vec::new() };
+        let index = Index { version: VERSION, hashes: Vec::new(), data, canvas, crop: None, held: Vec::new(),material_parts:Vec::new() };
         fs::write(at.join(index_name("s")), encode(INDEX, &index, &[]).unwrap()).unwrap();
 
         tests_only::BUILT.set(0);
@@ -2636,9 +2844,61 @@ mod tests {
             canvas: twice,
             crop: None,
             held: Vec::new(),
+            material_parts:Vec::new(),
         };
         fs::write(at.join(index_name("t")), encode(INDEX, &index, &[]).unwrap()).unwrap();
         assert!(read(&dir, "t").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn corrupt_bound_history_undo_revision_for_test(dir:&Path,from:u64,to:u64){
+    let at=dir.join(FOLDER);
+    let mut indices=fs::read_dir(&at).unwrap().filter_map(Result::ok)
+        .map(|e|e.path()).filter(|p|p.extension().is_some_and(|e|e=="index"));
+    let index_path=indices.next().unwrap();assert!(indices.next().is_none());
+    let bytes=fs::read(&index_path).unwrap();
+    let (index,_)=decode::<Index>(INDEX,&bytes).unwrap();
+    assert_eq!(index.version,BOUND_MATERIAL_VERSION);
+    let part=at.join(index.canvas.undo.last().unwrap());
+    let bytes=fs::read(&part).unwrap();
+    let (says,tail)=decode::<StepSays>(STEP,&bytes).unwrap();
+    let mut json=serde_json::to_value(says).unwrap();
+    let mut changed=0;
+    for row in json["stores"].as_array_mut().unwrap(){
+        let store=&mut row[1];
+        if store["kind"].as_u64()==Some(u64::from(procraft_gpu::STORE_OIL_BOUND)){
+            assert_eq!(store["material"]["revision"].as_u64(),Some(from));
+            store["material"]["revision"]=serde_json::json!(to);changed+=1;
+        }
+    }
+    assert_eq!(changed,1);
+    // Exactly the same canonical table refs and real age book. Only the
+    // historical owner revision is false, with a fully correct outer CRC.
+    fs::write(part,encode(STEP,&json,&[tail]).unwrap()).unwrap();
+    let save=index_path.file_stem().unwrap().to_str().unwrap();
+    assert!(read(dir,save).is_some(),"outer/CRC/table reader alone must accept the coherent edit");
+}
+
+
+#[cfg(test)]
+pub(crate) fn corrupt_material_history_current_pixels_for_test(dir:&Path,id:LayerId,wrong:&[u8])->(std::path::PathBuf,Vec<u8>,std::path::PathBuf){
+    let at=dir.join(FOLDER);
+    let mut indices=fs::read_dir(&at).unwrap().filter_map(Result::ok)
+        .map(|e|e.path()).filter(|p|p.extension().is_some_and(|e|e=="index"));
+    let index_path=indices.next().unwrap();assert!(indices.next().is_none());
+    let original=fs::read(&index_path).unwrap();
+    let (mut index,tail)=decode::<Index>(INDEX,&original).unwrap();
+    assert_eq!(index.version,BOUND_MATERIAL_VERSION);
+    assert!(!index.canvas.layers.iter().any(|(owner,_)|*owner==id));
+    // Exact native packed pixels with legal file kind and valid outer CRC.
+    let name="foreign-current-pixels.layer";
+    let piece=at.join(name);assert!(!piece.exists());
+    fs::write(&piece,pixels_file(LAYER,&Pixels::pack(wrong)).unwrap()).unwrap();
+    index.canvas.layers.push((id,name.into()));
+    fs::write(&index_path,encode(INDEX,&index,&[tail]).unwrap()).unwrap();
+    let save=index_path.file_stem().unwrap().to_str().unwrap();
+    assert!(read(dir,save).is_some(),"outer/index/metadata hashes are all coherent");
+    (index_path,original,piece)
 }

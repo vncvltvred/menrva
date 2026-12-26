@@ -42,6 +42,7 @@ pub(super) const PLANE_IDS: u64 = 1 << 62;
 pub struct LayerStore {
     pub kind: u32,
     pub planes: Vec<LayerId>,
+    pub material: Option<procraft_engine::material_binding::MaterialBinding>,
 }
 
 impl LayerStore {
@@ -49,7 +50,7 @@ impl LayerStore {
     pub fn planes_of(kind: u32) -> usize {
         match kind {
             STORE_LIT | STORE_OIL_RELIEF => 2,
-            super::STORE_OIL_MATERIAL => super::OIL_MATERIAL_PLANES,
+            super::STORE_OIL_MATERIAL | super::STORE_OIL_BOUND => super::OIL_MATERIAL_PLANES,
             _ => 0,
         }
     }
@@ -331,7 +332,8 @@ impl Canvas {
     /// where they don't hold up (a kind there isn't, planes of another size or number, no layer).
     pub fn put_store(&mut self, gpu: &crate::Gpu, layer: LayerId, kind: u32, planes: &[Vec<u8>]) -> bool {
         if kind==super::STORE_OIL_MATERIAL{return self.put_oil_material_store(gpu,layer,planes);}
-        if self.stores.get(&layer).is_some_and(|s|s.kind==super::STORE_OIL_MATERIAL){return false;}
+        if kind==super::STORE_OIL_BOUND{return false;}
+        if self.stores.get(&layer).is_some_and(|s|super::is_material_kind(s.kind)){return false;}
         let size = self.width as usize * self.height as usize * 4;
         let known = self.layers.contains_key(&layer) || self.parked.contains_key(&layer);
         if !known || planes.len() != LayerStore::planes_of(kind) || planes.iter().any(|p| p.len() != size) {
@@ -353,7 +355,7 @@ impl Canvas {
                 return false;
             }
         }
-        self.stores.insert(layer, LayerStore { kind, planes: ids });
+        self.stores.insert(layer, LayerStore { kind, planes: ids,material:None });
         true
     }
 
@@ -414,7 +416,7 @@ impl Canvas {
         let paint_view = paint.create_view(&wgpu::TextureViewDescriptor::default());
         self.layers.insert(ids[0], LayerGpu { texture: paint, view: paint_view });
         self.layers.insert(ids[1], LayerGpu { texture: height, view: height_view });
-        let before = self.stores.insert(layer, LayerStore { kind, planes: ids.to_vec() });
+        let before = self.stores.insert(layer, LayerStore { kind, planes: ids.to_vec(),material:None });
         Some(StoreStroke { planes: ids, made: Some(before), kind, oil_drawn: IRect::EMPTY })
     }
 
@@ -577,7 +579,7 @@ impl Canvas {
 
     /// The planes of the stores of `layers` (theirs as well as the layers).
     pub(super) fn with_planes(&self, layers: &[LayerId]) -> Vec<LayerId> {
-        let planes = layers.iter().filter_map(|l| self.stores.get(l)).filter(|s|s.kind!=super::STORE_OIL_MATERIAL).flat_map(|s| s.planes.iter().copied());
+        let planes = layers.iter().filter_map(|l| self.stores.get(l)).filter(|s|!super::is_material_kind(s.kind)).flat_map(|s| s.planes.iter().copied());
         layers.iter().copied().chain(planes).collect()
     }
 

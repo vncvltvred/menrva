@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10.9"
 miniz_oxide = { workspace = true }
 # reads the QR codes other apps share brushes as (ibis.rs), from a picture's grey pixels
 rqrr = { version = "0.11", default-features = false }

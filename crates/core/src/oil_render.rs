@@ -3,10 +3,13 @@
 //! have no measured pigment/paint identity. Three wavelength samples stand in for
 //! artistic linear-RGB bands; this is NOT spectral tristimulus integration, calibrated
 //! paint, spectral transmission through arbitrary backings, or physical gloss.
-//! Raw transport amounts are never modified by projection.
+//! Raw transport amounts are never modified by projection. A separate
+//! explicitly bound kind4 palette uses the exact 81-band body instead;
+//! legacy kind3 remains byte-for-byte on the approximation below.
 use crate::oil_transport::{Cell, CELL_CAP};
 use crate::paint_film_lab::Film as OpticalFilm;
-use std::sync::OnceLock;
+use crate::spectral_palette::{self as spectral,Palette,PaletteId,Projector};
+use std::sync::{Arc,OnceLock};
 
 pub const MAX_CANVAS:usize=1024;
 pub const MAX_MUTATION:usize=256;
@@ -28,9 +31,14 @@ impl Rect {
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error { Extent,MissingCell,Optical,Receipt }
+pub enum Error { Extent,MissingCell,Optical,Receipt,Spectral(spectral::Error) }
 #[derive(Clone,Copy,Debug,Default)]
-pub struct Work { pub output_pixels:u32,pub nonempty_pixels:u32,pub cache_hits:u32,pub evaluations:u32 }
+pub struct Work {
+    pub output_pixels:u32,pub nonempty_pixels:u32,pub cache_hits:u32,pub evaluations:u32,
+    // Only the full-spectrum route owns these exact counters. Legacy
+    // cache_hits/evaluations preserve their old representative-band meaning.
+    pub full_spectral:bool,pub unique_spectra:u32,pub repeated_pixels:u32,pub clipped_pixels:u32,
+}
 #[derive(Debug)]
 pub struct Region { pub rect:Rect,pub rgba:Vec<u8>,pub work:Work }
 #[derive(Clone,Copy,Debug,Default)]
@@ -40,9 +48,18 @@ struct Entry { key:u64, body:Body }
 
 /// Reusable bounded cache; eviction affects work only, never the resulting
 /// pixel. It holds no authority, no cell state or document identity.
-pub struct Renderer { cache:Vec<Option<Entry>> }
+pub struct Renderer { cache:Vec<Option<Entry>>,spectral:Option<Projector> }
 impl Default for Renderer {
-    fn default()->Self{Self{cache:vec![None;CACHE_SIZE]}}
+    fn default()->Self{Self{cache:vec![None;CACHE_SIZE],spectral:None}}
+}
+
+/// This is a renderer source selection, not the permission to edit a layer.
+/// The actual session must derive the variant from its present GPU store
+/// after checking the exact active layer/canvas/generation and blank admission.
+pub enum Owner<'a> {
+    Fresh,
+    Legacy,
+    Bound(&'a [u8]),
 }
 
 fn coefficients()->Result<&'static [[(f64,f64);3];5],Error> {
@@ -107,7 +124,90 @@ fn encoded(v:f64)->f64{
 }
 fn byte(v:f64)->u8{(v.clamp(0.,1.)*255.).round() as u8}
 
+/// Explicitly artistic display illumination only. Same height-normal and
+/// phase-dependent sheen convention as the old renderer, now applied to the
+/// unquantized full-band reflected light rather than its three-band body.
+/// The base colorimetric gamut flags remain counted by Projector. No change
+/// in chemistry, K/S, raw amounts, transmission or native layer custody.
+fn spectral_display(cell:Cell,near:[u32;4],p:spectral::Projected)->Result<spectral::DisplayPixel,spectral::Error>{
+    let h=cell.height();
+    if h==0||p.opacity<=0.{
+        // The declared ideal transparent binder has no intrinsic optical
+        // pigment return. Do not turn a binder-only sample into invented paint.
+        return Ok(spectral::DisplayPixel{rgba:p.rgba,clipped:false});
+    }
+    let [left,right,up,down]=near;
+    let normal=normalize([
+        -2.*(f64::from(right)-f64::from(left))/8192.,
+        -2.*(f64::from(down)-f64::from(up))/8192.,1.]);
+    let light=normalize([-0.45,-0.35,1.]);
+    let [lx,ly,lz]=light;
+    let half=normalize([lx,ly,1.+lz]);
+    let shade=((0.5+0.5*dot(normal,light).max(0.))/(0.5+0.5*lz)).clamp(0.55,1.35);
+    let mobile=f64::from(cell.mobile().volume())/f64::from(h);
+    let cover=(f64::from(h)/1024.).min(1.);
+    let gloss=cover*((1.-mobile)*0.018*dot(normal,half).max(0.).powi(40)
+        +mobile*0.14*dot(normal,half).max(0.).powi(10));
+    let alpha=(p.opacity+(1.-p.opacity)*gloss).clamp(0.,1.);
+    if !alpha.is_finite()||alpha<=0.{return Err(spectral::Error::Optical);}
+    // Project in linear-light before native encoded sRGB premultiplication.
+    // Any additional display clipping is reported rather than hiding it by
+    // pre-clamping the source XYZ or replacing the actual spectral result.
+    let straight=p.reflected.linear_srgb.map(|r|(r*shade*(1.-gloss)+gloss)/alpha);
+    if !straight.into_iter().all(f64::is_finite){return Err(spectral::Error::Optical);}
+    let clipped=straight.into_iter().any(|v|!(-1e-8..=1.+1e-8).contains(&v));
+    let [r,g,b]=straight.map(|v|byte(encoded(v)*alpha));
+    Ok(spectral::DisplayPixel{rgba:[r,g,b,byte(alpha)],clipped})
+}
+
 impl Renderer {
+    /// The new owner's cache is inseparable from this immutable palette.
+    /// Never use the old representative-band table on this route.
+    pub fn for_palette(p:Arc<Palette>)->Self{
+        Self{cache:Vec::new(),spectral:Some(Projector::new(p))}
+    }
+    pub fn palette_id(&self)->Option<PaletteId>{self.spectral.as_ref().map(|p|p.palette().id())}
+    pub fn matches_palette(&self,p:&Palette)->bool{
+        self.spectral.as_ref().is_some_and(|r|r.palette().id()==p.id()&&r.palette().wire()==p.wire())
+    }
+    fn matches_wire(&self,wire:&[u8])->bool{
+        self.spectral.as_ref().is_some_and(|r|r.palette().wire()==wire)
+    }
+    /// Reusing an exact matching cache is a performance choice, nothing
+    /// more. Switching to a genuinely different admitted native source
+    /// replaces the ephemeral cache; it cannot alter a persistent owner.
+    fn select(cache:&mut Option<Self>,p:Option<Arc<Palette>>)->&mut Self{
+        let matches=cache.as_ref().is_some_and(|r|match &p{
+            Some(p)=>r.matches_palette(p),None=>r.spectral.is_none(),
+        });
+        if !matches{*cache=None;}
+        cache.get_or_insert_with(||match p{Some(p)=>Self::for_palette(p),None=>Self::default()})
+    }
+    /// Kind3 is never upgraded by request. A current kind4 is interpreted
+    /// solely through its actual persisted exact palette bytes; an explicit
+    /// caller-supplied current palette must match those bytes. A truly fresh
+    /// ordinary layer may use a deliberately chosen prepared palette.
+    /// Neither malformed bound metadata nor a foreign selection falls back.
+    pub fn select_owner<'a>(cache:&'a mut Option<Self>,owner:Owner<'_>,requested:Option<Arc<Palette>>)->Result<&'a mut Self,Error>{
+        match owner{
+            Owner::Fresh=>Ok(Self::select(cache,requested)),
+            Owner::Legacy=>{
+                if requested.is_some(){return Err(Error::Spectral(spectral::Error::WrongPalette));}
+                Ok(Self::select(cache,None))
+            }
+            Owner::Bound(wire)=>{
+                if let Some(p)=requested{
+                    if p.wire()!=wire{return Err(Error::Spectral(spectral::Error::WrongPalette));}
+                    return Ok(Self::select(cache,Some(p)));
+                }
+                if cache.as_ref().is_some_and(|r|r.matches_wire(wire)){
+                    return cache.as_mut().ok_or(Error::Receipt);
+                }
+                let actual=Arc::new(Palette::decode(wire).map_err(Error::Spectral)?);
+                Ok(Self::select(cache,Some(actual)))
+            }
+        }
+    }
     fn cached(&mut self,mix:[u8;5],depth:u32,work:&mut Work)->Result<Body,Error>{
         if depth==0{return Ok(Body::default());}
         let key=mix.into_iter().fold(u64::from(depth),|key,q|(key<<6)|u64::from(q));
@@ -168,6 +268,31 @@ impl Renderer {
             cells.push(cell(x,y).ok_or(Error::MissingCell)?);
         }}
         let at=|x:usize,y:usize|cells.get((y-read.y)*read.w+(x-read.x)).copied().ok_or(Error::MissingCell);
+        if let Some(projector)=&mut self.spectral{
+            // All output cells INCLUDING the genuine native lighting halo
+            // share one exact full-band budget. No split into cheaper tiles,
+            // old quantized mix, guessed absent stock, or cache substitution.
+            let id=projector.palette().id();
+            let spectral_rect=spectral::Rect{x:rect.x,y:rect.y,w:rect.w,h:rect.h};
+            let mut nonempty=0u32;
+            let output=projector.region_with(id,size,spectral_rect,|x,y|{
+                let c=at(x,y).ok()?;
+                spectral::combined_stock(c.mobile().units(),c.fixed().units()).ok()
+            },|x,y,p|{
+                let source=|x,y|at(x,y).map_err(|_|spectral::Error::MissingCell);
+                let center=source(x,y)?;
+                let near=[source(x.saturating_sub(1),y)?.height(),source((x+1).min(w-1),y)?.height(),
+                    source(x,y.saturating_sub(1))?.height(),source(x,(y+1).min(h-1))?.height()];
+                if center.height()>0{nonempty+=1;}
+                spectral_display(center,near,p)
+            }).map_err(Error::Spectral)?;
+            let sw=output.work;
+            return Ok(Region{rect,rgba:output.rgba,work:Work{
+                output_pixels:sw.output_pixels,nonempty_pixels:nonempty,
+                cache_hits:sw.cache_hits,evaluations:sw.evaluations,full_spectral:true,
+                unique_spectra:sw.unique_spectra,repeated_pixels:sw.repeated_pixels,clipped_pixels:sw.clipped_pixels,
+            }});
+        }
         let mut rgba=Vec::with_capacity(rect.w*rect.h*4);let mut work=Work::default();
         for y in rect.y..rect.y+rect.h {for x in rect.x..rect.x+rect.w {
             let center=at(x,y)?;
@@ -177,6 +302,32 @@ impl Renderer {
         }}
         Ok(Region{rect,rgba,work})
     }
+}
+
+/// Two exact native palette fixtures differing only in a real interval
+/// unsampled by the old 460/550/610 representative-band approximation.
+/// Actual standard files must be explicitly supplied; not bundled data.
+#[cfg(test)]
+pub(crate) fn spectral_fixture_pair()->[Arc<Palette>;2]{
+    use crate::pigment_mixture::{self as mix,Origin,Protocol,Units};
+    use spectral::Slot;
+    let read=|key:&str|std::fs::read(std::env::var_os(key).expect("original local CIE fixture path")).unwrap();
+    let light=read("PROCRAFT_PIGMENT_D65_CSV");let observer=read("PROCRAFT_PIGMENT_CMF_CSV");
+    let protocol=Protocol::new(Units::VirtualInverseLength,Origin::Model,"Virtual exact native test","Equal model volume basis").unwrap();
+    [false,true].map(|altered|{
+        let mut csv=String::from("wavelength_nm,k_virtual,s_virtual\n");
+        for nm in mix::wavelengths(){
+            let k=if altered&&(475..=530).contains(&nm){3.0}else{0.5};
+            csv.push_str(&format!("{nm},{k:.8},1.00000000\n"));
+        }
+        let slots=[
+            Slot::csv("Actual explicit virtual fixture",protocol.clone(),csv.as_bytes()).unwrap(),
+            Slot::virtual_snapshot(1,protocol.clone()).unwrap(),
+            Slot::virtual_snapshot(2,protocol.clone()).unwrap(),
+            Slot::virtual_snapshot(3,protocol.clone()).unwrap(),
+        ];
+        Arc::new(Palette::new(slots,1.,&light,&observer).unwrap())
+    })
 }
 
 #[cfg(test)]
@@ -254,6 +405,86 @@ mod tests {
         }).unwrap();
         assert_ne!(sample(&render(false),2,2),sample(&render(true),2,2));
     }
+    #[test]
+    fn native_wet_renderer_mode_selection_refuses_missing_bound_palette(){
+        let mut cache=None;
+        assert!(Renderer::select_owner(&mut cache,Owner::Legacy,None).unwrap().palette_id().is_none());
+        assert!(Renderer::select_owner(&mut cache,Owner::Bound(b"unverified RGB"),None).is_err());
+        assert!(cache.as_ref().unwrap().palette_id().is_none(),"refusal does not replace a prior cache or synthesize bound color");
+    }
+
+    #[test]
+    #[ignore="needs original local CIE D65 and CIE1931 2 degree files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_wet_spectral_renderer_actual_owner_full_band_halo_and_budget(){
+        let [a,b]=spectral_fixture_pair();
+        assert_ne!(a.id(),b.id());
+        let sa=a.slots().first().unwrap().coefficients();
+        let sb=b.slots().first().unwrap().coefficients();
+        for nm in [460,550,610]{
+            let i=(nm-380)/5;
+            assert_eq!(sa.absorption().get(i),sb.absorption().get(i));
+            assert_eq!(sa.scattering().get(i),sb.scattering().get(i));
+        }
+        let mut cache=None;
+        let uniform=c([8192,0,0,0,0],[0;5]);
+        let full=Rect{x:200,y:300,w:256,h:256};
+        let size=[1024,1024];
+        let r=Renderer::select_owner(&mut cache,Owner::Fresh,Some(a.clone())).unwrap();
+        assert_eq!(r.palette_id(),Some(a.id()));
+        let first=r.region(size,full,|_,_|Some(uniform)).unwrap();
+        assert_eq!(first.rect,Rect{x:199,y:299,w:258,h:258});
+        assert_eq!(first.work.output_pixels,258*258);
+        assert_eq!(first.work.nonempty_pixels,258*258);
+        assert!(first.work.full_spectral);
+        assert_eq!((first.work.unique_spectra,first.work.evaluations,first.work.repeated_pixels),(1,1,258*258-1));
+        assert_eq!(first.rgba.len(),258*258*4);
+        let warm=Renderer::select_owner(&mut cache,Owner::Bound(a.wire()),None).unwrap()
+            .region(size,full,|_,_|Some(uniform)).unwrap();
+        assert_eq!(warm.rgba,first.rgba);
+        assert_eq!((warm.work.cache_hits,warm.work.evaluations),(1,0));
+        assert!(Renderer::select_owner(&mut cache,Owner::Bound(a.wire()),Some(b.clone())).is_err());
+        assert!(Renderer::select_owner(&mut cache,Owner::Legacy,Some(b.clone())).is_err());
+        assert_eq!(cache.as_ref().unwrap().palette_id(),Some(a.id()));
+        let mut reopened=None;
+        let restored=Renderer::select_owner(&mut reopened,Owner::Bound(a.wire()),None).unwrap()
+            .region(size,full,|_,_|Some(uniform)).unwrap();
+        assert_eq!(restored.rgba,first.rgba);
+        let other=Renderer::select_owner(&mut reopened,Owner::Bound(b.wire()),None).unwrap()
+            .region(size,full,|_,_|Some(uniform)).unwrap();
+        assert_ne!(sample(&first,200,300),sample(&other,200,300),
+            "same exact cell and artistic geometry, different real unsampled spectral absorption");
+        assert_eq!(other.work.evaluations,1,"new bound palette cannot reuse old optical cache");
+        for p in other.rgba.chunks_exact(4){assert!(p[..3].iter().all(|v|*v<=p[3]));}
+
+        let mut renderer=Renderer::for_palette(a.clone());
+        let size=[31,29];
+        let cells=|x:usize,y:usize|{
+            let h=2048+((x*3+y*7)%13) as u32*256;
+            Some(c([h/2,0,h/4,0,h/4],[0;5]))
+        };
+        let full=renderer.region(size,Rect{x:0,y:0,w:31,h:29},cells).unwrap();
+        let partial=renderer.region(size,Rect{x:7,y:8,w:10,h:9},cells).unwrap();
+        for y in 7..18{for x in 6..18{assert_eq!(sample(&full,x,y),sample(&partial,x,y));}}
+        assert_eq!(renderer.region(size,Rect{x:7,y:8,w:10,h:9},|x,y|
+            if (x,y)==(5,6){None}else{cells(x,y)}).unwrap_err(),Error::MissingCell);
+        let binder=c([0,0,0,0,8192],[0;5]);
+        let transparent=renderer.region([4,4],Rect{x:0,y:0,w:4,h:4},|_,_|Some(binder)).unwrap();
+        assert!(transparent.rgba.iter().all(|&v|v==0),"ideal binder remains clear");
+        let fixed=c([0;5],[8192,0,0,0,0]);
+        let wet=renderer.region([4,4],Rect{x:0,y:0,w:4,h:4},|_,_|Some(uniform)).unwrap();
+        let dry=renderer.region([4,4],Rect{x:0,y:0,w:4,h:4},|_,_|Some(fixed)).unwrap();
+        assert_eq!((dry.work.cache_hits,dry.work.evaluations),(1,0),
+            "same exact optical quantities, separate authored phase-dependent sheen");
+        assert_ne!(wet.rgba,dry.rgba);
+        let mut budget=Renderer::for_palette(a);
+        let too_many=budget.region([128,128],Rect{x:0,y:0,w:128,h:128},|x,y|{
+            Some(c([(y*128+x+1)as u32,0,0,0,0],[0;5]))
+        });
+        assert_eq!(too_many.unwrap_err(),Error::Spectral(spectral::Error::WorkBudget));
+        let one=budget.region([1,1],Rect{x:0,y:0,w:1,h:1},|_,_|Some(c([1,0,0,0,0],[0;5]))).unwrap();
+        assert_eq!((one.work.evaluations,one.work.cache_hits),(1,0),"no cache mutation on failed whole-region preflight");
+    }
+
     #[test]
     fn native_wet_renderer_bounded_actual_palette_cost(){
         let uniform=c([2048,0,2048,0,2048],[0;5]);

@@ -1,0 +1,120 @@
+//! Native path adapter for the exact persistent age-aware cohort book.
+//! Uses the same actual ContactDab + raster_contact as ordinary Wet Material;
+//! no synthetic dabs, extra pressure or substitute tip. Existing directional
+//! advection remains a separate, unsupported option until its cohort routing
+//! is admitted. Caller owns the actual GPU layer, palette identity, history,
+//! and original canonical metadata admission.
+use super::{bounds, Bounds, ContactDab, Error as PathError};
+use crate::oil_curing_cohorts::{self as age, Layer, FreshSupply, stroke};
+use crate::oil_render::{self, Renderer};
+use crate::oil_transport::{Motion, Rates};
+use crate::oil_transport_planes::{self as planes, Extent, Owner, Rect, Region};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Error {
+    Path(PathError), Book(age::Error), Plane(planes::Error),
+    Capture, Projection(oil_render::Error),
+}
+impl From<PathError> for Error {fn from(e:PathError)->Self{Self::Path(e)}}
+impl From<age::Error> for Error {fn from(e:age::Error)->Self{Self::Book(e)}}
+impl From<planes::Error> for Error {fn from(e:planes::Error)->Self{Self::Plane(e)}}
+
+pub(crate) struct CohortMaterialEdit {
+    pub prepared:stroke::Prepared,
+    pub raw:Region,
+    pub visible:Vec<u8>,
+    pub work:oil_render::Work,
+}
+
+/// Capture must be from the actual before layer's requested raw region;
+/// current book is already admitted against complete raw/metadata at the
+/// owner boundary. This check binds the exact live affected ROI again. The
+/// caller must validate actual Canvas ID/version and immutable palette before
+/// stage and again before treating any output as admitted. No opacity double
+/// charge: RasterContact.touch is authoritative, all age modifiers affect
+/// only offered mobile paint and never create contact capacity.
+pub(crate) fn cohort_stroke(extent:Extent,expected:Bounds,capture:&Region,layer:&Layer,
+    owner:Owner,source:Option<&FreshSupply>,capacity:u32,dabs:&[ContactDab<'_>],
+    rates:Rates,renderer:&mut Renderer)->Result<Option<CohortMaterialEdit>,Error>
+{
+    if layer.owner()!=owner||owner.extent()!=extent||bounds(extent,dabs)?!=Some(expected)
+        ||capture.rect()!=expected.captured||layer.projection(expected.captured)?!=*capture{
+        return Err(Error::Capture);
+    }
+    // Reuse actual settled dab alpha and projected tip. Native caller already
+    // refuses partial user selections in Wet Material. Independent new modes
+    // may supply an admitted mask; never substitute this all-true assumption
+    // when a native selection, alpha lock, or other restriction exists.
+    let mut contact=Vec::with_capacity(dabs.len());
+    for d in dabs {
+        let Some(r)=planes::dab_roi(extent,d.dab)? else{continue};
+        let allowed=vec![true;r.pixels()];
+        let raster=planes::raster_contact(extent,r,d.dab,d.tip,&allowed,Motion::default())?;
+        contact.push((r,raster));
+    }
+    let pulses=contact.iter().map(|(r,c)|stroke::Pulse{rect:*r,writable:c.writable(),touch:c.touch()})
+        .collect::<Vec<_>>();
+    let Some(prepared)=stroke::stage(layer,owner,source,capacity,&pulses,rates)? else{return Ok(None)};
+    let after=prepared.after().projection(expected.captured)?;
+    let field=after.film()?;
+    let (bx,by,bw,bh)=expected.captured.xywh();
+    let at=|x:usize,y:usize|{
+        let(x,y)=(x as u32,y as u32);
+        if x<bx||y<by||x>=bx+bw||y>=by+bh{return None;}
+        field.cell((x-bx) as usize,(y-by) as usize)
+    };
+    let(cx,cy,cw,ch)=expected.changed.xywh();
+    let(w,h)=extent.size();
+    let rendered=renderer.region([w as usize,h as usize],
+        oil_render::Rect{x:cx as usize,y:cy as usize,w:cw as usize,h:ch as usize},at)
+        .map_err(Error::Projection)?;
+    let r=rendered.rect;
+    let roi=Rect::new(extent,r.x as u32,r.y as u32,r.w as u32,r.h as u32)?;
+    let raw=prepared.after().projection(roi)?;
+    if rendered.rgba.len()!=raw.rect().plane_bytes(){return Err(Error::Capture);}
+    Ok(Some(CohortMaterialEdit{prepared,raw,visible:rendered.rgba,work:rendered.work}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oil_curing::{Environment,Formulation};
+    use crate::oil_transport::{Stock,ONE};
+    use crate::oil_transport_planes::{Dab,Tip};
+    #[test]
+    fn native_capture_actual_age_stroke_reuses_renderer_and_refuses_unowned_planes(){
+        let extent=Extent::new(32,32).unwrap();
+        let owner=Owner::new(81,3,extent,planes::PALETTE_LAYOUT).unwrap();
+        let mut layer=Layer::empty(owner).unwrap();
+        let source=layer.fresh_supply(Stock::new([15000,0,0,0,15000]).unwrap(),Formulation::default(),0.5,1.0,0.5).unwrap();
+        let mask=[255u8;64];let tip=Tip::new(8,&mask).unwrap();
+        let dabs=(0..6).map(|n|ContactDab{dab:Dab{center:[10.+n as f32,14.],radius:3.,roundness:0.5,angle:0.35,alpha:0.8,opacity:0.75,flip:[false;2]},tip}).collect::<Vec<_>>();
+        let b=bounds(extent,&dabs).unwrap().unwrap();
+        let before=layer.projection(b.captured).unwrap();
+        let mut renderer=Renderer::default();
+        let rates=Rates{pickup:0,deposit:ONE/2,drag:0,leveling:0,setting:0,..Rates::default()};
+        let edit=cohort_stroke(extent,b,&before,&layer,layer.owner(),Some(&source),60000,&dabs,rates,&mut renderer).unwrap().unwrap();
+        assert_eq!(edit.visible.len(),edit.raw.rect().plane_bytes());
+        assert!(edit.visible.chunks_exact(4).any(|p|p[3]>0));
+        assert!(edit.work.output_pixels>0);
+        assert_eq!(edit.raw,edit.prepared.after().projection(edit.raw.rect()).unwrap());
+        assert_eq!(edit.prepared.after().owner().revision(),owner.revision()+1);
+        assert!(layer.fragments().is_empty());
+        assert!(matches!(cohort_stroke(extent,b,&edit.prepared.after().projection(b.captured).unwrap(),&layer,owner,
+            Some(&source),60000,&dabs,rates,&mut renderer),Err(Error::Capture)));
+        let mut source=source;
+        edit.prepared.commit_state(&mut layer,Some(&mut source)).unwrap();
+        layer.advance(layer.owner(),Environment::default(),8*48).unwrap();
+        let new=layer.fresh_supply(Stock::new([0,15000,0,0,15000]).unwrap(),Formulation::default(),2.0,1.0,0.5).unwrap();
+        let b2=layer.projection(b.captured).unwrap();
+        let rates2=Rates{pickup:ONE/3,deposit:ONE/2,drag:0,leveling:0,setting:0,..Rates::default()};
+        let edit2=cohort_stroke(extent,b,&b2,&layer,layer.owner(),Some(&new),60000,&dabs,rates2,&mut renderer).unwrap().unwrap();
+        assert_eq!(edit2.prepared.after().cohorts().len(),2);
+        assert_eq!(edit2.prepared.after().custody().fixed,layer.custody().fixed);
+        assert!(edit2.prepared.receipt().picked>0);
+        assert!(edit2.prepared.receipt().deposited>0);
+        assert!(edit2.prepared.after().fragments().windows(2).any(|f|f[0].cell()==f[1].cell()
+            &&f[0].cohort()!=f[1].cohort()));
+        assert_ne!(edit2.visible,edit.visible);
+    }
+}

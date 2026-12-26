@@ -103,9 +103,10 @@ fn decode_at(planes:&[Vec<u8>],at:usize)->Result<Cell,Error> {
     Cell::new(Stock::new(m).map_err(|_|Error::Cell)?,
         Stock::new(f).map_err(|_|Error::Cell)?).map_err(|_|Error::Cell)
 }
-fn encode_at(planes:&mut RawPlanes,at:usize,c:Cell) {
+// The single canonical material byte pack, shared by ordinary encode and
+// streaming verification. Every valid Cell has exact u16 quantities.
+fn cell_bytes(c:Cell)->[u8;PLANES*3] {
     let m=c.mobile().units();let f=c.fixed().units();
-    // Cell constructors already prove total volume <= CELL_CAP = u16::MAX.
     debug_assert!(c.height()<=CELL_CAP);
     let mut bytes=[0u8;PLANES*3];
     for i in 0..CHANNELS {
@@ -113,10 +114,49 @@ fn encode_at(planes:&mut RawPlanes,at:usize,c:Cell) {
         bytes[j..j+2].copy_from_slice(&(m[i] as u16).to_le_bytes());
         bytes[j+2..j+4].copy_from_slice(&(f[i] as u16).to_le_bytes());
     }
-    // Reserved last byte stays zero.
+    bytes // reserved last byte remains zero
+}
+fn encode_at(planes:&mut RawPlanes,at:usize,c:Cell) {
+    let bytes=cell_bytes(c);
     for (i,plane) in planes.iter_mut().enumerate() {
         plane[at..at+4].copy_from_slice(&[bytes[i*3],bytes[i*3+1],bytes[i*3+2],255]);
     }
+}
+/// Compare an actual pixel in complete raw planes to one independently
+/// constructed canonical Cell. No quantity/alpha/reserved field skipped.
+/// Equality with the canonical encoding proves validity; otherwise decode
+/// the real pixel to distinguish malformed raw data from valid disagreement.
+pub(crate) fn matches_cell_at(raw:&[Vec<u8>],at:usize,c:Cell)->Result<bool,Error>{
+    if raw.len()!=PLANES||at%4!=0{return Err(Error::Length);}
+    let end=at.checked_add(4).ok_or(Error::Length)?;
+    let bytes=cell_bytes(c);
+    for (i,plane) in raw.iter().enumerate() {
+        let p=plane.get(at..end).ok_or(Error::Length)?;
+        if p!=[bytes[i*3],bytes[i*3+1],bytes[i*3+2],255] {
+            return Ok(decode_at(raw,at)?==c);
+        }
+    }
+    Ok(true)
+}
+/// Streaming exact check for a run without any book fragments: every actual
+/// RGBA8 texel must be [0,0,0,255]. Contiguous plane spans avoid one tiny Cell
+/// construction per empty canvas pixel. A noncanonical/occupied run falls
+/// back to the original strict decoder for ALL its pixels, even after a
+/// valid mismatch, preserving earlier tile validation/error ordering.
+pub(crate) fn matches_empty_span(raw:&[Vec<u8>],start:usize,pixels:usize)->Result<bool,Error>{
+    if raw.len()!=PLANES||start%4!=0{return Err(Error::Length);}
+    let end=pixels.checked_mul(4).and_then(|n|start.checked_add(n)).ok_or(Error::Length)?;
+    let mut empty=true;
+    for plane in raw {
+        let span=plane.get(start..end).ok_or(Error::Length)?;
+        empty &= span.chunks_exact(4).all(|p|p==[0,0,0,255]);
+    }
+    if empty{return Ok(true);}
+    let mut valid_empty=true;
+    for at in (start..end).step_by(4) {
+        valid_empty &= decode_at(raw,at)?==Cell::default();
+    }
+    Ok(valid_empty)
 }
 fn empty_planes(pixels:usize)->RawPlanes {
     std::array::from_fn(|_|[0u8,0,0,255].repeat(pixels))

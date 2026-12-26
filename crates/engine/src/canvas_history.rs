@@ -417,6 +417,8 @@ pub struct Region<P = Pixels> {
 pub struct Store {
     pub kind: u32,
     pub planes: Vec<LayerId>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub material: Option<crate::material_binding::MaterialBinding>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

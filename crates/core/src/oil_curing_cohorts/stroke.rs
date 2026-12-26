@@ -1,0 +1,708 @@
+//! One bounded, revision-once age-aware material stroke.
+//! Real contact masks are supplied by the native raster owner. A transient
+//! brush has distinct existing-cohort lots and one explicitly fresh lot.
+//! No age reconstruction, direct RGB use, nonlocal flux, or automatic time.
+//! Newly picked paint cannot be deposited until a later actual dab. Fixed
+//! network is never picked up or moved; old mobile left on the brush at lift
+//! is a typed export receipt, not automatically fresh paint for another stroke.
+use super::*;
+use crate::oil_transport::{Rates, BRUSH_CAP, ONE};
+use std::collections::BTreeMap;
+
+pub const MAX_DABS: usize = 512;
+pub const MAX_CONTACT_CELLS: usize = 1_048_576;
+pub const MAX_STROKE_WORK: u64 = 64_000_000;
+
+#[derive(Clone, Copy)]
+pub struct Pulse<'a> {
+    pub rect: Rect,
+    pub writable: &'a [bool],
+    pub touch: &'a [u16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReturnedLot {
+    /// None is unused fresh introduced supply (NOT aged returned paint).
+    pub cohort: Option<CohortId>,
+    pub stock: Stock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub introduced: [u32; CHANNELS],
+    pub returned_fresh: [u32; CHANNELS],
+    pub returned_existing: Totals,
+    pub deposited_fresh: Totals,
+    pub picked: u64,
+    pub deposited: u64,
+    pub pulses: u16,
+    pub contact_cells: u32,
+    pub dirty: Option<Dirty>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SupplyKey {
+    layer: u64, extent: Extent, revision: u64, born: u64,
+    chemistry: Chemistry, stock: Stock,
+}
+impl SupplyKey {
+    fn of(s: &FreshSupply) -> Self {
+        Self { layer:s.layer, extent:s.extent, revision:s.revision, born:s.born,
+            chemistry:s.chemistry, stock:s.stock }
+    }
+}
+
+/// CPU stage, not canvas authority. Exact previous book bytes (one bounded
+/// serialization) and finite fresh source remain available for stale checks.
+/// Host additionally revalidates its canvas/layer generation, real raw ROI,
+/// palette identity, and publishes visible/raw/book/history atomically.
+pub struct Prepared {
+    owner: Owner,
+    before: Vec<u8>,
+    source: Option<SupplyKey>,
+    after: Layer,
+    returned: Vec<ReturnedLot>,
+    receipt: Receipt,
+}
+impl Prepared {
+    pub fn before_owner(&self) -> Owner { self.owner }
+    pub fn after(&self) -> &Layer { &self.after }
+    pub fn receipt(&self) -> Receipt { self.receipt }
+    pub fn returned(&self) -> &[ReturnedLot] { &self.returned }
+    pub fn revalidate(&self, current: &Layer, source: Option<&FreshSupply>) -> Result<(), Error> {
+        if self.owner != current.owner || self.before != current.encode()
+            || self.source != source.map(SupplyKey::of) { return Err(Error::Stale); }
+        Ok(())
+    }
+    /// Pure reference commit. The real native GPU/history owner must commit
+    /// the paired metadata and planes instead, under its own lock/epoch.
+    pub fn commit_state(self, current: &mut Layer, source: Option<&mut FreshSupply>)
+        -> Result<Receipt, Error>
+    {
+        self.revalidate(current, source.as_deref())?;
+        let new_supply = Stock::new(self.receipt.returned_fresh)?;
+        if let Some(s) = source {
+            s.stock = new_supply;
+            s.revision = self.after.owner.revision();
+        }
+        *current = self.after;
+        Ok(self.receipt)
+    }
+}
+
+type LotAmounts = [u32; CHANNELS];
+
+fn lot_volume(a: LotAmounts) -> u32 { a.into_iter().sum() }
+fn lot_sum(lots: &[LotAmounts]) -> u64 { lots.iter().map(|a|u64::from(lot_volume(*a))).sum() }
+fn scale(n: u32, r: u16) -> u32 { (u64::from(n) * u64::from(r) / u64::from(ONE)) as u32 }
+fn add_lot(dst: &mut LotAmounts, delivered: Amounts) -> Result<(), Error> {
+    for (d, a) in dst.iter_mut().zip(delivered) {
+        *d = d.checked_add(u32::from(a)).ok_or(Error::Capacity)?;
+    }
+    Ok(())
+}
+/// Exact deterministic prefix apportionment from admitted positive weights.
+/// When budget<=weight sum, no donor exceeds its own offer.
+fn share(budget: u64, prefix: u64, total: u64) -> u64 {
+    if total == 0 { 0 } else { (u128::from(budget)*u128::from(prefix)/u128::from(total)) as u64 }
+}
+
+struct Brush {
+    // Slots 1.. match actual CohortId. Slot 0 is finite unused fresh supply.
+    lots: Vec<LotAmounts>,
+    workability: Vec<u16>,
+    cap: u32,
+}
+impl Brush {
+    fn start(layer: &Layer, source: Option<&FreshSupply>, cap: u32) -> Result<Self, Error> {
+        if cap == 0 || cap > BRUSH_CAP { return Err(Error::Amount); }
+        let mut lots = vec![[0; CHANNELS]; layer.cohorts.len()+2];
+        let mut workability = Vec::with_capacity(lots.len());
+        let fresh = source.map_or(Stock::EMPTY, |s|s.stock);
+        if fresh.volume() > cap { return Err(Error::Amount); }
+        if let Some(s) = source {
+            if s.layer != layer.owner.layer() || s.extent != layer.owner.extent()
+                || s.revision != layer.owner.revision() || s.born != layer.clock {
+                return Err(Error::Stale);
+            }
+            if fresh.volume() > 0 && fresh.binder() == 0 { return Err(Error::Amount); }
+        }
+        *lots.first_mut().ok_or(Error::Custody)? = fresh.units();
+        workability.push(source.map_or(0, |s| fraction(s.chemistry.summary().surface.workability) as u16));
+        workability.extend(layer.cohorts.iter().map(Cohort::workability_q16));
+        // Reserved possible fresh cohort ID after first actual deposition.
+        workability.push(workability.first().copied().unwrap_or(0));
+        Ok(Self { lots, workability, cap })
+    }
+    fn offers(&self) -> Vec<u64> {
+        self.lots.iter().zip(&self.workability).map(|(a,q)|
+            target(u64::from(lot_volume(*a)),u64::from(*q))).collect()
+    }
+    fn cohort_offer(&self, f: &Fragment) -> Result<u64, Error> {
+        let q = self.workability.get(f.cohort.raw() as usize).copied().ok_or(Error::Custody)?;
+        Ok(target(u64::from(volume(f.mobile)),u64::from(q)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CellOffer {
+    cell: u32, pickup: u32, weight: u32, space: u32,
+}
+
+/// Exact before-state admission and worst-case bounds precede cloning or
+/// mutation. A pulse is already-rasterized actual contact (0..=1024); a
+/// forbidden cell is never read as a donor nor used as a receiver.
+fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates) -> Result<u32, Error> {
+    if pulses.len() > MAX_DABS { return Err(Error::Limit); }
+    if rates.drag != 0 || rates.leveling != 0 || rates.setting != 0 {
+        return Err(Error::Unsupported);
+    }
+    if [rates.mobility,rates.viscosity,rates.pickup,rates.deposit].into_iter().any(|n|n>ONE) {
+        return Err(Error::Amount);
+    }
+    let mut cells = 0usize;
+    let mut area: Option<Dirty> = None;
+    let extent=layer.owner.extent();
+    for p in pulses {
+        let (x,y,w,h)=p.rect.xywh();
+        if Rect::new(extent,x,y,w,h)?!=p.rect || p.writable.len()!=p.rect.pixels()
+            || p.touch.len()!=p.rect.pixels() || p.touch.iter().any(|&q|q>ONE) {
+            return Err(Error::Cell);
+        }
+        cells=cells.checked_add(p.rect.pixels()).ok_or(Error::Limit)?;
+        if cells>MAX_CONTACT_CELLS { return Err(Error::Limit); }
+        mark(&mut area,x,y);
+        mark(&mut area,x+w-1,y+h-1);
+    }
+    if let Some(a)=area {
+        // Same bounded union as the actual native path, not many scattered
+        // independent ROIs. Native renderer separately requires its halo.
+        Rect::new(extent,a.x0,a.y0,a.x1-a.x0,a.y1-a.y0).map_err(|_|Error::Limit)?;
+    }
+    // Per cell: row grouping, <=4 constituent pickup, <=65 distinct lot
+    // shares/channel samples in worst case, plus bounded book lookup. Skip
+    // actual zero contacts in the pulse, but charge their whole raster ROI.
+    let per_cell=64 + (layer.cohorts.len() as u64+2)*12;
+    if (cells as u64).saturating_mul(per_cell)>MAX_STROKE_WORK {
+        return Err(Error::Limit);
+    }
+    Ok(cells as u32)
+}
+
+/// Staged sparse cell map, loaded at most once per touched cell. Avoid O(n)
+/// shifting of the full canonical fragment Vec for each pixel of each dab.
+struct Stage<'a> {
+    original: &'a Layer,
+    after: Layer,
+    changed: BTreeMap<u32,Vec<Fragment>>,
+    rows:usize,
+    fresh: Option<CohortId>,
+    fresh_placed: Totals,
+    dirty: Option<Dirty>,
+}
+impl<'a> Stage<'a> {
+    fn start(original:&'a Layer)->Self{
+        Self {original,after:original.clone(),changed:BTreeMap::new(),
+            rows:original.fragments.len(),fresh:None,fresh_placed:[0;CHANNELS],dirty:None}
+    }
+    fn load(&mut self,cell:u32)->Result<&mut Vec<Fragment>,Error>{
+        use std::collections::btree_map::Entry;
+        match self.changed.entry(cell) {
+            Entry::Occupied(e)=>Ok(e.into_mut()),
+            Entry::Vacant(e)=>Ok(e.insert(self.original.cell_fragments(cell)?.to_vec())),
+        }
+    }
+    /// Bind fresh source only upon actual nonzero deposit. Retired cohorts
+    /// never re-open, even if the user introduces fresh paint at the same tick.
+    fn fresh_id(&mut self,source:Option<&FreshSupply>)->Result<CohortId,Error>{
+        if let Some(id)=self.fresh { return Ok(id); }
+        let s=source.ok_or(Error::Custody)?;
+        let existing=self.after.cohorts.iter().position(|c| c.phase.retired_at.is_none()
+            && c.born==self.after.clock && c.chemistry==s.chemistry);
+        let i=existing.unwrap_or(self.after.cohorts.len());
+        if i>=MAX_COHORTS {return Err(Error::Limit);}
+        if existing.is_none() {
+            self.after.cohorts.push(Cohort {born:self.after.clock,chemistry:s.chemistry,
+                phase:ExportPhase::default()});
+        }
+        let id=CohortId((i+1) as u16);
+        self.fresh=Some(id);
+        Ok(id)
+    }
+    fn finish(mut self)->Result<Layer,Error>{
+        // Linear merge of untouched sorted rows and the (sorted) cell map.
+        // Reuse the owned staging Vec where possible; no clones per dab.
+        let old=std::mem::take(&mut self.after.fragments);
+        let mut old=old.into_iter().peekable();
+        let mut result=Vec::with_capacity(self.rows);
+        for (cell,parts) in self.changed {
+            while old.peek().is_some_and(|f|f.cell<cell){
+                if let Some(f)=old.next(){result.push(f);}
+            }
+            while old.peek().is_some_and(|f|f.cell==cell){let _=old.next();}
+            result.extend(parts);
+        }
+        result.extend(old);
+        if result.len()!=self.rows||result.len()>MAX_FRAGMENTS{return Err(Error::Custody);}
+        self.after.fragments=result;
+        Ok(self.after)
+    }
+}
+
+/// One real contact pulse against its complete admitted footprint. Pickup
+/// wants and deposit headroom/weights come strictly from pre-dab cells;
+/// pickup capacity and deposit offers from pre-dab brush. A newly emptied
+/// cell does not lend extra deposit space; newly picked material stays in
+/// 'got' until every cell of this dab is processed.
+fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pulse<'_>,
+    rates:Rates, receipt:&mut Receipt)->Result<(),Error>
+{
+    let (x,y,w,_h)=p.rect.xywh();
+    let canvas_w=stage.original.owner.extent().size().0;
+    let mut contacts=Vec::with_capacity(p.rect.pixels());
+    let mut total_pick=0u64;
+    let mut total_weight=0u64;
+    let mut max_touch=0u16;
+    for (i,(&allowed,&touch)) in p.writable.iter().zip(p.touch).enumerate(){
+        if !allowed||touch==0 {continue;}
+        let cell=(y+(i as u32/w))*canvas_w+x+(i as u32%w);
+        let part=stage.load(cell)?;
+        let mut offer=0u64;
+        let mut height=0u32;
+        for f in part.iter() {
+            offer+=brush.cohort_offer(f)?;
+            height+=f.height();
+        }
+        let space=CELL_CAP.checked_sub(height).ok_or(Error::Custody)?;
+        let pickup=scale(scale(scale(scale(offer as u32,rates.mobility),ONE-rates.viscosity),
+            rates.pickup),touch);
+        let weight=if space>0{u32::from(touch)}else{0};
+        if weight>0 {max_touch=max_touch.max(touch);}
+        if pickup>0||weight>0 {
+            contacts.push(CellOffer{cell,pickup,weight,space});
+            total_pick+=u64::from(pickup);total_weight+=u64::from(weight);
+        }
+    }
+    let pre_brush=lot_sum(&brush.lots);
+    let free=u64::from(brush.cap).checked_sub(pre_brush).ok_or(Error::Custody)?;
+    let pick_budget=total_pick.min(free);
+    let mut offers=brush.offers();
+    let offered=offers.iter().sum::<u64>();
+    let dep_budget=u64::from(scale(scale(offered as u32,rates.deposit),max_touch));
+    let mut got=vec![[0;CHANNELS];brush.lots.len()];
+    let (mut pick_prefix,mut pick_assigned,mut dep_prefix,mut dep_assigned)=(0,0,0,0);
+    for c in contacts {
+        pick_prefix+=u64::from(c.pickup);
+        dep_prefix+=u64::from(c.weight);
+        let pn=share(pick_budget,pick_prefix,total_pick);
+        let dn=share(dep_budget,dep_prefix,total_weight);
+        let picked=(pn-pick_assigned) as u32;
+        let deposit=((dn-dep_assigned) as u32).min(c.space);
+        pick_assigned=pn;dep_assigned=dn;
+        if picked==0&&deposit==0 {continue;}
+
+        // The max four rows of this cell are small and the local stage is
+        // owned. Do not take a mutable map borrow across fresh-ID allocation.
+        let mut parts=stage.changed.remove(&c.cell).ok_or(Error::Custody)?;
+        let old=parts.clone();
+        if picked>0 {
+            let weights=parts.iter().map(|f|brush.cohort_offer(f)).collect::<Result<Vec<_>,_>>()?;
+            let n=weights.iter().sum::<u64>();
+            if u64::from(picked)>n{return Err(Error::Custody);}
+            let mut pref=0u64;let mut prior=0u64;
+            for (part,weight) in parts.iter_mut().zip(weights){
+                pref+=weight;
+                let upto=share(u64::from(picked),pref,n);
+                let take=(upto-prior) as u32;prior=upto;
+                if take==0{continue;}
+                let (amount,remain)=proportional(part.mobile,take)?;
+                part.mobile=remain;
+                let lot=got.get_mut(part.cohort.raw() as usize).ok_or(Error::Custody)?;
+                add_lot(lot,amount)?;
+            }
+            parts.retain(|f|!f.empty());
+            receipt.picked+=u64::from(picked);
+        }
+
+        if deposit>0 {
+            let n=offers.iter().sum::<u64>();
+            if u64::from(deposit)>n{return Err(Error::Custody);}
+            let mut pref=0u64;let mut prior=0u64;
+            for (i,(lot,offer)) in brush.lots.iter_mut().zip(&mut offers).enumerate(){
+                pref+=*offer;
+                let upto=share(u64::from(deposit),pref,n);
+                let take=(upto-prior) as u32;prior=upto;
+                if take==0{continue;}
+                *offer=offer.checked_sub(u64::from(take)).ok_or(Error::Custody)?;
+                let amount=take_units(lot,take)?;
+                let id=if i==0{
+                    let id=stage.fresh_id(source)?;
+                    for (v,q) in stage.fresh_placed.iter_mut().zip(amount){*v+=u64::from(q);}
+                    id
+                }else{
+                    let id=CohortId(i as u16);
+                    if stage.after.cohort(id).is_none_or(|c|c.phase.retired_at.is_some()){return Err(Error::Custody);}
+                    id
+                };
+                match parts.binary_search_by_key(&id,|f|f.cohort) {
+                    Ok(at)=>combine(&mut parts.get_mut(at).ok_or(Error::Custody)?.mobile,amount)?,
+                    Err(at)=>{
+                        if parts.len()>=MAX_COHORTS_PER_CELL{return Err(Error::Limit);}
+                        parts.insert(at,Fragment{cell:c.cell,cohort:id,mobile:amount,fixed:[0;CHANNELS]});
+                    }
+                }
+            }
+            receipt.deposited+=u64::from(deposit);
+        }
+        if parts.iter().map(|f|f.height()).sum::<u32>()>CELL_CAP{return Err(Error::Capacity);}
+        stage.rows=stage.rows.checked_sub(old.len()).ok_or(Error::Custody)?
+            .checked_add(parts.len()).ok_or(Error::Limit)?;
+        if stage.rows>MAX_FRAGMENTS{return Err(Error::Limit);}
+        if parts!=old {mark(&mut stage.dirty,c.cell%canvas_w,c.cell/canvas_w);}
+        stage.changed.insert(c.cell,parts);
+    }
+    if pick_assigned!=pick_budget||dep_assigned!=dep_budget{return Err(Error::Custody);}
+    for (lot,picked) in brush.lots.iter_mut().zip(got){
+        for (a,b) in lot.iter_mut().zip(picked){*a=a.checked_add(b).ok_or(Error::Capacity)?;}
+    }
+    if lot_sum(&brush.lots)>u64::from(brush.cap){return Err(Error::Custody);}
+    Ok(())
+}
+
+fn cohort_sums(layer:&Layer)->Result<Vec<Custody>,Error>{
+    let mut sums=vec![Custody::default();layer.cohorts.len()];
+    for f in &layer.fragments{
+        sums.get_mut(f.cohort.index().ok_or(Error::Custody)?).ok_or(Error::Custody)?.add(f);
+    }
+    Ok(sums)
+}
+
+/// Stage one whole native stroke. Input remains untouched if any pulse,
+/// bounds/overlap/quota, stale owner, binder/phase, or exact receipt fails.
+/// Only one full Layer clone, one sparse merge and one owner revision.
+/// Source must be a real FreshSupply from this exact model tick/revision.
+/// A None source is an empty finite brush for genuine age-aware wet mixing.
+pub fn stage(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[Pulse<'_>],rates:Rates)->Result<Option<Prepared>,Error>
+{
+    layer.check(expected)?;
+    let contact_cells=preflight(layer,pulses,rates)?;
+    let mut brush=Brush::start(layer,source,capacity)?;
+    let introduced=source.map_or(Stock::EMPTY,|s|s.stock).units();
+    let mut receipt=Receipt{introduced,returned_fresh:[0;CHANNELS],returned_existing:[0;CHANNELS],
+        deposited_fresh:[0;CHANNELS],picked:0,deposited:0,pulses:pulses.len() as u16,contact_cells,dirty:None};
+    if pulses.is_empty()||(rates.pickup==0&&rates.deposit==0){return Ok(None);}
+    let mut work=Stage::start(layer);
+    for &p in pulses{pulse(&mut work,source,&mut brush,p,rates,&mut receipt)?;}
+    receipt.deposited_fresh=work.fresh_placed;
+    receipt.dirty=work.dirty;
+    let fresh_id=work.fresh;
+    let mut after=work.finish()?;
+    let prior=cohort_sums(layer)?;
+    let sums=cohort_sums(&after)?;
+    let mut returned=Vec::new();
+    receipt.returned_fresh=*brush.lots.first().ok_or(Error::Custody)?;
+    if receipt.returned_fresh!=[0;CHANNELS]{
+        returned.push(ReturnedLot{cohort:None,stock:Stock::new(receipt.returned_fresh)?});
+    }
+    for ((input,left),placed) in introduced.into_iter().zip(receipt.returned_fresh).zip(receipt.deposited_fresh){
+        if u64::from(input)!=u64::from(left)+placed{return Err(Error::Custody);}
+    }
+
+    for (i,(cohort,sum)) in after.cohorts.iter_mut().zip(sums).enumerate(){
+        let id=CohortId((i+1) as u16);
+        let before=prior.get(i).copied().unwrap_or_default();
+        let remaining=sum.total();
+        let leaving=*brush.lots.get(i+1).ok_or(Error::Custody)?;
+        let introduced_here=if fresh_id==Some(id){receipt.deposited_fresh}else{[0;CHANNELS]};
+        if sum.fixed!=before.fixed{return Err(Error::Custody);}
+        for (((a,b),new),out) in before.total().into_iter().zip(remaining).zip(introduced_here).zip(leaving){
+            if a.checked_add(new)!=b.checked_add(u64::from(out)){return Err(Error::Custody);}
+        }
+        if leaving!=[0;CHANNELS] {
+            if cohort.phase.retired_at.is_some(){return Err(Error::Custody);}
+            // A previously deposited lot really left at lift. Re-anchor
+            // only then; moving/picking-and-redepositing without net export
+            // does not change the ageing law.
+            cohort.phase.q=cohort.network_q16();
+            cohort.phase.fixed=sum.fixed;
+            for ((old,out),overall) in cohort.phase.exported.iter_mut().zip(leaving).zip(&mut receipt.returned_existing){
+                *old=old.checked_add(u64::from(out)).ok_or(Error::Custody)?;
+                *overall+=u64::from(out);
+            }
+            if remaining==[0;CHANNELS]{cohort.phase.retired_at=Some(after.clock);}
+            returned.push(ReturnedLot{cohort:Some(id),stock:Stock::new(leaving)?});
+        }
+    }
+    for lot in brush.lots.iter().skip(after.cohorts.len()+1){
+        if *lot!=[0;CHANNELS]{return Err(Error::Custody);}
+    }
+    after.validate()?;
+    for ((((old,new),fresh),unused),leaving) in layer.custody().total().into_iter().zip(after.custody().total())
+        .zip(introduced).zip(receipt.returned_fresh).zip(receipt.returned_existing){
+        if old+u64::from(fresh)!=new+u64::from(unused)+leaving{return Err(Error::Custody);}
+    }
+    if after==*layer{return Ok(None);}
+    after.owner=expected.advanced()?;
+    Ok(Some(Prepared{owner:expected,before:layer.encode(),source:source.map(SupplyKey::of),
+        after,returned,receipt}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oil_transport::Motion;
+    use crate::oil_transport_planes::{Dab, Tip};
+    use crate::oil_curing::{Medium,OilFamily};
+
+    fn new_layer(w:u32,h:u32)->Layer{
+        Layer::empty(Owner::new(91,5,Extent::new(w,h).unwrap(),planes::PALETTE_LAYOUT).unwrap()).unwrap()
+    }
+    fn stock(a:[u32;CHANNELS])->Stock{Stock::new(a).unwrap()}
+    fn deposit(layer:&mut Layer,cell:u32,amount:[u32;CHANNELS],depth:f64)->CohortId{
+        let st=stock(amount);
+        let mut fresh=layer.fresh_supply(st,Formulation::default(),depth,1.0,0.5).unwrap();
+        layer.deposit(layer.owner(),&mut fresh,cell,true,st.volume()).unwrap().cohort
+    }
+    fn cell(layer:&Layer,x:u32,y:u32)->Rect{Rect::new(layer.owner.extent(),x,y,1,1).unwrap()}
+    fn point(rect:Rect)->Pulse<'static>{Pulse{rect,writable:&[true],touch:&[ONE]}}
+    fn rates(pickup:u16,deposit:u16)->Rates{Rates{pickup,deposit,drag:0,leveling:0,setting:0,..Rates::default()}}
+    fn raw(layer:&Layer)->planes::RawPlanes{
+        let(w,h)=layer.owner.extent().size();
+        layer.projection(Rect::new(layer.owner.extent(),0,0,w,h).unwrap()).unwrap().into_planes()
+    }
+    fn sum3(a:Totals,b:[u32;CHANNELS],c:Totals)->Totals{
+        std::array::from_fn(|i|a[i]+u64::from(b[i])+c[i])
+    }
+
+    #[test]
+    fn actual_raster_finite_stroke_one_revision_and_exact_source_debit(){
+        let mut l=new_layer(32,32);
+        let mut source=l.fresh_supply(stock([4000,1000,0,0,5000]),Formulation::default(),1.0,1.0,0.5).unwrap();
+        let mask=[255u8;16];
+        let tip=Tip::new(4,&mask).unwrap();
+        let dabs=[Dab{center:[10.0,12.0],radius:3.,roundness:0.6,angle:0.2,alpha:0.7,opacity:0.8,flip:[false;2]},
+            Dab{center:[13.0,12.0],radius:3.,roundness:0.8,angle:0.3,alpha:0.8,opacity:0.8,flip:[false;2]}];
+        let mut masks=Vec::new();
+        for d in dabs{
+            let r=planes::dab_roi(l.owner.extent(),d).unwrap().unwrap();
+            let m=planes::raster_contact(l.owner.extent(),r,d,tip,&vec![true;r.pixels()],Motion::default()).unwrap();
+            masks.push((r,m));
+        }
+        let pulses=masks.iter().map(|(rect,m)|Pulse{rect:*rect,writable:m.writable(),touch:m.touch()}).collect::<Vec<_>>();
+        let before=l.encode();let old=l.owner();
+        let p=stage(&l,old,Some(&source),20000,&pulses,rates(0,ONE/2)).unwrap().unwrap();
+        assert_eq!(l.encode(),before);
+        assert_eq!(source.stock().volume(),10000);
+        assert_eq!(p.after().owner().revision(),old.revision()+1);
+        assert_eq!(p.after().clock(),0);
+        assert_eq!(p.after().cohorts().len(),1);
+        assert!(p.receipt().deposited>0&&p.receipt().picked==0);
+        assert!(p.receipt().dirty.is_some());
+        assert!(p.after().encode().starts_with(MAGIC));
+        let r=p.receipt();let projected=raw(p.after());
+        let placed:Totals=std::array::from_fn(|i|u64::from(r.introduced[i]-r.returned_fresh[i]));
+        assert_eq!(p.after().custody().total(),placed);
+        p.commit_state(&mut l,Some(&mut source)).unwrap();
+        assert_eq!(source.stock().units(),r.returned_fresh);
+        assert_eq!(raw(&l),projected);
+        assert_eq!(Layer::decode_checked(l.owner(),&l.encode(),&projected).unwrap(),l);
+    }
+
+    #[test]
+    fn empty_brush_cannot_redeposit_on_first_dab_but_later_dab_moves_actual_same_age(){
+        let mut l=new_layer(3,1);
+        let id=deposit(&mut l,0,[1000,0,0,0,1000],0.5);
+        let c0=point(cell(&l,0,0));let c1=point(cell(&l,1,0));
+        let a=stage(&l,l.owner(),None,5000,&[c0],rates(ONE,ONE)).unwrap().unwrap();
+        assert_eq!(a.receipt().picked,2000);
+        assert_eq!(a.receipt().deposited,0);
+        assert_eq!(a.after().cell(0).unwrap().height(),0);
+        assert_eq!(a.after().cell(1).unwrap().height(),0);
+        assert_eq!(a.returned()[0].cohort,Some(id));
+        assert_eq!(a.returned()[0].stock.volume(),2000);
+        // A later genuine dab, in the same staged stroke, carries the very
+        // same cohort. It does not retire/re-anchor when all pickup returns.
+        let b=stage(&l,l.owner(),None,5000,&[c0,c1],rates(ONE,ONE)).unwrap().unwrap();
+        assert_eq!(b.receipt().picked,2000);assert_eq!(b.receipt().deposited,2000);
+        assert!(b.returned().is_empty());assert_eq!(b.after().cohorts().len(),1);
+        assert_eq!(b.after().cohort(id),l.cohort(id));
+        assert_eq!(b.after().cell_fragments(1).unwrap()[0].cohort(),id);
+        assert_eq!(b.after().custody(),l.custody());
+        assert!(b.after().encode().starts_with(MAGIC));
+    }
+
+    #[test]
+    fn aged_export_preserves_existing_network_and_future_conditioned_phase_after_reopen(){
+        let mut l=new_layer(3,1);
+        let id=deposit(&mut l,0,[4000,1000,1000,0,6000],0.5);
+        l.advance(l.owner(),Environment::default(),8*48).unwrap();
+        let q=l.cohort(id).unwrap().network_q16();
+        let old=l.cohort_custody(id).unwrap();
+        assert!(q>0&&old.fixed[BINDER]>0);
+        let a=stage(&l,l.owner(),None,6000,&[point(cell(&l,0,0))],rates(ONE,0)).unwrap().unwrap();
+        let current=a.after().cohort_custody(id).unwrap();
+        assert_eq!(current.fixed,old.fixed);
+        assert!(a.receipt().returned_existing[BINDER]>0);
+        assert!(current.fixed[BINDER]>target(current.total()[BINDER],u64::from(q)));
+        let next=a.after().cohort(id).unwrap();
+        assert_eq!(next.anchor_q16(),q);
+        assert_eq!(next.anchor_fixed(),old.fixed);
+        assert_eq!(next.exported(),a.receipt().returned_existing);
+        assert!(a.after().encode().starts_with(EXPORT_MAGIC));
+        assert_eq!(a.after().encode().len(),HEADER+COHORT_BYTES+EXPORT_BYTES+FRAGMENT_BYTES);
+        let raw_before=raw(a.after());
+        let mut b=Layer::decode_checked(a.after().owner(),&a.after().encode(),&raw_before).unwrap();
+        a.commit_state(&mut l,None).unwrap();
+        assert_eq!(l,b);
+        let climate=Environment::new(26.0,0.6,0.85,1.0).unwrap();
+        l.advance(l.owner(),climate,8*24).unwrap();
+        b.advance(b.owner(),climate,8*24).unwrap();
+        assert_eq!(l.encode(),b.encode());
+        let newer=l.cohort_custody(id).unwrap();
+        let nq=l.cohort(id).unwrap().network_q16();
+        assert!(nq>q);
+        assert_eq!(newer.total(),current.total());
+        for i in 0..CHANNELS{
+            let expected=old.fixed[i]+(current.total()[i]-old.fixed[i])*u64::from(nq-q)/(Q-u64::from(q));
+            assert_eq!(newer.fixed[i],expected);
+        }
+        assert!(newer.fixed[BINDER]>old.fixed[BINDER]);
+
+        // A second actual export re-anchors the future remaining material,
+        // never deleting prior exported mass or existing network.
+        let a=stage(&l,l.owner(),None,1000,&[point(cell(&l,0,0))],rates(ONE,0)).unwrap().unwrap();
+        let c=a.after().cohort(id).unwrap();
+        assert_eq!(c.anchor_fixed(),newer.fixed);
+        assert_eq!(c.anchor_q16(),nq);
+        assert_eq!(c.exported(),std::array::from_fn(|i|l.cohort(id).unwrap().exported()[i]+a.receipt().returned_existing[i]));
+        a.after().validate().unwrap();
+    }
+
+    #[test]
+    fn genuine_mixed_fresh_and_previous_cohort_brush_carries_both_without_reset(){
+        let mut l=new_layer(4,1);
+        let old=deposit(&mut l,0,[6000,0,0,0,6000],0.5);
+        l.advance(l.owner(),Environment::default(),8*24).unwrap();
+        let old_chem=*l.cohort(old).unwrap().chemistry();
+        let old_fixed=l.cell(0).unwrap().fixed();
+        let spec=Formulation{oil:OilFamily::WalnutLike,medium:Medium::Neat};
+        let s=l.fresh_supply(stock([0,3000,0,0,3000]),spec,3.0,1.0,0.5).unwrap();
+        let before=l.custody().total();
+        let a=stage(&l,l.owner(),Some(&s),20000,
+            &[point(cell(&l,0,0)),point(cell(&l,1,0))],rates(ONE/2,ONE/2)).unwrap().unwrap();
+        let next=a.after();
+        assert_eq!(next.cohorts().len(),2);
+        assert_eq!(*next.cohort(old).unwrap().chemistry(),old_chem);
+        assert_eq!(next.cell(0).unwrap().fixed(),old_fixed);
+        let parts=next.cell_fragments(1).unwrap();
+        assert_eq!(parts.len(),2);
+        assert!(parts.iter().any(|p|p.cohort()==old&&p.mobile()[0]>0));
+        let fresh=parts.iter().find(|p|p.cohort()!=old).unwrap().cohort();
+        assert_eq!(next.cohort(fresh).unwrap().born(),l.clock());
+        assert_eq!(next.cohort(fresh).unwrap().chemistry().ticks(),0);
+        assert_eq!(next.cohort(fresh).unwrap().chemistry().formulation(),spec);
+        assert!(parts.iter().any(|p|p.cohort()==fresh&&p.mobile()[1]>0));
+        let r=a.receipt();
+        assert_eq!(sum3(before,r.introduced,[0;CHANNELS]),
+            sum3(next.custody().total(),r.returned_fresh,r.returned_existing));
+        assert!(r.picked>0&&r.deposited>0);
+        assert_eq!(next.owner().revision(),l.owner().revision()+1);
+    }
+
+    #[test]
+    fn actual_wholly_exported_cohort_retires_and_never_resurrects_age(){
+        let mut l=new_layer(2,1);
+        let old=deposit(&mut l,0,[100,0,0,0,100],1.0);
+        let a=stage(&l,l.owner(),None,1000,&[point(cell(&l,0,0))],rates(ONE,0)).unwrap().unwrap();
+        assert_eq!(a.after().cohort(old).unwrap().retired_at(),Some(0));
+        assert_eq!(a.after().cohort(old).unwrap().exported(),[100,0,0,0,100]);
+        assert!(a.after().fragments().is_empty());
+        a.commit_state(&mut l,None).unwrap();
+        // Identical fresh formulation and same model tick are not a license
+        // to reuse a retired age ID.
+        let fresh=deposit(&mut l,1,[100,0,0,0,100],1.0);
+        assert_ne!(old,fresh);
+        l.advance(l.owner(),Environment::default(),8*24).unwrap();
+        assert_eq!(l.cohort(old).unwrap().chemistry().ticks(),0);
+        assert_eq!(l.cohort(fresh).unwrap().chemistry().ticks(),8*24);
+        assert_eq!(Layer::decode_checked(l.owner(),&l.encode(),&raw(&l)).unwrap(),l);
+    }
+
+    #[test]
+    fn original_cell_room_and_brush_space_not_reused_by_same_dab(){
+        let mut l=new_layer(2,1);
+        deposit(&mut l,0,[32000,0,0,0,33535],1.0);
+        let source=l.fresh_supply(stock([0,1000,0,0,1000]),Formulation::default(),2.0,1.0,0.5).unwrap();
+        let p=point(cell(&l,0,0));
+        let a=stage(&l,l.owner(),Some(&source),4000,&[p],rates(ONE,ONE)).unwrap().unwrap();
+        assert_eq!(a.receipt().deposited,0); // original cell full
+        assert_eq!(a.receipt().picked,2000); // original brush space only
+        assert_eq!(a.receipt().returned_fresh,source.stock().units());
+        let b=stage(&l,l.owner(),Some(&source),4000,&[p,p],rates(ONE,ONE)).unwrap().unwrap();
+        assert!(b.receipt().deposited>0);
+        assert_eq!(b.receipt().picked,2000); // second pulse started full brush
+        assert!(b.after().cell(0).unwrap().height()<=CELL_CAP);
+    }
+
+    #[test]
+    fn stale_exact_book_and_source_refusal_never_publish_debit(){
+        let mut l=new_layer(3,1);
+        deposit(&mut l,0,[1000,0,0,0,1000],1.0);
+        let mut source=l.fresh_supply(stock([0,1000,0,0,1000]),Formulation::default(),2.0,1.0,0.5).unwrap();
+        let p=point(cell(&l,1,0));
+        let a=stage(&l,l.owner(),Some(&source),5000,&[p],rates(0,ONE)).unwrap().unwrap();
+        let mut wrong=l.clone();
+        wrong.fragments[0].cell=2; // still well-formed, but wrong exact prior
+        assert_eq!(a.revalidate(&wrong,Some(&source)),Err(Error::Stale));
+        let prior=l.encode();
+        source.stock=stock([0,900,0,0,1000]);
+        assert_eq!(a.commit_state(&mut l,Some(&mut source)),Err(Error::Stale));
+        assert_eq!(l.encode(),prior);
+        assert_eq!(source.stock().units(),[0,900,0,0,1000]);
+    }
+
+    #[test]
+    fn strict_mask_motion_cap_overlap_and_late_refusal_are_atomic(){
+        let mut l=new_layer(3,2);
+        for depth in [0.5,1.0,2.0,3.0]{deposit(&mut l,1,[100,0,0,0,100],depth);}
+        let source=l.fresh_supply(stock([0,1000,0,0,1000]),Formulation::default(),4.0,1.0,0.5).unwrap();
+        let before=l.encode();let initial=source.stock();
+        let p=point(cell(&l,0,0));let later=point(cell(&l,1,0));
+        let no=Pulse{rect:p.rect,writable:&[false],touch:&[ONE]};
+        let zero=Pulse{rect:p.rect,writable:&[true],touch:&[0]};
+        assert!(stage(&l,l.owner(),Some(&source),5000,&[no,zero],rates(ONE,ONE)).unwrap().is_none());
+        assert!(matches!(stage(&l,l.owner(),Some(&source),5000,&[p,later],rates(0,ONE/2)),Err(Error::Limit)));
+        for r in [Rates{drag:1,..rates(0,ONE)},Rates{leveling:1,..rates(0,ONE)},Rates{setting:1,..rates(0,ONE)}]{
+            assert!(matches!(stage(&l,l.owner(),Some(&source),5000,&[p],r),Err(Error::Unsupported)));
+        }
+        assert!(matches!(stage(&l,l.owner(),Some(&source),5000,&[p;MAX_DABS+1],rates(ONE,ONE)),Err(Error::Limit)));
+        assert!(matches!(stage(&l,l.owner(),Some(&source),100,&[p],rates(ONE,ONE)),Err(Error::Amount)));
+        let bad=Pulse{rect:p.rect,writable:&[true],touch:&[ONE+1]};
+        assert!(matches!(stage(&l,l.owner(),Some(&source),5000,&[bad],rates(ONE,ONE)),Err(Error::Cell)));
+        assert_eq!(l.encode(),before);assert_eq!(source.stock(),initial);
+    }
+
+    #[test]
+    fn version_two_rejects_false_export_phase_retirement_and_unknown_legacy_upgrade(){
+        let mut l=new_layer(2,1);
+        let id=deposit(&mut l,0,[1000,0,0,0,1000],0.5);
+        l.advance(l.owner(),Environment::default(),8*24).unwrap();
+        let old=l.encode();assert!(old.starts_with(MAGIC));
+        let a=stage(&l,l.owner(),None,500,&[point(cell(&l,0,0))],rates(ONE,0)).unwrap().unwrap();
+        let bytes=a.after().encode();assert!(bytes.starts_with(EXPORT_MAGIC));
+        let start=HEADER+COHORT_BYTES;
+        let mut wrong=bytes.clone();wrong[start..start+2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(Layer::decode(&wrong).is_err());
+        let mut wrong=bytes.clone();wrong[start+4..start+12].copy_from_slice(&l.clock().to_le_bytes());
+        assert!(Layer::decode(&wrong).is_err());
+        let mut no_export=a.after().clone();
+        no_export.cohorts[0].phase.exported=[0;CHANNELS];
+        assert!(Layer::decode(&no_export.encode()).is_err());
+        let mut noncanonical=old.clone();noncanonical[7]=b'2';
+        let mut extension=vec![0u8;EXPORT_BYTES];extension[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        noncanonical.splice(start..start,extension);
+        assert!(Layer::decode(&noncanonical).is_err()); // CH1 is canonical
+        assert_eq!(a.after().cohort(id).unwrap().anchor_q16(),l.cohort(id).unwrap().network_q16());
+    }
+}

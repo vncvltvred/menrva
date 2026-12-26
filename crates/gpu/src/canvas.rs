@@ -64,7 +64,7 @@ pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
-pub use oil_material::{OilMaterialRead,STORE_OIL_MATERIAL,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,valid_oil_material_planes};
+pub use oil_material::{OilMaterialRead,STORE_OIL_MATERIAL,STORE_OIL_BOUND,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,is_material_kind,valid_oil_material_planes};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
 
@@ -9748,7 +9748,7 @@ impl Canvas {
 
     /// Clears a layer without recording it (for scratch canvases such as brush previews).
     pub fn wipe_layer(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer)||self.stores.get(&layer).is_some_and(|s|is_material_kind(s.kind)){return;}
         self.end_stroke();
         self.ops.push(Op::Wipe(layer));
     }
@@ -9818,6 +9818,8 @@ impl Canvas {
     /// Layers (already in the document) were made as copies, each pair (from, to), as one undo
     /// step; `before` is the document without them.
     pub fn duplicate_layers(&mut self, pairs: Vec<(LayerId, LayerId)>, before: Document) {
+        if pairs.iter().any(|(from,to)|self.oil_material_reserved_plane(*from)||self.oil_material_reserved_plane(*to)
+            ||self.stores.get(to).is_some_and(|s|is_material_kind(s.kind))){return;}
         self.end_stroke();
         self.ops.push(Op::Duplicate { pairs, before: Box::new(before) });
         self.invalidate();
@@ -9842,6 +9844,8 @@ impl Canvas {
         before: Document,
         within: Option<IRect>,
     ) {
+        if self.oil_material_reserved_plane(upper)||self.oil_material_reserved_plane(lower)
+            ||masks.iter().any(|(a,b)|self.oil_material_reserved_plane(*a)||self.oil_material_reserved_plane(*b)){return;}
         self.end_stroke();
         self.ops.push(Op::MergeDown { upper, lower, before: Box::new(before), within, masks, drop_lower });
         self.invalidate();
@@ -9850,6 +9854,7 @@ impl Canvas {
     /// Layer `layer` takes on its mask `mask` (shown as much as the mask is light) as one undo
     /// step; the caller removes the mask once this is queued (`before` is the document with it).
     pub fn apply_mask(&mut self, layer: LayerId, mask: LayerId, before: Document) {
+        if self.oil_material_reserved_plane(layer)||self.oil_material_reserved_plane(mask){return;}
         self.end_stroke();
         self.ops.push(Op::ApplyMask { layer, mask, before: Box::new(before) });
         self.invalidate();
@@ -9875,6 +9880,8 @@ impl Canvas {
         before: Document,
         within: Option<IRect>,
     ) {
+        if uppers.iter().any(|&id|self.oil_material_reserved_plane(id))||self.oil_material_reserved_plane(lower)
+            ||masks.iter().any(|(a,b)|self.oil_material_reserved_plane(*a)||self.oil_material_reserved_plane(*b)){return;}
         self.end_stroke();
         self.ops.push(Op::MergeMany { uppers, lower, before: Box::new(before), within, masks, drop_lower });
         self.invalidate();
@@ -9883,6 +9890,8 @@ impl Canvas {
     /// Draws group `group` into `into`, a new layer already in the document. `before` is the
     /// document with the group; the caller changes the document once this is queued.
     pub fn flatten_group(&mut self, group: LayerId, into: LayerId, before: Document) {
+        if self.oil_material_reserved_plane(group)||self.oil_material_reserved_plane(into)
+            ||self.stores.get(&into).is_some_and(|s|is_material_kind(s.kind)){return;}
         self.end_stroke();
         self.ops.push(Op::Flatten { group, into, before: Box::new(before) });
         self.invalidate();
@@ -10546,7 +10555,7 @@ impl Canvas {
     /// canvas's size), on the GPU, with no undo step. False if the layer has none there yet.
     pub fn copy_to_layer(&mut self, gpu: &Gpu, layer: LayerId, source: &wgpu::Texture) -> bool {
         if self.oil_material_reserved_plane(layer){return false;}
-        if self.stores.get(&layer).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){return false;}
+        if self.stores.get(&layer).is_some_and(|s|is_material_kind(s.kind)){return false;}
         let Some(target) = self.layers.get(&layer) else { return false };
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to layer") });
@@ -12546,7 +12555,7 @@ impl Canvas {
                     self.dirty = self.full();
                 }
                 Op::Put(id, pixels) => {
-                    if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL)
+                    if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind))
                         && self.held.as_ref().is_none_or(|h|h.layer!=id){
                         log::warn!("Untracked Put refused for material-owned layer");
                         continue;
@@ -12558,7 +12567,14 @@ impl Canvas {
                     self.dirty = self.full();
                 }
                 Op::PutRegion { layer: id, x, y, width, height, pixels } => {
-                    self.dry(id);
+                    if self.oil_material_reserved_plane(id){continue;}
+                    if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
+                        // Like whole Put, only an actual matching held edit
+                        // can preview visible bytes without changing the
+                        // raw owner. Release/keep records the flatten;
+                        // Release/cancel keeps the original material.
+                        if self.held.as_ref().is_none_or(|h|h.layer!=id){continue;}
+                    }else{self.dry(id);}
                     let at = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
                     let rect = IRect::new(at(x), at(y), at(x.saturating_add(width)), at(y.saturating_add(height)));
                     if let Some(layer) = self.layers.get(&id) {
@@ -12607,7 +12623,7 @@ impl Canvas {
                     // changed too); the planes of their stores flipped with them
                     let mut material_stores=Vec::new();
                     for &id in &layers{
-                        if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){
+                        if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
                             material_stores.push((id,self.stores.remove(&id)));
                         }
                     }
@@ -12975,6 +12991,7 @@ impl Canvas {
                     }
                 }
                 Op::Wipe(id) => {
+                    if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){continue;}
                     self.dry(id);
                     if let Some(layer) = self.layers.get(&id) {
                         drop(render_pass(
@@ -14754,6 +14771,14 @@ impl Canvas {
         let name = step.name.clone();
         let step_flip = step.flip;
         let stores = self.swap_stores(step.stores);
+        // A binding-only undo/redo has no pixel Snapshot. Mark the actual
+        // material parent's save receipt dirty nonetheless.
+        for (layer,prior) in &stores{
+            if prior.as_ref().is_some_and(|s|s.kind==STORE_OIL_BOUND)
+                ||self.stores.get(layer).is_some_and(|s|s.kind==STORE_OIL_BOUND){
+                self.touched(*layer);
+            }
+        }
         let mut pixels = Vec::with_capacity(step.pixels.len());
         // what the history's textures hold changes: packing under way reads what they held
         self.history_generation = self.history_generation.wrapping_add(1);
@@ -16999,7 +17024,8 @@ impl Canvas {
     /// Keeps layer `id`'s pixels (premultiplied RGBA, the canvas's size) compressed, without a
     /// texture, as a layer parked: for an artwork opening with more layers than fit.
     pub fn park_pixels(&mut self, id: LayerId, rgba: &[u8]) -> Result<(), GpuError> {
-        if self.oil_material_reserved_plane(id){return Err(GpuError::Failed("Private oil material plane".into()));}
+        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
+            return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
         let expected = self.width as usize * self.height as usize * 4;
         if rgba.len() != expected {
             return Err(GpuError::Readback(format!("layer {id:?}: {} bytes, expected {expected}", rgba.len())));
@@ -17028,6 +17054,11 @@ impl Canvas {
     /// Parks layer `id` with pixels already made ready (by [`ReadyToPark::of`], with this
     /// canvas's size).
     pub fn park_ready(&mut self, id: LayerId, ready: ReadyToPark) {
+        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return;}
+        self.park_ready_inner(id,ready);
+    }
+    /// Restore uses already validated, exactly grouped private pixels.
+    fn park_ready_inner(&mut self,id:LayerId,ready:ReadyToPark){
         self.layers.remove(&id);
         self.parked.insert(id, ready.parked);
         self.pictures.insert(id, ready.pictures);
@@ -18700,6 +18731,8 @@ impl Canvas {
     /// where that is off `from`. Copied on the GPU; false (nothing done) if `from` has no texture
     /// for it (a parked layer). Not an undo step.
     pub fn copy_layer_from(&mut self, gpu: &Gpu, from: &Canvas, id: LayerId, offset: (i64, i64)) -> bool {
+        if self.oil_material_reserved_plane(id)||from.oil_material_reserved_plane(id)
+            ||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return false;}
         let Some(source) = from.layers.get(&id) else { return false };
         if !self.layers.contains_key(&id) {
             let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
@@ -18738,6 +18771,8 @@ impl Canvas {
     /// CPU. Drawn on the GPU; false (nothing done) if `from` has no texture for it (a parked
     /// layer). Not an undo step.
     pub fn resample_layer_from(&mut self, gpu: &Gpu, from: &Canvas, id: LayerId, to_old: [f32; 6]) -> bool {
+        if self.oil_material_reserved_plane(id)||from.oil_material_reserved_plane(id)
+            ||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return false;}
         let Some(source) = from.layers.get(&id) else { return false };
         if !self.layers.contains_key(&id) {
             let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
@@ -18785,7 +18820,7 @@ impl Canvas {
     /// with nothing on it elsewhere (a new one). Not an undo step.
     pub fn upload_layer_part(&mut self, gpu: &Gpu, id: LayerId, rect: IRect, part: &[u8]) -> Result<(), GpuError> {
         if self.oil_material_reserved_plane(id){return Err(GpuError::Failed("Private oil material plane".into()));}
-        if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){
+        if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
             return Err(GpuError::Failed("Flatten oil material before an untracked upload".into()));
         }
         let expected = rect.width() as usize * rect.height() as usize * 4;
@@ -18805,7 +18840,7 @@ impl Canvas {
         rgba: &[u8],
         painted: Option<IRect>,
     ) -> Result<(), GpuError> {
-        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
+        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
         let full = self.full();
         let expected = full.width() as usize * full.height() as usize * 4;
         if rgba.len() != expected {

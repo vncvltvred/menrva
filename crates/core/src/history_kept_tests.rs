@@ -966,6 +966,318 @@ fn actual_live_bristle_pen_footprints_and_prediction() {
 }
 
 #[test]
+fn actual_continuous_wet_pressure_ramp_event_density_conserved_geometry(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetReceipt},oil_transport_planes as planes};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED CONTINUOUS CADENCE NATIVE");return};
+    let extent=planes::Extent::new(96,96).unwrap();
+    let full=planes::Rect::new(extent,0,0,96,96).unwrap();
+    // Same virtual material source, input trajectory and explicit lift for all
+    // cadences. Isolate direct deposition here; separate full wet native tests
+    // cover pickup and transport. These controls are normal public WetSettings.
+    let settings=WetSettings{continuous_contact:true,stroke_load:350_000,deposit:32,
+        mobility:0,drag:0,leveling:0,pickup:0,..WetSettings::default()};
+    let sample=|t:u32,ramp:bool|{
+        let p=if !ramp{if t<=240{0.20}else{0.20*(256-t) as f32/16.}}
+        else if t<=128{0.20+0.70*t as f32/128.}
+        else if t<=192{0.90-0.50*(t-128) as f32/64.}
+        else if t<=240{0.40}
+        else{0.40*(256-t) as f32/16.};
+        PenSample{x:24.+32.*t as f32/256.,y:40.,pressure:p,
+            tilt:0.5,orientation:0.7,roll:0.,time_ms:100.+f64::from(t)}
+    };
+    #[derive(Debug,PartialEq,Eq)]
+    struct Run{raw:Vec<Vec<u8>>,receipt:WetReceipt,x:[u64;96],y:[u64;96],mass:u64}
+    let run=|ms:u32,batched:bool,ramp:bool|{
+        let s=new_canvas(&gpu,96,96);
+        s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+        assert!(s.set_wet_material_settings(Some(settings)));
+        let points:Vec<_>=(ms..256).step_by(ms as usize).map(|t|sample(t,ramp)).collect();
+        s.stroke_begin(PointerKind::Stylus,vec![sample(0,ramp)]);
+        if batched{
+            // Deliberately impossible prediction is not an admitted sample.
+            s.stroke_predict(vec![PenSample{x:90.,y:90.,..sample(ms,ramp)}]);
+            s.stroke_add(points);
+        }else{
+            for point in points{s.stroke_add(vec![point]);}
+        }
+        // Pressure is exactly zero at the same real lift event, not one more
+        // invented high-pressure endpoint. Pen-down samples include all knots.
+        s.stroke_end(vec![sample(256,ramp)]);
+        let receipt=s.wet_material_receipt().expect("actual continuous pen receipt");
+        assert!(receipt.continuous_dabs>0&&receipt.deposited>0);
+        assert_eq!(receipt.introduced,settings.stroke_load);
+        assert_eq!((receipt.picked,receipt.moved,receipt.fixed),(0,0,0));
+        let raw={
+            let mut guard=s.shared.lock();let st=&mut *guard;
+            let layer=st.doc.current();
+            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+            c.render(g,&mut st.doc,None);
+            let store=c.store(layer).expect("actual native material carrier");
+            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            store.planes.iter().map(|id|c.read_layer(g,*id).unwrap()).collect::<Vec<_>>()
+        };
+        let stock=planes::validate_full(extent,&raw).unwrap();
+        for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(receipt.returned_stock[i]),
+            u64::from(receipt.source[i]),"exact channel custody at {ms}ms");}
+        let film=planes::extract(extent,full,&raw).unwrap().film().unwrap();
+        let mut x=[0_u64;96];let mut y=[0_u64;96];let mut mass=0u64;
+        for(i,c) in film.cells().iter().enumerate(){
+            let m=u64::from(c.height());x[i%96]+=m;y[i/96]+=m;mass+=m;
+        }
+        assert_eq!(mass,receipt.deposited);
+        assert_eq!(mass+u64::from(receipt.returned),u64::from(receipt.introduced));
+        assert!(mass>0&&mass<u64::from(receipt.introduced),"finite stock not saturated");
+        assert!(x[22..29].iter().sum::<u64>()>0,"actual faint early ramp contact");
+        assert!(x[38..45].iter().sum::<u64>()>0,"actual strong interior ramp contact");
+        assert!(x[82..].iter().all(|&v|v==0)&&y[82..].iter().all(|&v|v==0),"prediction not committed");
+        Run{raw,receipt,x,y,mass}
+    };
+    let dense=run(4,false,true);
+    let dense_replay=run(4,true,true);assert_eq!(dense_replay,dense);
+    // Derive allowable raster location error from the actual native view's
+    // largest coarse event displacement, plus one pixel of cell quantization.
+    // This is an explicit visual acceptance envelope, not a claim of exact
+    // cadence invariance or a theorem for nonlinear wet transport.
+    let tolerance={
+        let s=new_canvas(&gpu,96,96);let st=s.shared.lock();
+        let pair=st.to_canvas(&[sample(0,true),sample(16,true)]);
+        assert_eq!(pair.len(),2);
+        f64::from(pair[0].pos.distance(pair[1].pos))+1.
+    };
+    // Wasserstein-1 along each native axis in pixels (integral of absolute
+    // cumulative probability difference). Normalization uses actual conserved
+    // deposited volume; total charge/returned amount is separately tested and
+    // printed, not silently equated across different sampled dynamics.
+    let w1=|a:&[u64;96],ma:u64,b:&[u64;96],mb:u64|{
+        let(mut ca,mut cb)=(0_u64,0_u64);
+        a.iter().zip(b).map(|(&u,&v)|{
+            ca+=u;cb+=v;(ca as f64/ma as f64-cb as f64/mb as f64).abs()
+        }).sum::<f64>()
+    };
+    for ms in [8,16]{
+        let a=run(ms,false,true);
+        assert_eq!(run(ms,true,true),a,"identical admitted samples replay exactly at {ms}ms");
+        let dx=w1(&a.x,a.mass,&dense.x,dense.mass);
+        let dy=w1(&a.y,a.mass,&dense.y,dense.mass);
+        eprintln!("CONTINUOUS CADENCE {ms}ms vs 4ms: W1 x={dx:.5}px y={dy:.5}px ceiling={tolerance:.5}px; actual dabs {} vs {}; deposited {} vs {} (exact conserved per run)",
+            a.receipt.continuous_dabs,dense.receipt.continuous_dabs,a.mass,dense.mass);
+        assert!(dx<=tolerance&&dy<=tolerance,"actual path distribution displaced beyond coarse event and pixel envelope");
+    }
+    // Negative control against a cadence-stable implementation that ignores
+    // the actual pressure curve: same path/charge/cadence/tilt, all-light.
+    let light=run(4,false,false);
+    assert_ne!(light.raw,dense.raw);
+    assert!(light.mass<dense.mass,"real high pressure portion must change native transfer");
+    assert_eq!(gpu.errors(),0);
+    eprintln!("CONTINUOUS NATIVE CADENCE EXECUTED: 4/8/16ms real pen, constant path and ramp, exact custody and replay, bounded geometric delta");
+}
+
+#[test]
+#[ignore="requires actual GPU and original local CIE D65 and CIE1931 2 degree files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and_reopens(){
+    use crate::{
+        PenSample,PointerKind,oil_render::spectral_fixture_pair,
+        oil_transport as transport,oil_transport_planes as planes,
+        wet_material::{WetSettings,WetPigment,WetReceipt},
+        spectral_palette::Palette,
+    };
+    use procraft_engine::material_binding::MaterialBinding;
+    let gpu=gpu().expect("actual native GPU required for explicit spectral pen witness");
+    let dir=folder("bound-spectral-native-pen");
+    let [a,b]=spectral_fixture_pair();
+    assert_ne!(a.id(),b.id());
+    let ca=a.slots().first().unwrap().coefficients();
+    let cb=b.slots().first().unwrap().coefficients();
+    for nm in [460,550,610]{
+        let i=(nm-380)/5;
+        assert_eq!(ca.absorption().get(i),cb.absorption().get(i));
+        assert_eq!(ca.scattering().get(i),cb.scattering().get(i));
+    }
+    assert_ne!(ca.absorption().get((500-380)/5),cb.absorption().get((500-380)/5));
+    let extent=planes::Extent::new(96,96).unwrap();
+
+    #[derive(Debug,PartialEq,Eq)]
+    struct Snapshot {
+        visible:Vec<u8>,
+        kind:Option<u32>,
+        raw:Option<Vec<Vec<u8>>>,
+        binding:Option<MaterialBinding>,
+    }
+    fn actual(s:&CanvasSession)->Snapshot{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let id=st.doc.current();
+        let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,id).unwrap();
+        let Some(store)=c.store(id)else{return Snapshot{visible,kind:None,raw:None,binding:None};};
+        let raw=store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect();
+        Snapshot{visible,kind:Some(store.kind),raw:Some(raw),binding:store.material.clone()}
+    }
+    fn steps(s:&CanvasSession)->u64{
+        s.shared.lock().canvas.as_ref().unwrap().steps_made()
+    }
+    fn exact_bound(s:&Snapshot,p:&Palette,revision:u64){
+        assert_eq!(s.kind,Some(procraft_gpu::STORE_OIL_BOUND));
+        let bound=s.binding.as_ref().expect("real current bound metadata");
+        assert_eq!(bound.revision(),revision);
+        assert_eq!(bound.palette().bytes(),Some(p.wire()));
+        assert!(bound.cohorts().is_none(),"this is palette-only, never a fabricated age book");
+        assert_eq!(Palette::decode(bound.palette().bytes().unwrap()).unwrap().id(),p.id());
+    }
+    fn conserved(extent:planes::Extent,old:Option<&Snapshot>,new:&Snapshot,r:WetReceipt){
+        let current=planes::validate_full(extent,new.raw.as_ref().unwrap()).unwrap();
+        let prior=old.map(|s|planes::validate_full(extent,s.raw.as_ref().unwrap()).unwrap());
+        for i in 0..5{
+            let initial=prior.as_ref().map_or(0,|stock|stock.mobile[i]+stock.fixed[i]);
+            assert_eq!(current.mobile[i]+current.fixed[i]+u64::from(r.returned_stock[i]),initial+u64::from(r.source[i]));
+        }
+        assert!(r.deposited>0);
+    }
+    let prepare_canvas=|s:&CanvasSession,color:[f32;3]|{
+        s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+        s.set_color(color[0],color[1],color[2]);
+    };
+    let paint=|s:&CanvasSession,from:[f32;2],to:[f32;2],time:f64,predict:bool|{
+        let sample=|i:u32|{
+            let t=i as f32/12.;
+            PenSample{x:from[0]+(to[0]-from[0])*t,y:from[1]+(to[1]-from[1])*t,
+                pressure:0.85,tilt:0.4,orientation:0.6,roll:0.,time_ms:time+f64::from(i)*4.}
+        };
+        s.stroke_begin(PointerKind::Stylus,vec![sample(0)]);
+        if predict{s.stroke_predict(vec![PenSample{x:90.,y:90.,..sample(2)}]);}
+        s.stroke_add((1..12).map(sample).collect());
+        s.stroke_end(vec![sample(12)]);
+        s.wet_material_receipt().expect("real native material stroke receipt")
+    };
+    let settings=WetSettings{material:WetPigment::WarmEarth,continuous_contact:false,
+        stroke_load:2_000_000,binder_share:256,viscosity:0,drag:0,leveling:0,pickup:0,
+        deposit:transport::ONE,..WetSettings::default()};
+    let first_path=([25.,40.],[59.,40.]);
+    let s=new_canvas(&gpu,96,96);
+    prepare_canvas(&s,[0.8,0.2,0.1]);
+    let layer=procraft_engine::document::LayerId(current(&s));
+    let before=actual(&s);let old_brush=s.current_brush();let old_color=s.color();
+    let opening_steps=steps(&s);
+    assert!(s.set_bound_wet_material_settings(settings,Some(a.clone()),None));
+    assert_eq!(actual(&s),before,"preparing a mode cannot install a store or paint");
+    assert_eq!(steps(&s),opening_steps);
+    assert_eq!(s.current_brush(),old_brush);assert_eq!(s.color(),old_color);
+    let pending=PenSample{x:25.,y:40.,pressure:0.85,tilt:0.4,orientation:0.6,roll:0.,time_ms:1.};
+    s.stroke_begin(PointerKind::Stylus,vec![pending]);
+    assert!(!s.save_if_idle(text(&dir)).unwrap(),"uncommitted spectral pen may not save partial material");
+    s.stroke_cancel();
+    assert_eq!(actual(&s),before);
+    let r_a=paint(&s,first_path.0,first_path.1,100.,true);
+    let first=actual(&s);
+    exact_bound(&first,&a,1);
+    assert!(r_a.full_spectral);assert_eq!(r_a.palette,Some(a.id()));
+    conserved(extent,None,&first,r_a);
+    assert!((82..96).all(|y|(82..96).all(|x|first.visible[(y*96+x)*4+3]==0)),"prediction must not deposit");
+    assert_ne!(first.visible,before.visible);
+    let info=s.bound_wet_material_info().unwrap();
+    assert_eq!(info.palette.wire(),a.wire());assert_eq!(info.revision,1);assert!(!info.aged);
+
+    // A second actual canvas, same physical contact and source quanta but
+    // different independent immutable K/S table. Ordinary selected RGB is
+    // intentionally different and cannot define either material composition.
+    let other=new_canvas(&gpu,96,96);
+    prepare_canvas(&other,[0.1,0.8,0.1]);
+    assert!(other.set_bound_wet_material_settings(settings,Some(b.clone()),None));
+    let r_b=paint(&other,first_path.0,first_path.1,100.,false);
+    let distinct=actual(&other);
+    exact_bound(&distinct,&b,1);
+    assert!(r_b.full_spectral);assert_eq!(r_b.palette,Some(b.id()));
+    conserved(extent,None,&distinct,r_b);
+    assert_eq!(first.raw,distinct.raw,"same actual raw film for equal settled pen/stock");
+    assert_eq!(WetReceipt{palette:None,..r_a},WetReceipt{palette:None,..r_b},"same real material receipt except palette identity");
+    assert_ne!(first.visible,distinct.visible,"differing only outside the three old sample bands must change actual native pixels");
+    drop(other);
+
+    // Existing kind4 must refuse both a foreign palette and old kind3 mode.
+    let unchanged_steps=steps(&s);
+    assert!(!s.set_bound_wet_material_settings(settings,Some(b.clone()),None));
+    assert!(!s.set_wet_material_settings(Some(settings)));
+    assert_eq!(actual(&s),first);assert_eq!(steps(&s),unchanged_steps);
+    assert_eq!(s.bound_wet_material_info().unwrap().palette.id(),a.id());
+    // Pen-down receipt cannot be rebound while its real stroke is unsettled.
+    s.stroke_begin(PointerKind::Stylus,vec![PenSample{time_ms:160.,..pending}]);
+    assert!(!s.set_bound_wet_material_settings(settings,Some(b.clone()),None));
+    s.stroke_cancel();
+    assert_eq!(actual(&s),first);assert_eq!(steps(&s),unchanged_steps);
+    // Second same-owner actual pen stroke, using another already bound slot.
+    let second_settings=WetSettings{material:WetPigment::DeepBlue,..settings};
+    assert!(s.set_bound_wet_material_settings(second_settings,None,None));
+    let r_second=paint(&s,[40.,24.],[40.,60.],200.,false);
+    let second=actual(&s);
+    exact_bound(&second,&a,2);
+    assert!(r_second.full_spectral&&r_second.source[1]>0);
+    assert_eq!(r_second.palette,Some(a.id()));
+    conserved(extent,Some(&first),&second,r_second);
+    assert_ne!(first.raw,second.raw);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),first);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),second);
+    assert!(!s.change_profile("Display P3".into()));
+    assert_eq!(s.current_brush(),old_brush);assert_eq!(s.color(),old_color);
+
+    // Both native carriers retain the actual exact new recipe and private
+    // planes; historical before/after on the reopened document is not an
+    // inferred current recipe. The palette blob is shared in history.
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let bytes=std::fs::read(crate::layer_store::store_path(&dir,layer)).unwrap();
+    let saved=crate::layer_store::decode(&bytes,(96,96)).expect("valid actual bound PCSTORE/3");
+    assert_eq!(saved.kind,procraft_gpu::STORE_OIL_BOUND);
+    assert_eq!(saved.bound_owner,Some(layer));
+    assert_eq!(Some(saved.planes),second.raw.clone());
+    assert_eq!(saved.material,second.binding);
+    let indices=history_files(&dir,"index");assert_eq!(indices.len(),1);
+    let index=std::fs::read(indices.iter().next().unwrap()).unwrap();
+    assert_eq!(index.windows(a.wire().len()).filter(|w|*w==a.wire()).count(),1,
+        "actual history retains one canonical source body for separate exact revisions");
+
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert!(o.wet_material_settings().is_none());
+    assert_eq!(actual(&o),second);
+    let info=o.bound_wet_material_info().unwrap();
+    assert_eq!(info.palette.wire(),a.wire());assert_eq!(info.revision,2);assert!(!info.aged);
+    assert!(o.undo().is_some());assert_eq!(actual(&o),first);
+    assert!(o.redo().is_some());assert_eq!(actual(&o),second);
+    let reentered_steps=steps(&o);
+    assert!(!o.set_bound_wet_material_settings(settings,Some(b.clone()),None));
+    assert_eq!(steps(&o),reentered_steps);assert_eq!(actual(&o),second);
+    // No external CIE picker, prepared draft, or replacement coefficients
+    // are supplied: native continuation selects the actual persisted palette.
+    assert!(o.set_bound_wet_material_settings(settings,None,None));
+    let r_third=paint(&o,[24.,64.],[54.,64.],300.,false);
+    let third=actual(&o);
+    exact_bound(&third,&a,3);
+    assert!(r_third.full_spectral);assert_eq!(r_third.palette,Some(a.id()));
+    conserved(extent,Some(&second),&third,r_third);
+    assert!(o.undo().is_some());assert_eq!(actual(&o),second);
+    drop(o);
+
+    // Legacy ordinary Wet Material still uses the prior kind3 route, with
+    // the same native custody and its own explicit old approximate pixels.
+    let legacy=new_canvas(&gpu,96,96);
+    prepare_canvas(&legacy,[0.8,0.2,0.1]);
+    assert!(legacy.set_wet_material_settings(Some(settings)));
+    let r_old=paint(&legacy,first_path.0,first_path.1,100.,false);
+    let old=actual(&legacy);
+    assert_eq!(old.kind,Some(procraft_gpu::STORE_OIL_MATERIAL));assert!(old.binding.is_none());
+    assert!(!r_old.full_spectral&&r_old.palette.is_none());
+    conserved(extent,None,&old,r_old);
+    assert_eq!(old.raw,first.raw);
+    assert_ne!(old.visible,first.visible);
+    let old_steps=steps(&legacy);
+    assert!(!legacy.set_bound_wet_material_settings(settings,Some(a),None));
+    assert_eq!(actual(&legacy),old);assert_eq!(steps(&legacy),old_steps);
+    assert_eq!(gpu.errors(),0);
+    drop(legacy);
+    std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("BOUND SPECTRAL NATIVE EXECUTED: real pen, same raw film, distinct unsampled-band color, immutable owner, v3/history reopen and legacy parity");
+}
+
+#[test]
 fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens(){
     use crate::{PenSample,PointerKind,wet_material::WetSettings,oil_transport_planes as planes};
     let Some(gpu)=gpu()else{eprintln!("SKIPPED CONTINUOUS WET MATERIAL NATIVE");return};
@@ -1116,4 +1428,349 @@ fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     assert_eq!(gpu.errors(),0);
     eprintln!("WET MATERIAL NATIVE EXECUTED: actual pen, five-channel stock custody, model-derived setting, exact undo/redo and reopened v2 field");
     drop(o);std::fs::remove_dir_all(&dir).unwrap();
+}
+
+
+#[test]
+#[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment,CureSettings},
+        oil_curing::{self,OilFamily,Medium,Formulation},oil_curing_cohorts::Layer as Book,
+        oil_transport_planes as planes,oil_transport as t};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED ACTUAL BOUND AGED MATERIAL NATIVE");return};
+    let [palette,foreign]=crate::oil_render::spectral_fixture_pair();
+    let dir=folder("bound-age-actual-native");
+    let extent=planes::Extent::new(96,96).unwrap();
+    let s=new_canvas(&gpu,96,96);
+    let original_layer=procraft_engine::document::LayerId(current(&s));
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let snapshot=|session:&CanvasSession|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let (canvas,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        canvas.render(g,&mut st.doc,None);
+        let layer=st.doc.current();
+        let visible=canvas.read_layer(g,layer).unwrap();
+        let store=canvas.store(layer).expect("actual admitted bound age owner");
+        assert_eq!(store.kind,procraft_gpu::STORE_OIL_BOUND);
+        let binding=store.material.as_ref().unwrap().clone();
+        let raw=store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
+        let owner=planes::Owner::new(layer.0,binding.revision(),extent,planes::PALETTE_LAYOUT).unwrap();
+        let book=Book::decode_checked(owner,binding.cohorts().unwrap().bytes().unwrap(),&raw).unwrap();
+        (visible,raw,binding,book)
+    };
+    let stroke=|session:&CanvasSession,from:(f32,f32),to:(f32,f32),time:f64|{
+        let point=|i:u32|{let f=i as f32/12.;PenSample{x:from.0+(to.0-from.0)*f,y:from.1+(to.1-from.1)*f,
+            pressure:0.85,tilt:0.45,orientation:0.65,roll:0.,time_ms:time+f64::from(i)*5.}};
+        session.stroke_begin(PointerKind::Stylus,vec![point(0)]);
+        session.stroke_predict(vec![PenSample{x:90.,y:90.,..point(2)}]);
+        session.stroke_add((1..12).map(point).collect());
+        session.stroke_end(vec![point(12)]);
+    };
+    let base=WetSettings{drag:0,leveling:0,pickup:0,..WetSettings::default()};
+    let first=CureSettings{formulation:Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing},
+        depth:1.0,initial_oxygen:0.0,conditioning:0.5};
+    assert!(s.set_bound_wet_material_settings(base,Some(palette.clone()),Some(first)));
+    assert!(s.bound_wet_material_info().is_none(),"prepared palette is not yet an actual layer owner");
+    assert_eq!(s.wet_prepared_palette().unwrap().id(),palette.id());
+    stroke(&s,(25.,40.),(59.,40.),100.);
+    let a=snapshot(&s);
+    let r=s.wet_material_receipt().expect("actual age material pen receipt");
+    assert!(r.deposited>0&&r.full_spectral);
+    assert_eq!(r.palette,Some(palette.id()));
+    assert_eq!(a.2.revision(),1);
+    assert_eq!(a.3.clock(),0);
+    assert_eq!(a.3.cohorts().len(),1);
+    assert_eq!(a.3.cohorts()[0].chemistry().formulation(),first.formulation);
+    let id=a.3.fragments()[0].cohort();
+    let m=a.3.custody();
+    for i in 0..t::CHANNELS{assert_eq!(m.total()[i]+u64::from(r.returned_stock[i]),u64::from(r.source[i]));}
+    assert!((82..96).all(|y|(82..96).all(|x|a.0[(y*96+x)*4+3]==0)));
+
+    let scarce=oil_curing::Environment::new(20.0,0.5,0.0,1.0).unwrap();
+    // Actual pending native pen cannot be made older or saved as though it
+    // had lifted. Cancellation leaves exact original owner.
+    s.stroke_begin(PointerKind::Stylus,vec![PenSample{x:41.,y:40.,pressure:0.8,tilt:0.,orientation:0.,roll:0.,time_ms:200.}]);
+    assert!(!s.advance_bound_wet_material(scarce,800));
+    assert!(!s.save_if_idle(text(&dir)).unwrap());
+    s.stroke_cancel();
+    assert_eq!(snapshot(&s),a);
+
+    assert!(s.advance_bound_wet_material(scarce,800));
+    let b=snapshot(&s);
+    assert_eq!(b.0,a.0);assert_eq!(b.1,a.1);
+    assert_ne!(b.2,a.2);assert_eq!(b.2.revision(),2);assert_eq!(b.3.clock(),800);
+    assert!(b.3.cohort(id).unwrap().chemistry().inventory().volatile_emitted>0.0);
+    assert_eq!(b.3.cohort(id).unwrap().network_q16(),0);
+    let er=s.wet_cohort_receipt().unwrap().advance.unwrap();
+    assert_eq!(er.fixed_gain,[0;5]);assert_eq!(er.dirty,None);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),a);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),b);
+    assert!(s.advance_bound_wet_material(oil_curing::Environment::default(),8*72));
+    let c=snapshot(&s);
+    assert_eq!(c.2.revision(),3);assert_eq!(c.3.clock(),800+8*72);
+    assert!(c.3.custody().fixed.iter().sum::<u64>()>0);
+    assert_eq!(c.3.custody().total(),b.3.custody().total());
+    assert_ne!(c.1,b.1);
+    let cr=s.wet_material_receipt().unwrap();
+    assert!(cr.fixed>0&&cr.full_spectral&&cr.palette==Some(palette.id()));
+
+    let second=CureSettings{formulation:Formulation{oil:OilFamily::WalnutLike,medium:Medium::Neat},
+        depth:3.0,initial_oxygen:0.75,conditioning:0.5};
+    let mix=WetSettings{material:WetPigment::DeepBlue,pickup:t::ONE/3,..base};
+    assert!(!s.set_bound_wet_material_settings(mix,Some(foreign.clone()),Some(second)));
+    assert!(!s.set_bound_wet_material_settings(mix,None,None));
+    assert!(!s.set_wet_material_settings(Some(base)));
+    assert!(!s.apply_wet_setting_target(u16::MAX));
+    assert_eq!(snapshot(&s),c);
+    assert!(s.set_bound_wet_material_settings(mix,None,Some(second)));
+    stroke(&s,(40.,24.),(40.,60.),300.);
+    let d=snapshot(&s);
+    let r=s.wet_material_receipt().unwrap();
+    assert!(r.picked>0&&r.deposited>0&&r.full_spectral);
+    assert_eq!(d.2.revision(),4);
+    assert_eq!(d.3.cohorts().len(),2);
+    assert_eq!(*d.3.cohort(id).unwrap().chemistry(),*c.3.cohort(id).unwrap().chemistry());
+    assert_eq!(d.3.cohorts()[1].born(),c.3.clock());
+    assert_eq!(d.3.cohorts()[1].chemistry().ticks(),0);
+    assert_eq!(d.3.cohorts()[1].chemistry().formulation(),second.formulation);
+    assert!(d.3.fragments().windows(2).any(|q|q[0].cell()==q[1].cell()&&q[0].cohort()!=q[1].cohort()));
+    assert_eq!(d.3.custody().fixed,c.3.custody().fixed);
+    for i in 0..5{assert_eq!(d.3.custody().total()[i]+u64::from(r.returned_stock[i]),
+        c.3.custody().total()[i]+u64::from(r.source[i]));}
+
+    // Empty actual brush, real old contact; no fabricated new source, no
+    // removal of fixed network. Returned lots must retain old cohort IDs.
+    let pick=WetSettings{stroke_load:0,deposit:0,pickup:t::ONE,..mix};
+    assert!(s.set_bound_wet_material_settings(pick,None,Some(second)));
+    stroke(&s,(34.,35.),(46.,45.),400.);
+    let e=snapshot(&s);
+    let r=s.wet_material_receipt().unwrap();
+    let rr=s.wet_cohort_receipt().unwrap();
+    assert_eq!(e.2.revision(),5);
+    assert_eq!(r.introduced,0);assert_eq!(r.deposited,0);assert!(r.picked>0);
+    assert_eq!(e.3.custody().fixed,d.3.custody().fixed);
+    assert!(rr.returned_lots.iter().any(|lot|lot.cohort==Some(id)&&lot.stock.volume()>0));
+    assert!(rr.returned_lots.iter().all(|lot|lot.cohort.is_some()));
+    assert!(e.2.cohorts().unwrap().bytes().unwrap().starts_with(b"PCOILCH2"));
+    for i in 0..5{assert_eq!(e.3.custody().total()[i]+u64::from(r.returned_stock[i]),d.3.custody().total()[i]);}
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),d);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),e);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let bytes=std::fs::read(crate::layer_store::store_path(&dir,original_layer)).unwrap();
+    let actual=crate::layer_store::decode(&bytes,(96,96)).expect("actual PCSTORE3 typed cohort");
+    assert_eq!(actual.material.as_ref(),Some(&e.2));
+    assert_eq!(actual.planes,e.1);
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(snapshot(&o),e);
+    let info=o.bound_wet_material_info().unwrap();
+    assert_eq!(info.palette.id(),palette.id());assert!(info.aged);
+    assert_eq!(info.revision,5);assert_eq!(info.clock,c.3.clock());assert_eq!(info.cohorts,2);
+    assert_eq!(o.bound_wet_material_info().unwrap().revision,info.revision);
+    assert!(o.wet_material_settings().is_none());
+    assert!(o.undo().is_some());assert_eq!(snapshot(&o),d);
+    assert!(o.redo().is_some());assert_eq!(snapshot(&o),e);
+    assert!(o.advance_bound_wet_material(oil_curing::Environment::default(),8*12));
+    let f=snapshot(&o);
+    assert_eq!(f.2.revision(),6);assert_eq!(f.3.clock(),e.3.clock()+8*12);
+    assert_eq!(f.3.custody().total(),e.3.custody().total());
+    assert_eq!(gpu.errors(),0);
+    drop(o);std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("BOUND AGED NATIVE EXECUTED: actual spectral pen, zero-O2 metadata-only time, oxidative fixed stock, independent new age, typed returned old lots, strict book/raw and history/reopen");
+}
+
+#[test]
+#[ignore="requires native GPU and original CIE fixture"]
+fn actual_existing_legacy_wet_paint_cannot_be_relabelled_spectral_or_aged(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings}};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED LEGACY TO BOUND REFUSAL NATIVE");return};
+    let [palette,_]=crate::oil_render::spectral_fixture_pair();
+    let s=new_canvas(&gpu,64,64);
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let settings=WetSettings::default();
+    assert!(s.set_wet_material_settings(Some(settings)));
+    let p=PenSample{x:25.,y:25.,pressure:0.9,tilt:0.,orientation:0.,roll:0.,time_ms:100.};
+    s.stroke_begin(PointerKind::Stylus,vec![p]);
+    s.stroke_add(vec![PenSample{x:29.,time_ms:110.,..p}]);
+    s.stroke_end(vec![PenSample{x:35.,time_ms:120.,..p}]);
+    assert!(s.wet_material_receipt().unwrap().deposited>0);
+    let actual=|s:&CanvasSession|{
+        let mut g=s.shared.lock();let st=&mut *g;let layer=st.doc.current();
+        let(c,gpu)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(gpu,&mut st.doc,None);
+        let store=c.store(layer).unwrap();assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);assert!(store.material.is_none());
+        (c.read_layer(gpu,layer).unwrap(),store.planes.iter().map(|id|c.read_layer(gpu,*id).unwrap()).collect::<Vec<_>>())
+    };
+    let before=actual(&s);
+    let bound=WetSettings{drag:0,leveling:0,..settings};
+    assert!(!s.set_bound_wet_material_settings(bound,Some(palette.clone()),None));
+    assert!(!s.set_bound_wet_material_settings(bound,Some(palette),Some(CureSettings::default())));
+    assert_eq!(actual(&s),before);
+    assert!(s.bound_wet_material_info().is_none());
+    assert_eq!(gpu.errors(),0);
+}
+
+// Source-only native carrier proof, not a claim of physical paint prediction.
+// Run explicitly with the exact original local CIE files as documented.
+#[test]
+#[ignore = "requires exact local published CIE D65 and 1931 CMF CSVs plus actual native GPU"]
+fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
+    use procraft_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
+    let gpu=Gpu::headless().expect("actual native GPU required");
+    let bytes=|key:&str|std::fs::read(std::env::var_os(key).expect("local CIE source path")).unwrap();
+    let palette=crate::spectral_palette::Palette::authored_four(
+        &bytes("PROCRAFT_PIGMENT_D65_CSV"),&bytes("PROCRAFT_PIGMENT_CMF_CSV")).unwrap();
+    let p=BlobRef::from_body(BlobKind::Palette,palette.wire_arc()).unwrap();
+    let a=MaterialBinding::new(1,p.clone(),None).unwrap();
+    let b=MaterialBinding::new(2,p,None).unwrap();
+    let dir=folder("bound-spectral-material-v3");
+    let s=new_canvas(&gpu,4,4);
+    let id=LayerId(current(&s));
+    let actual=|s:&CanvasSession|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let st=c.store(id).expect("bound store");
+        assert_eq!(st.kind,procraft_gpu::STORE_OIL_BOUND);
+        (c.read_layer(g,id).unwrap(), st.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>(),
+            st.material.clone().unwrap())
+    };
+    let commit=|s:&CanvasSession,n:u8,b:&MaterialBinding|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let mut raw=vec![[0,0,0,255].repeat(16);7];
+        for q in raw[0].chunks_exact_mut(4){q[0]=n;}
+        let vis=[n,0,0,255].repeat(16);
+        let cv=c.id();let rev=c.layer_version(id);
+        assert!(c.commit_bound_oil_material_region(g,&st.doc,id,cv,rev,IRect::new(0,0,4,4),&vis,&raw,b.clone()).unwrap());
+    };
+    commit(&s,5,&a);let first=actual(&s);
+    commit(&s,8,&b);let second=actual(&s);
+    assert_ne!(first,second);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),first);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),second);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let path=crate::layer_store::store_path(&dir,id);
+    let raw=std::fs::read(&path).unwrap();
+    assert_eq!(&raw[..8],b"PCSTORE\0");
+    assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()),3);
+    let decoded=crate::layer_store::decode(&raw,(4,4)).unwrap();
+    assert_eq!(decoded.bound_owner,Some(id));assert_eq!(decoded.material,Some(b.clone()));
+    assert_eq!(decoded.planes,second.1);
+    let mut bad=raw.clone();bad[56]^=1; // first byte of independent full palette SHA
+    assert!(crate::layer_store::decode(&bad,(4,4)).is_none());
+    let mut bad=raw.clone();bad.extend_from_slice(&[0]);
+    assert!(crate::layer_store::decode(&bad,(4,4)).is_none());
+    assert!(crate::layer_store::encode(procraft_gpu::STORE_OIL_BOUND,(4,4),decoded.layer_hash,&decoded.planes).is_err());
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(actual(&o),second);
+    assert!(o.undo().is_some());assert_eq!(actual(&o),first);
+    assert!(o.redo().is_some());assert_eq!(actual(&o),second);
+    drop(o);
+    let bad=[0,0,0,255].repeat(16);
+    let (index_path,original,piece)=crate::project::history_file::corrupt_material_history_current_pixels_for_test(&dir,id,&bad);
+    let recovered=opened(&dir,&gpu);
+    assert_eq!(actual(&recovered),second,"coherent foreign visible history cannot replace current PNG or independent store");
+    assert!(recovered.undo().is_none());drop(recovered);
+    std::fs::write(index_path,original).unwrap();std::fs::remove_file(piece).unwrap();
+    let indices=history_files(&dir,"index");assert_eq!(indices.len(),1);
+    let index=indices.iter().next().unwrap();
+    let mut corrupt=std::fs::read(index).unwrap();
+    assert!(corrupt.windows(palette.wire().len()).any(|w|w==palette.wire()),"canonical raw palette lives in actual history v5 index");
+    let at=corrupt.windows(palette.wire().len()).position(|w|w==palette.wire()).unwrap();
+    corrupt[at+16]^=1;
+    // Recompute outer CRC so rejection discriminates the inner SHA/body.
+    let len=corrupt.len();let crc=procraft_engine::zip::crc32(&corrupt[..len-4]);corrupt[len-4..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(index,corrupt).unwrap();
+    let recovered=opened(&dir,&gpu);
+    assert_eq!(actual(&recovered),second,"valid independent current PCSTORE survives corrupt history");
+    assert!(recovered.undo().is_none(),"corrupt metadata history cannot partially attach");
+    assert_eq!(gpu.errors(),0);
+    drop(recovered);std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires exact local published CIE D65 and 1931 CMF CSVs plus actual native GPU"]
+fn actual_bound_age_metadata_only_native_history_exact_revision_and_store(){
+    use procraft_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
+    use crate::{oil_transport_planes as planes,oil_curing_cohorts::Layer,oil_transport::Stock,
+        oil_curing::{Formulation,OilFamily,Medium,Environment}};
+    let gpu=Gpu::headless().expect("actual age/material GPU required");
+    let bytes=|key:&str|std::fs::read(std::env::var_os(key).unwrap()).unwrap();
+    let palette=crate::spectral_palette::Palette::authored_four(
+        &bytes("PROCRAFT_PIGMENT_D65_CSV"),&bytes("PROCRAFT_PIGMENT_CMF_CSV")).unwrap();
+    let p=BlobRef::from_body(BlobKind::Palette,palette.wire_arc()).unwrap();
+    let dir=folder("bound-cohort-metadata-time");let s=new_canvas(&gpu,16,16);
+    let id=LayerId(current(&s));let e=planes::Extent::new(16,16).unwrap();
+    let o=planes::Owner::new(id.0,0,e,1).unwrap();
+    let empty=planes::empty_full(e);
+    let mut ages=Layer::admit_empty(o,&empty).unwrap();
+    let mut supply=ages.fresh_supply(Stock::new([1600,0,0,0,1600]).unwrap(),
+        Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing},1.0,0.0,0.5).unwrap();
+    ages.deposit(ages.owner(),&mut supply,17,true,3200).unwrap();
+    let r=planes::Rect::new(e,0,0,16,16).unwrap();
+    let raw=ages.projection(r).unwrap().into_planes();
+    let mk=|ages:&Layer|MaterialBinding::new(ages.owner().revision(),p.clone(),
+        Some(BlobRef::from_body(BlobKind::Cohorts,ages.encode().into()).unwrap())).unwrap();
+    let actual=|s:&CanvasSession|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let store=c.store(id).unwrap();
+        (c.read_layer(g,id).unwrap(),store.planes.iter().map(|i|c.read_layer(g,*i).unwrap()).collect::<Vec<_>>(),store.material.clone().unwrap())
+    };
+    // A native carrier fixture; these visible bytes are not a spectral
+    // painter prediction. Deposit and age book are the actual typed owners.
+    let mut vis=vec![0u8;16*16*4];vis[17*4..18*4].copy_from_slice(&[30,20,10,255]);
+    let commit=|s:&CanvasSession,b:&MaterialBinding|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let cv=c.id();let rev=c.layer_version(id);
+        assert!(c.commit_bound_oil_material_region(g,&st.doc,id,cv,rev,IRect::new(0,0,16,16),&vis,&raw,b.clone()).unwrap());
+    };
+    let a=mk(&ages);assert_eq!(a.revision(),1);
+    commit(&s,&a);let first=actual(&s);
+    ages.advance(ages.owner(),Environment::new(20.,0.5,0.,1.).unwrap(),800).unwrap();
+    assert_eq!(ages.projection(r).unwrap().into_planes(),raw);
+    assert_eq!(ages.cohorts()[0].network_q16(),0);
+    assert!(ages.cohorts()[0].chemistry().inventory().volatile_emitted>0.);
+    let b=mk(&ages);assert_eq!(b.revision(),2);commit(&s,&b);let second=actual(&s);
+    ages.advance(ages.owner(),Environment::new(20.,0.5,0.,1.).unwrap(),1).unwrap();
+    assert_eq!(ages.projection(r).unwrap().into_planes(),raw);
+    let c=mk(&ages);assert_eq!(c.revision(),3);commit(&s,&c);let third=actual(&s);
+    assert_eq!(first.0,second.0);assert_eq!(second.0,third.0);
+    assert_eq!(first.1,second.1);assert_eq!(second.1,third.1);
+    assert_ne!(first.2,second.2);assert_ne!(second.2,third.2);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),second);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),first);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),second);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),third);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let path=crate::layer_store::store_path(&dir,id);
+    let receipt=std::fs::read(&path).unwrap();
+    let opened_store=crate::layer_store::decode(&receipt,(16,16)).unwrap();
+    assert_eq!(opened_store.material,Some(c.clone()));
+    // Independently canonical valid raw material, now physically at another
+    // cell. A real age book for cell17 must not admit it under a new outer SHA.
+    let mut moved=third.1.clone();
+    for plane in &mut moved{for j in 0..4{plane.swap(17*4+j,18*4+j);}}
+    assert!(procraft_gpu::valid_oil_material_planes(&moved,16*16));
+    assert!(crate::layer_store::encode_bound(id,(16,16),opened_store.layer_hash,&moved,&c).is_err());
+    let wrong=MaterialBinding::new(2,c.palette().clone(),c.cohorts().cloned()).unwrap();
+    assert!(crate::layer_store::encode_bound(id,(16,16),opened_store.layer_hash,&third.1,&wrong).is_err());
+    assert!(crate::layer_store::encode_bound(LayerId(id.0+1),(16,16),opened_store.layer_hash,&third.1,&c).is_err());
+    drop(s);let opened=opened(&dir,&gpu);
+    assert_eq!(actual(&opened),third);
+    assert!(opened.undo().is_some());assert_eq!(actual(&opened),second);
+    assert!(opened.redo().is_some());assert_eq!(actual(&opened),third);
+    drop(opened);
+    crate::project::history_file::corrupt_bound_history_undo_revision_for_test(&dir,2,1);
+    let recovered=crate::history_size_tests::opened(&dir,&gpu);
+    assert_eq!(actual(&recovered),third,"independent current exact age state survives invalid older owner revision");
+    assert!(recovered.undo().is_none(),"typed historical receipt rejects whole invalid timeline");
+    assert_eq!(gpu.errors(),0);
+    drop(recovered);std::fs::remove_dir_all(dir).unwrap();
 }

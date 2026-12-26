@@ -6,6 +6,10 @@ use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, live_oil::{s
     oil_native_path as path,oil_render::Renderer};
 use procraft_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
 use procraft_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
+use procraft_engine::material_binding::MaterialBinding;
+mod bound;
+pub use bound::{BoundWetInfo,CureSettings,WetCohortReceipt};
+pub(crate) use bound::{InfoCache,Preparation};
 use procraft_engine::oil_bristle_continuous::{self as continuous,Footprint};
 impl planes::AnalyticContact for Footprint{
     fn raster(&self,center:[f64;2],radius:f64,rect:planes::Rect)->Result<Vec<f32>,planes::Error>{
@@ -75,19 +79,63 @@ pub struct WetReceipt {
     pub introduced:u32,pub returned:u32,pub moved:u64,pub picked:u64,pub deposited:u64,
     pub fixed:u64,pub pixels:u32,pub source:[u32;t::CHANNELS],pub returned_stock:[u32;t::CHANNELS],
     pub continuous_dabs:u32,
+    pub full_spectral:bool,
+    pub palette:Option<crate::spectral_palette::PaletteId>,
 }
 pub(crate) struct Pending {
     settings:WetSettings,layer:LayerId,canvas:u64,version:u64,
+    preparation:Option<Preparation>,binding:Option<MaterialBinding>,
     pointer:Pointer,diameter:f32,opacity:f32,scale:f32,rotation:f32,turns:u8,input:InputSettings,
     samples:Vec<Sample>,refused:bool,view:Option<procraft_engine::view::View>,travel:f32,
 }
+/// Actual store kind, rather than a UI mode, chooses the renderer. A fresh
+/// layer still requires the independent native blank/authority checks, and
+/// the caller must verify the pen-down identity and current binding before
+/// staging or publishing. This helper cannot create or replace that owner.
+pub(crate) fn select_native_renderer<'a>(
+    cache:&'a mut Option<Renderer>,canvas:&procraft_gpu::Canvas,layer:LayerId,
+    requested:Option<std::sync::Arc<crate::spectral_palette::Palette>>,
+)->Result<&'a mut Renderer,String>{
+    use crate::oil_render::Owner;
+    let source=match canvas.store(layer){
+        None=>Owner::Fresh,
+        Some(s) if s.kind==STORE_OIL_MATERIAL&&s.material.is_none()=>Owner::Legacy,
+        Some(s) if s.kind==procraft_gpu::STORE_OIL_BOUND=>{
+            let binding=s.material.as_ref().ok_or_else(||"A bound material layer has no palette receipt.".to_owned())?;
+            binding.validate().map_err(|e|e.to_string())?;
+            let wire=binding.palette().bytes().ok_or_else(||"The current material palette is unresolved.".to_owned())?;
+            Owner::Bound(wire)
+        }
+        Some(_)=>return Err("The current layer is not an admitted oil material owner.".into()),
+    };
+    Renderer::select_owner(cache,source,requested).map_err(|e|format!("Material optical source refused: {e:?}"))
+}
+
+fn optical_path_notice(label:&str,err:path::Error)->String{
+    if matches!(err,path::Error::Projection(crate::oil_render::Error::Spectral(crate::spectral_palette::Error::WorkBudget))){
+        return format!("{label}: more than 8192 distinct exact spectra in one material projection; shorten the stroke or reduce the changed region. No material or history was committed.");
+    }
+    format!("{label}: {err:?}")
+}
+
 fn native_rect(r:planes::Rect)->IRect{
     let (x,y,w,h)=r.xywh();IRect::new(x as i32,y as i32,(x+w) as i32,(y+h) as i32)
 }
 fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:planes::Rect)
     ->Result<(planes::Region,Option<procraft_gpu::OilMaterialRead>),String>{
     if let Some(s)=canvas.store(layer){
-        if s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
+        if s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
+        if s.kind==procraft_gpu::STORE_OIL_BOUND {
+            let b=s.material.as_ref().ok_or_else(||"Missing actual bound material receipt.".to_owned())?;
+            b.validate().map_err(|e|e.to_string())?;
+            let reads=s.planes.iter().map(|id|canvas.start_reading_layer_part(gpu,*id,native_rect(r)))
+                .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            let data=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            let raw=planes::Region::new(r,data.try_into().map_err(|_|"Incomplete bound material capture.".to_owned())?)
+                .map_err(|e|format!("Bound material raw source refused: {e:?}"))?;
+            return Ok((raw,None));
+        }
+        if s.kind!=STORE_OIL_MATERIAL||s.material.is_some(){return Err("Incompatible material store.".into());}
         let receipt=canvas.read_oil_material_region(gpu,layer,native_rect(r)).map_err(|e|e.to_string())?;
         // Keep one bounded CPU copy of the actual capture for independent
         // exact commit witness; transport receives its own raw staging bytes.
@@ -103,7 +151,7 @@ fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:p
 }
 
 impl State {
-    pub(crate) fn wet_reason(&self)->Option<&'static str>{
+    fn wet_common_reason(&self)->Option<&'static str>{
         if self.tool!=ToolKind::Paint{return Some("Choose Paint for Wet Material.")}
         if !crate::layer_store::oil_encoding(&self.doc){return Some("Wet Material requires built-in sRGB.")}
         if self.doc.width()>1024||self.doc.height()>1024{return Some("Wet Material is currently bounded to 1024 pixels on either axis.")}
@@ -119,12 +167,32 @@ impl State {
         {return Some("Choose an unlocked visible ordinary paint layer without alpha lock.")}
         let Some(canvas)=self.canvas.as_ref().filter(|_|self.gpu.is_some())else{return Some("Wait until your canvas is ready.")};
         if canvas.has_selection(){return Some("Clear the selection; partial material authority is not yet admitted.")}
-        if canvas.store(layer).is_some_and(|s|s.kind!=STORE_OIL_MATERIAL)
-            ||canvas.stores().iter().any(|(id,s)|*id!=layer&&is_oil_kind(s.kind)){
+        if canvas.stores().iter().any(|(id,s)|*id!=layer&&is_oil_kind(s.kind)){
             return Some("Another oil store is present. Continue its material layer or explicitly flatten before choosing Wet Material.")
         }
         None
     }
+    fn wet_reason_for(&self,prepared:Option<&Preparation>)->Option<&'static str>{
+        if let Some(why)=self.wet_common_reason(){return Some(why);}
+        let canvas=self.canvas.as_ref()?;
+        let layer=self.doc.current();
+        if let Some(p)=prepared{
+            if p.layer!=layer{return Some("Select the prepared material layer again, or explicitly choose a new bound mode.");}
+            if let Some(s)=canvas.store(layer){
+                if s.kind!=procraft_gpu::STORE_OIL_BOUND||s.planes.len()!=planes::PLANES{
+                    return Some("A bound palette or age cannot be inferred from an existing different material.");
+                }
+                let Some(b)=s.material.as_ref()else{return Some("Missing bound material receipt.");};
+                if b.palette().bytes()!=Some(p.palette.wire())||b.cohorts().is_some()!=p.curing.is_some(){
+                    return Some("Continue the exact current palette and age owner; the prepared choice does not match.");
+                }
+            }
+        }else if canvas.store(layer).is_some_and(|s|s.kind!=STORE_OIL_MATERIAL||s.material.is_some()){
+            return Some("This material needs its actual bound mode, not the legacy virtual palette.");
+        }
+        None
+    }
+    pub(crate) fn wet_reason(&self)->Option<&'static str>{self.wet_reason_for(self.wet_preparation.as_ref())}
     fn wet_error(&mut self,s:impl Into<String>){self.wet_notice=Some((s.into(),true));}
     pub(crate) fn wet_cancel_pending(&mut self){
         if self.wet_pending.take().is_some(){ self.wet_error("Uncommitted Wet Material stroke cancelled; no material was changed."); }
@@ -135,8 +203,15 @@ impl State {
         if pointer==PointerKind::StylusEraser{self.wet_error("Exit Wet Material before erasing or flattening.");return}
         if let Some(why)=self.wet_reason(){self.wet_error(why);return}
         self.flush();
+        if let Some(why)=self.wet_reason(){self.wet_error(why);return;}
         let Some(canvas)=self.canvas.as_ref()else{return};
         let layer=self.doc.current();
+        let preparation=self.wet_preparation.clone();
+        let binding=if preparation.is_some(){
+            match bound::owner_binding(canvas,layer){
+                Ok(b)=>b,Err(e)=>{self.wet_error(e);return;}
+            }
+        }else{None};
         if canvas.store(layer).is_none(){
             let blank=self.gpu.as_ref().and_then(|g|canvas.read_layer(g,layer).ok()).is_some_and(|p|p.iter().all(|&v|v==0));
             if !blank{self.wet_error("Choose a genuinely blank ordinary layer for new Wet Material.");return;}
@@ -146,7 +221,7 @@ impl State {
         // The projected bristle bank expands nominal radius 2.5x. A 48 px
         // nominal tip is therefore the largest admitted 120 px ROI footprint.
         let diameter=live_oil::diameter(sliders.size,scale).clamp(2.,48.);
-        self.wet_pending=Some(Pending{settings,layer,canvas:canvas.id(),version:canvas.layer_version(layer),
+        self.wet_pending=Some(Pending{settings,layer,canvas:canvas.id(),version:canvas.layer_version(layer),preparation,binding,
             pointer:pointer.into(),diameter,opacity:sliders.opacity.clamp(0.,1.),scale,
             rotation:self.view.map_or(0.,|v|v.rotation()),turns:self.doc.made_turns,
             input:self.input.clone(),samples:Vec::new(),refused:false,view:self.view,travel:0.});
@@ -192,7 +267,9 @@ impl State {
     fn wet_commit(&mut self,p:Pending)->Result<Option<WetReceipt>,String>{
         if p.refused{return Err("The bounded Wet Material stroke was refused; no partial material was committed.".into())}
         if p.samples.is_empty(){return Ok(None)}
-        if self.wet_settings!=Some(p.settings)||self.doc.current()!=p.layer{return Err("Wet Material stroke target changed.".into())}
+        if self.wet_settings!=Some(p.settings)||self.doc.current()!=p.layer||self.wet_preparation!=p.preparation{
+            return Err("Wet Material stroke target or explicit recipe changed.".into());
+        }
         if let Some(why)=self.wet_reason(){return Err(why.into())}
         self.flush();
         let extent=planes::Extent::new(self.doc.width(),self.doc.height()).map_err(|e|format!("{e:?}"))?;
@@ -207,7 +284,7 @@ impl State {
         // already has canvas axes; use fixed ferrule orientation with real drag.
         if p.settings.continuous_contact{brush.shape.follow=0.;}
         let builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
-            .scaled(p.scale).with_input(p.input).on_view_turned(p.rotation).on_canvas_made_turned(p.turns);
+            .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns);
         let mut builder=if p.settings.continuous_contact{builder.with_continuous_oil_bristle(model)}
             else{builder.with_oil_bristle(model)};
         for sample in &p.samples{
@@ -236,11 +313,20 @@ impl State {
         let canvas=self.canvas.as_mut().ok_or_else(||"Canvas no longer exists.".to_owned())?;
         let gpu=self.gpu.as_ref().ok_or_else(||"GPU no longer exists.".to_owned())?;
         if canvas.id()!=p.canvas||canvas.layer_version(p.layer)!=p.version{return Err("Material owner changed since pen down; nothing committed.".into())}
+        let continuous_dabs=if footprints.is_some(){dabs.len() as u32}else{0};
+        if p.preparation.is_some(){
+            let Some((receipt,age))=bound::commit_stroke(canvas,gpu,&self.doc,&mut self.wet_renderer,
+                &p,extent,bounds,&dabs,continuous_dabs)?else{return Ok(None)};
+            self.revision+=1;self.info.strokes=self.info.strokes.saturating_add(1);
+            self.wet_cohort_receipt=age;
+            return Ok(Some(receipt));
+        }
+        if p.binding.is_some(){return Err("The legacy route cannot discard a bound material identity.".into());}
         let (captured,source)=capture(canvas,gpu,p.layer,bounds.captured)?;
         let brush=p.settings.brush().map_err(|e|format!("{e:?}"))?;
-        let renderer=self.wet_renderer.get_or_insert_with(Renderer::default);
+        let renderer=select_native_renderer(&mut self.wet_renderer,canvas,p.layer,None)?;
         let Some(edit)=path::stroke(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer)
-            .map_err(|e|format!("Wet Material transaction refused: {e:?}"))?else{return Ok(None)};
+            .map_err(|e|optical_path_notice("Wet Material transaction refused",e))?else{return Ok(None)};
         let changed=if let Some(source)=&source{
             canvas.commit_oil_material_region_from_read(gpu,&self.doc,p.layer,p.canvas,p.version,
                 native_rect(edit.raw.rect()),&edit.visible,edit.raw.planes(),source)
@@ -250,10 +336,11 @@ impl State {
         }.map_err(|e|e.to_string())?;
         if !changed{return Ok(None)}
         self.revision+=1;self.info.strokes=self.info.strokes.saturating_add(1);
+        self.wet_cohort_receipt=None;
         Ok(Some(WetReceipt{introduced:brush.stock().volume(),returned:edit.load_after.stock().volume(),
             moved:edit.report.moved,picked:edit.report.picked,deposited:edit.report.deposited,fixed:edit.report.fixed,
             pixels:edit.work.output_pixels,source:brush.stock().units(),returned_stock:edit.load_after.stock().units(),
-            continuous_dabs:if footprints.is_some(){dabs.len() as u32}else{0}}))
+            continuous_dabs,full_spectral:edit.work.full_spectral,palette:renderer.palette_id()}))
     }
 }
 
@@ -264,15 +351,16 @@ impl CanvasSession {
     pub fn set_wet_material_settings(&self,settings:Option<WetSettings>)->bool {
         let mut guard=self.shared.lock();let st=&mut *guard;
         if let Some(s)=settings{
+            if st.wet_pending.is_some(){st.wet_error("Lift the pen before changing material settings.");self.shared.frame(st);return false}
             if !s.valid(){st.wet_error("Invalid wet material settings.");self.shared.frame(st);return false}
-            if let Some(why)=st.wet_reason(){st.wet_error(why);self.shared.frame(st);return false}
+            if let Some(why)=st.wet_reason_for(None){st.wet_error(why);self.shared.frame(st);return false}
             st.finish_stroke();st.settle_but_beside();st.flush();
             // Only explicit activation switches mode. Material on a document
             // remains even after the session mode exits.
-            st.live_oil=None;st.wet_settings=Some(s);
+            st.live_oil=None;st.wet_settings=Some(s);st.wet_preparation=None;
             st.wet_notice=Some(("Wet Material enabled: actual finite virtual stock and deformable tip. Bounded strokes commit on pen lift.".into(),false));
         }else{
-            st.wet_cancel_pending();st.wet_settings=None;
+            st.wet_cancel_pending();st.wet_settings=None;st.wet_preparation=None;
             st.wet_notice=Some(("Wet Material disabled. Existing material stays until an ordinary edit flattens it.".into(),false));
         }
         self.shared.frame(st);true
@@ -286,27 +374,36 @@ impl CanvasSession {
     pub fn apply_wet_setting_target(&self,target:u16)->bool {
         let mut guard=self.shared.lock();let st=&mut *guard;
         if st.wet_pending.is_some(){st.wet_error("Lift the pen before applying a material setting target.");self.shared.frame(st);return false}
-        if let Some(why)=st.wet_reason(){st.wet_error(why);self.shared.frame(st);return false}
+        if let Some(why)=st.wet_common_reason(){st.wet_error(why);self.shared.frame(st);return false}
         st.finish_stroke();st.settle_but_beside();st.flush();
+        if let Some(why)=st.wet_common_reason(){st.wet_error(why);self.shared.frame(st);return false}
         let result=(||->Result<Option<WetReceipt>,String>{
             let extent=planes::Extent::new(st.doc.width(),st.doc.height()).map_err(|e|format!("{e:?}"))?;
             let layer=st.doc.current();
             let canvas=st.canvas.as_mut().ok_or_else(||"No canvas.".to_owned())?;
             let gpu=st.gpu.as_ref().ok_or_else(||"No GPU.".to_owned())?;
-            let ids=canvas.store(layer).filter(|s|s.kind==STORE_OIL_MATERIAL).map(|s|s.planes.clone())
+            if canvas.store(layer).is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND){
+                let prior=bound::owner_binding(canvas,layer)?.ok_or_else(||"Missing bound material.".to_owned())?;
+                if prior.cohorts().is_some(){return Err("Use explicit model time on age-tracked material; this sample target cannot replace its history.".into());}
+                let renderer=select_native_renderer(&mut st.wet_renderer,canvas,layer,None)?;
+                let result=bound::commit_sample_setting(canvas,gpu,&st.doc,layer,renderer,&prior,extent,target)?;
+                if result.is_some(){st.revision+=1;}
+                return Ok(result);
+            }
+            let ids=canvas.store(layer).filter(|s|s.kind==STORE_OIL_MATERIAL&&s.material.is_none()).map(|s|s.planes.clone())
                 .ok_or_else(||"Select an actual Wet Material layer first.".to_owned())?;
             let owner=canvas.id();let version=canvas.layer_version(layer);
             let reads=ids.iter().map(|id|canvas.start_reading_layer(gpu,*id)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
             let raw=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-            let renderer=st.wet_renderer.get_or_insert_with(Renderer::default);
-            let Some(edit)=path::setting(extent,&raw,target,renderer).map_err(|e|format!("Material setting: {e:?}"))?else{return Ok(None)};
+            let renderer=select_native_renderer(&mut st.wet_renderer,canvas,layer,None)?;
+            let Some(edit)=path::setting(extent,&raw,target,renderer).map_err(|e|optical_path_notice("Material setting refused",e))?else{return Ok(None)};
             let (w,h)=extent.size();
             if !canvas.commit_oil_material_region(gpu,&st.doc,layer,owner,version,IRect::from_size(w,h),&edit.visible,&edit.planes).map_err(|e|e.to_string())?{return Ok(None)}
             st.revision+=1;
             Ok(Some(WetReceipt{fixed:edit.fixed,pixels:w*h,..WetReceipt::default()}))
         })();
         let changed=match result{
-            Ok(Some(receipt))=>{st.wet_notice=Some((format!("Set {} existing mobile material units to fixed. Exact stock conserved.",receipt.fixed),false));st.wet_receipt=Some(receipt);true}
+            Ok(Some(receipt))=>{st.wet_notice=Some((format!("Set {} existing mobile material units to fixed. Exact stock conserved.",receipt.fixed),false));st.wet_receipt=Some(receipt);st.wet_cohort_receipt=None;true}
             Ok(None)=>{st.wet_notice=Some(("Material already meets this absolute setting target; no new undo step.".into(),false));true}
             Err(why)=>{st.wet_error(why);false}
         };

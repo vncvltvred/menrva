@@ -8,9 +8,12 @@ use crate::{Gpu,GpuError};
 use procraft_engine::{document::{Document,LayerId,LayerKind},geom::IRect};
 
 pub const STORE_OIL_MATERIAL:u32=3;
+pub const STORE_OIL_BOUND:u32=4;
+pub fn is_material_kind(kind:u32)->bool{matches!(kind,STORE_OIL_MATERIAL|STORE_OIL_BOUND)}
+use procraft_engine::material_binding::{MaterialBinding,BlobTable};
 pub const OIL_MATERIAL_PLANES:usize=7;
 pub const OIL_MATERIAL_MAX_PIXELS:usize=1024*1024;
-pub fn is_oil_kind(kind:u32)->bool{matches!(kind,super::STORE_OIL_RELIEF|STORE_OIL_MATERIAL)}
+pub fn is_oil_kind(kind:u32)->bool{matches!(kind,super::STORE_OIL_RELIEF|STORE_OIL_MATERIAL|STORE_OIL_BOUND)}
 fn fail(why:&str)->GpuError{GpuError::Failed(why.to_owned())}
 
 /// The seven plane RGB triples concatenate to 21 bytes per cell:
@@ -110,9 +113,21 @@ impl Canvas{
     /// Internal raw planes are not general drawable/image layer IDs. A
     /// historical-only owner still owns its data until the history expires.
     pub(super) fn oil_material_reserved_plane(&self,id:LayerId)->bool{
-        let holds=|s:&LayerStore|s.kind==STORE_OIL_MATERIAL&&s.planes.contains(&id);
+        let holds=|s:&LayerStore|is_material_kind(s.kind)&&s.planes.contains(&id);
         self.stores.values().any(holds)||self.undo.iter().chain(&self.redo)
             .any(|step|step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(holds)))
+    }
+    fn check_material_metadata_budget(&self,next:&MaterialBinding)->Result<(),GpuError>{
+        // Conservative over all current+undo+redo snapshots; a repeated
+        // palette Arc counts once, independent cohort states each count.
+        // Core additionally accounts other-side crop metadata before save.
+        let mut table=BlobTable::default();
+        let stores=self.stores.values().chain(self.undo.iter().chain(&self.redo)
+            .flat_map(|step|step.stores.iter().filter_map(|(_,s)|s.as_ref())));
+        for s in stores{
+            if let Some(b)=&s.material{table.add_binding(b).map_err(|e|GpuError::Failed(e.to_string()))?;}
+        }
+        table.add_binding(next).map_err(|e|GpuError::Failed(e.to_string()))
     }
     fn oil_material_plane_ids(&self)->Result<Vec<LayerId>,GpuError>{
         let end=self.next_plane.checked_add(OIL_MATERIAL_PLANES as u64).filter(|&v|v<PLANE_IDS)
@@ -131,6 +146,17 @@ impl Canvas{
     /// validated before any live ownership changes. All textures allocated
     /// and uploaded privately first; failure leaves previous store intact.
     pub(super) fn put_oil_material_store(&mut self,gpu:&Gpu,layer:LayerId,planes:&[Vec<u8>])->bool{
+        self.put_material_store(gpu,layer,planes,None)
+    }
+    /// Core has already decoded the actual typed canonical palette and, if
+    /// enabled, exact cohort owner. GPU additionally checks opaque metadata
+    /// binding and atomically stages raw planes.
+    pub fn put_bound_oil_material_store(&mut self,gpu:&Gpu,layer:LayerId,planes:&[Vec<u8>],binding:MaterialBinding)->bool{
+        self.put_material_store(gpu,layer,planes,Some(binding))
+    }
+    fn put_material_store(&mut self,gpu:&Gpu,layer:LayerId,planes:&[Vec<u8>],material:Option<MaterialBinding>)->bool{
+        if material.as_ref().is_some_and(|b|b.validate().is_err()){return false;}
+        let kind=if material.is_some(){STORE_OIL_BOUND}else{STORE_OIL_MATERIAL};
         let n=self.full().area() as usize;
         if !(self.layers.contains_key(&layer)||self.parked.contains_key(&layer))
             ||self.full().width()>1024||self.full().height()>1024
@@ -152,7 +178,7 @@ impl Canvas{
         })else{return false};
         self.next_plane+=OIL_MATERIAL_PLANES as u64;
         for (&id,g) in ids.iter().zip(made){self.layers.insert(id,g);self.touched(id);}
-        self.stores.insert(layer,LayerStore{kind:STORE_OIL_MATERIAL,planes:ids});
+        self.stores.insert(layer,LayerStore{kind,planes:ids,material});
         self.touched(layer);
         self.invalidate();
         true
@@ -190,7 +216,13 @@ impl Canvas{
     #[allow(clippy::too_many_arguments)]
     pub fn commit_oil_material_region(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
         expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>])->Result<bool,GpuError>{
-        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,None)
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,None,None)
+    }
+    /// Explicit kind4 transaction; typed source owners belong to core.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_bound_oil_material_region(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
+        expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],material:MaterialBinding)->Result<bool,GpuError>{
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,None,Some(material))
     }
 
     /// Same material transaction, with an exact earlier read of this current
@@ -200,13 +232,14 @@ impl Canvas{
     pub fn commit_oil_material_region_from_read(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
         expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],
         source:&OilMaterialRead)->Result<bool,GpuError>{
-        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,Some(source))
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,Some(source),None)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn commit_oil_material_region_inner(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
         expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],
-        source:Option<&OilMaterialRead>)->Result<bool,GpuError>{
+        source:Option<&OilMaterialRead>,material:Option<MaterialBinding>)->Result<bool,GpuError>{
+        let kind=if material.is_some(){STORE_OIL_BOUND}else{STORE_OIL_MATERIAL};
         let full=self.full();let n=rect.area() as usize;
         if expected_canvas!=self.id()||expected_version!=self.layer_version(layer)
             ||(doc.width(),doc.height())!=self.size()||doc.current()!=layer
@@ -225,8 +258,28 @@ impl Canvas{
         if source.is_some_and(|s|fresh||!s.current(self,layer,rect)){
             return Err(fail("Stale or mismatched oil material source receipt"));
         }
-        if existing.as_ref().is_some_and(|s|s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=OIL_MATERIAL_PLANES){
+        if existing.as_ref().is_some_and(|s|s.kind!=kind||s.planes.len()!=OIL_MATERIAL_PLANES){
             return Err(fail("Selected paint layer carries another store"))
+        }
+        if let Some(next)=&material{
+            next.validate().map_err(|e|GpuError::Failed(e.to_string()))?;
+            if let Some(old)=&existing{
+                let prior=old.material.as_ref().ok_or_else(||fail("Material carrier has no binding"))?;
+                next.successor_of(prior).map_err(|e|GpuError::Failed(e.to_string()))?;
+                // An aged book may not be invented on already deposited
+                // palette-only material. A first complete cohort owner must
+                // be attached at genuine blank admission or on an empty field.
+                if prior.cohorts().is_none()&&next.cohorts().is_some(){
+                    for &id in &old.planes{
+                        if self.read_layer(gpu,id)?.chunks_exact(4).any(|q|q[..3].iter().any(|&v|v!=0)){
+                            return Err(fail("Cannot infer age for previously deposited material"));
+                        }
+                    }
+                }
+            }else if next.revision()!=1{
+                return Err(fail("Fresh bound material must begin at revision one"));
+            }
+            self.check_material_metadata_budget(next)?;
         }
         if fresh && self.read_layer(gpu,layer)?.iter().any(|&v|v!=0){
             return Err(fail("Oil material requires an actually blank layer"))
@@ -260,7 +313,20 @@ impl Canvas{
             for (read,want) in reads.into_iter().zip(incoming){
                 if read.pixels()?.as_slice()!=want{same=false;}
             }
-            if same{return Ok(false)}
+            if same{
+                let changed_metadata=existing.as_ref().and_then(|s|s.material.as_ref()).zip(material.as_ref())
+                    .is_some_and(|(old,next)|old.cohorts()!=next.cohorts());
+                if !changed_metadata{return Ok(false)}
+                let old=existing.ok_or_else(||fail("No actual material owner"))?;
+                // Explicit elapsed-time/age metadata-only event: the raw
+                // and rendered bytes are identical, but age state really
+                // changed. One exact inverse store snapshot shares the Arc.
+                self.push_step(Step{made:0,name:Some("Oil material time".into()),doc:None,pixels:Vec::new(),
+                    selection:None,flip:None,stores:vec![(layer,Some(old))]});
+                self.stores.insert(layer,LayerStore{kind,planes:ids,material});
+                self.touched(layer);self.collect_layers(doc);self.invalidate();
+                return Ok(true)
+            }
         }
         let (w,h)=self.size();
         let staged=gpu.checked(||->Result<Vec<Staged>,GpuError>{
@@ -306,13 +372,11 @@ impl Canvas{
         // installing the new store: undo removes it, redo retains its real
         // plane IDs through the inverse store step. No raw plane can be
         // mistaken for the visible layer.
-        let stores=if fresh{vec![(layer,None)]}else{Vec::new()};
+        let stores=if fresh{vec![(layer,None)]}else if kind==STORE_OIL_BOUND{vec![(layer,existing)]}else{Vec::new()};
         self.push_step(Step{made:0,name:Some("Oil material edit".into()),doc:None,pixels:snapshots,
             selection:None,flip:None,stores});
-        if fresh{
-            self.next_plane+=OIL_MATERIAL_PLANES as u64;
-            self.stores.insert(layer,LayerStore{kind:STORE_OIL_MATERIAL,planes:ids});
-        }
+        if fresh{self.next_plane+=OIL_MATERIAL_PLANES as u64;}
+        if fresh||kind==STORE_OIL_BOUND{self.stores.insert(layer,LayerStore{kind,planes:ids,material});}
         self.layers_most=self.layers_most.max(self.layers.len());
         self.collect_layers(doc);
         self.invalidate();
@@ -390,7 +454,7 @@ mod tests{
         let ids=(1..=7).map(|n|LayerId(PLANE_IDS+n)).collect::<Vec<_>>();
         let data=planes(12,1000);
         let mut h=HistoryKept::default();h.next_plane=7;
-        h.stores.push((id,Store{kind:STORE_OIL_MATERIAL,planes:ids.clone()}));
+        h.stores.push((id,Store{kind:STORE_OIL_MATERIAL,planes:ids.clone(),material:None}));
         h.layers.extend(ids.iter().zip(&data).enumerate().map(|(i,(id,p))|(*id,i as u64+1,Pixels::pack(p))));
         let mut bad=h.clone();bad.stores[0].1.planes[1]=ids[0];
         assert!(c.restore_history(&gpu,bad).is_err());assert!(c.store(id).is_none());
@@ -401,6 +465,83 @@ mod tests{
         assert!(c.restore_history(&gpu,bad).is_err());assert!(c.store(id).is_none());
         c.restore_history(&gpu,h).unwrap();
         assert_eq!(snapshot(&c,&gpu,id).1,Some(data));
+    }
+    #[test]
+    fn oil_bound_material_gpu_metadata_only_time_commit_and_exact_arc_undo(){
+        use procraft_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
+        use std::sync::Arc;
+        let gpu=Gpu::headless().expect("actual bound material GPU required");
+        let mut doc=Document::new(4,4);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
+        c.render(&gpu,&mut doc,None);
+        // Opaque carrier-only fixtures; actual core palette/cohort tests
+        // provide canonical typed bodies before game/editor admission.
+        let palette=BlobRef::from_body(BlobKind::Palette,Arc::from(&b"PCSPAL1\0p"[..])).unwrap();
+        let cohort=|v:u8|{let mut b=b"PCOILCH1".to_vec();b.push(v);BlobRef::from_body(BlobKind::Cohorts,b.into()).unwrap()};
+        let a=MaterialBinding::new(1,palette.clone(),Some(cohort(1))).unwrap();
+        let b=MaterialBinding::new(2,palette.clone(),Some(cohort(2))).unwrap();
+        let rect=IRect::new(0,0,2,2);let vis=[24,15,10,40].repeat(4);let p=planes(4,12);
+        let cv=c.id();let rev=c.layer_version(id);
+        assert!(c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p,a.clone()).unwrap());
+        let raw_at=c.store(id).unwrap().planes[0];let exact=snapshot(&c,&gpu,id);
+        let steps0=c.steps_made();
+        let mut fresh=Canvas::new(&gpu,&doc).unwrap();fresh.render(&gpu,&mut doc,None);
+        assert!(!fresh.put_store(&gpu,id,STORE_OIL_BOUND,&planes(16,12)));
+        assert!(fresh.store(id).is_none());
+        assert!(c.park_pixels(id,&[0;64]).is_err());
+        c.park_ready(raw_at,crate::ReadyToPark::of(&[0;64],4,4));
+        c.park_ready(id,crate::ReadyToPark::of(&[0;64],4,4));
+        assert!(!c.copy_layer_from(&gpu,&fresh,id,(0,0)));
+        assert!(!c.resample_layer_from(&gpu,&fresh,id,[1.,0.,0.,1.,0.,0.]));
+        assert!(!fresh.copy_layer_from(&gpu,&c,raw_at,(0,0)));
+        assert!(!fresh.resample_layer_from(&gpu,&c,raw_at,[1.,0.,0.,1.,0.,0.]));
+        // Real crop remains legal: read visible parent into a fresh canvas.
+        assert!(fresh.copy_layer_from(&gpu,&c,id,(0,0)));
+        assert_eq!(fresh.read_layer(&gpu,id).unwrap(),exact.0);
+        assert!(fresh.store(id).is_none());
+        c.put_layer_region(id,0,0,1,1,vec![0;4]);c.wipe_layer(id);
+        c.duplicate_layers(vec![(id,raw_at)],doc.clone());
+        c.merge_down(id,raw_at,doc.clone(),None);
+        c.merge_layers(vec![id],raw_at,doc.clone(),None);
+        c.apply_mask(id,raw_at,doc.clone());
+        c.flatten_group(id,raw_at,doc.clone());
+        c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),exact);assert_eq!(c.steps_made(),steps0);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&a));
+        c.hold_layer(id);c.put_layer_region(id,0,0,1,1,vec![0;4]);c.render(&gpu,&mut doc,None);
+        assert_ne!(snapshot(&c,&gpu,id).0,exact.0);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&a));
+        c.release_layer(false,None);c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),exact);assert_eq!(c.steps_made(),steps0);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&a));
+        // A committed ordinary held edit must flatten with genuine inverse.
+        c.hold_layer(id);c.put_layer_region(id,0,0,1,1,vec![0;4]);c.release_layer(true,None);
+        c.render(&gpu,&mut doc,None);assert!(c.store(id).is_none());
+        c.undo();c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),exact);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&a));
+        let raw=snapshot(&c,&gpu,id);let rev=c.layer_version(id);let steps=c.steps_made();
+        c.take_changed();
+        assert!(c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p,b.clone()).unwrap());
+        assert_eq!(snapshot(&c,&gpu,id),raw);assert_eq!(c.steps_made(),steps+1);
+        assert!(c.changed().contains(&id));assert_ne!(c.layer_version(id),rev);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&b));
+        let rev=c.layer_version(id);c.take_changed();
+        c.undo();c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),raw);assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&a));
+        assert!(c.changed().contains(&id));assert_ne!(c.layer_version(id),rev);
+        let stored=c.store(id).unwrap().material.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&stored.palette().body().unwrap(),&palette.body().unwrap()));
+        c.redo();c.render(&gpu,&mut doc,None);
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&b));assert_eq!(snapshot(&c,&gpu,id),raw);
+        let rev=c.layer_version(id);
+        let no_change=MaterialBinding::new(3,palette.clone(),Some(cohort(2))).unwrap();
+        assert!(!c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p,no_change).unwrap());
+        let wrong=BlobRef::from_body(BlobKind::Palette,Arc::from(&b"PCSPAL1\0q"[..])).unwrap();
+        let wrong=MaterialBinding::new(3,wrong,Some(cohort(3))).unwrap();
+        assert!(c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p,wrong).is_err());
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p).is_err());
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&b));
+        assert_eq!(gpu.errors(),0);
     }
     #[test]
     fn oil_material_gpu_raw_private_planes_reject_ordinary_writes_including_redo(){

@@ -5,6 +5,8 @@ use crate::{oil_transport::{self as t, BrushLoad, Cell, Film, Rates, Report},
     oil_transport_planes::{self as planes, Dab, Extent, Rect, Region, Tip},
     oil_render::{self, Renderer}};
 
+pub(crate) mod cohort_path;
+
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;
 #[derive(Clone,Copy)]
@@ -12,7 +14,7 @@ pub(crate) struct ContactDab<'a> { pub dab:Dab, pub tip:Tip<'a> }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Bounds { pub changed:Rect, pub captured:Rect }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Error { Bounds, Budget, Transport, Projection, Custody, Capture }
+pub(crate) enum Error { Bounds, Budget, Transport, Projection(oil_render::Error), Custody, Capture }
 
 fn rect(extent:Extent,x0:u32,y0:u32,x1:u32,y1:u32)->Result<Rect,Error> {
     let w=x1.checked_sub(x0).ok_or(Error::Bounds)?;
@@ -96,7 +98,7 @@ pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[Contact
         updated.cell((x-bx) as usize,(y-by) as usize)
     };
     let rendered=renderer.region([w as usize,h as usize],
-        oil_render::Rect{x:cx as usize,y:cy as usize,w:cw as usize,h:ch as usize},at).map_err(|_|Error::Projection)?;
+        oil_render::Rect{x:cx as usize,y:cy as usize,w:cw as usize,h:ch as usize},at).map_err(Error::Projection)?;
     let r=rendered.rect;
     let region_rect=Rect::new(extent,r.x as u32,r.y as u32,r.w as u32,r.h as u32).map_err(|_|Error::Bounds)?;
     let mut data=Vec::with_capacity(region_rect.pixels());
@@ -127,6 +129,38 @@ mod tests {
         assert_eq!(edit.visible.len(),edit.raw.rect().plane_bytes());
         assert!(edit.work.output_pixels>0);
     }
+    #[test]
+    #[ignore="needs original local CIE D65 and CIE1931 2 degree files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn actual_wet_spectral_path_same_real_stock_and_receipt_different_full_band_pixels(){
+        let [a,b]=oil_render::spectral_fixture_pair();
+        let extent=Extent::new(64,64).unwrap();
+        let mask=[255;64*64];let tip=Tip::new(64,&mask).unwrap();
+        let dabs:Vec<_>=(0..8).map(|n|ContactDab{dab:Dab{center:[26.+n as f32,29.],
+            radius:6.,roundness:1.,angle:0.,alpha:1.,opacity:1.,flip:[false;2]},tip}).collect();
+        let bounds=bounds(extent,&dabs).unwrap().unwrap();
+        let (_,_,w,h)=bounds.captured.xywh();
+        let initial=Region::of_film(bounds.captured,&Film::empty(w as usize,h as usize).unwrap()).unwrap();
+        let brush=BrushLoad::new(5_000_000,Stock::new([2_000_000,0,0,0,500_000]).unwrap()).unwrap();
+        let rates=Rates{deposit:t::ONE,..Rates::default()};
+        let mut first=Renderer::for_palette(a.clone());
+        let one=stroke(extent,bounds,initial.clone(),&dabs,brush,rates,&mut first).unwrap().unwrap();
+        let mut second=Renderer::for_palette(b.clone());
+        let two=stroke(extent,bounds,initial.clone(),&dabs,brush,rates,&mut second).unwrap().unwrap();
+        assert!(one.report.deposited>0);
+        assert_eq!(one.raw,two.raw);
+        assert_eq!(one.load_after,two.load_after);
+        assert_eq!(one.report,two.report);
+        assert_eq!(one.raw.custody().with_brush(one.load_after),initial.custody().with_brush(brush));
+        assert_eq!(two.raw.custody().with_brush(two.load_after),initial.custody().with_brush(brush));
+        assert!(one.work.full_spectral&&two.work.full_spectral);
+        assert!(one.work.evaluations>0&&two.work.evaluations>0);
+        assert_ne!(one.visible,two.visible,"actual post-contact native render must distinguish the two exact spectra");
+        let old=stroke(extent,bounds,initial,&dabs,brush,rates,&mut Renderer::default()).unwrap().unwrap();
+        assert_eq!(old.raw,one.raw);
+        assert!(!old.work.full_spectral);
+        assert_ne!(old.visible,one.visible);
+    }
+
     #[test]
     fn oversized_path_refuses_no_partial_deposit(){
         let extent=Extent::new(1024,1024).unwrap();
@@ -196,7 +230,7 @@ pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut 
     for r in tiles(extent){
         let(x,y,rw,rh)=r.xywh();
         let rendered=renderer.region([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,w:rw as usize,h:rh as usize},
-            |x,y|cells.get(y*w as usize+x).copied()).map_err(|_|Error::Projection)?;
+            |x,y|cells.get(y*w as usize+x).copied()).map_err(Error::Projection)?;
         // Halo may be 258 wide. Copy directly into the checked full rectangle.
         let rr=rendered.rect;let stride=rr.w*4;
         for row in 0..rr.h{
@@ -210,6 +244,30 @@ pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut 
 #[cfg(test)]
 mod setting_tests{
     use super::*;
+    #[test]
+    #[ignore="needs original local CIE D65 and CIE1931 2 degree files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn actual_native_setting_spectral_budget_refuses_before_raw_or_visible_publication(){
+        let [palette,_]=oil_render::spectral_fixture_pair();
+        let extent=Extent::new(100,100).unwrap();
+        let r=Rect::new(extent,0,0,100,100).unwrap();
+        let cells=(0..10000).map(|n|Cell::new(t::Stock::new([n+2,0,0,0,0]).unwrap(),t::Stock::EMPTY).unwrap()).collect();
+        let source=Region::of_film(r,&Film::from_cells(100,100,cells).unwrap()).unwrap();
+        let snapshot=source.planes().clone();
+        let mut renderer=Renderer::for_palette(palette);
+        let rejected=setting(extent,&snapshot,32768,&mut renderer);
+        assert!(matches!(rejected,Err(Error::Projection(oil_render::Error::Spectral(crate::spectral_palette::Error::WorkBudget)))));
+        assert_eq!(source.planes(),&snapshot);
+        let extent=Extent::new(1,1).unwrap();
+        let r=Rect::new(extent,0,0,1,1).unwrap();
+        let c=Cell::new(t::Stock::new([8192,0,0,0,0]).unwrap(),t::Stock::EMPTY).unwrap();
+        let source=Region::of_film(r,&Film::from_cells(1,1,vec![c]).unwrap()).unwrap();
+        let edit=setting(extent,source.planes(),32768,&mut renderer).unwrap().unwrap();
+        assert_eq!(edit.fixed,4096);
+        let after=planes::validate_full(extent,&edit.planes).unwrap();
+        assert_eq!(after.fixed[0]+after.mobile[0],8192);
+        assert!(edit.visible[3]>0);
+    }
+
     #[test]
     fn actual_absolute_setting_is_conserved_idempotent_and_changes_render(){
         let extent=Extent::new(20,20).unwrap();let r=Rect::new(extent,0,0,20,20).unwrap();

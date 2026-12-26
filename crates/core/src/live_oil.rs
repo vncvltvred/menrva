@@ -141,7 +141,7 @@ impl CanvasSession {
             }
             st.finish_stroke();
             st.settle_but_beside();
-            st.wet_settings=None;
+            st.wet_settings=None;st.wet_preparation=None;
             st.live_oil=Some(preset);
             let kind=if preset.bristle_parameters().is_some() {
                 "Reduced-order deformable bristles, with pressure, lean, direction and elastic lag selecting a bounded contact mask."

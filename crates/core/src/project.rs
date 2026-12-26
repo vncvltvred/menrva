@@ -460,7 +460,7 @@ pub(crate) struct SaveSnapshot {
     layer_data: Vec<(LayerId, Arc<Vec<u8>>)>,
     /// The layers' stores (see `layer_store.rs`): those changed, their kind and their planes on
     /// their way back from the GPU; and those whose files there stay as they are.
-    stores: Vec<(LayerId, u32, Vec<procraft_gpu::Readback>)>,
+    stores: Vec<(LayerId, u32, Option<procraft_engine::material_binding::MaterialBinding>,Vec<procraft_gpu::Readback>)>,
     stores_kept: Vec<LayerId>,
     /// Stores still the files they were opened from (not shown yet), written as they are.
     store_files: Vec<(LayerId, Vec<u8>)>,
@@ -767,7 +767,7 @@ impl crate::State {
             (Some(_), _) => return Ok(None),
         };
         if self.canvas.as_ref().is_some_and(|canvas|aside.iter().any(|id|
-            canvas.store(*id).is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_MATERIAL))){
+            canvas.store(*id).is_some_and(|s|procraft_gpu::is_material_kind(s.kind)))){
             return Err(file_error(crate::message!("saving a layer's store"),"Finish the held material-layer edit before saving."));
         }
         // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
@@ -922,8 +922,8 @@ impl crate::State {
                 let reads: Result<Vec<_>, _> =
                     store.planes.iter().map(|p| canvas.start_reading_layer(gpu, *p)).collect();
                 match reads {
-                    Ok(reads) => stores.push((id, store.kind, reads)),
-                    Err(e) if store.kind==procraft_gpu::STORE_OIL_MATERIAL => {
+                    Ok(reads) => stores.push((id, store.kind,store.material.clone(),reads)),
+                    Err(e) if procraft_gpu::is_material_kind(store.kind) => {
                         canvas.mark_changed(changed_ids);
                         return Err(file_error(crate::message!("reading a layer's store"),e));
                     }
@@ -1929,11 +1929,11 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         // the layers' stores, each whole with the hash of its layer's pixels as saved now (one whose
         // layer's isn't known can't be told from a stale one when opened, so it isn't saved)
-        for (id, kind, reads) in stores {
+        for (id, kind,binding, reads) in stores {
             let layer_hash =
                 layers.iter().find(|(l, ..)| *l == id).map(|(_, h, _)| *h).or(saved.layers.get(&id).copied());
             let Some(layer_hash) = layer_hash else {
-                if kind==procraft_gpu::STORE_OIL_MATERIAL {
+                if procraft_gpu::is_material_kind(kind) {
                     return Err(file_error(crate::message!("saving a layer's store"),"missing material owner pixel receipt"));
                 }
                 continue
@@ -1942,7 +1942,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 .into_iter()
                 .map(|r| r.pixels().map_err(|e| file_error(crate::message!("reading a layer's store"), e)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let bytes = crate::layer_store::encode(kind, (w, h), layer_hash, &planes)?;
+            let bytes=if let Some(binding)=binding.as_ref(){
+                if kind!=procraft_gpu::STORE_OIL_BOUND{return Err(file_error(crate::message!("saving a layer's store"),"unexpected material binding"))}
+                crate::layer_store::encode_bound(id,(w,h),layer_hash,&planes,binding)?
+            }else{
+                crate::layer_store::encode(kind,(w,h),layer_hash,&planes)?
+            };
             if matches!(history, Captured::Kept(_)) {
                 planes_read.insert(id, planes);
             }
