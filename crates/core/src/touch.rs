@@ -1593,12 +1593,16 @@ impl CanvasSession {
         out
     }
 
-    /// The predicted samples of the stroke (see [`CanvasSession::stroke_predict`]): a pen's taken
-    /// for one that gives no pressure go at full pressure, as its own do.
+    /// The predicted samples of the stroke (see [`CanvasSession::stroke_predict`]). Only real
+    /// pen input can establish pressure capability, including the app-wide capability kept for
+    /// later artworks. A pen taken for one that gives none predicts at full pressure until
+    /// a real sample gives a pressure. The open stroke's separate pressure hook still applies.
     pub(crate) fn pen_predicted(&self, mut samples: Vec<PenSample>) -> Vec<PenSample> {
-        let mut t = self.touches();
+        let t = self.touches();
         if t.pen_pointer.is_some() && t.pen_no_pressure && !t.pen_pressure {
-            Self::pen_input(&mut t, &mut samples);
+            for sample in &mut samples {
+                sample.pressure = 1.0;
+            }
         }
         samples
     }
@@ -5959,6 +5963,123 @@ mod tests {
         assert_eq!(out, vec![TouchCommand::PenHovers { x: 100.0, y: 100.0 }]);
         assert!(!painting(&s));
         assert_eq!(s.touch_deadline(), None);
+    }
+
+    /// Exercise the real touch and prediction entry points without a GPU. A process-isolated
+    /// run also checks the one-way capability inherited by a newly opened artwork.
+    fn predicted_pressure_fixture(check_process: bool) {
+        if check_process {
+            assert!(!PEN_PRESSURE.load(Ordering::Relaxed));
+        }
+        let s = no_pen_yet();
+        s.set_brush_opacity(0.625);
+        s.touch_down(1, PointerKind::Stylus, vec![pressed(100.0, 100.0, 0.0, 0.0)]);
+        assert!(!painting(&s));
+        s.touch_tick(PEN_PRESSURE_WAIT_MS);
+        assert!(painting(&s));
+        assert_eq!(stroke_pressures(&s), vec![1.0]);
+        {
+            let t = s.touches();
+            assert!(!t.pen_pressure && t.pen_no_pressure && t.pen_pointer == Some(1));
+        }
+        // A speculative positive reading is not evidence that the device reports force.
+        // In particular, the next real all-zero sample must still paint at full pressure.
+        let forecast = vec![pressed(120.0, 100.0, 0.6, 160.0), pressed(130.0, 100.0, 0.0, 170.0)];
+        s.stroke_predict(forecast.clone());
+        {
+            let t = s.touches();
+            assert!(!t.pen_pressure && t.pen_no_pressure && t.pen_pointer == Some(1));
+        }
+        assert_eq!(stroke_pressures(&s), vec![1.0], "prediction was not an admitted sample");
+        let predicted = s.pen_predicted(forecast.clone());
+        assert_eq!(predicted.iter().map(|p| p.pressure).collect::<Vec<_>>(), vec![1.0, 1.0]);
+        for (before, after) in forecast.iter().zip(predicted) {
+            assert_eq!((before.x, before.y, before.time_ms, before.tilt, before.orientation, before.roll),
+                (after.x, after.y, after.time_ms, after.tilt, after.orientation, after.roll));
+        }
+        if check_process {
+            assert!(!PEN_PRESSURE.load(Ordering::Relaxed));
+            assert!(!session().touches().pen_pressure, "another artwork inherited a prediction");
+        }
+        s.touch_move(1, vec![pressed(135.0, 100.0, 0.0, 180.0)]);
+        assert_eq!(stroke_pressures(&s), vec![1.0, 1.0]);
+        // Real positive detection retains its existing capability and pressure semantics.
+        s.touch_move(1, vec![pressed(145.0, 100.0, 0.25, 190.0)]);
+        assert_eq!(stroke_pressures(&s), vec![1.0, 1.0, 0.25]);
+        {
+            let t = s.touches();
+            assert!(t.pen_pressure && !t.pen_no_pressure);
+        }
+        assert!(PEN_PRESSURE.load(Ordering::Relaxed));
+        if check_process {
+            assert!(session().touches().pen_pressure, "another artwork did not inherit real pressure");
+        }
+        let forecast = vec![pressed(150.0, 100.0, 0.4, 200.0), pressed(155.0, 100.0, 0.0, 205.0)];
+        assert_eq!(s.pen_predicted(forecast.clone()).iter().map(|p| p.pressure).collect::<Vec<_>>(),
+            vec![0.4, 0.0]);
+        s.stroke_predict(forecast);
+        assert_eq!(stroke_pressures(&s), vec![1.0, 1.0, 0.25]);
+        s.touch_move(1, vec![pressed(160.0, 100.0, 0.0, 210.0)]);
+        assert_eq!(stroke_pressures(&s), vec![1.0, 1.0, 0.25, 0.0]);
+        assert_eq!(s.shared.lock().shown_sliders().opacity, 0.625);
+        assert!(s.touch_up(1, vec![pressed(170.0, 100.0, 0.0, 220.0)]).contains(&TouchCommand::StrokeEnded));
+    }
+
+    #[test]
+    fn predicted_pressure_cannot_teach_the_open_stylus_to_report_force() {
+        predicted_pressure_fixture(false);
+    }
+
+    // Other unit tests set the process-wide flag. Never reset that shared flag in the parallel
+    // harness: check its initial and final values in a process running just this exact test.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn predicted_pressure_cannot_teach_later_artworks() {
+        const CHILD: &str = "MENRVA_TEST_PREDICTED_PRESSURE_CHILD";
+        const MARKER: &str = "NATIVE PREDICTED PRESSURE CAPABILITY CHECK EXECUTED";
+        if std::env::var_os(CHILD).is_some() {
+            predicted_pressure_fixture(true);
+            println!("{MARKER}");
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "touch::tests::predicted_pressure_cannot_teach_later_artworks",
+                "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && stdout.contains("1 passed") && stdout.contains(MARKER),
+            "isolated capability test: {stdout}\n{stderr}");
+    }
+
+    #[test]
+    fn predicted_pressure_does_not_replace_finger_pressure_or_opacity() {
+        let s = no_pen_yet();
+        // A prior pen gave no force, but no actual stylus pointer owns this finger's stroke.
+        s.touches().pen_no_pressure = true;
+        s.set_finger_pressure(true);
+        s.set_brush_pressure(0.25);
+        s.set_brush_opacity(0.625);
+        s.touch_down(1, PointerKind::Finger, vec![pressed(100.0, 100.0, 0.0, 0.0)]);
+        assert!(painting(&s));
+        assert_eq!(stroke_pressures(&s), vec![0.25]);
+        let mut forecast = s.pen_predicted(vec![pressed(120.0, 100.0, 0.75, 10.0)]);
+        assert_eq!(forecast[0].pressure, 0.75, "touch capability is not the finger's slider");
+        // The ordinary open-stroke pressure owner retains the last effective finger pressure
+        // on predictions, independently of the actual stylus capability and brush opacity.
+        s.shared.lock().press_predicted(&mut forecast);
+        assert_eq!(forecast[0].pressure, 0.25);
+        s.stroke_predict(vec![pressed(120.0, 100.0, 0.75, 10.0)]);
+        assert_eq!(stroke_pressures(&s), vec![0.25]);
+        s.touch_move(1, vec![pressed(140.0, 100.0, 0.0, 20.0)]);
+        assert_eq!(stroke_pressures(&s), vec![0.25, 0.25]);
+        let t = s.touches();
+        assert!(!t.pen_pressure && t.pen_no_pressure && t.pen_pointer.is_none());
+        drop(t);
+        assert_eq!(s.brush_pressure(), 0.25);
+        assert_eq!(s.shared.lock().shown_sliders().opacity, 0.625);
+        assert!(s.touch_up(1, vec![pressed(150.0, 100.0, 0.0, 30.0)]).contains(&TouchCommand::StrokeEnded));
     }
 
     #[test]

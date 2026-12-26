@@ -5609,6 +5609,131 @@ map_Kd blue.png
     }
 
     #[test]
+    fn device_rotation_does_not_steer_the_model_or_edit_a_picture_at_its_window_corner() {
+        use menrva_engine::geom::Vec2;
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 128).unwrap();
+        assert!(shown(&s), "native device rotation regression requires actual model GPU");
+        // Native rectangular viewport and real renderer: the picture is carried
+        // through the same scene-frame path as an attached phone or tablet.
+        let frame_now = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            let size = st.window_size;
+            st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, size, None);
+            assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+        };
+        let content = |s: &CanvasSession| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render(gpu, &mut st.doc, None);
+            let ids = st.doc.pixel_layer_ids().collect::<Vec<_>>();
+            let raw = ids.iter().map(|id| canvas.read_layer(gpu, *id).unwrap()).collect::<Vec<_>>();
+            (ids, raw, canvas.read_composite(gpu).unwrap())
+        };
+        let owner = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            (sc.orbit().unwrap(), sc.placing.as_ref().map(|p| p.place),
+                st.screen_follow, st.revision, st.doc.current(), st.canvas.as_ref().unwrap().steps_made())
+        };
+        let history = |s: &CanvasSession| {
+            let info = s.info();
+            (info.can_undo, info.can_redo)
+        };
+        s.resize_window(200, 320);
+        frame_now(&s);
+        let initial = content(&s);
+        let initial_owner = owner(&s);
+        let initial_history = history(&s);
+        // The Swift bridge (iPad and Mini) tells a real quarter turn, then
+        // resizes. Android also tells translations when its window origin moves.
+        s.follow_turn(0, 1, 200, 320);
+        s.resize_window(320, 200);
+        s.follow_screen_turn(12., -7., 0.);
+        frame_now(&s);
+        assert_eq!(owner(&s), initial_owner, "viewport events must not pan the 3D camera");
+        assert_eq!(content(&s), initial);
+        assert_eq!(history(&s), initial_history);
+        assert_eq!(s.shown_turns(), 0);
+
+        // Positive control: a genuine finger gesture still steers the model.
+        s.view_gesture(130., 90., 7., 3., 1.05, 0.);
+        frame_now(&s);
+        let steered = owner(&s);
+        assert_ne!(steered.0, initial_owner.0);
+        assert_eq!(steered.5, initial_owner.5);
+        assert_eq!(content(&s), initial);
+
+        // Positive actual picture projection, deliberately asymmetric. Its
+        // real placement covers the top-left corner (the old synthetic pivot).
+        let rgba = (0..16*16).flat_map(|i| {
+            if i / 16 >= 8 { [0u8, 0, 255, 255] }
+            else if i % 16 < 8 { [255u8, 0, 0, 255] }
+            else { [0u8, 255, 0, 255] }
+        }).collect();
+        assert!(s.model_picture_begin(crate::layers::ThumbnailImage { width: 16, height: 16, rgba }, true));
+        s.model_picture_move(-85., -25., 1.5, 0.);
+        frame_now(&s);
+        assert_eq!(s.shared.lock().scene_picture_under((0., 0.)), Some(true));
+        let projected = content(&s);
+        assert_ne!(projected.2, initial.2, "actual carried picture must mark the model");
+        let placement = owner(&s);
+        let pending_history = history(&s);
+
+        // Now both native viewport routes occur while the old synthetic
+        // gesture would hit the placement instead of the camera.
+        s.follow_turn(1, 0, 320, 200);
+        s.resize_window(200, 320);
+        s.follow_screen_turn(-11., 7., 0.);
+        frame_now(&s);
+        assert_eq!(owner(&s), placement, "device turn/corner offset cannot change a pending picture's geometry or history");
+        assert_eq!(content(&s), projected, "all projected bytes stay as actually staged");
+        assert_eq!(history(&s), pending_history);
+
+        // A real touch over the placed picture still changes it and the
+        // projected pixels; that change is only kept by explicitly ending it.
+        s.view_gesture(75., 75., 12., -6., 1., 0.25);
+        frame_now(&s);
+        let moved_owner = owner(&s);
+        assert_eq!(moved_owner.0, placement.0);
+        assert_ne!(moved_owner.1, placement.1);
+        let moved = content(&s);
+        assert_ne!(moved.2, projected.2);
+        s.model_picture_end(true);
+        frame_now(&s);
+        assert!(s.model_picture_box().is_none());
+        let committed = content(&s);
+        assert_ne!(committed.2, initial.2, "explicit keep must publish actual model paint");
+        s.undo();
+        frame_now(&s);
+        assert_eq!(content(&s).2, initial.2);
+        s.redo();
+        frame_now(&s);
+        assert_eq!(content(&s), committed);
+
+        // A model's explicitly flat texture is still a 2D view. Its physical
+        // device turn changes the affine view, not the retained model or paint.
+        s.set_model_flat(true);
+        let (before, follow) = {
+            let st = s.shared.lock();
+            (st.view.unwrap(), st.screen_follow)
+        };
+        let point = before.to_screen().apply(Vec2::new(23., 41.));
+        s.follow_turn(0, 1, 200, 320);
+        let (after, got) = {
+            let st = s.shared.lock();
+            (st.view.unwrap(), st.screen_follow)
+        };
+        let next = after.to_screen().apply(Vec2::new(23., 41.));
+        assert!(next.distance(Vec2::new(point.y, 200.-point.x)) < 1e-3);
+        assert!((got-(follow-std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU)).abs() < 1e-5);
+        assert_eq!(owner(&s).0, moved_owner.0);
+        assert_eq!(content(&s), committed);
+        assert_eq!(s.shown_turns(), 0);
+        eprintln!("NATIVE DEVICE VIEW OWNERS EXECUTED: actual camera, corner-hit projection, screen turn, corner relocation, explicit commit/undo/redo and flat texture view");
+    }
+
+    #[test]
     fn a_model_exports_as_obj_with_its_textures() {
         let two = CUBE
             .replacen(

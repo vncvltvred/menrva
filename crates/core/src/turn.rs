@@ -142,6 +142,40 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_corner_relocation_and_turn_move_only_the_flat_view() {
+        use menrva_engine::geom::Vec2;
+        let s = CanvasSession::new(80, 40);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 400);
+            st.place_view();
+        }
+        let point = Vec2::new(25., 15.);
+        let view = |s: &CanvasSession| s.shared.lock().view.unwrap();
+        let map = |s: &CanvasSession| view(s).to_screen().apply(point);
+        let before = map(&s);
+        let kept = s.shown_turns();
+        // Android window-corner movement has no user turn attached.
+        s.follow_screen_turn(14., -6., 0.);
+        let moved = map(&s);
+        assert!(moved.distance(before + Vec2::new(14., -6.)) < 1e-4);
+        assert_eq!(s.shown_turns(), kept);
+        // No mismatched orientation memory when an invalid affine is refused.
+        let snapshot = (view(&s), s.shared.lock().screen_follow);
+        s.follow_screen_turn(f32::NAN, 0., std::f32::consts::FRAC_PI_2);
+        s.follow_screen_turn(0., f32::INFINITY, std::f32::consts::FRAC_PI_2);
+        s.follow_screen_turn(0., 0., f32::NAN);
+        assert_eq!((view(&s), s.shared.lock().screen_follow), snapshot);
+        // Shared iPad/Mini quarter-turn route: follow the glass, then keep the
+        // gallery's original turn. This is a real canvas-to-window point map.
+        s.follow_turn(0, 1, 200, 400);
+        assert!(map(&s).distance(Vec2::new(moved.y, 200.-moved.x)) < 1e-3);
+        assert_eq!(s.shown_turns(), kept);
+        s.view_gesture(100., 100., 0., 0., 1., std::f32::consts::FRAC_PI_2);
+        assert_eq!(s.shown_turns(), (kept+1)%4);
+    }
+
+    #[test]
     fn staying_put_moves_nothing() {
         let (x, y, angle) = turn_of_view(1, 1, 2000.0, 1000.0);
         assert!(near((x, y), (0.0, 0.0)));

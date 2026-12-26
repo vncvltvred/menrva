@@ -5629,17 +5629,33 @@ impl CanvasSession {
         u32::from(self.shared.lock().shown_turns())
     }
 
-    /// The window turned with the device: the view turns by `rotation` (radians) about the
-    /// window's top-left corner and moves by `pan`, so the canvas stays where it was on the glass.
-    /// As [`CanvasSession::view_gesture`], but not counted as a turn of the canvas.
+    /// The window turned with the device (or its origin moved): the flat view turns by
+    /// `rotation` (radians) about the window's top-left corner and moves by `pan`, so the canvas
+    /// stays where it was on the glass. This is not a finger gesture or a turn of the artwork.
     pub fn follow_screen_turn(&self, pan_x: f32, pan_y: f32, rotation: f32) {
-        {
-            let mut st = self.shared.lock();
-            if rotation.is_finite() && st.view.is_some() && !st.scene_shown() {
-                st.screen_follow = (st.screen_follow + rotation).rem_euclid(std::f32::consts::TAU);
-            }
+        let mut st = self.shared.lock();
+        // The 3D camera follows the viewport size, not the device's affine
+        // map of the old window. In particular (0, 0) is not a touch on a
+        // picture being placed. Never dispatch this event through view_gesture.
+        if st.scene_shown() {
+            return;
         }
-        self.view_gesture(0.0, 0.0, pan_x, pan_y, 1.0, rotation);
+        let pan = Vec2::new(pan_x, pan_y);
+        if !pan.is_finite() || !rotation.is_finite() {
+            return;
+        }
+        let Some(before) = st.view else { return };
+        let mut after = before;
+        after.gesture(Vec2::ZERO, pan, 1.0, rotation);
+        if after == before {
+            return;
+        }
+        // Bookkeeping and the exact flat-view change share the same lock.
+        // This also preserves flat texture editing on an open model.
+        st.view_motion = None;
+        st.view = Some(after);
+        st.screen_follow = (st.screen_follow + rotation).rem_euclid(std::f32::consts::TAU);
+        self.shared.frame(&mut st);
     }
 
     /// The tool chosen; the one it replaces is kept as the last used (a pen's "switch to the
