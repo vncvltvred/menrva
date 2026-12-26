@@ -50,6 +50,20 @@ model controls; nothing advances on render, sleep, reopening or wall-clock
 elapsed time. The studio compares depth curves and numerical inventories, and
 can prepare a model sample's absolute fixed-fraction target.
 
+The next-advance conditions begin with the original linked exposed-surface
+factor. **Independent boundary exchange** optionally separates oxygen
+entry/exit, one-way volatile loss, and the reversible humidity-conditioning
+proxy. Each factor lies in 0–1. Activating the independent controls copies
+the existing linked factor; returning to linked mode uses the oxygen factor
+for all three. No sample changes until explicit advance. Closing oxygen
+exchange does not erase dissolved oxygen or stop reactions already underway.
+Closing volatile loss does not replenish tracer or stop its internal
+redistribution; the virtual exterior tracer reservoir remains zero. Closing
+conditioning exchange freezes only the reversible conditioning variable.
+These are distinct boundary assumptions, not a physical ventilation, vapor
+pressure, real covering/varnish permeance, or environmental drying model.
+Humidity still is not modeled as calibrated oxidation or hydrolysis.
+
 These are original illustrative parameters, not measured oil kinetics,
 chemical identification, a laboratory drying schedule, conservation advice or
 a physical viscosity calibration. A uniform sample does not identify the

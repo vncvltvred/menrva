@@ -112,28 +112,73 @@ impl Setup {
     }
 }
 
+/// Shared next-advance draft for both the independent sample study and real
+/// retained material. No edit here advances time or changes a saved cohort.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoundaryExchangeDraft {
+    exposure:f64,
+    independent:bool,
+    volatile:f64,
+    conditioning:f64,
+    #[cfg(test)] independence_rect:Option<Rect>,
+}
+impl Default for BoundaryExchangeDraft {
+    fn default()->Self {
+        let e=Environment::default();
+        Self {exposure:e.exposure(),independent:false,volatile:e.volatile_exchange(),
+            conditioning:e.conditioning_exchange(),#[cfg(test)] independence_rect:None}
+    }
+}
+impl BoundaryExchangeDraft {
+    pub(crate) fn environment(self,temperature:f64,rh:f64,oxygen:f64)->Result<Environment,Error>{
+        if self.independent {
+            Environment::new_independent(temperature,rh,oxygen,self.exposure,self.volatile,self.conditioning)
+        } else {
+            Environment::new(temperature,rh,oxygen,self.exposure)
+        }
+    }
+    pub(crate) fn show(&mut self,ui:&mut Ui,mut control:impl FnMut(&mut Ui,&str,&mut f64)){
+        let label=if self.independent{tr("Oxygen exchange factor (0–1)")}else{tr("Exposed surface factor (0–1)")};
+        control(ui,label,&mut self.exposure);
+        let response=ui.checkbox(&mut self.independent,tr("Independent boundary exchange"));
+        #[cfg(test)] {self.independence_rect=Some(response.rect);}
+        // Opening independent control starts from the exact linked values;
+        // returning to linked mode uses the common/oxygen factor.
+        if response.changed()&&self.independent{
+            self.volatile=self.exposure;
+            self.conditioning=self.exposure;
+        }
+        if self.independent{
+            control(ui,tr("Volatile loss factor (0–1)"),&mut self.volatile);
+            control(ui,tr("Humidity conditioning factor (0–1)"),&mut self.conditioning);
+            ui.small(tr("Virtual boundary hypotheses only. Zero closes external exchange for that process, not trapped oxygen or internal reactions. No real airflow or barrier prediction."));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Climate {
     temperature_c:f64,
     rh:f64,
     oxygen:f64,
-    exposure:f64,
+    boundary:BoundaryExchangeDraft,
 }
 impl Default for Climate{
     fn default()->Self{
         let e=Environment::default();
-        Self{temperature_c:e.temperature_c(),rh:e.relative_humidity(),oxygen:e.oxygen_activity(),exposure:e.exposure()}
+        Self{temperature_c:e.temperature_c(),rh:e.relative_humidity(),oxygen:e.oxygen_activity(),
+            boundary:BoundaryExchangeDraft::default()}
     }
 }
 impl Climate{
     fn environment(self)->Result<Environment,Error>{
-        Environment::new(self.temperature_c,self.rh,self.oxygen,self.exposure)
+        self.boundary.environment(self.temperature_c,self.rh,self.oxygen)
     }
     fn show(&mut self,ui:&mut Ui){
         number(ui,tr("Temperature hypothesis (°C)"),&mut self.temperature_c,MIN_TEMPERATURE_C..=MAX_TEMPERATURE_C,0.25);
         number(ui,tr("Relative humidity (0–1)"),&mut self.rh,0.0..=1.0,0.01);
         number(ui,tr("Ambient oxygen activity (0–1)"),&mut self.oxygen,0.0..=1.0,0.01);
-        number(ui,tr("Exposed surface factor (0–1)"),&mut self.exposure,0.0..=1.0,0.01);
+        self.boundary.show(ui,|ui,label,value|number(ui,label,value,0.0..=1.0,0.01));
     }
 }
 fn number(ui:&mut Ui,label:&str,value:&mut f64,range:std::ops::RangeInclusive<f64>,speed:f64){
@@ -509,6 +554,56 @@ mod tests{
         assert_eq!(a.film.unwrap().ticks(),0);
         assert_eq!(b.film.unwrap().encode(),expected_b.encode());
         assert!(panel.prepared.is_none(),"reset invalidates only that sample's prepared proposal");
+    }
+
+    #[test]
+    fn native_independent_boundary_widget_starts_linked_and_edits_only_future_environment(){
+        let ctx=Context::default();
+        let mut draft=BoundaryExchangeDraft{exposure:0.375,..BoundaryExchangeDraft::default()};
+        let mut time=0.0;
+        let mut frame=|d:&mut BoundaryExchangeDraft,events:Vec<Event>|{
+            time+=1./60.;
+            ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(800.,600.))),
+                time:Some(time),events,..Default::default()},|ui|{
+                d.show(ui,|ui,label,value|number(ui,label,value,0.0..=1.0,0.01));
+            })
+        };
+        let click=|at,pressed|vec![Event::PointerMoved(at),Event::PointerButton{
+            pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}];
+        for _ in 0..3{let _=frame(&mut draft,Vec::new());}
+        let linked=draft.environment(20.,0.75,1.).unwrap();
+        let at=draft.independence_rect.unwrap().center();
+        let _=frame(&mut draft,click(at,true));let _=frame(&mut draft,click(at,false));
+        assert!(draft.independent);
+        assert_eq!(draft.environment(20.,0.75,1.).unwrap(),linked);
+        draft.exposure=0.;draft.volatile=1.;draft.conditioning=0.;
+        let _=frame(&mut draft,Vec::new());
+        let opened=draft.environment(20.,0.75,1.).unwrap();
+        assert_eq!((opened.oxygen_exchange(),opened.volatile_exchange(),opened.conditioning_exchange()),(0.,1.,0.));
+        let mut panel=CuringPanel::default();
+        let before=panel.samples[0].film.unwrap();
+        panel.samples[0].setup.formulation.medium=Medium::VolatileBearing;
+        assert!(panel.samples[0].reset());
+        let fresh=panel.samples[0].film.unwrap();
+        assert_ne!(before,fresh);
+        panel.samples[0].climate.rh=0.75;
+        panel.samples[0].climate.boundary=draft;
+        let second=panel.samples[1].film;
+        let cg=panel.samples[0].climate.environment().unwrap();
+        assert_eq!(cg,opened);
+        assert_eq!(panel.samples[0].film,Some(fresh));
+        panel.target=Target::A;panel.advance(8*72);
+        let f=panel.samples[0].film.unwrap();
+        assert!(f.inventory().volatile_emitted>0.0);
+        assert_eq!(f.summary().average_network,0.0);
+        assert_eq!(f.summary().conditioning,0.5);
+        assert_eq!(panel.samples[1].film,second);
+
+        let at=draft.independence_rect.unwrap().center();
+        let _=frame(&mut draft,click(at,true));let _=frame(&mut draft,click(at,false));
+        assert!(!draft.independent);
+        let closed=draft.environment(20.,0.75,1.).unwrap();
+        assert_eq!((closed.oxygen_exchange(),closed.volatile_exchange(),closed.conditioning_exchange()),(0.,0.,0.));
     }
 
     #[test]

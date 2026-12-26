@@ -58,6 +58,18 @@ oxygen and exposure, then **Advance retained material time**. Ticks are fixed
 model subdivisions; the display uses model hours (eight ticks per hour).
 There is no wall-clock progression.
 
+The original exposed-surface factor links oxygen exchange, one-way volatile
+loss and reversible humidity conditioning. Optionally enable **Independent
+boundary exchange** to set separate 0–1 factors for those three external
+processes. This is the same explicit climate draft as Oil Curing Studio;
+opening it never changes the retained age book. A zero oxygen factor does
+not stop dissolved oxygen or already formed intermediates from reacting.
+Closing the vapor exchange does not add volatile material; closing
+conditioning exchange does not stop chemistry. Changing a boundary draft
+does not rewrite previous age, birth time, pigment or paint ownership.
+The original linked behavior and chemistry snapshots are unchanged; these
+remain hypothetical factors rather than real barrier or airflow measurements.
+
 The cohort clock and film parameters survive subsequent paint contacts. Actual
 mobile-to-fixed material transfer follows the modeled network fraction, with
 exact channel conservation; volatile loss can advance chemistry and affect

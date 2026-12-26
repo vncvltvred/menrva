@@ -3,19 +3,19 @@
 use std::sync::Arc;
 use egui::{ComboBox,Ui};
 use menrva_core::{CanvasSession,tr,wet_material::{CureSettings,WetBristle,WetPigment,WetSettings},
-    oil_curing::{self as chemistry,Environment,Medium,OilFamily},spectral_palette::Palette};
-use crate::oil_curing_panel::SettingProposal;
+    oil_curing::{self as chemistry,Medium,OilFamily},spectral_palette::Palette};
+use crate::oil_curing_panel::{BoundaryExchangeDraft,SettingProposal};
 
 pub(crate) struct WetMaterialPanel {
     draft:WetSettings, notice:Option<(String,bool)>,
     bound:bool, chronological:bool, cure:CureSettings, initialized:bool,
-    temperature:f64, humidity:f64, oxygen:f64, exposure:f64, ticks:u32,
+    temperature:f64, humidity:f64, oxygen:f64, boundary:BoundaryExchangeDraft, ticks:u32,
     study_id:u16,
 }
 impl Default for WetMaterialPanel {
     fn default()->Self{Self{draft:WetSettings::default(),notice:None,bound:false,
         chronological:false,cure:CureSettings::default(),initialized:false,temperature:20.,humidity:0.5,oxygen:1.,
-        exposure:1.,ticks:8,study_id:1}}
+        boundary:BoundaryExchangeDraft::default(),ticks:8,study_id:1}}
 }
 impl WetMaterialPanel {
     fn oil_study(&mut self,ui:&mut Ui){
@@ -215,14 +215,19 @@ impl WetMaterialPanel {
                 ui.add(egui::Slider::new(&mut self.temperature,chemistry::MIN_TEMPERATURE_C..=chemistry::MAX_TEMPERATURE_C).text(tr("Hypothetical temperature °C")));
                 ui.add(egui::Slider::new(&mut self.humidity,0.0..=1.0).text(tr("Relative humidity")));
                 ui.add(egui::Slider::new(&mut self.oxygen,0.0..=1.0).text(tr("Boundary oxygen activity")));
-                ui.add(egui::Slider::new(&mut self.exposure,0.0..=1.0).text(tr("Exposure")));
+                self.boundary.show(ui,|ui,label,value|{
+                    ui.add(egui::Slider::new(value,0.0..=1.0).text(label));
+                });
                 let limit=info.max_advance_ticks;
                 self.ticks=self.ticks.clamp(1,limit.max(1));
                 ui.add_enabled(limit>0,egui::Slider::new(&mut self.ticks,1..=limit.max(1)).logarithmic(true).text(tr("Model ticks")));
                 if ui.add_enabled(limit>0,egui::Button::new(tr("Advance retained material time"))).clicked(){
-                    if let Ok(env)=Environment::new(self.temperature,self.humidity,self.oxygen,self.exposure){
-                        let _=session.advance_bound_wet_material(env,self.ticks);
-                        self.notice=session.take_wet_material_notice();
+                    match self.boundary.environment(self.temperature,self.humidity,self.oxygen){
+                        Ok(env)=>{
+                            let _=session.advance_bound_wet_material(env,self.ticks);
+                            self.notice=session.take_wet_material_notice();
+                        }
+                        Err(e)=>{self.notice=Some((e.to_string(),true));}
                     }
                 }
                 if let Some(r)=session.wet_cohort_receipt(){

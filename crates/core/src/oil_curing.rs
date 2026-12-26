@@ -176,8 +176,12 @@ fn near(a: f64, b: f64) -> bool {
 
 /// Explicit bounded environmental hypotheses, never sensed from the PC.
 /// oxygen_activity 0..1 is a normalized dissolved-oxygen boundary activity,
-/// not the atmosphere's literal oxygen percentage. exposure 0..1 is one
-/// modeled surface-contact factor; no bottom or edge leakage is modeled.
+/// not the atmosphere's literal oxygen percentage. The original `new`
+/// constructor links all three modeled surface exchange factors (0..1).
+/// `new_independent` permits separate virtual oxygen, volatile-loss and
+/// reversible-conditioning exchange factors. These are hypotheses, not
+/// measurements of airflow, vapor concentration, or a real barrier's
+/// species-specific permeance; no bottom or edge leakage is modeled.
 /// RH is a fraction, affects only a separate reversible conditioning proxy
 /// here, not the irreversible oxidation rate. Temperatures affect modeled
 /// rates through simple bounded illustrative factors, not an Arrhenius fit.
@@ -187,30 +191,51 @@ pub struct Environment {
     relative_humidity: f64,
     oxygen_activity: f64,
     exposure: f64,
+    volatile_exchange: f64,
+    conditioning_exchange: f64,
 }
 impl Environment {
+    /// Original linked exchange: identical operations and coefficients.
     pub fn new(temperature_c: f64, relative_humidity: f64, oxygen_activity: f64, exposure: f64) -> Result<Self, Error> {
+        Self::new_independent(temperature_c,relative_humidity,oxygen_activity,exposure,exposure,exposure)
+    }
+
+    /// Explicit independently authored boundary hypotheses for an advance.
+    /// Zero closes only that *external* exchange, not the already dissolved
+    /// oxygen, internal diffusion, precursor conversion, or the model clock.
+    /// Volatile loss stays one-way to the original zero-tracer reservoir.
+    pub fn new_independent(temperature_c: f64, relative_humidity: f64, oxygen_activity: f64,
+        oxygen_exchange: f64, volatile_exchange: f64, conditioning_exchange: f64) -> Result<Self, Error>
+    {
         if !finite_between(temperature_c, MIN_TEMPERATURE_C, MAX_TEMPERATURE_C)
-            || !unit(relative_humidity) || !unit(oxygen_activity) || !unit(exposure) {
+            || !unit(relative_humidity) || !unit(oxygen_activity) || !unit(oxygen_exchange)
+            || !unit(volatile_exchange) || !unit(conditioning_exchange) {
             return Err(Error::Input);
         }
         Ok(Self {
             temperature_c,
             relative_humidity: zero(relative_humidity),
             oxygen_activity: zero(oxygen_activity),
-            exposure: zero(exposure),
+            exposure: zero(oxygen_exchange),
+            volatile_exchange: zero(volatile_exchange),
+            conditioning_exchange: zero(conditioning_exchange),
         })
     }
     pub fn temperature_c(self) -> f64 { self.temperature_c }
     pub fn relative_humidity(self) -> f64 { self.relative_humidity }
     pub fn oxygen_activity(self) -> f64 { self.oxygen_activity }
+    /// The original exposure accessor; the oxygen boundary factor in either mode.
     pub fn exposure(self) -> f64 { self.exposure }
+    pub fn oxygen_exchange(self) -> f64 { self.exposure }
+    pub fn volatile_exchange(self) -> f64 { self.volatile_exchange }
+    pub fn conditioning_exchange(self) -> f64 { self.conditioning_exchange }
     fn reaction_factor(self) -> f64 { 1.0 + 0.035 * (self.temperature_c - 20.0) }
     fn diffusion_factor(self) -> f64 { 1.0 + 0.010 * (self.temperature_c - 20.0) }
 }
 impl Default for Environment {
     fn default() -> Self {
-        Self { temperature_c: 20.0, relative_humidity: 0.5, oxygen_activity: 1.0, exposure: 1.0 }
+        Self { temperature_c: 20.0, relative_humidity: 0.5, oxygen_activity: 1.0, exposure: 1.0,
+            volatile_exchange: 1.0, conditioning_exchange: 1.0 }
     }
 }
 
@@ -454,7 +479,7 @@ impl Film {
         );
         let (volatile, volatile_boundary) = diffuse(
             old.map(|c| c.volatile), volatile_diffusion, h,
-            0.06 * env.exposure * tr, 0.0, medium.volatile_start,
+            0.06 * env.volatile_exchange * tr, 0.0, medium.volatile_start,
         );
         let oxygen_boundary = oxygen_boundary * h;
         if oxygen_boundary >= 0.0 { self.oxygen_in += oxygen_boundary; }
@@ -481,7 +506,7 @@ impl Film {
             self.oxygen_consumed += activated * OXYGEN_PER_ACTIVATED_SITE * h;
         }
         // A reversible bounded environmental-conditioning hypothesis only.
-        self.conditioning += DT * 0.05 * env.exposure * (env.relative_humidity - self.conditioning);
+        self.conditioning += DT * 0.05 * env.conditioning_exchange * (env.relative_humidity - self.conditioning);
         self.ticks += 1;
     }
 
@@ -769,6 +794,89 @@ mod tests {
         assert!(open.summary().surface.workability<initially.surface.workability);
         assert_eq!(open.summary().surface.binder_mobility,1.0);
         conserved(&open);conserved(&covered);
+    }
+
+    #[test]
+    fn independently_bounded_exchange_keeps_linked_default_and_validates_every_factor() {
+        assert_eq!(Environment::default(),Environment::new(20.,0.5,1.,1.).unwrap());
+        for factor in [0.0,-0.0,0.375,1.0] {
+            let linked=env(27.0,0.8,0.75,factor);
+            let independent=Environment::new_independent(27.0,0.8,0.75,factor,factor,factor).unwrap();
+            assert_eq!(linked,independent);
+            assert_eq!(independent.exposure(),independent.oxygen_exchange());
+            assert_eq!(independent.volatile_exchange(),factor);
+            assert_eq!(independent.conditioning_exchange(),factor);
+            let mut a=fresh(0.5,OilFamily::WalnutLike,Medium::VolatileBearing,0.12);
+            let mut b=a;
+            a.advance(linked,257).unwrap();
+            b.advance(independent,257).unwrap();
+            assert_eq!(a.encode(),b.encode());
+        }
+        for bad in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY,-0.001,1.001] {
+            for [o,v,h] in [[bad,0.,1.],[0.,bad,1.],[0.,1.,bad]] {
+                assert_eq!(Environment::new_independent(20.,0.5,1.,o,v,h),Err(Error::Input));
+            }
+        }
+    }
+
+    #[test]
+    fn independent_boundary_exchange_isolates_external_processes_without_stopping_internal_reaction() {
+        let start=fresh(0.5,OilFamily::LinseedLike,Medium::VolatileBearing,0.0);
+        let mut evaporation=start;let mut oxidation=start;let mut conditioning=start;let mut covered=start;
+        let climate=|o,v,h|Environment::new_independent(20.,0.95,1.,o,v,h).unwrap();
+        let r=evaporation.advance(climate(0.,1.,0.),576).unwrap();
+        assert!(r.volatile_emitted>0.0);
+        assert_eq!((r.oxygen_supplied,r.oxygen_released,r.oxygen_consumed,r.network_gain),(0.,0.,0.,0.));
+        assert_eq!(evaporation.summary().conditioning,0.5);
+        assert!(evaporation.summary().surface.workability<start.summary().surface.workability);
+        let r=oxidation.advance(climate(1.,0.,0.),576).unwrap();
+        assert!(r.oxygen_supplied>0.0&&r.oxygen_consumed>0.0&&r.network_gain>0.0);
+        assert_eq!(r.volatile_emitted,0.0);
+        assert_eq!(oxidation.inventory().volatile_remaining,start.inventory().volatile_remaining);
+        assert_eq!(oxidation.summary().conditioning,0.5);
+        let r=conditioning.advance(climate(0.,0.,1.),576).unwrap();
+        assert_eq!((r.oxygen_supplied,r.oxygen_released,r.oxygen_consumed,r.volatile_emitted,r.network_gain),(0.,0.,0.,0.,0.));
+        assert_eq!(conditioning.cells(),start.cells());
+        assert!(conditioning.summary().conditioning>0.9);
+        conditioning.advance(Environment::new_independent(20.,0.05,1.,0.,0.,1.).unwrap(),576).unwrap();
+        assert_eq!(conditioning.cells(),start.cells());
+        assert!(conditioning.summary().conditioning<0.1);
+        covered.advance(climate(0.,0.,0.),576).unwrap();
+        assert_eq!(covered.cells(),start.cells());
+        assert_eq!(covered.inventory(),start.inventory());
+        assert_eq!(covered.summary().conditioning,0.5);
+        assert_eq!(covered.ticks(),576);
+        let before=covered;
+        covered.advance(climate(1.,1.,1.),0).unwrap();
+        assert_eq!(before.encode(),covered.encode());
+
+        let mut trapped=fresh(0.5,OilFamily::LinseedLike,Medium::VolatileBearing,0.12);
+        let r=trapped.advance(climate(0.,0.,0.),576).unwrap();
+        assert_eq!((r.oxygen_supplied,r.oxygen_released,r.volatile_emitted),(0.,0.,0.));
+        assert!(r.oxygen_consumed>0.0&&r.network_gain>0.0);
+        assert!(r.oxygen_consumed<=trapped.inventory().initial_oxygen+1e-10);
+        for f in [&evaporation,&oxidation,&conditioning,&covered,&trapped] { conserved(f); }
+    }
+
+    #[test]
+    fn independent_exchange_schedule_partition_and_roundtrip_are_exact_without_new_wire() {
+        let mut whole=fresh(1.5,OilFamily::PoppyLike,Medium::VolatileBearing,0.1);
+        let mut split=whole;
+        for climate in [
+            Environment::new_independent(31.,0.2,0.8,0.2,0.9,0.0).unwrap(),
+            Environment::new_independent(12.,0.9,0.5,0.0,0.0,1.0).unwrap(),
+            Environment::new_independent(22.,0.5,0.1,1.0,0.2,0.4).unwrap(),
+        ] {
+            whole.advance(climate,511).unwrap();
+            split.advance(climate,173).unwrap();
+            let wire=split.encode();
+            assert_eq!(wire.len(),WIRE_LEN);
+            assert_eq!(&wire[..8],MAGIC);
+            split=Film::decode(&wire).unwrap();
+            split.advance(climate,338).unwrap();
+            assert_eq!(whole.encode(),split.encode());
+            conserved(&whole);
+        }
     }
 
     #[test]

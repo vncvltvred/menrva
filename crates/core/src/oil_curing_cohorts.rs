@@ -937,6 +937,51 @@ mod tests {
     }
 
     #[test]
+    fn independent_exchange_keeps_exact_ages_and_stock_across_two_deposit_dates() {
+        let mut l=layer(3,2);
+        let formulation=Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing};
+        let mut supply=l.fresh_supply(stock([2000,0,0,0,2000]),formulation,0.5,0.,0.5).unwrap();
+        let old=l.deposit(l.owner(),&mut supply,0,true,4000).unwrap().cohort;
+        let early=Environment::new_independent(20.,0.95,1.,0.,1.,0.).unwrap();
+        l.advance(l.owner(),early,384).unwrap();
+        assert_eq!(l.cohort(old).unwrap().network_q16(),0);
+        assert!(l.cohort(old).unwrap().chemistry().inventory().volatile_emitted>0.);
+        let mut supply=l.fresh_supply(stock([0,3000,0,0,5000]),formulation,0.5,0.,0.5).unwrap();
+        let young=l.deposit(l.owner(),&mut supply,0,true,8000).unwrap().cohort;
+        assert_ne!(old,young);
+        assert_eq!(l.cohort(young).unwrap().born(),384);
+        assert_eq!(l.cohort(young).unwrap().chemistry().ticks(),0);
+        let raw=full_small(&l);let s=l.custody();
+        let before=l.encode();let owner=l.owner();
+        let humid=Environment::new_independent(20.,0.95,1.,0.,0.,1.).unwrap();
+        assert_eq!(l.advance(owner,humid,0).unwrap().dirty,None);
+        assert_eq!(l.encode(),before);
+        let a=l.advance(owner,humid,96).unwrap();
+        assert_eq!(a.fixed_gain,[0;CHANNELS]);assert_eq!(a.dirty,None);
+        assert_eq!(l.custody(),s);assert_eq!(full_small(&l),raw);
+        for (id,ticks,birth) in [(old,480,0),(young,96,384)] {
+            let c=l.cohort(id).unwrap();
+            assert_eq!(c.chemistry().ticks(),ticks);assert_eq!(c.born(),birth);
+            assert!(c.chemistry().summary().conditioning>0.5);
+            assert_eq!(c.network_q16(),0);
+        }
+        let old_emitted=l.cohort(old).unwrap().chemistry().inventory().volatile_emitted;
+        let mut split=l.clone();
+        let cure=Environment::new_independent(20.,0.05,1.,1.,0.,0.).unwrap();
+        let gain=l.advance(l.owner(),cure,576).unwrap();
+        split.advance(split.owner(),cure,213).unwrap();
+        split=Layer::decode_checked(split.owner(),&split.encode(),&full_small(&split)).unwrap();
+        split.advance(split.owner(),cure,363).unwrap();
+        assert!(gain.fixed_gain[BINDER]>0);
+        assert_eq!(l.custody().total(),s.total());
+        assert_eq!(l.cohorts(),split.cohorts());assert_eq!(l.fragments(),split.fragments());
+        assert_eq!(full_small(&l),full_small(&split));
+        assert_eq!(l.cohort(old).unwrap().chemistry().inventory().volatile_emitted,old_emitted);
+        assert_eq!(l.cohort(young).unwrap().chemistry().inventory().volatile_emitted,0.);
+        for id in [old,young] { verify_cohort(&l,id); }
+    }
+
+    #[test]
     fn volatile_loss_alone_keeps_actual_stock_mobile_but_retains_time_revision() {
         let mut l=layer(1,1);
         let formulation=Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing};

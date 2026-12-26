@@ -1709,6 +1709,105 @@ fn actual_wet_yield_threshold_affects_native_flow_not_custody_replay_or_history(
 
 #[test]
 #[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+fn actual_bound_aged_material_independent_exchange_time_reopen_and_exact_custody(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings},
+        oil_curing::{Environment,Formulation,OilFamily,Medium},oil_curing_cohorts::Layer as Book,
+        oil_transport_planes as planes};
+    let gpu=gpu().expect("actual independently advanced material needs native GPU");
+    let [palette,_]=crate::oil_render::spectral_fixture_pair();
+    let dir=folder("bound-age-independent-exchange");
+    let extent=planes::Extent::new(96,96).unwrap();
+    let s=new_canvas(&gpu,96,96);
+    let layer=menrva_engine::document::LayerId(current(&s));
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let snapshot=|session:&CanvasSession|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let (canvas,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        canvas.render(g,&mut st.doc,None);
+        let visible=canvas.read_layer(g,st.doc.current()).unwrap();
+        let store=canvas.store(st.doc.current()).expect("actual chronological material");
+        let binding=store.material.as_ref().unwrap().clone();
+        let raw=store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
+        let owner=planes::Owner::new(st.doc.current().0,binding.revision(),extent,planes::PALETTE_LAYOUT).unwrap();
+        let book=Book::decode_checked(owner,binding.cohorts().unwrap().bytes().unwrap(),&raw).unwrap();
+        (visible,raw,binding,book)
+    };
+    let base=WetSettings{drag:0,leveling:0,pickup:0,..WetSettings::default()};
+    let cure=CureSettings{formulation:Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing},
+        depth:0.5,initial_oxygen:0.,conditioning:0.5};
+    assert!(s.set_bound_wet_material_settings(base,Some(palette.clone()),Some(cure)));
+    let sample=|i:u32|PenSample{x:25.+34.*i as f32/12.,y:40.,pressure:0.85,tilt:0.45,
+        orientation:0.65,roll:0.,time_ms:100.+f64::from(i)*5.};
+    s.stroke_begin(PointerKind::Stylus,vec![sample(0)]);
+    s.stroke_add((1..12).map(sample).collect());
+    s.stroke_end(vec![sample(12)]);
+    let a=snapshot(&s);
+    assert_eq!(a.3.cohorts().len(),1);
+    assert_eq!(a.3.clock(),0);assert!(a.3.custody().mobile[4]>0);
+    let step=s.shared.lock().canvas.as_ref().unwrap().steps_made();
+    let virtual_evaporation=Environment::new_independent(20.,0.95,1.,0.,1.,0.).unwrap();
+    assert!(s.advance_bound_wet_material(virtual_evaporation,0));
+    assert!(!s.advance_bound_wet_material(virtual_evaporation,u32::MAX));
+    assert_eq!(a,snapshot(&s));
+    assert_eq!(step,s.shared.lock().canvas.as_ref().unwrap().steps_made());
+    assert!(s.advance_bound_wet_material(virtual_evaporation,576));
+    let b=snapshot(&s);
+    assert_eq!((&b.0,&b.1),(&a.0,&a.1));
+    assert_eq!(b.2.revision(),a.2.revision()+1);
+    assert_eq!(b.3.custody(),a.3.custody());
+    let bc=b.3.cohorts()[0].chemistry();
+    assert_eq!(bc.ticks(),576);assert_eq!(bc.summary().conditioning,0.5);
+    assert_eq!(bc.summary().average_network,0.);
+    assert_eq!(bc.inventory().oxygen_in,0.);
+    let emitted=bc.inventory().volatile_emitted;
+    assert!(emitted>0.);
+    let er=s.wet_cohort_receipt().unwrap().advance.unwrap();
+    assert_eq!(er.fixed_gain,[0;5]);assert_eq!(er.dirty,None);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),a);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),b);
+
+    let virtual_conditioning=Environment::new_independent(20.,0.95,1.,0.,0.,1.).unwrap();
+    assert!(s.advance_bound_wet_material(virtual_conditioning,576));
+    let c=snapshot(&s);let cc=c.3.cohorts()[0].chemistry();
+    assert_eq!((&c.0,&c.1),(&b.0,&b.1));
+    assert_eq!(c.3.custody(),a.3.custody());
+    assert_eq!(cc.ticks(),1152);assert_eq!(cc.summary().average_network,0.);
+    assert!(cc.summary().conditioning>0.9);
+    assert_eq!(cc.inventory().volatile_emitted,emitted);
+    let cr=s.wet_cohort_receipt().unwrap().advance.unwrap();
+    assert_eq!(cr.fixed_gain,[0;5]);assert_eq!(cr.dirty,None);
+
+    let virtual_oxidation=Environment::new_independent(20.,0.05,1.,1.,0.,0.).unwrap();
+    assert!(s.advance_bound_wet_material(virtual_oxidation,576));
+    let d=snapshot(&s);let dc=d.3.cohorts()[0].chemistry();
+    assert_eq!(dc.ticks(),1728);
+    assert_eq!(dc.summary().conditioning,cc.summary().conditioning);
+    assert_eq!(dc.inventory().volatile_emitted,emitted);
+    assert!(dc.inventory().oxygen_consumed>0. && dc.summary().average_network>0.);
+    assert!(dc.inventory().oxygen_balance_error().abs()<1e-9);
+    assert!(dc.inventory().volatile_balance_error().abs()<1e-9);
+    assert_eq!(d.3.custody().total(),a.3.custody().total());
+    assert!(d.3.custody().fixed[4]>0);assert_ne!(d.1,c.1);
+    assert!(s.wet_cohort_receipt().unwrap().advance.unwrap().dirty.is_some());
+    assert_eq!(d.3.cohorts()[0].born(),0);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),c);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),d);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let bytes=std::fs::read(crate::layer_store::store_path(&dir,layer)).unwrap();
+    let stored=crate::layer_store::decode(&bytes,(96,96)).unwrap();
+    assert_eq!(stored.material.as_ref(),Some(&d.2));assert_eq!(stored.planes,d.1);
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(snapshot(&o),d);
+    assert!(o.undo().is_some());assert_eq!(snapshot(&o),c);
+    assert!(o.redo().is_some());assert_eq!(snapshot(&o),d);
+    assert_eq!(gpu.errors(),0);
+    drop(o);std::fs::remove_dir_all(dir).unwrap();
+    eprintln!("ACTUAL INDEPENDENT EXCHANGE EXECUTED: volatile and humidity-only metadata edits, oxygen fixed stock, exact history and reopen.");
+}
+
+#[test]
+#[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
 fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
     use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment,CureSettings},
         oil_curing::{self,OilFamily,Medium,Formulation},oil_curing_cohorts::Layer as Book,
