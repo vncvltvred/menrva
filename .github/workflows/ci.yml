@@ -50,6 +50,7 @@ jobs:
       - run: python3 -B packaging/linux/tar-payload-test.py
       - run: python3 -B packaging/linux/rpm/test.py
       - run: python3 -B packaging/linux/arch/test.py
+      - run: python3 -B packaging/linux/appstream-test.py
       - run: python3 packaging/android-release-verify.py --self-test
       - run: python3 packaging/android-elf-alignment.py --self-test
       - run: python3 tools/stock-preview-cache.py selftest
@@ -58,8 +59,9 @@ jobs:
       - name: Linux desktop integration (isolated XDG, real GLib)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream
           python3 packaging/linux/desktop-integration-test.py
+          python3 -B packaging/linux/appstream-test.py --native
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter

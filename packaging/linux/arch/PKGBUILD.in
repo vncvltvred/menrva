@@ -19,6 +19,9 @@ package_menrva-bin() {
     cd "$srcdir/menrva-@VERSION@-linux-x86_64"
     install -Dm755 bin/menrva "$pkgdir/usr/bin/menrva"
     install -Dm644 share/applications/procraft.desktop "$pkgdir/usr/share/applications/hex.vncvltvred.menrva.desktop"
+    if [[ -f share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml ]]; then
+        install -Dm644 share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml "$pkgdir/usr/share/metainfo/hex.vncvltvred.menrva.metainfo.xml"
+    fi
     install -Dm644 share/mime/packages/procraft.xml "$pkgdir/usr/share/mime/packages/hex.vncvltvred.menrva.xml"
     local edge
     for edge in 16 24 32 48 64 128 256 512; do

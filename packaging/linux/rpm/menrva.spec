@@ -54,6 +54,12 @@ A restart is needed after installing it into an already running application.
 install -Dm755 bin/menrva %{buildroot}%{_bindir}/menrva
 install -Dm755 lib/procraft/libprocraft_web_view.so %{buildroot}%{_libdir}/menrva/libprocraft_web_view.so
 install -Dm644 share/applications/procraft.desktop %{buildroot}%{_datadir}/applications/hex.vncvltvred.menrva.desktop
+if [ -f share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml ]; then
+    install -Dm644 share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml %{buildroot}%{_datadir}/metainfo/hex.vncvltvred.menrva.metainfo.xml
+    printf "%s\n" "%{_datadir}/metainfo/hex.vncvltvred.menrva.metainfo.xml" > appstream-files
+else
+    : > appstream-files
+fi
 install -Dm644 share/mime/packages/procraft.xml %{buildroot}%{_datadir}/mime/packages/hex.vncvltvred.menrva.xml
 for edge in 16 24 32 48 64 128 256 512; do
     install -Dm644 share/icons/hicolor/${edge}x${edge}/apps/menrva.png %{buildroot}%{_datadir}/icons/hicolor/${edge}x${edge}/apps/menrva.png
@@ -64,7 +70,7 @@ done
 mkdir -p %{buildroot}%{_docdir}/menrva
 cp -a share/doc/procraft/papirus %{buildroot}%{_docdir}/menrva/
 
-%files
+%files -f appstream-files
 %{_bindir}/menrva
 %{_datadir}/applications/hex.vncvltvred.menrva.desktop
 %{_datadir}/mime/packages/hex.vncvltvred.menrva.xml

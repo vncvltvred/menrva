@@ -87,6 +87,7 @@ install -Dm644 "$TARGET_DIR/release/libprocraft_web_view.so" "$STAGE/usr/lib/pro
 strip --strip-unneeded "$STAGE/usr/lib/procraft/libprocraft_web_view.so" 2>/dev/null || true
 install -Dm644 "$HERE/procraft.desktop" "$STAGE/usr/share/applications/procraft.desktop"
 install -Dm644 "$HERE/procraft.xml" "$STAGE/usr/share/mime/packages/procraft.xml"
+python3 "$HERE/appstream.py" "$STAGE"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 # The new icon ID is primary; old desktop caches still resolve the same icon.

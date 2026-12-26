@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>hex.vncvltvred.menrva</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Menrva</name>
+  <summary>Paint, draw and study colour</summary>
+  <description>
+    <p>Menrva is an independent drawing and painting studio built on the open-source ProCraft engine.</p>
+    <p>Work with pressure-sensitive brushes, layers, selections, animation and three-dimensional models. Explore colour with a discrete Munsell atlas, contextual colour studies and experimental material simulations.</p>
+    <p>The scientific studies distinguish actual reference data from virtual material models. Experimental painting models are not calibrated laboratory chemistry.</p>
+  </description>
+  <launchable type="desktop-id">hex.vncvltvred.menrva.desktop</launchable>
+  <provides>
+    <binary>menrva</binary>
+    <mediatype>application/x-procraft</mediatype>
+  </provides>
+  <url type="homepage">https://github.com/vncvltvred/procraft-munsell</url>
+  <url type="bugtracker">https://github.com/vncvltvred/procraft-munsell/issues</url>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <keywords>
+    <keyword>painting</keyword>
+    <keyword>drawing</keyword>
+    <keyword>colour</keyword>
+    <keyword>Munsell</keyword>
+  </keywords>
+  <developer id="hex.vncvltvred"><name>Menrva contributors</name></developer>
+</component>
