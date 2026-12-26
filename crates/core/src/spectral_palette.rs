@@ -451,12 +451,42 @@ pub struct Work{
     pub unique_spectra:u32,
     /// Unique keys already held in the persistent palette cache at entry.
     pub cache_hits:u32,
+    /// Exact keys already solved/retained by this same multi-tile operation.
+    pub operation_hits:u32,
     /// Missing unique keys solved exactly, once each.
     pub evaluations:u32,
     /// Pixels sharing an earlier region-local solution (not cache hits).
     pub repeated_pixels:u32,
     pub clipped_pixels:u32,
 }
+/// Explicit ephemeral memo for one actual multi-tile projection. Its
+/// identity is inseparable from the existing immutable authenticated palette.
+/// The source stock itself remains owned by the actual renderer caller.
+pub(crate) struct ProjectionOperation{
+    palette:Arc<Palette>,
+    values:HashMap<Key,Projected>,
+    evaluations:u32,
+    persistent_hits:u32,
+    operation_hits:u32,
+}
+
+#[cfg(test)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct OperationWork{
+    pub unique_spectra:usize,
+    pub evaluations:u32,
+    pub persistent_hits:u32,
+    pub operation_hits:u32,
+}
+
+impl ProjectionOperation{
+    #[cfg(test)]
+    pub(crate) fn work(&self)->OperationWork{OperationWork{
+        unique_spectra:self.values.len(),evaluations:self.evaluations,
+        persistent_hits:self.persistent_hits,operation_hits:self.operation_hits,
+    }}
+}
+
 pub struct Projector{
     palette:Arc<Palette>,
     cache:Vec<Option<CacheEntry>>,
@@ -467,6 +497,12 @@ impl Projector{
     /// evaluation count only; exact amount-key comparison decides reuse.
     pub fn new(p:Arc<Palette>)->Self{Self{palette:p,cache:vec![None;CACHE_LEN]}}
     pub fn palette(&self)->&Palette{&self.palette}
+    /// Local memo never changes the renderer's palette or durable data; it
+    /// lives only for this full setting or time operation.
+    pub(crate) fn operation(&self)->ProjectionOperation{
+        ProjectionOperation{palette:self.palette.clone(),values:HashMap::new(),
+            evaluations:0,persistent_hits:0,operation_hits:0}
+    }
     fn cached(&self,key:Key)->Option<Projected>{
         self.cache.get(hash_slot(key))?.as_ref().filter(|entry|entry.key==key).map(|e|e.value)
     }
@@ -497,10 +533,31 @@ impl Projector{
     /// gamut flags remain counted even if the display overlay clips again.
     pub fn region_with(
         &mut self,id:PaletteId,size:[usize;2],rect:Rect,
+        stock:impl FnMut(usize,usize)->Option<[u32;CHANNELS]>,
+        display:impl FnMut(usize,usize,Projected)->Result<DisplayPixel,Error>,
+    )->Result<Region,Error>{
+        self.region_inner(id,size,rect,stock,display,None)
+    }
+
+    pub(crate) fn region_in_operation(
+        &mut self,id:PaletteId,size:[usize;2],rect:Rect,
+        stock:impl FnMut(usize,usize)->Option<[u32;CHANNELS]>,
+        display:impl FnMut(usize,usize,Projected)->Result<DisplayPixel,Error>,
+        memo:&mut ProjectionOperation,
+    )->Result<Region,Error>{
+        self.region_inner(id,size,rect,stock,display,Some(memo))
+    }
+
+    fn region_inner(
+        &mut self,id:PaletteId,size:[usize;2],rect:Rect,
         mut stock:impl FnMut(usize,usize)->Option<[u32;CHANNELS]>,
         mut display:impl FnMut(usize,usize,Projected)->Result<DisplayPixel,Error>,
+        memo:Option<&mut ProjectionOperation>,
     )->Result<Region,Error>{
         self.palette.require(id)?;
+        if memo.as_ref().is_some_and(|m|!Arc::ptr_eq(&m.palette,&self.palette)){
+            return Err(Error::WrongPalette);
+        }
         let [w,h]=size;
         if w==0||h==0||w>MAX_CANVAS_SIDE||h>MAX_CANVAS_SIDE||rect.w==0||rect.h==0
             ||rect.w>MAX_DISPLAY_REGION_SIDE||rect.h>MAX_DISPLAY_REGION_SIDE
@@ -523,12 +580,28 @@ impl Projector{
             numbers.push(ix);
         }}
         drop(index);
+        // Bound the actual union across all successfully staged tiles in
+        // addition to the complete owner preflight before its first tile.
+        if let Some(m)=memo.as_ref(){
+            let fresh=keys.iter().filter(|k|!m.values.contains_key(*k)).count();
+            if m.values.len().checked_add(fresh).is_none_or(|n|n>MAX_UNIQUE_SPECTRA){
+                return Err(Error::WorkBudget);
+            }
+        }
         let mut work=Work{output_pixels:count as u32,unique_spectra:keys.len() as u32,
             repeated_pixels:(count-keys.len())as u32,..Work::default()};
-        let mut results:Vec<Option<Projected>>=keys.iter().map(|&k|self.cached(k)).collect();
+        // Snapshot every hit before solving anything. Within the operation
+        // exact-key reuse precedes the unchanged persistent direct-map cache.
+        let mut results=Vec::with_capacity(keys.len());
+        for &key in &keys{
+            if let Some(value)=memo.as_ref().and_then(|m|m.values.get(&key)).copied(){
+                work.operation_hits+=1;results.push(Some(value));
+            }else if let Some(value)=self.cached(key){
+                work.cache_hits+=1;results.push(Some(value));
+            }else{results.push(None);}
+        }
         for (&key,result) in keys.iter().zip(&mut results){
-            if result.is_some(){work.cache_hits+=1;}
-            else{*result=Some(solve(&self.palette,key)?);work.evaluations+=1;}
+            if result.is_none(){*result=Some(solve(&self.palette,key)?);work.evaluations+=1;}
         }
         let results=results.into_iter().collect::<Option<Vec<_>>>().ok_or(Error::Optical)?;
         let mut rgba=Vec::with_capacity(count*4);
@@ -542,6 +615,14 @@ impl Projector{
         }
         // Commit cache only after complete optical success, never retain
         // source quantities on an unsuccessful owner/render transaction.
+        if let Some(m)=memo{
+            // Only after a complete valid tile, no partial failed tile
+            // updates the operation or its metrics.
+            for (&key,&value) in keys.iter().zip(&results){m.values.insert(key,value);}
+            m.evaluations+=work.evaluations;
+            m.persistent_hits+=work.cache_hits;
+            m.operation_hits+=work.operation_hits;
+        }
         for (key,value) in keys.into_iter().zip(results){self.retain(key,value);}
         Ok(Region{palette:id,rect,rgba,work})
     }
@@ -729,6 +810,38 @@ mod tests{
         let actual=r.project([4096,0,0,0,0]).unwrap();
         let different=Projector::new(wrong).project([4096,0,0,0,0]).unwrap();
         assert_ne!(actual.rgba,different.rgba);
+    }
+
+    #[test]
+    #[ignore="requires original local CIE files; exact cross-tile cache collision and operation ownership"]
+    fn spectral_palette_actual_operation_memo_collision_and_wrong_palette(){
+        let p=palette();let a=[1000,0,0,0,500];let b=[9192,0,0,0,500];
+        assert_ne!(a,b);assert_eq!(hash_slot(checked_stock(a).unwrap()),hash_slot(checked_stock(b).unwrap()));
+        let source=|x:usize,_|Some(if x%2==0{a}else{b});
+        let display=|_,_,p:Projected|Ok(DisplayPixel{rgba:p.rgba,clipped:false});
+        let mut old=Projector::new(p.clone());
+        let mut actual=Projector::new(p.clone());let mut memo=actual.operation();
+        let mut old_solves=0;let mut new_solves=0;
+        for x in [0,256,512,768]{
+            let r=Rect{x,y:0,w:256,h:4};
+            let reference=old.region(p.id(),[1024,4],r,source).unwrap();
+            let current=actual.region_in_operation(p.id(),[1024,4],r,source,display,&mut memo).unwrap();
+            assert_eq!(current.rgba,reference.rgba);
+            assert_eq!(current.work.clipped_pixels,reference.work.clipped_pixels);
+            assert_ne!(current.rgba.get(..4),current.rgba.get(4..8));
+            old_solves+=reference.work.evaluations;new_solves+=current.work.evaluations;
+        }
+        assert_eq!((old_solves,new_solves),(5,2));
+        assert_eq!(memo.work(),OperationWork{unique_spectra:2,evaluations:2,persistent_hits:0,operation_hits:6});
+        let before=memo.work();
+        assert_eq!(actual.region_in_operation(p.id(),[1,1],Rect{x:0,y:0,w:1,h:1},
+            |_,_|None,display,&mut memo),Err(Error::MissingCell));
+        assert_eq!(memo.work(),before);
+        let different=Arc::new(Palette::new(ordinary(&protocol()),0.5,p.original_d65(),p.original_1931()).unwrap());
+        let mut other=Projector::new(different.clone());
+        assert_eq!(other.region_in_operation(different.id(),[1,1],Rect{x:0,y:0,w:1,h:1},
+            |_,_|panic!("foreign memo must refuse before reading stock"),display,&mut memo),Err(Error::WrongPalette));
+        assert_eq!(memo.work(),before);
     }
 
     #[test]

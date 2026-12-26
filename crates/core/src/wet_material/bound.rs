@@ -44,6 +44,9 @@ pub struct WetCohortReceipt {
     pub revision:u64,
     pub clock:u64,
     pub stroke:Option<age::stroke::Receipt>,
+    /// Actual signed and per-cohort face transport for a committed flow
+    /// stroke. None for old contact-only strokes and explicit curing time.
+    pub flow:Option<age::stroke::FlowReceipt>,
     pub returned_lots:Vec<age::stroke::ReturnedLot>,
     pub advance:Option<age::Advance>,
 }
@@ -132,12 +135,9 @@ fn read_book(layer:LayerId,extent:planes::Extent,binding:&MaterialBinding,raw:&[
         .ok_or_else(||"This material has no recorded chemistry; its age is unknown.".to_owned())?;
     Book::decode_checked(owner,bytes,raw).map_err(|e|format!("Exact curing book/raw admission refused: {e:?}"))
 }
-fn no_aged_drag(settings:WetSettings,cure:Option<CureSettings>)->Result<(),String>{
+fn validate_aged_settings(settings:WetSettings,cure:Option<CureSettings>)->Result<(),String>{
     if let Some(c)=cure{
         if !c.valid(){return Err("Invalid virtual curing formulation, depth or starting conditions.".into());}
-        if settings.drag!=0||settings.leveling!=0{
-            return Err("Age-tracked mode uses actual brush pickup and redeposit. Set directional drag and leveling to zero.".into());
-        }
         if settings.stroke_load>0 && settings.brush().map_err(|e|format!("{e:?}"))?.stock().binder()==0{
             return Err("Fresh age-tracked paint needs a nonzero actual binder share.".into());
         }
@@ -152,7 +152,7 @@ impl CanvasSession {
         let result=(||->Result<Preparation,String>{
             if st.wet_pending.is_some(){return Err("Lift the pen before changing bound material settings.".into());}
             if !settings.valid(){return Err("Invalid wet material settings.".into());}
-            no_aged_drag(settings,curing)?;
+            validate_aged_settings(settings,curing)?;
             if let Some(why)=st.wet_common_reason(){return Err(why.into());}
             let layer=st.doc.current();
             let canvas=st.canvas.as_ref().ok_or_else(||"No canvas.".to_owned())?;
@@ -181,7 +181,7 @@ impl CanvasSession {
                 st.live_oil=None;st.wet_settings=Some(settings);
                 let age=p.curing.is_some();st.wet_preparation=Some(p);
                 st.wet_notice=Some((if age{
-                    "Age-tracked spectral Wet Material: exact finite brush lots, explicit model time; no age inference."
+                    "Age-tracked spectral Wet Material: exact finite brush lots and age-preserving motion; explicit model time, no age inference."
                 }else{"Bound spectral Wet Material: exact immutable palette, finite paint, no chemical age history."}.into(),false));
                 true
             }
@@ -245,7 +245,7 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
     let brush=p.settings.brush().map_err(|e|format!("{e:?}"))?;
     let renderer=select_native_renderer(cache,canvas,p.layer,Some(prep.palette.clone()))?;
     if let Some(cure)=prep.curing{
-        no_aged_drag(p.settings,Some(cure))?;
+        validate_aged_settings(p.settings,Some(cure))?;
         let (book,capture)=if let Some(b)=prior{
             let full=read_full(canvas,gpu,p.layer,b)?;
             let book=read_book(p.layer,extent,b,&full)?;
@@ -272,10 +272,11 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
             *out=f.checked_add(u32::try_from(old).map_err(|_|"Returned age stock over capacity.")?)
                 .ok_or_else(||"Returned age stock over capacity.".to_owned())?;
         }
+        let moved=edit.flow.as_ref().map_or(0,|f|f.moved);
         let age_receipt=WetCohortReceipt{revision:next.revision(),clock:after.clock(),stroke:Some(rr),
-            returned_lots:edit.prepared.returned().to_vec(),advance:None};
+            flow:edit.flow,returned_lots:edit.prepared.returned().to_vec(),advance:None};
         let receipt=WetReceipt{introduced:brush.stock().volume(),returned:returned.iter().sum(),
-            moved:0,picked:rr.picked,deposited:rr.deposited,fixed:0,pixels:edit.work.output_pixels,
+            moved,picked:rr.picked,deposited:rr.deposited,fixed:0,pixels:edit.work.output_pixels,
             source:rr.introduced,returned_stock:returned,continuous_dabs,
             full_spectral:edit.work.full_spectral,palette:renderer.palette_id()};
         if !receipt.full_spectral||receipt.palette!=Some(prep.palette.id()){
@@ -340,7 +341,10 @@ pub(super) fn commit_sample_setting(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,la
     Ok(Some(WetReceipt{fixed:edit.fixed,pixels:w*h,full_spectral:true,palette:Some(palette.id()),..WetReceipt::default()}))
 }
 
-struct Projection{rect:IRect,raw:planes::RawPlanes,visible:Vec<u8>,rendered:bool}
+struct Projection{rect:IRect,raw:planes::RawPlanes,visible:Vec<u8>,rendered:bool,
+    #[cfg(test)]
+    spectral_work:Option<spectral::OperationWork>,
+}
 fn patch(dst:&mut[u8],out:age::Dirty,x:u32,y:u32,w:u32,h:u32,src:&[u8])->Result<(),String>{
     if x<out.x0||y<out.y0||x+w>out.x1||y+h>out.y1||src.len()!=w as usize*h as usize*4{
         return Err("Invalid curing projection tile.".into());
@@ -377,15 +381,76 @@ fn time_projection(book:&Book,dirty:age::Dirty,renderer:&mut Renderer)->Result<P
         let p=book.projection(r).map_err(|e|format!("{e:?}"))?;
         for(dst,src) in raw.iter_mut().zip(p.planes()){patch(dst,out,x,y,tw,th,src)?;}
     }}
+    drop(unique);
+    let mut memo=renderer.projection_operation();
     for y in (dirty.y0..dirty.y1).step_by(256){for x in (dirty.x0..dirty.x1).step_by(256){
         let(tw,th)=((dirty.x1-x).min(256),(dirty.y1-y).min(256));
-        let r=renderer.region([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,
-            w:tw as usize,h:th as usize},at).map_err(|e|format!("Curing projection refused: {e:?}"))?;
+        let r=renderer.region_in_operation([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,
+            w:tw as usize,h:th as usize},at,&mut memo).map_err(|e|format!("Curing projection refused: {e:?}"))?;
         if !r.work.full_spectral{return Err("Missing full spectral curing projection.".into());}
         patch(&mut visible,out,r.rect.x as u32,r.rect.y as u32,r.rect.w as u32,r.rect.h as u32,&r.rgba)?;
     }}
-    Ok(Projection{rect:IRect::new(out.x0 as i32,out.y0 as i32,out.x1 as i32,out.y1 as i32),raw,visible,rendered:true})
+    Ok(Projection{rect:IRect::new(out.x0 as i32,out.y0 as i32,out.x1 as i32,out.y1 as i32),raw,visible,rendered:true,
+        #[cfg(test)]
+        spectral_work:memo.as_ref().map(spectral::ProjectionOperation::work),
+    })
 }
+#[cfg(test)]
+mod projection_operation_tests{
+    use super::*;
+    #[test]
+    #[ignore="needs original local CIE D65 and CIE1931 files"]
+    fn actual_chronological_projection_reuses_exact_colliding_spectra_across_tiles(){
+        let [palette,_]=oil_render::spectral_fixture_pair();
+        let extent=planes::Extent::new(512,4).unwrap();
+        let owner=planes::Owner::new(81,0,extent,planes::PALETTE_LAYOUT).unwrap();
+        let mut book=Book::empty(owner).unwrap();
+        for (x,stock) in [(2,[1000,0,0,0,500]),(7,[9192,0,0,0,500]),
+            (300,[1000,0,0,0,500]),(306,[9192,0,0,0,500])]{
+            let mut supply=book.fresh_supply(Stock::new(stock).unwrap(),Formulation::default(),
+                0.5,1.,0.5).unwrap();
+            book.deposit(book.owner(),&mut supply,book.index(x,1).unwrap(),true,stock.iter().sum()).unwrap();
+        }
+        let elapsed=book.advance(book.owner(),Environment::default(),8*48).unwrap();
+        let dirty=elapsed.dirty.expect("actual positive mobility-to-fixed conversion");
+        assert!(dirty.x1-dirty.x0>256);
+        let before=book.encode();
+        let mut renderer=Renderer::for_palette(palette.clone());
+        let projected=time_projection(&book,dirty,&mut renderer).unwrap();
+        assert_eq!(book.encode(),before,"projection must never age or mutate the book");
+        let stats=projected.spectral_work.unwrap();
+        assert_eq!((stats.unique_spectra,stats.evaluations,stats.operation_hits),(3,3,3));
+        let (w,h)=extent.size();let at=|x:usize,y:usize|book.cell(book.index(x as u32,y as u32).ok()?).ok();
+        let mut old=Renderer::for_palette(palette);let mut evaluations=0;
+        for x in (dirty.x0..dirty.x1).step_by(256){
+            let tw=(dirty.x1-x).min(256);
+            let r=old.region([w as usize,h as usize],oil_render::Rect{x:x as usize,y:dirty.y0 as usize,
+                w:tw as usize,h:(dirty.y1-dirty.y0)as usize},at).unwrap();
+            evaluations+=r.work.evaluations;
+            for y in r.rect.y..r.rect.y+r.rect.h{
+                let dst=((y-projected.rect.y0 as usize)*projected.rect.width()as usize+
+                    r.rect.x-projected.rect.x0 as usize)*4;
+                let src=(y-r.rect.y)*r.rect.w*4;
+                assert_eq!(&projected.visible[dst..dst+r.rect.w*4],&r.rgba[src..src+r.rect.w*4]);
+            }
+        }
+        assert_eq!(evaluations,4);
+        // Raw actual post-time cell ownership remains exact independent of
+        // optical memo (same 7 opaque byte planes and parent book).
+        let out=projected.rect;let ow=out.width()as usize;
+        for x in (out.x0 as u32..out.x1 as u32).step_by(256){
+            let r=planes::Rect::new(extent,x,out.y0 as u32,(out.x1 as u32-x).min(256),out.height()).unwrap();
+            let part=book.projection(r).unwrap();let (_,_,pw,ph)=r.xywh();
+            for (dst,src) in projected.raw.iter().zip(part.planes()){
+                for row in 0..ph as usize{
+                    let i=(row*ow+(x-out.x0 as u32)as usize)*4;
+                    assert_eq!(&dst[i..i+pw as usize*4],&src[row*pw as usize*4..(row+1)*pw as usize*4]);
+                }
+            }
+        }
+    }
+}
+
 fn time_edit(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,cache:&mut Option<Renderer>,layer:LayerId,
     prior:&MaterialBinding,palette:Arc<Palette>,climate:Environment,ticks:u32)
     ->Result<Option<(WetReceipt,WetCohortReceipt)>,String>
@@ -409,9 +474,12 @@ fn time_edit(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,cache:&mut Option<Rendere
         let raw=planes::extract(extent,r,&full).map_err(|e|format!("{e:?}"))?.into_planes();
         let rect=native_rect(r);
         let visible=canvas.read_layer_part(gpu,layer,rect).map_err(|e|e.to_string())?;
-        Projection{rect,raw,visible,rendered:false}
+        Projection{rect,raw,visible,rendered:false,
+            #[cfg(test)]
+            spectral_work:None,
+        }
     };
-    let age=WetCohortReceipt{revision:next.revision(),clock:book.clock(),stroke:None,returned_lots:Vec::new(),advance:Some(elapsed)};
+    let age=WetCohortReceipt{revision:next.revision(),clock:book.clock(),stroke:None,flow:None,returned_lots:Vec::new(),advance:Some(elapsed)};
     let receipt=WetReceipt{fixed:elapsed.fixed_gain.iter().sum(),pixels:if projection.rendered{projection.rect.area()as u32}else{0},
         full_spectral:projection.rendered,palette:Some(palette.id()),..WetReceipt::default()};
     if !canvas.commit_bound_oil_material_region(gpu,doc,layer,cv,version,projection.rect,&projection.visible,&projection.raw,next)

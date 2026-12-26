@@ -1,0 +1,419 @@
+//! Synchronous age-preserving cardinal-face transport for one real dab.
+//! No wall-clock chemistry, fixed motion, diagonal hops, opaque direct
+//! "settling" or redistribution beyond actual writable contact/ROI.
+//! The flow uses pre-flux stock and headroom; age-labeled arrivals are not
+//! donors until a subsequent actual dab. Then existing finite brush-exchange
+//! phase runs with the post-flux field and pre-exchange brush.
+use super::*;
+use crate::oil_transport::Motion;
+
+#[derive(Clone,Copy)]
+pub struct FlowPulse<'a>{
+    pub contact:Pulse<'a>,
+    /// Actual signed normalized tangent; abs(x)+abs(y)<=ONE.
+    pub motion:Motion,
+}
+
+/// Order of every direction array is North (-y), East (+x), South (+y), West (-x).
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct CohortFlow{
+    pub cohort:CohortId,
+    pub directions:[Totals;4],
+}
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct FlowReceipt{
+    pub moved:u64,
+    pub edges:u32,
+    pub directions:[Totals;4],
+    pub signed:[i64;2],
+    pub cohorts:Vec<CohortFlow>,
+}
+impl FlowReceipt{
+    fn record(&mut self,id:CohortId,d:usize,amount:Amounts)->Result<(),Error>{
+        let row=self.directions.get_mut(d).ok_or(Error::Custody)?;
+        for (v,n) in row.iter_mut().zip(amount){*v+=u64::from(n);}
+        let idx=self.cohorts.binary_search_by_key(&id,|c|c.cohort);
+        let at=match idx{
+            Ok(i)=>i,
+            Err(i)=>{
+                if self.cohorts.len()>=MAX_COHORTS{return Err(Error::Custody);}
+                self.cohorts.insert(i,CohortFlow{cohort:id,directions:[[0;CHANNELS];4]});
+                i
+            }
+        };
+        let c=self.cohorts.get_mut(at).ok_or(Error::Custody)?.directions.get_mut(d).ok_or(Error::Custody)?;
+        for(v,n)in c.iter_mut().zip(amount){*v+=u64::from(n);}
+        Ok(())
+    }
+    pub(super) fn finalize(&mut self)->Result<(),Error>{
+        let [n,e,s,w]=self.directions.map(|a|a.iter().sum::<u64>());
+        if n+e+s+w!=self.moved{return Err(Error::Custody);}
+        self.signed=[e as i64-w as i64,s as i64-n as i64];
+        let mut total=[[0u64;CHANNELS];4];
+        for c in &self.cohorts{
+            for (a,b)in total.iter_mut().zip(c.directions){
+                for (v,n)in a.iter_mut().zip(b){*v+=n;}
+            }
+        }
+        if total!=self.directions{return Err(Error::Custody);}
+        Ok(())
+    }
+}
+pub struct FlowPrepared{
+    pub(super) prepared:Prepared,
+    pub(super) flow:FlowReceipt,
+}
+impl FlowPrepared{
+    pub fn prepared(&self)->&Prepared{&self.prepared}
+    pub fn after(&self)->&Layer{self.prepared.after()}
+    pub fn receipt(&self)->Receipt{self.prepared.receipt()}
+    pub fn flow(&self)->&FlowReceipt{&self.flow}
+    pub fn into_parts(self)->(Prepared,FlowReceipt){(self.prepared,self.flow)}
+    pub fn commit_state(self,current:&mut Layer,source:Option<&mut FreshSupply>)
+        ->Result<(Receipt,FlowReceipt),Error>{
+        let r=self.prepared.commit_state(current,source)?;
+        Ok((r,self.flow))
+    }
+}
+
+pub(super) fn valid_motion(m:Motion)->bool{
+    u32::from(m.x.unsigned_abs())+u32::from(m.y.unsigned_abs())<=u32::from(ONE)
+}
+fn directional(m:Motion,d:usize)->u16{
+    match d{
+        0=>(-i32::from(m.y)).max(0)as u16,
+        1=>i32::from(m.x).max(0)as u16,
+        2=>i32::from(m.y).max(0)as u16,
+        3=>(-i32::from(m.x)).max(0)as u16,
+        _=>0,
+    }
+}
+fn neighbor(i:usize,w:usize,h:usize,d:usize)->Option<usize>{
+    let x=i%w;let y=i/w;
+    match d{
+        0 if y>0=>Some(i-w),
+        1 if x+1<w=>Some(i+1),
+        2 if y+1<h=>Some(i+w),
+        3 if x>0=>Some(i-1),
+        _=>None,
+    }
+}
+fn response(v:u32,r:Rates)->u32{scale(scale(v,r.mobility),ONE-r.viscosity)}
+fn distribute(offers:[u32;4],budget:u32)->[u32;4]{
+    let total=offers.into_iter().map(u64::from).sum::<u64>();
+    let limited=u64::from(budget).min(total);
+    let mut prefix=0u64;let mut prior=0u64;
+    offers.map(|w|{
+        prefix+=u64::from(w);
+        let q=share(limited,prefix,total);
+        let a=(q-prior)as u32;prior=q;a
+    })
+}
+
+#[derive(Default)]
+struct CellBefore{
+    cell:u32,
+    parts:Vec<Fragment>,
+    eligible:u32,
+    height:u32,
+    writable:bool,
+}
+fn insert_mobile(dst:&mut Vec<Fragment>,cell:u32,id:CohortId,amount:Amounts)->Result<(),Error>{
+    match dst.binary_search_by_key(&id,|f|f.cohort){
+        Ok(i)=>combine(&mut dst.get_mut(i).ok_or(Error::Custody)?.mobile,amount),
+        Err(i)=>{
+            if dst.len()>=MAX_COHORTS_PER_CELL{return Err(Error::Limit);}
+            dst.insert(i,Fragment{cell,cohort:id,mobile:amount,fixed:[0;CHANNELS]});Ok(())
+        }
+    }
+}
+
+pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion,rates:Rates,
+    receipt:&mut FlowReceipt)->Result<(),Error>
+{
+    if !valid_motion(motion){return Err(Error::Amount);}
+    if rates.mobility==0||rates.viscosity==ONE||(rates.drag==0&&rates.leveling==0){return Ok(());}
+    if rates.leveling==0&&motion==Motion::default(){return Ok(());}
+    let(x,y,w,h)=p.rect.xywh();
+    let (wu,hu)=(w as usize,h as usize);
+    let canvas_w=stage.original.owner.extent().size().0;
+    let n=p.rect.pixels();
+    let mut field=Vec::with_capacity(n);
+    // Original data for every writable donor and receiver in this closed ROI.
+    // A zero-contact cell may receive flow; explicit leveling may donate
+    // within this same writable ROI, as in existing unbound transport.
+    for (i,&allowed) in p.writable.iter().enumerate(){
+        let cell=(y+i as u32/w)*canvas_w+x+i as u32%w;
+        if !allowed{field.push(CellBefore{cell,..CellBefore::default()});continue;}
+        let parts=stage.load(cell)?.clone();
+        let mut eligible=0u64;let mut height=0u32;
+        for f in &parts{eligible+=brush.cohort_offer(f)?;height+=f.height();}
+        if height>CELL_CAP||eligible>u64::from(height){return Err(Error::Custody);}
+        field.push(CellBefore{cell,parts,eligible:eligible as u32,height,writable:true});
+    }
+
+    // Face requests from original source/recipient geometry only. Aging
+    // offers cap the combined outgoing amount across all faces; directional
+    // drag and height-driven leveling cannot each spend the same stock.
+    let mut flux=vec![[0u32;4];n];
+    for(i,(src,out)) in field.iter().zip(&mut flux).enumerate(){
+        if !src.writable||src.eligible==0{continue;}
+        let cap=response(src.eligible,rates);
+        if cap==0{continue;}
+        let touch=p.touch.get(i).copied().ok_or(Error::Custody)?;
+        let drag=scale(scale(cap,rates.drag),touch);
+        let mut wanted=[0u32;4];
+        for(d,offer)in wanted.iter_mut().enumerate(){
+            let Some(j)=neighbor(i,wu,hu,d)else{continue;};
+            let dest=field.get(j).ok_or(Error::Custody)?;
+            if !dest.writable{continue;}
+            let slope=src.height.saturating_sub(dest.height);
+            let level=scale(response(slope,rates),rates.leveling)/4;
+            let directed=scale(drag,directional(motion,d));
+            *offer=(directed+level).min(CELL_CAP-dest.height);
+        }
+        *out=distribute(wanted,cap);
+    }
+    // Simultaneous convergent capacity: each receiver can admit only its
+    // ORIGINAL vacant volume. Outgoing flux cannot lend it extra headroom.
+    for(i,dest)in field.iter().enumerate(){
+        if !dest.writable{continue;}
+        let mut incoming=[0u32;4];
+        for(d,q)in incoming.iter_mut().enumerate(){
+            if let Some(j)=neighbor(i,wu,hu,d){
+                *q=flux.get(j).and_then(|a|a.get((d+2)%4)).copied().ok_or(Error::Custody)?;
+            }
+        }
+        let accepted=distribute(incoming,CELL_CAP-dest.height);
+        for(d,q)in accepted.into_iter().enumerate(){
+            if let Some(j)=neighbor(i,wu,hu,d){
+                *flux.get_mut(j).and_then(|a|a.get_mut((d+2)%4)).ok_or(Error::Custody)?=q;
+            }
+        }
+    }
+
+    if flux.iter().all(|a|*a==[0;4]){return Ok(());}
+    let mut arrivals=vec![Vec::<Fragment>::new();n];
+    // Source rows in 'field' still contain ONLY original stationary material.
+    // Incoming lots are staged separately. No face can send an earlier
+    // arriving lot onwards within the same actual dab.
+    for(i,(src,out))in field.iter_mut().zip(flux).enumerate(){
+        if !src.writable||out==[0;4]{continue;}
+        let mut eligible=src.parts.iter().map(|f|brush.cohort_offer(f)).collect::<Result<Vec<_>,_>>()?;
+        if out.into_iter().sum::<u32>()>src.eligible{return Err(Error::Custody);}
+        for(d,wanted)in out.into_iter().enumerate(){
+            if wanted==0{continue;}
+            let j=neighbor(i,wu,hu,d).ok_or(Error::Custody)?;
+            let cell=(y+j as u32/w)*canvas_w+x+j as u32%w;
+            let dst=arrivals.get_mut(j).ok_or(Error::Custody)?;
+            let sum=eligible.iter().sum::<u64>();
+            if u64::from(wanted)>sum{return Err(Error::Custody);}
+            let(mut prefix,mut prior)=(0u64,0u64);
+            for (part,offer) in src.parts.iter_mut().zip(&mut eligible){
+                prefix+=*offer;
+                let q=share(u64::from(wanted),prefix,sum);
+                let take=(q-prior)as u32;prior=q;
+                if take==0{continue;}
+                let(amount,remain)=proportional(part.mobile,take)?;
+                part.mobile=remain;
+                *offer=offer.checked_sub(u64::from(take)).ok_or(Error::Custody)?;
+                insert_mobile(dst,cell,part.cohort,amount)?;
+                receipt.record(part.cohort,d,amount)?;
+            }
+            if prior!=u64::from(wanted){return Err(Error::Custody);}
+            receipt.moved+=u64::from(wanted);receipt.edges+=1;
+        }
+        src.parts.retain(|p|!p.empty());
+    }
+    // Merge all arrivals into remaining source rows only after every donor
+    // has spent its original volume. Exact final four-cohort capacity: do
+    // not drop one age to make convergent flux fit.
+    let(mut old_rows,mut new_rows)=(0usize,0usize);
+    for (src,got)in field.iter_mut().zip(arrivals){
+        if !src.writable{if !got.is_empty(){return Err(Error::Custody);}continue;}
+        for f in got{insert_mobile(&mut src.parts,src.cell,f.cohort,f.mobile)?;}
+        let height=src.parts.iter().map(|f|f.height()).sum::<u32>();
+        if height>CELL_CAP{return Err(Error::Capacity);}
+        let old=stage.changed.get(&src.cell).ok_or(Error::Custody)?;
+        old_rows+=old.len();new_rows+=src.parts.len();
+        if *old!=src.parts{mark(&mut stage.dirty,src.cell%canvas_w,src.cell/canvas_w);}
+    }
+    stage.rows=stage.rows.checked_sub(old_rows).and_then(|n|n.checked_add(new_rows)).ok_or(Error::Custody)?;
+    if stage.rows>MAX_FRAGMENTS{return Err(Error::Limit);}
+    for src in field.into_iter().filter(|s|s.writable){stage.changed.insert(src.cell,src.parts);}
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn layer(w:u32,h:u32)->Layer{
+        Layer::empty(Owner::new(27,1,Extent::new(w,h).unwrap(),planes::PALETTE_LAYOUT).unwrap()).unwrap()
+    }
+    fn add(l:&mut Layer,i:u32,n:[u32;CHANNELS],depth:f64)->CohortId{
+        let stock=Stock::new(n).unwrap();
+        let mut supply=l.fresh_supply(stock,Formulation::default(),depth,1.0,0.5).unwrap();
+        l.deposit(l.owner(),&mut supply,i,true,stock.volume()).unwrap().cohort
+    }
+    fn motion(x:i16,y:i16)->Motion{Motion{x,y}}
+    fn rates(drag:u16,leveling:u16)->Rates{
+        Rates{drag,leveling,pickup:0,deposit:0,setting:0,..Rates::default()}
+    }
+    fn extent(l:&Layer)->Rect{
+        let(w,h)=l.owner().extent().size();
+        Rect::new(l.owner().extent(),0,0,w,h).unwrap()
+    }
+    fn pulse<'a>(l:&Layer,allowed:&'a[bool],touch:&'a[u16],m:Motion)->FlowPulse<'a>{
+        FlowPulse{contact:Pulse{rect:extent(l),writable:allowed,touch},motion:m}
+    }
+    #[test]
+    fn exact_one_face_per_real_pulse_preserves_age_and_signed_custody(){
+        let mut l=layer(3,1);
+        let id=add(&mut l,0,[100,0,0,0,100],0.5);
+        let p=pulse(&l,&[true;3],&[ONE;3],motion(ONE as i16,0));
+        let before=l.encode();
+        assert!(matches!(stage(&l,l.owner(),None,1000,&[p.contact],rates(ONE,0)),Err(Error::Unsupported)));
+        let a=stage_with_flow(&l,l.owner(),None,1000,&[p],rates(ONE,0)).unwrap().unwrap();
+        assert_eq!(a.after().cell(0).unwrap().height(),0);
+        assert_eq!(a.after().cell(1).unwrap().height(),200);
+        assert_eq!(a.after().cell(2).unwrap().height(),0);
+        assert_eq!(a.after().cell_fragments(1).unwrap()[0].cohort(),id);
+        assert_eq!(a.after().cohort(id),l.cohort(id));
+        assert_eq!(a.flow().moved,200);assert_eq!(a.flow().edges,1);
+        assert_eq!(a.flow().signed,[200,0]);assert_eq!(a.flow().directions[1],[100,0,0,0,100]);
+        assert_eq!(a.flow().cohorts[0].cohort,id);
+        assert_eq!(l.encode(),before);
+        let b=stage_with_flow(&l,l.owner(),None,1000,&[p,p],rates(ONE,0)).unwrap().unwrap();
+        assert_eq!(b.after().cell(2).unwrap().height(),200);
+        assert_eq!(b.flow().moved,400);assert_eq!(b.flow().edges,2);assert_eq!(b.flow().signed,[400,0]);
+        assert_eq!(b.after().owner().revision(),l.owner().revision()+1);
+        assert_eq!(b.after().custody(),l.custody());
+        assert!(b.after().encode().starts_with(MAGIC));
+        let (_,receipt)=b.commit_state(&mut l,None).unwrap();assert_eq!(receipt.signed,[400,0]);
+        assert_eq!(l.cell(2).unwrap().height(),200);
+    }
+    #[test]
+    fn aged_mixed_donor_moves_mobile_channels_and_same_exact_history_only(){
+        let mut l=layer(3,1);
+        let old=add(&mut l,0,[4000,0,0,0,4000],0.5);
+        l.advance(l.owner(),Environment::default(),8*36).unwrap();
+        let young=add(&mut l,0,[0,4000,0,0,4000],2.0);
+        let old_phase=*l.cohort(old).unwrap();
+        let young_phase=*l.cohort(young).unwrap();
+        let fixed=l.cell(0).unwrap().fixed();assert!(fixed.volume()>0);
+        let p=pulse(&l,&[true;3],&[ONE;3],motion(ONE as i16,0));
+        let a=stage_with_flow(&l,l.owner(),None,2000,&[p],rates(ONE,0)).unwrap().unwrap();
+        assert_eq!(a.after().cell(0).unwrap().fixed(),fixed);
+        assert_eq!(a.after().cell(1).unwrap().fixed(),Stock::EMPTY);
+        assert_eq!(a.after().cell_fragments(1).unwrap().len(),2);
+        assert_eq!(*a.after().cohort(old).unwrap(),old_phase);
+        assert_eq!(*a.after().cohort(young).unwrap(),young_phase);
+        assert_eq!(a.after().custody(),l.custody());
+        assert_eq!(a.after().cohort_custody(old),l.cohort_custody(old));
+        assert_eq!(a.after().cohort_custody(young),l.cohort_custody(young));
+        assert_eq!(a.flow().cohorts.len(),2);
+        let older=&a.flow().cohorts[0];let younger=&a.flow().cohorts[1];
+        assert!(older.directions[1][0]>0&&younger.directions[1][1]>0);
+        assert!(older.directions[1].iter().sum::<u64>()<younger.directions[1].iter().sum::<u64>());
+        assert_eq!(a.after().cell(2).unwrap().height(),0);
+        assert_eq!(Layer::decode(&a.after().encode()).unwrap(),*a.after());
+    }
+    #[test]
+    fn actual_convergence_uses_original_recipient_space_not_outgoing_credit(){
+        let mut l=layer(3,3);
+        // North and west are higher than the almost-full center. East is
+        // empty: center has real east outflow, but that cannot lend capacity
+        // to the converging original west-drag/north-level faces.
+        let north=add(&mut l,1,[32000,0,0,0,33535],0.5);
+        let west=add(&mut l,3,[0,32000,0,0,33535],1.0);
+        let mid=add(&mut l,4,[0,0,32000,0,33530],2.0);
+        let allowed=[false,true,false,true,true,true,false,false,false];
+        let p=pulse(&l,&allowed,&[ONE;9],motion(ONE as i16,0));
+        let a=stage_with_flow(&l,l.owner(),None,10000,&[p],rates(ONE,ONE)).unwrap().unwrap();
+        let c=a.after().cell_fragments(4).unwrap();
+        let incoming:u32=c.iter().filter(|f|f.cohort()!=mid).map(|f|f.height()).sum();
+        assert!(incoming>0&&incoming<=5);
+        assert!(a.after().cell_fragments(5).unwrap().iter().any(|f|f.cohort()==mid));
+        assert!(a.flow().cohorts.iter().any(|f|f.cohort==west));
+        // At tiny one-quantum cap north's share may round away in face order;
+        // no more than original center room is EVER accepted from both.
+        assert!(a.after().cohort_custody(north)==l.cohort_custody(north));
+        assert!(a.after().cohort_custody(west)==l.cohort_custody(west));
+        assert_eq!(a.after().custody(),l.custody());
+    }
+    #[test]
+    fn masked_and_diagonal_actual_contact_never_corner_jumps_or_moves_forbidden(){
+        let mut l=layer(2,2);
+        let id=add(&mut l,0,[100,0,0,0,100],0.5);
+        let p=pulse(&l,&[true,false,true,true],&[ONE;4],motion(512,512));
+        let a=stage_with_flow(&l,l.owner(),None,1000,&[p],rates(ONE,0)).unwrap().unwrap();
+        assert_eq!(a.after().cell(0).unwrap().height(),100);
+        assert_eq!(a.after().cell(1).unwrap().height(),0);
+        assert_eq!(a.after().cell(2).unwrap().height(),100);
+        assert_eq!(a.after().cell(3).unwrap().height(),0);
+        assert_eq!(a.after().cell_fragments(2).unwrap()[0].cohort(),id);
+        assert_eq!(a.flow().signed,[0,100]);
+        let z=pulse(&l,&[true;4],&[0;4],motion(ONE as i16,0));
+        assert!(stage_with_flow(&l,l.owner(),None,1000,&[z],rates(ONE,0)).unwrap().is_none());
+        let no=pulse(&l,&[false,true,true,true],&[ONE;4],motion(ONE as i16,0));
+        assert!(stage_with_flow(&l,l.owner(),None,1000,&[no],rates(ONE,ONE)).unwrap().is_none());
+    }
+    #[test]
+    fn real_levelling_moves_down_total_height_without_contact_direction_or_fixed(){
+        let mut l=layer(2,1);
+        add(&mut l,0,[4000,0,0,0,4000],0.5);
+        l.advance(l.owner(),Environment::default(),8*24).unwrap();
+        let fixed=l.cell(0).unwrap().fixed();assert!(fixed.volume()>0);
+        let p=pulse(&l,&[true;2],&[0;2],Motion::default());
+        let a=stage_with_flow(&l,l.owner(),None,1000,&[p],rates(0,ONE)).unwrap().unwrap();
+        assert!(a.flow().moved>0);assert!(a.flow().signed[0]>0);
+        assert_eq!(a.after().cell(0).unwrap().fixed(),fixed);
+        assert_eq!(a.after().cell(1).unwrap().fixed(),Stock::EMPTY);
+        assert_eq!(a.after().custody(),l.custody());
+        let mut b=layer(2,1);add(&mut b,0,[100,0,0,0,100],0.5);add(&mut b,1,[0,100,0,0,100],0.5);
+        assert!(stage_with_flow(&b,b.owner(),None,1000,&[pulse(&b,&[true;2],&[ONE;2],Motion::default())],rates(0,ONE)).unwrap().is_none());
+    }
+    #[test]
+    fn overfull_four_age_recipient_refuses_entire_stage_without_dropping_cohort(){
+        let mut l=layer(3,1);
+        add(&mut l,0,[100,0,0,0,100],0.5);
+        for d in [1.,2.,3.,4.]{add(&mut l,1,[0,100,0,0,100],d);}
+        let before=l.encode();
+        let p=pulse(&l,&[true;3],&[ONE;3],motion(ONE as i16,0));
+        // Use partial mobility so each of four old cohorts remains in cell1.
+        let r=Rates{mobility:ONE/2,..rates(ONE,0)};
+        assert!(matches!(stage_with_flow(&l,l.owner(),None,1000,&[p],r),Err(Error::Limit)));
+        assert_eq!(l.encode(),before);
+    }
+    #[test]
+    fn actual_flow_then_pickup_cannot_redeposit_same_dab_and_export_stays_typed(){
+        let mut l=layer(3,1);
+        let id=add(&mut l,0,[100,0,0,0,100],0.5);
+        let p=pulse(&l,&[true;3],&[ONE;3],motion(ONE as i16,0));
+        let r=Rates{pickup:ONE,deposit:ONE,..rates(ONE,0)};
+        let a=stage_with_flow(&l,l.owner(),None,1000,&[p],r).unwrap().unwrap();
+        assert_eq!(a.flow().moved,200);assert_eq!(a.receipt().picked,200);assert_eq!(a.receipt().deposited,0);
+        assert!(a.after().fragments().is_empty());
+        assert_eq!(a.prepared().returned()[0].cohort,Some(id));
+        assert_eq!(a.prepared().returned()[0].stock.volume(),200);
+        assert_eq!(a.after().cohort(id).unwrap().retired_at(),Some(0));
+        assert!(a.after().encode().starts_with(EXPORT_MAGIC));
+        assert_eq!(Layer::decode(&a.after().encode()).unwrap(),*a.after());
+    }
+    #[test]
+    fn invalid_tangent_unsupported_setting_and_disabled_flow_keep_legacy_exact(){
+        let mut l=layer(2,1);
+        add(&mut l,0,[100,0,0,0,100],1.0);
+        let p=pulse(&l,&[true;2],&[ONE;2],motion(ONE as i16,1));
+        let before=l.encode();
+        assert!(matches!(stage_with_flow(&l,l.owner(),None,1000,&[p],rates(ONE,0)),Err(Error::Amount)));
+        let p=pulse(&l,&[true;2],&[ONE;2],Motion::default());
+        assert!(matches!(stage_with_flow(&l,l.owner(),None,1000,&[p],Rates{setting:1,..rates(ONE,0)}),Err(Error::Unsupported)));
+        let r=Rates{pickup:ONE/2,deposit:0,..rates(0,0)};
+        let a=stage(&l,l.owner(),None,1000,&[p.contact],r).unwrap().unwrap();
+        let b=stage_with_flow(&l,l.owner(),None,1000,&[p],r).unwrap().unwrap();
+        assert_eq!(a.after().encode(),b.after().encode());
+        assert_eq!(a.receipt(),b.receipt());assert_eq!(*b.flow(),FlowReceipt::default());
+        assert_eq!(l.encode(),before);
+    }
+}

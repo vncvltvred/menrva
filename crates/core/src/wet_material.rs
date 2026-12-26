@@ -59,6 +59,28 @@ impl Default for WetSettings {
         drag:350,leveling:120,pickup:200,deposit:300}}
 }
 impl WetSettings {
+    /// Explicitly map an original Oil Studio material-study catalogue ID to
+    /// editable virtual wet transport starting values. The installed RGB
+    /// brush copy, current actual material slot, binder, bristle, palette
+    /// and curing formulation are independent and never inferred.
+    /// Only five supported authored hints map; chronological first native
+    /// mode omits leveling and disables untracked directional drag.
+    pub fn with_oil_study(self,id:u16,chronological:bool)->Option<Self>{
+        if !self.valid(){return None;}
+        let h=crate::oil_studio::preset(id)?.future;
+        if h.values().into_iter().any(|n|n>100){return None;}
+        let rate=|value:u8|((u32::from(value)*u32::from(t::ONE)+50)/100)as u16;
+        let mapped=Self{
+            stroke_load:u32::from(h.load_capacity)*8500,
+            deposit:rate(h.deposit_amount),
+            pickup:rate(h.pickup_fraction),
+            viscosity:rate(h.flow_resistance),
+            leveling:if chronological{0}else{rate(h.leveling)},
+            drag:if chronological{0}else{self.drag},
+            ..self
+        };
+        mapped.valid().then_some(mapped)
+    }
     fn valid(self)->bool {
         self.stroke_load<=t::BRUSH_CAP/2&&
         [self.binder_share,self.mobility,self.viscosity,self.drag,self.leveling,self.pickup,self.deposit].iter().all(|&n|n<=t::ONE)
@@ -74,6 +96,37 @@ impl WetSettings {
         BrushLoad::new((self.stroke_load*2).max(t::CELL_CAP),Stock::new(stock)?)
     }
 }
+#[cfg(test)]
+mod catalogue_material_tests{
+    use super::*;
+    #[test]
+    fn oil_catalogue_all_100_unique_explicit_wet_drafts_and_age_subset(){
+        let base=WetSettings{material:WetPigment::DeepBlue,bristle:WetBristle::Fan,
+            continuous_contact:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
+        let(mut general,mut age)=(std::collections::HashSet::new(),std::collections::HashSet::new());
+        for id in 1..=100{
+            let p=base.with_oil_study(id,false).unwrap();let a=base.with_oil_study(id,true).unwrap();
+            assert_eq!((p.material,p.bristle,p.continuous_contact,p.binder_share,p.mobility,p.drag),
+                (base.material,base.bristle,base.continuous_contact,base.binder_share,base.mobility,base.drag));
+            assert_eq!((a.drag,a.leveling),(0,0));
+            assert_eq!((a.material,a.bristle,a.continuous_contact,a.binder_share,a.mobility),
+                (base.material,base.bristle,base.continuous_contact,base.binder_share,base.mobility));
+            assert!(p.valid()&&a.valid());
+            general.insert((p.stroke_load,p.deposit,p.pickup,p.viscosity,p.leveling));
+            age.insert((a.stroke_load,a.deposit,a.pickup,a.viscosity));
+        }
+        assert_eq!((general.len(),age.len()),(100,100));
+        let a=base.with_oil_study(1,false).unwrap();
+        let b=base.with_oil_study(11,false).unwrap();
+        let c=base.with_oil_study(71,false).unwrap();
+        assert_eq!((a.stroke_load,a.deposit,a.pickup,a.viscosity,a.leveling),(637500,369,82,492,737));
+        assert_eq!((b.stroke_load,b.deposit,b.pickup,b.viscosity,b.leveling),(238000,41,61,184,983));
+        assert_eq!((c.stroke_load,c.deposit,c.pickup,c.viscosity,c.leveling),(833000,1024,72,922,82));
+        assert!(base.with_oil_study(0,false).is_none()&&base.with_oil_study(101,false).is_none());
+        assert!(WetSettings{binder_share:1025,..base}.with_oil_study(1,false).is_none());
+    }
+}
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct WetReceipt {
     pub introduced:u32,pub returned:u32,pub moved:u64,pub picked:u64,pub deposited:u64,

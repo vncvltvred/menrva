@@ -38,6 +38,7 @@ pub struct Work {
     // Only the full-spectrum route owns these exact counters. Legacy
     // cache_hits/evaluations preserve their old representative-band meaning.
     pub full_spectral:bool,pub unique_spectra:u32,pub repeated_pixels:u32,pub clipped_pixels:u32,
+    pub operation_hits:u32,
 }
 #[derive(Debug)]
 pub struct Region { pub rect:Rect,pub rgba:Vec<u8>,pub work:Work }
@@ -257,7 +258,25 @@ impl Renderer {
     /// supplies actual complete post-transaction cells including the additional
     /// one-cell read halo. No missing unloaded/omitted cell becomes empty.
     /// Domain edges clamp to the actual edge, never to the ROI edge.
-    pub fn region(&mut self,size:[usize;2],changed:Rect,mut cell:impl FnMut(usize,usize)->Option<Cell>)->Result<Region,Error>{
+    pub fn region(&mut self,size:[usize;2],changed:Rect,cell:impl FnMut(usize,usize)->Option<Cell>)->Result<Region,Error>{
+        self.region_inner(size,changed,cell,None)
+    }
+
+    pub(crate) fn projection_operation(&self)->Option<spectral::ProjectionOperation>{
+        self.spectral.as_ref().map(Projector::operation)
+    }
+
+    /// Use one shared exact solution memo for all tiles of an explicit
+    /// owner operation. Legacy 3-band rendering is unchanged (None).
+    pub(crate) fn region_in_operation(&mut self,size:[usize;2],changed:Rect,
+        cell:impl FnMut(usize,usize)->Option<Cell>,memo:&mut Option<spectral::ProjectionOperation>)
+        ->Result<Region,Error>{
+        if self.spectral.is_some()!=memo.is_some(){return Err(Error::Receipt);}
+        self.region_inner(size,changed,cell,memo.as_mut())
+    }
+
+    fn region_inner(&mut self,size:[usize;2],changed:Rect,mut cell:impl FnMut(usize,usize)->Option<Cell>,
+        memo:Option<&mut spectral::ProjectionOperation>)->Result<Region,Error>{
         let [w,h]=size;
         if w==0||h==0||w>MAX_CANVAS||h>MAX_CANVAS||changed.w>MAX_MUTATION||changed.h>MAX_MUTATION||!changed.fits(size){
             return Err(Error::Extent);
@@ -275,22 +294,29 @@ impl Renderer {
             let id=projector.palette().id();
             let spectral_rect=spectral::Rect{x:rect.x,y:rect.y,w:rect.w,h:rect.h};
             let mut nonempty=0u32;
-            let output=projector.region_with(id,size,spectral_rect,|x,y|{
+            let source_stock=|x:usize,y:usize|{
                 let c=at(x,y).ok()?;
                 spectral::combined_stock(c.mobile().units(),c.fixed().units()).ok()
-            },|x,y,p|{
+            };
+            let display=|x:usize,y:usize,p:spectral::Projected|{
                 let source=|x,y|at(x,y).map_err(|_|spectral::Error::MissingCell);
                 let center=source(x,y)?;
                 let near=[source(x.saturating_sub(1),y)?.height(),source((x+1).min(w-1),y)?.height(),
                     source(x,y.saturating_sub(1))?.height(),source(x,(y+1).min(h-1))?.height()];
                 if center.height()>0{nonempty+=1;}
                 spectral_display(center,near,p)
-            }).map_err(Error::Spectral)?;
+            };
+            let output=if let Some(memo)=memo{
+                projector.region_in_operation(id,size,spectral_rect,source_stock,display,memo)
+            }else{
+                projector.region_with(id,size,spectral_rect,source_stock,display)
+            }.map_err(Error::Spectral)?;
             let sw=output.work;
             return Ok(Region{rect,rgba:output.rgba,work:Work{
                 output_pixels:sw.output_pixels,nonempty_pixels:nonempty,
                 cache_hits:sw.cache_hits,evaluations:sw.evaluations,full_spectral:true,
                 unique_spectra:sw.unique_spectra,repeated_pixels:sw.repeated_pixels,clipped_pixels:sw.clipped_pixels,
+                operation_hits:sw.operation_hits,
             }});
         }
         let mut rgba=Vec::with_capacity(rect.w*rect.h*4);let mut work=Work::default();

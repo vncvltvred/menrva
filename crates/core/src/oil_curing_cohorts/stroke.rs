@@ -6,7 +6,9 @@
 //! network is never picked up or moved; old mobile left on the brush at lift
 //! is a typed export receipt, not automatically fresh paint for another stroke.
 use super::*;
-use crate::oil_transport::{Rates, BRUSH_CAP, ONE};
+use crate::oil_transport::{Motion, Rates, BRUSH_CAP, ONE};
+mod flow;
+pub use flow::{CohortFlow,FlowPrepared,FlowPulse,FlowReceipt};
 use std::collections::BTreeMap;
 
 pub const MAX_DABS: usize = 512;
@@ -152,12 +154,12 @@ struct CellOffer {
 /// Exact before-state admission and worst-case bounds precede cloning or
 /// mutation. A pulse is already-rasterized actual contact (0..=1024); a
 /// forbidden cell is never read as a donor nor used as a receiver.
-fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates) -> Result<u32, Error> {
+fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow:bool) -> Result<u32, Error> {
     if pulses.len() > MAX_DABS { return Err(Error::Limit); }
-    if rates.drag != 0 || rates.leveling != 0 || rates.setting != 0 {
+    if rates.setting != 0 || (!flow && (rates.drag != 0 || rates.leveling != 0)) {
         return Err(Error::Unsupported);
     }
-    if [rates.mobility,rates.viscosity,rates.pickup,rates.deposit].into_iter().any(|n|n>ONE) {
+    if [rates.mobility,rates.viscosity,rates.pickup,rates.deposit,rates.drag,rates.leveling].into_iter().any(|n|n>ONE) {
         return Err(Error::Amount);
     }
     let mut cells = 0usize;
@@ -182,7 +184,7 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates) -> Result<u32, E
     // Per cell: row grouping, <=4 constituent pickup, <=65 distinct lot
     // shares/channel samples in worst case, plus bounded book lookup. Skip
     // actual zero contacts in the pulse, but charge their whole raster ROI.
-    let per_cell=64 + (layer.cohorts.len() as u64+2)*12;
+    let per_cell=64 + (layer.cohorts.len() as u64+2)*12 + if flow{192}else{0};
     if (cells as u64).saturating_mul(per_cell)>MAX_STROKE_WORK {
         return Err(Error::Limit);
     }
@@ -385,15 +387,46 @@ fn cohort_sums(layer:&Layer)->Result<Vec<Custody>,Error>{
 pub fn stage(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
     pulses:&[Pulse<'_>],rates:Rates)->Result<Option<Prepared>,Error>
 {
+    stage_inner(layer,expected,source,capacity,pulses,None,rates)
+        .map(|p|p.map(|(prepared,_)|prepared))
+}
+
+/// Distinct opt-in age-aware flow. The caller must supply the actual
+/// normalized signed raster tangent for every settled contact, not a guessed
+/// displacement; the old stage still refuses unsupported flow exactly.
+pub fn stage_with_flow(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[FlowPulse<'_>],rates:Rates)->Result<Option<FlowPrepared>,Error>
+{
+    if pulses.len()>MAX_DABS{return Err(Error::Limit);}
+    if pulses.iter().any(|p|!flow::valid_motion(p.motion)){return Err(Error::Amount);}
+    let contacts=pulses.iter().map(|p|p.contact).collect::<Vec<_>>();
+    let motions=pulses.iter().map(|p|p.motion).collect::<Vec<_>>();
+    stage_inner(layer,expected,source,capacity,&contacts,Some(&motions),rates)
+        .map(|p|p.map(|(prepared,flow)|FlowPrepared{prepared,flow}))
+}
+
+fn stage_inner(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[Pulse<'_>],motions:Option<&[Motion]>,rates:Rates)->Result<Option<(Prepared,FlowReceipt)>,Error>
+{
     layer.check(expected)?;
-    let contact_cells=preflight(layer,pulses,rates)?;
+    if motions.is_some_and(|m|m.len()!=pulses.len()){return Err(Error::Custody);}
+    let active_flow=motions.is_some()&&(rates.drag>0||rates.leveling>0);
+    let contact_cells=preflight(layer,pulses,rates,active_flow)?;
     let mut brush=Brush::start(layer,source,capacity)?;
     let introduced=source.map_or(Stock::EMPTY,|s|s.stock).units();
     let mut receipt=Receipt{introduced,returned_fresh:[0;CHANNELS],returned_existing:[0;CHANNELS],
         deposited_fresh:[0;CHANNELS],picked:0,deposited:0,pulses:pulses.len() as u16,contact_cells,dirty:None};
-    if pulses.is_empty()||(rates.pickup==0&&rates.deposit==0){return Ok(None);}
+    if pulses.is_empty()||(rates.pickup==0&&rates.deposit==0&&!active_flow){return Ok(None);}
     let mut work=Stage::start(layer);
-    for &p in pulses{pulse(&mut work,source,&mut brush,p,rates,&mut receipt)?;}
+    let mut flux=FlowReceipt::default();
+    for (i,&p) in pulses.iter().enumerate(){
+        if active_flow{
+            let m=motions.and_then(|m|m.get(i)).copied().ok_or(Error::Custody)?;
+            flow::advect(&mut work,&brush,p,m,rates,&mut flux)?;
+        }
+        if rates.pickup>0||rates.deposit>0{pulse(&mut work,source,&mut brush,p,rates,&mut receipt)?;}
+    }
+    flux.finalize()?;
     receipt.deposited_fresh=work.fresh_placed;
     receipt.dirty=work.dirty;
     let fresh_id=work.fresh;
@@ -444,8 +477,8 @@ pub fn stage(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u3
     }
     if after==*layer{return Ok(None);}
     after.owner=expected.advanced()?;
-    Ok(Some(Prepared{owner:expected,before:layer.encode(),source:source.map(SupplyKey::of),
-        after,returned,receipt}))
+    Ok(Some((Prepared{owner:expected,before:layer.encode(),source:source.map(SupplyKey::of),
+        after,returned,receipt},flux)))
 }
 
 #[cfg(test)]

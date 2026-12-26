@@ -175,6 +175,8 @@ pub(crate) struct FullSetting {
     pub planes:planes::RawPlanes,
     pub visible:Vec<u8>,
     pub fixed:u64,
+    #[cfg(test)]
+    pub spectral_work:Option<crate::spectral_palette::OperationWork>,
 }
 fn tiles(extent:Extent)->impl Iterator<Item=Rect> {
     let(w,h)=extent.size();
@@ -227,10 +229,11 @@ pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut 
         if before.mobile[i]+before.fixed[i]!=after.mobile[i]+after.fixed[i]||after.fixed[i]<before.fixed[i]{return Err(Error::Custody)}
     }
     let mut visible=vec![0;extent.plane_bytes()];
+    let mut memo=renderer.projection_operation();
     for r in tiles(extent){
         let(x,y,rw,rh)=r.xywh();
-        let rendered=renderer.region([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,w:rw as usize,h:rh as usize},
-            |x,y|cells.get(y*w as usize+x).copied()).map_err(Error::Projection)?;
+        let rendered=renderer.region_in_operation([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,w:rw as usize,h:rh as usize},
+            |x,y|cells.get(y*w as usize+x).copied(),&mut memo).map_err(Error::Projection)?;
         // Halo may be 258 wide. Copy directly into the checked full rectangle.
         let rr=rendered.rect;let stride=rr.w*4;
         for row in 0..rr.h{
@@ -238,7 +241,10 @@ pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut 
             visible[dst..dst+stride].copy_from_slice(&rendered.rgba[row*stride..(row+1)*stride]);
         }
     }
-    Ok(Some(FullSetting{planes:new,visible,fixed}))
+    Ok(Some(FullSetting{planes:new,visible,fixed,
+        #[cfg(test)]
+        spectral_work:memo.as_ref().map(crate::spectral_palette::ProjectionOperation::work),
+    }))
 }
 
 #[cfg(test)]
@@ -266,6 +272,49 @@ mod setting_tests{
         let after=planes::validate_full(extent,&edit.planes).unwrap();
         assert_eq!(after.fixed[0]+after.mobile[0],8192);
         assert!(edit.visible[3]>0);
+    }
+
+    #[test]
+    #[ignore="needs original local CIE D65 and CIE1931 files"]
+    fn actual_full_setting_reuses_exact_colliding_spectra_across_tiles(){
+        let [palette,_]=oil_render::spectral_fixture_pair();
+        let extent=Extent::new(512,4).unwrap();
+        let mut raw=planes::empty_full(extent);
+        let input=|x:usize|if x%2==0{[1000,0,0,0,500]}else{[9192,0,0,0,500]};
+        for r in tiles(extent){
+            let(x,_,w,h)=r.xywh();
+            let cells=(0..w as usize*h as usize).map(|i|
+                Cell::new(t::Stock::new(input(x as usize+i%w as usize)).unwrap(),t::Stock::EMPTY).unwrap()).collect();
+            let part=Region::of_film(r,&Film::from_cells(w as usize,h as usize,cells).unwrap()).unwrap();
+            for (dst,src) in raw.iter_mut().zip(part.planes()){patch_rows(512,dst,r,src);}
+        }
+        let source=planes::validate_full(extent,&raw).unwrap();
+        let mut optimized=Renderer::for_palette(palette.clone());
+        let edit=setting(extent,&raw,32768,&mut optimized).unwrap().unwrap();
+        let actual=edit.spectral_work.unwrap();
+        assert_eq!((actual.unique_spectra,actual.evaluations,actual.operation_hits),(2,2,2));
+        let after=planes::validate_full(extent,&edit.planes).unwrap();
+        for i in 0..t::CHANNELS{assert_eq!(source.mobile[i]+source.fixed[i],after.mobile[i]+after.fixed[i]);}
+        // Independently use the exact untouched normal per-region entry on
+        // both tiles, including true halo samples. Same geometry/stock,
+        // original direct-map reuse causes one extra collision evaluation.
+        let cell=|x:usize,_|{
+            let total=input(x);
+            let fixed=total.map(|q|(u64::from(q)*32768/65535)as u32);
+            let mobile=std::array::from_fn(|i|total[i]-fixed[i]);
+            Some(Cell::new(t::Stock::new(mobile).unwrap(),t::Stock::new(fixed).unwrap()).unwrap())
+        };
+        let mut old=Renderer::for_palette(palette);let mut old_solves=0;
+        for x in [0,256]{
+            let r=old.region([512,4],oil_render::Rect{x,y:0,w:256,h:4},cell).unwrap();
+            old_solves+=r.work.evaluations;
+            for y in r.rect.y..r.rect.y+r.rect.h{
+                let start=(y*512+r.rect.x)*4;
+                let source=(y-r.rect.y)*r.rect.w*4;
+                assert_eq!(&edit.visible[start..start+r.rect.w*4],&r.rgba[source..source+r.rect.w*4]);
+            }
+        }
+        assert_eq!(old_solves,3);
     }
 
     #[test]

@@ -1338,6 +1338,62 @@ fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens(){
 }
 
 #[test]
+fn actual_oil_catalogue_draft_changes_native_finite_pen_stock_without_rgb_rebinding(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment},oil_transport_planes as planes};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED NATIVE OIL CATALOGUE");return};
+    let dir=folder("oil-catalogue-native");
+    let base=WetSettings{material:WetPigment::DeepBlue,..WetSettings::default()};
+    let mut actual_results=Vec::new();
+    for id in [11,71]{
+        let s=new_canvas(&gpu,96,96);
+        let layer=procraft_engine::document::LayerId(current(&s));
+        let extent=planes::Extent::new(96,96).unwrap();
+        let read=|s:&CanvasSession|{
+            let mut guard=s.shared.lock();let st=&mut *guard;
+            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+            c.render(g,&mut st.doc,None);
+            let visible=c.read_layer(g,layer).unwrap();
+            let raw=c.store(layer).map(|store|store.planes.iter().map(|id|c.read_layer(g,*id).unwrap()).collect::<Vec<_>>());
+            (visible,raw)
+        };
+        s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+        s.set_color(0.8,0.2,0.1); // unrelated RGB, chosen actual material is blue
+        let original=s.current_brush();
+        let before=read(&s);
+        let settings=base.with_oil_study(id,false).unwrap();
+        assert_eq!(read(&s),before,"creating a draft cannot paint");
+        assert!(s.set_wet_material_settings(Some(settings)));
+        assert_eq!(s.current_brush(),original);
+        assert_eq!(read(&s),before,"activating a draft cannot paint");
+        let sample=|i:u32|PenSample{x:25.+3.*i as f32,y:40.,pressure:0.85,tilt:0.4,
+            orientation:0.6,roll:0.,time_ms:100.+4.*f64::from(i)};
+        s.stroke_begin(PointerKind::Stylus,vec![sample(0)]);
+        s.stroke_add((1..12).map(sample).collect());
+        s.stroke_end(vec![sample(12)]);
+        let painted=read(&s);let receipt=s.wet_material_receipt().unwrap();
+        assert_eq!(receipt.introduced,settings.stroke_load);
+        assert!(receipt.deposited>0&&receipt.source[1]>0&&receipt.source[0]==0);
+        let stock=planes::validate_full(extent,painted.1.as_ref().unwrap()).unwrap();
+        assert!(stock.mobile[1]>0&&stock.mobile[0]==0);
+        for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(receipt.returned_stock[i]),
+            u64::from(receipt.source[i]));}
+        assert!(s.undo().is_some());assert_eq!(read(&s),before);
+        assert!(s.redo().is_some());assert_eq!(read(&s),painted);
+        if id==71{
+            assert!(s.save_if_idle(text(&dir)).unwrap());
+            drop(s);
+            let peer=opened(&dir,&gpu);assert_eq!(read(&peer),painted);
+            assert!(peer.wet_material_settings().is_none());
+        }
+        actual_results.push((receipt,painted));
+    }
+    assert!(actual_results[1].0.deposited>actual_results[0].0.deposited);
+    assert_ne!(actual_results[1].1,actual_results[0].1);
+    assert_eq!(gpu.errors(),0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment},oil_transport_planes as planes,oil_curing};
     let Some(gpu)=gpu()else{eprintln!("SKIPPED WET MATERIAL NATIVE");return};
@@ -1577,6 +1633,185 @@ fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
     assert_eq!(gpu.errors(),0);
     drop(o);std::fs::remove_dir_all(&dir).unwrap();
     eprintln!("BOUND AGED NATIVE EXECUTED: actual spectral pen, zero-O2 metadata-only time, oxidative fixed stock, independent new age, typed returned old lots, strict book/raw and history/reopen");
+}
+
+#[test]
+#[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+fn actual_bound_aged_material_signed_flow_two_ages_leveling_and_both_native_carriers(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment,CureSettings},
+        oil_curing::{Environment,OilFamily,Medium,Formulation},
+        oil_curing_cohorts::{Layer as Book,CohortId,stroke::FlowReceipt},
+        oil_transport_planes as planes,oil_transport as t};
+    // This explicitly selected native test must not pass by silently skipping.
+    let gpu=gpu().expect("actual native material flow needs GPU");
+    let [palette,foreign]=crate::oil_render::spectral_fixture_pair();
+    let dir=folder("bound-aged-native-flow");
+    let extent=planes::Extent::new(96,96).unwrap();
+    let s=new_canvas(&gpu,96,96);
+    let original_layer=procraft_engine::document::LayerId(current(&s));
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let snapshot=|session:&CanvasSession|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let(canvas,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        canvas.render(g,&mut st.doc,None);
+        let layer=st.doc.current();
+        let visible=canvas.read_layer(g,layer).unwrap();
+        let store=canvas.store(layer).expect("actual admitted bound age owner");
+        assert_eq!(store.kind,procraft_gpu::STORE_OIL_BOUND);
+        let binding=store.material.as_ref().unwrap().clone();
+        let raw=store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
+        let owner=planes::Owner::new(layer.0,binding.revision(),extent,planes::PALETTE_LAYOUT).unwrap();
+        let book=Book::decode_checked(owner,binding.cohorts().unwrap().bytes().unwrap(),&raw).unwrap();
+        (visible,raw,binding,book)
+    };
+    let stroke=|session:&CanvasSession,from:(f32,f32),to:(f32,f32),time:f64|{
+        let point=|i:u32|{let f=i as f32/12.;PenSample{x:from.0+(to.0-from.0)*f,y:from.1+(to.1-from.1)*f,
+            pressure:0.85,tilt:0.45,orientation:0.65,roll:0.,time_ms:time+f64::from(i)*5.}};
+        session.stroke_begin(PointerKind::Stylus,vec![point(0)]);
+        session.stroke_predict(vec![PenSample{x:90.,y:90.,..point(2)}]);
+        session.stroke_add((1..12).map(point).collect());
+        session.stroke_end(vec![point(12)]);
+    };
+    let base=WetSettings{drag:0,leveling:0,pickup:0,..WetSettings::default()};
+    let first=CureSettings{formulation:Formulation{oil:OilFamily::LinseedLike,medium:Medium::Neat},
+        depth:0.5,initial_oxygen:1.0,conditioning:0.5};
+    assert!(s.set_bound_wet_material_settings(base,Some(palette.clone()),Some(first)));
+    stroke(&s,(25.,40.),(59.,40.),100.);
+    let initial=snapshot(&s);
+    let old=initial.3.fragments()[0].cohort();
+    assert!(s.wet_material_receipt().unwrap().deposited>0);
+    assert!(s.wet_cohort_receipt().unwrap().flow.is_none());
+    assert!(s.advance_bound_wet_material(Environment::default(),8*24));
+    let aged=snapshot(&s);
+    assert_eq!(aged.3.clock(),8*24);
+    assert!(aged.3.custody().fixed.iter().sum::<u64>()>0);
+    assert!(aged.3.custody().mobile.iter().sum::<u64>()>0);
+    assert!(s.wet_cohort_receipt().unwrap().flow.is_none());
+
+    let second=CureSettings{formulation:Formulation{oil:OilFamily::WalnutLike,medium:Medium::VolatileBearing},
+        depth:2.0,initial_oxygen:0.75,conditioning:0.5};
+    let mix=WetSettings{material:WetPigment::DeepBlue,..base};
+    assert!(s.set_bound_wet_material_settings(mix,None,Some(second)));
+    stroke(&s,(25.,40.),(59.,40.),200.);
+    let mixed=snapshot(&s);
+    assert_eq!(mixed.2.revision(),3);
+    assert_eq!(mixed.3.cohorts().len(),2);
+    let young=mixed.3.fragments().iter().find(|f|f.cohort()!=old).unwrap().cohort();
+    assert_eq!(mixed.3.cohort(young).unwrap().born(),mixed.3.clock());
+    assert_eq!(mixed.3.cohort(young).unwrap().chemistry().ticks(),0);
+    assert_eq!(mixed.3.cohort(old),aged.3.cohort(old));
+    assert!(mixed.3.fragments().windows(2).any(|f|f[0].cell()==f[1].cell()&&f[0].cohort()!=f[1].cohort()));
+    assert!(s.wet_cohort_receipt().unwrap().flow.is_none());
+
+    // A mobile-unit moment changes exactly by the sum of the actual signed
+    // face moves, once per channel and exact cohort. An unchanged owner,
+    // inverted tangent, fake receipt, hidden source, loss of an age label,
+    // or moved fixed network cannot satisfy these independently read checks.
+    let moments=|b:&Book,id:CohortId|{
+        let mut out=[[0i64;2];t::CHANNELS];
+        for f in b.fragments().iter().filter(|f|f.cohort()==id){
+            let cell=f.cell();
+            for (m,q) in out.iter_mut().zip(f.mobile()){
+                m[0]+=i64::from(cell%96)*i64::from(q);
+                m[1]+=i64::from(cell/96)*i64::from(q);
+            }
+        }
+        out
+    };
+    let fixed=|b:&Book|b.fragments().iter().filter(|f|f.fixed()!=[0;t::CHANNELS])
+        .map(|f|(f.cell(),f.cohort(),f.fixed())).collect::<Vec<_>>();
+    let witness=|before:&Book,after:&Book,flow:&FlowReceipt|{
+        assert!(flow.moved>0&&flow.edges>0);
+        assert_eq!(after.owner().revision(),before.owner().revision()+1);
+        assert_eq!(after.clock(),before.clock());
+        assert_eq!(after.cohorts(),before.cohorts());
+        assert_eq!(after.custody(),before.custody());
+        assert_eq!(fixed(after),fixed(before));
+        assert_eq!(flow.cohorts.len(),2);
+        for id in [old,young]{
+            assert_eq!(before.cohort_custody(id),after.cohort_custody(id));
+            let d=flow.cohorts.iter().find(|c|c.cohort==id).unwrap().directions;
+            assert!(d.iter().flatten().copied().sum::<u64>()>0,"both retained ages actually moved");
+            let prior=moments(before,id);let next=moments(after,id);
+            for i in 0..t::CHANNELS{
+                assert_eq!(next[i][0]-prior[i][0],d[1][i] as i64-d[3][i] as i64);
+                assert_eq!(next[i][1]-prior[i][1],d[2][i] as i64-d[0][i] as i64);
+            }
+        }
+        assert_eq!(flow.moved,flow.directions.iter().flatten().copied().sum::<u64>());
+    };
+    let drag=WetSettings{stroke_load:0,deposit:0,pickup:0,viscosity:0,mobility:t::ONE,
+        drag:t::ONE,leveling:0,..mix};
+    assert!(!s.set_bound_wet_material_settings(drag,Some(foreign.clone()),Some(second)));
+    assert!(!s.set_bound_wet_material_settings(drag,None,None));
+    assert!(!s.set_wet_material_settings(Some(drag)));
+    assert!(s.set_bound_wet_material_settings(drag,None,Some(second)));
+    let p=PenSample{x:42.,y:40.,pressure:0.85,tilt:0.,orientation:0.,roll:0.,time_ms:280.};
+    s.stroke_begin(PointerKind::Stylus,vec![p]);
+    assert!(!s.set_bound_wet_material_settings(WetSettings{drag:0,..drag},None,Some(second)));
+    assert!(!s.advance_bound_wet_material(Environment::default(),8));
+    assert!(!s.save_if_idle(text(&dir)).unwrap());
+    s.stroke_cancel();
+    assert_eq!(snapshot(&s),mixed);
+
+    stroke(&s,(25.,40.),(59.,40.),300.);
+    let east=snapshot(&s);
+    let r=s.wet_material_receipt().unwrap();let ar=s.wet_cohort_receipt().unwrap();
+    let f=ar.flow.unwrap();
+    assert!(r.full_spectral&&r.palette==Some(palette.id()));
+    assert_eq!((r.introduced,r.returned,r.picked,r.deposited,r.fixed),(0,0,0,0,0));
+    assert_eq!(r.moved,f.moved);assert!(f.signed[0]>0);
+    witness(&mixed.3,&east.3,&f);
+    assert_ne!(east.1,mixed.1);assert_ne!(east.0,mixed.0);
+    assert!((82..96).all(|y|(82..96).all(|x|east.0[(y*96+x)*4+3]==0)),"predictions did not move paint");
+    let east_net=f.signed;
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),mixed);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),east);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),mixed);
+    assert!(s.set_bound_wet_material_settings(drag,None,Some(second)));
+    stroke(&s,(59.,40.),(25.,40.),400.);
+    let west=snapshot(&s);
+    let f=s.wet_cohort_receipt().unwrap().flow.unwrap();
+    assert!(f.signed[0]<0);assert_eq!(s.wet_material_receipt().unwrap().moved,f.moved);
+    witness(&mixed.3,&west.3,&f);
+    let west_net=f.signed;
+    assert_ne!(west.1,east.1);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),mixed);
+
+    // Disabled rates, empty brush: a real pen pass cannot push any stock.
+    assert!(s.set_bound_wet_material_settings(WetSettings{drag:0,..drag},None,Some(second)));
+    stroke(&s,(25.,40.),(59.,40.),500.);
+    assert_eq!(snapshot(&s),mixed);
+    // Explicit leveling at stationary actual contact is not a forged tangent.
+    let leveling=WetSettings{drag:0,leveling:t::ONE,..drag};
+    assert!(s.set_bound_wet_material_settings(leveling,None,Some(second)));
+    stroke(&s,(42.,40.),(42.,40.),600.);
+    let level=snapshot(&s);
+    let f=s.wet_cohort_receipt().unwrap().flow.unwrap();
+    assert_eq!(s.wet_material_receipt().unwrap().moved,f.moved);
+    witness(&mixed.3,&level.3,&f);
+    assert_ne!(level.1,mixed.1);
+    let level_moved=f.moved;
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let bytes=std::fs::read(crate::layer_store::store_path(&dir,original_layer)).unwrap();
+    let persisted=crate::layer_store::decode(&bytes,(96,96)).expect("actual PCSTORE3 age-flow successor");
+    assert_eq!(persisted.material.as_ref(),Some(&level.2));assert_eq!(persisted.planes,level.1);
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(snapshot(&o),level);
+    assert!(o.wet_material_settings().is_none());
+    assert!(o.undo().is_some());assert_eq!(snapshot(&o),mixed);
+    assert!(o.redo().is_some());assert_eq!(snapshot(&o),level);
+    assert!(!o.apply_wet_setting_target(u16::MAX));
+    assert!(o.set_bound_wet_material_settings(drag,None,Some(second)));
+    stroke(&o,(25.,40.),(59.,40.),700.);
+    let reopened=snapshot(&o);
+    let f=o.wet_cohort_receipt().unwrap().flow.unwrap();
+    witness(&level.3,&reopened.3,&f);
+    assert!(f.signed[0]>0);
+    assert_eq!(gpu.errors(),0);
+    drop(o);std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("AGE FLOW NATIVE: exact two retained age moments, east {east_net:?}, west {west_net:?}, stationary leveling {level_moved}; both carriers, fixed cells, unchanged chemistry and no new stock.");
 }
 
 #[test]
