@@ -16,7 +16,7 @@
 //! (or the same under `procraft_`), and imports only the interface's functions.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -250,6 +250,41 @@ struct Queue {
     moving: bool,
 }
 
+/// Keep folder picker requests distinct from host-local timer/file/network numbers, and never
+/// repeat one for another host incarnation during the process. The random process start separates
+/// independent app launches as well; IDs are correlation values, not cryptographic credentials.
+/// Stay within exactly representable JSON/JavaScript integers and refuse exhaustion, never wrap.
+fn next_folder_request() -> Option<u64> {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    const BASE: u64 = 1 << 52;
+    const LAST: u64 = (1 << 53) - 1;
+    let next = NEXT.get_or_init(|| {
+        let seed = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        AtomicU64::new(BASE + (seed & ((1 << 50) - 1)))
+    });
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LAST).then(|| n + 1)).ok()
+}
+const MOST_FOLDER_REQUESTS: usize = 16;
+
+/// The platform's answer, normalized by the app. A cancelled result is a real answer with no
+/// location, not permission to deliver another answer to the same request.
+pub(crate) struct FolderPickAnswer {
+    pub location: Option<String>,
+    pub label: String,
+}
+enum FolderRequest {
+    /// The platform is still being asked whether it can show the picker. A synchronous callback
+    /// can arrive before that return; hold its first answer, never grant until the return is true.
+    Opening(Option<FolderPickAnswer>),
+    Active,
+}
+#[derive(Default)]
+struct FolderRequests {
+    closed: bool,
+    pending: BTreeMap<u64, FolderRequest>,
+}
+
 /// What a running plugin and the app share: who it is, what it has put in the app, its queue.
 pub(crate) struct HostShared {
     pub id: String,
@@ -268,8 +303,10 @@ pub(crate) struct HostShared {
     /// It changed something the interface reads (its menu items, settings, panel, the commands it
     /// ran), since the interface was last woken.
     dirty: AtomicBool,
-    /// Numbers for its timers and requests.
+    /// Numbers for its timers and non-folder requests.
     next: AtomicU64,
+    /// Ephemeral one-shot folder authority, separate for every actual host incarnation.
+    folder_requests: Mutex<FolderRequests>,
     /// What it stores (`storage.*`) and its settings' values, as kept in `storage.json`.
     pub(crate) kept: Mutex<crate::plugin_api::Kept>,
     /// How big pictures picked for it were before they were made smaller to hand over, by where they
@@ -316,6 +353,7 @@ impl HostShared {
             stopping: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             next: AtomicU64::new(1),
+            folder_requests: Mutex::default(),
             kept: Mutex::new(kept),
             picked_sizes: Mutex::default(),
             started: AtomicBool::new(false),
@@ -347,6 +385,62 @@ impl HostShared {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Register before calling the platform, which can answer synchronously. No authority yet.
+    pub(crate) fn begin_folder_request(&self) -> Option<u64> {
+        let mut gate = locked(&self.folder_requests);
+        if gate.closed || self.stopping() || gate.pending.len() >= MOST_FOLDER_REQUESTS {
+            return None;
+        }
+        let id = next_folder_request()?;
+        // Preserve the old local number progression for unrelated timer/file/network calls.
+        let _local = self.number();
+        gate.pending.insert(id, FolderRequest::Opening(None));
+        Some(id)
+    }
+
+    /// Platform acceptance makes an opening request live. A false return discards even a
+    /// buffered early answer. Delivery under this gate linearizes grant persistence with stop.
+    pub(crate) fn finish_folder_request(
+        &self, request: u64, shown: bool, deliver: impl FnOnce(FolderPickAnswer),
+    ) -> bool {
+        let mut gate = locked(&self.folder_requests);
+        if gate.closed || self.stopping() || !matches!(gate.pending.get(&request), Some(FolderRequest::Opening(_))) {
+            return false;
+        }
+        let Some(FolderRequest::Opening(answer)) = gate.pending.remove(&request) else { return false };
+        if !shown { return false; }
+        if let Some(answer) = answer {
+            deliver(answer);
+        } else {
+            gate.pending.insert(request, FolderRequest::Active);
+        }
+        true
+    }
+
+    /// Consume exactly one native callback. No event, write or grant for unknown/replayed IDs,
+    /// including a second success after cancellation. Early replies wait for acceptance.
+    pub(crate) fn folder_request_answer(
+        &self, request: u64, answer: FolderPickAnswer, deliver: impl FnOnce(FolderPickAnswer),
+    ) -> bool {
+        let mut gate = locked(&self.folder_requests);
+        if gate.closed || self.stopping() { return false; }
+        let Some(state) = gate.pending.get_mut(&request) else { return false };
+        if let FolderRequest::Opening(early) = state {
+            if early.is_none() { *early = Some(answer); }
+            return false;
+        }
+        gate.pending.remove(&request);
+        deliver(answer);
+        true
+    }
+
+    /// Stop, trap, removal and replacement all revoke pending authority, not existing saved grants.
+    pub(crate) fn close_folder_requests(&self) {
+        let mut gate = locked(&self.folder_requests);
+        gate.closed = true;
+        gate.pending.clear();
+    }
+
     pub(crate) fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -365,6 +459,7 @@ impl HostShared {
 
     /// Asks it to stop: it ends after the message it is on, which is cut short.
     pub(crate) fn stop(&self) {
+        self.close_folder_requests();
         self.stopping.store(true, Ordering::Relaxed);
         // its jobs go with it
         crate::plugin_work::jobs().cancel_all(&self.id);
@@ -950,6 +1045,7 @@ pub(crate) fn run(shared: Arc<HostShared>, bytes: Vec<u8>, ended: Box<dyn FnOnce
             while let Some(text) = shared.next_message() {
                 shared.message_begins(&text);
                 let delivered = guarded(|| running.deliver(&text));
+                if delivered.is_err() { shared.close_folder_requests(); }
                 shared.message_ends();
                 shared.busy.store(false, Ordering::Release);
                 // a command it replaced, if this was its `instead`: taken, or going ahead
@@ -962,6 +1058,9 @@ pub(crate) fn run(shared: Arc<HostShared>, bytes: Vec<u8>, ended: Box<dyn FnOnce
             running.stop();
             Ok(())
         })();
+        // A trap or start failure can end without stop(). Revoke folder authority before
+        // the host's final wake/removal, so no delayed dialog can grant to an ended plugin.
+        shared.close_folder_requests();
         shared.wake_if_dirty();
         match outcome {
             Ok(()) | Err(Stop::Cancelled) => ended(None),

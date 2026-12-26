@@ -1449,6 +1449,7 @@ impl Hooks {
 
     /// `host` ended by itself (it stopped, `stop` saying why): off, if it is still the one running.
     pub(crate) fn v2_ended(&self, host: &Arc<crate::plugin_host::HostShared>, stop: Option<Stop>) {
+        host.close_folder_requests();
         let mut list = self.v2_list();
         let was = list.len();
         list.retain(|h| !Arc::ptr_eq(h, host));

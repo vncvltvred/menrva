@@ -574,6 +574,42 @@ fn the_core_follows_a_redirect_only_to_the_domains_the_plugin_may_reach() {
     );
 }
 
+/// Actual WASM probe: a real folder request at start, then count every delivered message
+/// (including cancels) and attempt the same scoped external write. The count resets each start.
+/// This makes a stray callback observable even when no folder was granted and the write refuses.
+fn folder_picker_probe() -> Vec<u8> {
+    let pick = "files.pick_folder";
+    let storage = "storage.set";
+    let write = "files.write";
+    let asked = r#"{"key":"asked","value":1}"#;
+    let told = r#"{"key":"told","value":0}"#;
+    let cat = r#"{"folder":"f1","path":"Cat.txt","data":"Y2F0"}"#;
+    let wat = |s: &str| s.replace('"', "\\\"");
+    let digit = 512 + told.rfind('0').unwrap();
+    module(&format!(r#"
+        (data (i32.const 16) "{pick}")
+        (data (i32.const 64) "null")
+        (data (i32.const 128) "{storage}")
+        (data (i32.const 192) "{asked}")
+        (data (i32.const 256) "{write}")
+        (data (i32.const 384) "{cat}")
+        (data (i32.const 512) "{told}")
+        (global $messages (mut i32) (i32.const 0))
+        (func (export "procraft_start") (result i32)
+          (drop (call $call (i32.const 128) (i32.const {storage_len}) (i32.const 192) (i32.const {asked_len})))
+          (drop (call $call (i32.const 128) (i32.const {storage_len}) (i32.const 512) (i32.const {told_len})))
+          (drop (call $call (i32.const 16) (i32.const {pick_len}) (i32.const 64) (i32.const 4)))
+          i32.const 0)
+        (func (export "procraft_message") (param i32 i32) (result i32)
+          (drop (call $call (i32.const 256) (i32.const {write_len}) (i32.const 384) (i32.const {cat_len})))
+          global.get $messages i32.const 1 i32.add global.set $messages
+          i32.const {digit} global.get $messages i32.const 48 i32.add i32.store8
+          (drop (call $call (i32.const 128) (i32.const {storage_len}) (i32.const 512) (i32.const {told_len})))
+          i32.const 0)
+        "#, asked=wat(asked),told=wat(told),cat=wat(cat),storage_len=storage.len(),asked_len=asked.len(),
+        told_len=told.len(),pick_len=pick.len(),write_len=write.len(),cat_len=cat.len()))
+}
+
 #[test]
 fn a_folder_picked_for_a_plugin_is_granted_shown_on_its_card_picked_again_and_taken_back() {
     let dir = store("pick-folder");
@@ -586,75 +622,237 @@ fn a_folder_picked_for_a_plugin_is_granted_shown_on_its_card_picked_again_and_ta
     let plugins = Plugins::with_store(dir.clone());
     assert!(plugins.set_restricted(false));
     plugins.use_folder_access(Arc::new(crate::folders::PlainFolderAccess), dir.clone());
-    // an app with no folder picker answers that it has none: the plugin goes on
     let id = "jane.picker";
-    let code = calling(
-        &[("files.pick_folder", Value::Null), ("storage.set", json!({ "key": "asked", "value": 1 }))],
-        &[
-            ("files.write", json!({ "folder": "f1", "path": "Cat.txt", "data": "Y2F0" })),
-            ("storage.set", json!({ "key": "told", "value": 1 })),
-        ],
-    );
-    assert_eq!(plugins.install(package(&manifest(id, "Picker"), &code)), None);
+    assert_eq!(plugins.install(package(&manifest(id, "Picker"), &folder_picker_probe())), None);
     assert!(plugins.set_on(id.into(), true));
-    until("it asked", || kept(&dir, id).storage.get("asked") == Some(&json!(1)));
+    until("unsupported picker start returned", || plugins.hooks.v2_host(id).is_some_and(|h| h.idle()));
+    assert_eq!(kept(&dir,id).storage.get("asked"),Some(&json!(1)));
+    assert_eq!(kept(&dir,id).storage.get("told"),Some(&json!(0)));
     plugins.set_on(id.into(), false);
-    // asked through the platform: the plugin's request number
     let fake = Arc::new(Fake::default());
     plugins.use_platform(Arc::clone(&fake) as Arc<dyn PluginPlatform>);
-    assert!(plugins.set_on(id.into(), true));
-    until("the picker was asked for", || !fake.folders.lock().unwrap().is_empty());
-    let (asker, request) = fake.folders.lock().unwrap()[0].clone();
-    assert_eq!(asker, id);
-    // cancelled: told, nothing granted
-    assert_eq!(kept(&dir, id).storage.get("told"), None, "no message before");
-    plugins.folder_picked(id.into(), request, None, String::new());
-    until("it was told", || kept(&dir, id).storage.get("told") == Some(&json!(1)));
-    assert!(!outside.join("Cat.txt").exists());
-    assert!(card(&plugins, id).controls.is_empty());
-    // picked: granted, the handle told reaches it, and its card shows it
-    let location = outside.to_string_lossy().into_owned();
-    plugins.folder_picked(id.into(), request, Some(location.clone()), "Outside\n".into());
-    until("it wrote there", || outside.join("Cat.txt").exists());
-    assert_eq!(std::fs::read(outside.join("Cat.txt")).unwrap(), b"cat");
-    let key = format!("{id}/folders/f1");
-    let row = PluginFolder {
-        key: key.clone(),
-        label: super::v2::GRANTED_FOLDER.into(),
-        chosen: Some("Outside".into()),
-        location: Some(location.clone()),
+    let outside_location=outside.to_string_lossy().into_owned();
+    let other_location=other.to_string_lossy().into_owned();
+    let next=|n:usize|{
+        until("actual native folder picker asked for",||fake.folders.lock().unwrap().len()>=n);
+        until("picker start finished",||plugins.hooks.v2_host(id).is_some_and(|h|h.idle()));
+        let (asker,request)=fake.folders.lock().unwrap()[n-1].clone();
+        assert_eq!(asker,id);request
     };
-    assert_eq!(card(&plugins, id).controls, [PluginControl::Folder { control: row.clone() }]);
-    // shown while it's off too, kept through a start
-    plugins.set_on(id.into(), false);
-    assert_eq!(card(&plugins, id).controls, [PluginControl::Folder { control: row }]);
-    let again = Plugins::with_store(dir.clone());
-    assert_eq!(card(&again, id).controls.len(), 1);
+    let count=||kept(&dir,id).storage.get("told").cloned();
+    let settled=||until("actual plugin messages settled",||plugins.hooks.v2_host(id).is_some_and(|h|h.idle()));
+    let no_grant=||{
+        assert!(card(&plugins,id).controls.is_empty());
+        assert!(craft_plugin_host::folders::Grants::read(Path::new(&dir),id).all().next().is_none());
+        assert!(!outside.join("Cat.txt").exists());
+        assert!(!other.join("Cat.txt").exists());
+    };
+
+    // Cancel consumes a real outstanding request; no later success or arbitrary future token
+    // is admitted, and no extra WASM message or external write results.
+    assert!(plugins.set_on(id.into(),true));
+    let cancelled=next(1);
+    assert_eq!(count(),Some(json!(0)));
+    plugins.folder_picked(id.into(),cancelled,None,String::new());
+    settled();
+    assert_eq!(count(),Some(json!(1)));no_grant();
+    plugins.folder_picked(id.into(),cancelled,Some(outside_location.clone()),"Outside".into());
+    plugins.folder_picked(id.into(),cancelled+1,Some(other_location.clone()),"Other".into());
+    settled();
+    assert_eq!(count(),Some(json!(1)));no_grant();
+
+    // The next host must actually ask again. Old same-plugin callback cannot be mistaken for
+    // the current request even though an old implementation reset its counter on every start.
+    plugins.set_on(id.into(),false);
+    assert!(plugins.set_on(id.into(),true));
+    let granted=next(2);
+    assert_ne!(cancelled,granted);
+    plugins.folder_picked(id.into(),cancelled,Some(other_location.clone()),"Other".into());
+    plugins.folder_picked("jane.foreign".into(),granted,Some(other_location.clone()),"Other".into());
+    settled();
+    assert_eq!(count(),Some(json!(0)));no_grant();
+    plugins.folder_picked(id.into(),granted,Some(outside_location.clone()),"Outside\n".into());
+    settled();
+    assert_eq!(count(),Some(json!(1)));
+    assert_eq!(std::fs::read(outside.join("Cat.txt")).unwrap(),b"cat");
+    let key=format!("{id}/folders/f1");
+    let row=PluginFolder{key:key.clone(),label:super::v2::GRANTED_FOLDER.into(),
+        chosen:Some("Outside".into()),location:Some(outside_location.clone())};
+    assert_eq!(card(&plugins,id).controls,[PluginControl::Folder{control:row.clone()}]);
+    // An already granted handle must not be redirected, create another grant, or post a
+    // duplicate message. Removing the old output gives a second observable event witness.
+    std::fs::remove_file(outside.join("Cat.txt")).unwrap();
+    plugins.folder_picked(id.into(),granted,Some(other_location.clone()),"Other".into());
+    plugins.folder_picked(id.into(),granted,None,String::new());
+    settled();
+    assert_eq!(count(),Some(json!(1)));
+    assert!(!outside.join("Cat.txt").exists());assert!(!other.join("Cat.txt").exists());
+    assert_eq!(card(&plugins,id).controls,[PluginControl::Folder{control:row.clone()}]);
+
+    // Existing legitimate grants remain visible while off and across a saved-store reopen.
+    plugins.set_on(id.into(),false);
+    assert_eq!(card(&plugins,id).controls,[PluginControl::Folder{control:row}]);
+    let again=Plugins::with_store(dir.clone());
+    assert_eq!(card(&again,id).controls.len(),1);
     drop(again);
-    // picked again on the card: the same handle reaches the other folder
-    assert!(plugins.set_on(id.into(), true));
-    assert!(plugins.set_folder(key.clone(), other.to_string_lossy().into_owned(), "Other".into()));
-    let PluginControl::Folder { control } = &card(&plugins, id).controls[0] else { panic!("a folder's row") };
-    assert_eq!(control.chosen.as_deref(), Some("Other"));
-    plugins.folder_picked(id.into(), request + 1, None, String::new());
-    until("it wrote in the other", || other.join("Cat.txt").exists());
-    // taken back: gone from its card, and the handle reaches nothing
+    assert!(plugins.set_on(id.into(),true));
+    let regranted=next(3);
+    assert_ne!(regranted,granted);
+    assert!(plugins.set_folder(key.clone(),other_location.clone(),"Other".into()));
+    let PluginControl::Folder{control}= &card(&plugins,id).controls[0] else{panic!("a folder's row")};
+    assert_eq!(control.chosen.as_deref(),Some("Other"));
+    plugins.folder_picked(id.into(),regranted,None,String::new());
+    settled();
+    assert_eq!(count(),Some(json!(1)));
+    assert_eq!(std::fs::read(other.join("Cat.txt")).unwrap(),b"cat");
     assert!(plugins.clear_file(key.clone()));
-    assert!(card(&plugins, id).controls.is_empty());
-    assert!(!plugins.clear_file(key.clone()), "taken back once");
-    assert!(!plugins.set_folder(key, location.clone(), "Outside".into()), "nothing to pick again");
+    assert!(!plugins.clear_file(key.clone()));
+    assert!(!plugins.set_folder(key,outside_location.clone(),"Outside".into()));
     std::fs::remove_file(other.join("Cat.txt")).unwrap();
-    plugins.folder_picked(id.into(), request + 2, None, String::new());
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!other.join("Cat.txt").exists());
-    // a folder picked for a plugin that stopped meanwhile isn't granted
-    plugins.set_on(id.into(), false);
-    plugins.folder_picked(id.into(), request + 3, Some(location), "Outside".into());
-    assert!(card(&plugins, id).controls.is_empty());
+    plugins.folder_picked(id.into(),regranted,Some(outside_location.clone()),"Outside".into());
+    settled();
+    assert_eq!(count(),Some(json!(1)));no_grant();
+
+    // A still outstanding request from a stopped host is denied both while off and after the
+    // next host has opened its own request. Removing the plugin also cannot resurrect its disk.
+    plugins.set_on(id.into(),false);
+    assert!(plugins.set_on(id.into(),true));
+    let stopped=next(4);
+    plugins.set_on(id.into(),false);
+    plugins.folder_picked(id.into(),stopped,Some(outside_location.clone()),"Outside".into());
+    no_grant();
+    assert!(plugins.set_on(id.into(),true));
+    let current=next(5);
+    assert_ne!(stopped,current);
+    plugins.folder_picked(id.into(),stopped,Some(outside_location.clone()),"Outside".into());
+    settled();
+    assert_eq!(count(),Some(json!(0)));no_grant();
+    assert!(plugins.remove(id.into()).is_some());
+    plugins.folder_picked(id.into(),current,Some(other_location),"Other".into());
+    assert!(!Path::new(&dir).join(id).exists());
+    assert!(!outside.join("Cat.txt").exists());assert!(!other.join("Cat.txt").exists());
+    assert_eq!(plugins.install(package(&manifest(id,"Picker"),&folder_picker_probe())),None);
+    assert!(plugins.set_on(id.into(),true));
+    let reinstalled=next(6);
+    assert_ne!(reinstalled,current);
+    plugins.folder_picked(id.into(),current,Some(outside_location),"Outside".into());
+    settled();
+    assert_eq!(count(),Some(json!(0)));no_grant();
+    plugins.folder_picked(id.into(),reinstalled,None,String::new());
+    settled();
+    assert_eq!(count(),Some(json!(1)));no_grant();
+    assert!(plugins.remove(id.into()).is_some());
     drop(plugins);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&outside);
-    let _ = std::fs::remove_dir_all(&other);
+    let _=std::fs::remove_dir_all(&dir);
+    let _=std::fs::remove_dir_all(&outside);
+    let _=std::fs::remove_dir_all(&other);
+}
+
+/// Exercises the hard reentrant platform race via the actual Wasm API and callback.
+/// A platform returning false must not have made a grant, even if it already called back.
+struct ImmediateFolderPlatform {
+    plugins:std::sync::Weak<Plugins>,
+    location:String,
+    accepts:bool,
+    cancel_first:bool,
+    requests:Mutex<Vec<u64>>,
+}
+impl PluginPlatform for ImmediateFolderPlatform {
+    fn wake(&self){}
+    fn fetch(&self,_:PluginRequest)->PluginResponse{PluginResponse{status:0,headers:vec![],body:vec![],error:None}}
+    fn pick_file(&self,_:String,_:u64,_:PluginPick)->bool{false}
+    fn save_file(&self,_:String,_:u64,_:String,_:String)->bool{false}
+    fn pick_folder(&self,plugin:String,request:u64)->bool{
+        self.requests.lock().unwrap().push(request);
+        if let Some(plugins)=self.plugins.upgrade(){
+            let first=(!self.cancel_first).then(||self.location.clone());
+            let second=self.cancel_first.then(||self.location.clone());
+            plugins.folder_picked(plugin.clone(),request,first,"Outside".into());
+            plugins.folder_picked(plugin,request,second,"Outside".into());
+        }
+        self.accepts
+    }
+}
+
+#[test]
+fn a_reentrant_folder_result_waits_for_platform_acceptance_and_only_first_answer_counts() {
+    let dir=store("pick-folder-reentrant");
+    let outside=Path::new(&dir).join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let location=outside.to_string_lossy().into_owned();
+    let id="jane.reentrant";
+    let plugins=Plugins::with_store(dir.clone());
+    assert!(plugins.set_restricted(false));
+    plugins.use_folder_access(Arc::new(crate::folders::PlainFolderAccess),dir.clone());
+    assert_eq!(plugins.install(package(&manifest(id,"Picker"),&folder_picker_probe())),None);
+    let mut old=Vec::new();
+    for (accepts,cancel_first,expected) in [(false,false,0),(true,true,1),(true,false,1)]{
+        let platform=Arc::new(ImmediateFolderPlatform{plugins:Arc::downgrade(&plugins),location:location.clone(),
+            accepts,cancel_first,requests:Mutex::new(Vec::new())});
+        plugins.use_platform(Arc::clone(&platform) as Arc<dyn PluginPlatform>);
+        assert!(plugins.set_on(id.into(),true));
+        until("reentrant picker asked",||platform.requests.lock().unwrap().len()==1);
+        until("reentrant picker finished",||plugins.hooks.v2_host(id).is_some_and(|h|h.idle()));
+        let request=platform.requests.lock().unwrap()[0];
+        assert!(!old.contains(&request));old.push(request);
+        assert_eq!(kept(&dir,id).storage.get("told"),Some(&json!(expected)));
+        if accepts && !cancel_first{
+            assert_eq!(card(&plugins,id).controls.len(),1);
+            assert_eq!(std::fs::read(outside.join("Cat.txt")).unwrap(),b"cat");
+        }else{
+            assert!(card(&plugins,id).controls.is_empty());
+            assert!(!outside.join("Cat.txt").exists());
+            // Even a later positive result for the refused/canceled reentrant request is stale.
+            plugins.folder_picked(id.into(),request,Some(location.clone()),"Outside".into());
+            until("stale reentrant result settled",||plugins.hooks.v2_host(id).is_some_and(|h|h.idle()));
+            assert_eq!(kept(&dir,id).storage.get("told"),Some(&json!(expected)));
+            assert!(card(&plugins,id).controls.is_empty());
+            assert!(!outside.join("Cat.txt").exists());
+        }
+        plugins.set_on(id.into(),false);
+    }
+    drop(plugins);let _=std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folder_request_gate_is_bounded_one_shot_and_is_never_carried_to_another_host() {
+    use crate::plugin_host::{FolderPickAnswer,HostShared};
+    let host=HostShared::new("jane.gate".into(),"1.0.0".into(),None,std::sync::Weak::new(),Default::default());
+    let answer=||FolderPickAnswer{location:Some("/chosen".into()),label:"Chosen".into()};
+    let mut requests=(0..16).map(|_|host.begin_folder_request().unwrap()).collect::<Vec<_>>();
+    assert!(host.begin_folder_request().is_none(),"bounded pending picker requests");
+    let rejected=requests[0];
+    assert!(!host.folder_request_answer(rejected,answer(),|_|panic!("early answer granted")));
+    assert!(!host.finish_folder_request(rejected,false,|_|panic!("platform refusal granted")));
+    assert!(!host.folder_request_answer(rejected,answer(),|_|panic!("refused request granted")));
+    let fresh=host.begin_folder_request().unwrap();
+    assert!(!requests.contains(&fresh));requests.push(fresh);
+
+    let canceled=requests[1];
+    assert!(!host.folder_request_answer(canceled,FolderPickAnswer{location:None,label:String::new()},|_|panic!("early cancellation delivered")));
+    assert!(!host.folder_request_answer(canceled,answer(),|_|panic!("overwrote first answer")));
+    let mut delivered=0;
+    assert!(host.finish_folder_request(canceled,true,|a|{assert!(a.location.is_none());delivered+=1;}));
+    assert_eq!(delivered,1);
+    assert!(!host.folder_request_answer(canceled,answer(),|_|panic!("repeat after cancel")));
+    assert!(host.finish_folder_request(fresh,true,|_|panic!("no result yet")));
+    assert!(host.folder_request_answer(fresh,answer(),|a|{assert_eq!(a.location.as_deref(),Some("/chosen"));delivered+=1;}));
+    assert_eq!(delivered,2);
+    assert!(!host.folder_request_answer(fresh,answer(),|_|panic!("repeat after grant")));
+
+    let old=requests[2];
+    assert!(host.finish_folder_request(old,true,|_|panic!("no result yet")));
+    host.close_folder_requests();
+    assert!(host.begin_folder_request().is_none());
+    assert!(!host.folder_request_answer(old,answer(),|_|panic!("ended host granted")));
+    let next=HostShared::new("jane.gate".into(),"1.0.0".into(),None,std::sync::Weak::new(),Default::default());
+    let restarted=next.begin_folder_request().unwrap();
+    assert!(!requests.contains(&restarted),"the same id and version are not authority");
+    assert!(restarted < (1u64<<53),"exact JSON integer");
+    assert!(next.finish_folder_request(restarted,true,|_|panic!("no result yet")));
+    assert!(!next.folder_request_answer(old,answer(),|_|panic!("earlier incarnation's callback")));
+    assert!(next.folder_request_answer(restarted,answer(),|_|delivered+=1));
+    assert_eq!(delivered,3);
 }
 
 #[test]

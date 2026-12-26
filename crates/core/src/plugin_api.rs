@@ -638,12 +638,18 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             not_counted(state, |state| files::packed(state, method, &args))
         }
         "files.pick_folder" => {
-            let platform = state.shared.plugins.upgrade().and_then(|p| p.platform());
-            let platform = platform.map(crate::plugins::HostPlatform);
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            let platform = plugins.platform().map(crate::plugins::HostPlatform);
             let platform = platform.as_ref().map(|p| p as &dyn craft_plugin_host::app::PluginPlatform);
-            let request = state.shared.number();
-            craft_plugin_host::folders::pick_folder(platform, &state.shared.id, request)
-                .map_err(|e| ApiError::new(e.code, e.message))
+            let request = plugins.begin_folder_picker(&state.shared)
+                .ok_or_else(|| ApiError::refused("the plugin is no longer active or has too many folder requests"))?;
+            // No host/list lock is held during the system picker call. A native callback can
+            // arrive reentrantly; it is buffered until the platform confirms it showed a picker.
+            let asked = craft_plugin_host::folders::pick_folder(platform, &state.shared.id, request);
+            let live = plugins.finish_folder_picker(&state.shared, request, asked.is_ok());
+            let answer = asked.map_err(|e| ApiError::new(e.code, e.message))?;
+            if !live { return Err(ApiError::refused("the folder request is no longer active")); }
+            Ok(answer)
         }
         "timers.after" | "timers.every" => {
             let ms = number(&args, "ms")?;

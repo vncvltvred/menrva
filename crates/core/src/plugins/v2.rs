@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::{Listed, PluginInfo, PluginPlace, Plugins};
 use crate::commands::{AppCommand, CommandInfo};
-use crate::plugin_host::{HostShared, PluginEvent};
+use crate::plugin_host::{FolderPickAnswer, HostShared, PluginEvent};
 use crate::plugin_run::Stop;
 
 /// The app's way to do what plugins ask that only the platform can: woken to read what a plugin
@@ -658,6 +658,52 @@ impl Plugins {
         grants
     }
 
+    /// Hold the plugin list while resolving an actual live incarnation and persisting its
+    /// picked grant. Removal forgets its files under this same lock; it cannot race a callback
+    /// that re-creates the removed plugin's folders.json. The per-host gate separately handles
+    /// a trap/stop between this lookup and delivery. Lock order: list -> current host lookup ->
+    /// folder request gate; never call the platform while any is held.
+    fn live_folder_host(&self, list: &Listed, id: &str) -> Option<Arc<HostShared>> {
+        let info = list.files.iter().find(|p| p.id == id && p.api > 0 && p.on && p.problem.is_none())?;
+        if self.is_restricted() && community(list, id) { return None; }
+        let host = self.hooks.v2_host(id)?;
+        (host.version == info.version && !host.stopping()).then_some(host)
+    }
+
+    pub(crate) fn begin_folder_picker(&self, host: &Arc<HostShared>) -> Option<u64> {
+        let list = self.listed();
+        let current = self.live_folder_host(&list, &host.id)?;
+        if !Arc::ptr_eq(&current, host) { return None; }
+        host.begin_folder_request()
+    }
+
+    pub(crate) fn finish_folder_picker(&self, host: &Arc<HostShared>, request: u64, shown: bool) -> bool {
+        let list = self.listed();
+        let Some(current) = self.live_folder_host(&list, &host.id) else { return false };
+        if !Arc::ptr_eq(&current, host) { return false; }
+        let mut delivered = false;
+        let accepted = host.finish_folder_request(request, shown, |answer| {
+            self.keep_folder_answer(host, request, answer);
+            delivered = true;
+        });
+        drop(list);
+        if delivered { self.hooks.bump(); }
+        accepted
+    }
+
+    /// Only reachable inside the one-shot admitted host gate and current plugin list lock.
+    /// Card regrant/revoke below serialize their persistent changes using the same list lock.
+    fn keep_folder_answer(&self, host: &HostShared, request: u64, answer: FolderPickAnswer) {
+        let told = match self.store.as_deref() {
+            Some(store) => {
+                let picked = answer.location.as_deref().map(|l| (l, answer.label.as_str()));
+                craft_plugin_host::folders::picked(&crate::plugin_api::AppStorage, store, &host.id, request, picked)
+            }
+            None => json!({ "type": "folder_picked", "request": request, "folder": null }),
+        };
+        host.post(told);
+    }
+
     /// The app's way into folders, if it gave one.
     pub(crate) fn folder_access(&self) -> Option<Arc<dyn crate::folders::FolderAccess>> {
         self.folders.access()
@@ -683,7 +729,10 @@ impl Plugins {
     /// of it); false if it isn't one.
     pub(crate) fn revoke_folder(&self, key: &str) -> bool {
         let (Some((id, handle)), Some(store)) = (granted_of(key), self.store.as_deref()) else { return false };
-        let revoked = craft_plugin_host::folders::revoke(&crate::plugin_api::AppStorage, store, id, handle);
+        let revoked = {
+            let _list = self.listed();
+            craft_plugin_host::folders::revoke(&crate::plugin_api::AppStorage, store, id, handle)
+        };
         if revoked {
             self.hooks.bump();
         }
@@ -698,7 +747,10 @@ impl Plugins {
             return false;
         }
         let storage = &crate::plugin_api::AppStorage;
-        let kept = craft_plugin_host::folders::regrant(storage, store, id, handle, location, &folder_label(name));
+        let kept = {
+            let _list = self.listed();
+            craft_plugin_host::folders::regrant(storage, store, id, handle, location, &folder_label(name))
+        };
         if kept {
             self.folders.chosen_again();
             self.hooks.bump();
@@ -1350,20 +1402,18 @@ impl Plugins {
     /// The folder picked for plugin `plugin`'s request `request` (`files.pick_folder`) at
     /// `location`, shown as `name`, or none if the picker was cancelled: granted to the plugin and
     /// kept with it (a row on its card takes it back), and the plugin told its handle, as a
-    /// `folder_picked` message. Nothing for a plugin that stopped meanwhile.
+    /// `folder_picked` message. Only once for the exact live host request, after platform
+    /// acceptance; an unknown, canceled, repeated or ended-incarnation callback does nothing.
     pub fn folder_picked(&self, plugin: String, request: u64, location: Option<String>, name: String) {
-        let Some(host) = self.hooks.v2_host(&plugin) else { return };
-        let location = location.filter(|l| !l.trim().is_empty() && !l.contains('\0'));
-        let label = folder_label(&name);
-        let told = match self.store.as_deref() {
-            Some(store) => {
-                let picked = location.as_deref().map(|l| (l, label.as_str()));
-                craft_plugin_host::folders::picked(&crate::plugin_api::AppStorage, store, &plugin, request, picked)
-            }
-            None => json!({ "type": "folder_picked", "request": request, "folder": null }),
+        let list = self.listed();
+        let Some(host) = self.live_folder_host(&list, &plugin) else { return };
+        let answer = FolderPickAnswer {
+            location: location.filter(|l| !l.trim().is_empty() && !l.contains('\0')),
+            label: folder_label(&name),
         };
-        host.post(told);
-        self.hooks.bump();
+        let delivered = host.folder_request_answer(request, answer, |answer| self.keep_folder_answer(&host, request, answer));
+        drop(list);
+        if delivered { self.hooks.bump(); }
     }
 
     /// Whether Restricted mode is on: plugins from outside the app don't run.
