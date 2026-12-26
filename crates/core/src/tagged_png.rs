@@ -17,7 +17,7 @@ fn io(e:std::io::Error)->String{e.to_string()}
 struct Source{
     size:(u32,u32),bits:u8,kind:u8,icc:Option<Vec<u8>>,
 }
-fn iccp(chunk:&[u8])->Result<Vec<u8>,String>{
+pub(crate) fn iccp(chunk:&[u8])->Result<Vec<u8>,String>{
     use miniz_oxide::{inflate::stream::{InflateState,inflate},DataFormat,MZFlush,MZStatus};
     let zero=chunk.iter().position(|&v|v==0).filter(|n|(1..=79).contains(n)).ok_or_else(corrupt)?;
     if chunk.get(zero+1)!=Some(&0){return Err(corrupt())}

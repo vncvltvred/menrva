@@ -21,6 +21,7 @@ pub enum Format {
     Procraft,
     Package,
     Psd,
+    Ora,
     Pdf,
     Png,
     Jpeg,
@@ -49,6 +50,7 @@ impl Format {
             Format::Procraft | Format::ModelArtwork => "ProCraft",
             Format::Package => "Procreate",
             Format::Psd => "PSD",
+            Format::Ora => "OpenRaster",
             Format::Pdf | Format::LayersPdf => "PDF",
             Format::Png | Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelRender | Format::ModelTextures => {
                 "PNG"
@@ -71,6 +73,7 @@ impl Format {
             Format::Procraft | Format::ModelArtwork => "procraft",
             Format::Package => "procreate",
             Format::Psd => "psd",
+            Format::Ora => "ora",
             Format::Pdf | Format::LayersPdf => "pdf",
             Format::Png | Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelRender | Format::ModelTextures => {
                 "png"
@@ -690,6 +693,7 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
         "procraft",
         "procreate",
         "pcbak",
+        "ora",
         "psd",
         "psb",
         "pdf",
@@ -748,6 +752,12 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     let path = paths.into_iter().next()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // An explicitly selected ORA has one layered-raster owner. Do not
+    // reclassify a malformed .ora as a model or another compatible package.
+    if extension=="ora"{
+        return procraft_core::openraster::open(&path,&name).map(|s|(s,None))
+            .map_err(|e|tell_later(tr("Can't open OpenRaster"),&e)).ok();
+    }
     // a model's artwork opens from where it is unpacked, and is kept as any new artwork is
     if procraft_core::zip_file_kind(path.to_string_lossy().into_owned()) == procraft_core::ZipKind::ModelArtwork {
         let opened = open_model_artwork(&path).map(|s| (s, None));
@@ -1154,6 +1164,15 @@ pub(crate) fn choose_import_pictures(several:bool)->Option<bool>{
     }
 }
 
+/// Explicit visual-exchange terms. Never label this as a native backup
+/// or claim it retains an unsupported private/physical owner.
+fn confirm_openraster_exchange()->bool{
+    use rfd::{MessageButtons,MessageDialogResult};
+    message().set_title(tr("OpenRaster layered copy")).set_level(MessageLevel::Info)
+        .set_description(tr("This interoperable copy supports ordinary 8-bit sRGB raster layers, Normal blending and isolated groups. Masks, clipping, private or material layers, non-sRGB, models, and other unsupported structures are refused. Visible canvas background becomes a bottom raster. Undo history, references, guides, brush settings, time-lapse and project metadata are not part of this exchange; use native project backup where supported. Low-alpha RGB is subject to the app's ordinary 8-bit premultiplication. Your source is unchanged."))
+        .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
+}
+
 pub fn export(
     session: &Arc<CanvasSession>,
     format: Format,
@@ -1166,6 +1185,7 @@ pub fn export(
     }
     if compatible_layers(format)&&session.has_private_oil_material_for_export()
         &&!confirm_compatible_material_copy(){return;}
+    if format==Format::Ora&&!confirm_openraster_exchange(){return;}
     // each layer (or a model's texture set) a PNG file, in a folder the user picks
     if matches!(format, Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures) {
         let title = if format == Format::ModelTextures {
@@ -1204,6 +1224,7 @@ pub fn export(
                 session.export_package(at, seed(), time_lapse)
             }
             Format::Psd => session.export_psd(at),
+            Format::Ora => session.export_openraster(at),
             Format::Pdf => session.export_pdf(at, false, pdf_quality),
             Format::LayersPdf => session.export_pdf(at, true, pdf_quality),
             Format::Png => session.export_png(at),
@@ -1415,6 +1436,7 @@ pub fn share_artworks(
         return;
     }
     if gallery_package_needs_material_notice(list,format)&&!confirm_compatible_material_copy(){return;}
+    if format==Format::Ora&&!confirm_openraster_exchange(){return;}
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
     let targets: Vec<(procraft_core::GalleryArtwork, PathBuf)> = if let [one] = list {
@@ -1620,6 +1642,7 @@ fn write_artwork_open(
                 s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir)))
             }
             Format::Psd => s.export_psd(path),
+            Format::Ora => s.export_openraster(path),
             Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
             Format::Tiff => s.export_tiff(path),
             Format::Jpeg => s.export_jpeg(path),
@@ -1731,7 +1754,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so
+    #[test]
+    fn actual_desktop_openraster_import_is_independent_layered_artwork(){
+        let dir=folder("openraster-desktop");
+        let source=dir.join("exchange.ora");
+        let mut picture=Vec::new();
+        {
+            let mut e=png::Encoder::new(&mut picture,2,3);
+            e.set_color(png::ColorType::Rgba);e.set_depth(png::BitDepth::Eight);
+            let mut out=e.write_header().unwrap();
+            out.write_image_data(&[31,63,127,255].repeat(6)).unwrap();out.finish().unwrap();
+        }
+        let mut zip=procraft_engine::zip::ZipWriter::new();
+        zip.add_aligned("mimetype",b"image/openraster",1);
+        zip.add("stack.xml",br#"<image version="0.0.6" w="2" h="3"><stack><layer name="Real ORA source" src="data/layer.png"/></stack></image>"#);
+        zip.add("data/layer.png",&picture);
+        zip.add("mergedimage.png",&picture);
+        zip.add("Thumbnails/thumbnail.png",&picture);
+        std::fs::write(&source,zip.finish()).unwrap();
+        let bytes=std::fs::read(&source).unwrap();
+        assert_eq!(import_source(&source),ImportSource::Artwork);
+        assert_eq!(Format::Ora.name(),"OpenRaster");
+        assert_eq!(Format::Ora.extension(),"ora");
+        let(session,package)=open_artwork_files(vec![source.clone()]).expect("real ORA desktop import");
+        assert!(package.is_none(),"ORA is neither a model nor a compatible time-lapse package");
+        assert_eq!((session.info().width,session.info().height),(2,3));
+        assert!(session.layers().iter().any(|l|l.name=="Real ORA source"));
+        assert_eq!(std::fs::read(source).unwrap(),bytes);
+        drop(session);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every file dialog and message box the app opens is made by `dialog()` or `message`, so
     /// each belongs to the app's window: opened from anywhere else (an export's Save dialog in
     /// full screen above all), one could open behind the window, unseen, the app waiting on it.
     #[test]

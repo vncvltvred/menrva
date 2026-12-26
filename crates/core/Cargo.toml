@@ -29,6 +29,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 png = { workspace = true }
 sha2 = "0.10.9"
+# Bounded DTD-free parsing of the existing OpenRaster layer-stack standard.
+roxmltree = "=0.21.2"
 # what plugins hand the app to unpack (see plugin_commands.rs)
 miniz_oxide = { workspace = true }
 # the time-lapse's frames, kept as JPEG; a model's textures, PNG or JPEG

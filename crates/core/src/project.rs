@@ -25,6 +25,7 @@ use crate::{CanvasSession, MobileError};
 
 pub(crate) mod history_file;
 pub(crate) mod native_backup;
+pub mod openraster;
 use history_file::{Captured, HistoryAhead, HistoryFiles};
 
 /// The gallery thumbnail's longest side, pixels.

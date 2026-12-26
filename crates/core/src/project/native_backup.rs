@@ -133,13 +133,24 @@ pub(super) fn ordinary_document(doc:&Document)->bool{
 /// Adler after all rows; the backup's small (1024²) admission makes a second
 /// bounded verification practical. No compressed copies or new dependency.
 fn exact_layer_zlib(bytes:&[u8],w:u32,h:u32)->Result<()>{
+    exact_png_zlib(bytes,w,h,4,1024)
+}
+
+/// Shared compressed-stream boundary proof for the existing bounded
+/// native backup and ordinary 8-bit RGB/RGBA ORA exchange. Each owner
+/// validates its actual IHDR, complete physical chunks and CRC separately.
+/// Native backup retains its original identical 1024² RGBA admission;
+/// ORA alone can request up to 2048² and three or four channels.
+/// Never use this for unknown/interlaced/other bit depth data.
+pub(super) fn exact_png_zlib(bytes:&[u8],w:u32,h:u32,channels:usize,max_side:u32)->Result<()>{
     use miniz_oxide::{inflate::stream::{InflateState,inflate},DataFormat,MZFlush,MZStatus};
-    if w==0||h==0||w>1024||h>1024||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){
+    if max_side==0||max_side>2048||!matches!(channels,3|4)||w==0||h==0||w>max_side||h>max_side
+        ||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){
         return Err(invalid("saved layer zlib bounds or signature"));
     }
-    let expected=(w as usize*4+1)*h as usize;
-    // One extra byte discriminates excess decoded rows/output. Dropped
-    // before the ordinary native RGBA decode; at most 4,195,329 bytes.
+    let expected=(w as usize*channels+1)*h as usize;
+    // One extra byte discriminates excess decoded rows/output. The
+    // temporary output is dropped before the caller's ordinary decode.
     let mut output=vec![0;expected+1];
     let mut state=InflateState::new_boxed(DataFormat::Zlib);
     let(mut at,mut written,mut ended,mut seen)=(8usize,0usize,false,false);

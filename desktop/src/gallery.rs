@@ -218,10 +218,11 @@ impl ShareRow {
 }
 
 /// Share's formats, as their list shows them, the animated ones last.
-const SHARE_ROWS: [ShareRow; 12] = [
+const SHARE_ROWS: [ShareRow; 13] = [
     ShareRow::Still(crate::files::Format::Procraft),
     ShareRow::Still(crate::files::Format::Package),
     ShareRow::Still(crate::files::Format::Psd),
+    ShareRow::Still(crate::files::Format::Ora),
     ShareRow::Still(crate::files::Format::Pdf),
     ShareRow::Still(crate::files::Format::Jpeg),
     ShareRow::Still(crate::files::Format::Png),
@@ -2125,7 +2126,7 @@ impl Gallery {
             for (i, format) in SHARE_ROWS.into_iter().enumerate() {
                 let row =
                     Rect::from_min_size(pos2(group.left(),group.top()+(row_height+1.0)*i as f32),vec2(group.width(),row_height));
-                let off=(models&&matches!(format,ShareRow::Still(crate::files::Format::Package)))
+                let off=(models&&matches!(format,ShareRow::Still(crate::files::Format::Package|crate::files::Format::Ora)))
                     ||(matches!(format,ShareRow::NativeBackup)&&(models||list.len()!=1));
                 if i > 0 {
                     let line = Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
@@ -4289,6 +4290,33 @@ mod tests {
         shown.frame(Vec::new());
         let _=shown.frame(vec![Event::PointerMoved(at),Shown::button(at,true)]);
         assert!(matches!(shown.frame(vec![Shown::button(at,false)]),Some(Asked::NativeBackup(a)) if a.dir==one.dir));
+        let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn actual_gallery_openraster_row_routes_layered_exchange(){
+        let(mut shown,stack,root)=with_a_stack("openraster-share");
+        shown.size=vec2(900.0,550.0);
+        let list=shown.gallery.store.list(Some(stack)).into_iter().filter_map(|e|
+            match e{GalleryEntry::Artwork{artwork}=>Some(artwork),_=>None}).collect::<Vec<_>>();
+        let one=list.first().unwrap().clone();
+        let centre=450.0;
+        shown.gallery.share_button=Rect::from_center_size(pos2(centre,30.0),vec2(90.0,35.0));
+        let row_height=((550.0_f32-69.0-65.0-(SHARE_ROWS.len()as f32-1.0))/SHARE_ROWS.len()as f32).clamp(26.0,40.0);
+        let row=SHARE_ROWS.iter().position(|r|matches!(r,ShareRow::Still(crate::files::Format::Ora))).unwrap();
+        let at=pos2(centre,69.0+55.0+(row_height+1.0)*row as f32+row_height*0.5);
+        shown.gallery.sharing=Some((vec![one.clone()],None,"ORA".into()));
+        // Egui's first Area frame is a sizing pass. Establish hover on
+        // the actual native Share row before pressing, as a real cursor
+        // entering the popover does. The visible format must remain open.
+        shown.frame(Vec::new());
+        shown.frame(vec![Event::PointerMoved(at)]);
+        shown.frame(Vec::new());
+        assert!(shown.gallery.sharing.is_some());
+        assert!(!shown.gallery.share_models.1);
+        let _=shown.frame(vec![Shown::button(at,true)]);
+        assert!(matches!(shown.frame(vec![Shown::button(at,false)]),
+            Some(Asked::Share(a,crate::files::Format::Ora)) if a.len()==1&&a.first().is_some_and(|x|x.dir==one.dir)));
         let _=std::fs::remove_dir_all(root);
     }
 

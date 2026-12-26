@@ -491,6 +491,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("ProCraft"), None, Some(Act::Share(Format::Procraft))),
                 Button("Procreate", None, Some(Act::Share(Format::Package))), // i18n: literal (a file format's name)
                 Button(tr("PSD"), None, Some(Act::Share(Format::Psd))),
+                Button("OpenRaster", None, Some(Act::Share(Format::Ora))),
                 Button(tr("PDF"), None, Some(Act::Share(Format::Pdf))),
                 Button(tr("JPEG"), None, Some(Act::Share(Format::Jpeg))),
                 Button(tr("PNG"), None, Some(Act::Share(Format::Png))),

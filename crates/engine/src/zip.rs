@@ -70,6 +70,8 @@ pub struct EntryFacts<'a> {
     pub encrypted: bool,
     /// A plain file, by its attributes: not a link, a folder or a device.
     pub plain: bool,
+    /// An actual directory record (never a symlink/device disguised by '/').
+    pub directory: bool,
 }
 
 /// The largest entry read: anything claiming more is refused.
@@ -113,7 +115,8 @@ impl<'a> ZipReader<'a> {
             let plain = (kind == 0 || kind == 0o100_000) && e.attributes & 0x10 == 0 && !e.name.ends_with('/');
             let size = usize::try_from(e.size).unwrap_or(usize::MAX);
             let compressed = usize::try_from(e.compressed).unwrap_or(usize::MAX);
-            EntryFacts { name: &e.name, size, compressed, encrypted: e.flags & 1 != 0, plain }
+            let directory=e.name.ends_with('/')&&(kind==0||kind==0o040_000);
+            EntryFacts { name: &e.name, size, compressed, encrypted: e.flags & 1 != 0, plain, directory }
         })
     }
 
@@ -129,6 +132,20 @@ impl<'a> ZipReader<'a> {
             };
             named().is_some_and(|n| String::from_utf8_lossy(&n) == e.name)
         })
+    }
+
+    /// True only when this is the actual first physical stored entry,
+    /// with matching central/local identity. OpenRaster's mimetype entry
+    /// must be uncompressed and first, not just named somewhere in ZIP.
+    pub fn first_stored_entry(&self,name:&str)->bool{
+        let Some(e)=self.entries.first()else{return false;};
+        if e.name!=name||e.local!=0||e.method!=0||e.flags&1!=0||e.size!=e.compressed{return false;}
+        let Some(header)=self.source.get(0,30)else{return false;};
+        if u32le(&header,0)!=Some(0x0403_4B50)||u16le(&header,6)!=Some(e.flags)||u16le(&header,8)!=Some(0){
+            return false;
+        }
+        let Some(len)=u16le(&header,26)else{return false;};
+        self.source.get(30,usize::from(len)).is_some_and(|n|n.as_ref()==name.as_bytes())
     }
 
     /// The size entry `name` says it has once read (`read` gives no more).
