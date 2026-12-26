@@ -1,0 +1,70 @@
+name: Native private Snap baseline qualification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Menrva release tag containing Snap support
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  snap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Admit pinned release payload
+        env:
+          TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          receipt="$(mktemp)"
+          GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
+          version="$(sed -n 's/^version=//p' "$receipt")"
+          test "$TAG" = "v$version"
+          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          mkdir -p input artifacts
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-$ARCH.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B packaging/linux/snap/prepare.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --out recipe
+          cp recipe/source-receipt.json artifacts/
+          printf 'MENRVA_SNAP_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Build strict private Snap and verify actual local install
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo snap install snapcraft --classic
+          snap version > artifacts/snapd-version.txt
+          snapcraft version > artifacts/snapcraft-version.txt
+          cd recipe
+          snapcraft pack --destructive-mode --output "$GITHUB_WORKSPACE/artifacts/menrva-$MENRVA_SNAP_VERSION-$ARCH.snap"
+          cd "$GITHUB_WORKSPACE"
+          sudo snap install --dangerous "artifacts/menrva-$MENRVA_SNAP_VERSION-$ARCH.snap"
+          trap 'sudo snap remove --purge menrva' EXIT
+          snap list menrva > artifacts/installed-package.txt
+          snap connections menrva > artifacts/connections.txt
+          snap run menrva --verify-release "$MENRVA_SNAP_VERSION"
+          printf 'Native private unsigned Snap build, strict installation and exact release-version check passed. GUI, GPU and helper closure remain unqualified.\n' > artifacts/qualification.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snap-baseline-${{ matrix.arch }}
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error
