@@ -958,6 +958,27 @@ mod tests {
     }
 
     #[test]
+    fn actual_age_book_refuses_balanced_impossible_deep_volatile_without_changing_stock(){
+        let mut l=layer(4,2);
+        let stock=stock([400,0,0,0,400]);
+        let formulation=Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing};
+        let mut fresh=l.fresh_supply(stock,formulation,1.,0.,0.5).unwrap();
+        l.deposit(l.owner(),&mut fresh,0,true,stock.volume()).unwrap();
+        let before=full_small(&l);let totals=l.custody();
+        l.advance(l.owner(),Environment::new(20.,0.5,0.,0.).unwrap(),8).unwrap();
+        let raw=full_small(&l);let valid=l.encode();
+        assert_eq!(raw,before);assert_eq!(l.custody(),totals);
+        assert_eq!(Layer::decode_checked(l.owner(),&valid,&raw).unwrap(),l);
+        let mut fake=valid.clone();let chemistry=HEADER+8;
+        assert_eq!(&fake[chemistry..chemistry+8],b"PCOILCR1");
+        let emitted=chemistry+72;let bottom_volatile=chemistry+80+7*48+40;
+        fake[emitted..emitted+8].copy_from_slice(&0.000125f64.to_le_bytes());
+        fake[bottom_volatile..bottom_volatile+8].copy_from_slice(&0.299f64.to_le_bytes());
+        assert_eq!(Layer::decode_checked(l.owner(),&fake,&raw),Err(Error::Chemistry(curing::Error::Wire)));
+        assert_eq!(l.encode(),valid);assert_eq!(full_small(&l),raw);assert_eq!(l.custody(),totals);
+    }
+
+    #[test]
     fn finite_fresh_source_exact_debit_same_birth_merge_and_revision_guard() {
         let mut l=layer(4,2);
         let original=stock([400,300,200,100,1000]);

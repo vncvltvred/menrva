@@ -58,6 +58,11 @@ limits arrival at each depth. A balanced but physically unreachable deep
 oxygen snapshot is refused, not repaired or re-simulated. This does not
 authenticate a historical climate schedule, calibrate real paint, change the
 wire format, or change any valid model advance or stored pigment quantities.
+The independently transported volatile tracer has analogous necessary
+depletion-depth ceilings and a cumulative one-way top-emission limit.
+A ledger cannot release an entire deep tracer reservoir in one tick just
+because its sum balances. This is admission against the existing virtual
+model's maximum rates, not a real solvent evaporation measurement or cure.
 
 The next-advance conditions begin with the original linked exposed-surface
 factor. **Independent boundary exchange** optionally separates oxygen

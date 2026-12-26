@@ -41,7 +41,10 @@ pub const MAX_TEMPERATURE_C: f64 = 40.0;
 const DT: f64 = 1.0 / TICKS_PER_MODEL_HOUR as f64;
 const OXYGEN_PER_ACTIVATED_SITE: f64 = 0.65;
 const OXYGEN_SURFACE_EXCHANGE: f64 = 0.10;
+const VOLATILE_SURFACE_EXCHANGE: f64 = 0.06;
+const VOLATILE_DIFFUSION: f64 = 0.004;
 const DIFFUSION_TEMPERATURE_SLOPE: f64 = 0.010;
+const REACTION_TEMPERATURE_SLOPE: f64 = 0.035;
 const MAGIC: &[u8; 8] = b"PCOILCR1";
 pub const WIRE_LEN: usize = 80 + DEPTH_CELLS * 48;
 
@@ -231,7 +234,7 @@ impl Environment {
     pub fn oxygen_exchange(self) -> f64 { self.exposure }
     pub fn volatile_exchange(self) -> f64 { self.volatile_exchange }
     pub fn conditioning_exchange(self) -> f64 { self.conditioning_exchange }
-    fn reaction_factor(self) -> f64 { 1.0 + 0.035 * (self.temperature_c - 20.0) }
+    fn reaction_factor(self) -> f64 { 1.0 + REACTION_TEMPERATURE_SLOPE * (self.temperature_c - 20.0) }
     fn diffusion_factor(self) -> f64 { 1.0 + DIFFUSION_TEMPERATURE_SLOPE * (self.temperature_c - 20.0) }
 }
 impl Default for Environment {
@@ -470,7 +473,7 @@ impl Film {
         let old = self.cells;
         let [top, ..] = old;
         let oxygen_diffusion = old.map(|c| oil.diffusion * medium.diffusion * c.permeability() * td);
-        let volatile_diffusion = old.map(|c| 0.004 * medium.diffusion * c.permeability() * td);
+        let volatile_diffusion = old.map(|c| VOLATILE_DIFFUSION * medium.diffusion * c.permeability() * td);
         // Fick-like finite-volume flux, calculated only from the old cell
         // concentrations. Top boundary can supply OR release oxygen; the
         // substrate has no flux. Nonlocal sources are not invented.
@@ -481,7 +484,7 @@ impl Film {
         );
         let (volatile, volatile_boundary) = diffuse(
             old.map(|c| c.volatile), volatile_diffusion, h,
-            0.06 * env.volatile_exchange * tr, 0.0, medium.volatile_start,
+            VOLATILE_SURFACE_EXCHANGE * env.volatile_exchange * tr, 0.0, medium.volatile_start,
         );
         let oxygen_boundary = oxygen_boundary * h;
         if oxygen_boundary >= 0.0 { self.oxygen_in += oxygen_boundary; }
@@ -597,6 +600,44 @@ impl Film {
         true
     }
 
+    /// The tracer has no local creation, reaction or replenishment. Its
+    /// depletion D_i=initial_volatile−V_i is nonnegative and transported
+    /// by the same old-state faces, with an external source of depletion
+    /// only at the top. These necessary ceilings are separate from oxygen
+    /// or humidity and do not reconstruct actual solvent exposure.
+    fn valid_volatile_depth(&self)->bool{
+        let medium=self.formulation.medium.parameters();
+        let start=medium.volatile_start;
+        if start==0.0{return self.volatile_emitted==0.0;}
+
+        let first_unreached=self.ticks.min(DEPTH_CELLS as u64)as usize;
+        if self.cells[first_unreached..].iter().any(|c|c.volatile!=start){return false;}
+        let h=self.dz();
+        let max_dt=1.0+DIFFUSION_TEMPERATURE_SLOPE*(MAX_TEMPERATURE_C-20.0);
+        let max_tr=1.0+REACTION_TEMPERATURE_SLOPE*(MAX_TEMPERATURE_C-20.0);
+        let face=DT*VOLATILE_DIFFUSION*medium.diffusion*max_dt/(h*h);
+        let surface=DT*VOLATILE_SURFACE_EXCHANGE*max_tr*start/h;
+        let arrival=depth_arrival_limits(self.ticks,face,surface);
+        let slack=causal_depth_slack(self.ticks);
+        // The wire ledger uses depth-weighted quantities, not the local
+        // normalized concentrations in the suffix bound.
+        let most_emitted=DT*VOLATILE_SURFACE_EXCHANGE*max_tr*start*self.ticks as f64;
+        if self.volatile_emitted>most_emitted+slack*h{return false;}
+        let mut deficit=0.0;
+        for (j,c) in self.cells.iter().enumerate().rev(){
+            deficit+=start-c.volatile;
+            if j>0{
+                // At most the face coefficient times the initial tracer
+                // concentration can leave a suffix through its only face;
+                // its first j ticks could not have any such gradient.
+                let most_face=self.ticks.saturating_sub(j as u64)as f64*face*start;
+                if deficit>most_face+slack{return false;}
+            }
+            if deficit>arrival[j]+slack{return false;}
+        }
+        true
+    }
+
     /// Canonical, exact finite snapshot for the independent study kernel.
     /// Host must additionally bind the snapshot to its actual retained
     /// material owner/revision and outer transaction. This is not an
@@ -651,7 +692,8 @@ impl Film {
         // The runtime finite-volume solver remains byte-for-byte the
         // same. Check necessary causal depth budgets at wire admission,
         // not inside each repeated chemistry/age model substep.
-        if !at.is_empty() || !f.valid() || !f.valid_oxygen_depth() || f.encode()!=bytes { return Err(Error::Wire); }
+        if !at.is_empty() || !f.valid() || !f.valid_oxygen_depth() || !f.valid_volatile_depth()
+            || f.encode()!=bytes { return Err(Error::Wire); }
         Ok(f)
     }
 }
@@ -834,6 +876,77 @@ mod tests {
                     conserved(&whole);
                 }
             }}
+        }}
+    }
+
+    #[test]
+    fn canonical_volatile_depth_refuses_balanced_unreachable_emission_and_depletion(){
+        let base=fresh(1.,OilFamily::LinseedLike,Medium::VolatileBearing,0.);
+        // Round37 direct negative: balance alone once admitted an entire
+        // released tracer reservoir in one tick.
+        let mut gone=base;gone.ticks=1;
+        for cell in &mut gone.cells{cell.volatile=0.0;}
+        gone.volatile_emitted=0.3;
+        assert!(gone.valid()&&gone.valid_oxygen_depth());
+        assert!(!gone.valid_volatile_depth());assert_eq!(Film::decode(&gone.encode()),Err(Error::Wire));
+
+        // All unreached depths remain correct, but the forged top
+        // emission 0.005 exceeds the maximum 0.003825 per model tick.
+        let mut surface=base;surface.ticks=1;surface.cells[0].volatile=0.26;
+        surface.volatile_emitted=0.005;
+        assert!(surface.valid()&&surface.valid_oxygen_depth());
+        assert!(!surface.valid_volatile_depth());assert_eq!(Film::decode(&surface.encode()),Err(Error::Wire));
+
+        // This forged 8-tick deep deficit is smaller than both gross
+        // emission capacity and the last face's maximum individual flux,
+        // and is outside the untouched frontier. The cumulative causal
+        // depletion transfer (~1.8e-11) still cannot admit 0.001.
+        let mut late=base;late.ticks=8;late.cells[7].volatile=0.299;
+        late.volatile_emitted=0.000125;
+        let bound=depth_arrival_limits(8,0.048,0.0306)[7];
+        assert!(bound>1.0e-11&&bound<2.0e-11);
+        assert!((0.3-late.cells[7].volatile)>bound+causal_depth_slack(8));
+        assert!((0.3-late.cells[7].volatile)<0.048*0.3);
+        assert!(late.valid()&&late.valid_oxygen_depth());
+        assert!(!late.valid_volatile_depth());assert_eq!(Film::decode(&late.encode()),Err(Error::Wire));
+    }
+
+    #[test]
+    fn actual_volatile_causal_limits_keep_emission_controls_and_exact_partition_replay(){
+        let base=fresh(1.,OilFamily::LinseedLike,Medium::VolatileBearing,0.);
+        let mut ordinary=base;let mut hot=base;let mut blocked=base;
+        let climate=|t,loss|Environment::new_independent(t,0.5,0.,0.,loss,0.).unwrap();
+        ordinary.advance(climate(20.,1.),1).unwrap();
+        hot.advance(climate(40.,1.),1).unwrap();
+        blocked.advance(climate(40.,0.),1).unwrap();
+        assert!((ordinary.inventory().volatile_emitted-0.00225).abs()<1e-15);
+        assert!((hot.inventory().volatile_emitted-0.003825).abs()<1e-15);
+        assert_eq!(blocked.inventory().volatile_emitted,0.0);
+        assert!(hot.cells()[1..].iter().all(|c|c.volatile==0.3));
+        hot.advance(climate(40.,1.),7).unwrap();
+        let arrived=0.3-hot.cells()[7].volatile;
+        assert!(arrived>0.0&&arrived<depth_arrival_limits(8,0.048,0.0306)[7]+1e-13);
+        for f in [ordinary,hot,blocked]{
+            assert!(f.valid_volatile_depth());assert_eq!(Film::decode(&f.encode()).unwrap(),f);
+        }
+
+        for oil in OilFamily::ALL{for depth in [MIN_DEPTH,MAX_DEPTH]{
+            for initial in [0.,0.4]{
+                let mut whole=fresh(depth,oil,Medium::VolatileBearing,initial);let mut replay=whole;
+                for (ticks,e) in [
+                    (1,Environment::new_independent(40.,0.5,1.,0.9,1.,0.).unwrap()),
+                    (1,Environment::new_independent(5.,0.95,0.,1.,0.,1.).unwrap()),
+                    (2,Environment::new_independent(27.,0.6,1.,0.,0.2,0.).unwrap()),
+                    (4,Environment::new_independent(40.,0.1,1.,1.,1.,1.).unwrap()),
+                    (127,Environment::new_independent(12.,0.7,0.,0.5,0.6,0.4).unwrap()),
+                ]{
+                    whole.advance(e,ticks).unwrap();replay.advance(e,ticks).unwrap();
+                    assert!(whole.valid_volatile_depth());
+                    replay=Film::decode(&replay.encode()).unwrap();
+                    assert_eq!(replay.encode(),whole.encode());
+                    conserved(&whole);
+                }
+            }
         }}
     }
 
