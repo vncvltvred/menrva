@@ -151,8 +151,8 @@ class SaveToGalleryActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val EXTRA_PATHS = "paths"
-        private const val EXTRA_MIME = "mime"
+        private const val EXTRA_PATHS = GallerySaveContract.PATHS
+        private const val EXTRA_MIME = GallerySaveContract.MIME
         private const val FOLDER = "ProCraft"
 
         @Suppress("DEPRECATION")
@@ -173,7 +173,7 @@ class SaveToGalleryActivity : ComponentActivity() {
  * shared intent itself, their own extras dropped: nothing was saved, every time.
  */
 internal fun askedPaths(context: Context, intent: Intent, extra: String): Array<String> {
-    intent.getStringArrayExtra(extra)?.let { return it }
+    runCatching { intent.getStringArrayExtra(extra) }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
     val links = buildList {
         runCatching { androidx.core.content.IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) }
             .getOrNull()?.let { add(it) }
@@ -181,11 +181,19 @@ internal fun askedPaths(context: Context, intent: Intent, extra: String): Array<
             .getOrNull()?.let { addAll(it) }
         intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNullTo(this) { clip.getItemAt(it).uri } }
     }
-    val ours = context.packageName + ".files"
+    val full = context.packageName + ".files"
+    val mini = context.packageName + ".minishare"
     val exports = File(context.cacheDir, "exports")
+    val shared = File(context.cacheDir, "shared")
     return links.asSequence()
-        .filter { it.scheme == "content" && it.authority == ours }
-        .mapNotNull { exportedFile(exports, it.path)?.absolutePath }
+        .filter { it.scheme == "content" }
+        .mapNotNull { link ->
+            when (link.authority) {
+                full -> exportedFile(exports, link.path, "exports")
+                mini -> exportedFile(shared, link.path, "shared")
+                else -> null
+            }?.absolutePath
+        }
         .distinct()
         .toList()
         .toTypedArray()
@@ -193,14 +201,18 @@ internal fun askedPaths(context: Context, intent: Intent, extra: String): Array<
 
 /**
  * The exported file in [exports] a link of this app's file provider names by its [path] (decoded,
- * as `Uri.getPath` gives it: `/exports/…`); none for any other path, or one leading out of it.
+ * as `Uri.getPath` gives it: `/exports/…` or Mini's `/shared/…`); none outside the matching root.
  */
-internal fun exportedFile(exports: File, path: String?): File? {
-    val rest = path?.removePrefix("/")?.takeIf { it.startsWith("exports/") }?.removePrefix("exports/")
+internal fun exportedFile(exports: File, path: String?, alias: String = "exports"): File? {
+    val root = "$alias/"
+    val rest = path?.removePrefix("/")?.takeIf { it.startsWith(root) }?.removePrefix(root)
     if (rest.isNullOrEmpty()) return null
-    val file = File(exports, rest)
-    val inside = runCatching { file.canonicalFile.toPath().startsWith(exports.canonicalFile.toPath()) }.getOrDefault(false)
-    return file.takeIf { inside && it.canonicalFile != exports.canonicalFile }
+    return runCatching {
+        if (java.nio.file.Files.isSymbolicLink(exports.toPath())) return@runCatching null
+        val directory = exports.canonicalFile
+        val actual = File(exports, rest).canonicalFile
+        actual.takeIf { it != directory && it.toPath().startsWith(directory.toPath()) }
+    }.getOrNull()
 }
 
 /** What [intent] carried, for the log when it named nothing to save: its action, type and extras' keys. */
@@ -237,9 +249,7 @@ internal fun gallerySavedNote(saved: Int, of: Int): String = when {
 }
 
 /** Whether files of type [mime] can go to the gallery: the pictures and videos gallery apps show. */
-internal fun savesToGallery(mime: String): Boolean = mime in GALLERY_PICTURES || mime.startsWith("video/")
-
-private val GALLERY_PICTURES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
+internal fun savesToGallery(mime: String): Boolean = GallerySaveContract.supports(mime)
 
 /** A name in [dir] no file has yet: [name] itself, else with " (2)", " (3)" … before its extension. */
 internal fun freeName(dir: File, name: String): File {

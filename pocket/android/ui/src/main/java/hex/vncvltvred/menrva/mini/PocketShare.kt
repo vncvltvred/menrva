@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import hex.vncvltvred.menrva.GallerySaveContract
 import androidx.core.content.FileProvider
 import java.io.File
 
@@ -47,7 +48,11 @@ fun shareFiles(context: Context, files: List<File>, mime: String? = null) {
     send.type = type
     send.clipData = ClipData.newRawUri(files[0].name, uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
     send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    val chooser = Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    GallerySaveContract.miniChoice(context, send, files, type)?.let { destination ->
+        chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf<android.os.Parcelable>(destination))
+    }
+    context.startActivity(chooser)
 }
 
 /**
