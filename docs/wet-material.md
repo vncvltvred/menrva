@@ -73,6 +73,10 @@ deposits. Cell headroom, total permitted volume, and per-dab pickup ordering
 are unchanged; clipped offers remain on the brush. Individual one-unit cells
 cannot represent a fractional mixture, so this is a deterministic bounded
 digital allocation, not a claim about physical pigment homogeneity.
+Pickup keeps a separate pulse-local rounding period for each exact identical
+mobile-stock distribution. The first take retains its canonical integer
+sample; later identical donors do not repeatedly award the rounding remainder
+to the same channel. Each donor still spends only its own eligible stock.
 Closed borders, original receiver headroom and bounded work prevent silent
 mass loss, saturation loss and same-pulse long-distance hops. Oversized or
 stale strokes fail without partial publication.

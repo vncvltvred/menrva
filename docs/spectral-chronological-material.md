@@ -47,6 +47,12 @@ identity, spectrum or age of existing RGB pixels or older material stores.
    split cumulatively across accepted recipients, rather than repeatedly
    resampling the remainder at each cell. This preserves lot origin and
    aggregate composition even when many recipient cells get one unit.
+Pickup also carries a pulse-local integer rounding period over identical
+positive age-lot workability distributions, separately from each exact
+age-lot/mobile-channel distribution. This avoids consistently preferring
+the last eligible cohort or binder during sparse pickup. Different actual
+eligibility/stock vectors remain independent. The shared numerical phase lives only in the
+current pulse; no age or paint passes between donors and no phase is persisted.
 
 A bound palette is immutable for the life of the layer. Preparing another
 palette in Pigment Lab does not change the material. Ordinary RGB preview

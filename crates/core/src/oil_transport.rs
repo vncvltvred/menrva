@@ -130,6 +130,94 @@ impl StockPortions{
     }
 }
 
+/// A pulse-local periodic sequence of an ORIGINAL per-cell distribution.
+/// Unlike a shrinking brush sample, each pickup has a DIFFERENT donor. The
+/// whole period is that donor's exact vector; any cyclic subrange no longer
+/// than one period cannot exceed any of its components. Identical donors
+/// share only the numerical phase, never stock or capacity.
+///
+/// Choose each binary split's integer offset so the FIRST requested prefix
+/// equals the original canonical flat prefix sample. This is always possible:
+/// the canonical assigned left and right counts each differ from their
+/// proportional counts by <1, so left differs from its local proportional
+/// share of the assigned group by <1 as well. A floor with an offset in
+/// [0, group weight) realizes that exact first split. Afterwards both
+/// floor(q*left/whole+offset/whole) and q-minus-it are nondecreasing.
+/// The period therefore stays monotone, exact and capacity-limited, preserving
+/// the old one-shot allocation without repeatedly selecting its residual.
+pub(crate) struct CyclicQuota<const N:usize>{
+    prefix:[u32;N],
+    offset:[u32;N],
+    total:u32,
+    phase:u32,
+}
+impl<const N:usize> CyclicQuota<N>{
+    fn at(&self,n:usize)->u32{if n==0{0}else{self.prefix[n-1]}}
+    fn new(weights:[u32;N],first:u32)->Option<Self>{
+        let mut prefix=[0u32;N];let mut total=0u32;
+        for(i,n)in weights.into_iter().enumerate(){total=total.checked_add(n)?;prefix[i]=total;}
+        // The source is one local cell, not a whole brush or unbounded lot.
+        if total==0||total>CELL_CAP||first>total{return None;}
+        let mut quota=Self{prefix,offset:[0;N],total,phase:0};
+        quota.tune(0,N,first)?;
+        Some(quota)
+    }
+    fn tune(&mut self,lo:usize,hi:usize,first:u32)->Option<()>{
+        if hi-lo<=1{return Some(())}
+        let mid=(lo+hi)/2;
+        let (start,center,end)=(self.at(lo),self.at(mid),self.at(hi));
+        let whole=end-start;let left=center-start;
+        if whole!=0{
+            let floor=|p:u32|u64::from(first)*u64::from(p)/u64::from(self.total);
+            let q=floor(end)-floor(start);let l=floor(center)-floor(start);
+            let product=q*u64::from(left);
+            let offset=(l*u64::from(whole)).saturating_sub(product);
+            if offset>=u64::from(whole)||(product+offset)/u64::from(whole)!=l{return None;}
+            self.offset[mid]=offset as u32;
+        }
+        self.tune(lo,mid,first)?;self.tune(mid,hi,first)
+    }
+    fn delta(&self,lo:usize,hi:usize,before:u32,after:u32,out:&mut[u32;N]){
+        if before==after{out[lo..hi].fill(0);return;}
+        if hi-lo==1{out[lo]=after-before;return;}
+        let mid=(lo+hi)/2;
+        let whole=self.at(hi)-self.at(lo);let left=self.at(mid)-self.at(lo);
+        let q=|n:u32|((u64::from(n)*u64::from(left)+u64::from(self.offset[mid]))/u64::from(whole))as u32;
+        let(a,b)=(q(before),q(after));
+        self.delta(lo,mid,a,b,out);
+        self.delta(mid,hi,before-a,after-b,out);
+    }
+    fn take(&mut self,wanted:u32)->Option<[u32;N]>{
+        if wanted>self.total{return None;}
+        let end=self.phase+wanted; // at most 2*CELL_CAP
+        let mut out=[0u32;N];
+        self.delta(0,N,self.phase,end.min(self.total),&mut out);
+        if end>self.total{
+            let mut rest=[0u32;N];
+            self.delta(0,N,0,end-self.total,&mut rest);
+            for(a,b)in out.iter_mut().zip(rest){*a+=b;}
+        }
+        self.phase=end%self.total;
+        Some(out)
+    }
+}
+
+/// Keys describe the exact immutable local distribution (and, for a cohort's
+/// channels, its age identity). No map iteration affects allocation; only
+/// canonical pulse visitation advances an entry's phase. These maps live
+/// for one bounded dab, not in the project, undo, or following brush pulse.
+pub(crate) fn pickup_partition<K:Eq+std::hash::Hash,const N:usize>(
+    periods:&mut std::collections::HashMap<K,CyclicQuota<N>>,key:K,weights:[u32;N],wanted:u32
+)->Option<[u32;N]>{
+    use std::collections::hash_map::Entry;
+    if wanted==0{return Some([0;N]);}
+    let p=match periods.entry(key){
+        Entry::Occupied(e)=>e.into_mut(),
+        Entry::Vacant(e)=>e.insert(CyclicQuota::new(weights,wanted)?),
+    };
+    p.take(wanted)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     mobile: Stock,
@@ -437,12 +525,16 @@ impl Film {
         let mut old_brush=brush.stock;
         let mut sample=StockPortions::new(old_brush.take(accepted));
         let mut got=Stock::EMPTY;
+        let mut pickup_periods=std::collections::HashMap::new();
         for i in 0..n {
             let q=pickups[i];
             let d=deposits[i];
             // Eligibility and room were measured after flux, before this
             // cell's pickup; no new room is borrowed from that pickup.
-            let carried=self.cells[i].mobile.take(q);
+            let source=self.cells[i].mobile.units();
+            let carried=Stock(pickup_partition(&mut pickup_periods,source,source,q)
+                .expect("accepted local pickup volume"));
+            self.cells[i].mobile.subtract(carried);
             got.add(carried);
             let placed=sample.take(d).expect("accepted recipient volume");
             self.cells[i].mobile.add(placed);
@@ -486,6 +578,8 @@ fn allocate(weights:&[u32], budget:u64, out:&mut[u32]) {
 
 #[cfg(test)]
 mod deposit_tests;
+#[cfg(test)]
+mod pickup_tests;
 
 #[cfg(test)]
 mod tests {

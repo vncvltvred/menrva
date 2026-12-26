@@ -6,7 +6,7 @@
 //! network is never picked up or moved; old mobile left on the brush at lift
 //! is a typed export receipt, not automatically fresh paint for another stroke.
 use super::*;
-use crate::oil_transport::{Motion, Rates, StockPortions, cumulative_quota_delta, BRUSH_CAP, ONE};
+use crate::oil_transport::{Motion, Rates, StockPortions, cumulative_quota_delta, pickup_partition, BRUSH_CAP, ONE};
 mod flow;
 pub use flow::{CohortFlow,FlowPrepared,FlowPulse,FlowReceipt};
 use std::collections::BTreeMap;
@@ -329,6 +329,11 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
     if prior!=u64::from(accepted){return Err(Error::Custody);}
     let mut shares=vec![0u32;samples.len()];
     let mut got=vec![[0;CHANNELS];brush.lots.len()];
+    // Same exact positive cohort eligibility shares a numerical period.
+    // Channel periods are separately keyed by the actual lot and original
+    // local mobile stock; neither changes donor capacity or cohort identity.
+    let mut cohort_periods=std::collections::HashMap::new();
+    let mut channel_periods=std::collections::HashMap::new();
     let(mut pick_prefix,mut pick_assigned)=(0u64,0u64);
     let mut placed=0u32;
     for c in contacts {
@@ -344,17 +349,29 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
         let mut parts=stage.changed.remove(&c.cell).ok_or(Error::Custody)?;
         let old=parts.clone();
         if picked>0 {
-            let weights=parts.iter().map(|f|brush.cohort_offer(f)).collect::<Result<Vec<_>,_>>()?;
-            let n=weights.iter().sum::<u64>();
-            if u64::from(picked)>n{return Err(Error::Custody);}
-            let mut pref=0u64;let mut prior=0u64;
-            for (part,weight) in parts.iter_mut().zip(weights){
-                pref+=weight;
-                let upto=share(u64::from(picked),pref,n);
-                let take=(upto-prior) as u32;prior=upto;
+            let mut weights=[0u32;MAX_COHORTS_PER_CELL];
+            let mut key=[0u64;MAX_COHORTS_PER_CELL];
+            let mut slots=[0usize;MAX_COHORTS_PER_CELL];
+            let mut count=0;
+            for(i,part)in parts.iter().enumerate(){
+                let w=u32::try_from(brush.cohort_offer(part)?).map_err(|_|Error::Custody)?;
+                if w==0{continue;}
+                *weights.get_mut(count).ok_or(Error::Capacity)?=w;
+                key[count]=(u64::from(part.cohort.raw())<<32)|u64::from(w);
+                slots[count]=i;count+=1;
+            }
+            let shares=pickup_partition(&mut cohort_periods,key,weights,picked).ok_or(Error::Custody)?;
+            for i in 0..count{
+                let take=shares[i];
                 if take==0{continue;}
-                let (amount,remain)=proportional(part.mobile,take)?;
-                part.mobile=remain;
+                if take>weights[i]{return Err(Error::Custody);}
+                let part=parts.get_mut(slots[i]).ok_or(Error::Custody)?;
+                let source=part.mobile;
+                let units=pickup_partition(&mut channel_periods,(part.cohort.raw(),source),source.map(u32::from),take)
+                    .ok_or(Error::Custody)?;
+                if units.iter().any(|&n|n>CELL_CAP){return Err(Error::Custody);}
+                let amount=units.map(|n|n as u16); // every component <= original mobile u16
+                for (old,q) in part.mobile.iter_mut().zip(amount){*old=old.checked_sub(q).ok_or(Error::Custody)?;}
                 let lot=got.get_mut(part.cohort.raw() as usize).ok_or(Error::Custody)?;
                 add_lot(lot,amount)?;
             }
