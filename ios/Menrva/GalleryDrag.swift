@@ -24,13 +24,14 @@ private var dragFormats: [String] {
     return ["JPEG", "PNG", "TIFF"].contains(file) ? [file] : [file, SystemSettings.dragImageFormat]
 }
 
-private func type(of format: String) -> UTType {
+/// The same native package bytes and .procraft filename can be offered to new and old apps.
+func galleryDragTypeIdentifiers(of format: String) -> [String] {
     switch format {
-    case "PSD": UTType("com.adobe.photoshop-image") ?? .data
-    case "JPEG": .jpeg
-    case "PNG": .png
-    case "TIFF": .tiff
-    default: UTType(filenameExtension: "procraft") ?? .data
+    case "PSD": [(UTType("com.adobe.photoshop-image") ?? .data).identifier]
+    case "JPEG": [UTType.jpeg.identifier]
+    case "PNG": [UTType.png.identifier]
+    case "TIFF": [UTType.tiff.identifier]
+    default: ["hex.vncvltvred.menrva.artwork", "io.github.artcraftandroid.procraft.artwork"]
     }
 }
 
@@ -118,6 +119,11 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     private var rest: DispatchWorkItem?
     /// What it rests on: "" the way back, else a stack (by folder).
     private var restingOn: String?
+    // Pocket's hold-to-stack is not the iPad's immediate onto.
+    private var pocketCandidate: String?
+    private var pocketTint: DispatchWorkItem?
+    private var pocketPoint: CGPoint?
+    private var pocketSprungStack: String?
     /// -1 scrolling up, 1 down.
     private var edge = 0
     private var link: CADisplayLink?
@@ -134,11 +140,13 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         let provider = NSItemProvider()
         provider.suggestedName = exportFileName(name: artwork.name, package: false)
         for format in dragFormats {
-            provider.registerFileRepresentation(forTypeIdentifier: type(of: format).identifier, fileOptions: [], visibility: .all) { [model] done in
-                model.fileForDrag(artwork, format: format) { url in
-                    done(url, false, url == nil ? CocoaError(.fileWriteUnknown) : nil)
+            for type in galleryDragTypeIdentifiers(of: format) {
+                provider.registerFileRepresentation(forTypeIdentifier: type, fileOptions: [], visibility: .all) { [model] done in
+                    model.fileForDrag(artwork, format: format) { url in
+                        done(url, false, url == nil ? CocoaError(.fileWriteUnknown) : nil)
+                    }
+                    return nil
                 }
-                return nil
             }
         }
         return provider
@@ -165,7 +173,13 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         guard let window = interaction.view, let entry = item.localObject as? GalleryEntry,
               let cell = model.cellAt[entry.dir], let top = entry.shownArtwork
         else { return nil }
-        let place = galleryPicture(in: cell, ratio: top.shownRatio)
+        let place: CGRect
+        if MenrvaEdition.isPocket {
+            guard let measured = model.thumbAt[entry.dir], !measured.isEmpty else { return nil }
+            place = measured
+        } else {
+            place = galleryPicture(in: cell, ratio: top.shownRatio)
+        }
         let view = UIImageView(image: UIImage(contentsOfFile: (top.dir as NSString).appendingPathComponent("thumbnail.png")))
         let lifted = artworkLifted * Interface.shared.scale
         view.frame = CGRect(x: 0, y: 0, width: place.width * lifted, height: place.height * lifted)
@@ -218,14 +232,20 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     /// between cells it is nearest, before a cell's middle or after it.
     private func dropAt(_ point: CGPoint, dragged: String, stacking: Bool) -> DropAt? {
         let entries = model.entries
+        if MenrvaEdition.isPocket, entries.isEmpty, model.openStack != nil, model.gridAt.contains(point) {
+            return DropAt(onto: nil, slot: 0)
+        }
         for (i, entry) in entries.enumerated() {
             guard let cell = model.cellAt[entry.dir], cell.contains(point) else { continue }
-            // a stack's whole square
-            var picture = galleryPicture(in: cell, ratio: 1)
-            if case let .artwork(artwork) = entry {
+            let picture: CGRect
+            if MenrvaEdition.isPocket {
+                picture = model.thumbAt[entry.dir] ?? .zero
+            } else if case let .artwork(artwork) = entry {
                 picture = galleryPicture(in: cell, ratio: artwork.shownRatio)
+            } else {
+                picture = galleryPicture(in: cell, ratio: 1)
             }
-            if stacking, entry.dir != dragged, picture.contains(point) {
+            if stacking, entry.dir != dragged, !picture.isEmpty, picture.contains(point) {
                 return DropAt(onto: entry.dir, slot: i)
             }
             return DropAt(onto: nil, slot: point.x < cell.midX ? i : i + 1)
@@ -256,7 +276,7 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
             then()
         }
         rest = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + restSeconds, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (MenrvaEdition.isPocket ? 1.2 : restSeconds), execute: work)
     }
 
     /// The scroll view under the grid's middle.
@@ -298,9 +318,60 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         }
     }
 
+    private func stopPocketHover() {
+        pocketTint?.cancel()
+        pocketTint = nil
+        pocketCandidate = nil
+    }
+
+    private func overPocketTarget(_ target: String) -> Bool {
+        guard model.openStack == nil, pocketCandidate == target, let point = pocketPoint,
+              let measured = model.thumbAt[target], !measured.isEmpty else { return false }
+        return measured.contains(point) && model.entries.contains(where: { $0.dir == target })
+    }
+
+    /// First the target is just a reorder slot, after 0.7s it becomes onto, and a stack
+    /// springs after 1.2s total. Every deferred action rechecks the same measured live box.
+    private func trackPocket(_ candidate: DropAt?) {
+        guard let target = candidate?.onto else {
+            stopPocketHover()
+            stopResting()
+            showOnto(nil)
+            at = candidate
+            return
+        }
+        if pocketCandidate != target {
+            stopPocketHover()
+            stopResting()
+            showOnto(nil)
+            pocketCandidate = target
+            let tint = DispatchWorkItem { [weak self] in
+                guard let self, self.overPocketTarget(target),
+                      let i = self.model.entries.firstIndex(where: { $0.dir == target }) else { return }
+                self.showOnto(target)
+                self.at = DropAt(onto: target, slot: i)
+            }
+            pocketTint = tint
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: tint)
+        }
+        at = shown.onto == target ? candidate : candidate.map { DropAt(onto: nil, slot: $0.slot) }
+        if case let .stack(dir, name, _)? = model.entries.first(where: { $0.dir == target }) {
+            resting(on: dir) { [weak self] in
+                guard let self, self.overPocketTarget(dir) else { return }
+                self.model.showStack(dir, name: name)
+                if self.model.openStack?.dir == dir { self.pocketSprungStack = dir }
+                self.stopPocketHover()
+                self.showOnto(nil)
+                self.at = nil
+            }
+        }
+    }
+
     private func track(_ entry: GalleryEntry, at point: CGPoint, on window: UIView?) {
+        if MenrvaEdition.isPocket { pocketPoint = point }
         onBack = model.openStack != nil && model.backAt.contains(point)
         if onBack {
+            if MenrvaEdition.isPocket { stopPocketHover(); pocketSprungStack = nil }
             at = nil
             scroll(0, on: window)
             showOnto(nil)
@@ -313,7 +384,12 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         if case .artwork = entry {
             stacking = model.openStack == nil
         }
-        at = dropAt(point, dragged: entry.dir, stacking: stacking)
+        let candidate = dropAt(point, dragged: entry.dir, stacking: stacking)
+        if MenrvaEdition.isPocket {
+            trackPocket(candidate)
+            return
+        }
+        at = candidate
         showOnto(at?.onto)
         if case let .stack(dir, name, _)? = model.entries.first(where: { $0.dir == at?.onto }) {
             resting(on: dir) { [model] in model.showStack(dir, name: name) }
@@ -323,6 +399,9 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     }
 
     private func settle() {
+        stopPocketHover()
+        pocketPoint = nil
+        pocketSprungStack = nil
         at = nil
         onBack = false
         scroll(0, on: nil)
@@ -354,11 +433,20 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         settle()
     }
 
-    func dropInteraction(_: UIDropInteraction, performDrop session: any UIDropSession) {
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
         guard let entry = ownEntry(session) else {
             bringIn(session)
             return
         }
+        if MenrvaEdition.isPocket, let window = interaction.view {
+            track(entry, at: Interface.shared.point(session.location(in: window)), on: window)
+            if at == nil, !onBack, let sprung = pocketSprungStack, model.openStack?.dir == sprung {
+                // An explicit spring already chose this stack; release before its rows have
+                // been placed appends instead of using the old route's coordinates.
+                at = DropAt(onto: nil, slot: model.entries.count)
+            }
+        }
+        defer { if MenrvaEdition.isPocket { settle() } }
         // let go on the way back before it opened the gallery: out to the gallery's front
         if onBack, model.openStack != nil {
             model.takeOutOfStack(entry)

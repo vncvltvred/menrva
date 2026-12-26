@@ -568,9 +568,10 @@ final class PluginsModel {
     /// A version 2 plugin asked for a folder (`files.pick_folder`): the document picker shown for
     /// folders; the one picked, kept as a bookmark, is granted to the plugin, shown on its card and
     /// told it; nothing picked (Cancel, a picker that couldn't show) is told too.
-    func askFolder(plugin: String, request: UInt64) {
+    func askFolder(plugin: String, request: UInt64, finished: (() -> Void)? = nil) {
         let store = self.store
         FilePicker.present(types: [UTType.folder], multiple: false, copies: false, onPicked: { [weak self] urls in
+            defer { finished?() }
             guard let url = urls.first, let kept = SystemFolders.kept(url) else {
                 store.folderPicked(plugin: plugin, request: request, location: nil, name: "")
                 return
@@ -579,6 +580,7 @@ final class PluginsModel {
             self?.changed()
         }, onCancelled: {
             store.folderPicked(plugin: plugin, request: request, location: nil, name: "")
+            finished?()
         })
     }
 

@@ -1,0 +1,53 @@
+package hex.vncvltvred.menrva.canvas
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PenHeightTest {
+    @Test
+    fun aPensHeightIsAShareOfItsReachAsItsDeviceSays() {
+        assertEquals(0f, penHeight(0f, 0f, 255f)!!, 1e-6f)
+        assertEquals(0.5f, penHeight(127.5f, 0f, 255f)!!, 1e-6f)
+        assertEquals(1f, penHeight(255f, 0f, 255f)!!, 1e-6f)
+        // a range not from 0, and past its ends held to them
+        assertEquals(0.25f, penHeight(2f, 1f, 5f)!!, 1e-6f)
+        assertEquals(1f, penHeight(9f, 1f, 5f)!!, 1e-6f)
+        assertEquals(0f, penHeight(-3f, 1f, 5f)!!, 1e-6f)
+    }
+
+    @Test
+    fun aPenThatDoesntSayHowHighItIsHasNoHeight() {
+        // (its cursor then shows whole at any height)
+        assertNull(penHeight(3f, null, null))
+        assertNull(penHeight(3f, 0f, 0f))
+        assertNull(penHeight(3f, 5f, 1f))
+        assertNull(penHeight(Float.NaN, 0f, 255f))
+    }
+
+    @Test
+    fun unreliableReportedHeightCanBeIgnoredWithoutChangingDefaultHover() {
+        assertEquals(1f, cursorHoverHeight(1f, true)!!, 0f)
+        assertEquals(0.35f, cursorHoverHeight(0.35f, true)!!, 0f)
+        assertNull(cursorHoverHeight(null, true))
+        assertNull(cursorHoverHeight(1f, false))
+        assertNull(cursorHoverHeight(0.35f, false))
+        val vm = java.io.File("src/main/java/hex/vncvltvred/menrva/canvas/CanvasViewModel.kt").readText()
+        assertTrue(vm.contains("cursorHoverHeight(height, cursorUsesPenHeight)"))
+        assertTrue(vm.contains("interfacePrefs.getBoolean(CURSOR_USES_PEN_HEIGHT, true)"))
+        val ui = java.io.File("src/main/java/hex/vncvltvred/menrva/ui/ActionsPanel.kt").readText()
+        assertTrue(ui.contains("vm.changeCursorUsesPenHeight(it)"))
+    }
+
+    @Test
+    fun aPenWhoseDistanceOnlySaysItTouchesHasNoHeight() {
+        // 0 on the glass, 1 all the while it hovers: read as a height, the top of its reach, where
+        // the hovering cursor fades out to nothing, so it never showed
+        assertNull(penHeight(1f, 0f, 1f))
+        assertNull(penHeight(0f, 0f, 1f))
+        assertNull(penHeight(0.5f, 0f, 0.5f))
+        // two steps or more do say how high
+        assertEquals(0.5f, penHeight(1f, 0f, 2f)!!, 1e-6f)
+    }
+}

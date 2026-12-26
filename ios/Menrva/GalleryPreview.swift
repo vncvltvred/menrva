@@ -162,9 +162,9 @@ struct ArtworkPreview: View {
         self.onClose = onClose
         _index = State(initialValue: start)
         #if DEBUG
-            _controls = State(initialValue: ScreenCapture.galleryShows == "gallery-preview-controls")
+            _controls = State(initialValue: MenrvaEdition.isPocket || ScreenCapture.galleryShows == "gallery-preview-controls")
         #else
-            _controls = State(initialValue: false)
+            _controls = State(initialValue: MenrvaEdition.isPocket)
         #endif
     }
 
@@ -219,6 +219,8 @@ struct ArtworkPreview: View {
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
             .onTapGesture(perform: onClose)
+            .accessibilityLabel(tr("Close"))
+            .accessibilityIdentifier("pocket.gallery.preview.close")
             .padding(.trailing, 19)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             PreviewArrow(left: true) {
@@ -268,7 +270,7 @@ struct ArtworkPreview: View {
                 await show(list[index], side: UInt32(max(box.width, box.height)), box: box)
             }
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(.all, edges: MenrvaEdition.isPocket ? [] : .all)
     }
 }
 

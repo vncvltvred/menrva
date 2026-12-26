@@ -18,12 +18,16 @@ struct MenrvaApp: App {
         // three fingers are the canvas's, not the system's editing gestures, wherever the touches
         // land (but in text being typed)
         EditingGestures.turnOff()
+        #if MENRVA_POCKET
+        PocketResourcePolicy.shared.installInitialBudget()
+        #else
         // the layers' textures may take a quarter of what the app may use (an iPad app is ended
         // well short of the device's memory); none said (the simulator), all of them
         let available = os_proc_available_memory()
         if available > 0 {
             setResidentBudget(bytes: UInt64(available / 4))
         }
+        #endif
         // the layers' pixels may take half the device's memory: it sets how many layers a canvas
         // holds (set before Custom Canvas asks), more on a bigger iPad
         setLayerBudget(bytes: ProcessInfo.processInfo.physicalMemory / 2)
@@ -38,7 +42,7 @@ struct MenrvaApp: App {
         // and the brushes read: with many brought in, reading them as an artwork opened took seconds
         DispatchQueue.global(qos: .utility).async { onBigStack(qos: .utility) { prepareBrushes(dir: CanvasModel.brushesDir) } }
         // the home screen's widget shows the artwork worked on last
-        RecentArtwork.start()
+        if !MenrvaEdition.isPocket { RecentArtwork.start() }
     }
 
     var body: some Scene {
@@ -213,9 +217,9 @@ struct RootView: View {
             }
             if let open {
                 CanvasScreen(model: open)
-                    .statusBarHidden()
-                    .persistentSystemOverlays(.hidden)
-                    .defersSystemGestures(on: .all)
+                    .statusBarHidden(!MenrvaEdition.isPocket)
+                    .persistentSystemOverlays(MenrvaEdition.isPocket ? .automatic : .hidden)
+                    .defersSystemGestures(on: MenrvaEdition.isPocket ? [] : .all)
             }
             // the gallery, kept over the canvas while it zooms into it; the same gallery all the
             // while, so it keeps its place
@@ -225,7 +229,7 @@ struct RootView: View {
                     .modifier(ZoomedGallery(t: zoomer.at, zoom: zoomer.zoom))
                     .opacity(zoomer.galleryShown)
                     .allowsHitTesting(zoomer.zoom == nil)
-                    .ignoresSafeArea(.container)
+                    .ignoresSafeArea(.container, edges: MenrvaEdition.isPocket ? [] : .all)
             }
             // a canvas left fading away as it shrinks into its cell
             if let zoom = zoomer.zoom, !zoom.opening {
@@ -238,8 +242,12 @@ struct RootView: View {
     /// The system short of memory, or the app put away: the canvas lets go of what it keeps only to
     /// be quicker (made again when next wanted).
     private func trimMemory() {
+        #if MENRVA_POCKET
+        PocketTrimQueue.shared.request(session: open?.session)
+        #else
         guard let session = open?.session else { return }
         DispatchQueue.global(qos: .utility).async { session.trimMemory() }
+        #endif
     }
 
     /// What a plugin file's name ends with: the format's every name, and ProCraft's old one.
@@ -338,7 +346,12 @@ struct RootView: View {
                 open.onClose()
             }
         #if DEBUG
-        .task { ScreenCapture.start { OpenCanvas.shared.show($0) } }
+        .task {
+            #if MENRVA_POCKET && targetEnvironment(simulator)
+            if PocketResourceWitness.start() { return }
+            #endif
+            ScreenCapture.start { OpenCanvas.shared.show($0) }
+        }
         #endif
     }
 }

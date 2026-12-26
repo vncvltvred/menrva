@@ -2,6 +2,6 @@
 # from native code) and the class the core's JNI functions belong to.
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
--keep class io.github.artcraftandroid.procraft.core.** { *; }
--keep class io.github.artcraftandroid.procraft.canvas.NativeWindows { *; }
+-keep class hex.vncvltvred.menrva.core.** { *; }
+-keep class hex.vncvltvred.menrva.canvas.NativeWindows { *; }
 -dontwarn java.awt.**

@@ -30,7 +30,7 @@ below. MIT OR Apache-2.0, like the code.
 | File | What |
 |---|---|
 | `menrva-1024.png`, `menrva-512.png` | the icon on its rounded tile (store listing, README) |
-| `menrva-pocket-1024.png`, `-512.png`, `-256.png` | Menrva Pocket's icon: the same brush in a black outline on a dark cream tile, `#cab68a` (README) |
+| `menrva-mini-1024.png`, `-512.png`, `-256.png` | Menrva Mini's icon: the same brush in a black outline on a dark cream tile, `#cab68a` (README) |
 | `res/drawable-*dpi/ic_launcher_foreground.png` | the adaptive icon's foreground, 108 dp |
 | `res/drawable-*dpi/ic_launcher_monochrome.png` | its monochrome layer, for themed icons |
 | `res/drawable-nodpi/procraft_mark.png` | the foreground at 1350 px, for the About screen |

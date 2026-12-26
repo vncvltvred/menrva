@@ -8,10 +8,10 @@
 # no Apple account (build-ipa.sh signs nothing); installing a signed app with it needs, on the
 # developer account:
 #
-#   1. App Groups: a group with the id group.io.github.artcraftandroid.procraft
-#   2. The app's App ID (io.github.artcraftandroid.procraft): the App Groups capability on, with
+#   1. App Groups: a group with the id group.hex.vncvltvred.menrva
+#   2. The app's App ID (hex.vncvltvred.menrva): the App Groups capability on, with
 #      that group; then its provisioning profile made again (IOS_PROVISIONING_PROFILE)
-#   3. An App ID for the widget, io.github.artcraftandroid.procraft.RecentWidget, with App Groups
+#   3. An App ID for the widget, hex.vncvltvred.menrva.RecentWidget, with App Groups
 #      on and the same group, and an ad hoc provisioning profile for it on the same certificate and
 #      devices (IOS_WIDGET_PROVISIONING_PROFILE, base64, for ios/sign-ipa.sh)
 #
@@ -25,7 +25,7 @@ targets:
       path: Generated/Menrva.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.io.github.artcraftandroid.procraft
+          - group.hex.vncvltvred.menrva
   RecentWidget:
     type: app-extension
     platform: iOS
@@ -53,10 +53,10 @@ targets:
       path: Generated/RecentWidget.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.io.github.artcraftandroid.procraft
+          - group.hex.vncvltvred.menrva
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.artcraftandroid.procraft.RecentWidget
+        PRODUCT_BUNDLE_IDENTIFIER: hex.vncvltvred.menrva.RecentWidget
         PRODUCT_NAME: RecentWidget
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "5.0"

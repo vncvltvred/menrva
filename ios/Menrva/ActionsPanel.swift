@@ -448,7 +448,7 @@ struct ActionsPanel: View {
                 [.act(tr("Export time-lapse video"), action: model.timeLapse.recorded ? { model.timeLapse.lengthAsking = true } : nil)],
             ]
         case 4:
-            return [
+            let preferences: [[ActionRow]] = [
                 [
                     .toggle(tr("Light interface"), on: AppSettings.shared.lightInterface, change: { model.changeLightInterface($0) }),
                     .toggle(tr("Right-hand interface"), on: AppSettings.shared.rightHanded, change: {
@@ -479,6 +479,15 @@ struct ActionsPanel: View {
                 ],
                 [.toggle(tr("Size & Opacity sidebar"), on: model.showSideBar, change: { model.showSideBar = $0 })],
             ]
+            #if MENRVA_POCKET
+            let cache = PocketResourcePolicy.shared
+            return preferences + [[.act(tr("GPU layer cache"), value: cache.rowValue, action: {
+                cache.chooseNext()
+                model.showNotice(tr("GPU layer cache: {0}. Changes apply on next launch; artwork quality is unchanged.", cache.selected.title))
+            })]]
+            #else
+            return preferences
+            #endif
         case actionsPluginsTab:
             // the plugins' list, not rows
             return []

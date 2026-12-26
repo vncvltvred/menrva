@@ -5,11 +5,11 @@
 #   menrva-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
 #   menrva-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
 #   menrva-<version>-android-x86_64.apk         Chromebooks and PCs with an Intel or AMD chip, signed likewise
-#   menrva-pocket-<pocket version>-android-arm64.apk                Menrva Pocket, the phone download
-#   menrva-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
-#   menrva-pocket-<pocket version>-android-x86_64.apk
-#                                                 three, signed likewise; at Pocket's own version
-#                                                 (pocket/android/version.properties), a nightly's
+#   menrva-mini-<mini version>-android-arm64.apk                Menrva Mini, the phone download
+#   menrva-mini-<mini version>-android-legacy-armeabi-v7a.apk   (the app's mini flavor), the same
+#   menrva-mini-<mini version>-android-x86_64.apk
+#                                                 three, signed likewise; at Mini's own version
+#                                                 (mini/android/version.properties), a nightly's
 #                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
 #   menrva-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
 #   menrva-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
@@ -29,6 +29,7 @@
 #   menrva-<version>-ipados-unsigned.ipa        the iPad app (ios/), unsigned: sideloading tools
 #                                                 (AltStore, SideStore, Sideloadly) sign it with the
 #                                                 user's own Apple ID
+#   menrva-mini-<mini version>-iphoneos-unsigned.ipa   independent iPhone Mini app, unsigned
 #   SHA256SUMS.txt                                each file's SHA-256
 #
 # Standard hosted Mac/iPad builds run only in public repositories (private runs consume a paid
@@ -63,6 +64,15 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      build_ipad:
+        description: Build Menrva for iPad
+        type: boolean
+        default: true
+      build_iphone_mini:
+        description: Build Menrva Mini for iPhone
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -89,6 +99,8 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
       base: ${{ steps.v.outputs.base }}
       nightly: ${{ steps.v.outputs.nightly }}
+      mini_version: ${{ steps.v.outputs.mini_version }}
+      mini_build: ${{ steps.v.outputs.mini_build }}
     steps:
       - uses: actions/checkout@v4
       - name: Check release and packaging contracts
@@ -96,7 +108,9 @@ jobs:
           bash packaging/release-test.sh
           bash packaging/macos/signing-test.sh
           python3 -I packaging/rebrand-test.py
+          python3 -I packaging/iphone-mini-test.py
           python3 packaging/android-release-verify.py --self-test
+          python3 packaging/android-native-symbols.py --self-test
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
@@ -106,6 +120,7 @@ jobs:
           bash packaging/release-name.sh "$GITHUB_OUTPUT"
           v="$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")"
           b="$(sed -n 's/^build=//p' "$GITHUB_OUTPUT")"
+          bash packaging/mini-release-name.sh "$v" >>"$GITHUB_OUTPUT"
           echo "### v$v (build $b, \`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
   stock-quick-looks:
@@ -198,7 +213,7 @@ jobs:
     name: APK
     runs-on: ubuntu-24.04
     outputs:
-      pocket_version: ${{ steps.assemble.outputs.pocket_version }}
+      mini_version: ${{ steps.assemble.outputs.mini_version }}
     steps:
       - name: Require Android release signing key
         if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
@@ -271,31 +286,33 @@ jobs:
         env:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           BUILD: ${{ needs.resolve-release.outputs.build }}
+          MINI_VERSION: ${{ needs.resolve-release.outputs.mini_version }}
+          MINI_BUILD: ${{ needs.resolve-release.outputs.mini_build }}
           PROCRAFT_KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
           PROCRAFT_KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          # Full and Pocket keep their own app IDs, resources, version codes
+          # Full and Mini keep their own app IDs, resources, version codes
           # and signed standalone APKs. They share exactly one native
           # producer for this ABI and Menrva version.
-          pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
-          pocket_build="$(sed -n 's/^pocket\.versionCode=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
-          case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
+          mini="$MINI_VERSION"
+          mini_build="$MINI_BUILD"
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
             started=$SECONDS
-            ./gradlew --no-daemon :app:assembleFullRelease :app:assemblePocketRelease \
-              "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD" "-Ppocket.version=$pocket"
+            ./gradlew --no-daemon :app:assembleFullRelease :app:assembleMiniRelease \
+              "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD" "-Pmini.version=$mini" "-Pmini.versionCode=$mini_build"
             cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/menrva-$VERSION-android-${build#*:}.apk"
-            cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/menrva-pocket-$pocket-android-${build#*:}.apk"
+            cp app/build/outputs/apk/mini/release/app-mini-release.apk "$GITHUB_WORKSPACE/dist/menrva-mini-$mini-android-${build#*:}.apk"
             echo "    ${build%:*}: paired Gradle assembly $((SECONDS-started))s" >>"$GITHUB_STEP_SUMMARY"
           done
           # Actual package identity, ABI isolation and common native core
           # bytes, before the existing apksigner verification and upload.
           aapt2="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt2"
           env -u PROCRAFT_KEYSTORE -u PROCRAFT_KEYSTORE_PASSWORD -u PROCRAFT_KEY_ALIAS -u PROCRAFT_KEY_PASSWORD \
-            python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$pocket" "$pocket_build" >>"$GITHUB_STEP_SUMMARY"
-          echo "pocket_version=$pocket" >>"$GITHUB_OUTPUT"
+            python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$mini" "$mini_build" >>"$GITHUB_STEP_SUMMARY"
+          python3 ../packaging/android-native-symbols.py "$GITHUB_WORKSPACE/dist" >>"$GITHUB_STEP_SUMMARY"
+          echo "mini_version=$mini" >>"$GITHUB_OUTPUT"
 
       - name: APK
         run: |
@@ -490,20 +507,29 @@ jobs:
           compression-level: 1
           if-no-files-found: error
 
-  # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
+  # Independent Apple mobile editions on one runner: sequential archives share
+  # the locked core and Generated output; one optional failure cannot erase
+  # the other edition's independently checked/uploaded artifact.
   ipados:
     needs: [resolve-release, stock-quick-looks]
-    name: iPadOS (IPA)
-    # released once RELEASE_IPAD is true; built on public manual runs always
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
+    name: Apple mobile (iPad and iPhone Mini IPA)
+    if: ${{ !github.event.repository.private && ((github.event_name == 'workflow_dispatch' && (inputs.build_ipad || inputs.build_iphone_mini)) || (github.event_name == 'push' && (vars.RELEASE_IPAD == 'true' || vars.RELEASE_IPHONE_MINI == 'true'))) }}
     continue-on-error: true
     outputs:
       artifact_id: ${{ steps.upload_ipados.outputs.artifact-id }}
-    # Native Apple silicon runner for the ARM64 iPad binary; avoids Intel-only host dependency.
-    # Runner acquisition can still fail outside the project; the platform summary reports it.
+      mini_artifact_id: ${{ steps.upload_iphone_mini.outputs.artifact-id }}
+      ipad_build_status: ${{ steps.build_ipad.outcome }}
+      mini_build_status: ${{ steps.build_mini.outcome }}
     runs-on: macos-15
     env:
       DIST: ${{ github.workspace }}/dist
+      BUILD_IPAD: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_ipad) || (github.event_name == 'push' && vars.RELEASE_IPAD == 'true') }}
+      BUILD_MINI: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_iphone_mini) || (github.event_name == 'push' && vars.RELEASE_IPHONE_MINI == 'true') }}
+      VERSION: ${{ needs.resolve-release.outputs.version }}
+      BUILD: ${{ needs.resolve-release.outputs.build }}
+      MINI_VERSION: ${{ needs.resolve-release.outputs.mini_version }}
+      MINI_BUILD: ${{ needs.resolve-release.outputs.mini_build }}
+      PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -523,38 +549,19 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build the IPA
-        env:
-          VERSION: ${{ needs.resolve-release.outputs.version }}
-          BUILD: ${{ needs.resolve-release.outputs.build }}
-          # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
-          # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
-          # true (its signing set up: ios/widget.yml)
-          PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
-        run: |
-          bash ios/build-ipa.sh
-          test -s "$DIST/menrva-$VERSION-ipados-unsigned.ipa"
-
-      - name: Sign the IPA for testers
-        # manual runs only, never released: it installs on the profile's devices alone. Without
-        # the secrets (forks, before they are set) nothing is signed; a failed signing leaves the
-        # unsigned .ipa as it is
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+      - name: Build iPad IPA
+        id: build_ipad
+        if: env.BUILD_IPAD == 'true'
         continue-on-error: true
         env:
-          VERSION: ${{ needs.resolve-release.outputs.version }}
-          SIGNED_DIST: ${{ github.workspace }}/signed
-          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
-          IOS_WIDGET_PROVISIONING_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE }}
-        run: bash ios/sign-ipa.sh
-
-      - name: Files
-        run: ls -l dist signed 2>/dev/null >>"$GITHUB_STEP_SUMMARY" || true
+          PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
+        run: |
+          bash ios/build-ipa.sh --edition ipad
+          test -s "$DIST/menrva-$VERSION-ipados-unsigned.ipa"
 
       - id: upload_ipados
+        if: ${{ !cancelled() && steps.build_ipad.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: release-ipados
@@ -562,16 +569,79 @@ jobs:
           compression-level: 1
           if-no-files-found: error
 
-      # kept apart from the release files, and briefly: it carries the team's certificate and the
-      # profile's device list
+      - name: Build iPhone Mini IPA
+        id: build_mini
+        if: env.BUILD_MINI == 'true'
+        continue-on-error: true
+        env:
+          PROCRAFT_WIDGET: 'NO'
+        run: |
+          bash ios/build-ipa.sh --edition mini
+          test -s "$DIST/menrva-mini-$MINI_VERSION-iphoneos-unsigned.ipa"
+
+      - id: upload_iphone_mini
+        if: ${{ !cancelled() && steps.build_mini.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-iphone-mini
+          path: dist/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos-unsigned.ipa
+          compression-level: 1
+          if-no-files-found: error
+
+      - name: Sign iPad IPA for testers
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_ipad.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          SIGNED_DIST: ${{ github.workspace }}/signed-ipad
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_WIDGET_PROVISIONING_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE }}
+        run: bash ios/sign-ipa.sh --edition ipad
+
+      - name: Sign iPhone Mini IPA for testers
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_mini.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          SIGNED_DIST: ${{ github.workspace }}/signed-mini
+          IOS_MINI_CERTIFICATE_P12: ${{ secrets.IOS_MINI_CERTIFICATE_P12 }}
+          IOS_MINI_CERTIFICATE_PASSWORD: ${{ secrets.IOS_MINI_CERTIFICATE_PASSWORD }}
+          IOS_MINI_PROVISIONING_PROFILE: ${{ secrets.IOS_MINI_PROVISIONING_PROFILE }}
+        run: bash ios/sign-ipa.sh --edition mini
+
+      # Tester packages with device provisioning profiles never enter
+      # release-* inputs, even on manual runs with both editions.
       - uses: actions/upload-artifact@v4
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_ipad.outcome == 'success' }}
+        continue-on-error: true
         with:
           name: ipados-signed-for-testers
-          path: signed/*
+          path: signed-ipad/menrva-${{ needs.resolve-release.outputs.version }}-ipados.ipa
           compression-level: 1
           if-no-files-found: ignore
           retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_mini.outcome == 'success' }}
+        continue-on-error: true
+        with:
+          name: iphone-mini-signed-for-testers
+          path: signed-mini/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos.ipa
+          compression-level: 1
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Check selected Apple mobile receipts
+        if: ${{ !cancelled() }}
+        env:
+          IPAD_ARTIFACT: ${{ steps.upload_ipados.outputs.artifact-id }}
+          MINI_ARTIFACT: ${{ steps.upload_iphone_mini.outputs.artifact-id }}
+        run: |
+          rc=0
+          if [ "$BUILD_IPAD" = true ] && [ -z "$IPAD_ARTIFACT" ]; then echo '::error::No selected iPad release artifact receipt'; rc=1; fi
+          if [ "$BUILD_MINI" = true ] && [ -z "$MINI_ARTIFACT" ]; then echo '::error::No selected iPhone Mini release artifact receipt'; rc=1; fi
+          exit "$rc"
 
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
@@ -705,11 +775,14 @@ jobs:
       MAC_STATUS: ${{ needs.macos.result }}
       MAC_ARTIFACT: ${{ needs.macos.outputs.artifact_id }}
       MAC_SIGNING_MODE: ${{ needs.macos.outputs.signing_mode }}
-      IPAD_STATUS: ${{ needs.ipados.result }}
+      IPAD_STATUS: ${{ needs.ipados.outputs.ipad_build_status || needs.ipados.result }}
       IPAD_ARTIFACT: ${{ needs.ipados.outputs.artifact_id }}
+      MINI_STATUS: ${{ needs.ipados.outputs.mini_build_status || needs.ipados.result }}
+      MINI_ARTIFACT: ${{ needs.ipados.outputs.mini_artifact_id }}
       REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
       RELEASE_MAC: ${{ vars.RELEASE_MAC }}
       RELEASE_IPAD: ${{ vars.RELEASE_IPAD }}
+      RELEASE_IPHONE_MINI: ${{ vars.RELEASE_IPHONE_MINI }}
     steps:
       - name: Report actual build and Apple artifacts
         run: |
@@ -747,6 +820,15 @@ jobs:
                 echo "  - IPA release is not enabled (RELEASE_IPAD=true enables it)."
               fi
             fi
+            echo "- iPhone Mini: $MINI_STATUS"
+            if [ -n "$MINI_ARTIFACT" ]; then
+              echo "  - Unsigned Mini IPA uploaded (artifact ID $MINI_ARTIFACT)."
+            else
+              echo "  - No unsigned Mini IPA upload receipt."
+              if [ "$REPOSITORY_PRIVATE" != true ] && [ "$GITHUB_EVENT_NAME" = push ] && [ "${RELEASE_IPHONE_MINI,,}" != true ]; then
+                echo "  - Mini IPA release is not enabled (RELEASE_IPHONE_MINI=true enables it)."
+              fi
+            fi
           } >>"$GITHUB_STEP_SUMMARY"
 
   release:
@@ -765,7 +847,9 @@ jobs:
       TITLE: ${{ needs.resolve-release.outputs.title }}
       PRERELEASE: ${{ needs.resolve-release.outputs.prerelease }}
       MAC_STATUS: ${{ needs.macos.result }}
-      IPAD_STATUS: ${{ needs.ipados.result }}
+      IPAD_STATUS: ${{ needs.ipados.outputs.ipad_build_status || needs.ipados.result }}
+      MINI_STATUS: ${{ needs.ipados.outputs.mini_build_status || needs.ipados.result }}
+      MINI_VERSION: ${{ needs.resolve-release.outputs.mini_version }}
     steps:
       # a nightly's notes name the tag before it: the history and the tags, no files' history
       - uses: actions/checkout@v4
@@ -788,17 +872,18 @@ jobs:
 
       - name: Validate and stage release files by producer
         env:
-          POCKET_VERSION: ${{ needs.apk.outputs.pocket_version }}
+          MINI_VERSION: ${{ needs.apk.outputs.mini_version }}
           RELEASE_ALLOW_LINUX_ARM: ${{ !github.event.repository.private }}
           RELEASE_ALLOW_MACOS: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
-          RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
+          RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_ipad || github.event_name == 'push' && vars.RELEASE_IPAD == 'true') }}
+          RELEASE_ALLOW_IPHONE_MINI: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_iphone_mini || github.event_name == 'push' && vars.RELEASE_IPHONE_MINI == 'true') }}
           # The exact eligibility expression supplied to both Linux packagers.
           PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
         run: python3 -I packaging/release-inventory.py "$RUNNER_TEMP/release-inputs" dist >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check optional Apple release files
         run: |
-          for check in "macOS:$MAC_STATUS:menrva-$VERSION-macos-universal.dmg" "iPadOS:$IPAD_STATUS:menrva-$VERSION-ipados-unsigned.ipa"; do
+          for check in "macOS:$MAC_STATUS:menrva-$VERSION-macos-universal.dmg" "iPadOS:$IPAD_STATUS:menrva-$VERSION-ipados-unsigned.ipa" "iPhone Mini:$MINI_STATUS:menrva-mini-$MINI_VERSION-iphoneos-unsigned.ipa"; do
             platform="${check%%:*}"
             rest="${check#*:}"
             status="${rest%%:*}"

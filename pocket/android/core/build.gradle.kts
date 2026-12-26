@@ -9,9 +9,9 @@ plugins {
 }
 
 // The Rust core (the `menrva-core` crate, crates/core) as a library an app builds on:
-// libmenrva_core.so, its Kotlin bindings (io.github.artcraftandroid.procraft.core) and the class
+// libmenrva_core.so, its Kotlin bindings (hex.vncvltvred.menrva.core) and the class
 // its JNI functions belong to, taken by name from the tablet app (android/app), whose class it stays.
-// ProCraft Pocket builds on it; the tablet app still builds its own copy, and can move onto this one.
+// Menrva Mini builds on it; the tablet app still builds its own copy, and can move onto this one.
 val cargoWorkspaceDir: File = rootDir.parentFile
 val rustAbis: List<String> =
     providers.gradleProperty("procraft.abis").getOrElse("arm64-v8a,x86_64").split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -24,11 +24,11 @@ val cargoExecutable: String = AppVersion.cargoExecutable(providers.environmentVa
 /** The tablet app's sources this module compiles too (under android/app/src/main/java). */
 val sharedFromApp = listOf(
     // the JNI functions the core exports name this class
-    "io/github/artcraftandroid/procraft/canvas/NativeWindows.kt",
+    "hex/vncvltvred/menrva/canvas/NativeWindows.kt",
 )
 
 android {
-    namespace = "io.github.artcraftandroid.procraft.shared"
+    namespace = "hex.vncvltvred.menrva.shared"
     compileSdk = 37
     ndkVersion = "29.0.14206865"
 

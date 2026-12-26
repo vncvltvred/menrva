@@ -82,13 +82,18 @@ there brought into the gallery. Its version 1 named the folder on a hook for eac
 is version 2 now and does that work itself through the app's generic methods (see
 [`plugins/v2.md`](plugins/v2.md)), going on from what version 1 noted of the folder.
 
-## Full and Pocket
+<a id="full-and-pocket"></a>
 
-The app has two interfaces, switched in Prefs › Interface: **Full** (tablets; the desktop and iPad
-apps are Full too) and **Pocket** (phones). Both use the one plugin store, so a plugin turned on in
-one is on in the other, with its settings. What reaches each:
+## Full and Mini
 
-| Door | Full | Pocket |
+On Android the app has two interfaces, switched in Prefs › Interface: **Full** (tablets; the desktop
+and iPad apps use Full too) and **Mini** (phones, formerly Pocket). Both use the one plugin store, so
+a plugin turned on in one is on in the other, with its settings. Menrva Mini is the display name;
+the plugin wire value remains `"pocket"`, including in existing manifests. The table describes the
+Android Full and Mini interface reach; it is not a qualification claim for a new native iPhone
+target. What reaches each:
+
+| Door | Full | Mini |
 |---|---|---|
 | Hooks on strokes and touches (`position`, `pressure`, `quickshape_curve`, `stroke_fill`, `stroke_kept`, `gesture_lock`) | yes | yes |
 | Hooks on fills, picks, pastes and layers (`fill_mask`, `fill_all_layers`, `pick_layer`, `paste_mask`, `opacity_together`, `layer_added`) | yes | yes |
@@ -100,7 +105,7 @@ one is on in the other, with its settings. What reaches each:
 | Brush studio (`randomise_brush`, rows in the brush studio) and `stroke_sound` | yes | yes: Randomise beside Cancel, plugin rows at the foot of Properties, and the strokes' sound while the canvas shows (recordings imported on its card) |
 | `brush_preview_colour`, `layer_label`, `inbetween` | yes | yes: the library's sample strokes, layer labels and In-between |
 | `hide_notices`, `hide_undo_notice` | yes | yes: the message bar's |
-| The tablet's layout and size (`floating_panels`, `pin_panels`, `panel_layout`, `interface_scale`, `interface_part_scale`, `keep_clear`, `slider_look`) | yes | no: Pocket has no such parts |
+| The tablet's layout and size (`floating_panels`, `pin_panels`, `panel_layout`, `interface_scale`, `interface_part_scale`, `keep_clear`, `slider_look`) | yes | no: Mini has no such parts |
 | Keys (`key_shortcut`, `press` on controls and actions, `AppCommand.Key`) | yes | no: no hardware keys |
 | Brush engines | yes | yes: brushes draw, come in by the library's + › Import from Files, Share or Open with, and open their plugin's own studio |
 | Kinds of layer and filter layers | yes | yes: Layers' + turns into a menu of them, each beside its badge, as their layers' thumbnails show it; a filter layer's settings open as it is added, and from its options' Filter Settings; a plugin's layer's options are the ones for its strokes (Clear, Recolour, Apply Brush, Rasterize) |
@@ -115,15 +120,17 @@ one is on in the other, with its settings. What reaches each:
 | The card: `file` and `texture` controls | yes | yes: `file` controls (a picture or a sound: Import, Clear), folders, and textures picked in a Textures sheet (the app's grains, the plugin's pictures, one more added) |
 | Panels of rows | yes | partly: text, sliders, switches, choices, buttons and keys; rows of colours and brushes as discs on lines of their own under the row's label; `control` rows show texture controls as the card does |
 | Rings, drawn panels and web panels | yes | yes: a ring round the screen's middle, made smaller where the phone is narrower than it; a drawn panel and a web panel's page in sheets, as wide as the phone allows (a drawn panel's plugin told the size) |
-| Version 2: doors, values held, events, commands | yes | yes, but of the app's commands Pocket runs only QuickMenu's |
+| Version 2: doors, values held, events, commands | yes | yes, but of the app's commands Mini runs only QuickMenu's |
 | Version 2: `files.pick_folder`, `files.pick`, timers, storage, network | yes | yes |
 | Exports of its own (`session.pluginExports`) | yes | yes: at the foot of Share Image |
 | `app.interface` (see [`plugins/v2.md`](plugins/v2.md#interface)) | `"full"` | `"pocket"` |
 
-### Will my plugin work in Pocket?
+<a id="will-my-plugin-work-in-pocket"></a>
 
-Its card on Pocket's Plugins page says. "Works in Pocket." means every hook, place and part it uses
-reaches Pocket. Otherwise it names what doesn't: "Some of it needs the Full interface: brush
+### Will my plugin work in Mini?
+
+Its card on Mini's Plugins page says. "Works in Mini." means every hook, place and part it uses
+reaches Mini. Otherwise it names what doesn't: "Some of it needs the Full interface: brush
 sounds." when the rest works, "Needs the Full interface: keyboard shortcuts." when nothing does.
 The card goes by the plugin's manifest: its `hooks`, the places of its `actions` (its card always
 counts as there), and its filters, kinds of layer and artwork, rows in the brush studio, menu and
@@ -139,7 +146,7 @@ interfaces the plugin is made for:
 ```
 
 Left out, the card goes by what the plugin uses. An interface left out of the list makes its card
-say "Made for the Full interface." (or Pocket), whatever the plugin uses; the plugin still runs
+say "Made for the Full interface." (or Mini), whatever the plugin uses; the plugin still runs
 there if someone turns it on. A listed interface is judged by what the plugin uses, as without the
 list. Names the app doesn't know are passed over, so a later interface's name doesn't stop older
 apps reading the manifest.

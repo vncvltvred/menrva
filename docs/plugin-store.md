@@ -10,7 +10,7 @@ and each reads a list of its own: ProCraft's `bearcraft-studios/procraft-plugins
 `bearcraft-studios/tooncraft-plugins`.
 
 Status: the app side is built (the list read and cached, Browse, a plugin's page, Install, Update,
-Remove, Install from URL) on the Full interface, Pocket and the desktop, and ProCraft's list
+Remove, Install from URL) on the Full interface, Mini and the desktop, and ProCraft's list
 repository is on GitHub. Folders and pictures are read by apps from this version on; older ones pass
 over them and list the rest.
 
@@ -259,7 +259,7 @@ hosts (`github.com`, `*.github.com`, `*.githubusercontent.com`).
 ## 5. Browse
 
 Plugins › Browse plugins opens a window over the whole app, drawn as the app's panels are, the same on
-the Full interface, Pocket and the desktop. The core lays it out (`store_window`), so all three agree:
+the Full interface, Mini and the desktop. The core lays it out (`store_window`), so all three agree:
 
 - **Over the app**, 92 % of it each way, the app dimmed behind it and taking no touch. The cross, a tap
   beside it, Back and Escape close it; Back and Escape on a plugin's page go to the list first. The
@@ -469,7 +469,7 @@ forgets where it came from.
 | The README's Markdown read into blocks; which pictures may show, read, checked and kept | Shared |
 | A picture's bytes drawn | Per app: Android's `BitmapFactory`, the desktop's `image` crate |
 | The file read and checked as an import, the import screen's words, installing | Per app: its own import (each app's core) |
-| The words shown (translated) and the screens | Per app: each interface (Compose, Pocket, egui) |
+| The words shown (translated) and the screens | Per app: each interface (Compose, Mini, egui) |
 | The plugins the app comes with: in Browse, removed and installed again | Per app: its core (`PluginRegistry`, over `Plugins::shipped`), the same rule in each |
 | Making a request | Per app: Android's `HttpURLConnection` (the plugins' own requests' platform), the desktop's `curl` (Windows 10 and later and macOS have it; the Linux packages recommend it), the iPad's `URLSession` (later) |
 | Where the folder is | Per app |

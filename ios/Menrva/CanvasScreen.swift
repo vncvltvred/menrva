@@ -34,6 +34,14 @@ struct CanvasScreen: View {
             let screen = Interface.shared.screen(place.size)
             let right = AppSettings.shared.rightHanded
             let hidden = model.barsHidden
+            // Phone edition uses its own controls and sheets. Explicit Edit Layout retains
+            // the shared layout editor while it is open so no existing plugin action strands the canvas.
+            let pocket = MenrvaEdition.isPocket && !model.editingLayout
+            let pocketInsets = MenrvaEdition.isPocket ? PocketWindowInsets.current(place, scale: Interface.shared.scale) : EdgeInsets()
+            let metrics = PocketControlMetrics(screen: screen.size, insets: pocketInsets)
+            let topChrome = pocket ? pocketInsets.top + (model.pocketFullScreen ? 0 : metrics.top) : Pc.barShown
+            let bottomSafe = pocket ? pocketInsets.bottom : 0
+            let bottomChrome = pocket ? pocketInsets.bottom + (model.pocketDockShown ? metrics.dock : 0) : 0
             // the side bar at its kept place down its edge; its modify button dragged, it follows
             // the finger up or down stretching a little toward it, and let go settles back
             let sideFit = model.sideBarPlace(height: screen.size.height)
@@ -47,11 +55,11 @@ struct CanvasScreen: View {
                     Loupe(pick: pick, current: CanvasSpace.shared.color(model.colorRgb()), pixels: model.pixels)
                     if !hidden {
                         PickingBar(fromReference: pick.fromReference, fromLayer: pick.fromLayer)
-                            .offset(y: Pc.barShown)
+                            .offset(y: topChrome)
                     }
                 }
                 // with the interface hidden, a button in the top left brings it back
-                if hidden {
+                if hidden && !pocket {
                     ShowInterfaceButton(model: model)
                         .transition(.opacity)
                 }
@@ -65,73 +73,89 @@ struct CanvasScreen: View {
                 ColorDropBand(drop: model.drop, width: screen.size.width)
                 // the top bar slides up off the screen and the side bar out to its side as they fade
                 // (each half on glass of its own while moved, or collapsed into its side: Collapse to edge)
-                if model.barMoved(.topLeft) == nil, model.barMoved(.topRight) == nil,
-                   model.barCollapsed(.topLeft) == nil, model.barCollapsed(.topRight) == nil {
-                    TopBar(model: model)
-                        .offset(y: hidden ? -Pc.barHeight : 0)
-                        .opacity(hidden ? 0 : 1)
+                if pocket {
+                    PocketCanvasChrome(model: model, screen: screen.size, insets: pocketInsets)
                 } else {
-                    // moved by Edit layout: each half on glass of its own where it was left
-                    ForEach([LayoutBar.topLeft, .topRight], id: \.self) { bar in
-                        if let at = model.barMoved(bar) ?? model.barLayout.shown(bar: bar) {
-                            let into = collapseOffset(model.barCollapsePlace(bar), model.barCollapsed(bar) != nil)
-                            TopBarHalf(
-                                model: model, left: bar == .topLeft, upright: at.vertical, screenWidth: screen.size.width,
-                                edges: model.barTouching(bar)
-                            )
-                                .offset(x: CGFloat(at.x), y: CGFloat(at.y))
-                                // collapsed: slid into its side
-                                .offset(into)
-                                .animation(collapseSlide, value: into)
-                                .opacity(hidden ? 0 : 1)
+                    if model.barMoved(.topLeft) == nil, model.barMoved(.topRight) == nil,
+                       model.barCollapsed(.topLeft) == nil, model.barCollapsed(.topRight) == nil {
+                        TopBar(model: model)
+                            .offset(y: hidden ? -Pc.barHeight : 0)
+                            .opacity(hidden ? 0 : 1)
+                    } else {
+                        // moved by Edit layout: each half on glass of its own where it was left
+                        ForEach([LayoutBar.topLeft, .topRight], id: \.self) { bar in
+                            if let at = model.barMoved(bar) ?? model.barLayout.shown(bar: bar) {
+                                let into = collapseOffset(model.barCollapsePlace(bar), model.barCollapsed(bar) != nil)
+                                TopBarHalf(
+                                    model: model, left: bar == .topLeft, upright: at.vertical, screenWidth: screen.size.width,
+                                    edges: model.barTouching(bar)
+                                )
+                                    .offset(x: CGFloat(at.x), y: CGFloat(at.y))
+                                    // collapsed: slid into its side
+                                    .offset(into)
+                                    .animation(collapseSlide, value: into)
+                                    .opacity(hidden ? 0 : 1)
+                            }
                         }
+                        .frame(width: screen.size.width, height: screen.size.height, alignment: .topLeading)
                     }
-                    .frame(width: screen.size.width, height: screen.size.height, alignment: .topLeading)
                 }
                 NoticeBand(model: model)
-                if let moved = model.barMoved(.sideBar) {
-                    // moved by Edit layout: where it was left, lying down turned a quarter about its
-                    // top-left
-                    // (square only on its sides against the window's edges, its own way up)
-                    let edges = model.barTouching(.sideBar).map { moved.vertical ? $0 : turnedSides($0) }
-                    let into = collapseOffset(model.barCollapsePlace(.sideBar), model.barCollapsed(.sideBar) != nil)
-                    // (standing against a side: mirrored to that side)
-                    let standsRight = moved.vertical ? (model.barTouching(.sideBar)?.right ?? right) : right
-                    SideBar(model: model, right: standsRight, windowHeight: screen.size.height, edges: edges)
-                        .rotationEffect(.degrees(moved.vertical ? 0 : -90), anchor: .topLeading)
-                        .offset(x: CGFloat(moved.x), y: CGFloat(moved.y) + (moved.vertical ? 0 : Pc.sideBarShown))
-                        // collapsed: slid into its side
-                        .offset(into)
-                        .animation(collapseSlide, value: into)
-                        .frame(width: screen.size.width, height: screen.size.height, alignment: .topLeading)
-                        .opacity(hidden ? 0 : 1)
-                } else {
-                    let into = collapseOffset(model.barCollapsePlace(.sideBar), model.barCollapsed(.sideBar) != nil)
-                    SideBar(model: model, right: right, windowHeight: screen.size.height, stretch: sideStretch)
-                        .offset(into)
-                        .animation(collapseSlide, value: into)
-                        .frame(maxWidth: .infinity, alignment: right ? .trailing : .leading)
-                        // stretched, what is on it moves out with its far side
-                        .offset(x: sideBarShift(right) + (right ? -sideStretch : sideStretch), y: CGFloat(sideMoving?.top ?? sideFit.top))
-                        .opacity(hidden ? 0 : 1)
+                    .offset(y: pocket ? max(0, topChrome - Pc.barShown) : 0)
+                if !pocket {
+                    if let moved = model.barMoved(.sideBar) {
+                        // moved by Edit layout: where it was left, lying down turned a quarter about its
+                        // top-left
+                        // (square only on its sides against the window's edges, its own way up)
+                        let edges = model.barTouching(.sideBar).map { moved.vertical ? $0 : turnedSides($0) }
+                        let into = collapseOffset(model.barCollapsePlace(.sideBar), model.barCollapsed(.sideBar) != nil)
+                        // (standing against a side: mirrored to that side)
+                        let standsRight = moved.vertical ? (model.barTouching(.sideBar)?.right ?? right) : right
+                        SideBar(model: model, right: standsRight, windowHeight: screen.size.height, edges: edges)
+                            .rotationEffect(.degrees(moved.vertical ? 0 : -90), anchor: .topLeading)
+                            .offset(x: CGFloat(moved.x), y: CGFloat(moved.y) + (moved.vertical ? 0 : Pc.sideBarShown))
+                            // collapsed: slid into its side
+                            .offset(into)
+                            .animation(collapseSlide, value: into)
+                            .frame(width: screen.size.width, height: screen.size.height, alignment: .topLeading)
+                            .opacity(hidden ? 0 : 1)
+                    } else {
+                        let into = collapseOffset(model.barCollapsePlace(.sideBar), model.barCollapsed(.sideBar) != nil)
+                        SideBar(model: model, right: right, windowHeight: screen.size.height, stretch: sideStretch)
+                            .offset(into)
+                            .animation(collapseSlide, value: into)
+                            .frame(maxWidth: .infinity, alignment: right ? .trailing : .leading)
+                            // stretched, what is on it moves out with its far side
+                            .offset(x: sideBarShift(right) + (right ? -sideStretch : sideStretch), y: CGFloat(sideMoving?.top ?? sideFit.top))
+                            .opacity(hidden ? 0 : 1)
+                    }
                 }
                 // over the canvas, under the panels; not over a page that takes the screen
                 if !hidden, !model.canvasInfoOpen, !model.gestureControlsOpen, model.crop.shown == nil, !model.timeLapse.replaying,
                    model.animatedExport == nil, model.scene.animatedExport == nil, !model.scene.studioOpen {
                     AnimationBar(model: model, screen: screen.size)
+                        .padding(.bottom, bottomSafe)
                         .frame(width: screen.size.width, height: screen.size.height, alignment: .bottom)
                 }
                 // the panels a plugin lets float, in windows of their own, under those hanging
                 if !hidden {
                     FloatingPanelWindows(model: model, screen: screen.size)
                     // Collapse to edge's buttons by the bars and the tabs of what went into a side
-                    CollapseControls(model: model, screen: screen.size)
+                    if !pocket {
+                        CollapseControls(model: model, screen: screen.size)
+                    }
                 }
                 if model.panel != .none || model.panelFading {
                     // the one view all the way, so a list fading keeps its place
-                    PanelHost(model: model, screen: screen.size)
-                        .opacity(model.panelFading ? 0 : 1)
-                        .allowsHitTesting(!model.panelFading)
+                    Group {
+                        if pocket {
+                            PocketPanelHost(model: model, screen: screen.size, insets: pocketInsets)
+                        } else {
+                            PanelHost(model: model, screen: screen.size)
+                        }
+                    }
+                    .opacity(model.panelFading ? 0 : 1)
+                    .allowsHitTesting(!model.panelFading)
                 }
                 if !hidden {
                     FloatingColors(model: model, screen: screen.size)
@@ -140,38 +164,40 @@ struct CanvasScreen: View {
                     EditLayoutHandles(model: model, screen: screen.size)
                 }
                 // where the bars always are, told to Edit layout as it changes
-                Color.clear
-                    .frame(width: 0, height: 0)
-                    .onChange(
-                        of: BarsKey(
-                            size: screen.size, rightHanded: right, centre: model.sideBarCentre, topBar: Look.shared.scale(.topBar),
-                            sideBar: Look.shared.scale(.sideBar), sideBarShown: Pc.sideBarShown
-                        ),
-                        initial: true
-                    ) { _, bars in model.tellBars(bars) }
+                if !pocket {
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .onChange(
+                            of: BarsKey(
+                                size: screen.size, rightHanded: right, centre: model.sideBarCentre, topBar: Look.shared.scale(.topBar),
+                                sideBar: Look.shared.scale(.sideBar), sideBarShown: Pc.sideBarShown
+                            ),
+                            initial: true
+                        ) { _, bars in model.tellBars(bars) }
+                }
                 // the room the floating panels go in, told to their layout as it changes
                 Color.clear
                     .frame(width: 0, height: 0)
                     .onChange(
                         of: LayoutRoomKey(
-                            size: screen.size,
-                            sideBar: model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil,
+                            size: pocket ? CGSize(width: screen.size.width, height: max(1, screen.size.height - bottomChrome)) : screen.size,
+                            sideBar: !pocket && model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil,
                             rightHanded: AppSettings.shared.rightHanded,
-                            sideBarShown: Pc.sideBarShown, barShown: Pc.barShown, floating: Look.shared.scale(.floating)
+                            sideBarShown: pocket ? 0 : Pc.sideBarShown, barShown: topChrome, floating: Look.shared.scale(.floating)
                         ),
                         initial: true
                     ) { _, room in model.layoutRoom(room) }
                 QuickShapeHandles(model: model)
                 if !hidden {
                     QuickShapeBar(model: model)
-                        .offset(y: Pc.barShown)
+                        .offset(y: topChrome)
                 }
                 if model.recoloring {
                     RecolorReticle(model: model)
                 }
                 if model.opacityLayer != nil, !hidden {
                     LayerOpacityBar(value: model.opacityValue)
-                        .offset(y: Pc.barShown)
+                        .offset(y: topChrome)
                 }
                 if model.adjustment == .clone, !hidden {
                     ClonePuck(model: model)
@@ -181,7 +207,7 @@ struct CanvasScreen: View {
                 }
                 if model.adjusting, !hidden {
                     AdjustmentBar(model: model)
-                        .offset(y: Pc.barShown)
+                        .offset(y: topChrome)
                     AdjustModes(model: model)
                 }
                 // its brush's reach where it is on the canvas, under its panel
@@ -201,6 +227,7 @@ struct CanvasScreen: View {
                 ZStack {
                     if model.recoloring, !hidden {
                         RecolorPanel(tool: model.recolor)
+                            .padding(.bottom, bottomSafe)
                             .reportsPiece(.adjusting, lift: 25)
                             .transition(.move(edge: .bottom))
                     }
@@ -211,6 +238,7 @@ struct CanvasScreen: View {
                 ZStack {
                     if model.adjusting, model.adjustment != .liquify, !hidden {
                         AdjustmentPanel(model: model, screen: screen.size)
+                            .padding(.bottom, bottomSafe)
                             .reportsPiece(.adjusting, lift: 25)
                             .transition(.move(edge: .bottom))
                     }
@@ -221,6 +249,7 @@ struct CanvasScreen: View {
                 ZStack {
                     if model.transforming, !hidden {
                         TransformToolbar(model: model, screenWidth: screen.size.width)
+                            .padding(.bottom, bottomSafe)
                             .reportsPiece(.transform, lift: 25)
                             .transition(.move(edge: .bottom))
                     }
@@ -239,6 +268,7 @@ struct CanvasScreen: View {
                 ZStack {
                     if model.selecting, !hidden {
                         SelectionToolbar(model: model, screenWidth: screen.size.width)
+                            .padding(.bottom, bottomSafe)
                             .reportsPiece(.selection, lift: 25)
                             .transition(.move(edge: .bottom))
                     }
@@ -324,29 +354,33 @@ struct CanvasScreen: View {
                 }
                 // a plugin's own panel, while its action keeps it open: a ring where the Pencil was,
                 // or a card under the bar at the right
-                if let panel = PluginsModel.shared.panel {
-                    if panel.ring {
-                        PluginRingView(model: model, panel: panel, screen: screen.size)
-                    } else {
-                        PluginPanelView(model: model, panel: panel)
+                if pocket {
+                    PocketPluginPresentation(model: model, screen: screen.size, insets: pocketInsets)
+                } else {
+                    if let panel = PluginsModel.shared.panel {
+                        if panel.ring {
+                            PluginRingView(model: model, panel: panel, screen: screen.size)
+                        } else {
+                            PluginPanelView(model: model, panel: panel)
+                                .padding(.top, Pc.barShown + 12)
+                                .padding(.trailing, 12)
+                                .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
+                        }
+                    } else if let drawn = PluginsModel.shared.drawn {
+                        // a panel a plugin draws itself, where its panels of rows float
+                        DrawnPanelView(model: model, panel: drawn, screen: screen.size)
+                            .padding(.top, Pc.barShown + 12)
+                            .padding(.trailing, 12)
+                            .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
+                    } else if let web = PluginsModel.shared.web {
+                        // a panel of a plugin's own page, where its panels of rows float
+                        WebPanelView(model: model, panel: web, screen: screen.size)
                             .padding(.top, Pc.barShown + 12)
                             .padding(.trailing, 12)
                             .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
                     }
-                } else if let drawn = PluginsModel.shared.drawn {
-                    // a panel a plugin draws itself, where its panels of rows float
-                    DrawnPanelView(model: model, panel: drawn, screen: screen.size)
-                        .padding(.top, Pc.barShown + 12)
-                        .padding(.trailing, 12)
-                        .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
-                } else if let web = PluginsModel.shared.web {
-                    // a panel of a plugin's own page, where its panels of rows float
-                    WebPanelView(model: model, panel: web, screen: screen.size)
-                        .padding(.top, Pc.barShown + 12)
-                        .padding(.trailing, 12)
-                        .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
+                    PluginColourWheel(model: model, screen: screen.size)
                 }
-                PluginColourWheel(model: model, screen: screen.size)
                 HeldSliderOverlay()
                 ColorDropDot(drop: model.drop)
                 // its Cancel: the card goes at once, and the export stops
@@ -839,11 +873,20 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         session.startAutosave(dir: dir)
         canvas.onCommands = { [weak self] in self?.obey($0) }
         canvas.takesTouches = { [weak self] in !(self?.model.editingLayout ?? false) }
+        canvas.dismissPocketPanel = { [weak self] in
+            guard let self, MenrvaEdition.isPocket, !self.model.editingLayout,
+                  self.model.panel.pocketConsumesCanvasTouch else { return false }
+            self.model.tapOutsidePanel()
+            return true
+        }
         canvas.beforeTouches = { [weak self] in
             guard let self else { return }
             self.model.prepareTouches()
-            // with a panel open, the touch waits to be a tap (it closes the panel) or a drag
-            self.model.session.setTouchPanelOpen(open: self.model.panel != Panel.none)
+            // iPad keeps its existing tap-to-close/drag-to-paint path. On the phone,
+            // ordinary sheets have consumed their entire dismissal gesture before this
+            // callback; the adjustment sheet itself must not close on a canvas drag.
+            let pocket = MenrvaEdition.isPocket && !self.model.editingLayout
+            self.model.session.setTouchPanelOpen(open: !pocket && self.model.panel != Panel.none)
             // a field that had the keys let them go: they come back here
             if !self.isFirstResponder, self.model.text.info == nil {
                 self.becomeFirstResponder()
@@ -883,6 +926,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         observers.append(NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            self?.canvas.interruptPocketPanelDismissal()
             self?.model.noteTime()
         })
         observers.append(NotificationCenter.default.addObserver(

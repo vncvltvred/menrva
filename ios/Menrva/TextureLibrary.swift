@@ -73,6 +73,7 @@ private func pictureImage(_ picture: PluginPicture) -> UIImage? {
 /// in blue; a tap opens the Textures sheet.
 struct PluginTextureRow: View {
     let texture: PluginTexture
+    var hitHeight: CGFloat = 44
     let told: (String) -> Void
 
     /// The grains' names, once read.
@@ -92,7 +93,7 @@ struct PluginTextureRow: View {
                 .padding(.leading, 12)
         }
         .padding(.horizontal, 16)
-        .frame(height: 44)
+        .frame(height: max(44, hitHeight))
         .contentShape(Rectangle())
         .onTapGesture { PluginsModel.shared.texturing = TextureAsk(key: texture.key, told: told) }
         .task {

@@ -17,7 +17,7 @@
 	<key>CFBundleIconFile</key>
 	<string>menrva</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.artcraftandroid.procraft</string>
+	<string>hex.vncvltvred.menrva</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -47,6 +47,7 @@
 			<string>menrva</string>
 			<key>LSItemContentTypes</key>
 			<array>
+				<string>hex.vncvltvred.menrva.artwork</string>
 				<string>io.github.artcraftandroid.procraft.artwork</string>
 			</array>
 		</dict>
@@ -97,11 +98,32 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>io.github.artcraftandroid.procraft.artwork</string>
+			<string>hex.vncvltvred.menrva.artwork</string>
 			<key>UTTypeDescription</key>
 			<string>Menrva Artwork</string>
 			<key>UTTypeIconFile</key>
 			<string>menrva</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.composite-content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>procraft</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>io.github.artcraftandroid.procraft.artwork</string>
+			<key>UTTypeDescription</key>
+			<string>Menrva Artwork (legacy identifier)</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>

@@ -6,11 +6,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// ProCraft Pocket's phone interface: its screens and their view models, on the core (../core).
+// Menrva Mini's phone interface: its screens and their view models, on the core (../core).
 // A library, so an app can host it (the app compiles its sources into both of its flavors):
 // nothing here may belong to one app (no app ID, launcher, version or signing).
 android {
-    namespace = "io.github.artcraftandroid.procraftpocket"
+    namespace = "hex.vncvltvred.menrva.mini"
     compileSdk = 37
 
     defaultConfig {
@@ -34,57 +34,57 @@ android {
  * some are internal to the module holding them.
  */
 val sharedFromApp = listOf(
-    "io/github/artcraftandroid/procraft/I18n.kt",
-    "io/github/artcraftandroid/procraft/canvas/JoinedTouch.kt",
-    "io/github/artcraftandroid/procraft/canvas/PenKeys.kt",
-    "io/github/artcraftandroid/procraft/canvas/PenLean.kt",
-    "io/github/artcraftandroid/procraft/canvas/ReferencePicture.kt",
-    "io/github/artcraftandroid/procraft/canvas/Upright.kt",
-    "io/github/artcraftandroid/procraft/canvas/VideoWriter.kt",
-    "io/github/artcraftandroid/procraft/canvas/VideoFrames.kt",
-    "io/github/artcraftandroid/procraft/canvas/Yuv.kt",
-    "io/github/artcraftandroid/procraft/ui/Icons.kt",
-    "io/github/artcraftandroid/procraft/ui/Hsv.kt",
-    "io/github/artcraftandroid/procraft/ui/MaterialCustodyUi.kt",
-    "io/github/artcraftandroid/procraft/ui/GradientScience.kt",
-    "io/github/artcraftandroid/procraft/canvas/KeptSecond.kt",
-    "io/github/artcraftandroid/procraft/canvas/PickReads.kt",
-    "io/github/artcraftandroid/procraft/canvas/PendingBrushes.kt",
-    "io/github/artcraftandroid/procraft/gallery/Palette.kt",
+    "hex/vncvltvred/menrva/I18n.kt",
+    "hex/vncvltvred/menrva/canvas/JoinedTouch.kt",
+    "hex/vncvltvred/menrva/canvas/PenKeys.kt",
+    "hex/vncvltvred/menrva/canvas/PenLean.kt",
+    "hex/vncvltvred/menrva/canvas/ReferencePicture.kt",
+    "hex/vncvltvred/menrva/canvas/Upright.kt",
+    "hex/vncvltvred/menrva/canvas/VideoWriter.kt",
+    "hex/vncvltvred/menrva/canvas/VideoFrames.kt",
+    "hex/vncvltvred/menrva/canvas/Yuv.kt",
+    "hex/vncvltvred/menrva/ui/Icons.kt",
+    "hex/vncvltvred/menrva/ui/Hsv.kt",
+    "hex/vncvltvred/menrva/ui/MaterialCustodyUi.kt",
+    "hex/vncvltvred/menrva/ui/GradientScience.kt",
+    "hex/vncvltvred/menrva/canvas/KeptSecond.kt",
+    "hex/vncvltvred/menrva/canvas/PickReads.kt",
+    "hex/vncvltvred/menrva/canvas/PendingBrushes.kt",
+    "hex/vncvltvred/menrva/gallery/Palette.kt",
     // the one plugin store both interfaces use, and how plugins reach the system (files, folders, the network)
-    "io/github/artcraftandroid/procraft/canvas/Plugins.kt",
-    "io/github/artcraftandroid/procraft/canvas/SystemFolders.kt",
-    "io/github/artcraftandroid/procraft/canvas/AndroidPluginPlatform.kt",
-    "io/github/artcraftandroid/procraft/canvas/PluginFilePicks.kt",
-    "io/github/artcraftandroid/procraft/canvas/PluginFileHands.kt",
+    "hex/vncvltvred/menrva/canvas/Plugins.kt",
+    "hex/vncvltvred/menrva/canvas/SystemFolders.kt",
+    "hex/vncvltvred/menrva/canvas/AndroidPluginPlatform.kt",
+    "hex/vncvltvred/menrva/canvas/PluginFilePicks.kt",
+    "hex/vncvltvred/menrva/canvas/PluginFileHands.kt",
     // the row of small buttons of a plugin's panel
-    "io/github/artcraftandroid/procraft/ui/PanelButtons.kt",
+    "hex/vncvltvred/menrva/ui/PanelButtons.kt",
     // taps on a slider's knob: a double-tap takes it back to its start
-    "io/github/artcraftandroid/procraft/ui/KnobTaps.kt",
+    "hex/vncvltvred/menrva/ui/KnobTaps.kt",
     // which plugins' settings are unfolded on their cards
-    "io/github/artcraftandroid/procraft/ui/PluginFolds.kt",
-    "io/github/artcraftandroid/procraft/ui/PluginBadges.kt",
+    "hex/vncvltvred/menrva/ui/PluginFolds.kt",
+    "hex/vncvltvred/menrva/ui/PluginBadges.kt",
     // the picture of a panel a plugin draws itself, and where a ring panel's colours and brushes sit
-    "io/github/artcraftandroid/procraft/ui/DrawnPanel.kt",
-    "io/github/artcraftandroid/procraft/ui/PluginRingPlaces.kt",
+    "hex/vncvltvred/menrva/ui/DrawnPanel.kt",
+    "hex/vncvltvred/menrva/ui/PluginRingPlaces.kt",
     // the WebView of a panel of a plugin's own page
-    "io/github/artcraftandroid/procraft/ui/WebPanel.kt",
+    "hex/vncvltvred/menrva/ui/WebPanel.kt",
     // the plugin store's state (Browse, a plugin's page, its downloads) and its page and README drawn
-    "io/github/artcraftandroid/procraft/canvas/PluginBrowse.kt",
-    "io/github/artcraftandroid/procraft/canvas/StorePictures.kt",
-    "io/github/artcraftandroid/procraft/ui/ReadmeView.kt",
-    "io/github/artcraftandroid/procraft/ui/StorePageUi.kt",
-    "io/github/artcraftandroid/procraft/ui/StoreWindowUi.kt",
+    "hex/vncvltvred/menrva/canvas/PluginBrowse.kt",
+    "hex/vncvltvred/menrva/canvas/StorePictures.kt",
+    "hex/vncvltvred/menrva/ui/ReadmeView.kt",
+    "hex/vncvltvred/menrva/ui/StorePageUi.kt",
+    "hex/vncvltvred/menrva/ui/StoreWindowUi.kt",
     // how what comes, goes and is held moves
-    "io/github/artcraftandroid/procraft/ui/Motion.kt",
+    "hex/vncvltvred/menrva/ui/Motion.kt",
     // the strokes' sound a plugin makes, played on a thread of its own
-    "io/github/artcraftandroid/procraft/canvas/StrokeSound.kt",
+    "hex/vncvltvred/menrva/canvas/StrokeSound.kt",
     // a sound picked for a plugin's file control, read into the one kind the plugins take
-    "io/github/artcraftandroid/procraft/canvas/SoundDecode.kt",
+    "hex/vncvltvred/menrva/canvas/SoundDecode.kt",
     // the touches on a text being edited
-    "io/github/artcraftandroid/procraft/ui/TextTouches.kt",
+    "hex/vncvltvred/menrva/ui/TextTouches.kt",
     // what a selection being made and a transform's nodes show over the canvas
-    "io/github/artcraftandroid/procraft/ui/SelectionMarks.kt",
+    "hex/vncvltvred/menrva/ui/SelectionMarks.kt",
 )
 
 androidComponents {

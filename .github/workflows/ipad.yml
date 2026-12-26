@@ -188,7 +188,7 @@ jobs:
           plugged="prefs-plugins plugin-offer adjust-plugins effect-plugin prefs-plugin-on layers-add share-plugin"
           fitted="reference reference-bars reference-image interface-large interface-small gallery-sized interface-again"
           for screen in gallery canvas brushes layers colors actions adjustments $studio $over $source $library $layers $colours $settings $adjusting $quick $tools $shelf $lapse $plugged $fitted; do
-            SIMCTL_CHILD_CAPTURE_PLUGINS="$PWD/packed" xcrun simctl launch --terminate-running-process "$device" io.github.artcraftandroid.procraft -screen "$screen"
+            SIMCTL_CHILD_CAPTURE_PLUGINS="$PWD/packed" xcrun simctl launch --terminate-running-process "$device" hex.vncvltvred.menrva -screen "$screen"
             sleep 10
             xcrun simctl io "$device" screenshot "screens/$screen.png"
           done

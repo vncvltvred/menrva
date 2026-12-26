@@ -2,7 +2,8 @@
 # Signs the unsigned .ipa ios/build-ipa.sh made, on a Mac (CI: a macOS runner, on the Release
 # workflow's manual runs), into
 #
-#   menrva-<version>-ipados.ipa   signed with the team's certificate and provisioning profile:
+#   menrva-<version>-ipados.ipa / menrva-mini-<version>-iphoneos.ipa
+#   signed with the selected edition's certificate and provisioning profile:
 #                                   installs as it is on the devices the profile lists (testers'),
 #                                   so it is never released
 #
@@ -12,31 +13,39 @@
 #   IOS_CERTIFICATE_PASSWORD   that .p12's password
 #   IOS_PROVISIONING_PROFILE   base64 of a .mobileprovision whose App ID covers the app's bundle id
 #
-# and, for an app built with its Recent artwork widget (PROCRAFT_WIDGET=YES, see ios/widget.yml):
+# Mini uses only IOS_MINI_CERTIFICATE_P12, IOS_MINI_CERTIFICATE_PASSWORD,
+# IOS_MINI_PROVISIONING_PROFILE (exact Mini App ID, without iPad app group).
+# There is no fallback to the iPad's signing secrets.
+# and, for an iPad app built with its Recent artwork widget (PROCRAFT_WIDGET=YES, see ios/widget.yml):
 #
 #   IOS_WIDGET_PROVISIONING_PROFILE   base64 of the widget's own .mobileprovision (its App ID
-#                                     io.github.artcraftandroid.procraft.RecentWidget); without it
+#                                     hex.vncvltvred.menrva.RecentWidget); without it
 #                                     the widget is left out and the app signed alone
 #
-# Usage: ios/sign-ipa.sh   (VERSION and DIST as ios/build-ipa.sh has them; the signed .ipa goes
+# Usage: ios/sign-ipa.sh [--edition ipad|mini] (VERSION, BUILD, DIST as build-ipa.sh; signed .ipa goes
 # to SIGNED_DIST, DIST if unset)
 #
 # The entitlements are the profile's own, its App ID made the app's. The key lives in a keychain
 # of its own, made here and deleted on the way out, with the files the secrets were written to.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROPERTIES="$ROOT/android/gradle.properties"
-VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
+source "$ROOT/ios/release-edition.sh"
+select_edition "$@"
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
-UNSIGNED="$DIST/menrva-$VERSION-ipados-unsigned.ipa"
+UNSIGNED="$DIST/$ASSET-unsigned.ipa"
 SIGNED_DIST="$(mkdir -p "${SIGNED_DIST:-$DIST}" && cd "${SIGNED_DIST:-$DIST}" && pwd)"
-SIGNED="$SIGNED_DIST/menrva-$VERSION-ipados.ipa"
-
-if [ -z "${IOS_CERTIFICATE_P12:-}" ] || [ -z "${IOS_CERTIFICATE_PASSWORD:-}" ] || [ -z "${IOS_PROVISIONING_PROFILE:-}" ]; then
-  echo "no signing secrets: the unsigned .ipa alone"
+SIGNED="$SIGNED_DIST/$ASSET.ipa"
+if [ "$EDITION" = mini ]; then
+  cert="${IOS_MINI_CERTIFICATE_P12:-}"; password="${IOS_MINI_CERTIFICATE_PASSWORD:-}"; profile="${IOS_MINI_PROVISIONING_PROFILE:-}"
+else
+  cert="${IOS_CERTIFICATE_P12:-}"; password="${IOS_CERTIFICATE_PASSWORD:-}"; profile="${IOS_PROVISIONING_PROFILE:-}"
+fi
+if [ -z "$cert" ] || [ -z "$password" ] || [ -z "$profile" ]; then
+  echo "no $EDITION signing secrets: the unsigned .ipa alone"
   exit 0
 fi
-[ -f "$UNSIGNED" ] || { echo "error: no $UNSIGNED (run ios/build-ipa.sh first)" >&2; exit 1; }
+# Exact product, bundle, family, version and build before touching credentials.
+python3 "$ROOT/ios/package-identity.py" ipa "$UNSIGNED" "$EDITION" "$VERSION" "$BUILD"
 
 WORK="$(mktemp -d)"
 KEYCHAIN="$WORK/signing.keychain-db"
@@ -44,15 +53,16 @@ KEYCHAIN_PASSWORD="$(uuidgen)"
 cleanup() {
   security delete-keychain "$KEYCHAIN" 2>/dev/null || true
   rm -rf "$WORK"
+  if [ -n "${staging:-}" ]; then rm -rf "$staging"; fi
 }
 trap cleanup EXIT
 
 # the certificate and its key, in a keychain codesign may use without asking
-printf '%s' "$IOS_CERTIFICATE_P12" | base64 --decode >"$WORK/signing.p12"
+printf '%s' "$cert" | base64 --decode >"$WORK/signing.p12"
 security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 security set-keychain-settings -lut 3600 "$KEYCHAIN"
 security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-security import "$WORK/signing.p12" -k "$KEYCHAIN" -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
+security import "$WORK/signing.p12" -k "$KEYCHAIN" -P "$password" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
 # (searched with the others, first)
 security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
@@ -60,7 +70,7 @@ IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk 'NR == 1 
 [ -n "$IDENTITY" ] || { echo "error: the certificate has no identity to sign with" >&2; exit 1; }
 
 # the profile, and the entitlements it grants
-printf '%s' "$IOS_PROVISIONING_PROFILE" | base64 --decode >"$WORK/profile.mobileprovision"
+printf '%s' "$profile" | base64 --decode >"$WORK/profile.mobileprovision"
 security cms -D -i "$WORK/profile.mobileprovision" >"$WORK/profile.plist"
 plist() { /usr/libexec/PlistBuddy -c "$1" "$2"; }
 TEAM="$(plist 'Print :TeamIdentifier:0' "$WORK/profile.plist")"
@@ -70,9 +80,17 @@ APP_ID="$(plist 'Print :Entitlements:application-identifier' "$WORK/profile.plis
 # the app, out of its Payload folder
 mkdir -p "$WORK/ipa"
 (cd "$WORK/ipa" && unzip -q "$UNSIGNED")
-APP="$(find "$WORK/ipa/Payload" -maxdepth 1 -name '*.app' | head -1)"
-[ -d "$APP" ] || { echo "error: the .ipa has no app" >&2; exit 1; }
+APP="$WORK/ipa/Payload/$PRODUCT.app"
+python3 "$ROOT/ios/package-identity.py" app "$APP" "$EDITION" "$VERSION" "$BUILD"
 BUNDLE="$(plist 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+# Reissue old-ID provisioning profiles for the migrated IDs. A widget
+# needs both profiles to grant exactly the same new application group.
+WIDGET="$APP/PlugIns/RecentWidget.appex"
+profile_group=no-group
+if [ "$EDITION" = ipad ] && [ -d "$WIDGET" ] && [ -n "${IOS_WIDGET_PROVISIONING_PROFILE:-}" ]; then
+  profile_group=group
+fi
+python3 "$ROOT/ios/package-identity.py" profile "$WORK/profile.plist" "$EDITION" "$profile_group" "$TEAM"
 # the profile's App ID must cover the bundle id: the same, or a wildcard ending in .*
 case "$APP_ID" in
   "$TEAM.$BUNDLE") ;;
@@ -86,12 +104,14 @@ plist 'Delete :keychain-access-groups' "$WORK/entitlements.plist" 2>/dev/null ||
 cp "$WORK/profile.mobileprovision" "$APP/embedded.mobileprovision"
 # the Recent artwork widget, an extension with a profile of its own: signed with it, or left out
 WIDGET="$APP/PlugIns/RecentWidget.appex"
-if [ -d "$WIDGET" ]; then
+if [ "$EDITION" = ipad ] && [ -d "$WIDGET" ]; then
   if [ -n "${IOS_WIDGET_PROVISIONING_PROFILE:-}" ]; then
     printf '%s' "$IOS_WIDGET_PROVISIONING_PROFILE" | base64 --decode >"$WORK/widget.mobileprovision"
     security cms -D -i "$WORK/widget.mobileprovision" >"$WORK/widget.plist"
     WIDGET_APP_ID="$(plist 'Print :Entitlements:application-identifier' "$WORK/widget.plist")"
     WIDGET_BUNDLE="$(plist 'Print :CFBundleIdentifier' "$WIDGET/Info.plist")"
+    [ "$WIDGET_BUNDLE" = hex.vncvltvred.menrva.RecentWidget ] || { echo 'wrong migrated widget bundle identity' >&2; exit 1; }
+    python3 "$ROOT/ios/package-identity.py" profile "$WORK/widget.plist" widget group "$TEAM"
     case "$WIDGET_APP_ID" in
       "$TEAM.$WIDGET_BUNDLE") ;;
       *'.*') [[ "$TEAM.$WIDGET_BUNDLE" == "${WIDGET_APP_ID%\*}"* ]] || { echo "error: the widget's profile ($WIDGET_APP_ID) doesn't cover $WIDGET_BUNDLE" >&2; exit 1; } ;;
@@ -118,8 +138,10 @@ codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp=none \
   --entitlements "$WORK/entitlements.plist" "$APP"
 codesign --verify --deep --strict "$APP"
 
-rm -f "$SIGNED"
-(cd "$WORK/ipa" && zip -qry "$SIGNED" Payload)
+staging="$(mktemp -d "$SIGNED_DIST/.menrva-signed.XXXXXX")"
+(cd "$WORK/ipa" && zip -qry "$staging/package.ipa" Payload)
+python3 "$ROOT/ios/package-identity.py" ipa "$staging/package.ipa" "$EDITION" "$VERSION" "$BUILD"
+publish_ipa "$staging/package.ipa" "$SIGNED"
 DEVICES="$(plist 'Print :ProvisionedDevices' "$WORK/profile.plist" 2>/dev/null | grep -c '^ ' || true)"
 EXPIRES="$(plist 'Print :ExpirationDate' "$WORK/profile.plist")"
 echo "wrote $SIGNED (team $TEAM, $DEVICES device(s) in the profile, which expires $EXPIRES)"

@@ -447,7 +447,7 @@ pub(crate) fn canvas_budget(width: u32, height: u32) -> u64 {
 pub(crate) fn opening_budget(width: u32, height: u32, layers: usize) -> u64 {
     let budget = canvas_budget(width, height);
     let per = (u64::from(width) * u64::from(height) * 4).max(1);
-    let Some(spare) = crate::device::memory_to_spare().filter(|_| budget > 0) else { return budget };
+    let Some(spare) = crate::device::opening_memory_to_spare().filter(|_| budget > 0) else { return budget };
     let room = spare.saturating_sub(CANVAS_LAYERS * per).max(per);
     let fit = |b: u64| layers.min(menrva_gpu::most_resident(b, width, height));
     if fit(room) < fit(budget) {

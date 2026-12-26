@@ -33,6 +33,8 @@ extension View {
 enum FilePicker {
     /// What takes the files of the picker showing: a picker holds its delegate weakly.
     private static var showing: PickerDelegate?
+    static var isShowing: Bool { showing?.picker != nil }
+
     /// How many times a picker asked while something else is still being shown or put away is
     /// tried again, a short while apart.
     private static let tries = 8
@@ -43,7 +45,7 @@ enum FilePicker {
     static func present(types: [UTType], multiple: Bool, copies: Bool, onPicked: @escaping ([URL]) -> Void, onCancelled: (() -> Void)? = nil, attempt: Int = 0) {
         // one at a time: a second ask while one shows (or is on its way) is the same ask; a picker
         // put away any way at all is let go by what showed it
-        if showing?.picker != nil {
+        if showing?.picker != nil || (MenrvaEdition.isPocket && UIApplication.shared.applicationState != .active) {
             onCancelled?()
             return
         }
@@ -72,11 +74,38 @@ enum FilePicker {
         let how = copies ? "copies" : "in place"
         AppLog.info("import", "the file picker shown (\(named), \(how))")
         top.present(picker, animated: true)
+        if MenrvaEdition.isPocket {
+            picker.presentationController?.delegate = delegate
+        }
         // one that never showed is said in the log a moment later, for a report to tell
         let over = String(describing: type(of: top))
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak delegate] in
             guard let delegate, FilePicker.showing === delegate, delegate.picker?.presentingViewController == nil else { return }
             AppLog.error("import", "the file picker didn't show over \(over)")
+            FilePicker.ended(delegate)
+            delegate.cancelled()
+        }
+    }
+
+    /// Export one app-owned snapshot to a place explicitly chosen by the person. Uses the same
+    /// delegate and one-picker gate as the import/folder routes; no implicit overwrite or share.
+    static func presentExport(_ file: URL, onSaved: @escaping (Bool) -> Void, attempt: Int = 0) {
+        guard UIApplication.shared.applicationState == .active, !isShowing, let top = topController() else { onSaved(false); return }
+        if top.isBeingPresented || top.isBeingDismissed {
+            guard attempt < tries else { onSaved(false); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter) {
+                presentExport(file, onSaved: onSaved, attempt: attempt + 1)
+            }
+            return
+        }
+        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        let delegate = PickerDelegate(picker: picker, onPicked: { onSaved(!$0.isEmpty) }, onCancelled: { onSaved(false) })
+        picker.delegate = delegate
+        showing = delegate
+        top.present(picker, animated: true)
+        picker.presentationController?.delegate = delegate
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak delegate] in
+            guard let delegate, FilePicker.showing === delegate, delegate.picker?.presentingViewController == nil else { return }
             FilePicker.ended(delegate)
             delegate.cancelled()
         }
@@ -105,7 +134,7 @@ enum FilePicker {
 }
 
 /// Takes the files a picker gives, and lets it go once it is done.
-private final class PickerDelegate: NSObject, UIDocumentPickerDelegate {
+private final class PickerDelegate: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     weak var picker: UIDocumentPickerViewController?
     private let onPicked: ([URL]) -> Void
     /// Told once if nothing comes of it.
@@ -142,6 +171,11 @@ private final class PickerDelegate: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        FilePicker.ended(self)
+        cancelled()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         FilePicker.ended(self)
         cancelled()
     }

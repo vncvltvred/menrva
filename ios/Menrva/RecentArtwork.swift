@@ -10,7 +10,7 @@ import WidgetKit
 /// (ios/widget.yml); without it nothing is kept and nothing changes.
 enum RecentArtwork {
     /// The app group the app and its widget share.
-    static let group = "group.io.github.artcraftandroid.procraft"
+    static let group = "group.hex.vncvltvred.menrva"
     /// The picture's file in the group's folder.
     static let pictureName = "recent.png"
     /// The longest side the picture is kept at: the home screen holds it in memory.
@@ -24,7 +24,8 @@ enum RecentArtwork {
 
     /// Whether `url` is the widget's tap.
     static func isOpenRecent(_ url: URL) -> Bool {
-        ["menrva", "procraft"].contains(url.scheme?.lowercased() ?? "") && url.host?.lowercased() == "recent"
+        let schemes = MenrvaEdition.isPocket ? ["menrvamini", "menrvapocket"] : ["hex.vncvltvred.menrva", "menrva", "procraft"]
+        return schemes.contains(url.scheme?.lowercased() ?? "") && url.host?.lowercased() == "recent"
     }
 
     /// Follows the artworks being saved, for the widget to show the newest; once, as the app starts.
@@ -38,6 +39,7 @@ enum RecentArtwork {
     /// Keeps the picture of the artwork worked on last for the widget, and has the widget show it,
     /// when that changed.
     static func refresh() {
+        guard !MenrvaEdition.isPocket else { return }
         guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return }
         work.async {
             let file = folder.appendingPathComponent(pictureName)

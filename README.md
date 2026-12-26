@@ -65,16 +65,16 @@ current file/brush behavior and the boundaries of platform qualification.
 </p>
 
 <p align="center">
-  <sub>From <a href="https://github.com/vncvltvred/procraft-munsell/releases">Releases</a>: Android tablets take the <code>arm64.apk</code> (the <code>legacy-armeabi-v7a.apk</code> is only for older 32-bit tablets, the <code>x86_64.apk</code> for Chromebooks with an Intel or AMD chip), or Obtainium, for updates; Windows the <code>windows-x64</code> <code>.msi</code> installer or portable <code>.zip</code> (the <code>windows-arm64</code> ones are only for ARM laptops, such as Snapdragon ones: any other PC says "This app can't run on your PC"); Linux the <code>.AppImage</code>, the <code>.deb</code> or the <code>.tar.gz</code> (videos and PDFs there use the system's <code>ffmpeg</code> and <code>poppler-utils</code>), or on NixOS <a href="#installing-on-nixos">its own package</a>; iPads the <code>ipados-unsigned.ipa</code>, with a sideloading tool (<a href="#installing-on-an-ipad">how</a>).</sub>
+  <sub>From <a href="https://github.com/vncvltvred/procraft-munsell/releases">Releases</a>: Android tablets take the <code>arm64.apk</code> (the <code>legacy-armeabi-v7a.apk</code> is only for older 32-bit tablets, the <code>x86_64.apk</code> for Chromebooks with an Intel or AMD chip), or Obtainium, for updates; Windows the <code>windows-x64</code> <code>.msi</code> installer or portable <code>.zip</code> (the <code>windows-arm64</code> ones are only for ARM laptops, such as Snapdragon ones: any other PC says "This app can't run on your PC"); Linux the <code>.AppImage</code>, the <code>.deb</code> or the <code>.tar.gz</code> (videos and PDFs there use the system's <code>ffmpeg</code> and <code>poppler-utils</code>), or on NixOS <a href="#installing-on-nixos">its own package</a>; iPads the <code>ipados-unsigned.ipa</code>, and iPhones the distinct <code>menrva-mini-&lt;version&gt;-iphoneos-unsigned.ipa</code> when published, with a sideloading tool (<a href="#installing-on-an-ipad">how</a>). Android phones use the independent <code>menrva-mini-&lt;version&gt;-android-arm64.apk</code> when published.</sub>
 </p>
 
 <p align="center">
-  <img src="assets/app-icon/menrva-pocket-256.png" alt="Menrva Pocket's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
-  <b>Menrva Pocket</b>
+  <img src="assets/app-icon/menrva-mini-256.png" alt="Menrva Mini's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
+  <b>Menrva Mini</b>
 </p>
 
 <p align="center">
-  <img src="docs/images/switch-interface.jpg" alt="Switching from Full UI to Pocket UI, step by step, on a phone: 1, tap Actions (the wrench) in the top bar; 2, open the Prefs tab and tap Interface, the last row, which reads Full; 3, pick Pocket in the menu" width="80%">
+  <img src="docs/images/switch-interface.jpg" alt="Historical illustration of switching from Full to the compact phone UI, now labeled Mini, under Actions › Prefs › Interface" width="80%">
 </p>
 
 <p align="center">
@@ -188,13 +188,15 @@ Menrva is in beta, on Android tablets, on the desktop (Windows and Linux) and on
 | More for plugins: buttons that change the artwork (asking permission first), panels of their own, the colour picker drawn their way, kinds of artwork and of layer of their own, such as Vector layers | ✅ |
 | Brush engines in plugins: supported Krita/MyPaint material and GIMP animated pipe imports, ibis QR engine with its own studio | 🚧 native supported subsets; unsupported resources, parameters and full foreign-app parity remain explicit limitations |
 | Reference pictures on the canvas and round it, never part of the artwork, with Krita's sets of them (`.krf`): the Krita tools plugin (on the iPad they show, without its pickers yet) | ✅ |
-| Phones: Menrva Pocket, the Pocket UI, in both downloads and switched in Prefs › Interface (alpha) | 🚧 |
+| Phones: Menrva Mini, independent Android phone flavor and native iPhone compact layout; iPhone device/simulator qualification pending | 🚧 |
 
 <sub>✅ works today · 🚧 in progress · ⬜ not started · 🚫 not planned</sub>
 
 <br>
 
 ## Installing on an iPad
+
+Menrva uses the new installed identity `hex.vncvltvred.menrva`; Menrva Mini uses `hex.vncvltvred.menrva.mini`. They are separate installations from the old applications. Export the original artwork/brushes/palettes and retain the old installation until transfers are verified. See [iOS identity migration](docs/ios-identity-migration.md) and [Android identity migration](docs/android-identity-migration.md). The distinct iPhone build uses the same shared engine and a native compact UI; its simulator/device qualification is pending, not guaranteed by the Linux desktop tests.
 
 Apps don't install on an iPad straight from the web, so the iPad app (`menrva-<version>-ipados-unsigned.ipa` from [Releases](https://github.com/vncvltvred/procraft-munsell/releases)) goes on with a sideloading tool, which signs it with your own Apple ID:
 
@@ -225,10 +227,10 @@ Public pushed release tags in the existing GitHub latest channel (including non-
 
 * Clone this repository
 * Make sure you have at least 6 GB of free disk space
-* enter `android` and run `./gradlew assembleFullRelease -Pprocraft.abis=arm64-v8a` (`assemblePocketRelease` for Menrva Pocket), or open that folder in Android Studio and press Run.
+* enter `android` and run `./gradlew assembleFullRelease -Pprocraft.abis=arm64-v8a` (`assembleMiniRelease` for Menrva Mini), or open that folder in Android Studio and press Run.
 * the desktop app: `cargo run --release -p menrva-desktop` from the repository's root; its installer and packages with `packaging/windows/package.ps1` (WiX v5) and `packaging/linux/package.sh` (nfpm, appimagetool).
   The desktop Colors panel also includes the [Munsell colour atlas](docs/munsell-colour-atlas.md), with all 40 hue leaves, a neutral axis and gamut-aware HEX inspection.
-* the iPad app, on a Mac with Xcode and XcodeGen: `ios/build-ipa.sh` makes the unsigned .ipa.
+* the iPad app, on a Mac with Xcode and XcodeGen: `ios/build-ipa.sh --edition ipad` makes its unsigned .ipa. For iPhone, `ios/build-ipa.sh --edition mini` produces a separate Menrva Mini .ipa; `ios/test-mini.sh` qualifies the hosted and UI tests on a supported iPhone simulator. See [Mini plugin integration](docs/plugins/mini-ios.md).
 
 Build time dependencies:
 

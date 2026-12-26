@@ -1107,6 +1107,26 @@ mod tests {
     }
 
     #[test]
+    fn new_android_application_ids_keep_private_paths_redacted() {
+        // The package comes from the actual app directory; no old data folder is looked up.
+        for package in [
+            "hex.vncvltvred.menrva",
+            "hex.vncvltvred.menrva.mini",
+            "hex.vncvltvred.menrva.debug",
+            "hex.vncvltvred.menrva.mini.debug",
+        ] {
+            let files = format!("/data/user/0/{package}/files");
+            let app = app_folders(Path::new(&files));
+            assert_eq!(redact(&format!("{files}/artworks/a1/doc.json"), &app), "<app>/files/artworks/a1/doc.json");
+            assert_eq!(redact(&format!("/data/data/{package}/cache/preview.png"), &app), "<app>/cache/preview.png");
+            assert_eq!(
+                redact(&format!("content://{package}.files/private/Jo%27s%20Drawing.psd"), &app),
+                format!("content://{package}.files/....psd")
+            );
+        }
+    }
+
+    #[test]
     fn written_lines_leave_out_what_could_name_the_person() {
         let dir = folder("redact");
         let mut log = LogFile::begin(&dir).unwrap();

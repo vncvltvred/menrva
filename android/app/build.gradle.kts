@@ -29,12 +29,19 @@ val minApi = 26
 val appVersion: String = providers.gradleProperty("procraft.version").get()
 val appVersionCode: Int = versionCodeOf(appVersion, "procraft.version", "procraft.versionCode")
 
-// ProCraft Pocket, the same app under its own app ID, starting on the phone interface: its version
-// and code are numbered the same way, from ../pocket/android/version.properties or -Ppocket.version
-val pocketVersions = Properties().apply { file("../../pocket/android/version.properties").reader().use { load(it) } }
-fun pocketProperty(name: String): String? = providers.gradleProperty(name).orNull ?: pocketVersions.getProperty(name)
-val pocketVersion: String = requireNotNull(pocketProperty("pocket.version"))
-val pocketVersionCode: Int = versionCodeOf(pocketVersion, "pocket.version", "pocket.versionCode", pocketProperty("pocket.versionCode"))
+// Menrva Mini, a distinct installed app starting on the phone interface.
+// The existing internal pocket directory is retained; new build flags use mini.*.
+// Accept old explicit pocket.* flags as a fallback through the naming transition.
+val miniVersions = Properties().apply { file("../../pocket/android/version.properties").reader().use { load(it) } }
+fun miniProperty(name: String): String? {
+    val oldName = name.replaceFirst("mini.", "pocket.")
+    return providers.gradleProperty(name).orNull
+        ?: providers.gradleProperty(oldName).orNull
+        ?: miniVersions.getProperty(name)
+        ?: miniVersions.getProperty(oldName)
+}
+val miniVersion: String = requireNotNull(miniProperty("mini.version"))
+val miniVersionCode: Int = versionCodeOf(miniVersion, "mini.version", "mini.versionCode", miniProperty("mini.versionCode"))
 
 fun versionCodeOf(
     appVersion: String,
@@ -145,7 +152,7 @@ abstract class PocketSources : DefaultTask() {
     @TaskAction
     fun copy() {
         files.sync {
-            from(this@PocketSources.from) { include("io/github/artcraftandroid/procraftpocket/**") }
+            from(this@PocketSources.from) { include("hex/vncvltvred/menrva/mini/**") }
             into(outputDir)
         }
     }
@@ -176,13 +183,13 @@ abstract class UniffiBindgen : DefaultTask() {
 }
 
 android {
-    namespace = "io.github.artcraftandroid.procraft"
+    namespace = "hex.vncvltvred.menrva"
     compileSdk = 37
     sourceSets["main"].res.directories.add("src/main/locale-res")
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "io.github.artcraftandroid.procraft"
+        applicationId = "hex.vncvltvred.menrva"
         minSdk = minApi
         targetSdk = 36
         versionCode = appVersionCode
@@ -190,20 +197,20 @@ android {
         ndk { abiFilters.addAll(rustAbis) }
     }
 
-    // Both downloads carry both interfaces (the full one and the phone's, Pocket), from one source:
+    // Both downloads carry both interfaces (the full one and the phone's, Mini), from one source:
     // they differ in app ID, name, icon, version and the interface a first start shows
-    // (bool/phone_interface_first, src/pocket/res)
+    // (bool/phone_interface_first, src/mini/res)
     flavorDimensions += "edition"
     productFlavors {
         create("full") {
             dimension = "edition"
             isDefault = true
         }
-        create("pocket") {
+        create("mini") {
             dimension = "edition"
-            applicationId = "io.github.artcraftandroid.procraftpocket"
-            versionCode = pocketVersionCode
-            versionName = pocketVersion
+            applicationId = "hex.vncvltvred.menrva.mini"
+            versionCode = miniVersionCode
+            versionName = miniVersion
         }
     }
     // the phone interface's screens (../pocket/android/ui), compiled here with the app rather than
@@ -255,6 +262,8 @@ android {
 }
 
 abstract class LocalizedResources : DefaultTask() {
+    // The two installed apps need different localized widget brand strings.
+    @get:Input abstract val miniEdition: Property<Boolean>
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
@@ -308,6 +317,7 @@ abstract class LocalizedResources : DefaultTask() {
     }
 
     private fun writeWidgetStrings(qualifier: String, name: String, description: String) {
+        val editionDescription = if (miniEdition.get()) description.replace("Menrva", "Menrva Mini") else description
         val strings = outputDir.file("values-$qualifier/strings.xml").get().asFile
         strings.parentFile.mkdirs()
         strings.writeText(
@@ -315,7 +325,7 @@ abstract class LocalizedResources : DefaultTask() {
             <?xml version="1.0" encoding="utf-8"?>
             <resources>
                 <string name="widget_recent_name">$name</string>
-                <string name="widget_recent_description">$description</string>
+                <string name="widget_recent_description">$editionDescription</string>
             </resources>
             """.trimIndent() + "\n"
         )
@@ -326,7 +336,7 @@ abstract class LocalizedResources : DefaultTask() {
 // input library. Separate ordered groups avoid any stale foreign-ABI output
 // when one checkout is used for several releases, debug builds or IDE runs.
 // The same native release profile and ProCraft version are deliberately used
-// by Full, Pocket, Debug and Release. AGP's generated source provider wiring
+// by Full, Mini, Debug and Release. AGP's generated source provider wiring
 // carries the dependency to every consumer, rather than copying by filename.
 val abiGroup = MessageDigest.getInstance("SHA-256")
     .digest(rustAbis.joinToString(",").toByteArray(Charsets.UTF_8))
@@ -335,7 +345,7 @@ val generated = layout.buildDirectory.dir("generated/procraft")
 
 androidComponents {
     // ProCraft's version in both editions: plugins say the oldest ProCraft
-    // they run on; Pocket's own number must not replace the library version.
+    // they run on; Mini's own number must not replace the library version.
     val libraryVersion = appVersion
     val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuildShared") {
         group = "rust"
@@ -375,10 +385,20 @@ androidComponents {
         from.set(rootProject.layout.projectDirectory.dir("../pocket/android/ui/src/main/java"))
         outputDir.set(generated.map { it.dir("pocket-sources") })
     }
-    val localized = tasks.register<LocalizedResources>("localizedResourcesShared") {
-        outputDir.set(generated.map { it.dir("localized") })
+    val localizedFull = tasks.register<LocalizedResources>("localizedResourcesFullShared") {
+        miniEdition.set(false)
+        outputDir.set(generated.map { it.dir("localized/full") })
     }
+    val localizedMini = tasks.register<LocalizedResources>("localizedResourcesMiniShared") {
+        miniEdition.set(true)
+        outputDir.set(generated.map { it.dir("localized/mini") })
+    }
+    // Keep the old lifecycle entry point, but never merge one edition's generated
+    // names into the other's resource source set.
+    tasks.register("localizedResourcesShared") { dependsOn(localizedFull, localizedMini) }
     onVariants { variant ->
+        val localized = if (variant.productFlavors.any { it.first == "edition" && it.second == "mini" })
+            localizedMini else localizedFull
         variant.sources.java?.addGeneratedSourceDirectory(pocketSources, PocketSources::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdkBuild::outputDir)
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)

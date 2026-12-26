@@ -183,6 +183,14 @@ struct PluginControlView: View {
 struct PluginPanelView: View {
     let model: CanvasModel
     let panel: PluginPanel
+    /// A bounded bottom card in Pocket, the ordinary iPad popover otherwise.
+    var pocketRoom: CGSize? = nil
+    var pocketExpanded = false
+    var togglePocketExpansion: (() -> Void)? = nil
+    var pocketHit: CGFloat = 44
+
+    private var rowHit: CGFloat { pocketRoom == nil ? 44 : max(44, pocketHit) }
+    private var titleHeight: CGFloat { pocketRoom == nil ? 52 : max(52, rowHit) }
 
     private func line() -> some View {
         Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
@@ -198,11 +206,27 @@ struct PluginPanelView: View {
                 .padding(.vertical, 11)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case let .slider(label, least, most, step, value, unit):
-            PanelSliderRow(label: label, least: least, most: most, step: step, value: value, unit: unit) {
+            PanelSliderRow(label: label, least: least, most: most, step: step, value: value, unit: unit,
+                           minimumHit: pocketRoom == nil ? nil : rowHit) {
                 model.touchPluginPanel(i, $0)
             }
         case let .switch(label, on):
-            RowView(row: .toggle(label, on: on, change: { model.touchPluginPanel(i, $0 ? 1 : 0) }))
+            if pocketRoom != nil {
+                Button(action: { model.touchPluginPanel(i, on ? 0 : 1) }) {
+                    HStack {
+                        Text(verbatim: label).foregroundStyle(Pc.actionsRow)
+                        Spacer(minLength: 0)
+                        PcSwitch(on: on)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: rowHit)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(Text(verbatim: on ? "1" : "0"))
+            } else {
+                RowView(row: .toggle(label, on: on, change: { model.touchPluginPanel(i, $0 ? 1 : 0) }))
+            }
         case let .choice(label, options, chosen):
             // a tap picks the next
             HStack(spacing: 0) {
@@ -217,11 +241,26 @@ struct PluginPanelView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 16)
-            .frame(height: 44)
+            .frame(height: rowHit)
             .contentShape(Rectangle())
-            .onTapGesture { model.touchPluginPanel(i, Float((Int(chosen) + 1) % max(options.count, 1))) }
+            .onTapGesture {
+                if pocketRoom != nil && options.isEmpty { return }
+                model.touchPluginPanel(i, Float((Int(chosen) + 1) % max(options.count, 1)))
+            }
         case let .button(label):
-            PluginActionRow(label: label) { model.touchPluginPanel(i, 1) }
+            if pocketRoom != nil {
+                Button(action: { model.touchPluginPanel(i, 1) }) {
+                    Text(verbatim: label)
+                        .font(.system(size: 17))
+                        .foregroundStyle(Pc.accent)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, minHeight: rowHit, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                PluginActionRow(label: label) { model.touchPluginPanel(i, 1) }
+            }
         case let .buttons(label, buttons):
             // its label, then small buttons under it, scrolled sideways where they don't fit
             VStack(alignment: .leading, spacing: 8) {
@@ -237,7 +276,8 @@ struct PluginPanelView: View {
                                 .foregroundStyle(Pc.accent)
                                 .lineLimit(1)
                                 .padding(.horizontal, 12)
-                                .frame(height: 36)
+                                .frame(minWidth: pocketRoom != nil ? rowHit : nil,
+                                       minHeight: pocketRoom != nil ? rowHit : 36)
                                 .background(RoundedRectangle(cornerRadius: 9, style: .circular).fill(Pc.actionDisc))
                                 .contentShape(Rectangle())
                                 .onTapGesture { model.touchPluginPanel(i, Float(at)) }
@@ -251,29 +291,34 @@ struct PluginPanelView: View {
             .padding(.bottom, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
         case let .colours(label, colours, chosen):
-            HStack(spacing: 0) {
-                Text(verbatim: label)
-                    .font(.system(size: 17))
-                    .foregroundStyle(Pc.actionsRow)
-                    .lineLimit(1)
-                    .padding(.trailing, 8)
-                Spacer(minLength: 0)
-                ForEach(colours.indices, id: \.self) { at in
-                    let picked = chosen.map { Int($0) == at } ?? false
-                    ZStack {
-                        if picked {
-                            Circle().strokeBorder(Pc.actionsRow, lineWidth: 2).frame(width: 24, height: 24)
+            if pocketRoom != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: label)
+                        .font(.system(size: 17))
+                        .foregroundStyle(Pc.actionsRow)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 4) {
+                            colourDiscs(i, colours: colours, chosen: chosen, hit: rowHit)
                         }
-                        Circle().fill(Color(argb: 0xFF00_0000 | colours[at])).frame(width: picked ? 16 : 24, height: picked ? 16 : 24)
                     }
-                    .frame(width: 30, height: 30)
-                    .contentShape(Circle())
-                    .onTapGesture { model.touchPluginPanel(i, Float(at)) }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 0) {
+                    Text(verbatim: label)
+                        .font(.system(size: 17))
+                        .foregroundStyle(Pc.actionsRow)
+                        .lineLimit(1)
+                        .padding(.trailing, 8)
+                    Spacer(minLength: 0)
+                    colourDiscs(i, colours: colours, chosen: chosen, hit: 30)
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 10)
+                .frame(height: 52)
             }
-            .padding(.leading, 16)
-            .padding(.trailing, 10)
-            .frame(height: 52)
         case let .keys(label, keys):
             HStack(spacing: 12) {
                 Text(verbatim: label)
@@ -286,10 +331,10 @@ struct PluginPanelView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(Pc.slideValue)
                     .lineLimit(1)
-                    .fixedSize()
+                    .fixedSize(horizontal: pocketRoom == nil, vertical: false)
             }
             .padding(.horizontal, 16)
-            .frame(height: 44)
+            .frame(height: rowHit)
             .contentShape(Rectangle())
             .onTapGesture { model.touchPluginPanel(i, 1) }
         case let .brushes(label, brushes, chosen):
@@ -298,12 +343,12 @@ struct PluginPanelView: View {
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.actionsRow)
                     .lineLimit(1)
-                HStack(spacing: 4) {
-                    ForEach(brushes.indices, id: \.self) { at in
-                        RingBrush(model: model, brush: brushes[at], chosen: chosen.map { Int($0) == at } ?? false, side: 34) {
-                            model.touchPluginPanel(i, Float(at))
-                        }
+                if pocketRoom != nil {
+                    ScrollView(.horizontal) {
+                        brushDiscs(i, brushes: brushes, chosen: chosen, hit: rowHit)
                     }
+                } else {
+                    brushDiscs(i, brushes: brushes, chosen: chosen, hit: 34)
                 }
             }
             .padding(.leading, 16)
@@ -319,29 +364,76 @@ struct PluginPanelView: View {
                 return nil
             }
             if let one = textures.first {
-                PluginTextureRow(texture: one) { model.showNotice($0, warning: true) }
+                PluginTextureRow(texture: one, hitHeight: rowHit) { model.showNotice($0, warning: true) }
+            }
+        }
+    }
+
+    private func colourDiscs(_ row: Int, colours: [UInt32], chosen: UInt32?, hit: CGFloat) -> some View {
+        ForEach(colours.indices, id: \.self) { at in
+            let picked = chosen.map { Int($0) == at } ?? false
+            ZStack {
+                if picked {
+                    Circle().strokeBorder(Pc.actionsRow, lineWidth: 2).frame(width: 24, height: 24)
+                }
+                Circle().fill(Color(argb: 0xFF00_0000 | colours[at])).frame(width: picked ? 16 : 24, height: picked ? 16 : 24)
+            }
+            .frame(width: hit, height: hit)
+            .contentShape(Circle())
+            .onTapGesture { model.touchPluginPanel(row, Float(at)) }
+            .accessibilityLabel(Text(verbatim: String(format: "#%06X", colours[at] & 0x00FF_FFFF)))
+            .accessibilityAddTraits(picked ? [.isButton, .isSelected] : .isButton)
+        }
+    }
+
+    private func brushDiscs(_ row: Int, brushes: [PanelBrush], chosen: UInt32?, hit: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            ForEach(brushes.indices, id: \.self) { at in
+                RingBrush(model: model, brush: brushes[at], chosen: chosen.map { Int($0) == at } ?? false,
+                          side: 34, hitSide: hit) {
+                    model.touchPluginPanel(row, Float(at))
+                }
             }
         }
     }
 
     var body: some View {
-        Popover(width: 340, arrowX: 0, side: .none) {
+        Popover(width: pocketRoom?.width ?? 340, arrowX: 0, side: .none) {
             HStack(spacing: 0) {
                 Text(verbatim: panel.title)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(verbatim: tr("Done"))
-                    .font(.system(size: 17))
-                    .foregroundStyle(Pc.accent)
-                    .lineLimit(1)
-                    .contentShape(Rectangle())
-                    .onTapGesture { model.closePluginPanel() }
+                if let togglePocketExpansion {
+                    Button(action: togglePocketExpansion) {
+                        Image(systemName: pocketExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .foregroundStyle(Pc.accent)
+                            .frame(width: rowHit, height: rowHit)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: pocketExpanded ? tr("Collapse") : tr("Expand")))
+                }
+                if pocketRoom != nil {
+                    Button(action: { model.closePluginPanel() }) {
+                        Text(verbatim: tr("Done"))
+                            .font(.system(size: 17))
+                            .foregroundStyle(Pc.accent)
+                            .frame(minWidth: rowHit, minHeight: rowHit)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(verbatim: tr("Done"))
+                        .font(.system(size: 17))
+                        .foregroundStyle(Pc.accent)
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.closePluginPanel() }
+                }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .frame(height: 52)
+            .padding(.horizontal, pocketRoom != nil ? 12 : 24)
+            .padding(.top, pocketRoom != nil ? 0 : 12)
+            .frame(height: titleHeight)
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(panel.rows.indices, id: \.self) { i in
@@ -358,7 +450,7 @@ struct PluginPanelView: View {
                 .padding(.bottom, 10)
             }
             .scrollIndicators(.hidden)
-            .frame(maxHeight: 600)
+            .frame(maxHeight: pocketRoom.map { max($0.height - titleHeight, 1) } ?? 600)
             .fixedSize(horizontal: false, vertical: true)
         }
         // what its rows don't take stays on the panel, never reaching the canvas under it
@@ -376,6 +468,7 @@ private struct PanelSliderRow: View {
     let step: Float
     let value: Float
     let unit: String
+    var minimumHit: CGFloat? = nil
     let onSet: (Float) -> Void
 
     @State private var moved: Float?
@@ -385,20 +478,34 @@ private struct PanelSliderRow: View {
         let whole = step >= 1 && step.truncatingRemainder(dividingBy: 1) == 0
         let shown = (whole ? "\(Int(now.rounded()))" : String(format: "%.2f", now)) + unit
         let span = most - least
-        ActionSlideRow(
-            label: label, value: shown, share: span > 0 ? (now - least) / span : 0,
-            change: { along in
-                let to = least + along * span
-                let stepped = step > 0 ? least + ((to - least) / step).rounded() * step : to
-                moved = min(max(stepped, least), most)
-            },
-            onDone: {
-                if let moved {
-                    onSet(moved)
-                }
-                moved = nil
+        let share: Float = span > 0 ? (now - least) / span : 0
+        let change: (Float) -> Void = { along in
+            let to = least + along * span
+            let stepped = step > 0 ? least + ((to - least) / step).rounded() * step : to
+            moved = min(max(stepped, least), most)
+        }
+        let done = {
+            if let moved { onSet(moved) }
+            moved = nil
+        }
+        if let minimumHit {
+            // Put the native slider look inside a larger hit region rather than magnifying the
+            // UI or introducing a second slider's value/quantization semantics.
+            GeometryReader { room in
+                let track = max(room.size.width - 32, 1)
+                ActionSlideLook(label: label, value: shown, share: share)
+                    .frame(width: room.size.width, height: room.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { point in change(Float(min(max((point.location.x - 16) / track, 0), 1))) }
+                            .onEnded { _ in done() }
+                    )
             }
-        )
+            .frame(height: max(63, minimumHit))
+        } else {
+            ActionSlideRow(label: label, value: shown, share: share, change: change, onDone: done)
+        }
     }
 }
 
@@ -409,6 +516,7 @@ private struct RingBrush: View {
     let brush: PanelBrush
     let chosen: Bool
     let side: CGFloat
+    var hitSide: CGFloat? = nil
     let action: () -> Void
 
     var body: some View {
@@ -429,9 +537,11 @@ private struct RingBrush: View {
         .frame(width: side, height: side)
         .clipShape(Circle())
         .overlay(Circle().strokeBorder(chosen ? Pc.accent : Pc.swatchEdge, lineWidth: chosen ? 2 : 1))
+        .frame(width: hitSide ?? side, height: hitSide ?? side)
         .contentShape(Circle())
         .onTapGesture(perform: action)
         .accessibilityLabel(Text(verbatim: brush.name))
+        .accessibilityAddTraits(chosen ? [.isButton, .isSelected] : .isButton)
         .onAppear { model.loadPreview(info) }
     }
 }
@@ -444,11 +554,17 @@ struct PluginRingView: View {
     let model: CanvasModel
     let panel: PluginPanel
     let screen: CGSize
+    /// Pocket's ring is laid out within its safe rectangle, not the raw window.
+    var pocketOrigin: CGPoint? = nil
+    var pocketScale: CGFloat = 1
+    var pocketHit: CGFloat = 0
 
     var body: some View {
-        let reach = ringReach(panel.rows)
-        let want = panel.at.map { CGPoint(x: CGFloat($0.x) / model.pixels, y: CGFloat($0.y) / model.pixels) }
-            ?? CGPoint(x: screen.width / 2, y: screen.height / 2)
+        let reach = ringReach(panel.rows) * pocketScale
+        let want = panel.at.map {
+            CGPoint(x: CGFloat($0.x) / model.pixels - (pocketOrigin?.x ?? 0),
+                    y: CGFloat($0.y) / model.pixels - (pocketOrigin?.y ?? 0))
+        } ?? CGPoint(x: screen.width / 2, y: screen.height / 2)
         let middle = ringMiddle(want, reach, screen)
         ZStack(alignment: .topLeading) {
             Color.clear
@@ -480,8 +596,9 @@ struct PluginRingView: View {
         switch row {
         case let .colours(_, colours, chosen):
             ForEach(colours.indices, id: \.self) { i in
-                let d = ringItem(ringColour, radius, colours.count)
-                let at = ringPlace(i, colours.count, radius)
+                let d = ringItem(ringColour, radius, colours.count) * pocketScale
+                let hit = max(pocketHit, d)
+                let at = ringPlace(i, colours.count, radius * pocketScale)
                 let picked = chosen.map { Int($0) == i } ?? false
                 ZStack {
                     if picked {
@@ -490,22 +607,53 @@ struct PluginRingView: View {
                     Circle().fill(Color(argb: 0xFF00_0000 | colours[i])).padding(picked ? 4 : 0)
                 }
                 .frame(width: d, height: d)
+                .frame(width: hit, height: hit)
                 .contentShape(Circle())
                 .onTapGesture { model.touchPluginPanel(k, Float(i)) }
-                .offset(x: middle.x + at.x - d / 2, y: middle.y + at.y - d / 2)
+                .accessibilityLabel(Text(verbatim: String(format: "#%06X", colours[i] & 0x00FF_FFFF)))
+                .accessibilityAddTraits(picked ? [.isButton, .isSelected] : .isButton)
+                .offset(x: middle.x + at.x - hit / 2, y: middle.y + at.y - hit / 2)
             }
         case let .brushes(_, brushes, chosen):
             ForEach(brushes.indices, id: \.self) { i in
-                let d = ringItem(ringBrush, radius, brushes.count)
-                let at = ringPlace(i, brushes.count, radius)
-                RingBrush(model: model, brush: brushes[i], chosen: chosen.map { Int($0) == i } ?? false, side: d) {
+                let d = ringItem(ringBrush, radius, brushes.count) * pocketScale
+                let hit = max(pocketHit, d)
+                let at = ringPlace(i, brushes.count, radius * pocketScale)
+                RingBrush(model: model, brush: brushes[i], chosen: chosen.map { Int($0) == i } ?? false, side: d, hitSide: hit) {
                     model.touchPluginPanel(k, Float(i))
                 }
-                .offset(x: middle.x + at.x - d / 2, y: middle.y + at.y - d / 2)
+                .offset(x: middle.x + at.x - hit / 2, y: middle.y + at.y - hit / 2)
             }
         // a ring holds no other kind of row
         default:
             EmptyView()
         }
     }
+}
+
+/// Pocket scales the ring uniformly inside the safe room. If enlarged touch targets would
+/// overlap or extend outside the backdrop, show its exact same row indices in a scrollable card.
+func pocketPluginRingScale(_ rows: [PanelRow], room: CGSize, hit: CGFloat) -> CGFloat? {
+    guard room.width.isFinite, room.height.isFinite, hit.isFinite, hit > 0,
+          room.width > 0, room.height > 0, !rows.isEmpty else { return nil }
+    let reach = ringReach(rows)
+    let scale = min(1, min(room.width, room.height) / (2 * reach))
+    var previousHit: CGFloat?
+    for (index, row) in rows.enumerated() {
+        let count: Int
+        let base: CGFloat
+        switch row {
+        case let .colours(_, colours, _): count = colours.count; base = ringColour
+        case let .brushes(_, brushes, _): count = brushes.count; base = ringBrush
+        default: return nil
+        }
+        guard count > 0 else { return nil }
+        let radius = ringRadius(index)
+        let target = max(hit, ringItem(base, radius, count) * scale)
+        if count > 1, 2 * radius * scale * sin(.pi / CGFloat(count)) < target + 4 { return nil }
+        if let previousHit, ringStep * scale < (previousHit + target) / 2 + 4 { return nil }
+        if radius * scale + target / 2 > reach * scale { return nil }
+        previousHit = target
+    }
+    return scale
 }

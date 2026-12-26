@@ -21,12 +21,12 @@ from shapely.ops import unary_union
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MASTERS = os.path.join(ROOT, 'assets', 'icons', 'menrva')
 SLOTS = os.path.join(ROOT, 'assets', 'icons', 'slots.tsv')
-ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'io', 'github',
-                     'artcraftandroid', 'procraft', 'ui', 'Icons.kt')
+ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'hex', 'vncvltvred',
+                     'menrva', 'ui', 'Icons.kt')
 PLUGINS = os.path.join(ROOT, 'plugins')
 POCKET_MASTERS = os.path.join(ROOT, 'pocket', 'assets', 'icons')
-POCKET_GLYPHS = os.path.join(ROOT, 'pocket', 'android', 'ui', 'src', 'main', 'java', 'io', 'github',
-                             'artcraftandroid', 'procraftpocket', 'PocketGlyphs.kt')
+POCKET_GLYPHS = os.path.join(ROOT, 'pocket', 'android', 'ui', 'src', 'main', 'java', 'hex', 'vncvltvred',
+                             'menrva', 'mini', 'PocketGlyphs.kt')
 
 GAP = 1.2  # a knockout's width
 SQ2 = math.sqrt(0.5)
@@ -1867,7 +1867,7 @@ PLUGIN_ICONS = {
 
 
 def worn_eraser():
-    """ProCraft Pocket's Erase: a block eraser on a slope up to the right, its bare tip at the lower
+    """Menrva Mini's Erase: a block eraser on a slope up to the right, its bare tip at the lower
     left parted from the rest by a knockout, and the tip worn flat where it meets the paper. The
     slope (41.5 degrees) makes its ink 26.7 by 22.7, as the phone's slot measures."""
     length, width, tip, worn = 20.0, 8.6, 6.4, 2.0
@@ -1880,7 +1880,7 @@ def worn_eraser():
     return translate(soft(shape, 0.3), 12 - (x0 + x1) / 2, 12 - (y0 + y1) / 2)
 
 
-# ProCraft Pocket's own glyphs: name -> (Kotlin name, drawing, frame, its ink box in the frame (x0, y0,
+# Menrva Mini's own glyphs: name -> (Kotlin name, drawing, frame, its ink box in the frame (x0, y0,
 # x1, y1), what it is). Each goes in PocketGlyphs, its master in pocket/assets/icons/.
 POCKET_ICONS = {
     'erase': ('Erase', worn_eraser, 44, (8.65, 10.65, 35.35, 33.35),
@@ -1970,7 +1970,7 @@ def plugin_icons():
 
 
 def pocket_icons():
-    """ProCraft Pocket's own glyphs: a master each in pocket/assets/icons/<name>.svg, and PocketGlyphs.kt
+    """Menrva Mini's own glyphs: a master each in pocket/assets/icons/<name>.svg, and PocketGlyphs.kt
     with each one's path data fitted to its ink box."""
     os.makedirs(POCKET_MASTERS, exist_ok=True)
     vals = []
@@ -1978,7 +1978,7 @@ def pocket_icons():
         shape = draw().simplify(0.02)
         with open(os.path.join(POCKET_MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
             f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
-                    f'  <!-- ProCraft Pocket {name} glyph: original, drawn by tools/icons/draw_icons.py. '
+                    f'  <!-- Menrva Mini {name} glyph: original, drawn by tools/icons/draw_icons.py. '
                     'MIT OR Apache-2.0. -->\n'
                     f'  <path fill="currentColor" fill-rule="evenodd" d="{path_data(shape)}"/>\n</svg>\n')
         bx0, by0, bx1, by1 = shape.bounds
@@ -1989,7 +1989,7 @@ def pocket_icons():
         vals.append(f'    /** {what[0].upper()}{what[1:]}. */\n'
                     f'    val {kotlin} by lazy {{ glyph("{name}", {fmt(frame)}f, "{d}") }}\n')
     with open(POCKET_GLYPHS, 'w', encoding='utf-8', newline='\n') as f:
-        f.write('package io.github.artcraftandroid.procraftpocket\n\n'
+        f.write('package hex.vncvltvred.menrva.mini\n\n'
                 'import androidx.compose.ui.graphics.Color\n'
                 'import androidx.compose.ui.graphics.PathFillType\n'
                 'import androidx.compose.ui.graphics.SolidColor\n'
@@ -1997,7 +1997,7 @@ def pocket_icons():
                 'import androidx.compose.ui.graphics.vector.addPathNodes\n'
                 'import androidx.compose.ui.unit.dp\n\n'
                 '/**\n'
-                " * ProCraft Pocket's own glyphs (docs/icons/STYLE_GUIDE.md), drawn by tools/icons/draw_icons.py (its\n"
+                " * Menrva Mini's own glyphs (docs/icons/STYLE_GUIDE.md), drawn by tools/icons/draw_icons.py (its\n"
                 ' * masters in pocket/assets/icons/): each in its frame, filled, its knockouts cut out (even-odd).\n'
                 ' * Made by that script: draw again rather than edit here.\n'
                 ' */\n'

@@ -275,9 +275,11 @@ four squares; Subtract a minus, Divide a division sign; Hue the colour wheel, Sa
 filled halfway, Color three overlapping circles, Luminosity a disc half solid on the slant; Behind
 a solid sheet behind an outline; Height an arrow standing on a base, Linear Height a ramp.
 
-## ProCraft Pocket
+<a id="procraft-pocket"></a>
 
-Pocket's own glyphs, where the phone's slot measures a shape the app's icon doesn't fill
+## Menrva Mini
+
+Mini's own glyphs, where the phone's slot measures a shape the app's icon doesn't fill
 (`POCKET_ICONS` in `tools/icons/draw_icons.py`, masters in `pocket/assets/icons/`, drawn into
 `PocketGlyphs`):
 

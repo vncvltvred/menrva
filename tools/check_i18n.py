@@ -261,16 +261,33 @@ def git(*args):
 
 def source_at(base, path):
     result = subprocess.run(["git", "show", f"{base}:{path}"], cwd=ROOT, capture_output=True, check=False)
-    # The native app's sources moved at the Menrva rebrand. For a pre-rename base,
-    # compare the original source rather than treating every moved Swift literal as new.
-    # New phone-only files have no old source and still get checked in full.
-    if result.returncode != 0 and path.startswith("ios/Menrva/"):
-        relative = path.removeprefix("ios/Menrva/")
-        if relative == "MenrvaApp.swift":
-            relative = "ProCraftApp.swift"
-        result = subprocess.run(
-            ["git", "show", f"{base}:ios/ProCraft/{relative}"], cwd=ROOT, capture_output=True, check=False
+    # Known bijective source moves at the Menrva rebrand and Mini identity change.
+    # Prefer an exact base path. A retained old file means this is a new copy, not a move;
+    # do not let it exempt new literals. Most-specific shared Android prefix goes first.
+    # No fuzzy rename detection or basename-only matching: new phone files still get
+    # checked in full when neither exact path exists at the base.
+    if result.returncode != 0:
+        moved = (
+            ("ios/Menrva/", "ios/ProCraft/"),
+            ("android/app/src/main/java/hex/vncvltvred/menrva/",
+             "android/app/src/main/java/io/github/artcraftandroid/procraft/"),
+            ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/",
+             "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraftpocket/"),
+            ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/",
+             "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraft/"),
         )
+        for current, historical in moved:
+            if path.startswith(current):
+                relative = path.removeprefix(current)
+                if current == "ios/Menrva/" and relative == "MenrvaApp.swift":
+                    relative = "ProCraftApp.swift"
+                previous = historical + relative
+                previous_file = ROOT / previous
+                if not previous_file.exists() and not previous_file.is_symlink():
+                    result = subprocess.run(
+                        ["git", "show", f"{base}:{previous}"], cwd=ROOT, capture_output=True, check=False
+                    )
+                break
     return result.stdout.decode("utf-8") if result.returncode == 0 else ""
 
 

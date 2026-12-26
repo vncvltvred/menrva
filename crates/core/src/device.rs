@@ -54,6 +54,71 @@ pub(crate) fn memory_to_spare() -> Option<u64> {
     memory_free().map(|free| free.saturating_sub(LEFT_FREE))
 }
 
+/// The iPhone Pocket edition, opted into once by its own Swift target. The iPad and every
+/// other target retain the prior policy. In particular, the shared brush-picture quality
+/// heuristic must not read this new restriction (see `short_of_memory`).
+#[cfg(target_os = "ios")]
+static POCKET_OPENING_BUDGET: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "ios")]
+#[uniffi::export]
+pub fn set_pocket_opening_budget(enabled: bool) {
+    POCKET_OPENING_BUDGET.store(enabled, Ordering::Release);
+}
+
+/// The system's estimate is remaining process headroom, not free machine RAM; it changes as
+/// other allocations occur. Leave half for the other app allocations and don't interpret
+/// a reported zero (including Simulator) as unlimited. Pocket's finite launch target
+/// remains in charge when the system gives no positive estimate.
+#[cfg(any(target_os = "ios", test))]
+fn pocket_opening_headroom(available: u64) -> Option<u64> {
+    (available > 0).then_some(available / 2)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_POCKET_OPENING_AVAILABLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Just for the opening layer-residency policy; all unrelated existing memory checks
+/// (including generated brush image resolution) keep their old behaviour.
+pub(crate) fn opening_memory_to_spare() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(available) = TEST_POCKET_OPENING_AVAILABLE.with(std::cell::Cell::get) {
+        return pocket_opening_headroom(available);
+    }
+    #[cfg(all(target_os = "ios", not(test)))]
+    if POCKET_OPENING_BUDGET.load(Ordering::Acquire) {
+        unsafe extern "C" {
+            // os/proc.h, available since iOS 13; linked through the iOS system library.
+            fn os_proc_available_memory() -> usize;
+        }
+        // SAFETY: no arguments or pointer results; returns only the advisory byte count.
+        let available = unsafe { os_proc_available_memory() } as u64;
+        let room = pocket_opening_headroom(available);
+        log::info!(
+            "Pocket opening: process headroom {} MiB (advisory), layer-opening allowance {}",
+            available >> 20,
+            room.map_or_else(|| "unknown; finite launch budget remains".to_owned(), |bytes| format!("{} MiB", bytes >> 20)) // i18n: literal (diagnostic log)
+        );
+        return room;
+    }
+    memory_to_spare()
+}
+
+/// The Pocket gallery also receives memory warnings when there is no open CanvasSession to
+/// invoke trim_memory on. Only already-created, recreatable caches are released. Do not make
+/// or wait for a device which may be warming, nor release a canvas or any document state.
+#[cfg(target_os = "ios")]
+#[uniffi::export]
+pub fn trim_pocket_gallery_caches() {
+    crate::big_pictures::let_go();
+    let gpu = DEVICE.try_lock().ok().and_then(|kept| kept.as_ref().cloned());
+    if let Some(gpu) = gpu {
+        gpu.let_go_of_kept_buffers();
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// What this thread's tests have free, in place of the system's.

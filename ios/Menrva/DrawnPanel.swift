@@ -8,12 +8,20 @@ struct DrawnPanelView: View {
     let model: CanvasModel
     let panel: DrawnPanel
     let screen: CGSize
+    /// In Pocket, fit inside the bottom card's safe room (including title and padding).
+    var pocketRoom: CGSize? = nil
+    var pocketHit: CGFloat = 44
+
+    private var titleHeight: CGFloat { pocketRoom == nil ? 52 : max(52, pocketHit) }
     /// Where a touch on the picture last was, while one is down.
     @State private var touch: CGPoint?
 
     /// As big as it asked, kept to the screen.
     private var shown: CGSize {
-        CGSize(
+        if let pocketRoom {
+            return PocketPluginRoom.contentSize(asked: CGSize(width: CGFloat(panel.width), height: CGFloat(panel.height)), room: pocketRoom, headerHeight: titleHeight)
+        }
+        return CGSize(
             width: max(1, min(CGFloat(panel.width), screen.width - 24 - 20)),
             height: max(1, min(CGFloat(panel.height), screen.height - Pc.barShown - 24 - 52 - 10))
         )
@@ -22,23 +30,33 @@ struct DrawnPanelView: View {
     var body: some View {
         let images = PluginsModel.shared.drawnImages(for: panel)
         let ops = panel.ops
-        Popover(width: shown.width + 20, arrowX: 0, side: .none) {
+        Popover(width: pocketRoom?.width ?? shown.width + 20, arrowX: 0, side: .none) {
             HStack(spacing: 0) {
                 Text(verbatim: panel.title)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(verbatim: tr("Done"))
-                    .font(.system(size: 17))
-                    .foregroundStyle(Pc.accent)
-                    .lineLimit(1)
-                    .contentShape(Rectangle())
-                    .onTapGesture { model.closePluginPanel() }
+                if pocketRoom != nil {
+                    Button(action: { model.closePluginPanel() }) {
+                        Text(verbatim: tr("Done"))
+                            .font(.system(size: 17))
+                            .foregroundStyle(Pc.accent)
+                            .frame(minWidth: pocketHit, minHeight: pocketHit)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(verbatim: tr("Done"))
+                        .font(.system(size: 17))
+                        .foregroundStyle(Pc.accent)
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.closePluginPanel() }
+                }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .frame(height: 52)
+            .padding(.horizontal, pocketRoom != nil ? 12 : 24)
+            .padding(.top, pocketRoom != nil ? 0 : 12)
+            .frame(height: titleHeight)
             Canvas { context, _ in
                 DrawnPainter.paint(ops, in: context, images: images)
             }
@@ -64,7 +82,10 @@ struct DrawnPanelView: View {
         .onDisappear {
             // the touch went with the panel
             if let was = touch {
-                PluginsModel.shared.touchDrawn(.cancel, at: was)
+                // Avoid sending an old phone panel's cancellation to a new panel owner.
+                if pocketRoom == nil || (PluginsModel.shared.drawn?.plugin == panel.plugin && PluginsModel.shared.drawn?.id == panel.id) {
+                    PluginsModel.shared.touchDrawn(.cancel, at: was)
+                }
                 touch = nil
             }
         }

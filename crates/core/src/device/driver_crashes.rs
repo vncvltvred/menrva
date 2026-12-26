@@ -687,6 +687,24 @@ mod tests {
     }
 
     #[test]
+    fn installed_package_identity_does_not_change_driver_crash_classification() {
+        // Keep the historical reporter traces untouched. The new package paths are synthetic
+        // variants of the same stack shape, not claims of new hardware runs.
+        for package in ["hex.vncvltvred.menrva", "hex.vncvltvred.menrva.mini"] {
+            for (trace, expected) in [
+                (VULKAN_CRASH, Some(Crash::In(Driver::Vulkan))),
+                (GL_CRASH, Some(Crash::In(Driver::Gl))),
+                (APP_CRASH, None),
+                (MALI_VULKAN_CRASH, Some(Crash::In(Driver::Vulkan))),
+            ] {
+                let renamed = trace.replace("io.github.artcraftandroid.procraft", package);
+                assert!(files(&renamed).iter().any(|name| name.contains(package)), "{renamed}");
+                assert_eq!(crash_of(&frames(&renamed)), expected, "{package}");
+            }
+        }
+    }
+
+    #[test]
     fn a_crash_is_told_by_the_outermost_graphics_api_function_its_thread_was_in() {
         assert_eq!(crash_of(&frames(VULKAN_CRASH)), Some(Crash::In(Driver::Vulkan)));
         assert_eq!(crash_of(&frames(GL_CRASH)), Some(Crash::In(Driver::Gl)));

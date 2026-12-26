@@ -38,12 +38,25 @@ private struct CellSize {
     let pitch: CGFloat
     let width: CGFloat
     let thumb: CGFloat
+    let pocketUnit: CGFloat?
 
-    init(screenWidth: CGFloat, columns: Int) {
+    init(screenWidth: CGFloat, columns: Int, pocketUnit: CGFloat? = nil) {
         pitch = screenWidth / CGFloat(columns)
-        width = pitch - 40
-        thumb = pitch - 82
+        self.pocketUnit = pocketUnit
+        if let u = pocketUnit {
+            width = max(pitch - 18 * u, 1)
+            thumb = max(pitch - 24 * u, 2)
+        } else {
+            width = pitch - 40
+            thumb = pitch - 82
+        }
     }
+
+    var top: CGFloat { pocketUnit.map { 10 * $0 } ?? 39 }
+    var nameGap: CGFloat { pocketUnit.map { 5 * $0 } ?? 12 }
+    var nameFont: CGFloat { pocketUnit.map { 13 * $0 } ?? 12 }
+    var sizeFont: CGFloat { pocketUnit.map { 11 * $0 } ?? 10 }
+    var height: CGFloat { pocketUnit.map { thumb + top + 48 * $0 } ?? pitch }
 
     /// The square an artwork's picture is fitted in, in the middle of the box: as measured, 165
     /// across on a 248 pitch, as wide for a wide picture as for a square one.
@@ -58,7 +71,7 @@ private struct CellSize {
 
     /// Where a touch on the cell is on its name rather than its picture.
     var nameTop: CGFloat {
-        39 + thumb + 8
+        top + thumb + (pocketUnit.map { 3 * $0 } ?? 8)
     }
 }
 
@@ -172,6 +185,15 @@ struct GalleryView: View {
         model.pick(selected)
     }
 
+    private func fitCells(_ screen: CGSize) -> (Int, CellSize) {
+        if MenrvaEdition.isPocket {
+            let m = PocketGalleryMetrics(size: screen, scale: Interface.shared.scale)
+            return (m.columns, CellSize(screenWidth: screen.width, columns: m.columns, pocketUnit: m.unit))
+        }
+        let columns = galleryColumnCount(screen)
+        return (columns, CellSize(screenWidth: screen.width, columns: columns))
+    }
+
     /// Several shared as one PDF are named after the one stack picked alone, else the stack open.
     private func shareName(_ pick: GalleryPick) -> String {
         if pick.dirs.count == 1, case let .stack(_, name, _)? = model.entries.first(where: { $0.dir == pick.dirs.first }) {
@@ -201,8 +223,7 @@ struct GalleryView: View {
     /// A stack's artworks flying back into its cell, over the gallery growing back.
     @ViewBuilder private func flyingBack(_ screen: CGSize) -> some View {
         if let back = model.flyingBack {
-            let columns = galleryColumnCount(screen)
-            let cell = CellSize(screenWidth: screen.width, columns: columns)
+            let (_, cell) = fitCells(screen)
             GeometryReader { place in
                 let origin = Interface.shared.rect(place.frame(in: .global)).origin
                 ZStack(alignment: .topLeading) {
@@ -224,8 +245,15 @@ struct GalleryView: View {
 
     /// Nothing is open over the gallery, so a touch on a cell can be taken for a drag or a spread; nor
     /// is it zooming into an artwork or out of one.
+    private var pocketGalleryBlocked: Bool {
+        MenrvaEdition.isPocket && (newCanvasOpen || model.customOpen || sharing != nil || pdfFor != nil ||
+            renaming != nil || deleting != nil || deletingSelected != nil || deletingStack != nil ||
+            earlierCopy != nil || model.earlierCopyBusy || model.endedOpening != nil || previewing != nil ||
+            opening != nil || about || recovery != nil || model.importShown != nil || model.exportShown != nil || loadingArtwork)
+    }
+
     private func quiet() -> Bool {
-        guard GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil, deleting == nil,
+        guard !pocketGalleryBlocked, GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil, deleting == nil,
               deletingStack == nil, model.endedOpening == nil, pdfFor == nil, previewing == nil, opening == nil, !about
         else { return false }
         return true
@@ -289,7 +317,19 @@ struct GalleryView: View {
         // out of its place while two fingers spread it
         .opacity(opening?.artwork.dir == a.dir ? 0 : 1)
         .overlay(alignment: .top) {
-            if open {
+            if open, let u = cell.pocketUnit {
+                PocketGalleryCellActions(unit: u,
+                    onShare: { sharing = GalleryShare(artworks: [a], from: nil) },
+                    onDuplicate: { swiped = nil; model.duplicate(a) },
+                    onDelete: { swiped = nil; deleting = a },
+                    onEarlier: {
+                        swiped = nil
+                        model.checkEarlierCopy(a) { offer in earlierCopy = (a, offer) }
+                    },
+                    earlierBusy: model.earlierCopyBusy
+                )
+                .padding(.top, cell.top + max((cell.thumb - 91 * u) / 2, 0))
+            } else if open {
                 SwipeActions(
                     width: cell.pill,
                     onShare: { at in sharing = GalleryShare(artworks: [a], from: at) },
@@ -309,7 +349,7 @@ struct GalleryView: View {
             }
         }
         .overlay(alignment: .top) {
-            if open && !selecting {
+            if open && !selecting && cell.pocketUnit == nil {
                 Button {
                     swiped = nil
                     model.checkEarlierCopy(a) { offer in earlierCopy = (a, offer) }
@@ -330,20 +370,31 @@ struct GalleryView: View {
         .contentShape(Rectangle())
         .onTapGesture { location in tapped(a, at: location.y, cell: cell) }
         .simultaneousGesture(swipe(a.dir))
+        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: a.name,
+            id: "pocket.gallery.artwork", isSelected: selecting && chosen, activate: { tapped(a, at: 0, cell: cell) }))
     }
 
     private func stackCell(dir: String, name: String, artworks: [GalleryArtwork], cell: CellSize, columns: Int) -> some View {
         let open = swiped == dir
         return StackCell(
             name: name, artworks: artworks, cell: cell, version: model.version,
-            chosen: selecting ? selected.contains(dir) : nil, wash: drag.onto == dir
+            chosen: selecting ? selected.contains(dir) : nil, wash: drag.onto == dir,
+            pocketPlace: cell.pocketUnit == nil ? nil : { model.thumbAt[dir] = $0 },
+            pocketGone: { model.thumbAt[dir] = nil }
         )
         .modifier(CellPlace(model: model, dir: dir))
         .opacity(drag.dragging == dir ? draggedAlpha : 1)
         // swiped open, it fades back and its actions grow in over it, as an artwork's
         .opacity(open ? 1 - swipedFade : 1)
         .overlay(alignment: .top) {
-            if open {
+            if open, let u = cell.pocketUnit {
+                PocketGalleryCellActions(unit: u,
+                    onShare: { sharing = GalleryShare(artworks: artworks, from: nil, group: name) },
+                    onDuplicate: { swiped = nil; model.duplicate(dirs: [dir]) },
+                    onDelete: { swiped = nil; deletingStack = model.pick([dir]) }
+                )
+                .padding(.top, cell.top + max((cell.thumb - 91 * u) / 2, 0))
+            } else if open {
                 // a stack's act on every artwork in it
                 SwipeActions(
                     width: cell.pill,
@@ -377,11 +428,16 @@ struct GalleryView: View {
             }
         }
         .simultaneousGesture(swipe(dir))
+        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: name,
+            id: "pocket.gallery.stack", isSelected: selecting && selected.contains(dir), activate: {
+                if swiped != nil { swiped = nil }
+                else if selecting { toggle(dir) }
+                else { model.showStack(dir, name: name) }
+            }))
     }
 
     private func grid(_ screen: CGSize) -> some View {
-        let columns = galleryColumnCount(screen)
-        let cell = CellSize(screenWidth: screen.width, columns: columns)
+        let (columns, cell) = fitCells(screen)
         return ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.pitch), spacing: 0), count: columns), spacing: 0) {
                 ForEach(model.entries, id: \.dir) { entry in
@@ -442,7 +498,9 @@ struct GalleryView: View {
     private func canAct(_ action: GalleryAction, _ pick: GalleryPick?) -> Bool {
         switch action {
         case .stack: pick?.canStack == true
-        case .preview, .share, .duplicate, .delete: pick?.dirs.isEmpty == false
+        case .preview, .share:
+            MenrvaEdition.isPocket ? pick?.artworks.isEmpty == false : pick?.dirs.isEmpty == false
+        case .duplicate, .delete: pick?.dirs.isEmpty == false
         default: true
         }
     }
@@ -460,7 +518,7 @@ struct GalleryView: View {
             photoAsked = true
         case .stack:
             model.stackPicked(picked().dirs)
-            endSelecting()
+            if MenrvaEdition.isPocket { selected = [] } else { endSelecting() }
         case .preview:
             showPicked()
         case .share:
@@ -468,7 +526,7 @@ struct GalleryView: View {
             sharing = GalleryShare(artworks: pick.artworks, from: nil, group: shareName(pick))
         case .duplicate:
             model.duplicate(dirs: picked().dirs)
-            endSelecting()
+            if MenrvaEdition.isPocket { selected = [] } else { endSelecting() }
         case .delete:
             deletingSelected = picked()
         case .more:
@@ -539,10 +597,14 @@ struct GalleryView: View {
             ArtworkPreview(list: list, version: model.version, start: previewFrom) { previewing = nil }
         }
         if about {
-            AboutApp(onRecover: startRecovery) {
-                withAnimation(Motion.easeInOut(0.15)) { about = false }
+            if MenrvaEdition.isPocket {
+                PocketGalleryAbout(onRecover: startRecovery) { about = false }
+            } else {
+                AboutApp(onRecover: startRecovery) {
+                    withAnimation(Motion.easeInOut(0.15)) { about = false }
+                }
+                .transition(.opacity)
             }
-            .transition(.opacity)
         }
     }
 
@@ -582,28 +644,38 @@ struct GalleryView: View {
             // under Select's Share, or under More when Share is in its list
             let centre = buttonCentre(.share, in: fit) ?? buttonCentre(.more, in: fit) ?? screen.width / 2
             ImageFormats(share: share, screen: screen, centre: centre) { format in
-                sharing = nil
-                swiped = nil
-                if let animated = GalleryModel.animatedFormats.first(where: { $0.title == format }) {
-                    // the first artwork opens into its animated export
-                    if let first = share.artworks.first {
-                        model.open(first, animated: animated)
-                    }
-                } else if format == "PDF" {
-                    pdfFor = share
-                } else {
-                    model.share(share.artworks, format: format, from: share.from)
-                }
-                if selecting {
-                    endSelecting()
-                }
+                shareFormat(share, format)
             }
+        }
+    }
+
+    private func shareFormat(_ share: GalleryShare, _ format: String) {
+        sharing = nil
+        swiped = nil
+        if let animated = GalleryModel.animatedFormats.first(where: { $0.title == format }) {
+            if let first = share.artworks.first {
+                model.open(first, animated: animated)
+            }
+        } else if format == "PDF" {
+            pdfFor = share
+        } else {
+            model.share(share.artworks, format: format, from: share.from)
+        }
+        if selecting { endSelecting() }
+    }
+
+    @ViewBuilder private func galleryAlert(content: AlertContent?, onCancel: @escaping () -> Void,
+        onAction: @escaping () -> Void, onExtra: @escaping () -> Void = {}, onFirst: (() -> Void)? = nil) -> some View {
+        if MenrvaEdition.isPocket {
+            PocketGalleryAlert(content: content, onCancel: onCancel, onAction: onAction, onExtra: onExtra, onFirst: onFirst)
+        } else {
+            AlertView(content: content, onCancel: onCancel, onAction: onAction, onExtra: onExtra, onFirst: onFirst)
         }
     }
 
     /// Everything that asks something over the gallery.
     @ViewBuilder private var alerts: some View {
-        AlertView(
+        galleryAlert(
             content: earlierCopy.map { p in
                 let date = Date(timeIntervalSince1970: Double(p.offer.keptMs) / 1000).formatted(date: .abbreviated, time: .shortened)
                 return AlertContent(
@@ -618,7 +690,7 @@ struct GalleryView: View {
                 earlierCopy = nil
             }
         )
-        AlertView(
+        galleryAlert(
             content: deleting.map {
                 AlertContent(title: tr("Delete “{0}”?", $0.name), message: tr("This can't be undone."), action: tr("Delete"), icon: PcIcons.trash)
             },
@@ -631,7 +703,7 @@ struct GalleryView: View {
             }
         )
         // what Select picked (a stack with its artworks), or a stack swiped to: the core's words
-        AlertView(
+        galleryAlert(
             content: deletingSelected.map {
                 AlertContent(title: $0.deleteTitle, message: $0.deleteMessage, action: tr("Delete"), icon: PcIcons.trash)
             },
@@ -644,7 +716,7 @@ struct GalleryView: View {
                 endSelecting()
             }
         )
-        AlertView(
+        galleryAlert(
             content: deletingStack.map {
                 AlertContent(title: $0.deleteTitle, message: $0.deleteMessage, action: tr("Delete"), icon: PcIcons.trash)
             },
@@ -659,7 +731,7 @@ struct GalleryView: View {
         // an artwork whose opening closed the app last time: opened again only when asked to (it can
         // be shared, duplicated or deleted from the gallery meanwhile); how that run ended isn't
         // known here, so the log is asked for, with Share Log beside
-        AlertView(
+        galleryAlert(
             content: model.endedOpening != nil ? AlertContent(
                 title: openingEndedAppTitle(),
                 message: openingEndedAppSaid(lowMemory: false),
@@ -669,7 +741,7 @@ struct GalleryView: View {
             onAction: model.openAnyway,
             onExtra: shareLog
         )
-        AlertView(
+        galleryAlert(
             content: pdfFor != nil ? AlertContent(
                 title: tr("PDF quality"), action: tr("Best"), icon: PcIcons.page, destructive: false,
                 cancel: tr("Good"), extra: tr("Better")
@@ -702,7 +774,7 @@ struct GalleryView: View {
 
     var body: some View {
         // from the screen's top to its bottom: the grid runs under where the home indicator was
-        cards(catchers(GeometryReader { place in screenContent(place) }.ignoresSafeArea(.container, edges: .vertical)))
+        galleryBody
             .onAppear {
                 model.onOpen = onOpen
                 model.reload()
@@ -731,10 +803,24 @@ struct GalleryView: View {
             .onChange(of: photo) { _, item in
                 guard let item else { return }
                 photo = nil
+                let destination = model.openStack?.dir
                 Task { @MainActor in
-                    model.newFromPicture(try? await item.loadTransferable(type: Data.self))
+                    let data = try? await item.loadTransferable(type: Data.self)
+                    if MenrvaEdition.isPocket {
+                        model.newFromPicture(data, at: destination)
+                    } else {
+                        model.newFromPicture(data)
+                    }
                 }
             }
+    }
+
+    @ViewBuilder private var galleryBody: some View {
+        if MenrvaEdition.isPocket {
+            cards(catchers(GeometryReader { place in pocketScreenContent(place) }))
+        } else {
+            cards(catchers(GeometryReader { place in screenContent(place) }.ignoresSafeArea(.container, edges: .vertical)))
+        }
     }
 
     /// What reads the gallery's touches on the window, and the gallery growing back from a stack.
@@ -743,8 +829,8 @@ struct GalleryView: View {
             .background(Pc.galleryBackground.ignoresSafeArea())
             // as measured: no status bar and no home indicator over the gallery (its title sits 11
             // from the screen's top), Preview's close button where the battery would be
-            .statusBarHidden()
-            .persistentSystemOverlays(.hidden)
+            .statusBarHidden(!MenrvaEdition.isPocket)
+            .persistentSystemOverlays(MenrvaEdition.isPocket ? .automatic : .hidden)
             .background {
                 PinchCatcher(
                     onBegin: startOpening(at:),
@@ -753,7 +839,7 @@ struct GalleryView: View {
                 )
             }
             .background { GalleryDragCatcher(model: model, shown: drag, canStart: quiet) }
-            .background { PressCatcher(model: model, presses: presses) { quiet() || selecting } }
+            .background { PressCatcher(model: model, presses: presses) { quiet() || (selecting && !pocketGalleryBlocked) } }
             .onChange(of: model.leftStack) {
                 regrown = 0
                 flown = 0
@@ -795,14 +881,134 @@ struct GalleryView: View {
             }
             .overlay { alerts }
             .overlay {
+                if MenrvaEdition.isPocket {
+                    PocketGalleryProgress(shown: model.exportShown, title: tr("Exporting"), onCancel: model.cancelExport)
+                } else {
                 ProgressCard(shown: model.exportShown, title: tr("Exporting"), glyph: PcIcons.tabShare, onCancel: model.cancelExport)
+                }
             }
             .overlay {
+                if MenrvaEdition.isPocket {
+                    PocketGalleryProgress(shown: model.importShown, title: tr("Importing"), onCancel: model.cancelImport)
+                } else {
                 ProgressCard(shown: model.importShown, title: tr("Importing"), glyph: PcIcons.tabImport, onCancel: model.cancelImport)
+                }
             }
             .overlay {
+                if MenrvaEdition.isPocket {
+                    PocketGalleryProgress(shown: recovery, title: tr("Gallery Recovery"), onCancel: nil)
+                } else {
                 ProgressCard(shown: recovery, title: tr("Gallery Recovery"), glyph: PcIcons.tabImport, onCancel: nil)
+                }
             }
+    }
+
+    private func pocketCanAct(_ command: PocketGalleryCommand, pick: GalleryPick?) -> Bool {
+        guard !loadingArtwork, model.importShown == nil, model.exportShown == nil else { return false }
+        switch command {
+        case .stack: return model.openStack == nil && canAct(.stack, pick)
+        case .preview: return canAct(.preview, pick)
+        case .share: return canAct(.share, pick)
+        case .duplicate: return canAct(.duplicate, pick)
+        case .delete: return canAct(.delete, pick)
+        default: return true
+        }
+    }
+
+    private func pocketAction(_ command: PocketGalleryCommand) {
+        guard pocketCanAct(command, pick: selecting ? picked() : nil) else { return }
+        switch command {
+        case .select: act(.select)
+        case .files: act(.`import`)
+        case .photo: act(.photo)
+        case .stack: act(.stack)
+        case .preview: act(.preview)
+        case .share: act(.share)
+        case .duplicate: act(.duplicate)
+        case .delete: act(.delete)
+        case .new: newCanvasOpen = true
+        case .done: endSelecting()
+        }
+    }
+
+    private func pocketScreenContent(_ place: GeometryProxy) -> some View {
+        let screen = Interface.shared.screen(place.size)
+        let m = PocketGalleryMetrics(size: screen.size, scale: Interface.shared.scale)
+        let pick = selecting ? picked() : nil
+        let realWindow = Interface.shared.window
+        let pixels = CGSize(
+            width: (realWindow.width > 0 ? realWindow.width : place.size.width) * displayScale,
+            height: (realWindow.height > 0 ? realWindow.height : place.size.height) * displayScale
+        )
+        return ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                PocketGalleryHeader(metrics: m, stack: model.openStack?.name, backLit: drag.backLit,
+                    onBackPlaced: { model.backAt = $0 },
+                    onBack: {
+                        if selecting { endSelecting() } else { model.showStack(nil) }
+                    },
+                    onAbout: { about = true }
+                )
+                if model.entries.isEmpty {
+                    Text(verbatim: tr("Tap + to start a new canvas"))
+                        .font(.system(size: 15 * m.unit))
+                        .foregroundStyle(Pc.galleryText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            GeometryReader { place in
+                                Color.clear.onChange(of: place.frame(in: .global), initial: true) { _, frame in
+                                    model.gridAt = Interface.shared.rect(frame)
+                                }
+                            }
+                        }
+                } else {
+                    grid(screen.size)
+                }
+                PocketGalleryToolbar(metrics: m, selecting: selecting, inStack: model.openStack != nil,
+                    canAct: { pocketCanAct($0, pick: pick) }, action: pocketAction)
+            }
+            .onChange(of: model.entries.map(\.dir)) { before, dirs in
+                selected.formIntersection(dirs)
+                if selecting, !before.isEmpty, dirs.isEmpty, model.openStack == nil { endSelecting() }
+                if let swiped, !dirs.contains(swiped) { self.swiped = nil }
+            }
+            // These sheets are inside the actual safe-area-sized gallery, not the iPad popovers.
+            if newCanvasOpen {
+                PocketNewCanvasSheet(model: model, metrics: m, pixelSize: pixels, onClose: { newCanvasOpen = false })
+            }
+            if let share = sharing {
+                PocketGalleryFormats(share: share, metrics: m, onClose: { sharing = nil }, onPick: { shareFormat(share, $0) })
+            }
+            if let what = renaming {
+                PocketGalleryRename(name: what.name, unit: m.unit, onDone: { name in
+                    if name != what.name {
+                        if what.stack { model.renameStack(what.id, name: name) }
+                        else { model.rename(what.shown, name) }
+                    }
+                    renaming = nil
+                }, onCancel: { renaming = nil })
+                .id(what.id)
+            }
+            if let text = model.message {
+                Text(verbatim: text).foregroundStyle(Pc.text)
+                    .font(.system(size: 16 * m.unit))
+                    .padding(12 * m.unit)
+                    .background(RoundedRectangle(cornerRadius: 10 * m.unit).fill(Pc.panel))
+                    .padding(12 * m.unit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .allowsHitTesting(false)
+                    .task(id: text) {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { model.message = nil }
+                    }
+            }
+            if model.customOpen {
+                CustomCanvas(model: model) { newCanvasOpen = false }
+                    .transition(.move(edge: .bottom))
+            }
+        }
+        .animation(Motion.studioIn, value: model.customOpen)
+        .sized(screen)
     }
 
     private func screenContent(_ place: GeometryProxy) -> some View {
@@ -1187,9 +1393,11 @@ private struct Thumbnail: View {
     var chosen: Bool?
     /// Blue, as what a dragged artwork would be stacked with.
     var wash = false
-    @State private var picture: UIImage?
+    @State private var thumbnail = GalleryThumbnailState<UIImage>()
 
     var body: some View {
+        let key = GalleryThumbnailKey(artworkDir: artwork.dir, modifiedMs: artwork.modifiedMs, savedVersion: version)
+        let picture = thumbnail.displayed(for: key)
         let ratio = artwork.shownRatio
         let side = cell.side
         let size = ratio <= 1 ? CGSize(width: side * ratio, height: side) : CGSize(width: side, height: side / ratio)
@@ -1229,9 +1437,11 @@ private struct Thumbnail: View {
                 .blur(radius: 2)
                 .offset(y: thumbShadowDrop)
         )
-        .task(id: "\(artwork.modifiedMs)-\(version)") {
-            let path = (artwork.dir as NSString).appendingPathComponent("thumbnail.png")
-            picture = await Task.detached(priority: .userInitiated) { UIImage(contentsOfFile: path) }.value
+        .task(id: key) {
+            guard !Task.isCancelled else { return }
+            let request = thumbnail.begin(key)
+            let picture = await readGalleryThumbnail(key)
+            thumbnail.finish(request, picture: picture, cancelled: Task.isCancelled)
         }
     }
 }
@@ -1262,19 +1472,19 @@ private struct ArtworkCell: View {
                 }
                 .frame(width: cell.width, height: cell.thumb)
                 .scaleEffect(lift)
-                .padding(.top, 39)
+                .padding(.top, cell.top)
             // as measured: bold 12 (13 semibold reads wider and lighter than the iPad's)
             Text(verbatim: artwork.name)
-                .font(.system(size: 12, weight: .bold))
+                .font(.system(size: cell.nameFont, weight: .bold))
                 .foregroundStyle(chosen == true ? Color.white : Pc.galleryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.top, 12)
+                .padding(.top, cell.nameGap)
             Text(verbatim: tr("{0} × {1}px", artwork.width, artwork.height))
-                .font(.system(size: 10))
+                .font(.system(size: cell.sizeFont))
                 .foregroundStyle(Pc.gallerySize)
         }
-        .frame(width: cell.pitch, height: cell.pitch, alignment: .top)
+        .frame(width: cell.pitch, height: cell.height, alignment: .top)
     }
 }
 
@@ -1287,11 +1497,28 @@ private struct StackCell: View {
     let version: Int
     let chosen: Bool?
     let wash: Bool
+    var pocketPlace: ((CGRect) -> Void)?
+    var pocketGone: (() -> Void)?
+
+    @ViewBuilder private func measuredBox<Content: View>(_ content: Content) -> some View {
+        if let pocketPlace {
+            content.background {
+                GeometryReader { place in
+                    Color.clear.onChange(of: place.frame(in: .global), initial: true) { _, frame in
+                        pocketPlace(Interface.shared.rect(frame))
+                    }
+                }
+            }
+            .onDisappear { pocketGone?() }
+        } else {
+            content
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             if let top = artworks.first {
-                ZStack {
+                measuredBox(ZStack {
                     // the top artwork drawn again on two cards under it, a little turned (none for one)
                     if artworks.count > 1 {
                         ForEach([5.0, -4.0], id: \.self) { turn in
@@ -1301,20 +1528,25 @@ private struct StackCell: View {
                     }
                     Thumbnail(artwork: top, cell: cell, version: version, chosen: chosen, wash: wash)
                 }
-                .frame(width: cell.width, height: cell.thumb)
-                .padding(.top, 39)
+                .frame(width: cell.width, height: cell.thumb))
+                .padding(.top, cell.top)
+            } else if let u = cell.pocketUnit {
+                measuredBox(RoundedRectangle(cornerRadius: 8 * u).strokeBorder(Pc.gallerySize, style: StrokeStyle(lineWidth: 1 * u, dash: [5 * u]))
+                    .overlay { Image(systemName: "folder").font(.system(size: 28 * u)).foregroundStyle(Pc.gallerySize) }
+                    .frame(width: cell.width, height: cell.thumb))
+                    .padding(.top, cell.top)
             }
             Text(verbatim: name)
-                .font(.system(size: 12, weight: .bold))
+                .font(.system(size: cell.nameFont, weight: .bold))
                 .foregroundStyle(chosen == true ? Color.white : Pc.galleryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.top, 12)
+                .padding(.top, cell.nameGap)
             Text(verbatim: tr("{0} artworks", artworks.count))
-                .font(.system(size: 10))
+                .font(.system(size: cell.sizeFont))
                 .foregroundStyle(Pc.gallerySize)
         }
-        .frame(width: cell.pitch, height: cell.pitch, alignment: .top)
+        .frame(width: cell.pitch, height: cell.height, alignment: .top)
     }
 }
 
@@ -1335,7 +1567,10 @@ enum Gallery {
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
     }
 
-    static let store: ArtworkStore = ArtworkStore.open(root: support.appendingPathComponent("gallery").path)
+    static let store: ArtworkStore = {
+        let root = support.appendingPathComponent("gallery").path
+        return MenrvaEdition.isPocket ? ArtworkStore.openKeepingEmptyStacks(root: root) : ArtworkStore.open(root: root)
+    }()
 
     /// Where the artworks being opened are noted until each shows, outside the gallery: one whose
     /// opening ended the app is asked about when next picked.

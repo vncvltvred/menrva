@@ -168,10 +168,14 @@ final class GalleryModel {
 
     func reload() {
         entries = Gallery.store.list(folder: folder)
-        // an emptied stack closes by itself
-        if openStack != nil, entries.isEmpty {
-            openStack = nil
-            entries = Gallery.store.list(folder: nil)
+        // On iPad an emptied stack closes; Pocket keeps it, unless the stack itself is gone.
+        if let opened = openStack, entries.isEmpty {
+            var directory = ObjCBool(false)
+            if !MenrvaEdition.isPocket ||
+                !FileManager.default.fileExists(atPath: opened.dir, isDirectory: &directory) || !directory.boolValue {
+                openStack = nil
+                entries = Gallery.store.list(folder: nil)
+            }
         }
         // the home screen's widget shows the artwork worked on last
         RecentArtwork.refresh()
@@ -222,6 +226,13 @@ final class GalleryModel {
             flyingBack = (cells, to)
             leftStack += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.flyingBack = nil }
+        }
+        if MenrvaEdition.isPocket {
+            // Old route's hit boxes are not the newly opened stack's geometry.
+            thumbAt.removeAll()
+            cellAt.removeAll()
+            gridAt = .zero
+            backAt = .zero
         }
         openStack = dir.map { ($0, name) }
         reload()
@@ -592,11 +603,16 @@ final class GalleryModel {
 
     /// A picture from Photos as a new canvas.
     func newFromPicture(_ data: Data?) {
+        newFromPicture(data, at: folder)
+    }
+
+    /// Pocket captures the destination before Photos' asynchronous transfer finishes.
+    func newFromPicture(_ data: Data?, at destination: String?) {
         guard let data else {
             message = tr("This picture can't be opened.")
             return
         }
-        let dir = Gallery.store.newFolder(folder: folder)
+        let dir = Gallery.store.newFolder(folder: destination)
         work.async { [weak self] in
             let session = onBigStack { Self.session(of: data, title: tr("Untitled Artwork")) }
             DispatchQueue.main.async {
@@ -619,6 +635,9 @@ final class GalleryModel {
     func importFiles(_ urls: [URL], picked: Bool = false) {
         guard !urls.isEmpty else { return }
         guard importShown == nil, exportShown == nil else {
+            // The system owns no in-place files here when picked is true: release only
+            // its app temporary copies, after any previous work on the serial queue.
+            if MenrvaEdition.isPocket, picked { work.async { urls.forEach { $0.dropPickedCopy() } } }
             ImportProblem.tell(tr("Another import or an export is still under way. Try again once it has finished."))
             return
         }
@@ -1120,12 +1139,28 @@ final class GalleryModel {
         }
     }
 
+    /// A separate temporary folder for each request, retaining the real file's name and extension.
+    /// A drag may offer both modern and legacy type identifiers; one consumer's file must not be
+    /// overwritten by a second materialization while the first consumer still reads it.
+    static func dragDestination(named name: String, in exports: URL) throws -> URL {
+        let folder = exports.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder.appendingPathComponent(name)
+    }
+
     /// The artwork as a file for a drag out of the gallery, made when the other app asks for it.
     func fileForDrag(_ a: GalleryArtwork, format: String, done: @escaping (URL?) -> Void) {
         let name = exportFileName(name: a.name, package: false) + Self.fileExtension(format)
-        let url = Sharing.exportsDir.appendingPathComponent(name)
         work.async {
-            done(onBigStack { Self.write(a, format: format, to: url, quality: PdfQuality.best) } ? url : nil)
+            guard let url = try? Self.dragDestination(named: name, in: Sharing.exportsDir) else {
+                done(nil)
+                return
+            }
+            let written = onBigStack { Self.write(a, format: format, to: url, quality: PdfQuality.best) }
+            if !written {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            }
+            done(written ? url : nil)
         }
     }
 

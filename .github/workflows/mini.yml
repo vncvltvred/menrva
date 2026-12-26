@@ -1,0 +1,76 @@
+# Native iPhone-only qualification. This never signs or publishes an IPA.
+name: Mini iPhone
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "Cargo.*"
+      - "crates/**"
+      - "android/bindgen/**"
+      - "android/app/src/main/assets/**"
+      - "android/app/src/main/res/drawable-nodpi/**"
+      - "assets/app-icon/**"
+      - ".github/workflows/mini.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: menrva-mini-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.99.0"
+
+jobs:
+  simulator:
+    name: Menrva Mini hosted and UI tests (iPhone)
+    # Match the existing project's public-repository-only Mac runner policy.
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: menrva-mini-simulator
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run native Mini qualification
+        env:
+          MINI_TEST_OUTPUT: ${{ runner.temp }}/menrva-mini
+        run: bash ios/test-mini.sh
+
+      - name: Report actual native qualification
+        if: always()
+        run: |
+          receipt="${{ runner.temp }}/menrva-mini/qualification.txt"
+          if [ -s "$receipt" ]; then
+            cat "$receipt" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "No Mini native qualification receipt (the test job did not complete successfully)." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: menrva-mini-native-tests
+          path: |
+            ${{ runner.temp }}/menrva-mini/*.log
+            ${{ runner.temp }}/menrva-mini/*.json
+            ${{ runner.temp }}/menrva-mini/qualification.txt
+            ${{ runner.temp }}/menrva-mini/MenrvaMini.xcresult
+          if-no-files-found: warn

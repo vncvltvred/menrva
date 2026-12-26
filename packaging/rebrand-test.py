@@ -22,28 +22,32 @@ def main():
     inventory=runpy.run_path(str(P/'release-inventory.py'))
     appimage=runpy.run_path(str(P/'linux/appimage-update.py'))
     apk=runpy.run_path(str(P/'android-release-verify.py'))
-    version,pocket='1.2.3','0.2.4-beta'
+    version,mini='1.2.3','0.2.4-beta'
     producers=inventory['REQUIRED']|{inventory['ALWAYS_OPTIONAL']}|set(inventory['GATED'].values())
-    expected=inventory['inventory'](version,pocket,producers,{'x86_64','aarch64'})
+    expected=inventory['inventory'](version,mini,producers,{'x86_64','aarch64'})
     all_assets=set().union(*expected.values())
-    assert len(all_assets)==20 and all(name.startswith('menrva-') for name in all_assets)
-    assert expected['release-apk']=={f'menrva-{edition}-android-{name}.apk' for edition in (version,'pocket-'+pocket) for _,name,_ in apk['ABIS']}
-    assert apk['FULL_ID']=='io.github.artcraftandroid.procraft'
-    assert apk['POCKET_ID']=='io.github.artcraftandroid.procraftpocket'
+    assert len(all_assets)==21 and all(name.startswith('menrva-') for name in all_assets)
+    assert expected['release-apk']=={f'menrva-{edition}-android-{name}.apk' for edition in (version,'mini-'+mini) for _,name,_ in apk['ABIS']}
+    assert apk['FULL_ID']=='hex.vncvltvred.menrva'
+    assert apk['MINI_ID']=='hex.vncvltvred.menrva.mini'
     for arch in ('x86_64','aarch64'):
         name=appimage['artifact'](version,arch)
         assert {name,name+'.zsync'}<=expected['release-desktop-linux-'+arch]
     wf=read('.github/workflows/release.yml')
     for old in ('dist/procraft-', '$DIST/procraft-', '/dist/procraft-', 'file="procraft-'):
         assert old not in wf,old
-    for label in ('menrva-$VERSION-android-', 'menrva-pocket-$pocket-android-', 'menrva-$VERSION-ipados-unsigned.ipa','menrva-$VERSION-macos-universal.dmg'):
+    for label in ('menrva-$VERSION-android-', 'menrva-mini-$mini-android-', 'menrva-$VERSION-ipados-unsigned.ipa','menrva-$VERSION-macos-universal.dmg'):
         assert label in wf,label
     assert 'secrets.PROCRAFT_KEYSTORE_BASE64' in wf and 'secrets.IOS_PROVISIONING_PROFILE' in wf
     assert 'secrets.APPLE_CERTIFICATE_P12' in wf and 'PROCRAFT_APP_VERSION:' in wf
-    assert 'menrva-$VERSION-ipados-unsigned.ipa' in read('ios/build-ipa.sh')
-    assert 'menrva-$VERSION-ipados-unsigned.ipa' in read('ios/sign-ipa.sh')
-    assert 'menrva-$VERSION-ipados.ipa' in read('ios/sign-ipa.sh')
-    assert 'Menrva.xcodeproj' in read('ios/build-ipa.sh') and 'Menrva.app' in read('ios/build-ipa.sh')
+    assert 'secrets.IOS_MINI_PROVISIONING_PROFILE' in wf and 'secrets.IOS_PROVISIONING_PROFILE' in wf
+    assert 'assembleMiniRelease' in wf and 'app-mini-release.apk' in wf
+    assert 'menrva-$VERSION-ipados' in read('ios/release-edition.sh')
+    assert 'menrva-mini-$VERSION-iphoneos' in read('ios/release-edition.sh')
+    assert '$ASSET-unsigned.ipa' in read('ios/build-ipa.sh') and '$ASSET-unsigned.ipa' in read('ios/sign-ipa.sh')
+    assert '$ASSET.ipa' in read('ios/sign-ipa.sh')
+    assert 'Menrva.xcodeproj' in read('ios/build-ipa.sh') and '$PRODUCT.app' in read('ios/build-ipa.sh')
+    assert expected['release-iphone-mini']=={f'menrva-mini-{mini}-iphoneos-unsigned.ipa'}
     assert 'menrva-$VERSION-linux-$ARCH' in read('packaging/linux/package.sh')
     assert 'menrva-$VERSION-macos-universal.dmg' in read('packaging/macos/package.sh')
     assert 'menrva-$Version-windows-$Arch.msi' in read('packaging/windows/package.ps1')
@@ -58,10 +62,12 @@ def main():
     assert '\nname: procraft\n' in read('packaging/linux/nfpm.yaml')
     plist=plistlib.loads((P/'macos/Info.plist').read_bytes())
     assert plist['CFBundleDisplayName']==plist['CFBundleName']=='Menrva'
-    assert plist['CFBundleIdentifier']=='io.github.artcraftandroid.procraft' and plist['CFBundleExecutable']=='menrva'
+    assert plist['CFBundleIdentifier']=='hex.vncvltvred.menrva' and plist['CFBundleExecutable']=='menrva'
     uti=plist['UTExportedTypeDeclarations'][0]
-    assert uti['UTTypeIdentifier']=='io.github.artcraftandroid.procraft.artwork'
+    assert uti['UTTypeIdentifier']=='hex.vncvltvred.menrva.artwork'
     assert uti['UTTypeTagSpecification']['public.filename-extension']==['procraft']
+    assert plist['UTImportedTypeDeclarations'][0]['UTTypeIdentifier']=='io.github.artcraftandroid.procraft.artwork'
+    assert 'io.github.artcraftandroid.procraft.artwork' in plist['CFBundleDocumentTypes'][0]['LSItemContentTypes']
     wix=ET.parse(P/'windows/procraft.wxs').getroot(); w={'w':'http://wixtoolset.org/schemas/v4/wxs'}
     package=wix.find('w:Package',w); assert package.get('Name')=='Menrva'
     assert package.get('UpgradeCode')=='EC507040-DA02-41B4-AB27-7FE1AA22F2E5'
@@ -125,6 +131,6 @@ def main():
         result=subprocess.run(['bash',str(script),'v1.2.3','../bad/repo'],env=env,capture_output=True,text=True)
         assert result.returncode!=0 and receipt.read_bytes()==b'unchanged receipt'
 
-    print('Menrva packaging identity: 20 assets, preserved format/install/signing owners, 9 isolated Nix checksum/repository cases passed.')
+    print('Menrva packaging identity: 21 assets, preserved format/install/signing owners, 9 isolated Nix checksum/repository cases passed.')
 
 if __name__=='__main__':main()

@@ -6,7 +6,7 @@ the app and the repository use. Needs Pillow. Run from anywhere:
 Writes:
 - assets/app-icon/menrva-1024.png, menrva-512.png, menrva-256.png: the icon on its rounded
   tile (the desktop app's window and Linux menus use the 256 and 512 ones).
-- assets/app-icon/menrva-pocket-1024.png, menrva-pocket-512.png, menrva-pocket-256.png: Menrva
+- assets/app-icon/menrva-mini-1024.png, menrva-mini-512.png, menrva-mini-256.png: Menrva
   Pocket's icon, the same brush in a black outline on a dark cream tile (the README shows it small, under Menrva's links).
 - assets/app-icon/menrva.ico: the tile at every size Windows shows (the desktop app's .exe and
   its installer).
@@ -28,7 +28,7 @@ RES = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'res')
 
 S = 2048  # the 512-unit tile, drawn at 4x
 INK = (11, 11, 12)
-CREAM = (202, 182, 138)  # Menrva Pocket's tile, a dark cream
+CREAM = (202, 182, 138)  # Menrva Mini's tile, a dark cream
 PAPER = (239, 233, 220)
 METAL = (196, 198, 206)
 METAL_LINE = (120, 122, 130)
@@ -140,10 +140,10 @@ def outlined(turned, width):
 
 
 def pocket(turned):
-    """Menrva Pocket's icon: the same brush in a black outline on a dark cream tile."""
+    """Menrva Mini's icon: the same brush in a black outline on a dark cream tile."""
     tile = on_tile(outlined(turned, 15), CREAM)
     for size in (1024, 512, 256):
-        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'menrva-pocket-{size}.png'), size)
+        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'menrva-mini-{size}.png'), size)
 
 
 def main():

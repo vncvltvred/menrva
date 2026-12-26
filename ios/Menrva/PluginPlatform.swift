@@ -48,16 +48,28 @@ final class IosPluginPlatform: PluginPlatform, @unchecked Sendable {
     }
 
     func pickFile(plugin: String, request: UInt64, pick: PluginPick) -> Bool {
-        false
+        guard MenrvaEdition.isPocket, PocketPluginTransfer.canPick(pick) else { return false }
+        DispatchQueue.main.async {
+            PocketPluginFileActions.shared.pick(plugin: plugin, request: request, pick: pick)
+        }
+        return true
     }
 
     func saveFile(plugin: String, request: UInt64, path: String, name: String) -> Bool {
-        false
+        guard MenrvaEdition.isPocket else { return false }
+        DispatchQueue.main.async {
+            PocketPluginFileActions.shared.save(plugin: plugin, request: request, path: path, name: name)
+        }
+        return true
     }
 
     func pickFolder(plugin: String, request: UInt64) -> Bool {
         DispatchQueue.main.async {
-            PluginsModel.shared.askFolder(plugin: plugin, request: request)
+            if MenrvaEdition.isPocket {
+                PocketPluginFileActions.shared.folder(plugin: plugin, request: request)
+            } else {
+                PluginsModel.shared.askFolder(plugin: plugin, request: request)
+            }
         }
         return true
     }

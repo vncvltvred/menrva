@@ -993,7 +993,26 @@ if [ "$TARGET" != widget ]; then
   done
 fi
 
-if [ "$TARGET" != app ]; then
+# Give the legacy type the same localized label as its byte-compatible modern type.
+if [ "$TARGET" != widget ]; then
+  for file in "$OUT"/App/*.lproj/InfoPlist.strings; do
+    legacy=$(sed -n -e 's/^"Menrva artwork"/"Menrva artwork (legacy type)"/p' -e 's/^"Menrva plugin"/"Menrva plugin (legacy type)"/p' "$file")
+    if [ -n "$legacy" ]; then
+      printf '%s\n' "$legacy" >>"$file"
+    fi
+  done
+fi
+
+# Mini shares the app's strings, but system-localized display names must not overwrite
+# the independent phone product's name. Generate into its own resource directory.
+if [ "$TARGET" = mini ]; then
+  for file in "$OUT"/App/*.lproj/InfoPlist.strings; do
+    sed 's/^"CFBundleDisplayName" = "Menrva";$/"CFBundleDisplayName" = "Menrva Mini";/' "$file" >"$file.new"
+    mv "$file.new" "$file"
+  done
+fi
+
+if [ "$TARGET" != app ] && [ "$TARGET" != mini ]; then
   mkdir -p "$OUT/Widget/ar.lproj"
   cat >"$OUT/Widget/ar.lproj/InfoPlist.strings" <<'STRINGS'
 "CFBundleDisplayName" = "آخر عمل فني";

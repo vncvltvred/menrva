@@ -1,5 +1,5 @@
 pluginManagement {
-    // ProCraft Pocket's build logic (the plugin procraft.pocket.build), with Pocket's modules below
+    // Menrva Mini's build logic (the plugin procraft.pocket.build), with Pocket's modules below
     if (providers.gradleProperty("procraft.pocket").orNull == "true") {
         includeBuild("../pocket/android/build-logic")
     }
@@ -35,9 +35,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "Menrva"
 include(":app")
-// ProCraft Pocket's phone interface, in ../pocket, as a library with the core as one under it, for
+// Menrva Mini's phone interface, in ../pocket, as a library with the core as one under it, for
 // its own tests (the app compiles the interface's sources itself, and its pocket flavor is the
-// ProCraft Pocket download). Built only with -Pprocraft.pocket=true, so the app's builds stay as
+// Menrva Mini download). Built only with -Pprocraft.pocket=true, so the app's builds stay as
 // they were.
 if (providers.gradleProperty("procraft.pocket").orNull == "true") {
     for ((name, dir) in listOf("pocket-core" to "core", "pocket-ui" to "ui")) {

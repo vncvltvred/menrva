@@ -21,6 +21,10 @@ final class CanvasView: UIView {
     var afterTouches: (_ ended: Bool) -> Void = { _ in }
     /// Whether the canvas takes touches now (not while Edit Layout moves the bars).
     var takesTouches: () -> Bool = { true }
+    /// Phone ordinary panel dismissal: true means no part of this canvas gesture
+    /// may reach the painting session. The default remains the original iPad path.
+    var dismissPocketPanel: () -> Bool = { false }
+    private var pocketPanelTouches = PocketPanelTouchGate<ObjectIdentifier>()
     /// Where one touch is on the canvas or the Pencil hovers (points), for Liquify's ring; none
     /// with no touch, or more than one.
     var ringAt: (CGPoint?) -> Void = { _ in }
@@ -220,6 +224,7 @@ final class CanvasView: UIView {
     /// Stops drawing: returns once the core's render thread has let go of the layer; or
     /// (`waiting` false) at once, the thread only asked to stop: see `detachUnwaited`.
     func detach(waiting: Bool = true) {
+        pocketPanelTouches.reset()
         tick?.invalidate()
         tick = nil
         _ = pencil.cancel()
@@ -281,9 +286,63 @@ final class CanvasView: UIView {
 
     // MARK: touches
 
+    /// Only the event's live physical touches that originated on this canvas, not touches on
+    /// another view/window or predictions. Already-admitted canvas IDs are never swallowed here.
+    private func pocketLiveTouchKeys(_ event: UIEvent?) -> Set<ObjectIdentifier> {
+        guard let touches = event?.touches(for: self) else { return [] }
+        return Set(touches.compactMap { touch -> ObjectIdentifier? in
+            let key = ObjectIdentifier(touch)
+            guard ids[key] == nil else { return nil }
+            switch touch.phase {
+            case .began, .moved, .stationary: return key
+            default: return nil
+            }
+        })
+    }
+
+    /// Whether an ending/cancelled callback belongs to a swallowed Mini gesture, or no admitted
+    /// pointer at all (for example a late cancellation after an interruption reset the latch).
+    private func pocketConsumesFinish(_ touches: Set<UITouch>, with event: UIEvent?) -> Bool {
+        guard MenrvaEdition.isPocket else { return false }
+        let keys = Set(touches.map { ObjectIdentifier($0) })
+        let admitted = keys.contains(where: { ids[$0] != nil })
+        if pocketPanelTouches.swallowing {
+            let live = pocketLiveTouchKeys(event)
+            let swallowed = Set(keys.filter { ids[$0] == nil })
+            pocketPanelTouches.finish(swallowed, live: live)
+        }
+        return !admitted
+    }
+
+    /// An inactive application loses its physical dismissal gesture even if UIKit's terminal
+    /// callbacks are delayed. Ordinary admitted painting/Pencil estimate ownership is separate.
+    func interruptPocketPanelDismissal() {
+        guard MenrvaEdition.isPocket else { return }
+        pocketPanelTouches.reset()
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let keys = Set(touches.map { ObjectIdentifier($0) })
+        if MenrvaEdition.isPocket {
+            guard window != nil, UIApplication.shared.applicationState == .active else { return }
+            if pocketPanelTouches.swallowing {
+                let live = pocketLiveTouchKeys(event)
+                pocketPanelTouches.begin(keys, dismiss: false, live: live)
+                return
+            }
+        }
         // (none while Edit Layout moves the bars: nothing picked, nothing painted)
         guard takesTouches() else { return }
+        if MenrvaEdition.isPocket && ids.isEmpty && !keys.isEmpty {
+            // Snapshot this UIEvent before closing the SwiftUI panel changes its views.
+            let live = pocketLiveTouchKeys(event)
+            if dismissPocketPanel() {
+                pocketPanelTouches.begin(keys, dismiss: true, live: live)
+                cursor.hide()
+                mark.hide()
+                return
+            }
+        }
         // painting, the hovering outline goes (Brush cursor may show one as it paints), as does the
         // selection tool's mark
         cursor.hide()
@@ -344,6 +403,16 @@ final class CanvasView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if MenrvaEdition.isPocket {
+            if pocketPanelTouches.swallowing {
+                let keys = Set(touches.map { ObjectIdentifier($0) }.filter { ids[$0] == nil })
+                let live = pocketLiveTouchKeys(event)
+                pocketPanelTouches.begin(keys, dismiss: false, live: live)
+            }
+            // A swallowed gesture reset on interruption/detach has no core IDs; its late move
+            // is not a paint, prediction, ring or layer-opacity update.
+            guard touches.contains(where: { ids[ObjectIdentifier($0)] != nil }) else { return }
+        }
         wakeRefreshes()
         var out: [TouchCommand] = []
         // the fingers this event moves go together: the view goes by all of them at once, never by
@@ -374,6 +443,9 @@ final class CanvasView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if pocketConsumesFinish(touches, with: event) {
+            return
+        }
         var out: [TouchCommand] = []
         for touch in touches {
             guard let id = ids.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
@@ -403,6 +475,9 @@ final class CanvasView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if pocketConsumesFinish(touches, with: event) {
+            return
+        }
         var out: [TouchCommand] = []
         for touch in touches {
             guard let id = ids.removeValue(forKey: ObjectIdentifier(touch)) else { continue }

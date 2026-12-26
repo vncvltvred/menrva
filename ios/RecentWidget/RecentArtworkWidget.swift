@@ -8,11 +8,11 @@ import WidgetKit
 // widget to show it again whenever it changes. Built only with PROCRAFT_WIDGET=YES (ios/widget.yml).
 
 /// The app group the app and the widget share: as the app's `RecentArtwork.group`.
-private let appGroup = "group.io.github.artcraftandroid.procraft"
+private let appGroup = "group.hex.vncvltvred.menrva"
 /// The picture's file in that group's folder: as the app's `RecentArtwork.pictureName`.
 private let pictureName = "recent.png"
 /// What a tap on the widget opens the app with: as the app's `RecentArtwork.isOpenRecent`.
-private let openRecent = URL(string: "menrva://recent")
+private let openRecent = URL(string: "hex.vncvltvred.menrva://recent")
 /// Behind the picture, and the mark: the gallery's own dark.
 private let backdrop = Color(red: 0x21 / 255.0, green: 0x21 / 255.0, blue: 0x21 / 255.0)
 

@@ -469,7 +469,142 @@ struct CustomCanvas: View {
         }
     }
 
-    var body: some View {
+    private func pocketCreate() {
+        guard width.isFinite, height.isFinite, dpi.isFinite, width > 0, height > 0, dpi > 0 else { return }
+        dpi = min(max(dpi, 1), 9999)
+        typed = ""
+        field = nil
+        create()
+    }
+
+    private func phoneNumber(_ title: String, value: Binding<Float>, unit: CGFloat, id: String) -> some View {
+        HStack {
+            Text(verbatim: title)
+            Spacer(minLength: 4 * unit)
+            TextField(title, value: value, format: .number)
+                .multilineTextAlignment(.trailing)
+                .keyboardType(.decimalPad)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 88 * unit, minHeight: 44 * unit)
+                .accessibilityIdentifier(id)
+        }
+        .font(.system(size: 16 * unit))
+        .frame(minHeight: 44 * unit)
+    }
+
+    private var phoneBackground: Binding<Color> {
+        Binding(get: { Color(argb: 0xFF00_0000 | background) }, set: { color in
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+            let rgb = UIColor(color).cgColor.converted(to: space, intent: .defaultIntent, options: nil)
+            guard let components = rgb?.components, components.count >= 3 else { return }
+            func byte(_ x: CGFloat) -> UInt32 { UInt32((min(max(x, 0), 1) * 255).rounded()) }
+            background = (byte(components[0]) << 16) | (byte(components[1]) << 8) | byte(components[2])
+        })
+    }
+
+    private var phoneCanvas: some View {
+        let u: CGFloat = 1 / max(Interface.shared.scale, 0.01)
+        return VStack(spacing: 6 * u) {
+            HStack {
+                Button(tr("Cancel")) { model.closeCustom() }
+                    .frame(minWidth: 44 * u, minHeight: 44 * u)
+                    .accessibilityIdentifier("pocket.custom.cancel")
+                Spacer()
+                Text(verbatim: tr("Custom Canvas")).font(.system(size: 19 * u, weight: .bold))
+                    .lineLimit(2)
+                Spacer()
+                Button(tr("Done"), action: pocketCreate)
+                    .fontWeight(.semibold)
+                    .frame(minWidth: 44 * u, minHeight: 44 * u)
+                    .disabled(!width.isFinite || !height.isFinite || !dpi.isFinite || width <= 0 || height <= 0 || dpi <= 0)
+                    .accessibilityIdentifier("pocket.custom.done")
+            }
+            Picker(tr("Custom Canvas"), selection: $section) {
+                ForEach(sections.indices, id: \.self) { index in
+                    Text(verbatim: sections[index].label).tag(index)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, minHeight: 44 * u, alignment: .leading)
+            .accessibilityIdentifier("pocket.custom.section")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12 * u) {
+                    TextField(tr("Name"), text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44 * u)
+                        .onChange(of: name) { _, value in if value.count > 64 { name = String(value.prefix(64)) } }
+                    switch section {
+                    case 0:
+                        phoneNumber(tr("Width"), value: $width, unit: u, id: "pocket.custom.width")
+                        phoneNumber(tr("Height"), value: $height, unit: u, id: "pocket.custom.height")
+                        phoneNumber(tr("DPI"), value: $dpi, unit: u, id: "pocket.custom.dpi")
+                        Picker(tr("Dimensions"), selection: Binding(get: { unit }, set: { next in
+                            guard width.isFinite, height.isFinite, dpi.isFinite, width > 0, height > 0, dpi > 0 else { return }
+                            dpi = min(max(dpi, 1), 9999)
+                            convert(to: next)
+                        })) {
+                            ForEach(SizeUnit.allCases, id: \.self) { choice in Text(verbatim: choice.label).tag(choice) }
+                        }
+                        .frame(minHeight: 44 * u)
+                        if width.isFinite, height.isFinite, dpi.isFinite, width > 0, height > 0, dpi > 0 {
+                            Text(verbatim: tr("Maximum Layers") + ": \(layersFor(width: presetWidth(preset: preset()), height: presetHeight(preset: preset())))")
+                                .foregroundStyle(ink)
+                        }
+                    case 1:
+                        Picker(tr("Color profile"), selection: $cmyk) {
+                            Text(verbatim: tr("RGB")).tag(false)
+                            Text(verbatim: tr("CMYK")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(minHeight: 44 * u)
+                        Button(tr("Import")) { profileAsked = true }.frame(minHeight: 44 * u)
+                        ForEach(cmyk ? cmykProfiles() : colorProfiles(), id: \.self) { candidate in
+                            Button { profile = candidate } label: {
+                                HStack {
+                                    Text(verbatim: candidate).multilineTextAlignment(.leading)
+                                    Spacer()
+                                    if profile == candidate { Image(systemName: "checkmark") }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 44 * u, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    case 2:
+                        Picker(tr("Time-lapse settings"), selection: $resolution) {
+                            ForEach(Array(["1080p", "2K", "4K"].enumerated()), id: \.offset) { index, label in Text(label).tag(UInt32(index)) }
+                        }
+                        .frame(minHeight: 44 * u)
+                        Picker(tr("Quality"), selection: $quality) {
+                            ForEach(Array([tr("Low quality"), tr("Good quality"), tr("Studio quality"), tr("Lossless")].enumerated()), id: \.offset) { index, label in Text(verbatim: label).tag(UInt32(index)) }
+                        }
+                        .frame(minHeight: 44 * u)
+                        Toggle("HEVC", isOn: $hevc).frame(minHeight: 44 * u)
+                    default:
+                        ColorPicker(tr("Background color"), selection: phoneBackground, supportsOpacity: false)
+                            .frame(minHeight: 44 * u)
+                        Toggle(tr("Background hidden"), isOn: $hidden).frame(minHeight: 44 * u)
+                    }
+                }
+                .padding(.bottom, 12 * u)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .accessibilityIdentifier("pocket.custom.scroll")
+        }
+        .padding(.horizontal, 12 * u)
+        .foregroundStyle(ink)
+        .background(screenFill)
+        .onAppear { field = nil }
+    }
+
+    @ViewBuilder private var customBody: some View {
+        if MenrvaEdition.isPocket {
+            phoneCanvas
+        } else {
+            tabletCanvas
+        }
+    }
+
+    private var tabletCanvas: some View {
         GeometryReader { screen in
             let wide = screen.size.width > screen.size.height
             // beside another app (Slide Over, Split View) the rail and the page can't sit side by side
@@ -524,6 +659,10 @@ struct CustomCanvas: View {
             }
         }
         .ignoresSafeArea()
+    }
+
+    var body: some View {
+        customBody
         #if DEBUG
         .onAppear {
             if ScreenCapture.galleryShows == "gallery-custom-colour" {
@@ -533,7 +672,12 @@ struct CustomCanvas: View {
         }
         #endif
         .filePicker(isPresented: $profileAsked, types: [.item]) { urls in
-            guard let url = urls.first, let bytes = url.readPicked() else {
+            guard let url = urls.first else {
+                ImportProblem.tell(tr("This file couldn't be read."))
+                return
+            }
+            guard let bytes = url.readPicked() else {
+                if MenrvaEdition.isPocket { url.dropPickedCopy() }
                 ImportProblem.tell(tr("This file couldn't be read."))
                 return
             }
