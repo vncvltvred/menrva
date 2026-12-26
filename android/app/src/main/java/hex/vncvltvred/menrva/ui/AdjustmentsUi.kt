@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.ui
 
+import hex.vncvltvred.menrva.localized
 import hex.vncvltvred.menrva.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1534,12 +1535,34 @@ private fun OptionsChoice(label: String, chosen: Boolean, height: Dp, first: Boo
     }
 }
 
+// As with the other option lists, labels are display values and change with the active catalog;
+// the native enum/index order below is unchanged.
+internal val HALFTONE_CHOICES by localized { listOf(
+    Kind(PcIcons.HalftoneFull, tr("Full Color"), 140.dp),
+    Kind(PcIcons.HalftoneScreen, tr("Screen Print"), 157.dp),
+    Kind(PcIcons.HalftoneNews, tr("Newspaper"), 151.dp),
+) }
+
+internal val PERSPECTIVE_CHOICES by localized { listOf(
+    Kind(PcIcons.PerspectivePositional, tr("Positional"), 205.dp),
+    Kind(PcIcons.PerspectiveDirectional, tr("Directional"), 211.5.dp),
+) }
+
+internal val CHROMATIC_CHOICES by localized { listOf(
+    Kind(PcIcons.ChromaPerspective, tr("Perspective"), 204.dp),
+    Kind(PcIcons.ChromaDisplace, tr("Displace"), 204.dp),
+) }
+
+internal fun chromaticSliderNames(kind: ChromaticKind) =
+    if (kind == ChromaticKind.PERSPECTIVE) listOf(tr("Transition"), tr("Fall off"))
+    else listOf(tr("Blur"), tr("Transparency"))
+
 /** The halftone toolbar: full colour, screen print or newspaper. */
 @Composable
 fun HalftonePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     OptionsPanel(507.dp, 66.dp, modifier, 16.dp) {
         val kinds = listOf(HalftoneKind.FULL_COLOR, HalftoneKind.SCREEN_PRINT, HalftoneKind.NEWSPAPER)
-        KindsSwitch(475.dp, listOf(Kind(PcIcons.HalftoneFull, "Full Color", 140.dp), Kind(PcIcons.HalftoneScreen, "Screen Print", 157.dp), Kind(PcIcons.HalftoneNews, "Newspaper", 151.dp)), kinds.indexOf(vm.halftoneKind)) {
+        KindsSwitch(475.dp, HALFTONE_CHOICES, kinds.indexOf(vm.halftoneKind)) {
             vm.chooseHalftoneKind(kinds[it])
         }
     }
@@ -1550,7 +1573,7 @@ fun HalftonePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 fun PerspectivePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     OptionsPanel(492.dp, 66.dp, modifier, 16.dp) {
         val kinds = listOf(PerspectiveKind.POSITIONAL, PerspectiveKind.DIRECTIONAL)
-        KindsSwitch(460.dp, listOf(Kind(PcIcons.PerspectivePositional, "Positional", 205.dp), Kind(PcIcons.PerspectiveDirectional, "Directional", 211.5.dp)), kinds.indexOf(vm.perspectiveKind)) {
+        KindsSwitch(460.dp, PERSPECTIVE_CHOICES, kinds.indexOf(vm.perspectiveKind)) {
             vm.choosePerspectiveKind(kinds[it])
         }
     }
@@ -1561,11 +1584,11 @@ fun PerspectivePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
 fun ChromaticPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     OptionsPanel(668.dp, 120.dp, modifier, 8.dp) {
         val kinds = listOf(ChromaticKind.PERSPECTIVE, ChromaticKind.DISPLACE)
-        KindsSwitch(428.dp, listOf(Kind(PcIcons.ChromaPerspective, "Perspective", 204.dp), Kind(PcIcons.ChromaDisplace, "Displace", 204.dp)), kinds.indexOf(vm.chromaKind)) {
+        KindsSwitch(428.dp, CHROMATIC_CHOICES, kinds.indexOf(vm.chromaKind)) {
             vm.chooseChromaKind(kinds[it])
         }
         Spacer(Modifier.height(12.dp))
-        val names = if (vm.chromaKind == ChromaticKind.PERSPECTIVE) listOf("Transition", "Fall off") else listOf("Blur", "Transparency")
+        val names = chromaticSliderNames(vm.chromaKind)
         val values = vm.chromaValues[vm.chromaKind].orEmpty()
         Row(Modifier.width(620.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             names.forEachIndexed { k, name ->
@@ -1576,18 +1599,18 @@ fun ChromaticPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     }
 }
 
-private fun QuickShapeKind.label() = when (this) {
-    QuickShapeKind.LINE -> "Line"
-    QuickShapeKind.POLYLINE -> "Polyline"
-    QuickShapeKind.ARC -> "Arc"
-    QuickShapeKind.CURVE -> "Curve"
-    QuickShapeKind.ELLIPSE -> "Ellipse"
-    QuickShapeKind.CIRCLE -> "Circle"
-    QuickShapeKind.TRIANGLE -> "Triangle"
-    QuickShapeKind.EQUILATERAL_TRIANGLE -> "Equilateral"
-    QuickShapeKind.QUADRILATERAL -> "Quadrilateral"
-    QuickShapeKind.RECTANGLE -> "Rectangle"
-    QuickShapeKind.SQUARE -> "Square"
+internal fun QuickShapeKind.label() = when (this) {
+    QuickShapeKind.LINE -> tr("Line")
+    QuickShapeKind.POLYLINE -> tr("Polyline")
+    QuickShapeKind.ARC -> tr("Arc")
+    QuickShapeKind.CURVE -> tr("Curve")
+    QuickShapeKind.ELLIPSE -> tr("Ellipse")
+    QuickShapeKind.CIRCLE -> tr("Circle")
+    QuickShapeKind.TRIANGLE -> tr("Triangle")
+    QuickShapeKind.EQUILATERAL_TRIANGLE -> tr("Equilateral")
+    QuickShapeKind.QUADRILATERAL -> tr("Quadrilateral")
+    QuickShapeKind.RECTANGLE -> tr("Rectangle")
+    QuickShapeKind.SQUARE -> tr("Square")
 }
 
 private fun QuickShapeKind.icon() = when (this) {

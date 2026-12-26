@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.ui
 
+import hex.vncvltvred.menrva.localized
 import hex.vncvltvred.menrva.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
@@ -704,7 +705,7 @@ internal fun CompactBody(vm: CanvasViewModel, c: ColorPick, mode: ColorMode) {
 @Composable
 internal fun CompactTabs(mode: ColorMode, onMode: (ColorMode) -> Unit) {
     Row(Modifier.fillMaxWidth().height(52.dp)) {
-        for ((m, icon, label) in Modes) {
+        for ((m, icon, label) in COLOR_MODES) {
             Box(Modifier.weight(1f).fillMaxSize().clickable { onMode(m) }, contentAlignment = Alignment.Center) {
                 // the tabs' 36-unit glyphs, a little smaller here
                 Icon(icon, contentDescription = label, tint = if (m == mode) Pc.Accent else Pc.PanelTitle, modifier = Modifier.requiredSize(33.dp))
@@ -2051,7 +2052,7 @@ private fun ShortBottomMenu(vm: CanvasViewModel, history: Boolean, modifier: Mod
                     look.width(252.dp).clip(RoundedCornerShape(17.dp)).background(Pc.GlassMenuOverPanel)
                         .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(17.dp)).padding(top = 6.dp, bottom = if (history) 9.5.dp else 7.dp),
                 ) {
-                    for ((label, on) in listOf("Color history" to true, "Active palette" to false)) {
+                    for ((label, on) in listOf(tr("Color history") to true, tr("Active palette") to false)) {
                         Row(
                             Modifier.fillMaxWidth().height(40.dp).clickable {
                                 vm.changeColorHistoryShown(on)
@@ -2094,18 +2095,18 @@ internal fun Radio(chosen: Boolean) {
     }
 }
 
-private val Modes = listOf(
-    Triple(ColorMode.DISC, PcIcons.ModeDisc, "Disc"),
-    Triple(ColorMode.CLASSIC, PcIcons.ModeClassic, "Classic"),
-    Triple(ColorMode.HARMONY, PcIcons.ModeHarmony, "Harmony"),
-    Triple(ColorMode.VALUE, PcIcons.ModeValue, "Value"),
-    Triple(ColorMode.PALETTES, PcIcons.ModePalettes, "Palettes"),
-)
+internal val COLOR_MODES by localized { listOf(
+    Triple(ColorMode.DISC, PcIcons.ModeDisc, tr("Disc")),
+    Triple(ColorMode.CLASSIC, PcIcons.ModeClassic, tr("Classic")),
+    Triple(ColorMode.HARMONY, PcIcons.ModeHarmony, tr("Harmony")),
+    Triple(ColorMode.VALUE, PcIcons.ModeValue, tr("Value")),
+    Triple(ColorMode.PALETTES, PcIcons.ModePalettes, tr("Palettes")),
+) }
 
 @Composable
 private fun ModeTabs(vm: CanvasViewModel) {
     Row(Modifier.fillMaxWidth().height(70.dp)) {
-        for ((mode, icon, label) in Modes) {
+        for ((mode, icon, label) in COLOR_MODES) {
             ModeTab(icon, label, selected = vm.colorMode == mode, Modifier.weight(1f)) { vm.colorMode = mode }
         }
     }

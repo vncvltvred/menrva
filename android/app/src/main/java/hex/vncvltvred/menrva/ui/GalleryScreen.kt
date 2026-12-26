@@ -2,6 +2,7 @@ package hex.vncvltvred.menrva.ui
 
 import hex.vncvltvred.menrva.APP_BRAND
 import hex.vncvltvred.menrva.brandFormatLabel
+import hex.vncvltvred.menrva.message
 import hex.vncvltvred.menrva.tr
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
@@ -657,7 +658,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     GalleryAction.PHOTO -> tr("Photo")
                     GalleryAction.STACK -> tr("Stack")
                     GalleryAction.PREVIEW -> tr("Preview")
-                    GalleryAction.SHARE -> "Share"
+                    GalleryAction.SHARE -> tr("Share")
                     GalleryAction.DUPLICATE -> tr("Duplicate")
                     GalleryAction.DELETE -> tr("Delete")
                     GalleryAction.MORE -> tr("More")
@@ -1398,7 +1399,7 @@ private val SwipeDeleteFill = Color(0xFFFE604D)
  * as it is swiped open ([open], 0..1, springing), and shrink back as it closes.
  */
 @Composable
-private fun SwipeActions(open: Float, modifier: Modifier, onShare: (androidx.compose.ui.geometry.Rect) -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit) {
+internal fun SwipeActions(open: Float, modifier: Modifier, onShare: (androidx.compose.ui.geometry.Rect) -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit) {
     var shareAt by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     Row(
         modifier.requiredWidth(SwipePillWidth * 3 + 6.dp).height(SwipePillHeight).graphicsLayer {
@@ -1410,15 +1411,17 @@ private fun SwipeActions(open: Float, modifier: Modifier, onShare: (androidx.com
         },
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        for ((label, delete, action) in listOf(Triple("Share", false, { onShare(shareAt) }), Triple("Duplicate", false, onDuplicate), Triple("Delete", true, onDelete))) {
+        // A stable source key, not its translated display value, identifies the Share anchor
+        // and action. The format popup still starts at the Share pill in every locale.
+        for ((key, delete, action) in listOf(Triple(message("Share"), false, { onShare(shareAt) }), Triple(message("Duplicate"), false, onDuplicate), Triple(message("Delete"), true, onDelete))) {
             Box(
                 Modifier.size(SwipePillWidth, SwipePillHeight)
-                    .then(if (label == "Share") Modifier.onGloballyPositioned { shareAt = it.boundsInWindow() } else Modifier)
+                    .then(if (key == "Share") Modifier.onGloballyPositioned { shareAt = it.boundsInWindow() } else Modifier)
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (delete) SwipeDeleteFill else SwipePillFill).clickable(onClick = action),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(label, color = if (delete) Color.White else SwipePillInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(tr(key), color = if (delete) Color.White else SwipePillInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }
@@ -1984,7 +1987,7 @@ private fun NewCanvasPanel(
             )
             }
         }
-        PresetRow("Screen Size", "$sw × ${sh}px", CanvasPreset.chip(CanvasPreset.P3), Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
+        PresetRow(tr("Screen Size"), "$sw × ${sh}px", CanvasPreset.chip(CanvasPreset.P3), Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
         // 1 under it, as tall: the picture on the clipboard, its size and profile
         if (clipboard != null) {
             PresetRow(
@@ -2035,12 +2038,13 @@ private fun NewCanvasPanel(
 private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val context = androidx.compose.ui.platform.LocalContext.current
-    val version = remember {
+    val versionInfo = remember {
         runCatching {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            "Version ${info.versionName} Build ${androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)}"
-        }.getOrDefault("")
+            info.versionName to androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+        }.getOrNull()
     }
+    val version = versionInfo?.let { (name, build) -> tr("Version {0} Build {1}", name, build) }.orEmpty()
     Box(Modifier.fillMaxSize().background(AboutVeil).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         // it all scrolls on a screen shorter than it (a phone on its side: Recovery and the version out of reach)
         Box(Modifier.fillMaxSize().kineticVerticalScroll(rememberScrollState())) {

@@ -205,7 +205,7 @@ internal fun SavedSelectionRow(i: Int, thumbnail: ImageBitmap?, open: Boolean, o
                 thumbnail?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
             }
             Spacer(Modifier.width(14.dp))
-            MenuLabel("Selection ${i + 1}", modifier = Modifier.weight(1f))
+            MenuLabel(tr("Selection {0}", i + 1), modifier = Modifier.weight(1f))
         }
     }
 }

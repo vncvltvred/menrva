@@ -280,7 +280,7 @@ fun SavedSelectionsPage(saved: List<androidx.compose.ui.graphics.ImageBitmap?>, 
     val k = SelectionPageSize
     val t = TransformPageSize
     Box(Modifier.fillMaxWidth().height(k.Tall - t.Grabber)) {
-        PageTop("Save & Load", k.TitleTop, k.TitleFont, FontWeight.Bold, onBack)
+        PageTop(tr("Save & Load"), k.TitleTop, k.TitleFont, FontWeight.Bold, onBack)
         Box(
             Modifier.align(Alignment.TopEnd).offset(-k.AddEnd, t.BackTop - t.Grabber).size(k.Add).clip(CircleShape)
                 .background(if (c.light) c.pill else c.roundButton).clickable(enabled = canSave, onClick = onSave),

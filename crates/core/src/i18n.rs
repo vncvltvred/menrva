@@ -348,6 +348,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_issue659_fixed_android_ui_labels_exist_in_every_real_catalog() {
+        // The Android adjustment/window/guide/color/QuickMenu/Gallery clusters now reach these
+        // existing keys; this directly checks the real shipped catalog, not a JVM test translation.
+        let keys = [
+            "Full Color",
+            "Screen Print",
+            "Newspaper",
+            "Positional",
+            "Directional",
+            "Perspective",
+            "Displace",
+            "Transition",
+            "Fall off",
+            "Blur",
+            "Transparency",
+            "Line",
+            "Polyline",
+            "Arc",
+            "Curve",
+            "Ellipse",
+            "Circle",
+            "Triangle",
+            "Equilateral",
+            "Quadrilateral",
+            "Rectangle",
+            "Square",
+            "Fold",
+            "Hide",
+            "Unpin",
+            "Pin to Top",
+            "Reset Position",
+            "Open All",
+            "Collapse All",
+            "Layers",
+            "Brush library",
+            "Colors",
+            "Actions",
+            "Adjustments",
+            "Adjustment",
+            "Selection",
+            "Transform",
+            "Liquify",
+            "Reference",
+            "2D Grid",
+            "Isometric",
+            "Symmetry",
+            "Backspace",
+            "Done",
+            "Vertical",
+            "Horizontal",
+            "Quadrant",
+            "Radial",
+            "Rotational Symmetry",
+            "Assisted Drawing",
+            "Disc",
+            "Classic",
+            "Harmony",
+            "Value",
+            "Palettes",
+            "Color history",
+            "Active palette",
+            "Set Action",
+            "Brush Set",
+            "Brushes",
+            "Share",
+            "Duplicate",
+            "Delete",
+            "Screen Size",
+            "Reset",
+            "Selection {0}",
+            "Version {0} Build {1}",
+            "Hue, Saturation, Brightness",
+            "Save & Load",
+            "Brush",
+            "Pen",
+            "Pin",
+            "Textures",
+        ];
+        for &(locale, messages) in CATALOGS {
+            for key in keys {
+                let translated = messages.iter().find(|&&(source, _)| source == key)
+                    .unwrap_or_else(|| panic!("{locale}: missing Android UI label {key}")); // i18n: literal
+                assert!(!translated.1.trim().is_empty(), "{locale}: empty Android UI label {key}");
+            }
+        }
+        // The issue also concerns many brush icon descriptions absent from these catalogs.
+        // They deliberately remain real English fallback; no synthetic translation strings.
+        println!("NATIVE ISSUE 659 EXISTING ANDROID CATALOG COVERAGE EXECUTED");
+    }
+
+    #[test]
     fn menrva_display_brand_is_consistent_in_every_locale() {
         for &(locale, messages) in CATALOGS {
             assert!(messages.contains(&("Menrva", "Menrva")), "{locale}: missing app name");

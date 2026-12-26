@@ -1919,7 +1919,7 @@ internal fun PressureCurve(
 private fun NodeMenu(points: List<Offset>, index: Int, box: androidx.compose.ui.unit.IntSize, close: () -> Unit, change: (List<Offset>) -> Unit) {
     val at = points.getOrNull(index) ?: return
     val end = index == 0 || index == points.lastIndex
-    val rows = if (end) listOf("Reset") else listOf("Delete", "Reset")
+    val rows = if (end) listOf(message("Reset")) else listOf(message("Delete"), message("Reset"))
     // centred over the node, its bottom 11 above it; in a window of its own, so the column's edge
     // doesn't cut it (with room round it for its shadow)
     val offset = with(LocalDensity.current) {
@@ -1941,7 +1941,7 @@ private fun NodeMenu(points: List<Offset>, index: Int, box: androidx.compose.ui.
                 },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(row, color = Color.White, fontSize = 17.sp, maxLines = 1)
+                Text(tr(row), color = Color.White, fontSize = 17.sp, maxLines = 1)
             }
         }
     }

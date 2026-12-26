@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.ui
 
+import hex.vncvltvred.menrva.localized
 import hex.vncvltvred.menrva.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
@@ -270,8 +271,8 @@ private fun GridSizeKeypad(k: SizeKeypad, screenWidth: Dp, modifier: Modifier, o
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(KeyGap)) {
-                PadKey("Backspace", SheetKey, SheetInk, 16.sp, w, KeyHeight) { onKey('⌫') }
-                PadKey("Done", SheetKey, SheetInk, 16.sp, w, KeyHeight * 3 + KeyGap * 2) { onDone() }
+                PadKey(tr("Backspace"), SheetKey, SheetInk, 16.sp, w, KeyHeight) { onKey('⌫') }
+                PadKey(tr("Done"), SheetKey, SheetInk, 16.sp, w, KeyHeight * 3 + KeyGap * 2) { onDone() }
             }
         }
     }
@@ -312,12 +313,19 @@ private fun ColorBar(hue: Float, modifier: Modifier, onChange: (Float) -> Unit) 
     }
 }
 
-private val GUIDE_KINDS = listOf(
-    Triple(GuideType.GRID, "2D Grid", 114.dp),
-    Triple(GuideType.ISOMETRIC, "Isometric", 123.dp),
-    Triple(GuideType.PERSPECTIVE, "Perspective", 138.dp),
-    Triple(GuideType.SYMMETRY, "Symmetry", 129.dp),
-)
+internal val GUIDE_KINDS by localized { listOf(
+    Triple(GuideType.GRID, tr("2D Grid"), 114.dp),
+    Triple(GuideType.ISOMETRIC, tr("Isometric"), 123.dp),
+    Triple(GuideType.PERSPECTIVE, tr("Perspective"), 138.dp),
+    Triple(GuideType.SYMMETRY, tr("Symmetry"), 129.dp),
+) }
+
+internal val GUIDE_SYMMETRIES by localized { listOf(
+    SymmetryType.VERTICAL to tr("Vertical"),
+    SymmetryType.HORIZONTAL to tr("Horizontal"),
+    SymmetryType.QUADRANT to tr("Quadrant"),
+    SymmetryType.RADIAL to tr("Radial"),
+) }
 
 private fun GuideType.icon() = when (this) {
     GuideType.GRID -> PcIcons.GuideGrid
@@ -433,7 +441,7 @@ private fun SymmetryOptions(vm: CanvasViewModel, screenWidth: androidx.compose.u
         MenuTitle(tr("Guide Options"))
         Spacer(Modifier.height(10.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
-            listOf(SymmetryType.VERTICAL to "Vertical", SymmetryType.HORIZONTAL to "Horizontal", SymmetryType.QUADRANT to "Quadrant", SymmetryType.RADIAL to "Radial")
+            GUIDE_SYMMETRIES
                 .forEachIndexed { i, (kind, label) ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
                     val chosen = g.symmetry == kind
@@ -449,11 +457,11 @@ private fun SymmetryOptions(vm: CanvasViewModel, screenWidth: androidx.compose.u
         }
         Spacer(Modifier.height(14.dp))
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-            MenuLabel("Rotational Symmetry", MenuText, Modifier.weight(1f))
+            MenuLabel(tr("Rotational Symmetry"), MenuText, Modifier.weight(1f))
             Box(Modifier.tap { vm.setGuideSymmetry(g.symmetry, !g.rotational) }) { Switch(g.rotational, enabled = true) }
         }
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-            MenuLabel("Assisted Drawing", MenuText, Modifier.weight(1f))
+            MenuLabel(tr("Assisted Drawing"), MenuText, Modifier.weight(1f))
             Box(Modifier.tap { vm.setGuideAssisted(!g.assisted) }) { Switch(g.assisted, enabled = true) }
         }
     }

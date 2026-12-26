@@ -719,7 +719,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                             },
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            Icon(PcIcons.SetIcons[k], contentDescription = PcIcons.SetIconNames[k], tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                                            Icon(PcIcons.SetIcons[k], contentDescription = PcIcons.setIconDescription(k), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
                                         }
                                     }
                                 }

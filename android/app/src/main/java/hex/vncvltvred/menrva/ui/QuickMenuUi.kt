@@ -476,7 +476,14 @@ internal fun Modifier.menuRowSwipe(
 }
 
 /** A page of a held button's picker. */
-private enum class PickerPage { ACTIONS, ADJUSTMENTS, BRUSH_SETS, BRUSHES }
+internal enum class PickerPage { ACTIONS, ADJUSTMENTS, BRUSH_SETS, BRUSHES }
+
+internal fun pickerPageTitle(page: PickerPage): Pair<String, PickerPage?> = when (page) {
+    PickerPage.ACTIONS -> tr("Set Action") to null
+    PickerPage.ADJUSTMENTS -> tr("Adjustments") to PickerPage.ACTIONS
+    PickerPage.BRUSH_SETS -> tr("Brush Set") to PickerPage.ACTIONS
+    PickerPage.BRUSHES -> tr("Brushes") to PickerPage.BRUSH_SETS
+}
 
 /** A row of the picker: what it says, whether it opens a list of its own, and what a tap does. */
 private class PickerRow(val label: String, val more: Boolean, val tap: () -> Unit)
@@ -514,16 +521,11 @@ private fun ActionPicker(
     }
     // the page's title, where its way back goes, its rows and the one blue (in a list of its own,
     // the button's, else the first)
-    val (title, back) = when (page) {
-        PickerPage.ACTIONS -> "Set Action" to null
-        PickerPage.ADJUSTMENTS -> "Adjustments" to PickerPage.ACTIONS
-        PickerPage.BRUSH_SETS -> "Brush Set" to PickerPage.ACTIONS
-        PickerPage.BRUSHES -> "Brushes" to PickerPage.BRUSH_SETS
-    }
+    val (title, back) = pickerPageTitle(page)
     val rows: List<PickerRow> = when (page) {
         PickerPage.ACTIONS -> QuickAction.LISTED.map { a ->
             when (a) {
-                null -> PickerRow("Adjustments", true) { page = PickerPage.ADJUSTMENTS }
+                null -> PickerRow(tr("Adjustments"), true) { page = PickerPage.ADJUSTMENTS }
                 QuickAction.BRUSHES -> PickerRow(a.label, true) {
                     set = brush?.set?.toInt() ?: 0
                     page = PickerPage.BRUSH_SETS

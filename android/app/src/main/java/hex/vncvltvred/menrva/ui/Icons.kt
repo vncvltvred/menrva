@@ -1,5 +1,7 @@
 package hex.vncvltvred.menrva.ui
 
+import hex.vncvltvred.menrva.message
+import hex.vncvltvred.menrva.tr
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
@@ -367,7 +369,12 @@ object PcIcons {
         )
     }
     const val PICKED_SET_ICONS = 42
-    val SetIconNames = listOf("Angled Brush", "Artboard", "Asterisk", "Bell", "Bookmark", "Brush", "Cactus", "Checkmark", "Cloud", "Controller", "Dart", "Diamond", "Dice", "Drop", "Fan Brush", "Film Tape", "Fish", "Flag", "Flame", "Flash", "Flower", "Hammer", "Headphones", "Heart", "Home", "Moon", "Note", "Pen", "Pin", "Plane", "Puzzle", "Rocket", "Spark", "Star", "Sun", "Swoosh", "Sword", "Ticket", "Tree", "Umbrella", "Wand", "Wizard Hat", "Sketching", "Inking", "Painting", "Airbrushing", "Charcoals", "Textures")
+    // Intrinsic icon descriptions, not brush-set names or stored identifiers. Keep index order
+    // and raw source names. The four currently translated keys are explicitly marked; the
+    // remaining descriptions still have honest English fallback until real catalog entries exist.
+    val SetIconNames = listOf("Angled Brush", "Artboard", "Asterisk", "Bell", "Bookmark", message("Brush"), "Cactus", "Checkmark", "Cloud", "Controller", "Dart", "Diamond", "Dice", "Drop", "Fan Brush", "Film Tape", "Fish", "Flag", "Flame", "Flash", "Flower", "Hammer", "Headphones", "Heart", "Home", "Moon", "Note", message("Pen"), message("Pin"), "Plane", "Puzzle", "Rocket", "Spark", "Star", "Sun", "Swoosh", "Sword", "Ticket", "Tree", "Umbrella", "Wand", "Wizard Hat", "Sketching", "Inking", "Painting", "Airbrushing", "Charcoals", message("Textures"))
+
+    internal fun setIconDescription(index: Int): String = tr(SetIconNames[index])
 
     // the Copy & Paste panel
     val CopyOne by lazy { ours("copyone", 50f, "M30.34 11.94L29.91 11.42L29.4 11L28.81 10.69L28.18 10.5L27.52 10.43L13.96 10.43L13.3 10.5L12.66 10.69L12.08 11L11.56 11.42L11.14 11.94L10.83 12.52L10.64 13.16L10.57 13.82L10.57 27.38L10.64 28.04L10.83 28.67L11.14 29.26L11.56 29.77L12.08 30.2L12.66 30.51L13.3 30.7L13.96 30.77L17.01 30.77L17.01 27.38L14.3 27.38L14.11 27.32L13.97 27.1L13.96 14.16L14.06 13.92L14.3 13.82L27.24 13.83L27.46 13.97L27.52 14.16L27.52 16.87L30.91 16.87L30.91 13.82L30.84 13.16L30.65 12.52ZM39.31 21.63L39.12 21L38.81 20.41L38.39 19.9L37.87 19.47L37.29 19.16L36.65 18.97L35.99 18.9L22.43 18.9L21.77 18.97L21.14 19.16L20.55 19.47L20.04 19.9L19.61 20.41L19.3 21L19.11 21.63L19.04 22.29L19.04 35.85L19.11 36.51L19.3 37.15L19.61 37.73L20.04 38.25L20.55 38.67L21.14 38.98L21.77 39.17L22.43 39.24L35.99 39.24L36.65 39.17L37.29 38.98L37.87 38.67L38.39 38.25L38.81 37.73L39.12 37.15L39.31 36.51L39.38 35.85L39.38 22.29Z") }

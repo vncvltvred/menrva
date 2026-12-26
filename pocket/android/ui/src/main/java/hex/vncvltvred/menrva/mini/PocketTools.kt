@@ -59,7 +59,7 @@ import kotlinx.coroutines.withContext
 
 /** The adjustments in the phone's four groups, each with its name. */
 val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> by localized { listOf(
-    listOf(Adjustment.HSB to "Hue, Saturation, Brightness", Adjustment.COLOR_BALANCE to tr("Color Balance"), Adjustment.CURVES to tr("Curves"), Adjustment.GRADIENT_MAP to tr("Gradient Map")),
+    listOf(Adjustment.HSB to tr("Hue, Saturation, Brightness"), Adjustment.COLOR_BALANCE to tr("Color Balance"), Adjustment.CURVES to tr("Curves"), Adjustment.GRADIENT_MAP to tr("Gradient Map")),
     listOf(Adjustment.GAUSSIAN_BLUR to tr("Gaussian Blur"), Adjustment.MOTION_BLUR to tr("Motion Blur"), Adjustment.PERSPECTIVE_BLUR to tr("Perspective Blur")),
     listOf(
         Adjustment.NOISE to tr("Noise"), Adjustment.SHARPEN to tr("Sharpen"), Adjustment.BLOOM to tr("Bloom"), Adjustment.GLITCH to tr("Glitch"),
@@ -272,7 +272,7 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
                 GroupRow(tr("Feather"), enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
             }
             RowGroup {
-                GroupRow("Save & Load", enabled = selected, onClick = { vm.refreshSavedSelections(); page = SelectionPage.Saved }) { Chevron() }
+                GroupRow(tr("Save & Load"), enabled = selected, onClick = { vm.refreshSavedSelections(); page = SelectionPage.Saved }) { Chevron() }
             }
         }
     }
