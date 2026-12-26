@@ -323,6 +323,12 @@ pub struct Gallery {
     restore_alert: crate::alert::Alert,
     earlier_copy_job:Option<EarlierCopyJob>,
     earlier_copy_offer:Option<(String,procraft_core::EarlierCopyOffer)>,
+    // A successful worker's exact destination, offered by the completion alert only.
+    earlier_copy_destination: Option<String>,
+    // An explicit reveal scrolls once. Its marker is separate and expires without
+    // interfering with subsequent user scrolling or selection.
+    earlier_copy_scroll: Option<String>,
+    earlier_copy_mark: Option<(String, Instant)>,
     /// How far the drag on a cell has gone.
     dragged: egui::Vec2,
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
@@ -515,6 +521,9 @@ impl Gallery {
             restore_alert: crate::alert::Alert::default(),
             earlier_copy_job:None,
             earlier_copy_offer:None,
+            earlier_copy_destination: None,
+            earlier_copy_scroll: None,
+            earlier_copy_mark: None,
             dragged: egui::Vec2::ZERO,
             sharing: None,
             share_models: (Vec::new(), false),
@@ -583,12 +592,18 @@ impl Gallery {
 
     /// Reads what is in the gallery (or the stack open) again.
     pub fn refresh(&mut self) {
-        self.entries = Arc::new(self.store.list(self.stack.as_ref().map(|s| s.0.clone())));
+        let mut entries = self.store.list(self.folder());
         // the stack open is gone (its last artwork taken out): back to the gallery
-        if self.stack.is_some() && self.entries.is_empty() {
+        if self.stack.is_some() && entries.is_empty() {
             self.stack = None;
-            self.entries = Arc::new(self.store.list(None));
+            entries = self.store.list(None);
         }
+        self.publish_entries(entries);
+    }
+
+    /// Publish the listing and its thumbnail index together.
+    fn publish_entries(&mut self, entries: Vec<GalleryEntry>) {
+        self.entries = Arc::new(entries);
         self.entry_stamps=gallery_entry_stamps(&self.entries);
         // A negative thumbnail is rechecked lazily when visible after
         // this actual refresh; unchanged observations skip decode and
@@ -797,6 +812,7 @@ impl Gallery {
         let _ = self.elsewhere_alert.show(ctx, look);
         if let Some(answer)=self.restore_alert.show(ctx,look){
             self.restore_answered(answer);
+            ctx.request_repaint();
         }
         if let Some(answer) = self.pdf_alert.show(ctx, look)
             && let Some((list, group)) = self.pdf_for.take()
@@ -1517,10 +1533,28 @@ impl Gallery {
         } else {
             self.opening_stack = None;
         }
+        if let Some((_, until)) = self.earlier_copy_mark.as_ref() {
+            if let Some(left) = until.checked_duration_since(Instant::now()) {
+                ui.ctx().request_repaint_after(left);
+            } else {
+                self.earlier_copy_mark = None;
+            }
+        }
+        // Resolve from the current immutable listing, before visible-range
+        // culling. This offset also stops the scroll wrapper's kinetic motion.
+        let reveal = self.earlier_copy_scroll.take().and_then(|destination| {
+            entries.iter().position(|e| matches!(e,
+                GalleryEntry::Artwork { artwork } if artwork.dir == destination))
+        });
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            let grid = ScrollArea::vertical()
+            let mut grid = ScrollArea::vertical()
                 .id_salt("gallery grid")
                 .scroll_child_drags(self.lifted.is_none() && self.spreading.is_none());
+            if let Some(index) = reveal {
+                let center = ((index / columns) as f32 + 0.5) * pitch;
+                let max = (rows as f32 * pitch + 24.0 - rect.height()).max(0.0);
+                grid = grid.vertical_scroll_offset((center - rect.height() * 0.5).clamp(0.0, max));
+            }
             grid.show(ui, |ui| {
                 let (all, _) = ui.allocate_exact_size(vec2(rect.width(), rows as f32 * pitch + 24.0), Sense::hover());
                 // Search row geometry using exactly the same f32 origin
@@ -1584,6 +1618,13 @@ impl Gallery {
                     match entry {
                         GalleryEntry::Artwork { artwork } => {
                             self.artwork_cell(ui, cell, artwork, scale);
+                            if self.earlier_copy_mark.as_ref().is_some_and(|(dir, _)| dir == &artwork.dir) {
+                                ui.painter().rect_stroke(
+                                    Self::thumb_box(cell).expand(4.0), 8,
+                                    Stroke::new(2.5, argb(crate::look::pc::ACCENT)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             // under its thumbnail (on its name and size), a tap renames it
                             let below = cell.top() + 39.0 + Self::thumb_box(cell).height() + 8.0;
                             let on_name = response.interact_pointer_pos().is_some_and(|p| p.y > below);
@@ -1908,7 +1949,9 @@ impl Gallery {
     /// Asks whether to put back the version of `artwork` kept before (see [`restore_said`]), if
     /// one is kept.
     fn offer_restore(&mut self, artwork: &GalleryArtwork) {
-        if self.earlier_copy_job.is_some()||self.earlier_copy_offer.is_some(){return;}
+        if self.earlier_copy_job.is_some() || self.earlier_copy_offer.is_some()
+            || self.earlier_copy_destination.is_some() || self.restore_alert.is_open()
+        { return; }
         let Some(at) = self.store.previous_version_at(artwork.dir.clone()) else { return };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let (title, message) = restore_said(&artwork.name, u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
@@ -1933,6 +1976,13 @@ impl Gallery {
 
     fn restore_answered(&mut self,answer:crate::alert::Answer){
         use crate::alert::Answer;
+        // Done, Escape and the backdrop only dismiss the exact completion.
+        if let Some(destination) = self.earlier_copy_destination.take() {
+            if answer == Answer::Action {
+                self.show_earlier_copy(&destination);
+            }
+            return;
+        }
         // This confirmation is bound to the checked exact source. No swap path.
         if let Some((dir,offer))=self.earlier_copy_offer.take(){
             if answer==Answer::Action && self.earlier_copy_job.is_none()
@@ -1966,9 +2016,108 @@ impl Gallery {
         }
     }
 
+    /// A completed worker may wait without replacing an unrelated modal,
+    /// interrupting a held gesture, or dragging Select's picks into another stack.
+    fn earlier_copy_can_prompt(&self, ctx: &egui::Context) -> bool {
+        let released = ctx.input(|i| i.pointer.any_released());
+        if released {
+            // The current release still belongs to the view below the alert.
+            ctx.request_repaint();
+        }
+        !released && !ctx.input(|i| i.pointer.any_down() || i.multi_touch().is_some())
+            && !self.selecting && self.picked.is_empty()
+            && self.lifted.is_none() && self.spreading.is_none()
+            && self.renaming.is_none() && self.preview.is_none() && self.sharing.is_none()
+            && !self.new_open && self.custom.is_none() && !self.about && !self.more_open
+            && !self.deletes.under_way()
+            && ![&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert, &self.elsewhere_alert]
+                .iter().any(|a| a.is_open())
+    }
+
+    /// The worker returns a local folder, not a display label. Don't follow
+    /// substituted symlinks or treat a missing/foreign parent as a Gallery stack.
+    fn earlier_copy_local_destination(&self, destination: &str) -> bool {
+        use std::path::{Component, Path};
+        let root = self.store.root();
+        let root = Path::new(&root);
+        let dir = Path::new(destination);
+        let Some(parent) = dir.parent() else { return false; };
+        let directory = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        let file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+        let local = dir.strip_prefix(root).ok().is_some_and(|path| {
+            let mut parts = path.components();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(Component::Normal(_)), None, None) => parent == root,
+                (Some(Component::Normal(_)), Some(Component::Normal(_)), None) =>
+                    parent.parent() == Some(root) && directory(parent) && file(&parent.join("stack.json")),
+                _ => false,
+            }
+        });
+        local && directory(dir) && file(&dir.join("artwork.json"))
+    }
+
+    fn earlier_copy_completed(&mut self, destination: String) {
+        // Preserve 0060's immediate copy beside its source, but only when we
+        // are still viewing that very container. In particular, a copy in A
+        // never scans root or changes B just because the worker returned.
+        let container = self.folder().unwrap_or_else(|| self.store.root());
+        if std::path::Path::new(&destination).parent() == Some(std::path::Path::new(&container))
+            && self.earlier_copy_local_destination(&destination)
+        {
+            let entries = self.store.list(self.folder());
+            if entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.dir == destination))
+                && self.earlier_copy_local_destination(&destination)
+            {
+                self.publish_entries(entries);
+            }
+        }
+        self.earlier_copy_destination = Some(destination);
+        self.restore_alert.ask(crate::alert::Asking {
+            title: tr("Earlier copy made").to_owned(),
+            message: tr("A separate artwork is now in the Gallery. The original was not changed.").to_owned(),
+            action: tr("Show copy").to_owned(),
+            first: Some(tr("Done").to_owned()),
+            icon: None, destructive: false, extra: None, alone: false,
+        });
+    }
+
+    fn show_earlier_copy(&mut self, destination: &str) {
+        self.earlier_copy_scroll = None;
+        self.earlier_copy_mark = None;
+        if self.selecting || !self.picked.is_empty() {
+            self.restore_alert.tell(tr("Earlier copy made"),
+                tr("The copy remains saved. Finish selecting before revealing another artwork."), None);
+            return;
+        }
+        // Only an explicit Show copy gets a fresh root listing, and only
+        // exact, unique identity in that listing can change the current view.
+        let view = self.earlier_copy_local_destination(destination)
+            .then(|| earlier_copy_view(self.store.list(None), destination))
+            .flatten()
+            .filter(|_| self.earlier_copy_local_destination(destination));
+        let Some(view) = view else {
+            self.restore_alert.tell(tr("Earlier copy unavailable"),
+                tr("The copied artwork is no longer at its saved location. Your Gallery view was not changed."), None);
+            return;
+        };
+        self.stack = view.stack;
+        self.publish_entries(view.entries);
+        self.opening_stack = None;
+        self.leaving_stack = None;
+        self.swiped = None;
+        self.lifts.clear();
+        self.pictures.clear();
+        self.boxes.clear();
+        self.stack_cells.clear();
+        self.drawn_cells.clear();
+        self.earlier_copy_scroll = Some(destination.to_owned());
+        self.earlier_copy_mark = Some((destination.to_owned(), Instant::now() + Duration::from_secs(5)));
+    }
+
     fn earlier_copy_poll(&mut self,ctx:&egui::Context){
         let Some(job)=self.earlier_copy_job.as_ref()else{return;};
         if !job.finished(){ctx.request_repaint_after(Duration::from_millis(40));return;}
+        if !self.earlier_copy_can_prompt(ctx) { return; }
         let Some(job)=self.earlier_copy_job.take()else{return;};
         match job{
             EarlierCopyJob::Checking{dir,task}=>{
@@ -1985,9 +2134,8 @@ impl Gallery {
                 }else{self.earlier_copy_notice();}
             }
             EarlierCopyJob::Copying(task)=>{
-                if task.join().ok().flatten().is_some(){
-                    self.refresh();
-                    self.restore_alert.tell(tr("Earlier copy made"),tr("A separate artwork is now in the Gallery. The original was not changed."),None);
+                if let Some(destination) = task.join().ok().flatten() {
+                    self.earlier_copy_completed(destination);
                 }else{self.earlier_copy_notice();}
             }
         }
@@ -2750,6 +2898,37 @@ fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
             &[("0", &ago)],
         ),
     )
+}
+
+struct EarlierCopyView {
+    stack: Option<(String, String)>,
+    entries: Vec<GalleryEntry>,
+}
+
+/// Find an exact destination in the fresh authoritative listing, including a
+/// direct stack's ordered children. A display name, thumbnail or former index
+/// never identifies the copy. Refuse ambiguous observations as well as absence.
+fn earlier_copy_view(mut root: Vec<GalleryEntry>, destination: &str) -> Option<EarlierCopyView> {
+    if destination.is_empty() { return None; }
+    let mut found = None;
+    for (i, entry) in root.iter().enumerate() {
+        let artworks = match entry {
+            GalleryEntry::Artwork { artwork } => std::slice::from_ref(artwork),
+            GalleryEntry::Stack { artworks, .. } => artworks.as_slice(),
+        };
+        for artwork in artworks {
+            if artwork.dir == destination && found.replace(i).is_some() {
+                return None;
+            }
+        }
+    }
+    match root.get_mut(found?)? {
+        GalleryEntry::Artwork { .. } => Some(EarlierCopyView { stack: None, entries: root }),
+        GalleryEntry::Stack { dir, name, artworks } => Some(EarlierCopyView {
+            stack: Some((dir.clone(), name.clone())),
+            entries: std::mem::take(artworks).into_iter().map(|artwork| GalleryEntry::Artwork { artwork }).collect(),
+        }),
+    }
 }
 
 fn entry_dir(e: &GalleryEntry) -> &str {
@@ -4241,6 +4420,7 @@ mod tests {
             let until=Instant::now()+Duration::from_secs(90);
             while shown.gallery.earlier_copy_job.is_some(){
                 assert!(Instant::now()<until,"actual earlier-copy native worker");
+                shown.frame(Vec::new());
                 shown.gallery.earlier_copy_poll(&shown.ctx.clone());
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -4263,7 +4443,194 @@ mod tests {
         assert_eq!(std::fs::read(std::path::Path::new(&copy.dir).join("artwork.json")).unwrap(),old);
         assert_eq!(std::fs::read(path.join("artwork.json")).unwrap(),current);
         assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(),old);
+        let destination = copy.dir.clone();
+        // 0060 compatibility: a successful root copy appears immediately
+        // beside the source when Gallery hasn't navigated elsewhere.
+        assert_eq!(shown.gallery.entries.iter().position(|e| entry_dir(e) == destination),
+            shown.gallery.entries.iter().position(|e| entry_dir(e) == dir).map(|i| i+1));
+        assert_eq!(shown.gallery.entry_stamps.get(&destination), Some(&copy.modified_ms));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(destination.as_str()));
+        let asking=shown.gallery.restore_alert.asking().unwrap();
+        assert_eq!(asking.action,"Show copy");assert_eq!(asking.first.as_deref(),Some("Done"));
+        assert!(shown.gallery.earlier_copy_mark.is_none());
+        answer(&mut shown,crate::alert::Answer::Action);
+        assert!(shown.gallery.earlier_copy_destination.is_none());
+        assert!(shown.frame(Vec::new()).is_none(), "reveal must not open or rename");
+        let cell=shown.gallery.drawn_cells.iter().find(|(e,_)|entry_dir(e)==destination).unwrap().1;
+        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(cell).center()),Some(destination.clone()));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir,_)|dir),Some(&destination));
+        assert!(shown.gallery.renaming.is_none());
+        assert!(shown.gallery.earlier_copy_scroll.is_none());
         drop(shown);std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gallery_earlier_copy_exact_show_defers_selection_preserves_navigation_and_refuses_stale() {
+        use crate::alert::{Alert,Answer};
+        use std::path::Path;
+        let (mut shown, stack_a, root) = with_a_stack("earlier-reveal");
+        let store = Arc::clone(&shown.gallery.store);
+        let artwork = |folder: Option<String>| {
+            let dir = store.new_folder(folder);
+            // All artwork tiles below have exactly the same title/size and
+            // absent thumbnail (identical placeholder). No name-based matching.
+            std::fs::write(Path::new(&dir).join("artwork.json"),
+                r#"{"name":"Same","document":{"width":64,"height":32}}"#).unwrap();
+            dir
+        };
+        let b1=artwork(None);
+        let b2=artwork(None);
+        let stack_b=store.stack(vec![b1,b2]);
+        store.rename_stack(stack_a.clone(),"Same stack".into());
+        store.rename_stack(stack_b.clone(),"Same stack".into());
+        for _ in 0..28 { artwork(Some(stack_a.clone())); }
+        for _ in 0..24 { artwork(Some(stack_b.clone())); }
+        let destination=artwork(Some(stack_a.clone()));
+        let decoy=artwork(Some(stack_a.clone()));
+        store.move_entry(destination.clone(),999,None);
+        store.move_entry(decoy.clone(),0,None);
+        let root_copy=artwork(None);
+        for _ in 0..20 { artwork(None); }
+        store.move_entry(root_copy.clone(),999,None);
+        shown.size=vec2(500.,420.);
+        // Completion from A while B is open must not refresh or navigate B.
+        shown.gallery.stack=Some((stack_b.clone(),"Same stack".into()));
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+        let wheel = |y| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0,y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        shown.frame(vec![Event::PointerMoved(pos2(250.,180.))]);
+        shown.frame(vec![wheel(-700.)]);
+        for _ in 0..60 { assert!(shown.frame(Vec::new()).is_none()); }
+        let before=Arc::clone(&shown.gallery.entries);
+        assert!(!shown.gallery.drawn_cells.iter().any(|(e,_)|entry_dir(e)==entry_dir(&before[0])),
+            "B must actually be scrolled before completion");
+        let cells_before=shown.gallery.drawn_cells.clone();
+        let completed = |shown:&mut Shown, target:String| {
+            let task=std::thread::spawn(move||Some(target));
+            let until=Instant::now()+Duration::from_secs(5);
+            while !task.is_finished() {
+                assert!(Instant::now()<until);
+                std::thread::yield_now();
+            }
+            shown.gallery.earlier_copy_job=Some(EarlierCopyJob::Copying(task));
+        };
+        let answer=|shown:&mut Shown,answer|{
+            shown.gallery.restore_alert=Alert::default();
+            shown.gallery.restore_answered(answer);
+        };
+        let pick=entry_dir(&before[0]).to_owned();
+        shown.gallery.selecting=true;
+        shown.gallery.picked=vec![pick.clone()];
+        completed(&mut shown,destination.clone());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert!(shown.gallery.earlier_copy_job.is_some());
+        assert!(!shown.gallery.restore_alert.is_open());
+        assert_eq!(shown.gallery.picked,vec![pick]);
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before));
+        // A separate modal also defers success until it is dismissed.
+        shown.gallery.selecting=false;
+        shown.gallery.picked.clear();
+        shown.gallery.alert.tell("Other","Other modal",None);
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert!(shown.gallery.earlier_copy_job.is_some());
+        shown.gallery.alert=Alert::default();
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(),Some(destination.as_str()));
+        assert_eq!(shown.gallery.folder(),Some(stack_b.clone()));
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before));
+        answer(&mut shown,Answer::First);
+        assert!(shown.gallery.earlier_copy_destination.is_none());
+        assert_eq!(shown.gallery.folder(),Some(stack_b.clone()));
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before));
+        for _ in 0..3 { assert!(shown.frame(Vec::new()).is_none()); }
+        assert_eq!(shown.gallery.drawn_cells,cells_before,"Done preserves the scrolled B view");
+
+        completed(&mut shown,destination.clone());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        // Fresh ordering and actual stack name must win, not cached names.
+        store.rename_stack(stack_a.clone(),"Renamed target stack".into());
+        answer(&mut shown,Answer::Action);
+        assert_eq!(shown.gallery.stack,Some((stack_a.clone(),"Renamed target stack".into())));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir,_)|dir),Some(&destination));
+        for _ in 0..3 { assert!(shown.frame(Vec::new()).is_none()); }
+        let matching=shown.gallery.drawn_cells.iter().filter(|(e,_)|entry_dir(e)==destination).collect::<Vec<_>>();
+        assert_eq!(matching.len(),1,"offscreen exact copy must become visible");
+        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(matching[0].1).center()),Some(destination.clone()));
+        assert!(!shown.gallery.drawn_cells.iter().any(|(e,_)|entry_dir(e)==decoy));
+        assert!(shown.gallery.earlier_copy_scroll.is_none());
+        assert!(shown.gallery.renaming.is_none() && !shown.gallery.selecting && shown.gallery.picked.is_empty());
+        // Manual scroll away cannot snap back to the reveal on later frames.
+        shown.frame(vec![Event::PointerMoved(pos2(250.,180.))]);
+        shown.frame(vec![wheel(10000.)]);
+        for _ in 0..60 { assert!(shown.frame(Vec::new()).is_none()); }
+        assert!(!shown.gallery.drawn_cells.iter().any(|(e,_)|entry_dir(e)==destination));
+        assert!(shown.gallery.drawn_cells.iter().any(|(e,_)|entry_dir(e)==decoy));
+
+        // A normal next navigation does not carry a new reveal request; a stale
+        // destination must never select the same-name decoy or change stack.
+        shown.gallery.stack=Some((stack_b.clone(),"Same stack".into()));
+        shown.gallery.refresh();
+        let before=Arc::clone(&shown.gallery.entries);
+        completed(&mut shown,destination.clone());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        std::fs::remove_dir_all(&destination).unwrap();
+        answer(&mut shown,Answer::Action);
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().title,"Earlier copy unavailable");
+        assert_eq!(shown.gallery.folder(),Some(stack_b.clone()));
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before));
+        assert!(shown.gallery.earlier_copy_destination.is_none());
+        assert!(shown.gallery.earlier_copy_mark.is_none());
+        shown.gallery.restore_alert=Alert::default();
+
+        // Explicit root reveal from B also scrolls to the fresh offscreen row.
+        completed(&mut shown,root_copy.clone());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before));
+        answer(&mut shown,Answer::Action);
+        assert_eq!(shown.gallery.folder(),None);
+        for _ in 0..3 { assert!(shown.frame(Vec::new()).is_none()); }
+        assert!(shown.gallery.drawn_cells.iter().any(|(e,_)|entry_dir(e)==root_copy));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir,_)|dir),Some(&root_copy));
+        assert!(shown.gallery.earlier_copy_scroll.is_none());
+
+        // A moved copy is no longer the exact returned path, even if its
+        // name and thumbnail still exist in B. Refuse the old location.
+        let before=Arc::clone(&shown.gallery.entries);
+        completed(&mut shown,root_copy.clone());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        let before_move=Arc::clone(&shown.gallery.entries);
+        store.move_entry(root_copy.clone(),0,Some(stack_b));
+        answer(&mut shown,Answer::Action);
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().title,"Earlier copy unavailable");
+        assert_eq!(shown.gallery.folder(),None);
+        assert!(Arc::ptr_eq(&shown.gallery.entries,&before_move));
+        assert!(shown.gallery.earlier_copy_mark.is_none());
+        // On a failed job, old success actions do not survive.
+        shown.gallery.restore_alert=Alert::default();
+        let task=std::thread::spawn(||None);
+        while !task.is_finished() { std::thread::yield_now(); }
+        shown.gallery.earlier_copy_job=Some(EarlierCopyJob::Copying(task));
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert!(shown.gallery.earlier_copy_destination.is_none());
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().title,"Couldn't copy earlier version");
+        assert!(!Arc::ptr_eq(&before,&shown.gallery.entries),"same-container success published its fresh listing");
+        drop(shown);std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn earlier_copy_view_rejects_ambiguous_exact_identity() {
+        let artwork=GalleryArtwork { dir:"/gallery/exact".into(), name:"Same".into(), width:1, height:1, modified_ms:0, turns:0 };
+        let one=GalleryEntry::Artwork { artwork:artwork.clone() };
+        let two=GalleryEntry::Stack { dir:"/gallery/stack".into(), name:"Same".into(), artworks:vec![artwork] };
+        assert!(earlier_copy_view(vec![one.clone(),two],"/gallery/exact").is_none());
+        assert!(earlier_copy_view(vec![one.clone()],"/gallery/missing").is_none());
+        assert!(earlier_copy_view(vec![one],"/gallery/exact").is_some());
     }
 
     #[test]
