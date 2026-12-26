@@ -40,6 +40,8 @@ pub const MIN_TEMPERATURE_C: f64 = 5.0;
 pub const MAX_TEMPERATURE_C: f64 = 40.0;
 const DT: f64 = 1.0 / TICKS_PER_MODEL_HOUR as f64;
 const OXYGEN_PER_ACTIVATED_SITE: f64 = 0.65;
+const OXYGEN_SURFACE_EXCHANGE: f64 = 0.10;
+const DIFFUSION_TEMPERATURE_SLOPE: f64 = 0.010;
 const MAGIC: &[u8; 8] = b"PCOILCR1";
 pub const WIRE_LEN: usize = 80 + DEPTH_CELLS * 48;
 
@@ -230,7 +232,7 @@ impl Environment {
     pub fn volatile_exchange(self) -> f64 { self.volatile_exchange }
     pub fn conditioning_exchange(self) -> f64 { self.conditioning_exchange }
     fn reaction_factor(self) -> f64 { 1.0 + 0.035 * (self.temperature_c - 20.0) }
-    fn diffusion_factor(self) -> f64 { 1.0 + 0.010 * (self.temperature_c - 20.0) }
+    fn diffusion_factor(self) -> f64 { 1.0 + DIFFUSION_TEMPERATURE_SLOPE * (self.temperature_c - 20.0) }
 }
 impl Default for Environment {
     fn default() -> Self {
@@ -474,7 +476,7 @@ impl Film {
         // substrate has no flux. Nonlocal sources are not invented.
         let (oxygen, oxygen_boundary) = diffuse(
             old.map(|c| c.oxygen), oxygen_diffusion, h,
-            0.10 * env.exposure * (0.45 + 0.55 * top.permeability()) * td,
+            OXYGEN_SURFACE_EXCHANGE * env.exposure * (0.45 + 0.55 * top.permeability()) * td,
             env.oxygen_activity, 1.0,
         );
         let (volatile, volatile_boundary) = diffuse(
@@ -541,6 +543,60 @@ impl Film {
             && near(inv.initial_volatile, inv.volatile_emitted+inv.volatile_remaining)
     }
 
+    /// Necessary oxygen-depth causality for a wire snapshot, independent of
+    /// its unknown sequence of explicit climates. Let q_i=O_i+0.65(1-U_i):
+    /// reaction only changes its partition, and each old-concentration
+    /// cardinal face is the only exchange with the suffix below that face.
+    /// A uniform column cannot transmit a disturbance from the top beyond
+    /// one face per tick. For zero initial oxygen, nonnegative q gives
+    /// a stronger cumulative arrival bound (see depth_arrival_limits).
+    /// This refuses impossible ledgers, not every possible fabricated
+    /// history; replay is deliberately not inferred from metadata.
+    fn valid_oxygen_depth(&self)->bool{
+        let first_unreached=self.ticks.min(DEPTH_CELLS as u64)as usize;
+        let suffix=&self.cells[first_unreached..];
+        // Initial cells are identical. Until the top disturbance reaches
+        // them, their synchronous local reactions have identical inputs.
+        // Volatile is independent and not part of this oxygen test.
+        let same=|a:&Cell,b:&Cell|
+            a.unreacted==b.unreacted&&a.intermediate==b.intermediate
+            &&a.network==b.network&&a.non_network==b.non_network&&a.oxygen==b.oxygen;
+        if suffix.windows(2).any(|w|!same(&w[0],&w[1])){return false;}
+        let empty=self.initial_oxygen_concentration==0.0;
+        if empty&&suffix.iter().any(|c|c.oxygen!=0.0||c.unreacted!=1.0
+            ||c.intermediate!=0.0||c.network!=0.0||c.non_network!=0.0){
+            return false;
+        }
+
+        // Permeability and exposure are each <=1. Use the largest allowed
+        // temperature factor, original oil/medium diffusion, and actual
+        // depth. Bounds are necessary, not an estimate of the actual flux.
+        let h=self.dz();
+        let factor=1.0+DIFFUSION_TEMPERATURE_SLOPE*(MAX_TEMPERATURE_C-20.0);
+        let face=DT*self.formulation.oil.parameters().diffusion
+            *self.formulation.medium.parameters().diffusion*factor/(h*h);
+        let surface=DT*OXYGEN_SURFACE_EXCHANGE*factor/h;
+        let arrival=empty.then(||depth_arrival_limits(self.ticks,face,surface));
+        let slack=causal_depth_slack(self.ticks);
+        let mut sum=0.0;
+        for (j,c) in self.cells.iter().enumerate().rev(){
+            sum+=c.oxygen+OXYGEN_PER_ACTIVATED_SITE*(1.0-c.unreacted);
+            if j>0{
+                // The interface just above cell j could not transmit a
+                // nonzero original gradient during its first j ticks.
+                // Afterwards each absolute net flux <= face (concentrations
+                // are in [0,1]); local reaction cannot create oxygen.
+                let initial=(DEPTH_CELLS-j)as f64*self.initial_oxygen_concentration;
+                let largest=self.ticks.saturating_sub(j as u64)as f64*face;
+                if (sum-initial).abs()>largest+slack{return false;}
+            }
+            if let Some(limit)=&arrival{
+                if sum>limit[j]+slack{return false;}
+            }
+        }
+        true
+    }
+
     /// Canonical, exact finite snapshot for the independent study kernel.
     /// Host must additionally bind the snapshot to its actual retained
     /// material owner/revision and outer transaction. This is not an
@@ -592,9 +648,33 @@ impl Film {
         }
         let f=Self { formulation,depth,cells,ticks,initial_oxygen_concentration,conditioning,
             oxygen_in,oxygen_out,oxygen_consumed,volatile_emitted };
-        if !at.is_empty() || !f.valid() || f.encode()!=bytes { return Err(Error::Wire); }
+        // The runtime finite-volume solver remains byte-for-byte the
+        // same. Check necessary causal depth budgets at wire admission,
+        // not inside each repeated chemistry/age model substep.
+        if !at.is_empty() || !f.valid() || !f.valid_oxygen_depth() || f.encode()!=bytes { return Err(Error::Wire); }
         Ok(f)
     }
+}
+
+/// Upper envelope for nonnegative initially absent or depleted quantities
+/// with the only external input at depth zero. For suffix S_j the actual
+/// single cardinal face gives S_j(t+1)-S_j(t)<=face*S_{j-1}(t), while
+/// S_0(t)<=surface*t. Repeated summation yields
+/// S_j(t)<=surface*face^j*C(t,j+1). Evaluate only eight terms (no replay,
+/// power/factorial overflow, or work proportional to the archived clock).
+fn depth_arrival_limits(ticks:u64,face:f64,surface:f64)->[f64;DEPTH_CELLS]{
+    let mut bound=surface*ticks as f64;
+    std::array::from_fn(|j|{
+        if j>0{
+            bound*=face*ticks.saturating_sub(j as u64)as f64/(j+1)as f64;
+        }
+        bound
+    })
+}
+/// Deliberately generous accumulated floating-point tolerance in eight
+/// normalized concentrations, not an additional oxygen/solvent source.
+fn causal_depth_slack(ticks:u64)->f64{
+    2.0e-10*(1.0+DEPTH_CELLS as f64)+ticks as f64*2.0e-13
 }
 
 /// Simultaneous conservative interface flux: old concentration differences
@@ -662,6 +742,99 @@ mod tests {
         assert!(i.oxygen_balance_error().abs()<1.0e-9,"{i:?}");
         assert!(i.volatile_balance_error().abs()<1.0e-9,"{i:?}");
         assert!(i.oxygen_consumed>=0.0&&i.volatile_emitted>=0.0);
+    }
+
+    #[test]
+    fn canonical_oxygen_depth_rejects_balanced_teleport_before_or_after_first_arrival(){
+        // All three impossible snapshots pass the ordinary finite global
+        // ledger and canonical encoding. They refuse specifically at the
+        // new necessary depth-causality admission.
+        let mut early=standard(1.);
+        early.ticks=1;
+        early.cells[7].oxygen=0.008;
+        early.oxygen_in=0.001;
+        assert!(early.valid(),"original global ledger is satisfied");
+        assert!(!early.valid_oxygen_depth());
+        assert_eq!(Film::decode(&early.encode()),Err(Error::Wire));
+
+        // An oxygen-free deep cell also cannot consume oxygen/react long
+        // before the sole exposed boundary has had time to reach it.
+        let mut reacted=standard(1.);
+        reacted.ticks=1;
+        reacted.cells[7].unreacted=0.99;
+        reacted.cells[7].intermediate=0.01;
+        let consumed=(1.0-reacted.cells[7].unreacted)*OXYGEN_PER_ACTIVATED_SITE*reacted.dz();
+        reacted.oxygen_in=consumed;reacted.oxygen_consumed=consumed;
+        assert!(reacted.valid());
+        assert!(!reacted.valid_oxygen_depth());
+        assert_eq!(Film::decode(&reacted.encode()),Err(Error::Wire));
+
+        // At eight ticks the bottom is no longer outside the finite
+        // frontier. Its fake 0.001 concentration is below even one maximum
+        // face flux (0.0336), but well above the entire physically
+        // reachable zero-initial suffix-arrival envelope (~5.8e-12).
+        let mut late=standard(1.);
+        late.ticks=8;
+        late.cells[7].oxygen=0.001;
+        late.oxygen_in=0.000125;
+        let limit=depth_arrival_limits(8,0.0336,0.12)[7];
+        assert!((limit-5.8017122855965124e-12).abs()<1e-24);
+        assert!(late.cells[7].oxygen<0.0336&&late.cells[7].oxygen>limit+causal_depth_slack(8));
+        assert!(late.valid());
+        assert!(!late.valid_oxygen_depth());
+        assert_eq!(Film::decode(&late.encode()),Err(Error::Wire));
+
+        // Uniform pre-existing dissolved oxygen can be consumed locally;
+        // do not use the zero-initial arrival bound on it. Its deep suffix
+        // ledger still cannot be shifted by more than the actual interface
+        // could have passed after that interface first sees a disturbance.
+        let mut shifted=fresh(1.,OilFamily::LinseedLike,Medium::Neat,0.5);
+        shifted.ticks=8;
+        shifted.cells[6].oxygen=0.3;
+        shifted.cells[7].oxygen=0.7;
+        assert!(shifted.valid(),"equal and opposite depth shifts conserve the global total");
+        assert!(!shifted.valid_oxygen_depth());
+        assert_eq!(Film::decode(&shifted.encode()),Err(Error::Wire));
+    }
+
+    #[test]
+    fn actual_oxygen_frontier_and_independent_depth_climates_keep_exact_canonical_replay(){
+        let mut real=standard(1.);
+        let hot=env(40.,0.5,1.,1.);
+        real.advance(hot,1).unwrap();
+        assert!(real.cells()[0].oxygen>0.0);
+        assert!(real.cells()[1..].iter().all(|c|*c==Cell::fresh(0.0,0.0)));
+        assert_eq!(Film::decode(&real.encode()).unwrap(),real);
+        real.advance(hot,7).unwrap();
+        let bottom=real.cells()[7];
+        let arrived=bottom.oxygen+OXYGEN_PER_ACTIVATED_SITE*(1.0-bottom.unreacted);
+        assert!(arrived>0.0&&arrived<depth_arrival_limits(8,0.0336,0.12)[7]);
+        assert_eq!(Film::decode(&real.encode()).unwrap(),real);
+
+        // Real mixed explicit climates, initial zero and nonzero, fastest
+        // and slowest depth geometries and every oil/medium. Positive
+        // oxygen entry and release or a closed boundary all remain legal.
+        for oil in OilFamily::ALL{for medium in Medium::ALL{
+            for depth in [MIN_DEPTH,MAX_DEPTH]{for initial in [0.,0.4]{
+                let mut whole=fresh(depth,oil,medium,initial);
+                let mut replay=whole;
+                for (ticks,climate) in [
+                    (1,env(40.,0.05,1.,1.)),
+                    (1,env(20.,0.3,0.,1.)),
+                    (2,Environment::new_independent(5.,0.95,1.,0.,0.6,0.4).unwrap()),
+                    (3,Environment::new_independent(31.,0.3,0.4,0.8,0.,1.).unwrap()),
+                    (1,env(40.,0.7,1.,1.)),
+                    (17,env(5.,0.5,0.,1.)),
+                    (127,env(25.,0.4,0.3,0.6)),
+                ]{
+                    whole.advance(climate,ticks).unwrap();replay.advance(climate,ticks).unwrap();
+                    assert!(whole.valid_oxygen_depth());
+                    let wire=replay.encode();replay=Film::decode(&wire).unwrap();
+                    assert_eq!(whole.encode(),replay.encode());
+                    conserved(&whole);
+                }
+            }}
+        }}
     }
 
     #[test]

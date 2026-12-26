@@ -932,6 +932,32 @@ mod tests {
     }
 
     #[test]
+    fn actual_age_book_refuses_balanced_impossible_deep_oxygen_without_changing_stock(){
+        let mut l=layer(4,2);
+        let original=stock([400,0,0,0,400]);
+        let mut fresh=l.fresh_supply(original,Formulation::default(),1.,0.,0.5).unwrap();
+        let id=l.deposit(l.owner(),&mut fresh,0,true,original.volume()).unwrap().cohort;
+        let before=full_small(&l);let totals=l.custody();
+        l.advance(l.owner(),Environment::new(20.,0.5,0.,0.).unwrap(),8).unwrap();
+        let raw=full_small(&l);let valid=l.encode();
+        assert_eq!(raw,before);assert_eq!(l.custody(),totals);
+        assert_eq!(l.cohort(id).unwrap().network_q16(),0);
+        assert_eq!(Layer::decode_checked(l.owner(),&valid,&raw).unwrap(),l);
+        // Correct owner, revision, age/birth, all raw planes and network
+        // remain identical. Change only a globally balanced impossible
+        // oxygen distribution in the actual nested canonical chemistry.
+        let mut fake=valid.clone();
+        let chemistry=HEADER+8; // first cohort's birth precedes its real PCOILCR1 record
+        assert_eq!(&fake[chemistry..chemistry+8],b"PCOILCR1");
+        let oxygen_in=chemistry+48;
+        let bottom_oxygen=chemistry+80+7*48+32;
+        fake[oxygen_in..oxygen_in+8].copy_from_slice(&0.000125f64.to_le_bytes());
+        fake[bottom_oxygen..bottom_oxygen+8].copy_from_slice(&0.001f64.to_le_bytes());
+        assert_eq!(Layer::decode_checked(l.owner(),&fake,&raw),Err(Error::Chemistry(curing::Error::Wire)));
+        assert_eq!(l.encode(),valid);assert_eq!(full_small(&l),raw);assert_eq!(l.custody(),totals);
+    }
+
+    #[test]
     fn finite_fresh_source_exact_debit_same_birth_merge_and_revision_guard() {
         let mut l=layer(4,2);
         let original=stock([400,300,200,100,1000]);

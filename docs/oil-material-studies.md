@@ -48,7 +48,16 @@ conditioning affect the modeled profiles. Volatile loss is separate from
 chemical-network development. Time is advanced only by explicit fixed-step
 model controls; nothing advances on render, sleep, reopening or wall-clock
 elapsed time. The studio compares depth curves and numerical inventories, and
-can prepare a model sample's absolute fixed-fraction target.
+can prepare a model sample's absolute fixed-fraction target. Canonical saved
+chemistry now also checks necessary oxygen-depth causality: reaction only
+partitions local oxygen/consumed equivalents, a boundary disturbance reaches
+at most one adjacent depth cell per tick, and cumulative suffix inventories
+are bounded by the actual face diffusion and top exchange parameters.
+With initially zero dissolved oxygen, a stronger repeated-summation bound
+limits arrival at each depth. A balanced but physically unreachable deep
+oxygen snapshot is refused, not repaired or re-simulated. This does not
+authenticate a historical climate schedule, calibrate real paint, change the
+wire format, or change any valid model advance or stored pigment quantities.
 
 The next-advance conditions begin with the original linked exposed-surface
 factor. **Independent boundary exchange** optionally separates oxygen
