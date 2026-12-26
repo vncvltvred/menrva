@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Points the Nix package (package.nix) at a release: writes release.json, beside this script, from
 # the release's SHA256SUMS.txt. Run it once the release is published, then commit release.json.
-# Needs curl and sed, no Nix.
+# Needs Bash, curl and standard GNU coreutils, no Nix.
 #
 # Usage: packaging/nix/update.sh <tag>      (v0.0.9-beta)
 set -euo pipefail
@@ -41,7 +41,14 @@ if has_name menrva x86_64 || has_name menrva aarch64; then stem=menrva; fi
 X86_64="$(sum "$stem" x86_64)"
 AARCH64="$(sum "$stem" aarch64)"
 
-cat >"$HERE/release.json" <<JSON
+# Do not truncate the previous receipt before every checked byte is staged.
+# A same-directory rename publishes either the old or the complete new JSON.
+receipt="$HERE/release.json"
+[[ ! -L "$receipt" && ( ! -e "$receipt" || -f "$receipt" ) ]] ||
+  { echo 'release.json is not a regular receipt' >&2; exit 1; }
+temporary="$(mktemp "$HERE/.release.json.XXXXXXXX")"
+trap 'rm -f -- "$temporary"' EXIT
+cat >"$temporary" <<JSON
 {
   "version": "$VERSION",
   "assetStem": "$stem",
@@ -52,4 +59,7 @@ cat >"$HERE/release.json" <<JSON
   }
 }
 JSON
+chmod 0644 "$temporary"
+mv -fT -- "$temporary" "$receipt"
+trap - EXIT
 echo "release.json is at $TAG"

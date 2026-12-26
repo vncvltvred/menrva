@@ -1,5 +1,5 @@
 # The .deb (nfpm: https://nfpm.goreleaser.com). Run by package.sh, which stages the file tree,
-# puts its path for ${STAGE} (nfpm doesn't expand variables in `src`) and exports VERSION and
+# encodes its path for ${STAGE} as a quoted scalar (nfpm doesn't expand variables in `src`) and exports VERSION and
 # NFPM_ARCH.
 name: procraft
 arch: ${NFPM_ARCH}
@@ -37,6 +37,9 @@ recommends:
   - mesa-vulkan-drivers
   - shared-mime-info
   - desktop-file-utils
+  - xdg-utils
+  - zenity
+  - libdbus-1-3
   # OpenGL, where a GPU has no Vulkan: read when the app starts, not linked
   - libegl1
   - xdg-desktop-portal

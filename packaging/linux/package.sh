@@ -28,6 +28,18 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+# Validate the entire selection before any build, mkdir, cleanup or download.
+# read -a splits only this explicit list; no pathname glob expansion.
+read -r -a requested_formats <<< "$FORMATS"
+(( ${#requested_formats[@]} > 0 )) || { echo "no package formats selected" >&2; exit 2; }
+validated_formats=""
+for format in "${requested_formats[@]}"; do
+  case "$format" in appimage|deb|tar) ;; *) echo "unsupported package format: $format" >&2; exit 2 ;; esac
+  case " $validated_formats " in *" $format "*) echo "duplicate package format: $format" >&2; exit 2 ;; esac
+  validated_formats="${validated_formats:+$validated_formats }$format"
+done
+[[ "$FORMATS" != *$'\n'* && "$FORMATS" != *$'\r'* ]] || { echo "multiline format list" >&2; exit 2; }
+FORMATS="$validated_formats"
 VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\r')}"
 [ -n "$VERSION" ] || { echo "no application version" >&2; exit 2; }
 export PROCRAFT_APP_VERSION="$VERSION"

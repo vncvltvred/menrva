@@ -106,6 +106,7 @@ jobs:
       - name: Check release and packaging contracts
         run: |
           bash packaging/release-test.sh
+          python3 -B packaging/linux/package-custody-test.py
           bash packaging/macos/signing-test.sh
           python3 -I packaging/rebrand-test.py
           python3 -I packaging/iphone-mini-test.py
