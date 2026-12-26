@@ -5,12 +5,15 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import hex.vncvltvred.menrva.core.FolderAccess
 import hex.vncvltvred.menrva.core.FolderEntry
 import hex.vncvltvred.menrva.core.FolderException
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 
 /**
  * The folders picked with the system's folder picker (a document tree, its permission kept), as the
@@ -23,39 +26,67 @@ class SystemFolders(context: Context) : FolderAccess {
     private val resolver: ContentResolver = context.applicationContext.contentResolver
 
     /** A file of the folder: its document, name, size and when it last changed. */
-    private class Child(val uri: Uri, val name: String, val size: Long, val modified: Long, val flags: Int)
+    private class Child(val uri: Uri, val name: String, val size: Long, val modified: Long, val flags: Int, val mime: String?)
 
+    @Synchronized
     override fun list(location: String): List<FolderEntry> =
         reaching(location) { tree -> children(tree).filter { listed(it.name) }.map { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) } }
 
+    @Synchronized
     override fun writeWhole(location: String, name: String, from: String): FolderEntry = reaching(location) { tree ->
-        if (!plainName(name)) throw FolderException.Failed(tr("{0} isn't a file's name", name))
+        if (!plainName(name) || !listed(name)) throw FolderException.Failed(tr("{0} isn't a file's name", name))
         val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        val hidden = keepsHidden(tree.authority)
-        val before = children(tree)
-        // what an earlier write cut short left: the app's own
-        before.filter { it.name == partialName(name, hidden) || it.name == asideName(name, hidden) }.forEach { runCatching { DocumentsContract.deleteDocument(resolver, it.uri) } }
-        val partial = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", partialName(name, hidden))
-            ?: throw FolderException.Failed(tr("{0} couldn't be begun", name))
-        try {
-            resolver.openFileDescriptor(partial, "w")?.use { fd ->
-                java.io.FileOutputStream(fd.fileDescriptor).use { out ->
-                    File(from).inputStream().use { it.copyTo(out, 1 shl 16) }
-                    out.flush()
-                    runCatching { out.fd.sync() }
-                }
-            } ?: throw FolderException.Failed(tr("{0} couldn't be written", name))
-        } catch (e: Exception) {
-            runCatching { DocumentsContract.deleteDocument(resolver, partial) }
-            throw failed(e)
+        // A provider may return a document URI without its tree segment or a new document ID.
+        // Canonicalize only the same provider's exact document ID; the fresh child listing
+        // must still prove this ID at the requested name.
+        fun childUri(uri: Uri?): Uri? {
+            if (uri == null || uri.authority != tree.authority) return null
+            return DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(uri))
         }
-        val there = before.firstOrNull { it.name == name }
-        val placed = putInPlace(partial, there, name, hidden)
-        children(tree).firstOrNull { it.uri == placed || it.name == name }
-            ?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
-            ?: throw FolderException.Failed(tr("{0} wasn't written", name))
+        val port = object : ReplacementFolder<Uri> {
+            override fun entries() = children(tree, includeDirectories = true).map {
+                ReplacementItem(it.uri, it.name, it.size, it.modified,
+                    it.mime != null && it.mime != Document.MIME_TYPE_DIR,
+                    it.flags and Document.FLAG_SUPPORTS_RENAME != 0)
+            }
+            override fun create(name: String): Uri? =
+                childUri(DocumentsContract.createDocument(resolver, parent, "application/octet-stream", name))
+            override fun fill(id: Uri): WholeFingerprint {
+                val source = File(from)
+                if (!source.isFile) throw IOException(tr("{0} couldn't be read", name))
+                val expected = source.length()
+                // The source is opened before even the NEW temporary document's descriptor.
+                // Null source/output, short copy or close failure is never a successful write.
+                val copied = source.inputStream().use { input ->
+                    val fd = resolver.openFileDescriptor(id, "w") ?: throw IOException(tr("{0} couldn't be written", name))
+                    ParcelFileDescriptor.AutoCloseOutputStream(fd).use { out ->
+                        fingerprint(input, out, expected).also {
+                            out.flush()
+                            // Some providers use pipes; a real durable sync isn't always available.
+                            runCatching { out.fd.sync() }
+                        }
+                    }
+                }
+                if (copied.bytes != expected || source.length() != expected) throw IOException(tr("{0} couldn't be written", name))
+                return copied
+            }
+            override fun measure(id: Uri): WholeFingerprint =
+                (resolver.openInputStream(id) ?: throw IOException(tr("{0} couldn't be read", name))).use { fingerprint(it) }
+            override fun rename(id: Uri, name: String): Uri? = childUri(DocumentsContract.renameDocument(resolver, id, name))
+            override fun delete(id: Uri): Boolean = DocumentsContract.deleteDocument(resolver, id)
+        }
+        try {
+            val placed = SystemFolderReplacement.put(port, name, keepsHidden(tree.authority), UUID.randomUUID().toString())
+            FolderEntry(placed.name, placed.size.coerceAtLeast(0).toULong(), placed.modified)
+        } catch (e: ReplacementRefused) {
+            val recovery = e.recoveryName
+            throw FolderException.Failed(if (recovery != null)
+                tr("A replacement may have left {0}. Preserve recovery files and inspect the destination before trying again.", recovery)
+            else tr("{0} couldn't be kept", name) + ": " + (e.message ?: ""))
+        }
     }
 
+    @Synchronized
     override fun readWhole(location: String, name: String, to: String): Unit = reaching(location) { tree ->
         val child = children(tree).firstOrNull { it.name == name } ?: throw FolderException.Failed(tr("{0} isn't there", name))
         val target = File(to)
@@ -74,6 +105,7 @@ class SystemFolders(context: Context) : FolderAccess {
         }
     }
 
+    @Synchronized
     override fun rename(location: String, from: String, to: String): FolderEntry = reaching(location) { tree ->
         if (!plainName(from) || !plainName(to)) throw FolderException.Failed(tr("{0} isn't a file's name", to))
         val before = children(tree)
@@ -88,47 +120,27 @@ class SystemFolders(context: Context) : FolderAccess {
             ?: throw FolderException.Failed(tr("{0} wasn't found once renamed", to))
     }
 
-    /**
-     * The whole file written at [partial] put where [there] (the file of that [name] there now, if
-     * any) is: the old one moved aside (under a [hidden] name where the folder keeps one), the new
-     * one named in its place, then the old one let go, so there is a whole file under its name
-     * throughout but for a rename's moment. A provider that can't rename has the new one copied
-     * over the old.
-     */
-    private fun putInPlace(partial: Uri, there: Child?, name: String, hidden: Boolean): Uri {
-        if (there != null && there.flags and Document.FLAG_SUPPORTS_RENAME == 0) {
-            try {
-                resolver.openOutputStream(there.uri, "wt")?.use { out -> resolver.openInputStream(partial)?.use { it.copyTo(out, 1 shl 16) } }
-            } catch (e: Exception) {
-                throw failed(e)
-            } finally {
-                runCatching { DocumentsContract.deleteDocument(resolver, partial) }
-            }
-            return there.uri
-        }
-        val aside = there?.let { DocumentsContract.renameDocument(resolver, it.uri, asideName(name, hidden)) ?: throw FolderException.Failed(tr("{0} couldn't be replaced", name)) }
-        val placed = runCatching { DocumentsContract.renameDocument(resolver, partial, name) }.getOrNull()
-        if (placed == null) {
-            // the old one back in its place, untouched
-            aside?.let { runCatching { DocumentsContract.renameDocument(resolver, it, name) } }
-            runCatching { DocumentsContract.deleteDocument(resolver, partial) }
-            throw FolderException.Failed(tr("{0} couldn't be put in place", name))
-        }
-        aside?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
-        return placed
-    }
-
-    /** The files directly in the folder [tree], its folders left out. */
-    private fun children(tree: Uri): List<Child> {
+    /** The files directly in the folder; the writer also sees directory-name collisions. */
+    private fun children(tree: Uri, includeDirectories: Boolean = false): List<Child> {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS)
         val found = mutableListOf<Child>()
         (resolver.query(children, columns, null, null, null) ?: throw FolderException.Unreachable(tr("the folder can't be read"))).use { c ->
+            // A cloud provider can return a partial listing while loading. Such a listing cannot
+            // prove a destination is unoccupied or an existing recovery identity is still unique.
+            if (includeDirectories && c.extras.getBoolean(DocumentsContract.EXTRA_LOADING, false)) {
+                throw FolderException.Failed(tr("the folder can't be read"))
+            }
             while (c.moveToNext()) {
-                val id = c.getString(0) ?: continue
-                val name = c.getString(1) ?: continue
-                if (c.getString(4) == Document.MIME_TYPE_DIR) continue
-                found += Child(DocumentsContract.buildDocumentUriUsingTree(tree, id), name, if (c.isNull(2)) 0 else c.getLong(2), if (c.isNull(3)) 0 else c.getLong(3), if (c.isNull(5)) 0 else c.getInt(5))
+                val id = c.getString(0)
+                val name = c.getString(1)
+                if (id == null || name == null) {
+                    if (includeDirectories) throw FolderException.Failed(tr("the folder can't be read"))
+                    continue
+                }
+                val mime = c.getString(4)
+                if (!includeDirectories && mime == Document.MIME_TYPE_DIR) continue
+                found += Child(DocumentsContract.buildDocumentUriUsingTree(tree, id), name, if (c.isNull(2)) 0 else c.getLong(2), if (c.isNull(3)) 0 else c.getLong(3), if (c.isNull(5)) 0 else c.getInt(5), mime)
             }
         }
         return found
@@ -160,10 +172,10 @@ class SystemFolders(context: Context) : FolderAccess {
         /** The permission the app keeps to a folder picked with the system's picker. */
         const val KEPT = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
-        /** Where a file named [name] is written before it is whole: beside it, [hidden] where the folder keeps hidden files (see [keepsHidden]). */
+        /** Legacy marker names, retained for recognition and recovery of interrupted old versions. */
         fun partialName(name: String, hidden: Boolean = true) = if (hidden) ".$name$PARTIAL" else "$name$PARTIAL"
 
-        /** Where the file named [name] waits while its new one takes its name: beside it, [hidden] as [partialName] is. */
+        /** Legacy original-recovery marker. New writes reserve a unique name, never adopt this. */
         fun asideName(name: String, hidden: Boolean = true) = if (hidden) ".$name$ASIDE" else "$name$ASIDE"
 
         /** What the names of a file being written or replaced end with (see [partialName], [asideName]). */
