@@ -95,6 +95,7 @@ jobs:
         run: |
           bash packaging/release-test.sh
           python3 packaging/android-release-verify.py --self-test
+          python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
       - id: v
@@ -194,6 +195,8 @@ jobs:
     needs: [resolve-release, stock-quick-looks]
     name: APK
     runs-on: ubuntu-24.04
+    outputs:
+      pocket_version: ${{ steps.assemble.outputs.pocket_version }}
     steps:
       - name: Require Android release signing key
         if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
@@ -261,6 +264,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build
+        id: assemble
         working-directory: android
         env:
           VERSION: ${{ needs.resolve-release.outputs.version }}
@@ -289,6 +293,7 @@ jobs:
           aapt2="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt2"
           env -u PROCRAFT_KEYSTORE -u PROCRAFT_KEYSTORE_PASSWORD -u PROCRAFT_KEY_ALIAS -u PROCRAFT_KEY_PASSWORD \
             python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$pocket" "$pocket_build" >>"$GITHUB_STEP_SUMMARY"
+          echo "pocket_version=$pocket" >>"$GITHUB_OUTPUT"
 
       - name: APK
         run: |
@@ -757,12 +762,28 @@ jobs:
         with:
           fetch-depth: 0
           filter: tree:0
+      # Other tags only need the small packaging validator, not native sources/assets.
+      - uses: actions/checkout@v4
+        if: ${{ needs.resolve-release.outputs.nightly != 'true' }}
+        with:
+          sparse-checkout: packaging
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          merge-multiple: true
-          path: dist
+          merge-multiple: false
+          path: ${{ runner.temp }}/release-inputs
+
+      - name: Validate and stage release files by producer
+        env:
+          POCKET_VERSION: ${{ needs.apk.outputs.pocket_version }}
+          RELEASE_ALLOW_LINUX_ARM: ${{ !github.event.repository.private }}
+          RELEASE_ALLOW_MACOS: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
+          RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
+          # The exact eligibility expression supplied to both Linux packagers.
+          PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
+        run: python3 -I packaging/release-inventory.py "$RUNNER_TEMP/release-inputs" dist >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check optional Apple release files
         run: |

@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Stage the exact release asset inventory from separately downloaded producers.
+
+This is a custody/name/type check, not package signing or native verification.
+Those remain with the existing packaging steps. No artifact is executed here.
+"""
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import sys
+import tempfile
+
+
+REQUIRED = {"release-apk", "release-desktop-windows-x64",
+            "release-desktop-linux-x86_64"}
+ALWAYS_OPTIONAL = "release-desktop-windows-arm64"
+GATED = {
+    "RELEASE_ALLOW_LINUX_ARM": "release-desktop-linux-aarch64",
+    "RELEASE_ALLOW_MACOS": "release-desktop-macos-universal",
+    "RELEASE_ALLOW_IPADOS": "release-ipados",
+}
+LINUX_ARCHES = ("x86_64", "aarch64")
+VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,127}", re.ASCII)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def policy(environment, version, locator):
+    allowed = REQUIRED | {ALWAYS_OPTIONAL}
+    for key, producer in GATED.items():
+        value = environment.get(key)
+        require(value in ("true", "false"), f"missing/invalid producer gate {key}")
+        if value == "true":
+            allowed.add(producer)
+    # The Linux packager already owns this rule (including non-nightly
+    # beta/rc tags in the resolver's latest channel). Reuse it exactly.
+    require(environment.get("PROCRAFT_APPIMAGE_PUBLIC_RELEASE") in ("true", "false"),
+            "missing/invalid AppImage release gate")
+    zsync = {arch for arch in LINUX_ARCHES if locator(version, arch, environment)}
+    return allowed, zsync
+
+
+def inventory(version, pocket, allowed, zsync):
+    require(VERSION.fullmatch(version) and VERSION.fullmatch(pocket),
+            "missing/unsafe release or verified Pocket version")
+    expected = {
+        "release-apk": {f"procraft-{edition}-android-{abi}.apk"
+                        for edition in (version, f"pocket-{pocket}")
+                        for abi in ("arm64", "legacy-armeabi-v7a", "x86_64")},
+        "release-desktop-macos-universal": {f"procraft-{version}-macos-universal.dmg"},
+        "release-ipados": {f"procraft-{version}-ipados-unsigned.ipa"},
+    }
+    for arch in ("x64", "arm64"):
+        expected[f"release-desktop-windows-{arch}"] = {
+            f"procraft-{version}-windows-{arch}{suffix}"
+            for suffix in (".msi", "-portable.zip")}
+    for arch in LINUX_ARCHES:
+        suffixes = [".AppImage", ".deb", ".tar.gz"]
+        if arch in zsync:
+            suffixes.append(".AppImage.zsync")
+        expected[f"release-desktop-linux-{arch}"] = {
+            f"procraft-{version}-linux-{arch}{suffix}" for suffix in suffixes}
+    return {name: files for name, files in expected.items() if name in allowed}
+
+
+def plan(root, expected):
+    require(stat.S_ISDIR(root.lstat().st_mode), "release inputs must be a real directory")
+    bundles = {p.name: p for p in root.iterdir()}
+    require(REQUIRED <= bundles.keys() <= expected.keys(),
+            f"missing producers {sorted(REQUIRED - bundles.keys())!r}; "
+            f"unknown/disabled producers {sorted(bundles.keys() - expected.keys())!r}")
+    files = {}
+    found = {}
+    for name, folder in sorted(bundles.items()):
+        require(stat.S_ISDIR(folder.lstat().st_mode), f"invalid producer directory {name!r}")
+        found[name] = set()
+        for src in folder.iterdir():
+            require(src.name not in files,
+                    f"duplicate asset {src.name!r} from {name!r} and {files.get(src.name)!r}")
+            info = src.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_size > 0,
+                    f"asset must be a nonempty regular file: {str(src)!r}")
+            files[src.name] = src
+            found[name].add(src.name)
+    for name, actual in found.items():
+        missing, unexpected = expected[name] - actual, actual - expected[name]
+        require(not missing and not unexpected,
+                f"{name} inventory mismatch: missing {sorted(missing)!r}; "
+                f"unexpected {sorted(unexpected)!r}")
+    return files, found
+
+
+def stage(root, dist, expected):
+    require(not os.path.lexists(dist), "release staging directory already exists")
+    files, found = plan(root, expected)
+    # No merged output before every bundle passes. Move exact bytes instead
+    # of retaining another large copy on the usual same-filesystem runner.
+    dist.mkdir()
+    for name, src in sorted(files.items()):
+        shutil.move(src, dist / name)
+    for name, names in sorted(found.items()):
+        print(f"- {name}: staged {len(names)} exact expected assets.")
+    print(f"Validated producer inventory: {len(files)} nonempty assets before checksums.")
+
+
+def self_test(locator):
+    stable = "0.0.10-beta"
+    nightly = stable + "-nightly.20261225.1"
+    pocket = "0.0.1-alpha"
+    # Independent miniature inventories, not generated by inventory().
+    def fixture(root, v, p, zsync, optional):
+        dirs = {
+            "release-apk": [
+                f"procraft-{v}-android-arm64.apk", f"procraft-{v}-android-legacy-armeabi-v7a.apk",
+                f"procraft-{v}-android-x86_64.apk", f"procraft-pocket-{p}-android-arm64.apk",
+                f"procraft-pocket-{p}-android-legacy-armeabi-v7a.apk",
+                f"procraft-pocket-{p}-android-x86_64.apk"],
+            "release-desktop-windows-x64": [
+                f"procraft-{v}-windows-x64.msi", f"procraft-{v}-windows-x64-portable.zip"],
+            "release-desktop-linux-x86_64": [
+                f"procraft-{v}-linux-x86_64.AppImage", f"procraft-{v}-linux-x86_64.deb",
+                f"procraft-{v}-linux-x86_64.tar.gz"],
+        }
+        if optional:
+            dirs.update({
+                "release-desktop-windows-arm64": [
+                    f"procraft-{v}-windows-arm64.msi", f"procraft-{v}-windows-arm64-portable.zip"],
+                "release-desktop-linux-aarch64": [
+                    f"procraft-{v}-linux-aarch64.AppImage", f"procraft-{v}-linux-aarch64.deb",
+                    f"procraft-{v}-linux-aarch64.tar.gz"],
+                "release-desktop-macos-universal": [f"procraft-{v}-macos-universal.dmg"],
+                "release-ipados": [f"procraft-{v}-ipados-unsigned.ipa"],
+            })
+        if zsync:
+            for arch in LINUX_ARCHES if optional else ("x86_64",):
+                dirs[f"release-desktop-linux-{arch}"].append(f"procraft-{v}-linux-{arch}.AppImage.zsync")
+        root.mkdir()
+        payload = {}
+        for producer, names in dirs.items():
+            folder = root / producer
+            folder.mkdir()
+            for name in names:
+                payload[name] = (producer + ":" + name).encode("ascii")
+                (folder / name).write_bytes(payload[name])
+        return payload
+
+    def config(version, public=True, optional=True):
+        setting = str(optional and public).lower()
+        return {
+            "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag",
+            "GITHUB_REF_NAME": "v" + version, "GITHUB_REF": "refs/tags/v" + version,
+            "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "actual-owner/fork",
+            "PROCRAFT_APPIMAGE_PUBLIC_RELEASE": str(public and version == stable).lower(),
+            "RELEASE_ALLOW_LINUX_ARM": setting, "RELEASE_ALLOW_MACOS": setting,
+            "RELEASE_ALLOW_IPADOS": setting,
+        }
+
+    def spec(version, p, public=True, optional=True):
+        allowed, zsync = policy(config(version, public, optional), version, locator)
+        return inventory(version, p, allowed, zsync)
+
+    with tempfile.TemporaryDirectory(prefix="procraft-release-inventory-") as temp:
+        base = Path(temp)
+        valid = (
+            (stable, pocket, True, True, True, 20),
+            (stable, pocket, True, True, False, 12),  # all optional jobs may be absent
+            (stable, pocket, False, False, False, 11),  # private, no update companions
+            (nightly, pocket + "-nightly.20261225.1", True, True, True, 18),
+        )
+        for i, (v, p, public, enabled, present, count) in enumerate(valid):
+            root, dist = base / f"valid-{i}", base / f"dist-{i}"
+            payload = fixture(root, v, p, public and v == stable, present)
+            stage(root, dist, spec(v, p, public, enabled))
+            assert len(payload) == count
+            assert {f.name: f.read_bytes() for f in dist.iterdir()} == payload
+
+        apk = "release-apk"
+        win = "release-desktop-windows-x64"
+        lin = "release-desktop-linux-x86_64"
+        arm = "release-desktop-linux-aarch64"
+        mac = "release-desktop-macos-universal"
+        ipad = "release-ipados"
+        full_name = f"procraft-{stable}-android-arm64.apk"
+        side = f"procraft-{stable}-linux-x86_64.AppImage.zsync"
+        dmg = f"procraft-{stable}-macos-universal.dmg"
+        ipa = f"procraft-{stable}-ipados-unsigned.ipa"
+        negative = (
+            ("missing producer", lambda r: shutil.rmtree(r / win), "missing producers"),
+            ("collision", lambda r: (r / win / full_name).write_bytes(b"collision"), "duplicate asset"),
+            ("missing mandatory", lambda r: (r / apk / full_name).unlink(), "inventory mismatch"),
+            ("stale version", lambda r: (r / apk / full_name).rename(r / apk / "procraft-0.0.9-android-arm64.apk"), "inventory mismatch"),
+            ("wrong Pocket", lambda r: (r / apk / f"procraft-pocket-{pocket}-android-arm64.apk").rename(r / apk / "procraft-pocket-1.2.3-android-arm64.apk"), "inventory mismatch"),
+            ("swapped producer", lambda r: (r / apk / full_name).rename(r / win / full_name), "inventory mismatch"),
+            ("missing eligible sidecar", lambda r: (r / lin / side).unlink(), "inventory mismatch"),
+            ("ARM sidecar misplaced", lambda r: (r / arm / f"procraft-{stable}-linux-aarch64.AppImage.zsync").rename(r / lin / f"procraft-{stable}-linux-aarch64.AppImage.zsync"), "inventory mismatch"),
+            ("empty DMG", lambda r: (r / mac / dmg).write_bytes(b""), "nonempty regular file"),
+            ("signed IPA", lambda r: (r / ipad / ipa).rename(r / ipad / f"procraft-{stable}-ipados.ipa"), "inventory mismatch"),
+            ("nested entry", lambda r: (r / apk / "nested").mkdir(), "nonempty regular file"),
+            ("symlink asset", lambda r: (r / apk / "alias").symlink_to(r / apk / full_name), "nonempty regular file"),
+            ("missing symlink", lambda r: (r / apk / "dangling").symlink_to(r / "absent"), "nonempty regular file"),
+            ("symlink bundle", lambda r: (shutil.rmtree(r / mac), (r / mac).symlink_to(r / win)), "invalid producer directory"),
+            ("unexpected checksum", lambda r: (r / apk / "SHA256SUMS.txt").write_bytes(b"foreign"), "inventory mismatch"),
+            ("unknown producer", lambda r: (r / "release-foreign").mkdir(), "unknown/disabled producers"),
+        )
+        for i, (label, corrupt, reason) in enumerate(negative):
+            root, dist = base / f"bad-{i}", base / f"bad-dist-{i}"
+            fixture(root, stable, pocket, True, True)
+            corrupt(root)
+            try:
+                stage(root, dist, spec(stable, pocket))
+            except ValueError as error:
+                assert reason in str(error), (label, error)
+                assert not os.path.lexists(dist), label
+            else:
+                raise AssertionError("accepted " + label)
+
+        for i, (v, p, public, enabled, corrupt, reason) in enumerate((
+            (nightly, pocket + "-nightly.20261225.1", True, True,
+             lambda r: (r / lin / f"procraft-{nightly}-linux-x86_64.AppImage.zsync").write_bytes(b"foreign"), "inventory mismatch"),
+            (stable, pocket, False, False,
+             lambda r: (r / lin / side).write_bytes(b"foreign"), "inventory mismatch"),
+            (stable, pocket, True, False,
+             lambda r: (r / mac).mkdir(), "unknown/disabled producers"),
+            (stable, pocket, False, False,
+             lambda r: (r / arm).mkdir(), "unknown/disabled producers"),
+        )):
+            root, dist = base / f"gate-bad-{i}", base / f"gate-dist-{i}"
+            fixture(root, v, p, public and v == stable, False)
+            corrupt(root)
+            try:
+                stage(root, dist, spec(v, p, public, enabled))
+            except ValueError as error:
+                assert reason in str(error) and not os.path.lexists(dist), error
+            else:
+                raise AssertionError("accepted ineligible platform or companion")
+
+        root, dist = base / "old-inputs", base / "existing-dist"
+        fixture(root, stable, pocket, True, False)
+        dist.mkdir()
+        (dist / "keep").write_bytes(b"old")
+        try:
+            stage(root, dist, spec(stable, pocket))
+        except ValueError as error:
+            assert "already exists" in str(error)
+            assert {f.name: f.read_bytes() for f in dist.iterdir()} == {"keep": b"old"}
+        else:
+            raise AssertionError("accepted existing destination")
+    print("Release inventory: four valid and 21 refusal fixtures passed (synthetic files only).")
+
+
+def main():
+    locator = runpy.run_path(str(Path(__file__).with_name("linux") / "appimage-update.py"))["locator"]
+    if sys.argv[1:] == ["--self-test"]:
+        self_test(locator)
+        return
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: release-inventory.py --self-test | INPUTS DIST")
+    version = os.environ["VERSION"]
+    pocket = os.environ["POCKET_VERSION"]
+    allowed, zsync = policy(os.environ, version, locator)
+    stage(Path(sys.argv[1]), Path(sys.argv[2]), inventory(version, pocket, allowed, zsync))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error
