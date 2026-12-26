@@ -11935,6 +11935,7 @@ fn artworks_go_into_one_pdf_a_page_each_at_their_own_sizes() {
     drop(other);
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, [std::ffi::OsString::from("both.pdf")]);
+    drop(book); // release the native PDF publication directory before fixture cleanup
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

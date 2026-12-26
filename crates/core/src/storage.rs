@@ -383,9 +383,38 @@ impl OwnedPath {
         self.verify()?;
         remove(&self.path)
     }
+
+    /// A pinned parent prevents cleanup from being redirected into a directory
+    /// swapped at its pathname. Reclaim only the verified temporary's link,
+    /// including the simulated disk's bytes after successful removal.
+    #[cfg(unix)]
+    pub(crate) fn remove_relative(self, parent: &std::fs::File, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        self.verify()?;
+        rustix::fs::unlinkat(parent, leaf, rustix::fs::AtFlags::empty())?;
+        #[cfg(test)]
+        if let Some(disk) = simulated::disk_for(&self.path) { disk.give(self.len); }
+        Ok(())
+    }
 }
 
 impl File {
+    /// Adopt a known exclusive handle opened relative to a pinned directory.
+    /// The path is only the simulated disk hint, not a second open.
+    #[cfg(unix)]
+    pub(crate) fn from_exclusive_open(file: std::fs::File, path: &Path) -> Self {
+        #[cfg(test)]
+        simulated::stall(path);
+        #[cfg(not(test))]
+        let _ = path;
+        Self { file, #[cfg(test)] disk: simulated::disk_for(path) }
+    }
+
+    /// A streaming writer may consume its handle, including on error. Keep
+    /// another handle to this exact reservation for the final custody receipt.
+    pub(crate) fn clone_writer(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone().map_err(noted)?, #[cfg(test)] disk: self.disk.clone() })
+    }
+
     /// A receipt for this opened file, after the writer has finished (including
     /// unsuccessful partial writes). The Windows identity retains the handle;
     /// Unix keeps only metadata to avoid retaining every history piece's fd.

@@ -3128,31 +3128,207 @@ impl CanvasSession {
     }
 }
 
+/// Retain the actual PDF publication directory. A changed alias or reused
+/// directory path must never redirect an in-progress book or its cleanup.
+struct PdfDirectory {
+    requested: PathBuf,
+    path: PathBuf,
+    #[cfg(unix)]
+    file: fs::File,
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(windows)]
+    identity: same_file::Handle,
+}
+
+impl PdfDirectory {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        let requested = std::path::absolute(path)?;
+        let path = fs::canonicalize(&requested)?;
+        #[cfg(unix)]
+        let file = fs::File::open(&path)?;
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_LIST_DIRECTORY, share read/write but not delete.
+            // BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+            fs::File::options().access_mode(1).share_mode(3).custom_flags(0x0220_0000).open(&path)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        return Err(std::io::Error::other("PDF directory identity unavailable"));
+        #[cfg(any(unix, windows))]
+        {
+            if !file.metadata()?.is_dir() { return Err(std::io::Error::other("PDF parent is not a directory")); }
+            #[cfg(windows)]
+            let identity = same_file::Handle::from_file(file.try_clone()?)?;
+            let admitted = Self { requested, path, #[cfg(unix)] file,
+                #[cfg(windows)] _file: file, #[cfg(windows)] identity };
+            admitted.verify()?;
+            Ok(admitted)
+        }
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        let changed = || std::io::Error::other("PDF publication directory changed");
+        if fs::canonicalize(&self.requested)? != self.path { return Err(changed()); }
+        let real = fs::symlink_metadata(&self.path)?;
+        if !real.is_dir() { return Err(changed()); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let pinned = self.file.metadata()?;
+            if pinned.ino() == 0 || (real.dev(), real.ino()) != (pinned.dev(), pinned.ino()) { return Err(changed()); }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if real.file_attributes() & 0x400 != 0 || same_file::Handle::from_path(&self.path)? != self.identity {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, leaf: &std::ffi::OsStr) -> std::io::Result<crate::storage::File> {
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            let opened = fs::File::from(openat(&self.file, leaf,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o666)).map_err(|e| crate::storage::noted(e.into()))?);
+            Ok(crate::storage::File::from_exclusive_open(opened, &self.path.join(leaf)))
+        }
+        #[cfg(windows)]
+        { crate::storage::create_new(&self.path.join(leaf)) }
+        #[cfg(not(any(unix, windows)))]
+        { Err(std::io::Error::other("exclusive PDF reservation unavailable")) }
+    }
+
+    fn verify_temp(&self, tmp: &Path, file: &crate::storage::File) -> std::io::Result<()> {
+        self.verify()?;
+        if tmp.parent() != Some(self.path.as_path()) { return Err(std::io::Error::other("PDF temporary lost its parent")); }
+        file.owned_path(tmp)?.verify()?;
+        self.verify()
+    }
+
+    fn cleanup(&self, tmp: &Path, file: &crate::storage::File) {
+        let cleanup = (|| -> std::io::Result<()> {
+            self.verify_temp(tmp, file)?;
+            #[cfg(unix)]
+            {
+                let leaf = tmp.file_name().ok_or_else(|| std::io::Error::other("PDF temporary lost its name"))?;
+                file.owned_path(tmp)?.remove_relative(&self.file, leaf)
+            }
+            #[cfg(windows)]
+            { file.owned_path(tmp)?.remove() }
+            #[cfg(not(any(unix, windows)))]
+            { Err(std::io::Error::other("PDF cleanup identity unavailable")) }
+        })();
+        if let Err(e) = cleanup { log::warn!("leaving unverified PDF temporary alone: {e}"); }
+    }
+
+    /// A complete group PDF is create-only, as its caller's unique export
+    /// stage. The caller's original selected destination (if replacement was
+    /// approved) has a separate publication transaction. Never replace an
+    /// existing book or alias just because its filename matches this run.
+    fn publish(&self, tmp: &Path, target: &Path, file: &crate::storage::File) -> std::io::Result<()> {
+        self.verify_temp(tmp, file)?;
+        if target.parent() != Some(self.path.as_path()) { return Err(std::io::Error::other("PDF destination lost its parent")); }
+        let from = tmp.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF temporary"))?;
+        let to = target.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF destination"))?;
+        let renamed = self.rename_exclusive(from, to)?;
+        if !renamed {
+            // Some filesystems lack exclusive rename. An actual hard link
+            // also creates only an absent leaf, with no truncation or copy.
+            #[cfg(unix)]
+            rustix::fs::linkat(&self.file, from, &self.file, to, rustix::fs::AtFlags::empty())?;
+            #[cfg(windows)]
+            fs::hard_link(tmp, target)?;
+            #[cfg(not(any(unix, windows)))]
+            return Err(std::io::Error::other("exclusive PDF publication unavailable"));
+        }
+        self.verify()?;
+        file.owned_path(target)?.verify()?;
+        // Linking changes the inode's ctime; establish fresh exact identity
+        // from the retained handle. A failed cleanup after valid publication
+        // must not delete the final book or pretend it was never published.
+        if !renamed { self.cleanup(tmp, file); }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    fn rename_exclusive(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<bool> {
+        use rustix::{fs::{renameat_with, RenameFlags}, io::Errno};
+        match renameat_with(&self.file, from, &self.file, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(true),
+            Err(e) if e == Errno::NOSYS || e == Errno::NOTSUP || e == Errno::OPNOTSUPP
+                || (cfg!(any(target_os = "linux", target_os = "android")) && e == Errno::INVAL) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn rename_exclusive(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<bool> {
+        use std::os::windows::ffi::OsStrExt as _;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let wide = |leaf: &std::ffi::OsStr| -> std::io::Result<Vec<u16>> {
+            let mut path: Vec<u16> = self.path.join(leaf).as_os_str().encode_wide().collect();
+            if path.contains(&0) { return Err(std::io::Error::other("invalid PDF path")); }
+            path.push(0);
+            Ok(path)
+        };
+        let source = wide(from)?;
+        let target = wide(to)?;
+        self.verify()?;
+        // SAFETY: live valid, terminated UTF16 buffers; zero flags exclude
+        // replacement, cross-volume copy and delayed publication.
+        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 { return Ok(true); }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(50 | 120) => Ok(false), // not supported / not implemented
+            _ => Err(e),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+    fn rename_exclusive(&self, _: &std::ffi::OsStr, _: &std::ffi::OsStr) -> std::io::Result<bool> { Ok(false) }
+}
+
+struct PdfWriting {
+    tmp: PathBuf,
+    reservation: crate::storage::File,
+    writer: formats::PdfWriter<std::io::BufWriter<crate::storage::File>>,
+    poisoned: bool,
+}
+
 /// Several artworks as one PDF (a gallery's stack, or artworks picked, shared as a PDF): a page
 /// for each, in the order they are added, each its artwork's flattened picture at its own size,
-/// resolution and colours. Written beside its place a page at a time and put there by
-/// [`PdfBook::finish`]; dropped unfinished, nothing is left.
+/// resolution and colours. Written into an exclusively reserved sibling a page at a time and
+/// published create-only by [`PdfBook::finish`]. An unfinished or failed writer releases only its
+/// own verified temporary; an unrelated file at any name is never removed.
 #[derive(uniffi::Object)]
 pub struct PdfBook {
     path: PathBuf,
+    parent: PdfDirectory,
     quality: u8,
-    /// The file being written and its writer, until finished.
-    writing: parking_lot::Mutex<Option<(PathBuf, formats::PdfWriter<std::io::BufWriter<fs::File>>)>>,
+    /// The exclusive reservation and streaming writer, until finished.
+    writing: parking_lot::Mutex<Option<PdfWriting>>,
 }
 
 #[uniffi::export]
 impl PdfBook {
-    /// A PDF to be put at `path`, its pictures kept exactly at `quality` 100, as JPEG below it.
+    /// A PDF to be created at an absent `path`, its pictures kept exactly
+    /// at `quality` 100, as JPEG below it. A caller replacing a user-selected
+    /// file must first export into its own private stage and publish separately.
     #[uniffi::constructor]
     pub fn create(path: String, quality: u8) -> Result<Arc<PdfBook>, MobileError> {
-        let path = PathBuf::from(path);
-        let tmp = beside(&path);
-        let file = fs::File::create(&tmp).map_err(|e| file_error(crate::message!("saving"), e))?;
-        let writer = formats::PdfWriter::new(std::io::BufWriter::new(file)).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            file_error(crate::message!("saving"), e)
-        })?;
-        Ok(Arc::new(PdfBook { path, quality: quality.min(100), writing: parking_lot::Mutex::new(Some((tmp, writer))) }))
+        Self::create_with_names(Path::new(&path), quality, crate::gallery::fresh_name)
+            .map_err(|e| file_error(crate::message!("saving"), e))
     }
 
     /// The flattened picture of the artwork open in `session` (made ready to draw offscreen) as
@@ -3167,11 +3343,7 @@ impl PdfBook {
             let dpi = p.doc.dpi;
             drop(p);
             run.stage("writing", "")?;
-            let mut writing = self.writing.lock();
-            let Some((_, writer)) = writing.as_mut() else {
-                return Err(file_error(crate::message!("saving"), crate::tr("the PDF is finished")));
-            };
-            writer.page(&picture, dpi, &icc).map_err(|e| file_error(crate::message!("saving"), e))?;
+            self.append_page(&picture, dpi, &icc).map_err(|e| file_error(crate::message!("saving"), e))?;
             session.exported(1.0);
             Ok(())
         })();
@@ -3180,24 +3352,79 @@ impl PdfBook {
 
     /// How many pages it has.
     pub fn pages(&self) -> u32 {
-        self.writing.lock().as_ref().map_or(0, |(_, w)| w.pages() as u32)
+        self.writing.lock().as_ref().map_or(0, |w| w.writer.pages() as u32)
     }
 
     /// Ends the PDF and puts it in its place.
     pub fn finish(&self) -> Result<(), MobileError> {
-        let Some((tmp, writer)) = self.writing.lock().take() else {
+        let Some(PdfWriting { tmp, reservation, writer, poisoned }) = self.writing.lock().take() else {
             return Err(file_error(crate::message!("saving"), crate::tr("the PDF is finished")));
         };
-        let ended = writer.finish().and_then(|mut out| {
-            use std::io::Write;
-            out.flush()?;
-            out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
-        });
-        if let Err(e) = ended
-            .map_err(|e| file_error(crate::message!("saving"), e))
-            .and_then(|()| fs::rename(&tmp, &self.path).map_err(|e| file_error(crate::message!("saving"), e)))
-        {
-            let _ = fs::remove_file(&tmp);
+        let ended = if poisoned {
+            drop(writer);
+            Err(std::io::Error::other("the PDF had an incomplete page write"))
+        } else {
+            writer.finish().and_then(|mut out| {
+                use std::io::Write;
+                out.flush()?;
+                out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_new(&tmp)
+            })
+        };
+        if let Err(e) = ended.and_then(|()| self.parent.publish(&tmp, &self.path, &reservation)) {
+            self.parent.cleanup(&tmp, &reservation);
+            return Err(file_error(crate::message!("saving"), e));
+        }
+        Ok(())
+    }
+}
+
+impl PdfBook {
+    fn create_with_names(path: &Path, quality: u8, mut next_name: impl FnMut() -> String)
+        -> std::io::Result<Arc<Self>>
+    {
+        let leaf = path.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF destination"))?;
+        let parent = PdfDirectory::capture(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        let path = parent.path.join(leaf);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "PDF destination already exists")),
+            Err(e) => return Err(e),
+        }
+        for _ in 0..128 {
+            let name = next_name();
+            if !crate::gallery::is_fresh_name(&name) { return Err(std::io::Error::other("invalid PDF temporary name")); }
+            // Independent of the chosen filename length (or extension).
+            let tmp = parent.path.join(format!(".menrva-pdf-{name}.tmp"));
+            let leaf = tmp.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF temporary"))?;
+            let reservation = match parent.reserve(leaf) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let writer = parent.verify_temp(&tmp, &reservation)
+                .and_then(|()| reservation.clone_writer())
+                .and_then(|file| formats::PdfWriter::new(std::io::BufWriter::new(file)));
+            match writer {
+                Ok(writer) => return Ok(Arc::new(Self { path, parent, quality: quality.min(100),
+                    writing: parking_lot::Mutex::new(Some(PdfWriting { tmp, reservation, writer, poisoned:false })) })),
+                Err(e) => {
+                    parent.cleanup(&tmp, &reservation);
+                    return Err(e);
+                }
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "PDF temporary namespace exhausted"))
+    }
+
+    fn append_page(&self, picture: &formats::PdfPicture, dpi: f32, icc: &[u8]) -> std::io::Result<()> {
+        let mut writing = self.writing.lock();
+        let Some(writing) = writing.as_mut() else { return Err(std::io::Error::other(crate::tr("the PDF is finished"))); };
+        if writing.poisoned { return Err(std::io::Error::other("the PDF had an incomplete page write")); }
+        // Rendering errors before this function may leave a page out as before.
+        // Once an IO error interrupts the stream, its offsets cannot be trusted.
+        // Never publish a partially written book just because later pages succeed.
+        if let Err(e) = writing.writer.page(picture, dpi, icc) {
+            writing.poisoned = true;
             return Err(e);
         }
         Ok(())
@@ -3206,10 +3433,163 @@ impl PdfBook {
 
 impl Drop for PdfBook {
     fn drop(&mut self) {
-        if let Some((tmp, writer)) = self.writing.get_mut().take() {
+        if let Some(PdfWriting { tmp, reservation, writer, .. }) = self.writing.get_mut().take() {
             drop(writer);
-            let _ = fs::remove_file(tmp);
+            self.parent.cleanup(&tmp, &reservation);
         }
+    }
+}
+
+#[cfg(test)]
+mod pdf_book_custody_tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        let root=std::env::temp_dir().join(format!("menrva-pdf-book-{}",crate::gallery::fresh_name()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn page(book: &PdfBook, w:u32,h:u32){
+        let p=formats::PdfPicture::new(w,h,&[13,92,175,255].repeat((w*h) as usize),100,None);
+        book.append_page(&p,72.0,&[]).unwrap();
+    }
+
+    fn tmp(book:&PdfBook)->PathBuf{
+        book.writing.lock().as_ref().unwrap().tmp.clone()
+    }
+
+    #[test]
+    fn group_pdf_exclusive_sibling_collisions_and_two_books_keep_exact_bytes_and_page_order(){
+        let root=root();
+        let path=root.join("Study.pdf");
+        let first=crate::gallery::fresh_name();let second=crate::gallery::fresh_name();let third=crate::gallery::fresh_name();
+        let regular=root.join(format!(".menrva-pdf-{first}.tmp"));
+        fs::write(&regular,b"unrelated regular sentinel").unwrap();
+        let link=root.join(format!(".menrva-pdf-{second}.tmp"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&regular,&link).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&link,b"unrelated second sentinel").unwrap();
+        let mut names=[first,second,third.clone()].into_iter();
+        let a=PdfBook::create_with_names(&path,100,||names.next().unwrap()).unwrap();
+        assert_eq!(tmp(&a),root.join(format!(".menrva-pdf-{third}.tmp")));
+        let b=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+        assert_ne!(tmp(&a),tmp(&b));
+        page(&a,2,4);page(&a,5,3);page(&b,9,2);
+        assert!(!path.exists());
+        a.finish().unwrap();
+        let bytes=fs::read(&path).unwrap();
+        let pdf=String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/Count 2"));
+        assert!(pdf.find("/MediaBox [0 0 2.00 4.00]").unwrap()<pdf.find("/MediaBox [0 0 5.00 3.00]").unwrap());
+        // A subsequent book may not overwrite the already published page tree.
+        assert!(b.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(),bytes);
+        assert!(PdfBook::create(path.to_string_lossy().into_owned(),100).is_err());
+        assert_eq!(fs::read(&regular).unwrap(),b"unrelated regular sentinel");
+        #[cfg(unix)]
+        { assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());assert_eq!(fs::read(&link).unwrap(),b"unrelated regular sentinel"); }
+        #[cfg(not(unix))]
+        assert_eq!(fs::read(&link).unwrap(),b"unrelated second sentinel");
+        let names=fs::read_dir(&root).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(names.len(),3,"only the two sentinels and committed PDF remain");
+        drop(a);drop(b);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn group_pdf_replaced_temporary_refuses_finish_and_drop_without_touching_substitute(){
+        let root=root();
+        for finish in [false,true]{
+            let path=root.join(if finish{"finish.pdf"}else{"cancel.pdf"});
+            let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+            page(&book,3,2);
+            let proposed=tmp(&book);
+            let moved=proposed.with_extension("moved");
+            fs::rename(&proposed,&moved).unwrap();
+            fs::write(&proposed,b"unrelated replacement").unwrap();
+            if finish { assert!(book.finish().is_err()); }
+            drop(book);
+            assert!(moved.is_file());
+            assert_eq!(fs::read(&proposed).unwrap(),b"unrelated replacement");
+            assert!(!path.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn group_pdf_failed_writer_and_changed_destination_preserve_previous_file(){
+        let _guard=crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root=root();
+        let path=root.join("full.pdf");
+        let disk=crate::storage::FullDisk::at(&root,0);
+        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+        let owned=tmp(&book);
+        // The buffered header may succeed; the actual core simulated write
+        // fails on finish, never publishing a truncated PDF.
+        assert!(book.finish().is_err());
+        assert!(!owned.exists()&&!path.exists());
+        drop(book);drop(disk);
+        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+        page(&book,2,2);
+        let owned=tmp(&book);
+        fs::write(&path,b"late occupant").unwrap();
+        assert!(book.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"late occupant");
+        assert!(!owned.exists());
+        drop(book);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn group_pdf_partial_page_write_poison_cannot_publish_even_when_disk_recovers(){
+        let _guard=crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root=root();
+        let path=root.join("partial.pdf");
+        let disk=crate::storage::FullDisk::at(&root,64);
+        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+        let owned=tmp(&book);
+        let mut x=0x1234_5678u32;
+        let bytes:Vec<_>=(0..128*128*4).map(|i|{
+            x^=x<<13;x^=x>>17;x^=x<<5;
+            if i%4==3{255}else{x as u8}
+        }).collect();
+        let large=formats::PdfPicture::new(128,128,&bytes,100,None);
+        // Actual compressed page exceeds buffer and the simulated disk's
+        // write budget, proving the stream was interrupted mid-page.
+        assert!(book.append_page(&large,72.0,&[]).is_err());
+        assert!(book.writing.lock().as_ref().unwrap().poisoned);
+        drop(disk);
+        let next=formats::PdfPicture::new(1,1,&[1,2,3,255],100,None);
+        assert!(book.append_page(&next,72.0,&[]).is_err());
+        assert!(book.finish().is_err());
+        assert!(!path.exists()&&!owned.exists());
+        drop(book);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_pdf_replaced_parent_never_redirects_publication_or_cleanup(){
+        let root=root();
+        let parent=root.join("share");fs::create_dir(&parent).unwrap();
+        let path=parent.join("book.pdf");
+        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
+        page(&book,3,2);
+        let old_tmp=tmp(&book);
+        let moved=root.join("moved");
+        fs::rename(&parent,&moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(&old_tmp,b"foreign in new directory").unwrap();
+        assert!(book.finish().is_err());
+        assert!(!path.exists()&&!moved.join("book.pdf").exists());
+        assert!(moved.join(old_tmp.file_name().unwrap()).exists());
+        assert_eq!(fs::read(old_tmp).unwrap(),b"foreign in new directory");
+        drop(book);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -3642,12 +4022,6 @@ pub(crate) fn write_atomically(
 fn next_write() -> u64 {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// A file beside `path` to write what goes there into: a name of its own, so that no other write
-/// of the same file can touch it.
-fn beside(path: &Path) -> PathBuf {
-    path.with_extension(format!("{}.tmp", next_write()))
 }
 
 /// What a save of an artwork writes into `path` written beside it first (removed again if the write
