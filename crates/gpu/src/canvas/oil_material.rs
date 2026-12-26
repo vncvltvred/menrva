@@ -56,7 +56,14 @@ fn gpu_layer(gpu:&Gpu,w:u32,h:u32,material:bool)->LayerGpu{
     let view=t.create_view(&wgpu::TextureViewDescriptor::default());
     LayerGpu{texture:t,view}
 }
+#[cfg(test)]
+thread_local!{
+    // Actual bytes handed to the private material upload owner by this thread.
+    static MATERIAL_UPLOAD_BYTES:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+}
 fn write(gpu:&Gpu,t:&wgpu::Texture,r:IRect,b:&[u8]){
+    #[cfg(test)]
+    MATERIAL_UPLOAD_BYTES.with(|n|n.set(n.get()+b.len() as u64));
     gpu.queue.write_texture(copy_at(t,r.x0,r.y0),b,
         wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(r.width()*4),rows_per_image:Some(r.height())},
         extent(r.width(),r.height()));
@@ -68,6 +75,7 @@ struct Staged{ id:LayerId, new:LayerGpu, old:Option<wgpu::Texture> }
 /// this witness. It is not a mutable buffer or authorization to change material.
 pub struct OilMaterialRead {
     canvas:u64, owner:LayerId, version:u64, rect:IRect,
+    kind:u32, binding:Option<MaterialBinding>,
     ids:Vec<LayerId>, versions:Vec<u64>, raw:Vec<Vec<u8>>,
 }
 
@@ -78,7 +86,8 @@ impl OilMaterialRead {
     fn current(&self,c:&Canvas,owner:LayerId,rect:IRect)->bool {
         self.canvas==c.id()&&self.owner==owner&&self.version==c.layer_version(owner)
             &&self.rect.intersect(rect)==rect&&!rect.is_empty()
-            &&c.store(owner).is_some_and(|s|s.kind==STORE_OIL_MATERIAL&&s.planes==self.ids)
+            &&c.store(owner).is_some_and(|s|s.kind==self.kind&&s.planes==self.ids
+                &&s.material==self.binding)
             &&self.ids.iter().map(|&id|c.layer_version(id)).eq(self.versions.iter().copied())
     }
 
@@ -188,20 +197,46 @@ impl Canvas{
     /// A later witnessed commit may skip reading the same bytes again; if
     /// any owner, plane version or rectangle changed, that commit refuses.
     pub fn read_oil_material_region(&self,gpu:&Gpu,owner:LayerId,rect:IRect)->Result<OilMaterialRead,GpuError>{
+        self.read_material_region(gpu,owner,rect,STORE_OIL_MATERIAL,None)
+    }
+
+    /// Same exact witness for a retained kind4 owner. The expected binding
+    /// must equal the actual complete live descriptor (including age body).
+    /// The saved owner already validates/hydrates that descriptor at admission;
+    /// this method never accepts an unresolved substitute or rebinding.
+    pub fn read_bound_oil_material_region(&self,gpu:&Gpu,owner:LayerId,rect:IRect,
+        expected:&MaterialBinding)->Result<OilMaterialRead,GpuError>{
+        self.read_material_region(gpu,owner,rect,STORE_OIL_BOUND,Some(expected))
+    }
+    fn read_material_region(&self,gpu:&Gpu,owner:LayerId,rect:IRect,kind:u32,
+        expected:Option<&MaterialBinding>)->Result<OilMaterialRead,GpuError>{
         if gpu.is_lost()||rect.is_empty()||rect.intersect(self.full())!=rect
             ||self.full().width()>1024||self.full().height()>1024
             ||self.full().area()>OIL_MATERIAL_MAX_PIXELS as u64||!self.ops.is_empty()
             ||self.active.is_some()||self.smudge.is_some()||self.held.is_some(){
             return Err(fail("Invalid or busy oil material source"));
         }
-        let s=self.store(owner).filter(|s|s.kind==STORE_OIL_MATERIAL&&s.planes.len()==OIL_MATERIAL_PLANES)
-            .ok_or_else(||fail("No current oil material source"))?;
+        let s=self.store(owner).filter(|s|s.kind==kind&&s.planes.len()==OIL_MATERIAL_PLANES
+            &&s.material.as_ref()==expected)
+            .ok_or_else(||fail("No current oil material source or bound descriptor mismatch"))?;
         let ids=s.planes.clone();
         let versions=ids.iter().map(|&id|self.layer_version(id)).collect();
         let reads=ids.iter().map(|&id|self.start_reading_layer_part(gpu,id,rect)).collect::<Result<Vec<_>,_>>()?;
         let raw=reads.into_iter().map(|r|r.pixels()).collect::<Result<Vec<_>,_>>()?;
-        if !valid_oil_material_planes(&raw,rect.area() as usize){return Err(fail("Invalid captured oil material planes"));}
-        Ok(OilMaterialRead{canvas:self.id(),owner,version:self.layer_version(owner),rect,ids,versions,raw})
+        let bytes=rect.area() as usize*4;
+        if raw.len()!=OIL_MATERIAL_PLANES||raw.iter().any(|p|p.len()!=bytes){
+            return Err(fail("Invalid captured oil material plane lengths"));
+        }
+        // Kind3 retains its prior complete raw validation here. For kind4
+        // this receipt proves exact byte identity only: core still validates
+        // every ROI (Region::new), or every full cell against the age book,
+        // or the full setting owner, before constructing any successor.
+        // Avoid a redundant whole-image decode ahead of that streaming check.
+        if kind==STORE_OIL_MATERIAL&&!valid_oil_material_planes(&raw,rect.area() as usize){
+            return Err(fail("Invalid captured oil material planes"));
+        }
+        Ok(OilMaterialRead{canvas:self.id(),owner,version:self.layer_version(owner),rect,
+            kind,binding:s.material.clone(),ids,versions,raw})
     }
 
     /// Actual explicit material transaction. Caller supplies the exact
@@ -223,6 +258,18 @@ impl Canvas{
     pub fn commit_bound_oil_material_region(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
         expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],material:MaterialBinding)->Result<bool,GpuError>{
         self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,None,Some(material))
+    }
+
+    /// Bound transaction using the exact prior source read. Receipt binds both
+    /// raw plane versions and the prior palette/cohort descriptor. The successor,
+    /// metadata budget, byte validation, history and checked private staging
+    /// remain exactly the same as for the unwitnessed entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_bound_oil_material_region_from_read(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
+        expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],
+        material:MaterialBinding,source:&OilMaterialRead)->Result<bool,GpuError>{
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,
+            rect,visible,planes,Some(source),Some(material))
     }
 
     /// Same material transaction, with an exact earlier read of this current
@@ -255,7 +302,7 @@ impl Canvas{
         }
         let existing=self.stores.get(&layer).cloned();
         let fresh=existing.is_none();
-        if source.is_some_and(|s|fresh||!s.current(self,layer,rect)){
+        if source.is_some_and(|s|fresh||s.kind!=kind||!s.current(self,layer,rect)){
             return Err(fail("Stale or mismatched oil material source receipt"));
         }
         if existing.as_ref().is_some_and(|s|s.kind!=kind||s.planes.len()!=OIL_MATERIAL_PLANES){
@@ -288,19 +335,20 @@ impl Canvas{
         let all:Vec<_>=std::iter::once(layer).chain(ids.iter().copied()).collect();
         let mut unique=std::collections::HashSet::with_capacity(all.len());
         if all.iter().any(|id|!unique.insert(*id)){return Err(fail("Aliased material plane"))}
-        if fresh {
+        let same=if fresh {
             // A blank click is not a store or a history entry.
             if visible.iter().all(|&v|v==0)&&planes.iter().all(|p|p.chunks_exact(4).all(|q|q[..3]==[0,0,0])){
                 return Ok(false)
             }
+            false
         } else if let Some(source)=source {
             // Raw inequality proves a material change even when visible
-            // color has not changed. No duplicate device read is necessary.
-            // Raw equality is not enough: compare actual visible RGBA too.
+            // colour has not changed. The exact source witness removes the
+            // redundant seven raw readbacks and, in this case, the visible read.
             if source.same(rect,planes){
                 compare_read();
-                if self.read_layer_part(gpu,layer,rect)?.as_slice()==visible{return Ok(false)}
-            }
+                self.read_layer_part(gpu,layer,rect)?.as_slice()==visible
+            }else{false}
         } else {
             // Unwitnessed callers retain the exact old byte comparison;
             // enqueue every actual read before waiting on its result.
@@ -313,20 +361,20 @@ impl Canvas{
             for (read,want) in reads.into_iter().zip(incoming){
                 if read.pixels()?.as_slice()!=want{same=false;}
             }
-            if same{
-                let changed_metadata=existing.as_ref().and_then(|s|s.material.as_ref()).zip(material.as_ref())
-                    .is_some_and(|(old,next)|old.cohorts()!=next.cohorts());
-                if !changed_metadata{return Ok(false)}
-                let old=existing.ok_or_else(||fail("No actual material owner"))?;
-                // Explicit elapsed-time/age metadata-only event: the raw
-                // and rendered bytes are identical, but age state really
-                // changed. One exact inverse store snapshot shares the Arc.
-                self.push_step(Step{made:0,name:Some("Oil material time".into()),doc:None,pixels:Vec::new(),
-                    selection:None,flip:None,stores:vec![(layer,Some(old))]});
-                self.stores.insert(layer,LayerStore{kind,planes:ids,material});
-                self.touched(layer);self.collect_layers(doc);self.invalidate();
-                return Ok(true)
-            }
+            same
+        };
+        if same {
+            let changed_metadata=existing.as_ref().and_then(|s|s.material.as_ref()).zip(material.as_ref())
+                .is_some_and(|(old,next)|old.cohorts()!=next.cohorts());
+            if !changed_metadata{return Ok(false)}
+            let old=existing.ok_or_else(||fail("No actual material owner"))?;
+            // Exact metadata-only event still admitted for witnessed bound
+            // owners. Equal raw and visible bytes do not erase actual age.
+            self.push_step(Step{made:0,name:Some("Oil material time".into()),doc:None,pixels:Vec::new(),
+                selection:None,flip:None,stores:vec![(layer,Some(old))]});
+            self.stores.insert(layer,LayerStore{kind,planes:ids,material});
+            self.touched(layer);self.collect_layers(doc);self.invalidate();
+            return Ok(true)
         }
         let (w,h)=self.size();
         let staged=gpu.checked(||->Result<Vec<Staged>,GpuError>{
@@ -335,10 +383,15 @@ impl Canvas{
             for (i,&id) in all.iter().enumerate(){
                 let new=gpu_layer(gpu,w,h,i!=0);
                 let old=if fresh&&i!=0{
-                    // New empty raw planes must be opaque zero, not clear.
-                    let mut zero=vec![0u8;full.area() as usize*4];
-                    for q in zero.chunks_exact_mut(4){q[3]=255;}
-                    write(gpu,&new.texture,full,&zero);
+                    // The new raw plane is private RGBA8Unorm: transparent
+                    // zero would be invalid material. An explicit full render
+                    // attachment clear to opaque black writes every texel
+                    // exactly [0,0,0,255] without allocating/uploading a CPU
+                    // canvas-sized zero image for each of seven planes.
+                    // The existing checked encoder is submitted BEFORE the
+                    // actual changed rectangle is uploaded below.
+                    drop(super::render_pass(&mut encoder,"empty opaque material plane",
+                        &new.view,wgpu::LoadOp::Clear(wgpu::Color{r:0.0,g:0.0,b:0.0,a:1.0})));
                     None
                 }else{
                     // Parked planes after reopen can be staged without
@@ -427,6 +480,62 @@ mod tests{
         c.clear_layer(id);c.render(&gpu,&mut doc,None);assert!(c.store(id).is_none());
         c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),second);
         assert_eq!(gpu.errors(),0);
+    }
+    #[test]
+    fn oil_material_gpu_fresh_opaque_clear_uploads_only_actual_rectangle_both_paths(){
+        for old in [false,true]{
+            let opened=if old{Gpu::headless_old()}else{Gpu::headless()};
+            let Ok(gpu)=opened else{
+                if old {eprintln!("skipped old fragment backend for material clear");continue;}
+                panic!("actual material GPU required");
+            };
+            // Exercise the genuine cleared-when-new path as well as ordinary
+            // native backend support; the explicit raw clear is opaque, not
+            // the device's default transparent initialization.
+            gpu.emulate_stale_textures(crate::StaleTextures::Cleared);
+            let mut doc=Document::new(96,80);let id=doc.add_layer();
+            let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
+            let full=c.full();let rect=IRect::new(17,11,30,28);let n=rect.area() as usize;
+            let mut data=planes(n,280);
+            // Nonempty exact quantities in several raw roles; even the
+            // reserved byte in the last plane must stay canonical.
+            for q in data[2].chunks_exact_mut(4){q[0]=5;}
+            for q in data[6].chunks_exact_mut(4){q[0]=7;}
+            assert!(valid_oil_material_planes(&data,n));
+            let vis=[24,15,10,40].repeat(n);
+            let before=snapshot(&c,&gpu,id);let steps=c.steps_made();
+            let cv=c.id();let rev=c.layer_version(id);
+            super::super::tests::material_failure(Some("oil material stage"));
+            let failed=c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&data);
+            super::super::tests::material_failure(None);
+            assert!(failed.is_err());assert_eq!(snapshot(&c,&gpu,id),before);
+            assert_eq!(c.steps_made(),steps);assert_eq!(c.layer_version(id),rev);
+            let reset=||MATERIAL_UPLOAD_BYTES.with(|n|n.replace(0));
+            reset();
+            assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&data).unwrap());
+            let sent=reset();
+            let prior=(OIL_MATERIAL_PLANES as u64)*full.area()*4+8*rect.area()*4;
+            assert_eq!(sent,8*rect.area()*4,"only actual visible+7 raw patches sent");
+            assert!(sent<prior);
+            let after=snapshot(&c,&gpu,id);
+            assert!(valid_oil_material_planes(after.1.as_ref().unwrap(),full.area()as usize));
+            let mut expected=vec![[0u8,0,0,255].repeat(full.area()as usize);7];
+            let mut visible=vec![0;full.area()as usize*4];
+            for y in 0..rect.height()as usize{
+                let dest=((rect.y0 as usize+y)*full.width()as usize+rect.x0 as usize)*4;
+                let from=y*rect.width()as usize*4;let q=rect.width()as usize*4;
+                visible[dest..dest+q].copy_from_slice(&vis[from..from+q]);
+                for(j,plane)in expected.iter_mut().enumerate(){
+                    plane[dest..dest+q].copy_from_slice(&data[j][from..from+q]);
+                }
+            }
+            assert_eq!(after,(visible,Some(expected)),"all untouched raw texels exact opaque zero");
+            c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),before);
+            c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),after);
+            assert_eq!(gpu.errors(),0);
+            eprintln!("actual material clear fragment={old}: upload {sent} bytes, prior exact source {prior} bytes");
+            gpu.emulate_stale_textures(crate::StaleTextures::Fresh);
+        }
     }
     #[test]
     fn oil_material_gpu_strict_planes_and_nonblank_admission(){
@@ -627,6 +736,86 @@ mod tests{
         c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),changed);
         c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),before);
         c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),changed);
+        assert_eq!(gpu.errors(),0);
+    }
+    #[test]
+    fn oil_bound_material_gpu_exact_source_witness_reads_metadata_stale_and_undo(){
+        use procraft_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
+        use std::sync::Arc;
+        let gpu=Gpu::headless().expect("actual bound material GPU required");
+        let mut doc=Document::new(64,48);let id=doc.add_layer();
+        let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
+        // These exact opaque metadata bodies exercise the GPU authority
+        // boundary only; existing core native age/spectral tests own chemistry.
+        let palette=BlobRef::from_body(BlobKind::Palette,Arc::from(&b"PCSPAL1\0bound-witness"[..])).unwrap();
+        let binding=|rev:u64,age:u8|{
+            let mut body=b"PCOILCH1".to_vec();body.push(age);
+            MaterialBinding::new(rev,palette.clone(),Some(BlobRef::from_body(BlobKind::Cohorts,Arc::from(body)).unwrap())).unwrap()
+        };
+        let r=IRect::new(11,10,24,19);let cap=IRect::new(8,7,27,22);let n=r.area() as usize;
+        let a=planes(n,300);let b=planes(n,600);let vis=[20,15,10,40].repeat(n);
+        let cv=c.id();let rev=c.layer_version(id);let one=binding(1,1);
+        assert!(c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,r,&vis,&a,one.clone()).unwrap());
+        let old=snapshot(&c,&gpu,id);let steps=c.steps_made();
+        assert!(c.read_oil_material_region(&gpu,id,cap).is_err(),"kind3 admission remains exact");
+        assert!(c.read_bound_oil_material_region(&gpu,id,cap,&binding(1,2)).is_err());
+        let witness=c.read_bound_oil_material_region(&gpu,id,cap,&one).unwrap();
+        let reset=||COMPARE_READS.with(|n|n.replace(0));reset();
+        assert!(!c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,c.layer_version(id),
+            r,&vis,&a,binding(2,1),&witness).unwrap());
+        assert_eq!(reset(),1,"raw equality still verifies actual visible");
+        let two=binding(2,2);
+        assert!(c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,c.layer_version(id),
+            r,&vis,&b,two.clone(),&witness).unwrap());
+        assert_eq!(reset(),0,"known raw difference needs no duplicate device comparison");
+        let changed=snapshot(&c,&gpu,id);assert_eq!(old.0,changed.0);assert_ne!(old.1,changed.1);
+        assert_eq!(c.steps_made(),steps+1);
+        let rev=c.layer_version(id);
+        assert!(c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&a,
+            binding(3,3),&witness).is_err(),"stale owner even with current caller version");
+        assert!(c.read_bound_oil_material_region(&gpu,id,cap,&one).is_err());
+        let now=c.read_bound_oil_material_region(&gpu,id,cap,&two).unwrap();
+        let outside=IRect::new(0,0,r.width() as i32,r.height() as i32);
+        assert!(c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,rev,outside,&vis,&b,
+            binding(3,3),&now).is_err(),"outside captured rectangle");
+        // Equal data from a different canvas cannot authenticate this owner.
+        let mut foreign=Canvas::new(&gpu,&doc).unwrap();foreign.render(&gpu,&mut doc,None);
+        let v=foreign.id();let f=foreign.layer_version(id);
+        assert!(foreign.commit_bound_oil_material_region(&gpu,&doc,id,v,f,r,&vis,&b,binding(1,1)).unwrap());
+        let f=foreign.layer_version(id);let prior=snapshot(&foreign,&gpu,id);
+        assert!(foreign.commit_bound_oil_material_region_from_read(&gpu,&doc,id,v,f,r,&vis,&a,
+            binding(2,2),&now).is_err());assert_eq!(snapshot(&foreign,&gpu,id),prior);
+        assert_eq!(reset(),0);
+        super::super::tests::material_failure(Some("oil material stage"));
+        let failed=c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&a,
+            binding(3,3),&now);
+        super::super::tests::material_failure(None);
+        assert!(failed.is_err());assert_eq!(reset(),0);
+        assert_eq!(c.layer_version(id),rev);assert_eq!(snapshot(&c,&gpu,id),changed);
+        assert_eq!(c.steps_made(),steps+1);
+        let three=binding(3,3);
+        assert!(c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&b,
+            three.clone(),&now).unwrap());
+        assert_eq!(reset(),1,"metadata only still verifies visible");
+        assert_eq!(snapshot(&c,&gpu,id),changed);
+        assert!(c.undo.last().unwrap().pixels.is_empty(),"true metadata-only step owns no new textures");
+        assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&three));
+        c.undo();c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),changed);assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&two));
+        c.undo();c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),old);assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&one));
+        c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),changed);
+        c.redo();c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),changed);assert_eq!(c.store(id).unwrap().material.as_ref(),Some(&three));
+        let current=c.read_bound_oil_material_region(&gpu,id,cap,&three).unwrap();
+        let rev=c.layer_version(id);
+        assert!(!c.commit_bound_oil_material_region(&gpu,&doc,id,cv,rev,r,&vis,&b,binding(4,3)).unwrap());
+        assert_eq!(reset(),8,"unwitnessed comparator remains unchanged");
+        let vis2=[10,20,30,40].repeat(n);
+        assert!(c.commit_bound_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis2,&b,
+            binding(4,3),&current).unwrap());
+        assert_eq!(reset(),1,"visible-only needs the one actual visible comparison");
+        assert_eq!(snapshot(&c,&gpu,id).1,changed.1);
         assert_eq!(gpu.errors(),0);
     }
     #[test]

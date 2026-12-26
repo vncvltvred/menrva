@@ -206,18 +206,14 @@ fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:p
     ->Result<(planes::Region,Option<procraft_gpu::OilMaterialRead>),String>{
     if let Some(s)=canvas.store(layer){
         if s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
-        if s.kind==procraft_gpu::STORE_OIL_BOUND {
+        let receipt=if s.kind==procraft_gpu::STORE_OIL_BOUND{
             let b=s.material.as_ref().ok_or_else(||"Missing actual bound material receipt.".to_owned())?;
             b.validate().map_err(|e|e.to_string())?;
-            let reads=s.planes.iter().map(|id|canvas.start_reading_layer_part(gpu,*id,native_rect(r)))
-                .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-            let data=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-            let raw=planes::Region::new(r,data.try_into().map_err(|_|"Incomplete bound material capture.".to_owned())?)
-                .map_err(|e|format!("Bound material raw source refused: {e:?}"))?;
-            return Ok((raw,None));
-        }
-        if s.kind!=STORE_OIL_MATERIAL||s.material.is_some(){return Err("Incompatible material store.".into());}
-        let receipt=canvas.read_oil_material_region(gpu,layer,native_rect(r)).map_err(|e|e.to_string())?;
+            canvas.read_bound_oil_material_region(gpu,layer,native_rect(r),b)
+        }else{
+            if s.kind!=STORE_OIL_MATERIAL||s.material.is_some(){return Err("Incompatible material store.".into());}
+            canvas.read_oil_material_region(gpu,layer,native_rect(r))
+        }.map_err(|e|e.to_string())?;
         // Keep one bounded CPU copy of the actual capture for independent
         // exact commit witness; transport receives its own raw staging bytes.
         let data:planes::RawPlanes=receipt.planes().to_vec().try_into().map_err(|_|"Incomplete material capture.".to_owned())?;

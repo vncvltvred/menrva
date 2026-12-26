@@ -119,13 +119,13 @@ fn make_binding(layer:LayerId,palette:&Palette,prior:Option<&MaterialBinding>,bo
     Ok(next)
 }
 fn read_full(canvas:&Canvas,gpu:&Gpu,layer:LayerId,expected:&MaterialBinding)
-    ->Result<planes::RawPlanes,String>{
-    let s=canvas.store(layer).filter(|s|s.kind==STORE_OIL_BOUND&&s.material.as_ref()==Some(expected)
-        &&s.planes.len()==planes::PLANES).ok_or_else(||"Material source identity changed.".to_owned())?;
-    let reads=s.planes.iter().map(|id|canvas.start_reading_layer(gpu,*id))
-        .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-    let data=reads.into_iter().map(|r|r.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-    data.try_into().map_err(|_|"Incomplete bound material capture.".to_owned())
+    ->Result<procraft_gpu::OilMaterialRead,String>{
+    let(w,h)=canvas.size();
+    // Borrow the seven actual full planes from this exact single capture for
+    // book validation and ROI extraction. No second full CPU copy and no new
+    // duplicate GPU comparison at commit.
+    canvas.read_bound_oil_material_region(gpu,layer,IRect::from_size(w,h),expected)
+        .map_err(|e|e.to_string())
 }
 fn read_book(layer:LayerId,extent:planes::Extent,binding:&MaterialBinding,raw:&[Vec<u8>])
     ->Result<Book,String>{
@@ -249,16 +249,16 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
     let renderer=select_native_renderer(cache,canvas,p.layer,Some(prep.palette.clone()))?;
     if let Some(cure)=prep.curing{
         validate_aged_settings(p.settings,Some(cure))?;
-        let (book,capture)=if let Some(b)=prior{
+        let (book,capture,source)=if let Some(b)=prior{
             let full=read_full(canvas,gpu,p.layer,b)?;
-            let book=read_book(p.layer,extent,b,&full)?;
-            let raw=planes::extract(extent,bounds.captured,&full).map_err(|e|format!("{e:?}"))?;
-            (book,raw)
+            let book=read_book(p.layer,extent,b,full.planes())?;
+            let raw=planes::extract(extent,bounds.captured,full.planes()).map_err(|e|format!("{e:?}"))?;
+            (book,raw,Some(full))
         }else{
             let owner=planes::Owner::new(p.layer.0,0,extent,planes::PALETTE_LAYOUT).map_err(|e|format!("{e:?}"))?;
             let book=Book::empty(owner).map_err(|e|format!("{e:?}"))?;
             let raw=book.projection(bounds.captured).map_err(|e|format!("{e:?}"))?;
-            (book,raw)
+            (book,raw,None)
         };
         let fresh=if brush.stock().volume()==0{None}else{Some(book.fresh_supply(brush.stock(),
             cure.formulation,cure.depth,cure.initial_oxygen,cure.conditioning)
@@ -289,12 +289,16 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
         if !receipt.full_spectral||receipt.palette!=Some(prep.palette.id()){
             return Err("Bound age stroke lacks exact full spectral projection.".into());
         }
-        if !canvas.commit_bound_oil_material_region(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
-            &edit.visible,edit.raw.planes(),next).map_err(|e|e.to_string())?{return Ok(None);}
+        let changed=if let Some(source)=&source{
+            canvas.commit_bound_oil_material_region_from_read(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
+                &edit.visible,edit.raw.planes(),next,source)
+        }else{canvas.commit_bound_oil_material_region(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
+            &edit.visible,edit.raw.planes(),next)}.map_err(|e|e.to_string())?;
+        if !changed{return Ok(None);}
         Ok(Some((receipt,Some(age_receipt))))
     }else{
         if prior.is_some_and(|b|b.cohorts().is_some()){return Err("Age history requires age-tracked stroke owner.".into());}
-        let (raw,_)=capture(canvas,gpu,p.layer,bounds.captured)?;
+        let (raw,source)=capture(canvas,gpu,p.layer,bounds.captured)?;
         let staged=if p.paper.is_some(){
             path::stroke_with_paper(extent,bounds,raw,dabs,brush,p.settings.rates(),renderer,p.paper.as_ref())
         }else{path::stroke(extent,bounds,raw,dabs,brush,p.settings.rates(),renderer)};
@@ -308,8 +312,12 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
         if !receipt.full_spectral||receipt.palette!=Some(prep.palette.id()){
             return Err("Bound stroke lacks exact full spectral projection.".into());
         }
-        if !canvas.commit_bound_oil_material_region(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
-            &edit.visible,edit.raw.planes(),next).map_err(|e|e.to_string())?{return Ok(None);}
+        let changed=if let Some(source)=&source{
+            canvas.commit_bound_oil_material_region_from_read(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
+                &edit.visible,edit.raw.planes(),next,source)
+        }else{canvas.commit_bound_oil_material_region(gpu,doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),
+            &edit.visible,edit.raw.planes(),next)}.map_err(|e|e.to_string())?;
+        if !changed{return Ok(None);}
         Ok(Some((receipt,None)))
     }
 }
@@ -329,7 +337,7 @@ pub(super) fn commit_sample_setting(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,la
     let (w,h)=extent.size();
     for y in (0..h).step_by(256){for x in (0..w).step_by(256){
         let r=planes::Rect::new(extent,x,y,(w-x).min(256),(h-y).min(256)).map_err(|e|format!("{e:?}"))?;
-        let part=planes::extract(extent,r,&raw).map_err(|e|format!("{e:?}"))?;
+        let part=planes::extract(extent,r,raw.planes()).map_err(|e|format!("{e:?}"))?;
         let film=part.film().map_err(|e|format!("{e:?}"))?;
         for c in film.cells(){
             unique.insert(spectral::combined_stock(c.mobile().units(),c.fixed().units()).map_err(|e|format!("{e:?}"))?);
@@ -341,13 +349,13 @@ pub(super) fn commit_sample_setting(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,la
     let palette=Palette::decode(prior.palette().bytes().ok_or_else(||"Missing palette.".to_owned())?)
         .map_err(|e|format!("{e:?}"))?;
     if renderer.palette_id()!=Some(palette.id()){return Err("Bound palette renderer mismatch.".into());}
-    let Some(edit)=path::setting(extent,&raw,target,renderer)
+    let Some(edit)=path::setting(extent,raw.planes(),target,renderer)
         .map_err(|e|optical_path_notice("Material setting refused",e))?else{return Ok(None)};
     let (w,h)=extent.size();
     let next=make_binding(layer,&palette,Some(prior),None)?;
     let (cv,version)=(canvas.id(),canvas.layer_version(layer));
-    if !canvas.commit_bound_oil_material_region(gpu,doc,layer,cv,version,IRect::from_size(w,h),
-        &edit.visible,&edit.planes,next).map_err(|e|e.to_string())?{return Ok(None)}
+    if !canvas.commit_bound_oil_material_region_from_read(gpu,doc,layer,cv,version,IRect::from_size(w,h),
+        &edit.visible,&edit.planes,next,&raw).map_err(|e|e.to_string())?{return Ok(None)}
     Ok(Some(WetReceipt{fixed:edit.fixed,pixels:w*h,full_spectral:true,palette:Some(palette.id()),..WetReceipt::default()}))
 }
 
@@ -467,7 +475,7 @@ fn time_edit(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,cache:&mut Option<Rendere
 {
     let extent=planes::Extent::new(doc.width(),doc.height()).map_err(|e|format!("{e:?}"))?;
     let full=read_full(canvas,gpu,layer,prior)?;
-    let mut book=read_book(layer,extent,prior,&full)?;
+    let mut book=read_book(layer,extent,prior,full.planes())?;
     let before=book.owner();let(cv,version)=(canvas.id(),canvas.layer_version(layer));
     let elapsed=book.advance(before,climate,ticks).map_err(|e|format!("Curing time refused: {e:?}"))?;
     if ticks==0{return Ok(None);}
@@ -481,7 +489,7 @@ fn time_edit(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,cache:&mut Option<Rendere
         // bound owner has a metadata-only inverse store snapshot; no fake
         // paint pixel, rerender or automatic elapsed wall time is needed.
         let r=planes::Rect::new(extent,0,0,1,1).map_err(|e|format!("{e:?}"))?;
-        let raw=planes::extract(extent,r,&full).map_err(|e|format!("{e:?}"))?.into_planes();
+        let raw=planes::extract(extent,r,full.planes()).map_err(|e|format!("{e:?}"))?.into_planes();
         let rect=native_rect(r);
         let visible=canvas.read_layer_part(gpu,layer,rect).map_err(|e|e.to_string())?;
         Projection{rect,raw,visible,rendered:false,
@@ -492,7 +500,7 @@ fn time_edit(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,cache:&mut Option<Rendere
     let age=WetCohortReceipt{revision:next.revision(),clock:book.clock(),stroke:None,flow:None,returned_lots:Vec::new(),advance:Some(elapsed)};
     let receipt=WetReceipt{fixed:elapsed.fixed_gain.iter().sum(),pixels:if projection.rendered{projection.rect.area()as u32}else{0},
         full_spectral:projection.rendered,palette:Some(palette.id()),..WetReceipt::default()};
-    if !canvas.commit_bound_oil_material_region(gpu,doc,layer,cv,version,projection.rect,&projection.visible,&projection.raw,next)
+    if !canvas.commit_bound_oil_material_region_from_read(gpu,doc,layer,cv,version,projection.rect,&projection.visible,&projection.raw,next,&full)
         .map_err(|e|e.to_string())?{return Err("A real curing metadata successor was not committed.".into());}
     Ok(Some((receipt,age)))
 }
