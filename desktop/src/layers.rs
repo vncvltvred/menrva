@@ -941,8 +941,7 @@ impl Layers {
         let ink=looks.quiet.map_or_else(||if looks.chosen||l.picked{Color32::WHITE}else{argb(PANEL_TITLE)},|q|q.ink);
         let box_fill=looks.quiet.map_or_else(||if looks.chosen||l.picked{Color32::WHITE}else{argb(CHECK_FILL)},|q|q.check);
         if l.kind == LayerType::Group {
-            self.group_row(ui, look, session, l, at.translate(vec2(looks.indent, 0.0)), ink, box_fill, looks.held);
-            false
+            self.group_row(ui, look, session, l, at.translate(vec2(looks.indent, 0.0)), ink, box_fill, looks.held, modes)
         } else {
             self.layer_row(ui, look, session, l, at, ink, box_fill, looks, modes, read)
         }
@@ -1214,8 +1213,8 @@ impl Layers {
         if l.kind != LayerType::Mask {
             buttons.push((message!("Duplicate"), SWIPE_FILL, SWIPE_INK));
         }
-        // (text, or a filter, goes though it is alone: there's no paint to clear)
-        let alone = alone && !l.text && l.filter.is_none();
+        // The last ordinary paint source stays; masks and other data-backed layers are deletable.
+        let alone = last_clearable_paint(l,alone);
         buttons.push((if alone { message!("Clear") } else { message!("Delete") }, SWIPE_DELETE, 0xFFFFFFFF));
         let mut right = row.right();
         for (label, fill, ink) in buttons.into_iter().rev() {
@@ -1245,10 +1244,8 @@ impl Layers {
                         }
                     }
                     "Duplicate" => _ = session.duplicate_layer(l.id),
-                    "Clear" => {
-                        session.select_layer(l.id);
-                        session.clear_layer();
-                    }
+                    "Clear" if l.locked => self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED)),
+                    "Clear" => {clear_row(session,l.id);}
                     // as measured, a locked one is told about, not deleted
                     _ if l.locked => {
                         self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED))
@@ -1675,10 +1672,7 @@ impl Layers {
             LayerOption::Select => _ = session.select_layer_contents(l.id),
             LayerOption::Copy => self.copied = session.copy_layer_contents(l.id).or(self.copied.take()),
             LayerOption::Fill => _ = session.fill_layer(l.id),
-            LayerOption::Clear => {
-                session.select_layer(l.id);
-                session.clear_layer();
-            }
+            LayerOption::Clear => {clear_row(session,l.id);}
             LayerOption::Invert => _ = session.invert_layer(l.id),
             LayerOption::AlphaLock => _ = session.set_layer_alpha_lock(l.id, !l.alpha_lock),
             LayerOption::Mask => _ = session.add_mask(l.id),
@@ -2014,7 +2008,8 @@ impl Layers {
         ink: Color32,
         box_fill: Color32,
         held: bool,
-    ) {
+        modes: &[BlendModeInfo],
+    ) -> bool {
         let x = row.left() + GROUP_INDENT * l.depth as f32;
         // 0 open, 1 closed: the line's 20 above and below become 4, the line the window between
         let closed = ((row.height() - GROUP_HEIGHT) / (GROUP_CLOSED_HEIGHT - GROUP_HEIGHT)).clamp(0.0, 1.0);
@@ -2034,7 +2029,17 @@ impl Layers {
         );
         let arrow =
             Rect::from_min_size(pos2(visibility.left() - 44.0 + 8.0, visibility.top()), vec2(44.0, GROUP_HEIGHT));
-        self.name(ui, look, session, l, pos2(line.right(), row.center().y), arrow.left() - 8.0, ink);
+        let blend = group_blend_rect(row);
+        self.name(ui, look, session, l, pos2(line.right(), row.center().y), blend.left() - 5.0, ink);
+        let label = if l.opacity >= 0.995 { "100%".to_owned() } else { format!("{}%", (l.opacity*100.0).round() as i32) };
+        let code=blend_code(modes,l.blend);
+        let letter=if l.locked && !l.current && !l.picked {argb(LOCKED_LETTER)}else{ink};
+        text(ui.painter(),blend.center()-vec2(0.0,7.0),Align2::CENTER_CENTER,&code,14.0,Weight::SemiBold,letter);
+        text(ui.painter(),blend.center()+vec2(0.0,8.0),Align2::CENTER_CENTER,&label,11.0,Weight::Regular,letter);
+        let response=ui.interact(blend,ui.scope_id().with(("group blend",l.id)),Sense::click_and_drag());
+        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,tr("Group opacity and blend mode")));
+        let clicked=response.clicked();
+        let _=response.on_hover_text(tr("Group opacity and blend mode"));
         let icon = if l.collapsed { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN };
         look.icon(ui, icon, arrow.center(), 16.0, ink);
         if ui.interact(arrow, ui.scope_id().with(("fold", l.id)), Sense::click()).clicked() {
@@ -2042,6 +2047,7 @@ impl Layers {
         }
         check_box(ui, look, visibility.center(), l.visible && !l.soloed_out, box_fill);
         self.visibility_touch(ui, session, l, visibility);
+        clicked
     }
 
     /// A closed group's layers' rows in its `window`, drawn small to fit its width less 1 on each
@@ -2298,6 +2304,20 @@ fn fit_picture(ui: &Ui, texture: &TextureHandle, rect: Rect) {
 
 /// A row's name, where it always is: 29 in from `at`, ending by `right`; a small padlock in the gap
 /// before it when locked.
+/// Group blend chip fits entirely to the left of the existing fold and visibility hit boxes.
+fn last_clearable_paint(l:&LayerInfo,alone:bool)->bool {
+    alone && l.kind==LayerType::Paint && !l.text && l.filter.is_none() && l.plugin_kind.is_none()
+}
+/// A stale/deleted row must never clear the previously current layer.
+fn clear_row(session:&CanvasSession,id:u64) {
+    if session.select_layer(id){session.clear_layer();}
+}
+
+fn group_blend_rect(row:Rect)->Rect {
+    let right=row.right()-8.0-44.0-44.0+8.0-4.0;
+    Rect::from_min_size(pos2(right-40.0,row.center().y-GROUP_HEIGHT/2.0),vec2(40.0,GROUP_HEIGHT))
+}
+
 fn locked_name(ui: &Ui, look: &mut Look, l: &LayerInfo, at: Pos2, right: f32, ink: Color32) {
     if l.locked {
         look.icon(ui, &icons::LOCK_ROW, pos2(at.x + 3.0 + 8.5, at.y), 17.0, ink);
@@ -3514,6 +3534,65 @@ mod tests {
         let stack = run.session.layers();
         let group = stack.iter().find(|l| l.id == c).and_then(|l| l.parent);
         assert!(group.is_some() && stack.iter().find(|l| l.id == d).and_then(|l| l.parent) == group);
+    }
+
+    #[test]
+    fn native_group_blend_chip_opens_actual_editor_and_changes_only_group(){
+        let session=CanvasSession::new(64,64);
+        let bottom=session.layers()[0].id;
+        let upper=session.add_layer();
+        let group=session.combine_down(upper).unwrap();
+        let children=session.layers().into_iter().filter(|l|l.parent==Some(group)).collect::<Vec<_>>();
+        assert_eq!(children.len(),2);
+        let mut run=PanelRun::new(session);
+        let row=run.row(group);
+        assert!(row.is_positive());
+        run.tap(group_blend_rect(row).center());
+        assert_eq!(run.layers.blend.as_ref().map(|b|b.id),Some(group));
+        assert!(!run.layers.options_menu.is_open());
+        // Reuse the exact existing native editor frame to manipulate the opened group owner.
+        let mut editor=BlendEditorRun::new(std::sync::Arc::clone(&run.session));
+        editor.id=group;
+        editor.put(0);
+        editor.frame(Vec::new());
+        let half=pos2(192.0,22.0+23.0+10.0);
+        editor.frame(vec![Event::PointerMoved(half),BlendEditorRun::press(half,true)]);
+        editor.frame(vec![BlendEditorRun::press(half,false)]);
+        let after=run.session.layers();
+        let current=after.iter().find(|l|l.id==group).unwrap();
+        assert!((current.opacity-0.5).abs()<0.025,"{}",current.opacity);
+        // Select a non-normal row through the existing picker; modes are stable actual catalogue IDs.
+        let second=editor.row(1.0);
+        assert_eq!(editor.click(second).0,editor.modes[1].id);
+        editor.settle(90);
+        assert_eq!(editor.mode(),editor.modes[1].id);
+        for child in children{
+            let kept=run.session.layers().into_iter().find(|l|l.id==child.id).unwrap();
+            assert_eq!((kept.opacity,kept.blend,kept.parent),(child.opacity,child.blend,Some(group)));
+        }
+        assert!(run.session.layers().iter().any(|l|l.id==bottom));
+    }
+
+    #[test]
+    fn native_last_paint_mask_swipe_deletes_mask_and_stale_clear_keeps_current(){
+        let session=CanvasSession::new(64,64);
+        let paint=session.layers()[0].id;
+        let mask=session.add_mask(paint).unwrap();
+        let l=session.layers();
+        assert!(last_clearable_paint(l.iter().find(|l|l.id==paint).unwrap(),true));
+        assert!(!last_clearable_paint(l.iter().find(|l|l.id==mask).unwrap(),true));
+        let mut run=PanelRun::new(session);
+        let row=run.row(mask);
+        let from=pos2(row.left()+150.0,row.center().y);
+        run.button(from,true);
+        for k in 1..=10{run.hold(from-vec2(30.0*k as f32,0.0),1);}
+        run.button(from-vec2(300.0,0.0),false);
+        run.hold(pos2(5.0,5.0),20);
+        run.tap(pos2(row.right()-SWIPE_BUTTON/2.0,row.center().y));
+        assert_eq!(run.stack(),[(paint,None)],"mask is removed, not merely cleared");
+        clear_row(&run.session,mask);
+        assert_eq!(run.stack(),[(paint,None)]);
+        assert!(run.session.layers()[0].current);
     }
 
     #[test]

@@ -1041,20 +1041,31 @@ impl Replay {
                 text(ui.painter(), screen.center(), Align2::CENTER_CENTER, empty, 17.0, Weight::Regular, ink);
             }
             if response.drag_started()
-                && let Some(p) = response.interact_pointer_pos()
+                && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(||response.interact_pointer_pos())
             {
+                // Start at the actual press, not the first movement past the drag threshold.
                 self.scrub = Some((p.x, self.index));
+                ctx.request_repaint();
             }
             if let (Some((start, from)), Some(p)) = (self.scrub, response.interact_pointer_pos())
-                && response.dragged()
+                && (response.dragged() || response.drag_stopped())
             {
-                let moved = (p.x - start) / screen.width();
+                let moved = (p.x - start) / screen.width().max(1.0);
                 let to = from as f32 + (moved * self.count as f32).trunc();
-                self.index = to.clamp(0.0, self.count.saturating_sub(1) as f32) as u32;
+                let to = to.clamp(0.0, self.count.saturating_sub(1) as f32) as u32;
+                if self.index != to {
+                    self.index=to;
+                    // fetch ran before this input. An event-driven window still needs a
+                    // new frame when the pointer stops at the newly requested picture.
+                    ctx.request_repaint();
+                }
             }
             if response.drag_stopped() {
                 self.scrub = None;
                 self.stepped = Instant::now();
+                // The pre-input playback loop saw scrub active and did not schedule a
+                // step when the last dragged-to frame had already arrived.
+                ctx.request_repaint();
             }
             // how far it has played
             let f = if self.count > 1 { self.index as f32 / (self.count - 1) as f32 } else { 1.0 };
@@ -1116,6 +1127,65 @@ mod tests {
         let mixes = time_lapse_intro();
         assert_eq!(dissolved(&finished, &first, mixes[30]), finished, "the finished artwork alone");
         assert_eq!(dissolved(&finished, &first, mixes[49]), first, "the first frame by the end");
+    }
+
+    #[test]
+    fn native_replay_pointer_scrubs_both_ways_and_rearms_after_exact_release(){
+        use egui::{Event,Modifiers,PointerButton,RawInput};
+        let dir=std::env::temp_dir().join(format!("procraft-replay-native-scrub-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lapse=TimeLapse::new(dir.to_string_lossy().into_owned());
+        for i in 0..40{assert!(lapse.record([(i*6)as u8,25,255-(i*6)as u8,255].repeat(16*16),16,16));}
+        assert_eq!(lapse.count(),40);
+        let ctx=egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut look=Look::default();
+        let mut replay=Replay::new(40);
+        let mut time=0.0;
+        let mut frame=|replay:&mut Replay,events:Vec<Event>|{
+            time+=1.0/60.0;
+            let raw=RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,vec2(400.0,360.0))),
+                time:Some(time),events,..Default::default()};
+            let mut out=ctx.clone().run_ui(raw,|ui|assert!(!replay.show(ui.ctx(),&mut look,Some(&lapse))));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).unwrap().repaint_delay
+        };
+        let key=|p:egui::Pos2,pressed|Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let shown=|r:&Replay|r.shown.as_ref().map(|x|x.0);
+        let begin=Instant::now();
+        while shown(&replay).is_none() && begin.elapsed()<Duration::from_secs(20){
+            frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(shown(&replay).is_some());
+        for (x,y) in [(100.0,300.0),(300.0,100.0)]{
+            let p=pos2(x,240.0);let mid=pos2(x+(y-x)*0.25,240.0);let end=pos2(y,240.0);
+            frame(&mut replay,vec![Event::PointerMoved(p),key(p,true)]);
+            frame(&mut replay,vec![Event::PointerMoved(mid)]);
+            let (start,from)=replay.scrub.expect("actual pointer owns scrub");
+            assert_eq!(start,x,"drag preserves actual mouse-down origin");
+            let delay=frame(&mut replay,vec![Event::PointerMoved(end)]);
+            let target=(from as f32+(y-x)/400.0*40.0).clamp(0.0,39.0)as u32;
+            assert_eq!(replay.index,target);
+            assert!(delay<=Duration::from_millis(16),"target frame did not schedule repaint");
+            let begin=Instant::now();
+            while shown(&replay)!=Some(target)&&begin.elapsed()<Duration::from_secs(20){
+                frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(shown(&replay),Some(target),"holding the actual pointer displays its exact frame");
+            assert!(target<39);
+            let delay=frame(&mut replay,vec![key(end,false)]);
+            assert!(replay.scrub.is_none());
+            assert!(delay<=Duration::from_millis(16),"exact release must rearm event-driven playback");
+            let begin=Instant::now();
+            while (shown(&replay).unwrap_or(0)<=target)&&begin.elapsed()<Duration::from_secs(20){
+                frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(shown(&replay).unwrap()>target,"actual playback resumes without new pointer events");
+        }
+        assert_eq!(lapse.count(),40);
+        drop(frame);drop(replay);drop(lapse);
+        let _=std::fs::remove_dir_all(dir);
     }
 
     /// Issue #637: the replay dragged back (part way, and again once it had played to its end) shows

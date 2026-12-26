@@ -674,8 +674,12 @@ impl CanvasSession {
     }
 
     /// Copies what is selected on the current layer to a new layer above it, made current;
-    /// returns its id.
+    /// returns its id. The explicit action closes any still-open freehand
+    /// path at this shared entry, even when a caller did not do so itself.
     pub fn copy_selection_to_layer(&self) -> Option<u64> {
+        // Touch state must be read before the canvas is held, as for other
+        // selection actions. Existing app-side close calls remain idempotent.
+        self.close_freehand();
         // only what the selection's box holds is read back and copied
         let part = {
             let mut guard = self.shared.lock();
@@ -692,6 +696,9 @@ impl CanvasSession {
                             *c = ((u16::from(*c) * k + 127) / 255) as u8;
                         }
                     }
+                    // Retain the actual selected mask and its history, but
+                    // settle its now-consumed visual draft outlines.
+                    st.settle_shapes();
                     Some((rect, pixels))
                 }
                 None => None,

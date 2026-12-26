@@ -1111,13 +1111,30 @@ fn inside(corners: &[f32], x: f32, y: f32) -> bool {
 }
 
 /// How near a corner or an edge's node a touch inside the box must land to take it (window pixels):
-/// as outside, but in a narrow box a third of its shorter side, so its middle still moves it.
+/// as outside, but in a narrow box a third of its shorter cross-section,
+/// so its middle still moves it. A distorted/slanted box may have long
+/// midpoint-to-midpoint vectors almost parallel to its sides; also bound
+/// reach by the perpendicular opposing-edge separation.
 fn reach_inside(shown: &ScreenBox, density: f32) -> f32 {
     let (points, _) = shown.edges.as_chunks::<2>();
     let across = |a: usize, b: usize| {
         points.get(a).zip(points.get(b)).map_or(f32::MAX, |(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
     };
-    (GRAB_RADIUS * density).min(across(0, 2).min(across(1, 3)) / 3.0)
+    let mut short=across(0, 2).min(across(1, 3));
+    let (corners,_)=shown.corners.as_chunks::<2>();
+    // For an ordinary rotated rectangle this is the same width/height.
+    // Keep the old distance as an upper bound for all quads.
+    for i in 0..4{
+        let(Some(a),Some(b),Some(opposite))=(corners.get(i),corners.get((i+1)%4),points.get((i+2)%4))else{continue;};
+        let edge=Vec2::new(b[0]-a[0],b[1]-a[1]);
+        let other=Vec2::new(opposite[0]-a[0],opposite[1]-a[1]);
+        let length=edge.length();
+        if length>1e-6&&length.is_finite(){
+            let width=edge.cross(other).abs()/length;
+            if width.is_finite(){short=short.min(width);}
+        }
+    }
+    (GRAB_RADIUS * density).min(short / 3.0)
 }
 
 /// The handle a touch at window point (`x`, `y`) takes on the box `shown`: the nearest node within
@@ -1223,6 +1240,27 @@ mod handles {
     }
 
     #[test]
+    fn issue_650_distorted_thin_box_center_strip_keeps_move_and_external_nodes(){
+        for angle in [0.0_f32,0.6,1.8]{
+            let(sin,cos)=angle.sin_cos();
+            let at=|x:f32,y:f32|(100.+x*cos-y*sin,100.+x*sin+y*cos);
+            let corners=[(0.,0.),(80.,0.),(400.,30.),(320.,30.)].into_iter()
+                .flat_map(|(x,y)|<[f32;2]>::from(at(x,y))).collect();
+            let shown=screen_box(corners,vec![1.,0.,0.,1.,0.,0.],1.).unwrap();
+            let(touch_x,touch_y)=at(181.76,13.29);
+            // Old midpoint reach was 80/3 and mistakenly selected edge3.
+            // Actual quad perpendicular separation is ~7.47, whose third
+            // leaves the interior centre strip movable.
+            assert!(inside(&shown.corners,touch_x,touch_y));
+            assert!(reach_inside(&shown,1.)<3.);
+            assert_eq!(handle_at(shown.clone(),touch_x,touch_y,1.),TransformHandle::Move);
+            let(x,y)=at(160.,15.);assert_eq!(handle_at(shown.clone(),x,y,1.),TransformHandle::Edge{index:3});
+            let(x,y)=at(160.,27.);assert!(!inside(&shown.corners,x,y));
+            assert_eq!(handle_at(shown,x,y,1.),TransformHandle::Edge{index:3});
+        }
+    }
+
+    #[test]
     fn a_transform_that_cannot_begin_says_why() {
         let s = CanvasSession::new(32, 32);
         assert_eq!(s.transform_refusal(), "This layer is empty");
@@ -1281,6 +1319,31 @@ mod handles {
 
     fn shown(pixels: &[u8]) -> usize {
         pixels.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count()
+    }
+
+    #[test]
+    fn issue_650_actual_narrow_native_layer_center_moves_unchanged_pixels(){
+        let Some(t)=OffCanvas::new()else{return};
+        let s=CanvasSession::new(t.side,t.side);t.show(&s);
+        {let mut st=s.shared.lock();let id=st.doc.current();
+            st.canvas.as_mut().unwrap().put_layer_region(id,18,10,8,40,[220,60,10,255].repeat(320));}
+        let before=t.pixels(&s);assert_eq!(shown(&before),320);
+        let b=s.transform_begin().unwrap();
+        let screen=screen_box(b.corners,s.view_matrix(),1.).unwrap();
+        let handle=handle_at(screen,22.,30.,1.);
+        assert_eq!(handle,TransformHandle::Move);
+        s.transform_grab(handle,22.,30.);s.transform_drag(30.,30.).unwrap();
+        s.transform_release().unwrap();s.transform_end(true);
+        let moved=t.pixels(&s);let mut expected=vec![0;before.len()];
+        for y in 10..50usize{for x in 18..26usize{
+            let from=(y*t.side as usize+x)*4;
+            let to=from+8*4;
+            expected[to..to+4].copy_from_slice(&before[from..from+4]);
+        }}
+        assert_eq!(moved,expected);assert_eq!(shown(&moved),320);
+        assert!(s.undo().is_some());assert_eq!(t.pixels(&s),before);
+        assert!(s.redo().is_some());assert_eq!(t.pixels(&s),moved);
+        assert_eq!(t.gpu.errors(),0);
     }
 
     /// The setting off (as it starts), paint moved off the canvas is cut off as ever: moved back,

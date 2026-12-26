@@ -25919,6 +25919,70 @@ mod tests {
         assert_eq!(canvas.read_layer(&gpu, id).unwrap(), before);
     }
 
+    /// #598: zero directional carry and local blur are independent controls.
+    /// Exact two opaque colours in the native layer, one centered mark and a
+    /// separate directional drag. Both actual compute and old fragment paths.
+    #[test]
+    fn issue_598_zero_smudge_pull_still_blurs_in_place_on_compute_and_fragments(){
+        use procraft_engine::geom::Vec2;
+        let (Ok(full),Ok(old))=(Gpu::headless(),Gpu::headless_old()) else {
+            return eprintln!("issue #598 GPU witness skipped: no full/old GPU");
+        };
+        if !full.computes(){return eprintln!("issue #598 compute witness skipped: no compute-capable GPU");}
+        assert!(!old.computes());
+        let source:Vec<u8>=(0..96*96).flat_map(|i|{
+            if i%96<48{[255,0,0,255]}else{[0,0,255,255]}
+        }).collect();
+        let dot=|x:f32|Stamp::round(Vec2::new(x,48.0),24.0,1.0);
+        let drag:Vec<_>=(0..23).map(|i|Stamp{
+            time_ms:f64::from(i)*20.0,..Stamp::round(Vec2::new(24.0+2.5*i as f32,48.0),10.0,1.0)
+        }).collect();
+        for (kind,gpu) in [("compute",&full),("fragments",&old)]{
+            let run=|pull:f32,blur:f32,stamps:&[Stamp]|{
+                let mut doc=procraft_engine::document::Document::new(96,96);
+                let mut canvas=Canvas::new(gpu,&doc).unwrap();
+                let id=doc.current();
+                canvas.upload_layer(gpu,id,&source).unwrap();
+                let mut b=Brush::round_pen();
+                b.set_setting("smudge_pull",pull);
+                b.set_setting("wet_blur",blur);
+                b.set_setting("wet_blur_jitter",0.0);
+                let style=StrokeStyle::for_brush(&b,StrokeTool::Smudge,[0.0;3],1.0,false);
+                assert_eq!((style.pull,style.blur),(pull,blur));
+                canvas.begin_stroke(id,style);
+                for batch in stamps.chunks(4){
+                    canvas.add_stamps(batch);
+                    canvas.render(gpu,&mut doc,None);
+                }
+                canvas.end_stroke();
+                canvas.render(gpu,&mut doc,None);
+                assert!(!canvas.take_smudge_refused());
+                assert_eq!(gpu.errors(),0);
+                canvas.read_layer(gpu,id).unwrap()
+            };
+            let at=|bytes:&[u8],x:usize,y:usize|-> [u8;4] {
+                bytes[(y*96+x)*4..(y*96+x)*4+4].try_into().unwrap()
+            };
+            let no=run(0.0,0.0,&[dot(48.0)]);
+            assert_eq!(no,source,"{kind}: no drag, no blur is a no-op");
+            let blurred=run(0.0,0.5,&[dot(48.0)]);
+            let a=at(&blurred,45,48);let b=at(&blurred,50,48);
+            assert!(a[0]>80&&a[2]>12&&b[0]>12&&b[2]>80,
+                "{kind}: actual local red/blue blending, left {a:?}, right {b:?}");
+            assert!(a[0].abs_diff(b[2])<=3&&a[2].abs_diff(b[0])<=3,
+                "{kind}: in-place not a one-sided move {a:?} {b:?}");
+            assert_eq!((a[3],b[3]),(255,255));
+            for (x,y) in [(0,0),(95,95),(48,5),(48,90),(10,48),(85,48)]{
+                assert_eq!(at(&blurred,x,y),at(&source,x,y),"{kind}: outside contact");
+            }
+            assert_eq!(run(0.0,0.0,&drag),source,"{kind}: no directional retention");
+            let dragged=run(1.0,0.0,&drag);
+            let far=at(&dragged,72,48);
+            assert!(far[0]>120&&far[0]>far[2],"{kind}: nonzero pull really drags red {far:?}");
+            println!("issue #598 {kind}: zero pull blur .5 {a:?}/{b:?}, actual drag {far:?}, no blur/pull exact");
+        }
+    }
+
     #[test]
     fn a_smudge_takes_its_brush_s_smudge_pull() {
         let style = |brush: &Brush| StrokeStyle::for_brush(brush, StrokeTool::Smudge, [0.0; 3], 1.0, false).pull;

@@ -3007,6 +3007,30 @@ fn a_blend_tap_after_a_movement_is_a_step_of_its_own() {
 }
 
 #[test]
+fn native_merge_down_multiply_different_colours_preserves_actual_pixel_and_history(){
+    use procraft_engine::document::BlendMode;
+    let s=session(32,32).expect("native GPU required for actual compositing");
+    let lower=s.layers()[0].id;
+    s.set_color(1.0,0.0,0.0);
+    assert!(s.fill_layer(lower));
+    let top=s.add_layer();
+    s.set_color(0.5,0.5,0.5);
+    assert!(s.fill_layer(top));
+    assert!(s.set_layer_blend(top,BlendMode::Multiply.id()));
+    let before=pixel(&s,16,16);
+    assert!(before[0].abs_diff(128)<=2 && before[1]<=2 && before[2]<=2,"{before:?}");
+    assert!(s.merge_down(top));
+    assert_eq!(s.layers().iter().map(|l|l.id).collect::<Vec<_>>(),[lower]);
+    assert_eq!(pixel(&s,16,16),before);
+    s.undo();
+    assert!(s.layers().iter().any(|l|l.id==top && l.blend==BlendMode::Multiply.id()));
+    assert_eq!(pixel(&s,16,16),before);
+    s.redo();
+    assert_eq!(s.layers().len(),1);
+    assert_eq!(pixel(&s,16,16),before);
+}
+
+#[test]
 fn merge_duplicate_blend_and_locks() {
     let Some(s) = session(100, 100) else { return };
     let bottom = s.layers()[0].id;
@@ -3446,6 +3470,53 @@ fn smudge_tool_moves_paint_and_is_one_undo_step() {
     s.undo();
     assert_eq!(pixel(&s, 60, 50), [255, 255, 255, 255]);
     assert_eq!(pixel(&s, 30, 50), [255, 0, 0, 255], "the paint itself stays");
+}
+
+/// #598: through actual Studio controls, tool, input and ordinary canvas/history,
+/// not just shader uniforms. Zero pull still mixes a local edge when blur is positive.
+#[test]
+fn issue_598_native_studio_smudge_zero_pull_blur_and_undo(){
+    use procraft_engine::geom::IRect;
+    let Some(s)=session(128,128) else {return eprintln!("issue #598 Studio witness skipped: no GPU");};
+    let source:Vec<u8>=(0..128*128).flat_map(|i|{
+        if i%128<64{[255,0,0,255]}else{[0,0,255,255]}
+    }).collect();
+    let id=s.shared.lock().doc.current();
+    s.shared.lock().rewrite_layer(id,IRect::from_size(128,128),source.clone());
+    let pixels=||s.shared.lock().layer_pixels(id).unwrap();
+    assert_eq!(pixels(),source);
+    s.set_tool(ToolKind::Smudge);
+    let (set,index)=library_brush(&s,|b|b.name=="Round Brush"&&b.engine.is_none()&&b.secondary.is_none()).unwrap();
+    assert!(s.select_brush(set,index));
+    let size=s.shared.lock().brush(ToolKind::Smudge).slider_at(48.0).expect("real brush size");
+    s.set_brush_size(size);
+    s.set_brush_opacity(1.0);
+    let set_blur=|blur:f32|{
+        s.studio_begin();
+        for (key,value) in [("smudge_pull",0.0),("wet_blur",blur),("wet_blur_jitter",0.0)]{
+            s.set_studio_setting(key.into(),value);
+        }
+        assert_eq!(s.studio_settings(vec!["smudge_pull".into(),"wet_blur".into()]),[0.0,blur]);
+        s.studio_end(true);
+    };
+    let tap=|ms:f64|{
+        s.stroke_begin(PointerKind::Finger,vec![sample(64.0,64.0,ms)]);
+        s.stroke_end(vec![]);
+        pixels()
+    };
+    set_blur(0.0);
+    assert_eq!(tap(0.0),source,"zero directional or local mix must not alter opaque primary blocks");
+    set_blur(0.5);
+    let blurred=tap(80.0);
+    let at=|x:usize,y:usize|(blurred[(y*128+x)*4..(y*128+x)*4+4]).try_into().unwrap();
+    let a:[u8;4]=at(62,64);let b:[u8;4]=at(65,64);
+    assert!(a[0]>80&&a[2]>8&&b[0]>8&&b[2]>80,"actual Studio-controlled edge {a:?} {b:?}");
+    assert_eq!((a[3],b[3]),(255,255));
+    assert_eq!(&blurred[..4],&source[..4]);
+    assert!(s.undo().is_some());
+    assert_eq!(pixels(),source,"native actual smudge undo restores the exact original layer");
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+    println!("issue #598 native Studio: pull 0, blur .5 {a:?}/{b:?}, exact original restored");
 }
 
 /// How a smudge stroke is given in [`smudge_drag`]: by what pointer, at what pressure and tilt
@@ -6760,6 +6831,45 @@ fn where_layers_are_painted_is_found_on_the_gpu_as_on_the_cpu() {
     assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, true, false]);
 }
 
+#[test]
+fn issue_651_shared_copy_closes_real_lifted_freehand_and_copies_only_mask(){
+    use crate::{SelectionJoin,touch::{SelectTouch,SelectKind}};
+    let Some(s)=session(300,300)else{return};
+    s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Stylus,vec![sample(40.,150.,0.)]);
+    s.stroke_add(vec![sample(260.,150.,100.)]);s.stroke_end(Vec::new());
+    let source=s.layers()[0].id;
+    let _=pixel(&s,0,0);
+    let before=s.copy_layer_contents(source).unwrap().rgba;
+    s.set_touch_selecting(Some(SelectTouch{kind:SelectKind::Freehand,join:SelectionJoin::Add,threshold:0.5}));
+    // A real pen path with the last point deliberately short of closing.
+    let point=|i:u32|{let a=i as f32/40.*std::f32::consts::TAU*0.95;
+        vec![sample(150.+75.*a.cos(),150.+75.*a.sin(),1000.+16.*f64::from(i))]};
+    let _=s.touch_down(1,PointerKind::Stylus,point(0));
+    for i in 1..=40{let _=s.touch_move(1,point(i));}
+    let _=s.touch_up(1,vec![sample(150.+75.*(std::f32::consts::TAU*0.95).cos(),150.+75.*(std::f32::consts::TAU*0.95).sin(),1680.)]);
+    assert!(s.freehand_path().len()>=40);assert!(!s.has_selection());
+    let count=s.layers().len();
+    // The public action itself owns closure. Do NOT call close_freehand or
+    // select_polygon first; otherwise this would pass on the old core API.
+    let id=s.copy_selection_to_layer().expect("actual lifted open lasso can be copied");
+    assert_eq!(s.layers().len(),count+1);
+    assert!(s.freehand_path().is_empty());
+    assert!(s.selection_outlines().is_empty());
+    let mask=s.shared.lock().selection.clone().unwrap();
+    let _=pixel(&s,0,0);
+    let copied=s.copy_layer_contents(id).unwrap().rgba;
+    let expected=before.as_chunks::<4>().0.iter().zip(&mask.data)
+        .flat_map(|(px,&m)|px.map(|c|((u16::from(c)*u16::from(m)+127)/255)as u8)).collect::<Vec<_>>();
+    assert_eq!(copied,expected);assert_ne!(copied,before);
+    assert!(copied.iter().any(|&v|v>0));
+    assert_eq!(s.copy_layer_contents(source).unwrap().rgba,before);
+    s.set_touch_selecting(None);
+    s.select_none();
+    let count=s.layers().len();
+    assert!(s.copy_selection_to_layer().is_none());
+    assert_eq!(s.layers().len(),count,"no selection cannot invent an empty copy");
+}
 #[test]
 fn a_selection_copied_to_a_layer_is_what_it_takes_of_the_layer() {
     use crate::selection::SelectionJoin;
@@ -21531,6 +21641,32 @@ fn merging_down_keeps_only_where_the_upper_layer_is_painted() {
     assert!(kept > 0 && kept < 200 * 200 * 4 / 4, "{kept}");
     s.undo();
     assert_eq!(s.layers().len(), count);
+}
+
+#[test]
+fn native_group_mode_and_opacity_composite_once_not_child_mutation(){
+    use procraft_engine::document::BlendMode;
+    let s=session(32,32).expect("native GPU required for real compositing");
+    let bottom=s.layers()[0].id;
+    s.set_color(1.0,0.0,0.0);
+    assert!(s.fill_layer(bottom));
+    let grey=s.add_layer();
+    s.set_color(0.5,0.5,0.5);
+    assert!(s.fill_layer(grey));
+    let group=s.group_picked();
+    assert_ne!(group,0);
+    assert!(s.set_layer_opacity(group,0.5,true));
+    let before=pixel(&s,16,16);
+    assert!(before[0].abs_diff(192)<=2 && before[1].abs_diff(64)<=2 && before[2].abs_diff(64)<=2,"{before:?}");
+    assert!(s.set_layer_blend(group,BlendMode::Multiply.id()));
+    let after=pixel(&s,16,16);
+    assert!(after[0].abs_diff(192)<=2 && after[1]<=2 && after[2]<=2,"{after:?}");
+    let child=s.layers().into_iter().find(|l|l.id==grey).unwrap();
+    assert_eq!((child.opacity,child.blend,child.parent),(1.0,BlendMode::Normal.id(),Some(group)));
+    s.undo();
+    assert_eq!(pixel(&s,16,16),before);
+    s.redo();
+    assert_eq!(pixel(&s,16,16),after);
 }
 
 #[test]
