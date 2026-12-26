@@ -2418,6 +2418,14 @@ them again.
   plugin's controls are (no `under`, `place`, `press`, `artwork` or `keeps`). A new layer's start where
   the manifest says. They aren't the plugin's controls and don't show on its card. A filter layer's
   filter lists no `controls`.
+- An interface 26 layer slider may add `"starts_from": "document_dpi"` alongside its ordinary
+  numeric `starts`. On **new layer creation only**, it initializes from the actual document DPI,
+  clamped and snapped to its own `least`, `most`, and `step`. An unavailable or invalid DPI uses
+  the ordinary declared `starts`; old manifests without this field keep their old behavior.
+  This is not a live binding: editing the slider, reopening, copying, undo/redo, or later DPI
+  changes preserve the retained numeric value. Switches and ordinary plugin/adjustment controls
+  cannot use this field. Example: `{ "key":"dpi", "type":"slider", "label":"Canvas DPI",
+  "least":72, "most":1200, "step":12, "starts":600, "starts_from":"document_dpi" }`.
 - `reach` says how far from the pixel it makes its code reads what is below, in canvas pixels: a
   number (0, its own pixel alone, if it's left out), `{ "value": <one of its sliders>, "times": ..,
   "plus": .. }` by one of its values, or `"whole"` for anywhere. `layer_at` is held to it: past it, it
@@ -2616,7 +2624,7 @@ under a switch and given as a plugin's it takes the place of (`brushes`), and an
 kept for one it takes the place of, interface 20 the `panel_layout` hook, and interface 22 `folder`
 controls (one the whole plugin's, in a plugin of features) and the `artwork_saved`, `video_exported`
 and `gallery_opened` hooks, interface 23 the `view_smooth` hook, and interface
-25 `colour` controls and the `slider_look` hook's colour. What comes under a switch at
+25 `colour` controls and the `slider_look` hook's colour, and interface 26 document-DPI starts for filter-layer sliders. What comes under a switch at
 the top of the list (a menu and a row in the brush studio too), taking the place of other plugins, a
 menu of its own, and controls in the Canvas tab, on a key or kept with each artwork need no newer
 interface: an older app shows every control, leaves the others where they are, shows no menu and

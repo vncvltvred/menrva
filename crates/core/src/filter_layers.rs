@@ -130,6 +130,8 @@ pub(crate) struct LayerFilterDef {
     pub label: String,
     /// Its values as they start (keyed `<id>.<filter>.<key>`), in the order its code reads them.
     pub values: Vec<PluginControl>,
+    /// Opt-in initial value indices, never consulted on reopen or edit.
+    pub dpi_starts: Vec<usize>,
     pub reach: FilterReach,
     pub touch: Option<FilterTouch>,
     pub editor: Option<FilterEditor>,
@@ -147,9 +149,16 @@ impl LayerFilterDef {
     }
 
     /// Its values as a new layer of it on a canvas `width` × `height` keeps them: where they start.
-    fn starting(&self, width: u32, height: u32) -> Vec<(String, f32)> {
-        let mut values: Vec<(String, f32)> =
-            value_names(&self.values).into_iter().zip(self.values.iter().map(PluginControl::number)).collect();
+    fn starting(&self, width: u32, height: u32, dpi: f32) -> Vec<(String, f32)> {
+        let dpi=(dpi.is_finite() && dpi > 0.).then_some(dpi);
+        let mut values: Vec<(String, f32)> = value_names(&self.values).into_iter().zip(
+            self.values.iter().enumerate().map(|(i, value)| {
+                if let (Some(dpi), PluginControl::Slider{control})=(dpi,value)
+                    && self.dpi_starts.contains(&i) {
+                    return control.stepped(dpi);
+                }
+                value.number()
+            })).collect();
         values.extend(self.touch.map(|t| t.starting(width, height)).unwrap_or_default());
         values
     }
@@ -477,18 +486,15 @@ impl CanvasSession {
     pub fn add_filter_layer(&self, id: String) -> u64 {
         let def = self.shared.lock().filter_layers.defs.get(&id).cloned();
         let Some(def) = def else { return 0 };
-        let (width, height) = {
-            let st = self.shared.lock();
-            (st.doc.width(), st.doc.height())
-        };
-        let mut filter = LayerFilter::new(&id, def.starting(width, height));
-        for (key, numbers) in def.editor.map(FilterEditor::starting).unwrap_or_default() {
-            filter.set_table(&key, &numbers);
-        }
         let id = self
             .change(NEW_STEP, |d| {
-                // named after its filter alone
-                d.has_room(1).then(|| d.add_filter_layer(filter, &def.label).0)
+                if !d.has_room(1) { return None; }
+                // Read the actual document owner at the creation transaction boundary.
+                let mut filter = LayerFilter::new(&id, def.starting(d.width(), d.height(), d.dpi));
+                for (key, numbers) in def.editor.map(FilterEditor::starting).unwrap_or_default() {
+                    filter.set_table(&key, &numbers);
+                }
+                Some(d.add_filter_layer(filter, &def.label).0)
             })
             .unwrap_or(0);
         if id != 0 {
@@ -684,6 +690,7 @@ mod tests {
             plugin: "org.example".to_owned(),
             label: "Brighter".to_owned(),
             values: vec![slider("amount", -1.0, 1.0, 0.25), slider("mix", 0.0, 1.0, 1.0)],
+            dpi_starts: Vec::new(),
             reach: FilterReach::Within(0.0),
             touch: Some(FilterTouch::Point),
             editor: None,
@@ -731,10 +738,56 @@ mod tests {
     }
 
     #[test]
+    fn issue_628_new_filter_defaults_from_actual_document_dpi_not_reopen_or_edit(){
+        use crate::plugin_file::tests::{two_filter_layers,pack,WARM,SMEAR};
+        use crate::history_size_tests::{gpu,new_canvas,opened,folder,text};
+        let Some(gpu)=gpu() else {eprintln!("SKIPPED DPI native GPU");return};
+        let dir=folder("live-filter-dpi-plugin");let save=folder("live-filter-dpi-save");
+        let plugins=crate::Plugins::with_bundled(text(&dir));
+        // This locally authored test plugin is intentionally enabled in its isolated store.
+        assert!(plugins.set_restricted(false));
+        let (mut manifest,_)=two_filter_layers("org.example.dpi");
+        manifest["compat"]["procraft"]["interface"]=serde_json::json!(26);
+        manifest["filters"][0]["values"][0]=serde_json::json!({"key":"value","type":"slider","label":"DPI","least":72,"most":1200,"step":12,"starts":600,"starts_from":"document_dpi"});
+        let bytes=pack(&manifest,&[("filters/warm.wgsl",WARM.as_bytes()),("filters/smear.wgsl",SMEAR.as_bytes())]);
+        assert_eq!(plugins.install(bytes),None);assert!(plugins.set_on("org.example.dpi".into(),true));
+        let s=new_canvas(&gpu,32,32);s.use_plugins(Arc::clone(&plugins));
+        let name="org.example.dpi.warm";let defs=plugins.layer_filter_defs();let d=&defs[name];
+        for invalid in [0.,-1.,f32::NAN,f32::INFINITY]{assert_eq!(d.starting(32,32,invalid)[0].1,600.);}
+        assert_eq!(d.starting(32,32,6000.)[0].1,1200.);
+        assert_eq!(d.starting(32,32,1.)[0].1,72.);
+        let value=|s:&CanvasSession,id:u64|s.shared.lock().doc.layer(LayerId(id)).unwrap().filter.as_ref().unwrap().value("value").unwrap();
+        assert!(s.set_dpi(303.));let a=s.add_filter_layer(name.into());assert_ne!(a,0);assert_eq!(value(&s,a),300.);
+        assert!(s.filter_layer_settings());assert_eq!(s.adjustment_shown().plugin.unwrap().controls[0].number(),300.);
+        assert!(s.adjustment_end(true));
+        assert!(s.set_dpi(612.));assert_eq!(value(&s,a),300.,"existing filter is not DPI-bound");
+        let b=s.add_filter_layer(name.into());assert_ne!(b,0);assert_eq!(value(&s,b),612.);
+        assert!(s.filter_layer_settings());assert_eq!(s.plugin_filter_slider(format!("{name}.value"),408.,false),Some(408.));
+        assert!(s.adjustment_end(true));assert_eq!(value(&s,b),408.);
+        // Legacy stepped f32 values can differ by one ULP from decimal 0.5.
+        // Require the exact existing manifest-derived value and its persistence.
+        let legacy="org.example.dpi.smear";
+        let legacy_default=defs[legacy].starting(32,32,303.)[0].1;
+        assert!((legacy_default-0.5).abs()<1e-6);
+        assert_eq!(defs[legacy].starting(32,32,900.)[0].1,legacy_default);
+        let c=s.add_filter_layer(legacy.into());assert_ne!(c,0);assert_eq!(value(&s,c),legacy_default,"legacy fixed number unchanged");
+        assert!(s.set_dpi(900.));assert_eq!(value(&s,a),300.);assert_eq!(value(&s,b),408.);
+        assert!(s.save_if_idle(text(&save)).unwrap());let again=opened(&save,&gpu);again.use_plugins(Arc::clone(&plugins));
+        assert_eq!(value(&again,a),300.);assert_eq!(value(&again,b),408.);assert_eq!(value(&again,c),legacy_default);
+        assert!(again.select_layer(b));assert!(again.filter_layer_settings());
+        assert_eq!(again.adjustment_shown().plugin.unwrap().controls[0].number(),408.);
+        assert!(again.adjustment_end(false));assert_eq!(value(&again,b),408.);
+        let fresh=again.add_filter_layer(name.into());assert_ne!(fresh,0);assert_eq!(value(&again,fresh),900.);
+        assert_eq!(gpu.errors(),0);drop(again);drop(s);drop(plugins);
+        std::fs::remove_dir_all(dir).unwrap();std::fs::remove_dir_all(save).unwrap();
+        eprintln!("FILTER DPI NATIVE EXECUTED: actual plugin, create snap/clamp, unchanged legacy, user edit, save/reopen, later create");
+    }
+
+    #[test]
     fn a_layer_s_edit_starts_at_its_values_and_writes_them_back() {
         let mut doc = Document::new(8, 8);
         let d = def();
-        let id = doc.add_filter_layer(LayerFilter::new("org.example.f", d.starting(8, 6)), "Brighter 2");
+        let id = doc.add_filter_layer(LayerFilter::new("org.example.f", d.starting(8, 6, 300.)), "Brighter 2");
         // its values where the filter starts them, its point in the canvas's middle
         let kept = doc.layer(id).unwrap().filter.clone().unwrap();
         assert_eq!((kept.value("amount"), kept.value("mix")), (Some(0.25), Some(1.0)));

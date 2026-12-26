@@ -2359,6 +2359,7 @@ impl Plugins {
                     plugin: plugin.id.clone(),
                     label: f.label.clone(),
                     values: layer.values.clone(),
+                    dpi_starts: layer.dpi_starts.clone(),
                     reach: layer.reach,
                     touch: layer.touch,
                     editor: layer.editor,

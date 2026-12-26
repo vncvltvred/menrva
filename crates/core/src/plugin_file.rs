@@ -30,7 +30,9 @@ pub(crate) const MANIFEST: &str = "craft-extension.json";
 /// The manifest format read here: a newer one may mean anything, so it is refused.
 const SCHEMA: u64 = 1;
 /// What a plugin's code is written to, see [`crate::plugin_run`]: a newer one is refused too.
-pub(crate) const INTERFACE: u32 = 25;
+pub(crate) const INTERFACE: u32 = 26;
+/// Filter-layer sliders may opt into the DPI of the document when created.
+const FILTER_DPI_FROM: u32 = 26;
 /// The first interface with features (several plugins' worth in one, each a switch of its own).
 const FEATURES_FROM: u32 = 16;
 /// The interface filter layers came in.
@@ -359,6 +361,8 @@ pub(crate) struct ListedFilter {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LayerShape {
     pub values: Vec<PluginControl>,
+    /// Validated value indices which start from document DPI (new layer only).
+    pub dpi_starts: Vec<usize>,
     pub reach: procraft_gpu::FilterReach,
     pub group: String,
     /// What a touch on the canvas sets while its settings are open.
@@ -746,6 +750,7 @@ fn layer_shape_of(id: &str, f: &RawFilter, interface: Option<u32>) -> Result<Opt
     }
     let mut keys = HashSet::new();
     let mut values = Vec::new();
+    let mut dpi_starts = Vec::new();
     for raw in &f.values {
         let elsewhere = raw.keeps.is_some()
             || raw.under.is_some()
@@ -755,14 +760,22 @@ fn layer_shape_of(id: &str, f: &RawFilter, interface: Option<u32>) -> Result<Opt
         if elsewhere || !matches!(raw.kind.as_str(), "slider" | "switch") || !keys.insert(raw.key.as_str()) {
             return Err(Refusal::Described);
         }
-        values.push(checked_control(&format!("{id}.{}", f.key), raw.clone())?);
+        let mut control = raw.clone();
+        if let Some(source) = control.starts_from.take() {
+            if source != "document_dpi" || control.kind != "slider"
+                || !interface.is_some_and(|i| i >= FILTER_DPI_FROM) {
+                return Err(Refusal::Described);
+            }
+            dpi_starts.push(values.len());
+        }
+        values.push(checked_control(&format!("{id}.{}", f.key), control)?);
     }
     let reach = reach_of(f.reach.as_ref(), &values)?;
     let touch = match f.touch.as_deref() {
         None => None,
         Some(name) => Some(crate::filter_layers::FilterTouch::named(name).ok_or(Refusal::Described)?),
     };
-    let shape = LayerShape { values, reach, group: group.to_owned(), touch, editor };
+    let shape = LayerShape { values, dpi_starts, reach, group: group.to_owned(), touch, editor };
     // its touch's values are its code's too, and none of its own is called as they are
     let keys = shape.code_keys();
     if keys.len() > MOST_LAYER_FILTER_VALUES || keys.iter().collect::<HashSet<_>>().len() != keys.len() {
@@ -1006,6 +1019,9 @@ struct RawControl {
     step: Option<f64>,
     #[serde(default)]
     starts: Option<Value>,
+    /// Layer-filter slider only, validated separately (interface 26).
+    #[serde(default)]
+    starts_from: Option<String>,
     #[serde(default)]
     live: Option<bool>,
     /// A slider that floats over everything while it is dragged.
@@ -1131,7 +1147,7 @@ fn with_colours(id: &str, raw: &[RawControl], others: Vec<PluginControl>) -> Res
 
 /// `control` as the list has it, its key under the plugin's id.
 fn checked_control(id: &str, raw: RawControl) -> Result<PluginControl, Refusal> {
-    if !valid_key(&raw.key) || raw.label.trim().is_empty() || !shows_plainly(&raw.label, 40) {
+    if raw.starts_from.is_some() || !valid_key(&raw.key) || raw.label.trim().is_empty() || !shows_plainly(&raw.label, 40) {
         return Err(Refusal::Described);
     }
     // what the app no longer has stays where it was kept, for the plugin that took it over
@@ -3987,6 +4003,23 @@ pub(crate) mod tests {
         ]);
         let file = pack(&manifest, &[("filters/warm.wgsl", WARM.as_bytes()), ("filters/smear.wgsl", SMEAR.as_bytes())]);
         (manifest, file)
+    }
+
+    #[test]
+    fn issue_628_manifest_dpi_initialization_is_strictly_opt_in_and_layer_slider_only() {
+        let (mut manifest, _) = two_filter_layers("org.example.dpi");
+        let files = [("filters/warm.wgsl", WARM.as_bytes()), ("filters/smear.wgsl", SMEAR.as_bytes())];
+        manifest["compat"]["procraft"]["interface"] = json!(26);
+        manifest["filters"][0]["values"][0]["starts_from"] = json!("document_dpi");
+        let parsed=read_package(&pack(&manifest,&files)).unwrap();
+        assert_eq!(parsed.manifest.shape.filters[0].layer.as_ref().unwrap().dpi_starts,vec![0]);
+        assert!(parsed.manifest.shape.filters[1].layer.as_ref().unwrap().dpi_starts.is_empty());
+        let bad=|key:&str,value:Value|refusal(&pack(&with(manifest.clone(),key,value), &files));
+        assert_eq!(bad("/compat/procraft/interface",json!(25)),Refusal::Described);
+        assert_eq!(bad("/filters/0/values/0/starts_from",json!("random")),Refusal::Described);
+        assert_eq!(bad("/filters/0/values/0",json!({"key":"value","type":"switch","label":"DPI","starts":true,"starts_from":"document_dpi"})),Refusal::Described);
+        let mut ordinary=manifest.clone();ordinary["controls"][0]["starts_from"]=json!("document_dpi");
+        assert_eq!(refusal(&pack(&ordinary,&files)),Refusal::Described);
     }
 
     #[test]
