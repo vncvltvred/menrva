@@ -55,6 +55,43 @@ pub(crate) fn hold_native_backup(dir:&str,locks:&Path)->Result<File,String>{
     }
 }
 
+/// Unlike the historical opener or an open_elsewhere probe, deletion must obtain and keep
+/// exclusive locks, failing closed on any unavailable lock. Lock names are exactly the ones
+/// Held::take uses; sorting/deduplication also avoids colliding sanitized names locking themselves.
+pub(crate) enum DeleteLockFailure {
+    Busy,
+    Unavailable,
+}
+
+pub(crate) fn hold_for_delete<'a>(
+    dirs: impl Iterator<Item = &'a str>,
+    locks: &Path,
+) -> Result<Vec<File>, DeleteLockFailure> {
+    let names: std::collections::BTreeSet<_> = dirs.map(lock_name).collect();
+    std::fs::create_dir_all(locks).map_err(|e| {
+        log::warn!("Gallery delete lock folder unavailable: {e}");
+        DeleteLockFailure::Unavailable
+    })?;
+    let mut held = Vec::with_capacity(names.len());
+    for name in names {
+        let path = locks.join(name);
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(path)
+            .map_err(|e| {
+                log::warn!("Gallery delete lock unavailable: {e}");
+                DeleteLockFailure::Unavailable
+            })?;
+        match file.try_lock() {
+            Ok(()) => held.push(file),
+            Err(TryLockError::WouldBlock) => return Err(DeleteLockFailure::Busy),
+            Err(TryLockError::Error(e)) => {
+                log::warn!("Gallery delete lock unavailable: {e}");
+                return Err(DeleteLockFailure::Unavailable);
+            }
+        }
+    }
+    Ok(held)
+}
+
 /// Whether the artwork in folder `dir`, or one in the stack there, is open in another ProCraft.
 pub fn open_elsewhere(dir: &str, locks: &Path) -> bool {
     let locked = |dir: &str| {

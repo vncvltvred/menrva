@@ -7,7 +7,7 @@
 //! its files ([`Deletes`]), then stays, and the gallery asks whether to erase it for good
 //! ([`for_good`], [`erase`]). Where the system asked that itself and was told no, it stays too.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use menrva_core::{tr, trf};
@@ -48,11 +48,279 @@ const TRY_FOR: Duration = Duration::from_millis(if cfg!(windows) { 1500 } else {
 /// The longest the app's own work with the files is waited for.
 const HELD_AT_MOST: Duration = Duration::from_secs(20);
 
-/// An artwork or stack being deleted: its folder, and its name as the gallery shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A failed authorization is not a failed trash operation. Never offer irreversible deletion
+/// for a replaced/unverifiable path or a newly opened artwork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    Busy,
+    Changed,
+}
+
+#[derive(Default)]
+pub struct DeleteBlocks {
+    pub busy: bool,
+    pub changed: bool,
+}
+
+impl DeleteBlocks {
+    fn note(&mut self, why: Blocked) {
+        match why {
+            Blocked::Busy => self.busy = true,
+            Blocked::Changed => self.changed = true,
+        }
+    }
+}
+
+type DirectoryKey = (u64, [u8; 16]);
+
+fn real_directory(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("deletion target is not a real directory"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(std::io::Error::other("deletion target is a reparse point"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Metadata-only handle with delete sharing: do not create a refusal by holding a read-data
+    // handle while the Recycle Bin moves the directory.
+    std::fs::File::options().access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
+}
+
+#[cfg(unix)]
+fn key_of(file: &std::fs::File) -> std::io::Result<DirectoryKey> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.ino() == 0 {
+        return Err(std::io::Error::other("directory identity is unavailable"));
+    }
+    Ok((meta.dev(), u128::from(meta.ino()).to_le_bytes()))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn key_of(file: &std::fs::File) -> std::io::Result<DirectoryKey> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::other("deletion handle is not a directory"));
+    }
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: File owns a live handle; id is initialized, writable, and its exact size is passed.
+    unsafe {
+        GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32)
+    }.map_err(|e| std::io::Error::other(e.to_string()))?;
+    if id.FileId.Identifier == [0; 16] {
+        return Err(std::io::Error::other("directory identity is unavailable"));
+    }
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+
+#[derive(Debug)]
+struct DirectoryPin {
+    path: PathBuf,
+    key: DirectoryKey,
+    // Keep the original inode/file object alive so its identifier cannot be recycled while
+    // this approval waits for another frame or the separate permanent-delete question.
+    _file: std::fs::File,
+}
+
+impl DirectoryPin {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        real_directory(path)?;
+        let file = open_directory(path)?;
+        let key = key_of(&file)?;
+        let pin = Self { path: path.to_path_buf(), key, _file: file };
+        pin.verify()?;
+        Ok(pin)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        real_directory(&self.path)?;
+        if key_of(&open_directory(&self.path)?)? != self.key {
+            return Err(std::io::Error::other("deletion folder changed"));
+        }
+        Ok(())
+    }
+}
+
+fn marker(path: &Path, name: &str) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path.join(name)) {
+        Ok(m) if m.file_type().is_file() => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(std::io::Error::other("deletion marker is not a regular file")),
+        Err(e) => Err(e),
+    }
+}
+
+fn item_kind(path: &Path, stack: bool) -> std::io::Result<()> {
+    if marker(path, "stack.json")? != stack || marker(path, "artwork.json")? == stack {
+        return Err(std::io::Error::other("deletion item kind changed"));
+    }
+    if marker(path, "making.run")? || marker(path, "import.run")? {
+        return Err(std::io::Error::other("deletion target is still being made"));
+    }
+    Ok(())
+}
+
+/// Include all physical stack children, not just the readable thumbnails. An incomplete
+/// enumeration or link is not a proof of the approved stack membership.
+fn stack_entries(path: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_none() {
+            return Err(std::io::Error::other("unidentifiable stack member"));
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            real_directory(&entry.path())?;
+            dirs.push(entry.path());
+        } else if kind.is_file() {
+            files.push(entry.path());
+        } else {
+            return Err(std::io::Error::other("linked or unidentifiable stack member"));
+        }
+    }
+    dirs.sort();
+    files.sort();
+    Ok((dirs, files))
+}
+
+#[derive(Debug)]
+struct DeleteOwner {
+    root: DirectoryPin,
+    parent: Option<DirectoryPin>,
+    target: DirectoryPin,
+    stack: bool,
+    members: Vec<DirectoryPin>,
+    stack_files: Vec<PathBuf>,
+}
+
+impl DeleteOwner {
+    fn capture(root: &Path, dir: &Path, stack: bool) -> std::io::Result<Self> {
+        use std::path::Component::Normal;
+        let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?;
+        let mut parts = relative.components();
+        let nested = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Normal(_)), None, None) if dir.parent() == Some(root) => false,
+            (Some(Normal(_)), Some(Normal(_)), None) if !stack => true,
+            _ => return Err(std::io::Error::other("deletion target is not a local Gallery item")),
+        };
+        let root = DirectoryPin::capture(root)?;
+        let parent = if nested {
+            let path = dir.parent().ok_or_else(|| std::io::Error::other("missing deletion parent"))?;
+            let parent = DirectoryPin::capture(path)?;
+            item_kind(&parent.path, true)?;
+            Some(parent)
+        } else { None };
+        let target = DirectoryPin::capture(dir)?;
+        item_kind(dir, stack)?;
+        let (dirs, stack_files) = if stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
+        let members = dirs.iter().map(|p| DirectoryPin::capture(p)).collect::<std::io::Result<Vec<_>>>()?;
+        let owner = Self { root, parent, target, stack, members, stack_files };
+        owner.verify()?;
+        Ok(owner)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.root.verify()?;
+        if let Some(parent) = &self.parent {
+            parent.verify()?;
+            item_kind(&parent.path, true)?;
+        }
+        self.target.verify()?;
+        item_kind(&self.target.path, self.stack)?;
+        if self.stack {
+            let (dirs, files) = stack_entries(&self.target.path)?;
+            if files != self.stack_files || dirs.iter().map(PathBuf::as_path)
+                .ne(self.members.iter().map(|p| p.path.as_path())) {
+                return Err(std::io::Error::other("deletion stack membership changed"));
+            }
+            for member in &self.members {
+                member.verify()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The exact artwork or stack named by the deletion question, not just its reusable pathname.
+#[derive(Clone, Debug)]
 pub struct Doomed {
     pub dir: String,
     pub name: String,
+    owner: Option<std::sync::Arc<DeleteOwner>>,
+}
+
+impl PartialEq for Doomed {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir && self.name == other.name && match (&self.owner, &other.owner) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+impl Eq for Doomed {}
+
+impl Doomed {
+    pub fn capture(root: &Path, dir: String, name: String, stack: bool) -> Self {
+        let owner = DeleteOwner::capture(root, Path::new(&dir), stack)
+            .inspect_err(|e| log::warn!("not authorizing Gallery deletion: {e}")).ok().map(std::sync::Arc::new);
+        Self { dir, name, owner }
+    }
+
+    pub fn unavailable(dir: String) -> Self {
+        Self { dir, name: String::new(), owner: None }
+    }
+
+    /// Missing rather than a dangling link or unreadable path: there is nothing left to act on.
+    fn gone(&self) -> bool {
+        matches!(std::fs::symlink_metadata(&self.dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Hold the same exclusive lock names as actual artwork opens, including every approved
+    /// direct stack member. Keep those leases alive across the actual platform call, and repeat
+    /// this entire authorization on each asynchronous continuation and permanent-delete answer.
+    fn lease(&self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        let owner = self.owner.as_deref().ok_or(Blocked::Changed)?;
+        if Path::new(&self.dir) != owner.target.path || owner.verify().is_err() {
+            return Err(Blocked::Changed);
+        }
+        let dirs = std::iter::once(Some(self.dir.as_str())).chain(owner.members.iter().map(|p| p.path.to_str()))
+            .collect::<Option<Vec<_>>>().ok_or(Blocked::Changed)?;
+        let lease = crate::held_artwork::hold_for_delete(dirs.into_iter(), locks).map_err(|why| match why {
+            crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
+            crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
+        })?;
+        owner.verify().map_err(|_| Blocked::Changed)?;
+        Ok(lease)
+    }
 }
 
 /// Artworks and stacks on their way into the system's trash.
@@ -61,6 +329,7 @@ pub struct Deletes {
     /// Those it hasn't taken yet, since when, when the app last had their files in hand, and when
     /// they were last tried.
     waiting: Vec<Doomed>,
+    blocked: DeleteBlocks,
     began: Instant,
     held: Instant,
     tried: Instant,
@@ -69,14 +338,19 @@ pub struct Deletes {
 impl Deletes {
     pub fn new(to_trash: ToTrash) -> Deletes {
         let now = Instant::now();
-        Deletes { to_trash, waiting: Vec::new(), began: now, held: now, tried: now }
+        Deletes { to_trash, waiting: Vec::new(), blocked: DeleteBlocks::default(), began: now, held: now, tried: now }
     }
 
     /// Puts `doomed` in the trash; what it doesn't take at once waits ([`Self::go_on`]).
-    pub fn start(&mut self, doomed: Vec<Doomed>, now: Instant) {
+    pub fn start(&mut self, doomed: Vec<Doomed>, now: Instant, locks: &Path) {
         self.waiting.extend(doomed);
         (self.began, self.held) = (now, now);
-        self.try_again(now);
+        self.try_again(now, locks);
+    }
+
+    /// These items were kept for lack of current deletion authority, not a trash refusal.
+    pub fn take_blocked(&mut self) -> DeleteBlocks {
+        std::mem::take(&mut self.blocked)
     }
 
     /// Whether some are still waiting to be taken.
@@ -86,7 +360,7 @@ impl Deletes {
 
     /// Tries those waiting again when it is time, `held` while the app itself still works with
     /// artworks' files. Those the trash won't take, once it is given up: still where they were.
-    pub fn go_on(&mut self, now: Instant, held: bool) -> Vec<Doomed> {
+    pub fn go_on(&mut self, now: Instant, held: bool, locks: &Path) -> Vec<Doomed> {
         if self.waiting.is_empty() {
             return Vec::new();
         }
@@ -96,21 +370,26 @@ impl Deletes {
         let over =
             now.duration_since(self.began) >= HELD_AT_MOST || (!held && now.duration_since(self.held) >= TRY_FOR);
         if over || now.duration_since(self.tried) >= AGAIN {
-            self.try_again(now);
+            self.try_again(now, locks);
         }
         if over { std::mem::take(&mut self.waiting) } else { Vec::new() }
     }
 
-    fn try_again(&mut self, now: Instant) {
+    fn try_again(&mut self, now: Instant, locks: &Path) {
         self.tried = now;
-        let Deletes { to_trash, waiting, .. } = self;
+        let Deletes { to_trash, waiting, blocked, .. } = self;
         waiting.retain(|d| {
-            let path = Path::new(&d.dir);
-            // gone already
-            if matches!(path.try_exists(), Ok(false)) {
+            if d.gone() {
                 return false;
             }
-            match to_trash(path) {
+            let _lease = match d.lease(locks) {
+                Ok(lease) => lease,
+                Err(reason) => {
+                    blocked.note(reason);
+                    return false; // do not retry this old consent or ask to erase a different owner
+                }
+            };
+            match to_trash(Path::new(&d.dir)) {
                 Ok(()) => log::info!("an artwork's folder put in the system's trash"),
                 Err(Refused::Kept) => log::info!("an artwork's folder kept: it wasn't to be erased for good"),
                 Err(Refused::CantTake(e)) => {
@@ -138,15 +417,22 @@ pub fn for_good(kept: &[Doomed]) -> (String, String) {
     (tr("Delete for good?").to_owned(), message)
 }
 
-/// Erases the artwork or stack in `dir` for good, as the person chose; false if it is still there.
-/// It goes whole or stays whole, never half erased (see [`menrva_core::ArtworkStore::delete`]:
-/// nothing with a file of it open lets it be moved out of sight, on Windows).
-pub fn erase(store: &menrva_core::ArtworkStore, dir: &str) -> bool {
-    let gone = store.delete(dir.to_owned());
+/// Erases only the exact artwork or stack subsequently approved for good. Reacquire the same
+/// lease and original identity after the alert; a new opener or replacement is not an erase failure
+/// to bypass. The core's existing whole-folder delete is unchanged.
+pub fn erase(store: &menrva_core::ArtworkStore, doomed: &Doomed, locks: &Path) -> Result<bool, Blocked> {
+    if doomed.gone() {
+        return Ok(true);
+    }
+    if doomed.owner.as_ref().is_none_or(|owner| owner.root.path != Path::new(&store.root())) {
+        return Err(Blocked::Changed);
+    }
+    let _lease = doomed.lease(locks)?;
+    let gone = store.delete(doomed.dir.clone());
     if gone {
         log::info!("an artwork's folder erased for good, as chosen");
     }
-    gone
+    Ok(gone)
 }
 
 /// What the shell's delete came to, by the code it gave, whether anything of it was called off, and
@@ -335,7 +621,7 @@ mod tests {
             std::fs::create_dir_all(dir.join("layers")).unwrap();
             std::fs::write(dir.join("artwork.json"), "doc").unwrap();
             std::fs::write(dir.join("layers/1"), "paint").unwrap();
-            Doomed { dir: dir.to_string_lossy().into_owned(), name: (*name).to_owned() }
+            Doomed::capture(&root.join("gallery"), dir.to_string_lossy().into_owned(), (*name).to_owned(), false)
         });
         let doomed = doomed.collect();
         (root, store, doomed)
@@ -354,7 +640,7 @@ mod tests {
         // each way the shell tells of a no: called off, or a code of its own
         for (code, called_off) in [(0, true), (0, false), (0x75, false), (1223, false), (1223, true)] {
             let mut deletes = Deletes::new(Box::new(move |path| shell_said(code, called_off, path.exists())));
-            deletes.start(art.clone(), Instant::now());
+            deletes.start(art.clone(), Instant::now(), &root.join("locks"));
             assert!(!deletes.under_way(), "{code:#x} {called_off}");
             assert!(whole(&art[0]), "{code:#x} {called_off}");
         }
@@ -375,9 +661,9 @@ mod tests {
             shell_said(0x78, false, path.exists())
         }));
         let start = Instant::now();
-        deletes.start(art.clone(), start);
+        deletes.start(art.clone(), start, &root.join("locks"));
         assert!(deletes.under_way());
-        let kept = deletes.go_on(start + TRY_FOR, false);
+        let kept = deletes.go_on(start + TRY_FOR, false, &root.join("locks"));
         assert_eq!(kept, [art[0].clone(), art[2].clone()]);
         assert!(!deletes.under_way());
         assert!(whole(&art[0]) && whole(&art[2]));
@@ -403,21 +689,22 @@ mod tests {
         }));
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        deletes.start(art.clone(), start);
+        deletes.start(art.clone(), start, &root.join("locks"));
         for ms in (0..10_000).step_by(50) {
-            assert!(deletes.go_on(at(ms), true).is_empty());
+            assert!(deletes.go_on(at(ms), true, &root.join("locks")).is_empty());
         }
         assert!(deletes.under_way() && whole(&art[0]));
         in_use.set(false);
-        assert!(deletes.go_on(at(10_150), false).is_empty());
+        assert!(deletes.go_on(at(10_150), false, &root.join("locks")).is_empty());
         assert!(!deletes.under_way() && !Path::new(&art[0].dir).exists());
         // never let go of: asked about in the end
-        let (_, _, art) = with_artworks("in-use", &["a"]);
+        let (root2, _, art) = with_artworks("in-use-never-released", &["a"]);
         in_use.set(true);
-        deletes.start(art.clone(), start);
-        assert_eq!(deletes.go_on(start + HELD_AT_MOST, true), art);
+        deletes.start(art.clone(), start, &root2.join("locks"));
+        assert_eq!(deletes.go_on(start + HELD_AT_MOST, true, &root2.join("locks")), art);
         assert!(whole(&art[0]));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     /// Erased for good when chosen; with a file of it open on Windows it stays whole, not half erased.
@@ -427,11 +714,11 @@ mod tests {
         #[cfg(windows)]
         {
             let open = std::fs::File::open(Path::new(&art[0].dir).join("layers/1")).unwrap();
-            assert!(!erase(&store, &art[0].dir));
+            assert!(!erase(&store, &art[0], &root.join("locks")).unwrap());
             assert!(whole(&art[0]));
             drop(open);
         }
-        assert!(erase(&store, &art[0].dir));
+        assert!(erase(&store, &art[0], &root.join("locks")).unwrap());
         assert_eq!(
             std::fs::read_dir(root.join("gallery"))
                 .unwrap()
@@ -439,7 +726,179 @@ mod tests {
                 .count(),
             0
         );
-        assert!(erase(&store, &art[0].dir), "gone already");
+        assert!(erase(&store, &art[0], &root.join("locks")).unwrap(), "gone already");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cooperating new opener must be blocked while an actual trash attempt holds its lease,
+    /// and may open between failed attempts. The old consent cannot pass that newly acquired lock.
+    #[test]
+    fn deferred_trash_retry_never_crosses_a_new_artwork_lock() {
+        let (root, _, art) = with_artworks("new-lock", &["a"]);
+        let locks = root.join("locks");
+        let attempt_locks = locks.clone();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let called = calls.clone();
+        let mut deletes = Deletes::new(Box::new(move |path| {
+            called.set(called.get() + 1);
+            let mut other = crate::held_artwork::Held::default();
+            assert!(!other.take(&path.to_string_lossy(), &attempt_locks), "actual Trash call has no exclusive open lock");
+            if called.get() == 1 {
+                Err(Refused::CantTake("in use by a reader".into()))
+            } else {
+                std::fs::remove_dir_all(path).unwrap(); // fake trash, temporary fixture only
+                Ok(())
+            }
+        }));
+        let now = Instant::now();
+        deletes.start(art.clone(), now, &locks);
+        assert_eq!(calls.get(), 1);
+        assert!(deletes.under_way());
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&art[0].dir, &locks), "failed attempt did not retain a long-lived lock");
+        assert!(deletes.go_on(now + AGAIN, true, &locks).is_empty());
+        assert_eq!(calls.get(), 1);
+        assert!(!deletes.under_way());
+        let blocked = deletes.take_blocked();
+        assert!(blocked.busy && !blocked.changed);
+        assert!(whole(&art[0]));
+        other.keep_only(&[]);
+        assert!(deletes.go_on(now + HELD_AT_MOST, false, &locks).is_empty());
+        assert_eq!(calls.get(), 1, "old consent silently resumed");
+
+        // A fresh, explicit confirmation of the same now-closed artwork is still accepted.
+        let fresh = Doomed::capture(&root.join("gallery"), art[0].dir.clone(), "a".into(), false);
+        deletes.start(vec![fresh], now + HELD_AT_MOST, &locks);
+        assert_eq!(calls.get(), 2);
+        assert!(!deletes.under_way());
+        assert!(!Path::new(&art[0].dir).exists());
+        drop(art);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_trash_retry_refuses_same_name_replacement_even_when_it_is_unlocked() {
+        let (root, _, art) = with_artworks("replacement", &["a"]);
+        let locks = root.join("locks");
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let called = calls.clone();
+        let mut deletes = Deletes::new(Box::new(move |path| {
+            called.set(called.get() + 1);
+            if called.get() == 1 { Err(Refused::CantTake("try later".into())) }
+            else { std::fs::remove_dir_all(path).unwrap(); Ok(()) }
+        }));
+        let now = Instant::now();
+        deletes.start(art.clone(), now, &locks);
+        let offered = Path::new(&art[0].dir);
+        let saved_original = root.join("original-moved");
+        std::fs::rename(offered, &saved_original).unwrap();
+        std::fs::create_dir_all(offered.join("layers")).unwrap();
+        std::fs::write(offered.join("artwork.json"), "replacement").unwrap();
+        std::fs::write(offered.join("layers/1"), "new paint").unwrap();
+        let kept = deletes.go_on(now + HELD_AT_MOST, false, &locks);
+        assert!(kept.is_empty(), "replacement was sent to permanent-delete consent");
+        assert_eq!(calls.get(), 1);
+        assert!(deletes.take_blocked().changed);
+        assert!(!deletes.under_way());
+        assert_eq!(std::fs::read_to_string(offered.join("artwork.json")).unwrap(), "replacement");
+        assert_eq!(std::fs::read_to_string(saved_original.join("artwork.json")).unwrap(), "doc");
+        assert_eq!(std::fs::read_to_string(saved_original.join("layers/1")).unwrap(), "paint");
+        drop(art);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stack_retry_locks_every_original_member_and_refuses_new_members() {
+        for (case, add_member) in [("new-stack-lock", false), ("new-stack-member", true)] {
+            let (root, store, art) = with_artworks(case, &["a", "b"]);
+            let locks = root.join("locks");
+            let offered: Vec<_> = art.iter().map(|a| a.dir.clone()).collect();
+            drop(art); // these initial individual receipts are not the subsequent stack consent
+            let stack = store.stack(offered);
+            let inside: Vec<_> = ["a", "b"].into_iter().map(|n| Path::new(&stack).join(n)).collect();
+            let watched = inside.clone();
+            let check_locks = locks.clone();
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let called = calls.clone();
+            let mut deletes = Deletes::new(Box::new(move |path| {
+                called.set(called.get() + 1);
+                let mut other = crate::held_artwork::Held::default();
+                assert!(!other.take(&path.to_string_lossy(), &check_locks));
+                for member in &watched {
+                    assert!(!other.take(&member.to_string_lossy(), &check_locks), "stack member can open during Trash");
+                }
+                Err(Refused::CantTake("try later".into()))
+            }));
+            let stack_item = Doomed::capture(&root.join("gallery"), stack.clone(), "Pair".into(), true);
+            let now = Instant::now();
+            deletes.start(vec![stack_item.clone()], now, &locks);
+            assert_eq!(calls.get(), 1);
+            let mut other = crate::held_artwork::Held::default();
+            if add_member {
+                let new = Path::new(&stack).join("new");
+                std::fs::create_dir_all(&new).unwrap();
+                std::fs::write(new.join("artwork.json"), "new work").unwrap();
+            } else {
+                assert!(other.take(&inside[1].to_string_lossy(), &locks));
+            }
+            assert!(deletes.go_on(now + HELD_AT_MOST, false, &locks).is_empty());
+            assert_eq!(calls.get(), 1);
+            let blocked = deletes.take_blocked();
+            assert_eq!(blocked.changed, add_member);
+            assert_eq!(blocked.busy, !add_member);
+            for p in &inside {
+                assert_eq!(std::fs::read_to_string(p.join("layers/1")).unwrap(), "paint");
+            }
+            if add_member {
+                assert_eq!(std::fs::read_to_string(Path::new(&stack).join("new/artwork.json")).unwrap(), "new work");
+            }
+            other.keep_only(&[]);
+            drop(stack_item);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn permanent_delete_rechecks_the_original_owner_and_exclusive_lock() {
+        for (case, replaced) in [("erase-owner", true), ("erase-reopened", false)] {
+            let (root, store, art) = with_artworks(case, &["a"]);
+            let locks = root.join("locks");
+            let mut deletes = Deletes::new(Box::new(|_| Err(Refused::CantTake("test".into()))));
+            let now = Instant::now();
+            deletes.start(art.clone(), now, &locks);
+            let kept = deletes.go_on(now + HELD_AT_MOST, false, &locks);
+            assert_eq!(kept.len(), 1);
+            assert!(!deletes.under_way());
+            let mut other = crate::held_artwork::Held::default();
+            let moved = root.join("saved-original");
+            if replaced {
+                std::fs::rename(&art[0].dir, &moved).unwrap();
+                std::fs::create_dir_all(&art[0].dir).unwrap();
+                std::fs::write(Path::new(&art[0].dir).join("artwork.json"), "replacement").unwrap();
+                assert_eq!(erase(&store, &kept[0], &locks), Err(Blocked::Changed));
+                assert_eq!(std::fs::read_to_string(Path::new(&art[0].dir).join("artwork.json")).unwrap(), "replacement");
+                assert_eq!(std::fs::read_to_string(moved.join("layers/1")).unwrap(), "paint");
+            } else {
+                assert!(other.take(&art[0].dir, &locks));
+                assert_eq!(erase(&store, &kept[0], &locks), Err(Blocked::Busy));
+                assert!(whole(&art[0]));
+            }
+            other.keep_only(&[]);
+            drop((kept, art));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn no_available_lock_directory_is_not_permission_to_trash() {
+        let (root, _, art) = with_artworks("lock-unavailable", &["a"]);
+        let invalid = root.join("not-a-dir");
+        std::fs::write(&invalid, "not a lock directory").unwrap();
+        let mut deletes = Deletes::new(Box::new(|_| panic!("unguarded Trash")));
+        deletes.start(art.clone(), Instant::now(), &invalid);
+        assert!(deletes.take_blocked().changed);
+        assert!(!deletes.under_way() && whole(&art[0]));
+        drop(art);
         let _ = std::fs::remove_dir_all(&root);
     }
 

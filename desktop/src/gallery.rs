@@ -317,6 +317,8 @@ pub struct Gallery {
     /// The artwork (by folder) whose actions a swipe left shows, and the one asked about deleting.
     swiped: Option<String>,
     deleting: Option<String>,
+    /// Exact receipt of the items the current delete confirmation named, never a later selection.
+    delete_offer: Vec<crate::trash::Doomed>,
     /// The artwork (by folder) whose kept earlier version a right-click offered back, and the alert
     /// asking before it is put back (see `menrva_core`'s `previous.rs`).
     restoring: Option<String>,
@@ -519,6 +521,7 @@ impl Gallery {
             rename_fading: None,
             swiped: None,
             deleting: None,
+            delete_offer: Vec::new(),
             restoring: None,
             restore_alert: crate::alert::Alert::default(),
             earlier_copy_job:None,
@@ -798,16 +801,15 @@ impl Gallery {
         match self.alert.show(ctx, look) {
             Some(crate::alert::Answer::Action) => {
                 // into the system's trash, where it can be got back (see `trash.rs`)
-                if let Some(dir) = self.deleting.take() {
-                    self.delete(vec![dir]);
-                } else {
-                    // those picked still shown, a stack with its artworks
-                    let dirs = self.pick().dirs;
-                    self.delete(dirs);
-                    self.end_selecting();
-                }
+                let swipe = self.deleting.take().is_some();
+                let approved = std::mem::take(&mut self.delete_offer);
+                self.delete_doomed(approved);
+                if !swipe { self.end_selecting(); }
             }
-            Some(_) => self.deleting = None,
+            Some(_) => {
+                self.deleting = None;
+                self.delete_offer.clear();
+            }
             None => {}
         }
         if let Some(answer) = self.refused_alert.show(ctx, look) {
@@ -894,6 +896,7 @@ impl Gallery {
                 self.end_selecting();
             }
             SelectAction::Delete => {
+                self.delete_offer = self.capture_delete(pick.dirs);
                 self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
             }
             SelectAction::More => self.more_open = !self.more_open,
@@ -2201,6 +2204,7 @@ impl Gallery {
                     "Delete" => {
                         self.swiped = None;
                         self.deleting = Some(on.dir.clone());
+                        self.delete_offer = self.capture_delete(vec![on.dir.clone()]);
                         let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.name)]);
                         // what goes with it, and where (the system's trash), as Select's Delete says
                         let message = self.pick_of(vec![on.dir.clone()]).delete_message;
@@ -2427,36 +2431,64 @@ impl Gallery {
         free
     }
 
-    /// Deletes the artworks and stacks in `dirs` into the system's trash, letting go of what the app
-    /// has of them first: Preview, and the thumbnails still to be read (asked again as they show).
+    /// Capture only the exact current rows the confirmation names, not whatever is at that path
+    /// later. A vanished/unidentifiable row remains a refused offer, never a raw delete pathname.
+    fn capture_delete(&self, dirs: Vec<String>) -> Vec<crate::trash::Doomed> {
+        let root = self.store.root();
+        dirs.into_iter().map(|dir| match self.entries.iter().find(|e| entry_dir(e) == dir) {
+            Some(GalleryEntry::Artwork { artwork }) =>
+                crate::trash::Doomed::capture(std::path::Path::new(&root), dir, artwork.name.clone(), false),
+            Some(GalleryEntry::Stack { name, .. }) =>
+                crate::trash::Doomed::capture(std::path::Path::new(&root), dir, name.clone(), true),
+            None => crate::trash::Doomed::unavailable(dir),
+        }).collect()
+    }
+
+    #[cfg(test)]
     fn delete(&mut self, dirs: Vec<String>) {
-        let dirs = self.not_open_elsewhere(dirs, tr("Couldn't be deleted"));
+        let approved = self.capture_delete(dirs);
+        self.delete_doomed(approved);
+    }
+
+    /// Delete only the question's receipts, letting go of Preview/thumbnails before each operation.
+    fn delete_doomed(&mut self, doomed: Vec<crate::trash::Doomed>) {
         self.reader = None;
         self.reading.clear();
         if self.preview.is_none() {
             (self.played, self.sharp) = (None, None);
         }
-        let doomed = dirs.into_iter().map(|dir| {
-            let name = self.entries.iter().find(|e| entry_dir(e) == dir).map(|e| match e {
-                GalleryEntry::Artwork { artwork } => artwork.name.clone(),
-                GalleryEntry::Stack { name, .. } => name.clone(),
-            });
-            crate::trash::Doomed { dir, name: name.unwrap_or_default() }
-        });
-        let doomed = doomed.collect();
-        self.deletes.start(doomed, Instant::now());
+        self.deletes.start(doomed, Instant::now(), &self.locks);
+        self.tell_delete_blocks();
         self.refresh();
+    }
+
+    /// These are kept by authorization, not refused by the trash. The separate permanent-delete
+    /// question must never include them.
+    fn tell_delete_blocks(&mut self) {
+        let blocked = self.deletes.take_blocked();
+        if blocked.changed {
+            self.elsewhere_alert.tell(tr("Couldn't be deleted"),
+                tr("Some items changed or couldn't be checked. Select them again before deleting."), None);
+        } else if blocked.busy {
+            self.elsewhere_alert.tell(tr("Couldn't be deleted"),
+                tr("It is open in another Menrva window. Close it there first."), None);
+        }
     }
 
     /// The deletes under way gone on with; what the trash won't take is asked about, all together,
     /// once no other question is up.
     fn deleted(&mut self, ctx: &egui::Context) {
+        self.deleted_at(ctx, Instant::now());
+    }
+
+    fn deleted_at(&mut self, ctx: &egui::Context, now: Instant) {
         if self.deletes.under_way() {
             let held = !self.duplicating.is_empty()
                 || self.bringing.as_ref().is_some_and(|b| !b.is_finished())
                 || crate::files::still_writing()
                 || Arc::strong_count(&self.in_hand) > 1;
-            let refused = self.deletes.go_on(Instant::now(), held);
+            let refused = self.deletes.go_on(now, held, &self.locks);
+            self.tell_delete_blocks();
             if self.deletes.under_way() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             } else {
@@ -2481,15 +2513,20 @@ impl Gallery {
             return;
         }
         let mut left = false;
+        let mut changed = false;
         for d in refused {
-            left |=
-                crate::held_artwork::open_elsewhere(&d.dir, &self.locks) || !crate::trash::erase(&self.store, &d.dir);
+            match crate::trash::erase(&self.store, &d, &self.locks) {
+                Ok(gone) => left |= !gone,
+                Err(crate::trash::Blocked::Busy) => left = true,
+                Err(crate::trash::Blocked::Changed) => changed = true,
+            }
         }
         self.refresh();
-        if left {
+        if changed || left {
             self.refused_alert.tell(
                 tr("Couldn't be deleted"),
-                tr("Some files are still in use. Try again in a moment."),
+                if changed { tr("Some items changed or couldn't be checked. Select them again before deleting.") }
+                else { tr("Some files are still in use. Try again in a moment.") },
                 None,
             );
         }
@@ -4095,13 +4132,14 @@ mod tests {
         store.move_entry(b.clone(), 1, None);
         let stack = store.stack(vec![a, b]);
         store.rename_stack(stack.clone(), "Pair".into());
-        let shown = Shown {
+        let mut shown = Shown {
             ctx: egui::Context::default(),
             look: Look::default(),
             gallery: Gallery::with_store(store),
             time: 0.0,
             size: vec2(1200.0, 900.0),
         };
+        shown.gallery.locks = root.join("open");
         (shown, stack, root)
     }
 
@@ -4264,9 +4302,59 @@ mod tests {
         assert!(asked.starts_with("\u{201c}D\u{201d} couldn't"), "{asked}");
         assert!(there(&d));
         // (another refused with the question up)
-        shown.gallery.refused.push(crate::trash::Doomed { dir: stack.clone(), name: "Pair".into() });
+        shown.gallery.refused.push(crate::trash::Doomed::capture(
+            std::path::Path::new(&store.root()), stack.clone(), "Pair".into(), true));
         shown.gallery.refused_answered(crate::alert::Answer::Action);
         assert!(!there(&d) && there(&c) && std::path::Path::new(&stack).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn actual_gallery_confirmation_and_deferred_trash_keep_replacements_and_new_openers() {
+        let (mut shown, _, root) = with_a_stack("delete-retry-identity");
+        let dir = shown.gallery.store.new_folder(None);
+        let file = std::path::Path::new(&dir).join("artwork.json");
+        std::fs::write(&file, r#"{"name":"C","document":{"width":64,"height":32}}"#).unwrap();
+        shown.gallery.refresh();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let called = calls.clone();
+        shown.gallery.deletes = crate::trash::Deletes::new(Box::new(move |_| {
+            called.set(called.get() + 1);
+            Err(crate::trash::Refused::CantTake("test".into()))
+        }));
+
+        // Actual Gallery continuation, deterministic time, no OS Trash operation.
+        shown.gallery.delete(vec![dir.clone()]);
+        assert_eq!(calls.get(), 1);
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&dir, &shown.gallery.locks));
+        shown.gallery.deleted_at(&shown.ctx.clone(), Instant::now() + Duration::from_secs(21));
+        assert_eq!(calls.get(), 1);
+        assert!(!shown.gallery.deletes.under_way());
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.refused.is_empty() && shown.gallery.asked_for_good.is_empty());
+        assert!(file.is_file());
+        other.keep_only(&[]);
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+
+        // The actual Select Delete question freezes its current receipt. Replacement BEFORE
+        // answering cannot be substituted by re-reading the selected pathname at the answer.
+        shown.gallery.selecting = true;
+        shown.gallery.picked = vec![dir.clone()];
+        shown.gallery.act(SelectAction::Delete);
+        assert!(shown.gallery.alert.is_open() && shown.gallery.delete_offer.len() == 1);
+        let kept = root.join("outside-original");
+        std::fs::rename(&dir, &kept).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, r#"{"name":"Replacement","document":{"width":64,"height":32}}"#).unwrap();
+        shown.gallery.alert = crate::alert::Alert::default();
+        // Same exact continuation as the alert's Action branch; not a fresh capture.
+        let offer = std::mem::take(&mut shown.gallery.delete_offer);
+        shown.gallery.delete_doomed(offer);
+        assert_eq!(calls.get(), 1);
+        assert!(shown.gallery.elsewhere_alert.is_open() && shown.gallery.refused.is_empty());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Replacement"));
+        assert!(std::fs::read_to_string(kept.join("artwork.json")).unwrap().contains("C"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
