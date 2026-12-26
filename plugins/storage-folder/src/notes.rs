@@ -93,6 +93,43 @@ impl Notes {
         Notes { files }
     }
 
+    /// A lenient projection is for compatibility/inspection, not authority to replace anything.
+    /// Refuse the complete table if even one record is partial or two identities are ambiguous;
+    /// the raw durable bytes then remain untouched, including legacy or unknown fields.
+    pub fn checked(note: &Value) -> Option<Notes> {
+        if note.is_null() { return Some(Self::default()); }
+        let entries = note.get("files")?.as_object()?;
+        let parsed = Self::read(note);
+        if parsed.files.len() != entries.len() { return None; }
+        let mut names = std::collections::HashSet::new();
+        let mut documents = std::collections::HashSet::new();
+        for (name, raw) in entries {
+            let raw = raw.as_object()?;
+            let r = parsed.files.get(name)?;
+            if name.is_empty() || name.len() > 255 || name.starts_with('.') || name.contains(['/', '\\', ':', '\0'])
+                || name.chars().any(char::is_control)
+                || !names.insert(name.to_ascii_lowercase()) || r.stamp.is_none()
+                || raw.get("named").is_some_and(|n| !n.as_str().is_some_and(|s| !s.is_empty()))
+                || raw.get("video").is_some_and(|v| !v.is_boolean())
+                || raw.get("sha256").is_some_and(|v| !v.as_str().is_some_and(valid_sha256))
+                || raw.get("artwork").is_some_and(|v| !v.as_str().is_some_and(|s| !s.is_empty()))
+                || raw.get("revision").is_some_and(|v| !v.as_str().is_some_and(|s| !s.is_empty()))
+                || raw.get("artwork_changes").is_some_and(|v| v.as_u64().is_none())
+                || raw.contains_key("artwork_size") != raw.contains_key("artwork_modified_ns")
+                || raw.get("artwork_size").is_some_and(|v| v.as_u64().is_none())
+                || raw.get("artwork_modified_ns").is_some_and(|v| v.as_i64().is_none()) {
+                return None;
+            }
+            match r.artwork.as_deref() {
+                Some(id) if !r.video && r.revision.as_deref().is_some_and(|s| !s.is_empty())
+                    && documents.insert(id) => {}
+                None if r.revision.is_none() => {}
+                _ => return None,
+            }
+        }
+        Some(parsed)
+    }
+
     pub fn to_json(&self) -> Value {
         let files: Map<String, Value> = self
             .files
@@ -286,6 +323,32 @@ mod tests {
         assert_eq!(Notes::read(&notes.to_json()), notes);
         assert_eq!(Notes::read(&Value::Null), Notes::default());
         assert_eq!(Notes::read(&json!("nonsense")), Notes::default());
+    }
+
+    #[test]
+    fn complete_legacy_and_modern_receipts_remain_valid_but_partial_or_duplicate_tables_do_not() {
+        let valid = json!({ "files": {
+            "Cat.procraft": { "size": 10, "modified_ms": 5, "artwork": "a1", "artwork_changes": 3 },
+            "Dog.procraft": { "size": 7, "modified_ms": 6, "artwork": "a2", "artwork_size": 99, "artwork_modified_ns": 123 },
+            "Bird.procraft": { "size": 8, "modified_ms": 2, "artwork": "a3", "revision": "opaque-current" },
+            "Lapse.mp4": { "size": 1, "modified_ms": 2, "video": true },
+            "Unclaimed.procraft": { "size": 4, "modified_ms": 1 }
+        } });
+        assert!(Notes::checked(&valid).is_some());
+        assert!(Notes::checked(&Value::Null).is_some());
+        let mut invalid = valid.clone();
+        invalid["files"]["Cat.procraft"]["size"] = json!(-1);
+        assert!(Notes::checked(&invalid).is_none());
+        let mut invalid = valid.clone();
+        invalid["files"]["Cat.procraft"]["artwork_changes"] = json!("bad");
+        assert!(Notes::checked(&invalid).is_none());
+        let mut invalid = valid.clone();
+        invalid["files"]["Other.procraft"] = valid["files"]["Bird.procraft"].clone();
+        assert!(Notes::checked(&invalid).is_none());
+        let mut invalid = valid.clone();
+        invalid["files"]["CAT.procraft"] = json!({ "size": 1, "modified_ms": 1 });
+        assert!(Notes::checked(&invalid).is_none());
+        assert!(Notes::checked(&json!({})).is_none());
     }
 
     #[test]

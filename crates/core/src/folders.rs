@@ -215,6 +215,7 @@ impl Records {
     /// Those kept for `target`, read leniently: a field that doesn't read is left out, an entry
     /// with nothing that reads goes, and a file that doesn't read at all is none (every file in the
     /// folder is then the folder's own, so nothing there is written over).
+    #[cfg(test)]
     fn read(target: &Target) -> Records {
         let fresh = Records { location: target.location.clone(), files: BTreeMap::new() };
         let Some(path) = &target.records else { return fresh };
@@ -225,6 +226,10 @@ impl Records {
         if json.get("location").and_then(serde_json::Value::as_str) != Some(target.location.as_str()) {
             return fresh;
         }
+        Self::from_note(target, &json)
+    }
+
+    fn from_note(target: &Target, json: &serde_json::Value) -> Records {
         let mut files = BTreeMap::new();
         let entries = json.get("files").and_then(serde_json::Value::as_object);
         for (name, entry) in entries.into_iter().flatten() {
@@ -250,6 +255,49 @@ impl Records {
             }
         }
         Records { location: target.location.clone(), files }
+    }
+
+    /// An ambiguous, partial or unreadable durable receipt does not authorize work in either
+    /// direction. Keep the lenient legacy projection for inspection, not for mutating a folder.
+    fn read_checked(target: &Target) -> Option<Records> {
+        let path = target.records.as_ref()?;
+        let note = match craft_plugin_host::folders::read_note(path) {
+            Ok(note) => note,
+            Err(e) => { log::warn!("storage folder receipt unreadable: {e}"); return None; }
+        };
+        let Some(note) = note else { return Some(Records { location: target.location.clone(), files: BTreeMap::new() }); };
+        if note.get("location").and_then(serde_json::Value::as_str) != Some(target.location.as_str()) {
+            log::warn!("storage folder receipt belongs to another location");
+            return None;
+        }
+        // Parse the exact read bytes once, with the same legacy types as Records::read.
+        let parsed = Self::from_note(target, &note);
+        let entries = note.get("files")?.as_object()?;
+        if parsed.files.len() != entries.len() { return None; }
+        let mut names = std::collections::HashSet::new();
+        let mut documents = std::collections::HashSet::new();
+        for (name, raw) in entries {
+            let raw = raw.as_object()?;
+            let r = parsed.files.get(name)?;
+            if !craft_plugin_host::folders::plain_name(name) || !names.insert(name.to_ascii_lowercase()) || r.stamp.is_none()
+                || raw.get("named").is_some_and(|n| !n.as_str().is_some_and(|s| !s.is_empty()))
+                || raw.get("video").is_some_and(|v| !v.is_boolean())
+                || raw.get("sha256").is_some_and(|v| !v.as_str().is_some_and(craft_plugin_host::text::sha_digits))
+                || raw.get("artwork").is_some_and(|v| !v.as_str().is_some_and(|s| !s.is_empty()))
+                || raw.get("artwork_changes").is_some_and(|v| v.as_u64().is_none())
+                || raw.contains_key("artwork_size") != raw.contains_key("artwork_modified_ns")
+                || raw.get("artwork_size").is_some_and(|v| v.as_u64().is_none())
+                || raw.get("artwork_modified_ns").is_some_and(|v| v.as_i64().is_none())
+                || raw.contains_key("revision") {
+                return None;
+            }
+            match r.artwork.as_deref() {
+                Some(id) if !r.video && r.artwork_key.is_some() && documents.insert(id) => {}
+                None if r.artwork_key.is_none() => {}
+                _ => return None,
+            }
+        }
+        Some(parsed)
     }
 
     /// Kept for `target`, whole (written beside, then put in place). False if it couldn't be.
@@ -638,6 +686,11 @@ impl Folders {
     /// The folder `target` as listed, the folder reached or told.
     fn list(&self, access: &dyn FolderAccess, target: &Target) -> Option<Vec<FolderEntry>> {
         let listed = self.noted(access.list(target.location.clone()))?;
+        let mut names = std::collections::HashSet::new();
+        if listed.iter().any(|entry| !names.insert(entry.name.to_ascii_lowercase())) {
+            log::warn!("ambiguous names in storage folder, no sync operation attempted");
+            return None;
+        }
         self.reached();
         Some(listed)
     }
@@ -783,14 +836,16 @@ impl Folders {
         let Some(key) = ArtworkKey::of(dir) else { return Outcome::Done };
         let _working = locked(&self.working);
         let Some(listing) = self.list(&*access, target) else { return Outcome::Failed };
-        let mut records = Records::read(target);
+        let Some(read) = Records::read_checked(target) else {
+            log::warn!("invalid storage folder receipt; no artwork written");
+            return Outcome::Failed;
+        };
+        let mut records = read.clone();
         let id = folder_name(dir);
         let base = crate::project::export_file_name(artwork_name(dir), true);
         let (file, named) = match Self::file_for(&mut records, &listing, &id, &base, key) {
             Plan::Nothing => {
-                if records != Records::read(target) {
-                    records.write(target);
-                }
+                if records != read && !records.write(target) { return Outcome::Failed; }
                 return Outcome::Done;
             }
             Plan::Write(file) => (file, base.clone()),
@@ -801,7 +856,7 @@ impl Folders {
                         r.stamp = Some(Stamp::of(&entry));
                         records.files.insert(entry.name.clone(), r);
                     }
-                    records.write(target);
+                    if !records.write(target) { return Outcome::Failed; }
                     (entry.name, base.clone())
                 }
                 Err(FolderError::Unreachable { reason }) => {
@@ -846,8 +901,7 @@ impl Folders {
             video: false,
         };
         records.files.insert(entry.name, record);
-        records.write(target);
-        Outcome::Done
+        if records.write(target) { Outcome::Done } else { Outcome::Failed }
     }
 
     /// What a save of the artwork `id` (now `key`, named `base` as a file) does in a folder
@@ -913,7 +967,10 @@ impl Folders {
         let Some((access, _)) = self.ways() else { return };
         let _working = locked(&self.working);
         let Some(listing) = self.list(&*access, target) else { return };
-        let mut records = Records::read(target);
+        let Some(mut records) = Records::read_checked(target) else {
+            log::warn!("invalid storage folder receipt; no video written");
+            return;
+        };
         let ext = path.extension().map_or_else(|| "mp4".to_owned(), |e| e.to_string_lossy().to_lowercase());
         let base = format!("{} {VIDEO_NAMED}", crate::project::export_file_name(name.to_owned(), false));
         let first = format!("{base}.{ext}");
@@ -957,7 +1014,11 @@ impl Folders {
         let mut brought = FolderBroughtIn::default();
         let _working = locked(&self.working);
         let Some(listing) = self.list(access, target) else { return brought };
-        let mut records = Records::read(target);
+        let Some(read) = Records::read_checked(target) else {
+            log::warn!("invalid storage folder receipt; no document imported");
+            return brought;
+        };
+        let mut records = read.clone();
         let root = PathBuf::from(store.root());
         let packages: Vec<&FolderEntry> = listing
             .iter()
@@ -980,6 +1041,9 @@ impl Folders {
             let mut matching = listed.iter().filter(|e| e.name == entry.name);
             (size == entry.size && matching.next() == Some(entry) && matching.next().is_none()).then_some(hash)
         });
+        // Commit any proven renames before another external operation; a failed receipt write
+        // must not be followed by another destructive plan based on uncommitted state.
+        if records != read && !records.write(target) { return brought; }
         for entry in packages {
             if records.unchanged(entry) {
                 continue;
@@ -1043,12 +1107,10 @@ impl Folders {
             match made {
                 Ok(record) => {
                     records.files.insert(entry.name.clone(), record);
+                    if !records.write(target) { break; }
                 }
                 Err(e) => log::warn!("bringing {} in from a plugin's folder: {e}", entry.name),
             }
-        }
-        if brought.changed() || records != Records::read(target) {
-            records.write(target);
         }
         brought
     }

@@ -211,9 +211,17 @@ fn a_folder_s_notes_are_kept_whole_where_its_grant_says_and_go_with_it() {
     call("files.set_note", &json!({ "folder": picked, "note": [2] }), &at).unwrap();
     let kept = store.join("jane.sync").join(NOTES_FOLDER).join(format!("{picked}.json"));
     assert_eq!(std::fs::read(&kept).unwrap(), b"[2]");
-    // notes that don't read are none; too big aren't kept; none for a folder not granted
+    // An existing unreadable note is not a fresh grant; preserve its exact bytes.
     std::fs::write(&card, "{ not json").unwrap();
-    assert_eq!(call("files.note", &json!({ "folder": "folder" }), &at), Ok(json!({ "note": null })));
+    assert_eq!(call("files.note", &json!({ "folder": "folder" }), &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(std::fs::read(&card).unwrap(), b"{ not json");
+    // Nor does an unexpected directory get reported as removed or as a missing receipt.
+    std::fs::remove_file(&card).unwrap();
+    std::fs::create_dir(&card).unwrap();
+    std::fs::write(card.join("keep"), b"untouched").unwrap();
+    assert_eq!(call("files.note", &json!({ "folder": "folder" }), &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(call("files.set_note", &json!({ "folder": "folder", "note": null }), &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(std::fs::read(card.join("keep")).unwrap(), b"untouched");
     let big = json!({ "folder": "folder", "note": "x".repeat(MOST_NOTE) });
     assert_eq!(call("files.set_note", &big, &at).map_err(|e| e.code), Err("too_big"));
     assert_eq!(call("files.note", &json!({ "folder": "f9" }), &at).map_err(|e| e.code), Err("not_found"));

@@ -436,6 +436,31 @@ fn copy(args: &Value, at: &FolderCall<'_>) -> Answer {
     to.write_from(&local, at.storage)
 }
 
+/// Read a durable receipt without interpreting a failed read, malformed JSON, or oversize state
+/// as a fresh grant. Only a genuinely absent regular note is new.
+pub fn read_note(path: &Path) -> std::io::Result<Option<Value>> {
+    use std::io::{Error, ErrorKind, Read};
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() || meta.len() > MOST_NOTE as u64 {
+        return Err(Error::new(ErrorKind::InvalidData, "folder note is not a bounded regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MOST_NOTE as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MOST_NOTE {
+        return Err(Error::new(ErrorKind::InvalidData, "folder note is too large"));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    if value.is_null() {
+        return Err(Error::new(ErrorKind::InvalidData, "a null note is deleted, not stored"));
+    }
+    Ok(Some(value))
+}
+
 /// `files.note { folder }`: what the plugin keeps of a granted folder (any JSON, `null` if
 /// nothing); `files.set_note { folder, note }` keeps it whole (`null` lets it go). The notes go
 /// when another folder takes its place.
@@ -444,13 +469,19 @@ fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     at.grants.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
     let path = at.grants.notes_path(handle).ok_or_else(|| ApiError::unsupported("no notes are kept of that folder"))?;
     if method == "files.note" {
-        let read = std::fs::read(&path).ok().filter(|b| b.len() <= MOST_NOTE);
-        let note: Value = read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let note = read_note(&path).map_err(|e| ApiError::refused(format!("the folder note couldn't be read: {e}")))?
+            .unwrap_or(Value::Null);
         return Ok(json!({ "note": note }));
     }
     let note = args.get("note").ok_or_else(|| ApiError::bad("`note` is missing"))?;
     if note.is_null() {
-        let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(&path)
+                .map_err(|e| ApiError::refused(format!("the folder note couldn't be removed: {e}")))?,
+            Ok(_) => return Err(ApiError::refused("the folder note isn't a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ApiError::refused(format!("the folder note couldn't be removed: {e}"))),
+        }
         return Ok(json!({}));
     }
     let bytes = serde_json::to_vec(note).unwrap_or_default();

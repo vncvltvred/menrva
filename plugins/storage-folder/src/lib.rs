@@ -150,6 +150,11 @@ impl StorageFolder {
     fn list(&mut self) -> Option<Vec<FolderFile>> {
         match files::folder_list(FOLDER) {
             Ok(listed) => {
+                let mut names = std::collections::HashSet::new();
+                if listed.iter().any(|entry| !names.insert(entry.name.to_ascii_lowercase())) {
+                    log(LogLevel::Warning, "ambiguous names in storage folder; no sync operation attempted");
+                    return None;
+                }
                 self.reached();
                 Some(listed)
             }
@@ -160,13 +165,21 @@ impl StorageFolder {
         }
     }
 
-    fn notes(&self) -> Notes {
-        Notes::read(&files::note(FOLDER).unwrap_or(Value::Null))
+    fn notes(&self) -> Option<Notes> {
+        match files::note(FOLDER) {
+            Ok(note) => {
+                let checked = Notes::checked(&note);
+                if checked.is_none() { log(LogLevel::Warning, "invalid storage folder receipt; sync refused"); }
+                checked
+            }
+            Err(e) => { log(LogLevel::Warning, &format!("reading folder receipt: {e}")); None }
+        }
     }
 
-    fn keep_notes(&self, notes: &Notes) {
-        if let Err(e) = files::set_note(FOLDER, &notes.to_json()) {
-            log(LogLevel::Warning, &format!("noting the folder: {e}"));
+    fn keep_notes(&self, notes: &Notes) -> bool {
+        match files::set_note(FOLDER, &notes.to_json()) {
+            Ok(()) => true,
+            Err(e) => { log(LogLevel::Warning, &format!("noting the folder: {e}")); false }
         }
     }
 
@@ -238,14 +251,12 @@ impl StorageFolder {
             }
         };
         let Some(listing) = self.list() else { return Outcome::Failed };
-        let read = self.notes();
+        let Some(read) = self.notes() else { return Outcome::Failed };
         let mut notes = read.clone();
         let base = document.file_name.clone();
         let (file, named) = match notes.file_for(&listing, id, &base, &document.extension, &document.revision) {
             Plan::Nothing => {
-                if notes != read {
-                    self.keep_notes(&notes);
-                }
+                if notes != read && !self.keep_notes(&notes) { return Outcome::Failed; }
                 return Outcome::Done;
             }
             Plan::Write(file) => (file, base),
@@ -256,7 +267,7 @@ impl StorageFolder {
                         record.stamp = Some(Stamp::of(&entry));
                         notes.files.insert(entry.name.clone(), record);
                     }
-                    self.keep_notes(&notes);
+                    if !self.keep_notes(&notes) { return Outcome::Failed; }
                     (entry.name, base)
                 }
                 Err(e) if e.code == "unreachable" => {
@@ -285,8 +296,7 @@ impl StorageFolder {
                     video: false,
                 };
                 notes.files.insert(written.name, record);
-                self.keep_notes(&notes);
-                Outcome::Done
+                if self.keep_notes(&notes) { Outcome::Done } else { Outcome::Failed }
             }
             Err(e) if e.code == "busy" => Outcome::NotNow,
             Err(e) => {
@@ -317,7 +327,7 @@ impl StorageFolder {
 
     fn keep_video(&mut self, file: &str, base: &str, ext: &str) {
         let Some(listing) = self.list() else { return };
-        let mut notes = self.notes();
+        let Some(mut notes) = self.notes() else { return };
         let first = format!("{base}.{ext}");
         let ours = notes.files.get(&first).is_some_and(|r| r.video)
             && listing.iter().find(|e| e.name == first).is_none_or(|e| notes.unchanged(e));
@@ -349,7 +359,7 @@ impl StorageFolder {
                 return;
             }
         };
-        let read = self.notes();
+        let Some(read) = self.notes() else { return };
         let mut notes = read.clone();
         let theirs: Vec<&FolderFile> = listing.iter().filter(|e| self.brings(&e.name)).collect();
         notes.follow_renames(&listing, &theirs, |entry| {
@@ -360,6 +370,7 @@ impl StorageFolder {
                 && proof.get("modified").and_then(Value::as_i64) == Some(entry.modified)
                 && notes::valid_sha256(hash)).then(|| hash.to_owned())
         });
+        if notes != read && !self.keep_notes(&notes) { return; }
         for entry in theirs {
             if notes.unchanged(entry) {
                 continue;
@@ -390,6 +401,7 @@ impl StorageFolder {
             match made {
                 Ok(record) => {
                     notes.files.insert(entry.name.clone(), record);
+                    if !self.keep_notes(&notes) { break; }
                 }
                 Err(e) if e.code == "unreachable" => {
                     self.unreachable(&e);
@@ -397,9 +409,6 @@ impl StorageFolder {
                 }
                 Err(e) => log(LogLevel::Warning, &format!("bringing {} in from the folder: {e}", entry.name)),
             }
-        }
-        if notes != read {
-            self.keep_notes(&notes);
         }
     }
 

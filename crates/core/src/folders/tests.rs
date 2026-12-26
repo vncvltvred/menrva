@@ -601,6 +601,97 @@ fn what_was_noted_reads_leniently_and_another_folder_starts_afresh() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A malformed/unreadable or ambiguous durable table cannot authorize either direction, even
+/// when the other ownership fields match. Test both actual legacy and bundled plugin routes.
+#[test]
+fn storage_folder_quarantines_partial_ambiguous_and_unreadable_receipts() {
+    on_both(|_| {
+        let app = App::new("bad-ownership", &["keep_artworks", "bring_in"]);
+        let dir = app.artwork("Cat", [1, 2, 3, 255]);
+        app.saved(&dir);
+        let path = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+        let durable = std::fs::read(&path).unwrap();
+        let valid: serde_json::Value = serde_json::from_slice(&durable).unwrap();
+        let external = app.folder.join("Cat.procraft");
+        let original = std::fs::read(&external).unwrap();
+        let stamp = std::fs::metadata(&external).unwrap().modified().unwrap();
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        let reads = app.access.reads.load(Ordering::Relaxed);
+        let made = app.cpu.made.load(Ordering::Relaxed);
+
+        // Inbound: valid document ID/revision but missing or impossible previous provider stamp.
+        let mut partial = valid.clone();
+        partial["files"]["Cat.procraft"]["size"] = json!(-1);
+        let bad = serde_json::to_vec(&partial).unwrap();
+        std::fs::write(&path, &bad).unwrap();
+        app.written_elsewhere("Cat.procraft", &package_bytes("Unrelated on this device", [90, 91, 92, 255]));
+        let incoming = std::fs::read(&external).unwrap();
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        assert_eq!(artwork_colour(&dir), [1, 2, 3, 255]);
+        assert_eq!(std::fs::read(&external).unwrap(), incoming);
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+        assert_eq!(app.access.reads.load(Ordering::Relaxed), reads);
+
+        // Put the provider file back exactly as the valid note saw it. Outbound: matching
+        // stamp+document ID with malformed/missing revision must not rename or overwrite.
+        std::fs::write(&external, &original).unwrap();
+        std::fs::File::options().write(true).open(&external).unwrap().set_modified(stamp).unwrap();
+        app.save_over(&dir, "Renamed", [4, 5, 6, 255]);
+        let mut partial = valid.clone();
+        let fields = partial["files"]["Cat.procraft"].as_object_mut().unwrap();
+        for key in ["revision", "artwork_changes", "artwork_size", "artwork_modified_ns"] { fields.remove(key); }
+        fields.insert("revision".into(), json!(false));
+        let mut duplicate = valid.clone();
+        duplicate["files"]["other.procraft"] = valid["files"]["Cat.procraft"].clone();
+        let mut case_alias = valid.clone();
+        case_alias["files"]["CAT.procraft"] = valid["files"]["Cat.procraft"].clone();
+        for bytes in [serde_json::to_vec(&partial).unwrap(), serde_json::to_vec(&duplicate).unwrap(),
+            serde_json::to_vec(&case_alias).unwrap(), b"{ unreadable JSON".to_vec()] {
+            std::fs::write(&path, &bytes).unwrap();
+            app.saved(&dir);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read(&external).unwrap(), original);
+            assert_eq!(app.access.writes.load(Ordering::Relaxed), writes);
+            assert_eq!(app.cpu.made.load(Ordering::Relaxed), made);
+            assert!(app.access.renamed.lock().unwrap().is_empty());
+        }
+        // A complete known receipt is still useful; the actual provider rename+export runs once.
+        std::fs::write(&path, &durable).unwrap();
+        app.saved(&dir);
+        assert!(!external.exists());
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), writes + 1);
+        assert_eq!(app.access.renamed.lock().unwrap().len(), 1);
+        assert!(app.folder.join("Renamed.procraft").is_file());
+        assert_ne!(std::fs::read(&path).unwrap(), durable);
+    });
+}
+
+/// If a successful provider rename cannot be noted durably, stop before a second write based on
+/// the uncommitted receipt. The original provider bytes and last good durable receipt survive.
+#[test]
+fn storage_folder_stops_after_failed_receipt_write_without_destroying_last_good_note() {
+    on_both(|_| {
+        let app = App::new("failed-note", &["keep_artworks"]);
+        let dir = app.artwork("Old", [11, 12, 13, 255]);
+        app.saved(&dir);
+        let note = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+        let before = std::fs::read(&note).unwrap();
+        let old = std::fs::read(app.folder.join("Old.procraft")).unwrap();
+        app.save_over(&dir, "New", [14, 15, 16, 255]);
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        let made = app.cpu.made.load(Ordering::Relaxed);
+        let disk = crate::storage::FullDisk::at(note.parent().unwrap(), 0);
+        app.saved(&dir);
+        drop(disk);
+        assert_eq!(std::fs::read(&note).unwrap(), before);
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), writes);
+        assert_eq!(app.cpu.made.load(Ordering::Relaxed), made);
+        assert_eq!(app.access.renamed.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(app.folder.join("New.procraft")).unwrap(), old);
+        assert_eq!(artwork_colour(&dir), [14, 15, 16, 255]);
+    });
+}
+
 #[test]
 fn twenty_saves_keep_one_whole_package_in_the_folder() {
     on_both(|_edition| {
