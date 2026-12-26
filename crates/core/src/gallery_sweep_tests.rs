@@ -839,31 +839,41 @@ fn partial_root_or_stack_enumeration_never_prunes_repairs_or_rewrites_order() {
 #[test]
 fn foreign_or_linked_listing_is_not_authority_to_read_or_repair_it() {
     let root = root("foreign-list");
-    let foreign = root.join("..").join(format!("procraft-widget-foreign-{}", crate::gallery::fresh_name()));
+    // Keep the actual sibling independently reachable even after the Gallery is removed.
+    let foreign = root.parent().unwrap().join(format!("procraft-widget-foreign-{}", crate::gallery::fresh_name()));
+    let via_parent = root.join("..").join(foreign.file_name().unwrap());
     put(&foreign, "stack.json", br#"{"name":"External"}"#);
     put(&foreign, "artwork/artwork.3.tmp", doc("Not local").as_bytes());
     put(&foreign, "order.txt", b"do not normalize\n");
     let app = open(&root);
     let empty = PathBuf::from(app.stack(Vec::new()));
     let before = tree(&foreign);
+    assert!(!before.is_empty());
+    let before_root = tree(&root);
     let widget = ArtworkStore::for_reading(root.to_string_lossy().into_owned());
     let absent = root.join("not-created");
     let unavailable = ArtworkStore::for_reading(absent.to_string_lossy().into_owned());
     assert!(unavailable.most_recent().is_none() && unavailable.list(None).is_empty() && !absent.exists());
     for store in [&app, &widget] {
         assert!(store.list(Some(foreign.to_string_lossy().into_owned())).is_empty());
+        assert!(store.list(Some(via_parent.to_string_lossy().into_owned())).is_empty());
         assert!(store.list(Some(root.join("../").to_string_lossy().into_owned())).is_empty());
     }
     assert_eq!(tree(&foreign), before);
+    assert_eq!(tree(&root), before_root, "foreign listing permitted root maintenance");
     let link = root.join(crate::gallery::fresh_name());
     if dir_link(&foreign, &link) {
+        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(&foreign).unwrap());
         let before_root = tree(&root);
-        assert!(app.list(Some(link.to_string_lossy().into_owned())).is_empty());
+        for store in [&app, &widget] {
+            assert!(store.list(Some(link.to_string_lossy().into_owned())).is_empty());
+        }
         app.list(None);
         assert_eq!(tree(&foreign), before);
         assert_eq!(tree(&root), before_root, "linked/foreign entry permitted root maintenance");
         assert!(empty.exists());
     }
     fs::remove_dir_all(&root).unwrap();
+    assert_eq!(tree(&foreign), before, "Gallery cleanup changed its foreign sibling");
     fs::remove_dir_all(&foreign).unwrap();
 }
