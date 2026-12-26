@@ -6,6 +6,8 @@ use std::fmt;
 
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
+/// Detached finite-source capillary uptake comparison.
+pub mod uptake;
 
 pub const MAX_COEFFICIENT: f64 = 64.0;
 pub const MAX_THICKNESS: f64 = 16.0;

@@ -100,6 +100,11 @@ gravity-driven yield-limited transport in a closed homogeneous scratch
 strip, with fixed stock, original receiver capacity and exact conserved
 virtual unit receipts. It never applies a flow, timer or settings change
 to the painting.
+The [Ground uptake study](ground-uptake-study.md) compares two finite
+porous-ground trials using constant-coefficient capillary transport and
+explicit retained liquid versus original fixed surface stock. It is a
+virtual prepared-ground thought experiment, not a physical calibration,
+real pigment migration or a live paint setting.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual

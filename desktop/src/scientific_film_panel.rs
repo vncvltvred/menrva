@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod sag;
 use sag::SagPanel;
+mod uptake;
+use uptake::UptakePanel;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 enum Page {
@@ -16,9 +18,10 @@ enum Page {
     Order,
     Rewet,
     Sag,
+    Uptake,
 }
 impl Page {
-    const ALL: [Self; 5] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag];
+    const ALL: [Self; 6] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag, Self::Uptake];
     fn name(self) -> &'static str {
         match self {
             Self::Hiding => tr("Hiding & coverage"),
@@ -26,6 +29,7 @@ impl Page {
             Self::Order => tr("Layer order"),
             Self::Rewet => tr("Rewet & lock"),
             Self::Sag => tr("Oil sag · incline"),
+            Self::Uptake => tr("Ground uptake"),
         }
     }
 }
@@ -42,6 +46,7 @@ pub(crate) struct FilmPanel {
     mosaic: f64,
     lift: f64,
     sag: SagPanel,
+    uptake: UptakePanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -60,6 +65,7 @@ impl Default for FilmPanel {
             mosaic: 0.5,
             lift: 0.55,
             sag: SagPanel::default(),
+            uptake: UptakePanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
@@ -93,6 +99,7 @@ impl FilmPanel {
             Page::Order => self.order(ui),
             Page::Rewet => self.rewet(ui),
             Page::Sag => self.sag.show(ui),
+            Page::Uptake => self.uptake.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -335,12 +342,13 @@ mod tests {
             output
         };
         let before = panel.film;
+        let uptake_before = panel.uptake.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
         let hiding = lab::hiding_study(panel.film).unwrap();
         assert_ne!(hiding.dark_full, hiding.dark_covered);
-        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Hiding] {
+        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Uptake, Page::Hiding] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: p,
@@ -354,6 +362,11 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(
+                panel.uptake.evidence(),
+                uptake_before,
+                "navigation does not advance or reset the virtual uptake trials"
+            );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();
         assert_ne!(s.a_over_b, s.b_over_a);
