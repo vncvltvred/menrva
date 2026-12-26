@@ -7426,6 +7426,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires original local CIE files and headless native GPU"]
+    fn native_spectral_chronological_studio_actual_prepare_pen_and_time() {
+        let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").expect("original CIE D65 local CSV");
+        let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").expect("original CIE 1931 local CSV");
+        let mut w = Window::open(vec2(1100., 2400.), false).expect("native GPU required");
+        assert_eq!(w.painted(), 0);
+        let before = w.session.edits();
+        let original = w.session.color();
+        let mut atelier = crate::scientific_atelier::Atelier::default();
+        atelier.fixture_pigment_pair(std::path::Path::new(&light), std::path::Path::new(&observer)).unwrap();
+        w.ui.scientific_atelier = Some(atelier);
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.click(w.text_at(tr("Pigment Lab")).expect("actual pigment lab tab"));
+        w.frame();
+        let prepare = w.ui.scientific_atelier.as_ref().unwrap().fixture_pigment_prepare_rect().unwrap();
+        w.click(prepare.center());
+        w.frame();
+        let palette =
+            w.ui.scientific_atelier
+                .as_ref()
+                .unwrap()
+                .prepared_spectral_palette()
+                .expect("actual explicit immutable preparation");
+        assert_eq!(w.session.edits(), before);
+        assert_eq!(w.session.color(), original);
+        w.click(w.text_at(tr("Wet Material")).unwrap());
+        w.frame();
+        w.click(w.text_at(tr("Full spectral material")).unwrap());
+        w.frame();
+        w.click(w.text_at(tr("Track chronological curing")).unwrap());
+        w.frame();
+        w.click(w.text_at(tr("Activate / apply draft")).unwrap());
+        w.frame();
+        assert!(w.session.wet_material_settings().is_some());
+        assert!(w.session.wet_cure_settings().is_some());
+        assert!(
+            w.session.bound_wet_material_info().is_none(),
+            "activation on genuinely blank layer must not mint an owner"
+        );
+        assert_eq!(w.session.edits(), before);
+        assert_eq!(w.painted(), 0);
+        w.click(w.text_at(tr("Close")).unwrap());
+        w.frame();
+        w.session.set_brush_size(0.12);
+        let c = w.paper().center();
+        w.pen_stroke(c - vec2(14., 0.), c + vec2(14., 0.), 6);
+        for _ in 0..3 {
+            w.frame();
+        }
+        let info = w.session.bound_wet_material_info().expect("actual painted spectral/age owner");
+        assert!(info.aged && info.cohorts > 0 && info.fragments > 0);
+        assert_eq!(info.palette.id(), palette.id());
+        assert_eq!(info.clock, 0);
+        assert!(w.session.wet_material_receipt().is_some_and(|r| r.full_spectral && r.deposited > 0));
+        assert!(w.painted() > 0);
+        assert_eq!(w.session.color(), original);
+        // A new studio has no prepared palette; the retained owner supplies it.
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.click(w.text_at(tr("Wet Material")).unwrap());
+        w.frame();
+        let advance = w.text_at(tr("Advance retained material time")).expect("actual retained chemistry action");
+        w.click(advance);
+        w.frame();
+        let after = w.session.bound_wet_material_info().unwrap();
+        assert!(after.clock > info.clock && after.revision > info.revision);
+        assert_eq!(after.palette.id(), palette.id());
+        assert!(w.session.wet_cohort_receipt().is_some_and(|r| r.advance.is_some()));
+        assert_eq!(w.session.color(), original);
+        w.click(w.text_at(tr("Close")).unwrap());
+        w.frame();
+        assert!(w.session.undo().is_some());
+        w.frame();
+        assert_eq!(w.session.bound_wet_material_info().unwrap().clock, info.clock);
+        assert_eq!(w.gpu.errors(), 0);
+        eprintln!("SPECTRAL CHRONOLOGY UI EXECUTED: actual preparation, explicit mode, pen, time, undo");
+    }
+
+    #[test]
     fn native_wet_material_studio_actual_controls_and_canvas_pen() {
         let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
         let original = w.session.current_brush();

@@ -524,6 +524,15 @@ impl Atelier {
         self.pigment.fixture_calculate_rect()
     }
 
+    /// Exact immutable local draft only. A separate native owner must
+    /// explicitly admit it on a fresh material layer; no automatic binding.
+    pub(crate) fn prepared_spectral_palette(&self) -> Option<Arc<procraft_core::spectral_palette::Palette>> {
+        self.pigment.prepared_palette()
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_pigment_prepare_rect(&self) -> Option<Rect> {
+        self.pigment.fixture_prepare_rect()
+    }
     pub(crate) fn pigment_tab(&self) -> bool {
         self.tab == Tab::Pigments
     }
@@ -573,7 +582,7 @@ impl Atelier {
                         if let Some(p)=self.curing.show(ui){self.curing_proposal=Some(p);}
                         return;
                     }
-                    if self.tab==Tab::WetMaterial{self.wet_material.show(ui,session,self.curing_proposal);return;}
+                    if self.tab==Tab::WetMaterial{let prepared=self.prepared_spectral_palette();self.wet_material.show(ui,session,self.curing_proposal,prepared);return;}
                     self.source_bar(ui,session);
                     // The paired backing proof has its own explicit alpha model.
                     if self.tab!=Tab::Ground{self.settings(ui);}

@@ -2,12 +2,15 @@
 //! either authored virtual inputs or user-declared measured K/S in mm^-1.
 //! Physical pigment identity is not inferred from RGB, a Munsell chip, or
 //! a single reflectance. The sole optional painting action returns an
-//! in-gamut sRGB preview to the ordinary native color owner. It is not a
-//! persistent spectrum on a document or a brush/paint chemistry change.
+//! in-gamut sRGB preview to the ordinary native color owner. Separately,
+//! the four exact sources can prepare an immutable spectral palette for
+//! an explicit fresh material-owner operation; this panel never binds it.
 
+use std::sync::Arc;
 use egui::{Color32,ComboBox,Rect,Sense,Stroke,TextEdit,Ui,pos2,vec2};
 use procraft_core::{
-    pigment_mixture::{self as mix,DisplayReference,FilmResult,Mixture,Origin,Pigment,Portion,Protocol,Spectrum,Units},
+    pigment_mixture::{self as mix,DisplayReference,FilmResult,Mixture,Origin,Portion,Protocol,Spectrum,Units},
+    spectral_palette::{self as palette,Palette,Slot},
     munsell::{
         measurement::{Backing as MeasuredBacking,Geometry,Method,Origin as MeasureOrigin,Uv},
         spectral::{Illuminant,Observer,Official,Reflectance,read_file},
@@ -78,7 +81,9 @@ impl Report{
 
 pub(crate) struct PigmentPanel{
     origin:Origin,medium:String,method:String,confirmed:bool,protocol:Option<Protocol>,
-    pigments:[Option<Pigment>;SLOTS],weights:[f64;SLOTS],thickness:f64,
+    pigments:[Option<Slot>;SLOTS],weights:[f64;SLOTS],thickness:f64,
+    light_bytes:Option<Arc<[u8]>>,observer_bytes:Option<Arc<[u8]>>,
+    palette_depth:String,prepared:Option<Arc<Palette>>,palette_status:Option<String>,
     ground_mode:GroundMode,ideal_ground:f64,ground:Option<Reflectance>,
     ground_geometry:Geometry,ground_uv:Uv,ground_setup:String,ground_origin:MeasureOrigin,ground_confirm:bool,
     light:Option<Illuminant>,observer:Option<Observer>,report:Option<Report>,status:Option<String>,
@@ -86,6 +91,10 @@ pub(crate) struct PigmentPanel{
     #[cfg(test)] apply_rect:Option<Rect>,
     #[cfg(test)] copy_rect:Option<Rect>,
     #[cfg(test)] solo_rect:Option<Rect>,
+    #[cfg(test)] depth_rect:Option<Rect>,
+    #[cfg(test)] prepare_rect:Option<Rect>,
+    #[cfg(test)] clear_cie_rect:Option<Rect>,
+    #[cfg(test)] clear_slot_rect:Option<Rect>,
 }
 impl Default for PigmentPanel{
     fn default()->Self{
@@ -94,16 +103,17 @@ impl Default for PigmentPanel{
             ground_mode:GroundMode::Ideal,ideal_ground:0.90,ground:None,ground_geometry:Geometry::Unknown,
             ground_uv:Uv::Unknown,ground_setup:String::new(),ground_origin:MeasureOrigin::Synthetic,ground_confirm:false,
             light:None,observer:None,report:None,status:None,
+            light_bytes:None,observer_bytes:None,palette_depth:"1".into(),prepared:None,palette_status:None,
             #[cfg(test)] calculate_rect:None,#[cfg(test)] apply_rect:None,
             #[cfg(test)] copy_rect:None,#[cfg(test)] solo_rect:None,
+            #[cfg(test)] depth_rect:None,#[cfg(test)] prepare_rect:None,#[cfg(test)] clear_cie_rect:None,#[cfg(test)] clear_slot_rect:None,
         };
         p.synthetic();
         p
     }
 }
-fn example(i:usize,p:&Protocol)->Option<Pigment>{
-    let (name,c)=mix::authored_virtual_coefficients(i)?;
-    Pigment::new(name,p.clone(),c).ok()
+fn example(i:usize,p:&Protocol)->Option<Slot>{
+    Slot::virtual_snapshot(u8::try_from(i).ok()?,p.clone()).ok()
 }
 fn source_label(name:&str)->String{
     // The actual chosen file's basename; no path leakage or fake material
@@ -113,12 +123,42 @@ fn source_label(name:&str)->String{
 
 impl PigmentPanel{
     fn changed(&mut self){self.report=None;self.status=None;}
+    // Mixture quantities/backing are merely study controls. Only changes to
+    // the exact four-slot identity, protocol, CIE sources or depth invalidate
+    // the independent prepared immutable material palette.
+    fn palette_changed(&mut self){self.prepared=None;self.palette_status=None;}
+    fn depth_scale(&self)->Option<f64>{
+        self.palette_depth.trim().parse::<f64>().ok()
+            .filter(|v|v.is_finite()&&(palette::MIN_DEPTH_SCALE..=palette::MAX_DEPTH_SCALE).contains(v))
+    }
+    fn palette_ready(&self)->bool{
+        self.protocol_current()&&self.pigments.iter().all(Option::is_some)
+            &&self.depth_scale().is_some()
+            &&self.light_bytes.is_some()&&self.observer_bytes.is_some()
+            &&self.light.as_ref().is_some_and(|l|l.receipt().official()==Some(Official::D65))
+            &&self.observer.as_ref().is_some_and(|o|o.verified_cie()==Some(Official::Cie1931))
+    }
+    pub(crate) fn prepared_palette(&self)->Option<Arc<Palette>>{
+        if self.palette_ready(){self.prepared.clone()}else{None}
+    }
+    fn prepare_palette(&mut self)->Result<(),String>{
+        if !self.palette_ready(){return Err(tr("Four compatible slots, exact standard files and valid depth scale are required.").into());}
+        let [Some(a),Some(b),Some(c),Some(d)]=&self.pigments else{return Err(tr("Four complete material slots are required.").into());};
+        let scale=self.depth_scale().ok_or_else(||tr("Invalid optical depth scale").to_owned())?;
+        let light=self.light_bytes.as_deref().ok_or_else(||tr("Original D65 bytes unavailable").to_owned())?;
+        let observer=self.observer_bytes.as_deref().ok_or_else(||tr("Original 1931 bytes unavailable").to_owned())?;
+        let admitted=Palette::new([a.clone(),b.clone(),c.clone(),d.clone()],scale,light,observer)
+            .map_err(|e|e.to_string())?;
+        // Only successful complete validation replaces the local draft.
+        self.prepared=Some(Arc::new(admitted));
+        Ok(())
+    }
     fn synthetic(&mut self){
         let Ok(p)=Protocol::new(Units::VirtualInverseLength,Origin::Model,MODEL_MEDIUM,MODEL_METHOD)else{return;};
         self.origin=Origin::Model;self.medium=MODEL_MEDIUM.into();self.method=MODEL_METHOD.into();self.confirmed=true;
         self.pigments=std::array::from_fn(|i|example(i,&p));self.protocol=Some(p);
         self.weights=[1.,1.,0.,0.];self.thickness=0.6;
-        self.changed();
+        self.palette_depth="1".into();self.palette_changed();self.changed();
     }
     fn draft_protocol(&self)->Option<Protocol>{
         if !self.confirmed{return None;}
@@ -133,6 +173,10 @@ impl PigmentPanel{
             if self.protocol.as_ref()!=Some(&p){
                 self.protocol=Some(p);self.pigments=Default::default();self.weights=[0.;SLOTS];self.changed();
                 self.thickness=if self.origin==Origin::Model{0.6}else{0.050};
+                // A measured declaration needs its own explicit screen-depth
+                // assumption; do not reuse the unrelated study thickness.
+                self.palette_depth=if self.origin==Origin::Model{"1".into()}else{String::new()};
+                self.palette_changed();
                 self.status=Some(tr("New protocol; import its own compatible coefficient tables.").into());
             }
         }
@@ -141,10 +185,10 @@ impl PigmentPanel{
         if !self.protocol_current(){return Err(tr("Apply the explicit protocol before importing.").into());}
         let p=self.protocol.clone().ok_or_else(||tr("No admitted protocol").to_owned())?;
         if self.pigments.get(i).is_none(){return Err(tr("Unknown pigment slot").into());}
-        let admitted=Pigment::from_csv(&source_label(name),p,bytes).map_err(|e|e.to_string())?;
+        let admitted=Slot::csv(&source_label(name),p,bytes).map_err(|e|e.to_string())?;
         if let Some(slot)=self.pigments.get_mut(i){*slot=Some(admitted);}
         if let Some(weight)=self.weights.get_mut(i){if *weight==0.{*weight=1.;}}
-        self.changed();
+        self.palette_changed();self.changed();
         Ok(())
     }
     fn import_ground(&mut self,name:&str,bytes:&[u8])->Result<(),String>{
@@ -160,14 +204,16 @@ impl PigmentPanel{
         if l.receipt().official()!=Some(Official::D65){
             return Err(tr("Not the exact official CIE D65 table; no display proof admitted.").into());
         }
-        self.light=Some(l);self.changed();Ok(())
+        self.light_bytes=Some(Arc::from(bytes));self.light=Some(l);
+        self.palette_changed();self.changed();Ok(())
     }
     fn import_observer(&mut self,name:&str,bytes:&[u8])->Result<(),String>{
         let o=Observer::from_csv(&source_label(name),bytes).map_err(|e|e.message().to_owned())?;
         if o.verified_cie()!=Some(Official::Cie1931){
             return Err(tr("Not the exact original CIE 1931 2° table; no display proof admitted.").into());
         }
-        self.observer=Some(o);self.changed();Ok(())
+        self.observer_bytes=Some(Arc::from(bytes));self.observer=Some(o);
+        self.palette_changed();self.changed();Ok(())
     }
     fn pick_bytes(title:&str)->Option<Result<(String,Vec<u8>),String>>{
         let (path,name)=crate::files::pick_path(title)?;
@@ -197,7 +243,7 @@ impl PigmentPanel{
         self.report=None;
         if !self.ready(){self.status=Some(tr("No complete admitted mixture.").into());return;}
         let result=(||->Result<Report,String>{
-            let portions:Vec<_>=self.pigments.iter().zip(self.weights).filter_map(|(p,volume)|p.as_ref().map(|pigment|Portion{pigment,volume})).collect();
+            let portions:Vec<_>=self.pigments.iter().zip(self.weights).filter_map(|(p,volume)|p.as_ref().map(|slot|Portion{pigment:slot.pigment(),volume})).collect();
             let mixture=Mixture::new(&portions).map_err(|e|e.to_string())?;
             let ground=self.ground_now().ok_or_else(||tr("No ground").to_owned())?;
             let film=mixture.film(self.thickness,&ground).map_err(|e|e.to_string())?;
@@ -236,10 +282,49 @@ impl PigmentPanel{
     pub(crate) fn fixture_apply_rect(&self)->Option<Rect>{self.apply_rect}
     #[cfg(test)]
     pub(crate) fn fixture_calculate_rect(&self)->Option<Rect>{self.calculate_rect}
+    #[cfg(test)]
+    pub(crate) fn fixture_prepare_rect(&self)->Option<Rect>{self.prepare_rect}
+
+    fn palette_ui(&mut self,ui:&mut Ui){
+        ui.separator();
+        ui.strong(tr("Four-slot spectral material palette"));
+        ui.small(tr("Prepare an immutable, ordered full-spectrum material recipe for deliberate use on a fresh spectral material layer. All four source slots above are required, including slots with zero study volume. Study volume, backing, thickness and preview RGB are not part of this material recipe. Nothing is installed or painted here."));
+        ui.small(tr("The prepared palette retains actual coefficient sources and both original CIE files. Each material slot follows the numbered source above, not a guessed pigment name."));
+        let units=if self.protocol.as_ref().is_some_and(|p|p.units()==Units::PerMillimeter){tr("mm")}else{tr("virtual length")};
+        ui.horizontal_wrapped(|ui|{
+            ui.label(format!("{} ({units})",tr("Assumed optical depth per 8192 stored volume quanta")));
+            let depth=ui.add(TextEdit::singleline(&mut self.palette_depth).char_limit(32).desired_width(92.));
+            #[cfg(test)]{self.depth_rect=Some(depth.rect);}
+            if depth.changed(){self.palette_changed();}
+        });
+        ui.small(tr("Allowed 0.000001–8. This is an explicit model scale, not a calibrated physical thickness of a brushstroke or a screen pixel."));
+        let count=self.pigments.iter().flatten().count();
+        if count!=SLOTS{ui.label(format!("{} {count}/{SLOTS}",tr("Admitted material slots:")));}
+        if self.light_bytes.is_none()||self.observer_bytes.is_none(){ui.small(tr("Both exact original CIE inputs are required above."));}
+        if self.depth_scale().is_none(){ui.small(tr("Enter a finite optical depth within the stated range."));}
+        let prepare=ui.add_enabled(self.palette_ready(),egui::Button::new(tr("Prepare immutable palette")));
+        #[cfg(test)]{self.prepare_rect=Some(prepare.rect);}
+        if prepare.clicked(){
+            self.palette_status=Some(match self.prepare_palette(){
+                Ok(())=>tr("Prepared locally. Install only through the explicit fresh material-layer action.").into(),
+                Err(e)=>e,
+            });
+        }
+        if let Some(status)=&self.palette_status{ui.label(status);}
+        if let Some(p)=self.prepared_palette(){
+            let hex=p.id().hex();
+            ui.small(format!("{} {hex}",tr("Canonical palette identity:")));
+            for (i,slot) in p.slots().iter().enumerate(){
+                ui.small(format!("{} · {}",i+1,slot.name()));
+            }
+            if ui.button(tr("Copy palette identity")).clicked(){ui.ctx().copy_text(hex);}
+        }
+    }
 
     pub(crate) fn show(&mut self,ui:&mut Ui,allow_preview_color:bool)->Option<u32>{
         #[cfg(test)]{
             self.calculate_rect=None;self.apply_rect=None;self.copy_rect=None;self.solo_rect=None;
+            self.depth_rect=None;self.prepare_rect=None;self.clear_cie_rect=None;self.clear_slot_rect=None;
         }
         ui.heading(tr("Spectral Pigment Lab"));
         ui.label(tr("Separate wavelength-dependent absorption K and scattering S, mixed as declared volume parts. Finite homogeneous diffuse films: not real paint identification, calibrated pigment chemistry, bristle or oil-storage state. Nothing is painted by this study."));
@@ -261,14 +346,14 @@ impl PigmentPanel{
             let method_changed=field(ui,tr("Common preparation, concentration basis & measurement/model protocol"),&mut self.method,128);
             if medium_changed||method_changed{self.confirmed=false;dirty=true;}
             dirty|=ui.checkbox(&mut self.confirmed,tr("Confirm compatible passive diffuse, nonfluorescent, non-emissive constituents and explicit volume-part basis.")).changed();
-            if dirty{self.changed();}
+            if dirty{self.palette_changed();self.changed();}
             if ui.add_enabled(self.draft_protocol().is_some()&&!self.protocol_current(),egui::Button::new(tr("Apply protocol and clear pigment slots"))).clicked(){self.accept_protocol();}
         });
         if let Some(p)=&self.protocol{
             ui.small(format!("{} · {}\n{} · {}",p.origin().label(),p.units().label(),p.medium_state(),p.method_id()));
             ui.small(format!("CSV: {} · {}",p.units().csv_header(),tr("81 exact ascending 5 nm rows, 380–780; no extrapolation")));
         }
-        if !self.protocol_current(){ui.label(tr("Unapplied draft: calculate and preview use unavailable until the common protocol is applied."));}
+        if !self.protocol_current(){ui.label(tr("Unapplied draft: calculate, preview use and material palette unavailable until the common protocol is applied."));}
 
         ui.separator();ui.strong(tr("Constituents · relative volume parts"));
         for i in 0..SLOTS{
@@ -283,10 +368,12 @@ impl PigmentPanel{
                         &&let Some(chosen)=Self::pick_bytes(tr("Choose actual local pigment K/S table")){
                         let outcome=chosen.and_then(|(name,bytes)|self.import_coefficients(i,&name,&bytes));self.notice(outcome);
                     }
-                    if ui.add_enabled(active,egui::Button::new(tr("Clear"))).clicked(){
+                    let clear=ui.add_enabled(active,egui::Button::new(tr("Clear")));
+                    #[cfg(test)]if i==0{self.clear_slot_rect=Some(clear.rect);}
+                    if clear.clicked(){
                         if let Some(s)=self.pigments.get_mut(i){*s=None;}
                         if let Some(w)=self.weights.get_mut(i){*w=0.;}
-                        self.changed();
+                        self.palette_changed();self.changed();
                     }
                 });
                 ui.horizontal_wrapped(|ui|{
@@ -361,9 +448,13 @@ impl PigmentPanel{
             let outcome=chosen.and_then(|(name,bytes)|self.import_observer(&name,&bytes));self.notice(outcome);
         }
         if let Some(o)=&self.observer{ui.small(o.receipt().description());}
-        if ui.add_enabled(self.light.is_some()||self.observer.is_some(),egui::Button::new(tr("Clear CIE inputs"))).clicked(){
-            self.light=None;self.observer=None;self.changed();
+        let clear_cie=ui.add_enabled(self.light.is_some()||self.observer.is_some(),egui::Button::new(tr("Clear CIE inputs")));
+        #[cfg(test)]{self.clear_cie_rect=Some(clear_cie.rect);}
+        if clear_cie.clicked(){
+            self.light=None;self.observer=None;self.light_bytes=None;self.observer_bytes=None;
+            self.palette_changed();self.changed();
         }
+        self.palette_ui(ui);
         ui.separator();
         let calculate=ui.add_enabled(self.ready(),egui::Button::new(tr("Calculate spectral mixture")));
         #[cfg(test)]{self.calculate_rect=Some(calculate.rect);}
@@ -508,6 +599,137 @@ mod tests{
         let before=now.film.reflectance;
         assert!(panel.import_coefficients(0,"bad",b"RGB,258").is_err());
         assert_eq!(panel.report.as_ref().unwrap().film.reflectance,before,"failed import retained prior actual source");
+    }
+
+    #[test]
+    fn native_spectral_palette_panel_requires_complete_explicit_source_and_scale(){
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut p=PigmentPanel::default();
+        assert!(p.pigments.iter().all(Option::is_some));
+        for _ in 0..3{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        let r=p.prepare_rect.unwrap();
+        assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.prepared_palette().is_none(),"no fabricated standard preview or palette");
+        assert!(p.prepare_palette().is_err());
+        assert!(p.import_light("Misleading D65",&fake_light()).is_err());
+        assert!(p.import_observer("Misleading observer",&fake_observer()).is_err());
+        assert!(p.light_bytes.is_none()&&p.observer_bytes.is_none());
+        assert_eq!(p.depth_scale(),Some(1.));
+        p.origin=Origin::DeclaredMeasured;
+        p.medium="Declared compatible test medium".into();p.method="Declared test setup".into();p.confirmed=true;
+        assert!(!p.protocol_current());
+        p.accept_protocol();
+        assert!(p.protocol_current()&&p.pigments.iter().all(Option::is_none));
+        assert!(p.depth_scale().is_none(),"new measured depth must be explicitly specified, not reused from study thickness");
+        assert_eq!(p.thickness,0.050);
+        assert!(p.prepared_palette().is_none());
+    }
+
+    fn replace_depth(ctx:&Context,p:&mut PigmentPanel,text:&str){
+        let r=p.depth_rect.unwrap();
+        assert_eq!(click(ctx,p,true,r).0,None);
+        let mods=Modifiers{ctrl:true,command:true,..Modifiers::NONE};
+        assert_eq!(frame(ctx,p,true,vec![
+            Event::Key{key:egui::Key::A,physical_key:Some(egui::Key::A),pressed:true,repeat:false,modifiers:mods},
+            Event::Key{key:egui::Key::A,physical_key:Some(egui::Key::A),pressed:false,repeat:false,modifiers:mods},
+            Event::Text(text.into()),
+        ]).0,None);
+        assert_eq!(p.palette_depth,text);
+    }
+
+    #[test]
+    #[ignore="needs original local CIE D65 and 1931 2° files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_spectral_palette_panel_actual_prepare_immutable_four_slots_and_invalidation(){
+        use palette::SlotSource;
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut p=PigmentPanel::default();
+        let light=std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
+        let observer=std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
+        let d65=read_file(std::path::Path::new(&light)).unwrap();
+        let cmf=read_file(std::path::Path::new(&observer)).unwrap();
+        let mut csv=format!("{}\n",Units::VirtualInverseLength.csv_header());
+        for nm in mix::wavelengths(){csv.push_str(&format!("{nm},0.25,1.5\n"));}
+        let csv=csv.into_bytes();
+        p.import_light("Original D65",&d65).unwrap();
+        p.import_observer("Original 1931",&cmf).unwrap();
+        p.import_coefficients(3,"Actual user-named virtual sample",&csv).unwrap();
+        p.weights=[1.,0.,0.,0.];
+        for _ in 0..3{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        assert!(p.report.is_none()&&p.prepared_palette().is_none());
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        let original=p.prepared_palette().unwrap();
+        assert_eq!(original.depth_scale(),1.);
+        assert_eq!(original.original_d65(),d65.as_slice());
+        assert_eq!(original.original_1931(),cmf.as_slice());
+        for (i,slot) in original.slots().iter().enumerate(){
+            assert_eq!(Some(slot),p.pigments.get(i).and_then(Option::as_ref));
+        }
+        assert_eq!(original.slots().get(3).unwrap().name(),"Actual user-named virtual sample");
+        assert!(matches!(original.slots().get(3).unwrap().source(),SlotSource::Csv(bytes) if bytes.as_ref()==csv.as_slice()));
+        for (i,slot) in original.slots().iter().take(3).enumerate(){
+            assert_eq!(slot.source(),&SlotSource::VirtualSnapshotV1{profile:u8::try_from(i).unwrap()});
+        }
+        assert_eq!(Palette::decode(original.wire()).unwrap().id(),original.id());
+        assert!(p.report.is_none(),"prepare is independent from calculate and never returns RGB");
+        // Study-only amount, thickness and backing do not replace the recipe.
+        p.weights=[0.,1.,0.,0.];p.thickness=0.2;p.ideal_ground=0.2;p.changed();
+        assert!(Arc::ptr_eq(&p.prepared_palette().unwrap(),&original));
+        let r=p.solo_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(Arc::ptr_eq(&p.prepared_palette().unwrap(),&original));
+        assert!(p.import_coefficients(3,"invalid",b"rgb").is_err());
+        assert!(p.import_light("Misleading official name",&fake_light()).is_err());
+        assert!(p.import_observer("Misleading official name",&fake_observer()).is_err());
+        assert!(Arc::ptr_eq(&p.prepared_palette().unwrap(),&original));
+        // Real text field invalidates old local preparation on every change.
+        replace_depth(&ctx,&mut p,"NaN");
+        assert!(p.depth_scale().is_none()&&p.prepared_palette().is_none());
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.prepared_palette().is_none());
+        replace_depth(&ctx,&mut p,"0.75");
+        assert_eq!(p.depth_scale(),Some(0.75));
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        let scaled=p.prepared_palette().unwrap();
+        assert_eq!(scaled.depth_scale(),0.75);assert_ne!(original.id(),scaled.id());
+        assert_eq!(scaled.slots(),original.slots());
+        assert_eq!(original.depth_scale(),1.,"previously returned immutable Arc cannot be altered");
+        // Successful actual replacement clears the prepared local draft.
+        p.import_coefficients(3,"Renamed explicit source",&csv).unwrap();
+        assert!(p.prepared_palette().is_none());
+        let _=frame(&ctx,&mut p,true,vec![]);
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        let replaced=p.prepared_palette().unwrap();
+        assert_ne!(scaled.id(),replaced.id());
+        p.import_light("Original D65 again",&d65).unwrap();
+        assert!(p.prepared_palette().is_none(),"even a successful identical source re-admission invalidates the local draft");
+        let _=frame(&ctx,&mut p,true,vec![]);
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert_eq!(p.prepared_palette().unwrap().id(),replaced.id());
+        // Native Clear on one real constituent rejects a partial palette.
+        let r=p.clear_slot_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.pigments.first().unwrap().is_none()&&p.prepared_palette().is_none());
+        assert!(p.prepare_palette().is_err());
+        p.synthetic();
+        let _=frame(&ctx,&mut p,true,vec![]);
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.prepared_palette().is_some());
+        let r=p.clear_cie_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.light.is_none()&&p.observer.is_none()&&p.light_bytes.is_none()&&p.observer_bytes.is_none());
+        assert!(p.prepared_palette().is_none()&&p.prepare_palette().is_err());
+        assert_eq!(original.original_d65(),d65.as_slice(),"an already returned immutable recipe owns its original receipt");
+        assert_eq!(original.original_1931(),cmf.as_slice());
+        // Protocol transition must expire the independent ordered source
+        // receipt even if the standard-light pair is subsequently retained.
+        p.import_light("Original D65",&d65).unwrap();
+        p.import_observer("Original 1931",&cmf).unwrap();
+        let _=frame(&ctx,&mut p,true,vec![]);
+        let r=p.prepare_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert!(p.prepared_palette().is_some());
+        p.origin=Origin::DeclaredMeasured;p.medium="Second compatible medium".into();
+        p.method="Second explicit test protocol".into();p.confirmed=true;
+        assert!(p.prepared_palette().is_none(),"draft protocol mismatch cannot escape through the accessor");
+        p.accept_protocol();
+        assert!(p.pigments.iter().all(Option::is_none)&&p.prepared.is_none()&&p.depth_scale().is_none());
+        assert!(p.light_bytes.is_some()&&p.observer_bytes.is_some());
     }
 
     /// External original public CIE tables are not bundled or fabricated by
