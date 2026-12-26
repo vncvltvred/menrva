@@ -87,10 +87,17 @@ impl Shared {
     /// studio open.
     #[track_caller]
     pub(crate) fn studio_edit<T>(&self, edit: impl Fn(&mut Bench<'_>) -> T + Send + 'static) -> Option<T> {
+        self.studio_edit_with_origin(edit).map(|(value, _)| value)
+    }
+
+    /// As studio_edit, also marking a result from the provisional desk (true) rather
+    /// than the actual State (false). Its queued replay and admission are unchanged.
+    #[track_caller]
+    pub(crate) fn studio_edit_with_origin<T>(&self, edit: impl Fn(&mut Bench<'_>) -> T + Send + 'static) -> Option<(T, bool)> {
         if let Some(mut st) = self.studio_lock() {
             let made = st.bench().map(|mut bench| edit(&mut bench));
             self.desk_seen(&mut st);
-            return made;
+            return made.map(|value| (value, false));
         }
         let mut desk = self.desk.lock();
         let open = desk.open.as_mut()?;
@@ -101,7 +108,7 @@ impl Shared {
             }
         });
         self.keep_for_later(&mut desk, set);
-        Some(made)
+        Some((made, true))
     }
 
     /// The studio's brush named `name` by `set` once the canvas is free, it being held now (see
@@ -410,6 +417,38 @@ mod tests {
         assert_eq!(s.current_brush().id, id);
         assert_eq!(s.set_studio_spacing(0.3).map(f32::to_bits), [0; 3]);
         println!("native desktop spacing: exact owner, desk replay, Cancel, Done, and artwork history");
+    }
+
+    #[test]
+    fn spacing_view_receipt_distinguishes_the_desk_from_the_real_owner() {
+        let s = CanvasSession::new(64, 64);
+        assert!(s.set_studio_spacing_view(0.5).is_none());
+        s.studio_begin();
+        let (value, sizes, deferred) = s.set_studio_spacing_view(0.31).unwrap();
+        assert!(!deferred);
+        let confirmed = s.studio_settings(vec!["spacing".into(), "max_size".into(), "min_size".into(), "most_size".into()]);
+        assert_eq!(value.to_bits(), confirmed[0].to_bits());
+        assert_eq!(sizes.map(f32::to_bits), [confirmed[1], confirmed[2], confirmed[3]].map(f32::to_bits));
+        let mut held = s.shared.lock();
+        let mut oracle = held.studio_part(false).unwrap();
+        let before = oracle.setting("spacing").to_bits();
+        let (value, sizes, deferred) = s.set_studio_spacing_view(1.4).unwrap();
+        assert!(deferred);
+        oracle.set_setting("spacing", 1.4);
+        oracle.set_setting("spacing_version", 1.0);
+        assert_eq!(value.to_bits(), oracle.setting("spacing").to_bits());
+        assert_eq!(sizes.map(f32::to_bits), ["max_size", "min_size", "most_size"].map(|k| oracle.setting(k).to_bits()));
+        let (unchanged, _, deferred) = s.set_studio_spacing_view(f32::NAN).unwrap();
+        assert!(deferred);
+        assert_eq!(unchanged.to_bits(), value.to_bits());
+        // Receipt is the current Studio view, not a claim that State has been edited already.
+        assert_eq!(held.studio_part(false).unwrap().setting("spacing").to_bits(), before);
+        assert_eq!(s.shared.desk.lock().later.len(), 2);
+        drop(held);
+        s.await_canvas();
+        assert_eq!(s.shared.lock().studio_part(false).unwrap().setting("spacing").to_bits(), value.to_bits());
+        s.studio_end(false);
+        assert!(s.set_studio_spacing_view(0.5).is_none());
     }
 
     /// The studio's controls never wait for the canvas: with another thread holding it for two

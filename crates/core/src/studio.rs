@@ -366,11 +366,19 @@ impl CanvasSession {
     /// that same active brush part. A queued edit still runs on the actual canvas brush
     /// in order. Desktop only: the existing exported setters and getters are unchanged.
     pub fn set_studio_spacing(&self, value: f32) -> [f32; 3] {
-        self.shared.studio_edit(move |b| {
-            let Some(brush) = b.change() else { return [0.0; 3] };
+        self.set_studio_spacing_view(value).map_or([0.0; 3], |(_, sizes, _)| sizes)
+    }
+
+    /// Rust-only receipt for the Studio view: actual spacing after engine conversion,
+    /// its three dependent size controls, and whether the result is from the provisional
+    /// desk (queued for the real State). None if the active owner could not be edited.
+    /// No second canvas admission or stronger claim about the pad's eventual rendering.
+    pub fn set_studio_spacing_view(&self, value: f32) -> Option<(f32, [f32; 3], bool)> {
+        self.shared.studio_edit_with_origin(move |b| {
+            let brush = b.change()?;
             move_studio_control(brush, "spacing", value);
-            ["max_size", "min_size", "most_size"].map(|key| brush.setting(key))
-        }).unwrap_or([0.0; 3])
+            Some((brush.setting("spacing"), ["max_size", "min_size", "most_size"].map(|key| brush.setting(key))))
+        }).and_then(|(receipt, deferred)| receipt.map(|(value, sizes)| (value, sizes, deferred)))
     }
 
     pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {

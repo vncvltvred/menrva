@@ -806,6 +806,9 @@ pub struct Studio {
     /// The name as typed in its field on the About page, and whether the field has been focused.
     renaming: Option<(String, bool)>,
     values: HashMap<String, f32>,
+    /// Confirmed by the current Studio view (which may be the ordered provisional desk).
+    /// Keep the raw values entry for exactly the previous relative-drag arithmetic.
+    spacing_display: Option<f32>,
     /// A new brush: cancelled, it goes.
     new_brush: Option<u64>,
     /// The drawing pad: its canvas, where it shows (points), its picture, whether its first
@@ -877,6 +880,7 @@ impl Studio {
     pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, new: Option<u64>) {
         self.preview=None;
         self.part_previews=[None,None];
+        self.spacing_display = None;
         #[cfg(test)] {self.preview_presented=None;}
         self.name = session.studio_begin();
         self.stroke_lab.close();
@@ -913,6 +917,7 @@ impl Studio {
         keys.extend(self.plugin_rows.iter().map(|(_, key, _)| key.clone()));
         let values = session.studio_settings(keys.clone());
         self.values = keys.into_iter().zip(values).collect();
+        self.spacing_display = self.values.get("spacing").copied();
         self.read_sources(ctx, session);
         self.about = Some(AboutShown::read(ctx, session));
         let points = session.studio_curve();
@@ -1160,15 +1165,20 @@ impl Studio {
     }
 
     fn set(&mut self, session: &Arc<CanvasSession>, key: &str, value: f32) {
-        self.values.insert(key.to_owned(), value);
-        // the spacing sets how big the brush may be, so where the size controls sit.
-        // Read those values at the edit, without asking for the canvas a second time.
         if key == "spacing" {
-            let sizes = session.set_studio_spacing(value);
-            for (k, v) in ["max_size", "min_size", "most_size"].into_iter().zip(sizes) {
-                self.values.insert(k.to_owned(), v);
+            // Confirm the view's actual value and sizes at the same edit. The accepted
+            // desk result can be provisional until ordered replay on the canvas.
+            let receipt = session.set_studio_spacing_view(value);
+            self.spacing_display = receipt.map(|(actual, _, _)| actual);
+            if let Some((_, sizes, _)) = receipt {
+                // Preserve the exact raw request as the next drag's arithmetic origin.
+                self.values.insert(key.to_owned(), value);
+                for (k, v) in ["max_size", "min_size", "most_size"].into_iter().zip(sizes) {
+                    self.values.insert(k.to_owned(), v);
+                }
             }
         } else {
+            self.values.insert(key.to_owned(), value);
             session.set_studio_setting(key.to_owned(), value);
         }
         self.mark_previews(Instant::now() + PREVIEW_DELAY);
@@ -1203,6 +1213,7 @@ impl Studio {
         }
         self.new_brush = None;
         self.open = false;
+        self.spacing_display = None;
         self.stroke_lab.close();
         self.pad = None;
         self.pad_texture = None;
@@ -1342,6 +1353,9 @@ impl Studio {
             self.source_editor = None;
             if changed {
                 self.read_sources(ctx, session);
+                // Source editing is not the slider hot path. Refresh the displayed
+                // owner, without round-tripping the raw drag origin through a label.
+                self.spacing_display = session.studio_settings(vec!["spacing".into()]).first().copied();
                 self.changed(session);
             }
         }
@@ -1564,8 +1578,19 @@ impl Studio {
                 let most = if *how == Shown::Size { self.value("most_size") } else { 16.0 };
                 let (row, _) = ui.allocate_exact_size(vec2(width, 55.0), Sense::hover());
                 let typing = self.keypad.as_ref().is_some_and(|k| k.key == *key);
-                let hit = studio_slider(ui, row, tr(label), self.value(key), *how, most, enabled, key, typing);
-                if let Some(v) = hit.set {
+                let value = self.value(key);
+                let spacing = *key == "spacing";
+                let display = if spacing { self.spacing_display } else { Some(value) };
+                let hit = studio_slider(ui, row, tr(label), value, display, *how, most, enabled, key, typing, |v| {
+                    if spacing {
+                        self.set(session, key, v);
+                        self.spacing_display
+                    } else {
+                        // Unchanged rendering/edit ordering for every other control.
+                        display
+                    }
+                });
+                if !spacing && let Some(v) = hit.set {
                     self.set(session, key, v);
                 }
                 if let Some(pill) = hit.pill {
@@ -2324,73 +2349,78 @@ fn studio_slider(
     row: Rect,
     label: &str,
     value: f32,
+    display: Option<f32>,
     how: Shown,
     most: f32,
     enabled: bool,
     id: &str,
     typing: bool,
+    confirmed: impl FnOnce(f32) -> Option<f32>,
 ) -> SliderHit {
     let both = matches!(how, Shown::Both | Shown::Follow | Shown::Grade);
-    // the name and value 2 below the top half's middle
     let line = Rect::from_min_size(pos2(row.left() + 10.0, row.top() + 2.0), vec2(row.width() - 13.5, 28.0));
-    let shown = shown_value(value, how, most);
-    let ink = if typing {
-        Color32::WHITE
-    } else if enabled {
-        argb(LABEL)
-    } else {
-        argb(VALUE_OFF)
+    let ink_for = |enabled| {
+        if typing { Color32::WHITE } else if enabled { argb(LABEL) } else { argb(VALUE_OFF) }
     };
-    let galley = crate::look::layout_no_wrap(ui.painter(), shown, Weight::Regular.font(16.0), ink);
-    let pill_w = (galley.size().x + 26.0).max(73.0);
-    let pill = Rect::from_min_size(pos2(line.right() - pill_w, line.top()), vec2(pill_w, 28.0));
-    let fill = if typing {
-        argb(pc::ACCENT)
-    } else if enabled {
-        argb(PILL)
-    } else {
-        argb(PILL_OFF)
+    let layout = |v: Option<f32>| {
+        let shown = v.map_or_else(|| "—".to_owned(), |v| shown_value(v, how, most));
+        let galley = crate::look::layout_no_wrap(ui.painter(), shown, Weight::Regular.font(16.0), ink_for(enabled && v.is_some()));
+        let pill_w = (galley.size().x + 26.0).max(73.0);
+        let pill = Rect::from_min_size(pos2(line.right() - pill_w, line.top()), vec2(pill_w, 28.0));
+        (galley, pill)
     };
-    ui.painter().rect_filled(pill, 14, fill);
-    crate::look::draw_layout(ui.painter(), pill.center() - galley.size() / 2.0, galley, ink);
-    // a tap on the value types it on a keypad beside it
-    let tapped = enabled && ui.interact(pill, ui.scope_id().with(("pill", id)), Sense::click()).clicked();
-    // the name in the room beside the pill
-    let room = pill.left() - 12.0 - line.left();
-    let at = pos2(line.left(), line.center().y);
-    text_in(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, argb(LABEL), room);
+    // Register the pill against the value actually displayed before this input, and
+    // register it before the expanded drag bar, in exactly the previous order.
+    let (galley, hit_pill) = layout(display);
+    let active = enabled && display.is_some();
+    let tapped = active && ui.interact(hit_pill, ui.scope_id().with(("pill", id)), Sense::click()).clicked();
     let bar = Rect::from_min_max(
         pos2(row.left() + 10.0, row.top() + 2.0 + 28.0 + 3.5),
         pos2(row.right() - 10.5, row.top() + 2.0 + 28.0 + 23.5),
     );
+    let set = if active {
+        let response = ui.interact(bar.expand2(vec2(0.0, 6.0)), ui.scope_id().with(("studio slider", id)), Sense::drag());
+        let dx = response.drag_delta().x;
+        if response.dragged() && dx != 0.0 {
+            // Exactly the same relative drag request, without using its rounded label
+            // or the engine's inverse-converted display value as the drag origin.
+            let span = if both { 2.0 } else { 1.0 };
+            let travel = (bar.width() - 2.0 * KNOB_INSET).max(1.0);
+            Some((value + dx / travel * span).clamp(if both { -1.0 } else { 0.0 }, 1.0))
+        } else { None }
+    } else { None };
+    // Spacing's edit has now returned an actual active-view receipt. Other sliders'
+    // callback returns their original display and they edit after drawing as before.
+    let shown = set.map_or(display, confirmed);
+    let (galley, pill) = if shown.map(f32::to_bits) == display.map(f32::to_bits) {
+        (galley, hit_pill)
+    } else { layout(shown) };
+    let enabled = enabled && shown.is_some();
+    let ink = ink_for(enabled);
+    let fill = if typing { argb(pc::ACCENT) } else if enabled { argb(PILL) } else { argb(PILL_OFF) };
+    ui.painter().rect_filled(pill, 14, fill);
+    crate::look::draw_layout(ui.painter(), pill.center() - galley.size() / 2.0, galley, ink);
+    let room = pill.left() - 12.0 - line.left();
+    let at = pos2(line.left(), line.center().y);
+    text_in(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, argb(LABEL), room);
     let y = bar.center().y;
-    let t = (if both { (value + 1.0) / 2.0 } else { value }).clamp(0.0, 1.0);
-    let x = bar.left() + KNOB_INSET + (bar.width() - 2.0 * KNOB_INSET) * t;
     if both {
         let mid = bar.center().x;
         ui.painter().line_segment([pos2(mid, y - 10.0), pos2(mid, y + 10.0)], Stroke::new(1.0, argb(TRACK)));
     }
     ui.painter().line_segment([pos2(bar.left(), y), pos2(bar.right(), y)], Stroke::new(3.0, argb(TRACK)));
-    if enabled {
-        let from = if both { bar.center().x } else { bar.left() };
-        ui.painter().line_segment([pos2(from, y), pos2(x, y)], Stroke::new(3.0, argb(pc::ACCENT)));
+    // Missing owner is no longer a speculative or stale knob/pill value.
+    if let Some(value) = shown {
+        let t = (if both { (value + 1.0) / 2.0 } else { value }).clamp(0.0, 1.0);
+        let x = bar.left() + KNOB_INSET + (bar.width() - 2.0 * KNOB_INSET) * t;
+        if enabled {
+            let from = if both { bar.center().x } else { bar.left() };
+            ui.painter().line_segment([pos2(from, y), pos2(x, y)], Stroke::new(3.0, argb(pc::ACCENT)));
+        }
+        let knob = Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0));
+        ui.painter().rect_filled(knob, 5, if enabled { Color32::WHITE } else { argb(KNOB_OFF) });
     }
-    let knob = Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0));
-    ui.painter().rect_filled(knob, 5, if enabled { Color32::WHITE } else { argb(KNOB_OFF) });
-    let pill = tapped.then_some(pill);
-    if !enabled {
-        return SliderHit { set: None, pill };
-    }
-    let response = ui.interact(bar.expand2(vec2(0.0, 6.0)), ui.scope_id().with(("studio slider", id)), Sense::drag());
-    let dx = response.drag_delta().x;
-    if !response.dragged() || dx == 0.0 {
-        return SliderHit { set: None, pill };
-    }
-    // relative: the knob follows the drag, as far as it travels
-    let span = if both { 2.0 } else { 1.0 };
-    let travel = (bar.width() - 2.0 * KNOB_INSET).max(1.0);
-    let set = Some((value + dx / travel * span).clamp(if both { -1.0 } else { 0.0 }, 1.0));
-    SliderHit { set, pill }
+    SliderHit { set, pill: (tapped && shown.is_some()).then_some(hit_pill) }
 }
 
 /// What a slider did: the value set (while held), and its pill tapped (where it is).
@@ -3085,6 +3115,152 @@ mod tests {
             }
         }
         shapes.iter().find_map(|c| find(&c.shape, words))
+    }
+
+    #[test]
+    fn actual_studio_spacing_drag_draws_the_confirmed_value_in_that_frame() {
+        let session=CanvasSession::new(64,64);
+        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
+        session.use_gpu(gpu.clone());
+        let plain=session.brush_library().into_iter().flat_map(|s|s.brushes)
+            .find(|b|b.name=="Round Pen").expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        session.studio_begin();
+        let (seed,_,deferred)=session.set_studio_spacing_view(0.35).expect("free owner");
+        assert!(!deferred);
+        let (unchanged,_,deferred)=session.set_studio_spacing_view(f32::NAN).expect("free owner");
+        assert!(!deferred);
+        assert_eq!(seed.to_bits(),unchanged.to_bits(),"nonfinite request is not the displayed value");
+        session.studio_end(true);
+        let mut open=Open{ctx:egui::Context::default(),look:Look::default(),prefs:crate::prefs::Prefs::default(),
+            studio:Studio::default(),session,time:0.0};
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx,&open.session,None);
+        // Stroke Path is the first actual Studio page. Use its rendered label/track,
+        // not an estimated pointer location or the slider helper in isolation.
+        open.studio.tab=0;
+        // egui Areas fade in for the configured animation duration. Advance
+        // the fixture's virtual clock through that ordinary fade before
+        // comparing exact paint colors; do not alter the production UI.
+        fn settled_frame(open:&mut Open)->Vec<egui::epaint::ClippedShape>{
+            let frames=(open.ctx.global_style().animation_time*60.0).ceil() as usize+3;
+            for _ in 0..frames{open.frame(Vec::new());}
+            open.frame(Vec::new())
+        }
+        let before=settled_frame(&mut open);
+        let label=drawn(&before,tr("Spacing")).expect("actual visible Spacing label");
+        fn visit(s:&egui::Shape,f:&mut impl FnMut(&egui::Shape)){
+            if let egui::Shape::Vec(all)=s {for child in all{visit(child,f);}}else{f(s);}
+        }
+        fn track(shapes:&[egui::epaint::ClippedShape],label:Pos2)->(Pos2,Pos2){
+            let mut found=None;
+            for clipped in shapes{visit(&clipped.shape,&mut |s|{
+                if let egui::Shape::LineSegment{points,stroke}=s
+                    && stroke.width==3.0 && stroke.color==argb(TRACK)
+                    && points[0].y>label.y && points[0].y<label.y+55.0
+                    && points[1].x-points[0].x>180.0 && clipped.clip_rect.contains(points[0]){
+                    found=Some((points[0],points[1]));
+                }
+            });}
+            found.unwrap_or_else(||{
+                let mut lines=Vec::new();
+                for clipped in shapes{visit(&clipped.shape,&mut |s|{
+                    if let egui::Shape::LineSegment{points,stroke}=s
+                        && (points[0].y-label.y).abs()<55.0 {
+                        lines.push((*points,*stroke,clipped.clip_rect));
+                    }
+                });}
+                panic!("actual Spacing track near {label:?}, expected {:?}, lines {lines:?}",argb(TRACK))
+            })
+        }
+        fn knob_at(shapes:&[egui::epaint::ClippedShape],y:f32)->Option<Rect>{
+            let mut found=None;
+            for clipped in shapes{visit(&clipped.shape,&mut |s|{
+                if let egui::Shape::Rect(r)=s && r.fill==Color32::WHITE
+                    && r.rect.size()==vec2(16.0,10.0) && (r.rect.center().y-y).abs()<0.01
+                    && clipped.clip_rect.contains(r.rect.center()){
+                    found=Some(r.rect);
+                }
+            });}
+            found
+        }
+        fn knob(shapes:&[egui::epaint::ClippedShape],y:f32)->Rect{
+            knob_at(shapes,y).expect("actual Spacing knob")
+        }
+        fn pill(shapes:&[egui::epaint::ClippedShape],label:Pos2,value:f32)->Pos2{
+            let wanted=shown_value(value,Shown::Percent,16.0);
+            let mut found=None;
+            for clipped in shapes{visit(&clipped.shape,&mut |s|{
+                if let egui::Shape::Text(t)=s && t.galley.text()==wanted
+                    && (t.pos.y-label.y).abs()<8.0 && t.pos.x>label.x+90.0
+                    && clipped.clip_rect.contains(t.pos){
+                    found=Some(t.pos+t.galley.size()/2.0);
+                }
+            });}
+            found.expect("actual Spacing pill text")
+        }
+        let (a,b)=track(&before,label);
+        let travel=(b.x-a.x-2.0*KNOB_INSET).max(1.0);
+        let mut point=knob(&before,a.y).center();
+        let button=|at,pressed|Event::PointerButton{pos:at,button:PointerButton::Primary,pressed,
+            modifiers:egui::Modifiers::NONE};
+        let initial=open.studio.value("spacing");
+        let initial_display=open.studio.spacing_display.unwrap();
+        assert_eq!(initial_display.to_bits(),seed.to_bits());
+        open.frame(vec![Event::PointerMoved(point),button(point,true)]);
+        let mut last_raw=initial;
+        // Actual relative drag, then both clamps while the original pointer owns the track.
+        for x in [point.x+32.0,b.x+30.0,a.x-30.0] {
+            let next=pos2(x,point.y);
+            let requested=(last_raw+(next.x-point.x)/travel*1.0).clamp(0.0,1.0);
+            let shapes=open.frame(vec![Event::PointerMoved(next)]);
+            let raw=open.studio.value("spacing");
+            assert_eq!(raw.to_bits(),requested.to_bits(),"original exact relative request");
+            let actual=open.session.studio_settings(vec!["spacing".into()])[0];
+            assert_eq!(open.studio.spacing_display.unwrap().to_bits(),actual.to_bits());
+            assert_ne!(raw.to_bits(),last_raw.to_bits(),"fixture must move");
+            let expected=Rect::from_center_size(pos2(a.x+KNOB_INSET+travel*actual.clamp(0.0,1.0),a.y),vec2(16.0,10.0));
+            assert_eq!(knob(&shapes,a.y),expected,"same generated frame, not next or speculative paint");
+            pill(&shapes,label,actual);
+            point=next;
+            last_raw=raw;
+        }
+        assert_eq!(last_raw.to_bits(),0.0f32.to_bits());
+        let released=open.frame(vec![button(point,false)]);
+        let actual=open.studio.spacing_display.unwrap();
+        open.click(pill(&released,label,actual));
+        assert!(open.studio.keypad.as_ref().is_some_and(|k|k.key=="spacing"),"original value-pill click");
+        open.click(pos2(1180.0,680.0));
+        assert!(open.studio.keypad.is_none(),"ordinary outside click closes keypad");
+        open.studio.close(&open.session,false);
+        assert!(open.studio.spacing_display.is_none());
+        assert!(open.session.set_studio_spacing_view(0.5).is_none(),"no speculative receipt after close");
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.studio.spacing_display.unwrap().to_bits(),seed.to_bits(),"Cancel/reopen owner");
+        open.studio.set(&open.session,"spacing",0.61);
+        let kept=open.studio.spacing_display.unwrap();
+        open.studio.close(&open.session,true);
+        assert!(open.studio.spacing_display.is_none());
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.studio.spacing_display.unwrap().to_bits(),kept.to_bits(),"Done/reopen owner");
+
+        // An actual owner disappears before another input: do not paint a guessed
+        // value or the previous owner's knob after the native edit refuses it.
+        open.studio.tab=0;
+        let ready=settled_frame(&mut open);
+        let label=drawn(&ready,tr("Spacing")).expect("reopened Spacing");
+        let (a,_)=track(&ready,label);
+        let start=knob(&ready,a.y).center();
+        open.session.studio_end(false);
+        open.frame(vec![Event::PointerMoved(start),button(start,true)]);
+        let end=pos2(start.x+25.0,start.y);
+        let rejected=open.frame(vec![Event::PointerMoved(end)]);
+        assert!(open.studio.spacing_display.is_none(),"no stale display receipt");
+        assert!(knob_at(&rejected,a.y).is_none(),"no speculative or stale knob");
+        assert!(drawn(&rejected,"—").is_some(),"unavailable value is explicit");
+        open.frame(vec![button(end,false)]);
+        open.studio.close(&open.session,false);
+        assert_eq!(gpu.errors(),0);
     }
 
     #[test]
