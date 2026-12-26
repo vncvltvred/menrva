@@ -4,6 +4,7 @@ Name=ProCraft
 GenericName=Painting
 Comment=Paint, draw and sketch
 Exec=procraft %F
+MimeType=application/x-procraft;
 Icon=procraft
 Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;

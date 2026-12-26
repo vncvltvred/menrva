@@ -375,7 +375,7 @@ jobs:
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
-          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev >/dev/null
 
       - name: Package for Linux
         if: runner.os == 'Linux'
@@ -383,7 +383,9 @@ jobs:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
-        run: bash packaging/linux/package.sh
+        run: |
+          python3 packaging/linux/desktop-integration-test.py
+          bash packaging/linux/package.sh
 
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
@@ -629,7 +631,7 @@ jobs:
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
-          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev >/dev/null
 
       # the AppImage, .deb and .tar.gz for aarch64 (package.sh builds for the machine it runs on)
       - name: Package for Linux on ARM
@@ -637,7 +639,9 @@ jobs:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
-        run: bash packaging/linux/package.sh
+        run: |
+          python3 packaging/linux/desktop-integration-test.py
+          bash packaging/linux/package.sh
 
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"

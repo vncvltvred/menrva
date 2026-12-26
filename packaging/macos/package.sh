@@ -82,6 +82,14 @@ else
   codesign --force --sign - "$APP"
 fi
 codesign --verify --strict --verbose=2 "$APP"
+# Native host slice of the signed universal app (lipo above verifies both
+# slices). This is an exact version/loader smoke, not a GUI or ARM runtime test.
+"$APP/Contents/MacOS/procraft" --verify-release "$VERSION"
+if "$APP/Contents/MacOS/procraft" --verify-release "$VERSION-mismatch"; then
+  echo "error: release identity check accepted wrong version" >&2; exit 1
+else
+  status=$?; [ "$status" = 78 ] || { echo "error: release mismatch crashed or exited $status" >&2; exit 1; }
+fi
 
 # ---- .dmg ----------------------------------------------------------------------------------------
 STAGE="$WORK/dmg"

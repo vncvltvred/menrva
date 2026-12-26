@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-procraft">
+    <comment>ProCraft Artwork</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.procraft" weight="80"/>
+    <icon name="procraft"/>
+  </mime-type>
+</mime-info>

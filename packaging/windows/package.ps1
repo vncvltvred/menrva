@@ -139,6 +139,18 @@ try {
   $dxcArchive.Dispose()
 }
 Write-Output "ok DXC $DxcRelease ($Arch): dxcompiler.dll and dxil.dll beside ProCraft.exe"
+# Actual native executable staged with its DLLs; the GUI-subsystem
+# binary returns exit status without creating a window or writing prefs.
+$HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+if ($HostArch -eq $Arch) {
+  $program = Join-Path $Stage 'ProCraft.exe'
+  $ok = Start-Process -FilePath $program -ArgumentList @('--verify-release', $Version) -Wait -PassThru
+  if ($ok.ExitCode -ne 0) { throw "Staged native version check failed (exit $($ok.ExitCode))" }
+  $bad = Start-Process -FilePath $program -ArgumentList @('--verify-release', "$Version-mismatch") -Wait -PassThru
+  if ($bad.ExitCode -ne 78) { throw "Staged native mismatch check failed (exit $($bad.ExitCode))" }
+} else {
+  Write-Output "Staged $Arch executable: PE/DXC machine verified; runtime identity not executed on $HostArch host"
+}
 
 # ---- MSI ----------------------------------------------------------------------------------------
 $Msi = Join-Path $Dist "procraft-$Version-windows-$Arch.msi"

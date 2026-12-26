@@ -70,6 +70,23 @@
         </File>
         <RegistryValue Root="HKLM" Key="Software\ProCraft" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
       </Component>
+      <!-- Open With candidate for the native artwork only. Do not set
+           .procraft's default value or any per-user UserChoice. WiX removes
+           these specific registry values on uninstall, not other handlers. -->
+      <Component Id="ArtworkOpenWith" Guid="367060B0-0EB2-5800-8947-87BA2888E880">
+        <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Type="string"
+                       Value="ProCraft Artwork" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Name="FriendlyTypeName" Type="string"
+                       Value="ProCraft Artwork" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Name="AllowSilentDefaultTakeOver"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1\DefaultIcon" Type="string"
+                       Value="&quot;[#ProCraftExe]&quot;,0" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1\shell\open\command" Type="string"
+                       Value="&quot;[#ProCraftExe]&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.procraft\OpenWithProgids" Name="ProCraft.Artwork.1"
+                       Type="string" Value="" />
+      </Component>
       <Component Id="LicenseMit"><File Source="$(var.BinDir)\LICENSE-MIT" /></Component>
       <Component Id="LicenseApache"><File Source="$(var.BinDir)\LICENSE-APACHE" /></Component>
       <Component Id="Notice"><File Source="$(var.BinDir)\NOTICE" /></Component>

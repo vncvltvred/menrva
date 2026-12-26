@@ -35,6 +35,8 @@ depends:
   - libvulkan1
 recommends:
   - mesa-vulkan-drivers
+  - shared-mime-info
+  - desktop-file-utils
   # OpenGL, where a GPU has no Vulkan: read when the app starts, not linked
   - libegl1
   - xdg-desktop-portal

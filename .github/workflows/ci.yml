@@ -49,6 +49,11 @@ jobs:
       - run: python3 packaging/android-release-verify.py --self-test
       - run: python3 tools/stock-preview-cache.py selftest
       - run: bash packaging/native-reuse-test.sh
+      - name: Linux desktop integration (isolated XDG, real GLib)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils
+          python3 packaging/linux/desktop-integration-test.py
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
       - run: cargo clippy --workspace --exclude procraft-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter

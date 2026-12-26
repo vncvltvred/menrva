@@ -60,11 +60,21 @@ strip "$STAGE/usr/bin/procraft" 2>/dev/null || true
 install -Dm644 "$TARGET_DIR/release/libprocraft_web_view.so" "$STAGE/usr/lib/procraft/libprocraft_web_view.so"
 strip --strip-unneeded "$STAGE/usr/lib/procraft/libprocraft_web_view.so" 2>/dev/null || true
 install -Dm644 "$HERE/procraft.desktop" "$STAGE/usr/share/applications/procraft.desktop"
+install -Dm644 "$HERE/procraft.xml" "$STAGE/usr/share/mime/packages/procraft.xml"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   install -Dm644 "$ROOT/$f" "$STAGE/usr/share/doc/procraft/$f"
 done
+# Execute the exact staged binary, not an unstripped Cargo sibling.
+# Both the desktop and its linked core must report this tag. No GUI or
+# user configuration is opened by this command.
+"$STAGE/usr/bin/procraft" --verify-release "$VERSION"
+if "$STAGE/usr/bin/procraft" --verify-release "$VERSION-mismatch"; then
+  echo "error: release identity check accepted wrong version" >&2; exit 1
+else
+  status=$?; [ "$status" = 78 ] || { echo "error: release mismatch crashed or exited $status" >&2; exit 1; }
+fi
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/procraft.desktop"
 fi
@@ -96,7 +106,10 @@ if has appimage; then
   # AppImage is last: all formats needing the shared tree are complete.
   # Transfer its ownership, rather than retaining a second large copy.
   mv "$STAGE" "$APPDIR"
-  rm -rf "$APPDIR/usr/share/doc"
+  # Every binary distribution includes its existing notices and licenses.
+  for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
+    test -s "$APPDIR/usr/share/doc/procraft/$f"
+  done
   install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   cp "$HERE/procraft.desktop" "$APPDIR/procraft.desktop"
   cp "$ROOT/assets/app-icon/hicolor/256x256/apps/procraft.png" "$APPDIR/procraft.png"
