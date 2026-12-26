@@ -2,6 +2,9 @@
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
 #[cfg(test)]
+mod locked_destructive_tests;
+
+#[cfg(test)]
 mod oil_custody_tests;
 
 use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
@@ -577,7 +580,15 @@ impl CanvasSession {
             let g = &self.shared.lock().doc.guide;
             g.on || g.set_up
         };
-        layer_options(l, masked, guided)
+        let mut options=layer_options(l, masked, guided);
+        if self.layer_destructive_locked(id){
+            // The group itself may remain unlocked: only the destructive
+            // whole-group operation is disabled, not its Ungroup action.
+            for row in &mut options{
+                if row.option==LayerOption::Flatten{row.enabled=false;}
+            }
+        }
+        options
     }
 
     /// Top layer first, as the panel lists them.
@@ -765,8 +776,16 @@ impl CanvasSession {
         self.shared.lock().doc.chosen_locked()
     }
 
+    /// Exact live destructive scope lock, for a row Delete or whole-group
+    /// Flatten. Does not relabel the row itself as locked, and does not
+    /// select, settle, or mutate anything.
+    pub fn layer_destructive_locked(&self,id:u64)->bool{
+        self.shared.lock().doc.destructive_unit_locked(LayerId(id))
+    }
+
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
+        if self.chosen_locked(){return false;}
         self.change(crate::message!("delete layers"), |d| d.delete_chosen().then_some(())).is_some()
     }
 
@@ -787,9 +806,12 @@ impl CanvasSession {
     /// beside or around it, and an only layer that can't be cleared (text, a filter) go with an empty
     /// layer taking their place; an only layer of paint stays (its row clears it).
     pub fn delete_layer(&self, id: u64) -> bool {
+        // Refuse a locked destructive scope before even settling an edit.
+        // Recheck under the change owner before the sole-group fallback.
+        if self.layer_destructive_locked(id){return false;}
         self.change(crate::message!("delete layer"), |d| {
             let id = LayerId(id);
-            if d.layer(id).is_none() || d.is_locked(id) {
+            if d.layer(id).is_none() || d.destructive_unit_locked(id) {
                 return None;
             }
             if d.delete_layer(id) {
@@ -849,11 +871,14 @@ impl CanvasSession {
         self.change(crate::message!("ungroup"), |d| d.ungroup(LayerId(id)).then_some(())).is_some()
     }
 
-    /// Replaces group `id` with one layer showing the same; returns the layer's id.
+    /// Replaces an unlocked group with no locked descendants with one
+    /// layer showing the same; returns the new layer's id.
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
+        if self.layer_destructive_locked(id){return None;}
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if st.doc.destructive_unit_locked(LayerId(id)){return None;}
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {

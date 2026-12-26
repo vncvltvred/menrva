@@ -130,7 +130,7 @@ extension CanvasModel {
 
     /// Deletes `l`, asking first when the meshes of a model's texture set share it.
     func deleteAsking(_ l: LayerInfo) {
-        guard scene.layersShared, !l.locked else {
+        guard scene.layersShared, !l.locked, !session.layerDestructiveLocked(id: l.id) else {
             delete(l)
             return
         }
@@ -141,11 +141,13 @@ extension CanvasModel {
 
     /// Delete on a locked layer's row is told about rather than done (as measured).
     func delete(_ l: LayerInfo) {
-        if l.locked {
+        if l.locked || session.layerDestructiveLocked(id: l.id) {
             lockedDeleteTold = true
             return
         }
-        _ = session.deleteLayer(id: l.id)
+        if !session.deleteLayer(id: l.id) && session.layerDestructiveLocked(id: l.id) {
+            lockedDeleteTold = true
+        }
         refresh()
     }
 
@@ -183,7 +185,9 @@ extension CanvasModel {
     }
 
     func flattenGroup(_ l: LayerInfo) {
-        _ = session.flattenGroup(id: l.id)
+        if session.flattenGroup(id: l.id) == nil && session.layerDestructiveLocked(id: l.id) {
+            showNotice(tr("Unlock the locked layers in this group before flattening."), warning: true)
+        }
         refresh()
     }
 

@@ -880,7 +880,9 @@ impl Layers {
         if self.deleting_shared.show(ctx, look) == Some(Answer::Action)
             && let Some(id) = self.shared_going.take()
         {
-            _ = session.delete_layer(id);
+            if session.layer_destructive_locked(id) || (!session.delete_layer(id)&&session.layer_destructive_locked(id)){
+                self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED));
+            }
         }
         self.locked.show(ctx, look);
         match hang {
@@ -1335,7 +1337,7 @@ impl Layers {
                     "Clear" if l.locked => self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED)),
                     "Clear" => {clear_row(session,l.id);}
                     // as measured, a locked one is told about, not deleted
-                    _ if l.locked => {
+                    _ if l.locked || session.layer_destructive_locked(l.id) => {
                         self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED))
                     }
                     _ if shared_by_meshes(session) => {
@@ -1351,7 +1353,11 @@ impl Layers {
                             Some(&icons::TRASH),
                         );
                     }
-                    _ => _ = session.delete_layer(l.id),
+                    _ => {
+                        if !session.delete_layer(l.id)&&session.layer_destructive_locked(l.id){
+                            self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED));
+                        }
+                    }
                 }
                 self.swiped = None;
             }
@@ -1756,7 +1762,11 @@ impl Layers {
         match does {
             LayerOption::Rename => self.renaming = Some((l.id, l.name.clone(), false)),
             LayerOption::Ungroup => _ = session.ungroup(l.id),
-            LayerOption::Flatten => _ = session.flatten_group(l.id),
+            LayerOption::Flatten => {
+                if session.flatten_group(l.id).is_none()&&session.layer_destructive_locked(l.id){
+                    self.notice=Some((tr("Unlock the locked layers in this group before flattening.").to_owned(),true,NoticeKind::Problem));
+                }
+            }
             LayerOption::Select => _ = session.select_layer_contents(l.id),
             LayerOption::Copy => {
                 if let Some(copied)=session.copy_layer_contents(l.id){

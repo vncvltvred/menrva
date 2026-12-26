@@ -11590,7 +11590,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun ungroup(l: LayerInfo) = layerChange { it.ungroup(l.id) }
 
-    fun flattenGroup(l: LayerInfo) = layerChange { it.flattenGroup(l.id) }
+    fun flattenGroup(l: LayerInfo) = layerChange {
+        if (it.flattenGroup(l.id) == null && it.layerDestructiveLocked(l.id))
+            showNotice(tr("Unlock the locked layers in this group before flattening."), warning = true)
+    }
 
     fun toggleCollapsed(l: LayerInfo) = layerChange(thumbs = false) { it.setGroupCollapsed(l.id, !l.collapsed) }
 
@@ -11631,11 +11634,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var lockedDeleteTold by mutableStateOf(false)
 
     fun delete(l: LayerInfo) {
-        if (l.locked) {
+        if (l.locked || session?.layerDestructiveLocked(l.id) == true) {
             lockedDeleteTold = true
             return
         }
-        layerChange { it.deleteLayer(l.id) }
+        layerChange {
+            if (!it.deleteLayer(l.id) && it.layerDestructiveLocked(l.id)) lockedDeleteTold = true
+        }
     }
 
     fun mergeDown(l: LayerInfo) = layerChange { it.mergeDown(l.id) }

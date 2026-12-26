@@ -1613,12 +1613,25 @@ impl Document {
         true
     }
 
-    /// Whether what is chosen (and what is in a chosen group) holds a locked layer.
+    /// Whether the exact rows removed or rasterized by a destructive
+    /// operation include a locked layer: the row itself (including inherited
+    /// group locks), its attached mask, or every descendant in a group.
+    /// This is not the group's own lock state; non-destructive grouping,
+    /// moving and ungrouping retain their own rules.
+    pub fn destructive_unit_locked(&self,id:LayerId)->bool{
+        if self.is_locked(id){return true;}
+        match self.layer(id).map(|l|l.kind){
+            Some(LayerKind::Paint)=>self.mask_of(id).is_some_and(|mask|self.is_locked(mask)),
+            Some(LayerKind::Group)=>self.layers.iter().any(|l|self.is_inside(l.id,id)&&self.is_locked(l.id)),
+            // Deleting a mask itself does not delete its paint owner.
+            _=>false,
+        }
+    }
+
+    /// Whether what is chosen (including attached masks and chosen group
+    /// contents) holds a locked layer.
     pub fn chosen_locked(&self) -> bool {
-        let chosen = self.chosen();
-        self.layers.iter().any(|l| {
-            (chosen.contains(&l.id) || chosen.iter().any(|c| self.is_inside(l.id, *c))) && self.is_locked(l.id)
-        })
+        self.chosen().into_iter().any(|id|self.destructive_unit_locked(id))
     }
 
     /// Removes what is chosen as [`Document::delete_layer`] does (the last paint layer stays); the
@@ -1985,6 +1998,7 @@ impl Document {
     /// bottom layer and with the group's opacity, blend and visibility, made current. The renderer
     /// draws the group into it.
     pub fn flatten(&mut self, id: LayerId) -> Option<LayerId> {
+        if self.destructive_unit_locked(id){return None;}
         let group = self.layer(id).filter(|l| l.kind == LayerKind::Group)?.clone();
         let unit = self.unit(id)?;
         let name = self
@@ -2055,9 +2069,11 @@ impl Document {
         Some((copy, pairs))
     }
 
-    /// Removes a layer, with its mask, or a group with everything in it; the last paint layer
-    /// can't be removed. The layer below (or above) becomes current.
+    /// Removes an unlocked layer with its unlocked mask, or a group with
+    /// entirely unlocked contents; the last paint layer can't be removed.
+    /// The layer below (or above) becomes current.
     pub fn delete_layer(&mut self, id: LayerId) -> bool {
+        if self.destructive_unit_locked(id){return false;}
         let Some(layer) = self.layer(id) else { return false };
         let mut gone: Vec<LayerId> = match layer.kind {
             LayerKind::Group => self.contents(id),
@@ -2874,6 +2890,50 @@ mod tests {
         assert!(d.finish_merge_down(g));
         assert_eq!(ids(&d), vec![a, g]);
         assert_eq!(d.merge_target(g), None);
+    }
+
+    #[test]
+    fn destructive_groups_refuse_locked_nested_rows_and_attached_masks_without_edit(){
+        let mut d=Document::new(16,16);
+        let outside=d.current();let a=d.add_layer();let b=d.add_layer();
+        let outer=d.combine_down(b).unwrap();
+        d.set_current(outer);let child=d.add_layer();
+        assert_eq!(d.combine_down(child),Some(outer));
+        let inner=d.combine_down(child).unwrap();
+        assert_ne!(inner,outer);assert!(d.is_inside(child,inner)&&d.is_inside(inner,outer));
+        let mask=d.add_mask(child).unwrap();
+        for protected in [mask,child,inner]{
+            d.set_locked(protected,true);d.set_current(outer);
+            let before=d.clone();
+            assert!(!d.is_locked(outer));
+            assert!(d.destructive_unit_locked(outer)&&d.destructive_unit_locked(inner));
+            assert!(!d.delete_layer(outer));assert!(!d.delete_layer(inner));
+            assert!(d.flatten(outer).is_none());assert!(d.flatten(inner).is_none());
+            assert!(d.chosen_locked());assert!(!d.delete_chosen());assert!(d.merge_chosen_plan().is_none());
+            assert_eq!(d,before,"no structural edit or replacement layer");
+            if protected==mask{
+                d.set_current(child);let before=d.clone();
+                assert!(d.destructive_unit_locked(child)&&d.chosen_locked());
+                assert!(!d.delete_layer(child));assert!(!d.delete_chosen());
+                assert_eq!(d,before);
+            }
+            d.set_locked(protected,false);
+        }
+        // Unlocking an ancestor isn't the same as clearing a child's lock,
+        // and moving/ungrouping is not rasterizing or removing that child.
+        d.set_locked(child,true);let mut moved=d.clone();
+        assert!(moved.ungroup(inner));assert!(moved.layer(child).unwrap().locked);
+        assert!(moved.destructive_unit_locked(outer));
+        d.set_locked(child,false);
+        // An unrelated locked row outside the destructive scope does not
+        // prevent an ordinary operation on an unlocked group.
+        d.set_locked(outside,true);
+        assert!(!d.destructive_unit_locked(outer));
+        let mut flat=d.clone();assert!(flat.flatten(outer).is_some());
+        assert!(flat.is_locked(outside));
+        assert!(d.delete_layer(outer));assert!(d.is_locked(outside));
+        assert!(d.layer(a).is_none()&&d.layer(child).is_none()&&d.layer(mask).is_none());
+        eprintln!("ENGINE LOCKED DESCENDANT CUSTODY EXECUTED");
     }
 
     #[test]
