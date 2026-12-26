@@ -231,6 +231,51 @@ impl Region {
         out
     }
 }
+/// A privately staged canonical sparse ROI builder. Only typed, nonempty
+/// cells in strictly increasing local row-major order may overwrite the
+/// exact opaque zero padding. No decoded dense Cell buffer is allocated.
+/// This is not an owner, history entry or GPU write: the host still admits
+/// and commits the complete final Region via its existing transaction.
+pub(crate) struct SparseRegionWriter {
+    rect:Rect,
+    planes:RawPlanes,
+    next:usize,
+    refused:Option<Error>,
+    #[cfg(test)]
+    encoded_cells:usize,
+}
+impl SparseRegionWriter {
+    pub(crate) fn new(rect:Rect)->Self{
+        // Rect's private constructor only admits <=256 square regions.
+        Self{rect,planes:empty_planes(rect.pixels()),next:0,refused:None,
+            #[cfg(test)]
+            encoded_cells:0,
+        }
+    }
+    pub(crate) fn push(&mut self,index:usize,cell:Cell)->Result<(),Error>{
+        if let Some(e)=self.refused{return Err(e);}
+        let failure=if index<self.next||index>=self.rect.pixels(){Some(Error::Rect)}
+            else if cell.height()==0||cell.height()>CELL_CAP{Some(Error::Cell)}
+            else{None};
+        if let Some(e)=failure{
+            self.refused=Some(e);
+            return Err(e);
+        }
+        encode_at(&mut self.planes,index*4,cell);
+        self.next=index+1;
+        #[cfg(test)]
+        {self.encoded_cells+=1;}
+        Ok(())
+    }
+    pub(crate) fn finish(self)->Result<Region,Error>{
+        if let Some(e)=self.refused{return Err(e);}
+        // Every byte came from canonical empty padding or the same exact
+        // typed encoder used by Region::of_film. No new wire layout.
+        Ok(Region{rect:self.rect,planes:self.planes})
+    }
+    #[cfg(test)]
+    pub(crate) fn encoded_cells(&self)->usize{self.encoded_cells}
+}
 fn full_and_compact_offsets(extent:Extent,rect:Rect,row:u32)->(usize,usize,usize) {
     let full=((u64::from(rect.y+row)*u64::from(extent.width)+u64::from(rect.x))*4) as usize;
     let stride=rect.width as usize*4;
@@ -558,6 +603,43 @@ mod tests {
         assert_eq!(t.mobile,m.units().map(u64::from));
         assert_eq!(t.fixed,f.units().map(u64::from));
         assert_eq!(extract(extent,rect,&full).unwrap(),part);
+    }
+
+    #[test]
+    fn sparse_region_writer_exact_canonical_bytes_and_sticky_refusal(){
+        let extent=Extent::new(11,9).unwrap();
+        let rect=Rect::new(extent,3,4,4,3).unwrap();
+        let a=Cell::new(s([255,256,511,1024,12345]),s([0,17,300,2000,81])).unwrap();
+        let b=Cell::new(Stock::EMPTY,s([0,1,0,65534,0])).unwrap();
+        let mut dense=vec![Cell::default();rect.pixels()];
+        dense[2]=a;dense[11]=b;
+        let reference=take(extent,rect,dense);
+        let mut writer=SparseRegionWriter::new(rect);
+        writer.push(2,a).unwrap();writer.push(11,b).unwrap();
+        assert_eq!(writer.encoded_cells(),2);
+        let actual=writer.finish().unwrap();
+        assert_eq!(actual,reference);
+        assert_eq!(Region::new(rect,actual.planes().clone()).unwrap(),reference);
+        for plane in actual.planes(){
+            assert_eq!(&plane[0..8],&[0,0,0,255,0,0,0,255]);
+        }
+        let empty=SparseRegionWriter::new(rect).finish().unwrap();
+        assert_eq!(empty.planes(),&empty_planes(rect.pixels()));
+
+        // Duplicate, descending, out-of-ROI (including usize::MAX), and
+        // zero-as-occupied are all sticky failure. Earlier staged bytes
+        // cannot escape as a seemingly successful partial Region.
+        for (index,cell,error) in [
+            (4,a,Error::Rect),(1,a,Error::Rect),(12,a,Error::Rect),
+            (usize::MAX,a,Error::Rect),(5,Cell::default(),Error::Cell),
+        ]{
+            let mut refused=SparseRegionWriter::new(rect);
+            refused.push(4,b).unwrap();
+            assert_eq!(refused.push(index,cell),Err(error));
+            assert_eq!(refused.push(11,a),Err(error));
+            assert_eq!(refused.encoded_cells(),1);
+            assert_eq!(refused.finish(),Err(error));
+        }
     }
 
     #[test]

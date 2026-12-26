@@ -13,7 +13,7 @@
 //! reconstruct it as fresh, or admit bare old fixed quantities as chemistry.
 
 use crate::oil_curing::{self as curing, Environment, Film as Chemistry, Formulation};
-use crate::oil_transport::{self as transport, Cell, Film as MaterialFilm, Stock,
+use crate::oil_transport::{self as transport, Cell, Stock,
     BINDER, CELL_CAP, CHANNELS};
 use crate::oil_transport_planes::{self as planes, Extent, Owner, Rect, Region};
 
@@ -486,15 +486,61 @@ impl Layer {
         Ok(receipt)
     }
 
-    /// Use the single already-admitted kind-3 Region codec; no duplicate
-    /// binary layout, RGB conversion, alpha blend, or sparse plane padding.
-    pub fn projection(&self, rect: Rect) -> Result<Region, Error> {
+    /// Exact occupied cells in a real bounded ROI, sorted in local
+    /// row-major order. The canonical book already owns every fragment;
+    /// only genuine gaps in those sorted rows are omitted. No age, stock
+    /// or spatial data is inferred from a visible color or from a cache.
+    pub(crate) fn occupied_projection(&self, rect: Rect)
+        -> Result<impl Iterator<Item=Result<(usize,Cell),Error>> + '_, Error>
+    {
+        let (x,y,w,h)=rect.xywh();
+        let valid=Rect::new(self.owner.extent(),x,y,w,h)?;
+        if valid!=rect{return Err(Error::Extent);}
+        let width=self.owner.extent().size().0;
+        let fragments=self.fragments.as_slice();
+        Ok((0..h).flat_map(move |row|{
+            let start=(y+row)*width+x;
+            let end=start+w;
+            // Two row-bound seeks, then contiguous same-cell groups. No
+            // per-empty-cell lookup or dense intermediate Cell buffer.
+            let (_,tail)=fragments.split_at(fragments.partition_point(|f|f.cell<start));
+            let (occupied,_)=tail.split_at(tail.partition_point(|f|f.cell<end));
+            occupied.chunk_by(|a,b|a.cell==b.cell).map(move |parts|{
+                let id=parts.first().ok_or(Error::Custody)?.cell;
+                let col=id.checked_sub(start).filter(|&col|col<w).ok_or(Error::Custody)?;
+                let cell=material_cell(parts)?;
+                if cell.height()==0{return Err(Error::Custody);}
+                Ok(((row*w+col)as usize,cell))
+            })
+        }))
+    }
+
+    fn sparse_projection(&self,rect:Rect)->Result<planes::SparseRegionWriter,Error>{
+        let occupied=self.occupied_projection(rect)?;
+        let mut writer=planes::SparseRegionWriter::new(rect);
+        for part in occupied{
+            let (index,cell)=part?;
+            writer.push(index,cell)?;
+        }
+        Ok(writer)
+    }
+
+    /// Stream canonical occupied cells into the single admitted kind-3
+    /// byte codec. Empty opaque raw padding is exactly initialized once.
+    /// The returned complete rectangular Region has identical data, not
+    /// a new sparse file format, material revision or GPU owner.
+    pub fn projection(&self,rect:Rect)->Result<Region,Error>{
+        Ok(self.sparse_projection(rect)?.finish()?)
+    }
+
+    /// Exact prior dense implementation, retained only as an independent
+    /// byte-level work/validation oracle for native core tests.
+    #[cfg(test)]
+    pub(crate) fn reference_projection(&self, rect: Rect) -> Result<Region, Error> {
         let (x, y, w, h) = rect.xywh();
         let valid = Rect::new(self.owner.extent(), x, y, w, h)?;
         if valid != rect { return Err(Error::Extent); }
         let mut cells = Vec::with_capacity(rect.pixels());
-        // Cells contiguous in each row; binary seek at the row start then
-        // walk the sorted fragments and reuse actual material constructors.
         let width = self.owner.extent().size().0;
         for row in y..y+h {
             let start = row * width + x;
@@ -505,7 +551,7 @@ impl Layer {
                 cells.push(material_cell(self.fragments.get(lo..cursor).ok_or(Error::Custody)?)?);
             }
         }
-        let film = MaterialFilm::from_cells(w as usize, h as usize, cells)?;
+        let film = transport::Film::from_cells(w as usize, h as usize, cells)?;
         Ok(Region::of_film(rect, &film)?)
     }
     /// Complete original owner validation and exact projected plane equality,
@@ -565,7 +611,7 @@ impl Layer {
             for x in (0..w).step_by(tile as usize) {
                 let r = Rect::new(e, x, y, (w-x).min(tile), (h-y).min(tile))?;
                 let actual = planes::extract(e, r, raw)?;
-                if self.projection(r)? != actual { return Err(Error::Custody); }
+                if self.reference_projection(r)? != actual { return Err(Error::Custody); }
             }
         }
         Ok(())
@@ -1195,6 +1241,58 @@ mod projection_streaming_tests{
         assert_eq!(layer.reference_verify_projection(raw),expected);
         assert_eq!(layer.verify_projection(raw),expected);
     }
+    #[test]
+    fn sparse_raw_projection_exact_tiles_and_actual_encoded_work(){
+        for (w,h,shape) in [
+            (1024,1024,0),(1024,1024,1),(271,259,2),(256,256,3),(128,128,4)
+        ]{
+            let l=fixture(w,h,shape);
+            let e=l.owner.extent();
+            let before=l.encode();
+            let mut rects=vec![Rect::new(e,0,0,w.min(256),h.min(256)).unwrap(),
+                Rect::new(e,w-1,h-1,1,1).unwrap()];
+            if w>256&&h>256{
+                rects.push(Rect::new(e,255,255,(w-255).min(256),(h-255).min(256)).unwrap());
+            }
+            for r in rects{
+                let reference=l.reference_projection(r).unwrap();
+                let actual_occupied=reference.film().unwrap().cells().iter().filter(|c|c.height()>0).count();
+                let writer=l.sparse_projection(r).unwrap();
+                let work=writer.encoded_cells();
+                assert_eq!(work,actual_occupied);
+                assert_eq!(writer.finish().unwrap(),reference);
+                assert_eq!(l.projection(r).unwrap(),reference);
+                if shape==0{assert_eq!(work,0);}
+                if shape==1&&r.pixels()>1{assert!(work<r.pixels()/2);}
+                if (shape==3||shape==4)&&r.pixels()>1{assert_eq!(work,r.pixels());}
+                println!("SPARSE_RAW_PROJECTION shape={shape} roi={r:?} old_cell_slots={} old_encoded={} new_encoded={work} eliminated_dense_scratch_bytes={}",
+                    r.pixels(),r.pixels(),r.pixels()*std::mem::size_of::<Cell>());
+            }
+            assert_eq!(l.encode(),before);
+        }
+        // Actual chemistry partitions stock into both mobile and fixed.
+        // Neither the retained book nor the projected bytes depend on
+        // tile partition or the sparse writer's skipped canonical zeros.
+        let mut l=fixture(271,259,1);
+        l.advance(l.owner(),Environment::default(),8*48).unwrap();
+        assert!(l.custody().fixed[BINDER]>0);
+        let full=raw(&l);
+        let before=l.encode();
+        let e=l.owner.extent();
+        for y in (0..259u32).step_by(64){for x in (0..271u32).step_by(64){
+            let r=Rect::new(e,x,y,(271-x).min(64),(259-y).min(64)).unwrap();
+            assert_eq!(l.projection(r).unwrap(),l.reference_projection(r).unwrap());
+            assert_eq!(l.projection(r).unwrap(),planes::extract(e,r,&full).unwrap());
+        }}
+        assert_eq!(Layer::decode_checked(l.owner,&before,&full).unwrap().encode(),before);
+        assert_eq!(l.encode(),before);
+        // A valid rectangle of another owner cannot allocate or emit
+        // a believable region outside the actual book's extent.
+        let foreign=Rect::new(Extent::new(1024,1024).unwrap(),900,900,1,1).unwrap();
+        assert_eq!(l.projection(foreign),Err(Error::Plane(planes::Error::Rect)));
+        assert_eq!(l.encode(),before);
+    }
+
     #[test]
     fn streaming_projection_empty_sparse_dense_four_cohort_and_full_metadata_match(){
         for (w,h,shape) in [(65,21,0),(271,259,1),(256,256,3),(128,128,4)]{

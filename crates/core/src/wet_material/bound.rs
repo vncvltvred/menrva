@@ -374,22 +374,52 @@ fn patch(dst:&mut[u8],out:age::Dirty,x:u32,y:u32,w:u32,h:u32,src:&[u8])->Result<
     }
     Ok(())
 }
+/// Exact whole-output stock admission for an explicit curing action. One
+/// global cap still includes every occupied spectrum and the empty spectrum
+/// if at least one real empty output cell exists. Only the canonical sparse
+/// age book can certify those gaps; the actual optical render and history
+/// transaction are unchanged. The second result counts real stock samples
+/// submitted to this preflight, not rendered pixels or elapsed time.
+fn time_projection_spectra(book:&Book,out:age::Dirty)
+    ->Result<(HashSet<[u32;t::CHANNELS]>,usize),String>{
+    let extent=book.owner().extent();let(w,h)=extent.size();
+    if out.x0>=out.x1||out.y0>=out.y1||out.x1>w||out.y1>h{
+        return Err("Invalid curing projection bounds.".into());
+    }
+    let pixels=(out.x1-out.x0)as usize*(out.y1-out.y0)as usize;
+    let mut unique=HashSet::new();let mut occupied=0usize;
+    for y in (out.y0..out.y1).step_by(256){for x in (out.x0..out.x1).step_by(256){
+        let(tw,th)=((out.x1-x).min(256),(out.y1-y).min(256));
+        let r=planes::Rect::new(extent,x,y,tw,th).map_err(|e|format!("{e:?}"))?;
+        let cells=book.occupied_projection(r).map_err(|e|format!("{e:?}"))?;
+        for entry in cells{
+            let(_,c)=entry.map_err(|e|format!("{e:?}"))?;
+            let key=spectral::combined_stock(c.mobile().units(),c.fixed().units()).map_err(|e|format!("{e:?}"))?;
+            unique.insert(key);occupied+=1;
+            if unique.len()>spectral::MAX_UNIQUE_SPECTRA{
+                return Err("More than 8192 distinct exact spectra in the entire curing projection. No time or material changed.".into());
+            }
+        }
+    }}
+    if occupied>pixels{return Err("Invalid occupied curing projection.".into());}
+    let empty=occupied<pixels;
+    if empty{
+        unique.insert(spectral::combined_stock([0;t::CHANNELS],[0;t::CHANNELS]).map_err(|e|format!("{e:?}"))?);
+        if unique.len()>spectral::MAX_UNIQUE_SPECTRA{
+            return Err("More than 8192 distinct exact spectra in the entire curing projection. No time or material changed.".into());
+        }
+    }
+    Ok((unique,occupied+usize::from(empty)))
+}
 fn time_projection(book:&Book,dirty:age::Dirty,renderer:&mut Renderer)->Result<Projection,String>{
     let extent=book.owner().extent();let(w,h)=extent.size();
     let out=age::Dirty{x0:dirty.x0.saturating_sub(1),y0:dirty.y0.saturating_sub(1),
         x1:(dirty.x1+1).min(w),y1:(dirty.y1+1).min(h)};
     let at=|x:usize,y:usize|book.index(x as u32,y as u32).ok().and_then(|i|book.cell(i).ok());
-    // Preflight one exact unique-spectrum budget for the COMPLETE actual
-    // lighting output, not 16 independent spectral budgets via tiling.
-    let mut unique=HashSet::new();
-    for y in out.y0..out.y1{for x in out.x0..out.x1{
-        let c=at(x as usize,y as usize).ok_or_else(||"Missing actual curing projection cell.".to_owned())?;
-        let key=spectral::combined_stock(c.mobile().units(),c.fixed().units()).map_err(|e|format!("{e:?}"))?;
-        unique.insert(key);
-        if unique.len()>spectral::MAX_UNIQUE_SPECTRA{
-            return Err("More than 8192 distinct exact spectra in the entire curing projection. No time or material changed.".into());
-        }
-    }}
+    // One exact global budget before any raw allocation/rendered tile.
+    // Omitted canonical empty cells contribute exactly one empty key;
+    // the actual lighting rectangle, halo and renderer are unchanged.
+    drop(time_projection_spectra(book,out)?);
     let pixels=(out.x1-out.x0)as usize*(out.y1-out.y0)as usize;
     let mut raw:planes::RawPlanes=std::array::from_fn(|_|[0u8,0,0,255].repeat(pixels));
     let mut visible=vec![0;pixels*4];
@@ -399,7 +429,6 @@ fn time_projection(book:&Book,dirty:age::Dirty,renderer:&mut Renderer)->Result<P
         let p=book.projection(r).map_err(|e|format!("{e:?}"))?;
         for(dst,src) in raw.iter_mut().zip(p.planes()){patch(dst,out,x,y,tw,th,src)?;}
     }}
-    drop(unique);
     let mut memo=renderer.projection_operation();
     for y in (dirty.y0..dirty.y1).step_by(256){for x in (dirty.x0..dirty.x1).step_by(256){
         let(tw,th)=((dirty.x1-x).min(256),(dirty.y1-y).min(256));
@@ -416,6 +445,82 @@ fn time_projection(book:&Book,dirty:age::Dirty,renderer:&mut Renderer)->Result<P
 #[cfg(test)]
 mod projection_operation_tests{
     use super::*;
+    fn deposit_at(book:&mut Book,x:u32,y:u32,units:[u32;t::CHANNELS]){
+        let stock=Stock::new(units).unwrap();
+        let n=stock.volume();
+        let id=book.index(x,y).unwrap();
+        let mut source=book.fresh_supply(stock,Formulation::default(),0.5,1.,0.5).unwrap();
+        book.deposit(book.owner(),&mut source,id,true,n).unwrap();
+        assert_eq!(source.stock(),Stock::EMPTY);
+    }
+    fn dense_spectra(book:&Book,out:age::Dirty)->HashSet<[u32;t::CHANNELS]>{
+        let mut result=HashSet::new();
+        for y in out.y0..out.y1{for x in out.x0..out.x1{
+            let c=book.cell(book.index(x,y).unwrap()).unwrap();
+            result.insert(spectral::combined_stock(c.mobile().units(),c.fixed().units()).unwrap());
+        }}
+        result
+    }
+    #[test]
+    fn chronological_sparse_preflight_exact_union_and_work(){
+        let extent=planes::Extent::new(513,259).unwrap();
+        let owner=planes::Owner::new(86,0,extent,planes::PALETTE_LAYOUT).unwrap();
+        let mut book=Book::empty(owner).unwrap();
+        for (x,y,n) in [(0,0,2000),(255,255,2100),(256,255,2000),(512,258,3000)]{
+            deposit_at(&mut book,x,y,[n,37,11,0,1000]);
+        }
+        book.advance(book.owner(),Environment::default(),8*48).unwrap();
+        assert!(book.custody().fixed[t::BINDER]>0);
+        let before=book.encode();
+        let out=age::Dirty{x0:0,y0:0,x1:513,y1:259};
+        let (actual,samples)=time_projection_spectra(&book,out).unwrap();
+        assert_eq!(actual,dense_spectra(&book,out));
+        assert_eq!((actual.len(),samples),(4,5));
+        let subset=age::Dirty{x0:255,y0:255,x1:257,y1:256};
+        let (actual,samples)=time_projection_spectra(&book,subset).unwrap();
+        assert_eq!(actual,dense_spectra(&book,subset));
+        assert_eq!((actual.len(),samples),(2,2));
+        assert!(!actual.contains(&[0;t::CHANNELS]));
+        let empty=age::Dirty{x0:1,y0:1,x1:255,y1:255};
+        let (actual,samples)=time_projection_spectra(&book,empty).unwrap();
+        assert_eq!(actual,HashSet::from([[0;t::CHANNELS]]));
+        assert_eq!(samples,1);
+        assert!(time_projection_spectra(&book,age::Dirty{x0:2,y0:1,x1:1,y1:2}).is_err());
+        assert_eq!(book.encode(),before);
+        println!("SPARSE_CURING_PREFLIGHT old_samples={} new_samples=5 distinct=4",513*259);
+    }
+    #[test]
+    fn chronological_sparse_preflight_single_global_cap_includes_real_empty(){
+        // 8192 actual distinct occupied stocks distributed across two 256
+        // tiles. The extra row is genuinely empty; it may not be omitted
+        // from the global optical budget or admitted on a per-tile basis.
+        let extent=planes::Extent::new(512,17).unwrap();
+        let owner=planes::Owner::new(87,0,extent,planes::PALETTE_LAYOUT).unwrap();
+        let mut book=Book::empty(owner).unwrap();
+        let full=age::Dirty{x0:0,y0:0,x1:512,y1:17};
+        let dense=age::Dirty{x0:0,y0:0,x1:512,y1:16};
+        let n=spectral::MAX_UNIQUE_SPECTRA as u32;
+        assert_eq!(n,8192);
+        for i in 0..n-1{deposit_at(&mut book,i%512,i/512,[i+1,0,0,0,1]);}
+        let (keys,samples)=time_projection_spectra(&book,full).unwrap();
+        assert_eq!((keys.len(),samples),(n as usize,n as usize));
+        assert_eq!(keys,dense_spectra(&book,full));
+        deposit_at(&mut book,(n-1)%512,(n-1)/512,[n,0,0,0,1]);
+        let before=book.encode();
+        let (keys,samples)=time_projection_spectra(&book,dense).unwrap();
+        assert_eq!((keys.len(),samples),(n as usize,n as usize));
+        assert_eq!(keys,dense_spectra(&book,dense));
+        assert!(!keys.contains(&[0;t::CHANNELS]));
+        let refused= "More than 8192 distinct exact spectra in the entire curing projection. No time or material changed.";
+        assert_eq!(time_projection_spectra(&book,full).unwrap_err(),refused);
+        // The actual whole-output route refuses before raw allocation or
+        // touching the optical renderer. No CIE file or GPU is needed to
+        // prove this admission failure, and no source age is published.
+        let mut never_used=Renderer::default();
+        assert!(matches!(time_projection(&book,dense,&mut never_used),Err(e) if e==refused));
+        assert_eq!(book.encode(),before);
+    }
+
     #[test]
     #[ignore="needs original local CIE D65 and CIE1931 files"]
     fn actual_chronological_projection_reuses_exact_colliding_spectra_across_tiles(){
@@ -458,7 +563,7 @@ mod projection_operation_tests{
         let out=projected.rect;let ow=out.width()as usize;
         for x in (out.x0 as u32..out.x1 as u32).step_by(256){
             let r=planes::Rect::new(extent,x,out.y0 as u32,(out.x1 as u32-x).min(256),out.height()).unwrap();
-            let part=book.projection(r).unwrap();let (_,_,pw,ph)=r.xywh();
+            let part=book.reference_projection(r).unwrap();let (_,_,pw,ph)=r.xywh();
             for (dst,src) in projected.raw.iter().zip(part.planes()){
                 for row in 0..ph as usize{
                     let i=(row*ow+(x-out.x0 as u32)as usize)*4;
