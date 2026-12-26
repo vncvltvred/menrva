@@ -1722,9 +1722,13 @@ impl App {
                 projection.resize(&screen.gpu, size.width, size.height);
                 projection.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => projection.draw(&screen.gpu, self.session.as_deref()),
-            // shown again: drawn, for a frame missed while it was hidden
-            WindowEvent::Occluded(false) => projection.window.request_redraw(),
+            WindowEvent::RedrawRequested => projection.draw(&screen.gpu, self.session.as_ref()),
+            // Shown again: the surface may not have retained its old picture.
+            // Invalidate dedup even when the same artwork has not drawn another frame.
+            WindowEvent::Occluded(false) => {
+                projection.invalidate();
+                projection.window.request_redraw();
+            },
             // closed there, or Escape pressed on it: Project canvas goes off
             WindowEvent::CloseRequested => {
                 log::info!("Project canvas: its window closed");
