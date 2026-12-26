@@ -83,6 +83,11 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
     /** The folder [dir] of an artwork that didn't come to be taken away; the log says if it can't be. */
     fun discard(dir: File) = core.discard(dir.path)
 
+    /** Exact earlier-version offer/copy through the native closed-source owner. */
+    fun earlierCopyOffer(a: Artwork) = core.earlierCopyOffer(a.dir.path)
+    fun copyEarlierVersion(a: Artwork, offer: io.github.artcraftandroid.procraft.core.EarlierCopyOffer) =
+        core.copyEarlierVersion(a.dir.path, offer)
+
     /** A copy under the same name, right after the original. */
     fun duplicate(a: Artwork): File = File(core.duplicate(a.dir.path))
 

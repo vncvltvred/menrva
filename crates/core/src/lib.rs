@@ -505,7 +505,7 @@ pub use project::{
 };
 pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
 pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};
-pub use project::native_backup::{NativeBackupError,NativeBackupReceipt,export_saved_native_backup};
+pub use project::native_backup::{EarlierCopyOffer,NativeBackupError,NativeBackupReceipt,export_saved_native_backup};
 pub use quick_menu::{
     QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved,
     pen_button_choices, pen_button_plugin_actions, pen_buttons_saved, phone_quick_actions_listed, quick_action_adjusts,

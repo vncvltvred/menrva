@@ -320,6 +320,8 @@ pub struct Gallery {
     /// asking before it is put back (see `procraft_core`'s `previous.rs`).
     restoring: Option<String>,
     restore_alert: crate::alert::Alert,
+    earlier_copy_job:Option<EarlierCopyJob>,
+    earlier_copy_offer:Option<(String,procraft_core::EarlierCopyOffer)>,
     /// How far the drag on a cell has gone.
     dragged: egui::Vec2,
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
@@ -434,6 +436,16 @@ const PRESSED: (f32, f32) = (0.87, 0.15);
 const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
+enum EarlierCopyJob{
+    Checking{dir:String,task:std::thread::JoinHandle<Option<procraft_core::EarlierCopyOffer>>},
+    Copying(std::thread::JoinHandle<Option<String>>),
+}
+impl EarlierCopyJob{
+    fn finished(&self)->bool{
+        match self{Self::Checking{task,..}=>task.is_finished(),Self::Copying(task)=>task.is_finished()}
+    }
+}
+
 impl Gallery {
     /// The app's gallery. Artworks kept in it that it can't show (a newer version's, or damaged)
     /// are told once, from the window's thread; they are kept as they are.
@@ -500,6 +512,8 @@ impl Gallery {
             deleting: None,
             restoring: None,
             restore_alert: crate::alert::Alert::default(),
+            earlier_copy_job:None,
+            earlier_copy_offer:None,
             dragged: egui::Vec2::ZERO,
             sharing: None,
             share_models: (Vec::new(), false),
@@ -710,6 +724,7 @@ impl Gallery {
         self.thumbnail_begin_frame(ctx);
         self.duplicated(ctx);
         self.deleted(ctx);
+        self.earlier_copy_poll(ctx);
         let screen = ctx.content_rect();
         // (nothing is touched while artworks are on their way into the trash: a moment, if at all)
         let mut asked = self.page(ctx, look, Order::Background, 1.0, self.deletes.under_way());
@@ -779,21 +794,8 @@ impl Gallery {
             self.refused_answered(answer);
         }
         let _ = self.elsewhere_alert.show(ctx, look);
-        match self.restore_alert.show(ctx, look) {
-            Some(crate::alert::Answer::Action) => {
-                if let Some(dir) = self.restoring.take() {
-                    let free = !self.not_open_elsewhere(vec![dir.clone()], tr("ProCraft")).is_empty();
-                    if free && !self.store.restore_previous_version(dir.clone()) {
-                        log::warn!("the artwork's earlier version couldn't be put back");
-                    }
-                    self.thumbs.remove(&dir);
-                    self.reader = None;
-                    self.reading.clear();
-                    self.refresh();
-                }
-            }
-            Some(_) => self.restoring = None,
-            None => {}
+        if let Some(answer)=self.restore_alert.show(ctx,look){
+            self.restore_answered(answer);
         }
         if let Some(answer) = self.pdf_alert.show(ctx, look)
             && let Some((list, group)) = self.pdf_for.take()
@@ -1905,6 +1907,7 @@ impl Gallery {
     /// Asks whether to put back the version of `artwork` kept before (see [`restore_said`]), if
     /// one is kept.
     fn offer_restore(&mut self, artwork: &GalleryArtwork) {
+        if self.earlier_copy_job.is_some()||self.earlier_copy_offer.is_some(){return;}
         let Some(at) = self.store.previous_version_at(artwork.dir.clone()) else { return };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let (title, message) = restore_said(&artwork.name, u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
@@ -1916,10 +1919,77 @@ impl Gallery {
             action: procraft_core::tr("Restore").to_owned(),
             icon: None,
             destructive: false,
-            extra: None,
+            extra: Some(tr("Earlier copy").to_owned()),
             first: None,
             alone: false,
         });
+    }
+
+    fn earlier_copy_notice(&mut self){
+        self.restore_alert.tell(tr("Couldn't copy earlier version"),
+            tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed."),None);
+    }
+
+    fn restore_answered(&mut self,answer:crate::alert::Answer){
+        use crate::alert::Answer;
+        // This confirmation is bound to the checked exact source. No swap path.
+        if let Some((dir,offer))=self.earlier_copy_offer.take(){
+            if answer==Answer::Action && self.earlier_copy_job.is_none()
+                &&!self.not_open_elsewhere(vec![dir.clone()],tr("Earlier copy")).is_empty(){
+                let store=self.store.clone();
+                match std::thread::Builder::new().name("earlier-copy".into())
+                    .spawn(move||store.copy_earlier_version(dir,offer)){
+                    Ok(task)=>self.earlier_copy_job=Some(EarlierCopyJob::Copying(task)),
+                    Err(_)=>self.earlier_copy_notice(),
+                }
+            }
+            return;
+        }
+        let Some(dir)=self.restoring.take()else{return;};
+        if answer==Answer::Extra && self.earlier_copy_job.is_none(){
+            if self.not_open_elsewhere(vec![dir.clone()],tr("Earlier copy")).is_empty(){return;}
+            let store=self.store.clone();
+            let source=dir.clone();
+            match std::thread::Builder::new().name("earlier-copy-check".into())
+                .spawn(move||store.earlier_copy_offer(source)){
+                Ok(task)=>self.earlier_copy_job=Some(EarlierCopyJob::Checking{dir,task}),
+                Err(_)=>self.earlier_copy_notice(),
+            }
+        }else if answer==Answer::Action{
+            // Unchanged existing in-place Restore, only its explicit button.
+            let free=!self.not_open_elsewhere(vec![dir.clone()],tr("ProCraft")).is_empty();
+            if free&&!self.store.restore_previous_version(dir.clone()){
+                log::warn!("the artwork's earlier version couldn't be put back");
+            }
+            self.thumbs.remove(&dir);self.reader=None;self.reading.clear();self.refresh();
+        }
+    }
+
+    fn earlier_copy_poll(&mut self,ctx:&egui::Context){
+        let Some(job)=self.earlier_copy_job.as_ref()else{return;};
+        if !job.finished(){ctx.request_repaint_after(Duration::from_millis(40));return;}
+        let Some(job)=self.earlier_copy_job.take()else{return;};
+        match job{
+            EarlierCopyJob::Checking{dir,task}=>{
+                if let Some(offer)=task.join().ok().flatten(){
+                    self.earlier_copy_offer=Some((dir,offer.clone()));
+                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis() as u64);
+                    let ago=earlier_ago(now.saturating_sub(offer.kept_ms));
+                    self.restore_alert.ask(crate::alert::Asking{
+                        title:tr("Copy earlier version?").to_owned(),
+                        message:trf("A separate editable artwork will be made from the version kept {0} ({1} verified files). The current artwork and its earlier version stay unchanged. Time-lapse and nested previous versions are not copied. The admitted artwork undo history is preserved.",&[("0",&ago),("1",&offer.files)]),
+                        action:tr("Make copy").to_owned(),icon:None,destructive:false,
+                        extra:None,first:None,alone:false,
+                    });
+                }else{self.earlier_copy_notice();}
+            }
+            EarlierCopyJob::Copying(task)=>{
+                if task.join().ok().flatten().is_some(){
+                    self.refresh();
+                    self.restore_alert.tell(tr("Earlier copy made"),tr("A separate artwork is now in the Gallery. The original was not changed."),None);
+                }else{self.earlier_copy_notice();}
+            }
+        }
     }
 
     /// A swiped artwork's (or stack's) actions: Share, Duplicate and Delete as pills across the
@@ -2658,16 +2728,19 @@ impl Gallery {
 /// The folder of what a gallery entry shows.
 /// What the alert offering back the earlier version of the artwork named `name`, kept `ago_ms`
 /// milliseconds ago, says: its title and message.
-fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
+fn earlier_ago(ago_ms:u64)->String{
     let minutes = ago_ms / 60_000;
-    let ago = match minutes {
+    match minutes {
         0 => tr("just now").to_owned(),
         1 => tr("a minute ago").to_owned(),
         2..60 => trf("{0} minutes ago", &[("0", &minutes)]),
         60..120 => tr("an hour ago").to_owned(),
         120..2880 => trf("{0} hours ago", &[("0", &(minutes / 60))]),
         _ => trf("{0} days ago", &[("0", &(minutes / 1440))]),
-    };
+    }
+}
+fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
+    let ago=earlier_ago(ago_ms);
     (
         trf("Restore the earlier version of \u{201c}{0}\u{201d}?", &[("0", &name)]),
         trf(
@@ -4125,6 +4198,71 @@ mod tests {
         assert_eq!(fit.buttons.len(), 3);
         assert!(fit.more.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn actual_desktop_earlier_copy_right_click_separate_worker_confirmation_and_source_unchanged(){
+        let root=std::env::temp_dir().join(format!("procraft-desk-earlier-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        let store=ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir=store.new_folder(None);
+        {
+            let s=procraft_core::CanvasSession::new(32,32);
+            assert!(s.prepare_offscreen(),"actual native GPU required");
+            assert!(s.set_name("Earlier sketch".into()));
+            s.save(dir.clone()).unwrap();
+        }
+        let path=std::path::Path::new(&dir);
+        let old=std::fs::read(path.join("artwork.json")).unwrap();
+        {
+            let s=procraft_core::CanvasSession::open(dir.clone()).unwrap();
+            assert!(s.prepare_offscreen());
+            assert!(s.set_name("Current sketch".into()));
+            s.save(dir.clone()).unwrap();
+        }
+        let current=std::fs::read(path.join("artwork.json")).unwrap();
+        assert_ne!(current,old);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(),old);
+        let mut shown=Shown{ctx:egui::Context::default(),look:Look::default(),gallery:Gallery::with_store(store),time:0.,size:vec2(1200.,900.)};
+        shown.frame(Vec::new());
+        let cell=shown.gallery.drawn_cells.iter().find(|(e,_)|entry_dir(e)==dir).unwrap().1;
+        let at=Gallery::thumb_box(cell).center();
+        let secondary=|pressed|Event::PointerButton{pos:at,button:PointerButton::Secondary,pressed,modifiers:egui::Modifiers::NONE};
+        shown.frame(vec![Event::PointerMoved(at),secondary(true)]);
+        shown.frame(vec![secondary(false)]);
+        assert_eq!(shown.gallery.restoring.as_deref(),Some(dir.as_str()));
+        let asking=shown.gallery.restore_alert.asking().unwrap();
+        assert_eq!(asking.action,"Restore");assert_eq!(asking.extra.as_deref(),Some("Earlier copy"));
+        // Dispatch the actual modal answer protocol (right-click above is raw native egui input).
+        // No copy exists yet, and an independent second confirmation is necessary.
+        let answer=|shown:&mut Shown,answer|{shown.gallery.restore_alert=crate::alert::Alert::default();shown.gallery.restore_answered(answer);};
+        let wait=|shown:&mut Shown|{
+            let until=Instant::now()+Duration::from_secs(90);
+            while shown.gallery.earlier_copy_job.is_some(){
+                assert!(Instant::now()<until,"actual earlier-copy native worker");
+                shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        answer(&mut shown,crate::alert::Answer::Extra);wait(&mut shown);
+        assert_eq!(shown.gallery.store.list(None).len(),1);
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().action,"Make copy");
+        answer(&mut shown,crate::alert::Answer::Cancel);
+        assert!(shown.gallery.earlier_copy_offer.is_none());
+        assert_eq!(shown.gallery.store.list(None).len(),1);
+        // Re-open the same actual right-click owner and confirm exact offer.
+        shown.frame(vec![Event::PointerMoved(at),secondary(true)]);shown.frame(vec![secondary(false)]);
+        answer(&mut shown,crate::alert::Answer::Extra);wait(&mut shown);
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+        answer(&mut shown,crate::alert::Answer::Action);wait(&mut shown);
+        let entries=shown.gallery.store.list(None);
+        assert_eq!(entries.len(),2);
+        let copy=entries.iter().find_map(|e|match e{GalleryEntry::Artwork{artwork}if artwork.dir!=dir=>Some(artwork),_=>None}).unwrap();
+        assert_eq!(std::fs::read(std::path::Path::new(&copy.dir).join("artwork.json")).unwrap(),old);
+        assert_eq!(std::fs::read(path.join("artwork.json")).unwrap(),current);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(),old);
+        drop(shown);std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

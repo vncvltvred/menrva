@@ -2038,6 +2038,129 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     drop(visible_only);std::fs::remove_dir_all(dir).unwrap();
 }
 
+
+#[test]
+#[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+fn actual_gallery_earlier_copy_preserves_original_and_typed_old_oil_history(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings},
+        oil_curing::{Environment,Formulation,OilFamily,Medium}};
+    let gpu=Gpu::headless().expect("actual native earlier-copy GPU required");
+    let [palette,_]=crate::oil_render::spectral_fixture_pair();
+    let root=folder("earlier-copy-native-actual");
+    std::fs::create_dir_all(&root).unwrap();
+    let gallery=crate::ArtworkStore::open(text(&root));
+    let dir=PathBuf::from(gallery.new_folder(None));
+    let id;
+    let prior_first;
+    let prior;
+    let actual=|session:&CanvasSession|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let(canvas,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        canvas.render(g,&mut st.doc,None);
+        let layer=st.doc.current();
+        let store=canvas.store(layer).expect("actual bound age store");
+        (canvas.read_layer(g,layer).unwrap(),
+            store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>(),
+            store.material.as_ref().unwrap().clone())
+    };
+    let env=Environment::new(20.,0.5,0.,1.).unwrap();
+    {
+        let s=new_canvas(&gpu,64,64);
+        id=procraft_engine::document::LayerId(current(&s));
+        s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+        let settings=WetSettings{drag:0,leveling:0,pickup:0,..WetSettings::default()};
+        let cure=CureSettings{
+            formulation:Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing},
+            depth:1.0,initial_oxygen:0.0,conditioning:0.5,
+        };
+        assert!(s.set_bound_wet_material_settings(settings,Some(palette),Some(cure)));
+        let point=|i:u32|PenSample{x:12.+2.5*i as f32,y:24.,
+            pressure:0.85,tilt:0.45,orientation:0.65,roll:0.,time_ms:100.+i as f64*5.};
+        s.stroke_begin(PointerKind::Stylus,vec![point(0)]);
+        s.stroke_add((1..12).map(point).collect());
+        s.stroke_end(vec![point(12)]);
+        prior_first=actual(&s);
+        assert_eq!(prior_first.2.revision(),1);
+        assert!(s.advance_bound_wet_material(env,800));
+        prior=actual(&s);
+        assert_eq!(prior.2.revision(),2);
+        assert_eq!(prior.1,prior_first.1,"actual metadata-only earlier state");
+        assert!(s.save_if_idle(text(&dir)).unwrap());
+    }
+    let old_document=std::fs::read(dir.join("artwork.json")).unwrap();
+    let old_store=std::fs::read(crate::layer_store::store_path(&dir,id)).unwrap();
+    let current;
+    {
+        let s=opened(&dir,&gpu);
+        assert_eq!(actual(&s),prior);
+        assert!(s.advance_bound_wet_material(env,800));
+        current=actual(&s);
+        assert_eq!(current.2.revision(),3);
+        assert_ne!(current.2,prior.2);
+        assert!(s.save_if_idle(text(&dir)).unwrap());
+        // The source's actual native opening/session lease refuses offers
+        // while a live editing owner is open, even though the bytes exist.
+        assert!(gallery.earlier_copy_offer(text(&dir)).is_none());
+    }
+    let current_document=std::fs::read(dir.join("artwork.json")).unwrap();
+    let current_store=std::fs::read(crate::layer_store::store_path(&dir,id)).unwrap();
+    let kept=dir.join(crate::previous::FOLDER);
+    let note=std::fs::read(kept.join("kept.txt")).unwrap();
+    assert_ne!(current_document,old_document);
+    assert_ne!(current_store,old_store);
+    assert_eq!(std::fs::read(kept.join("artwork.json")).unwrap(),old_document);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&kept,id)).unwrap(),old_store);
+    assert!(!kept.join("history").exists(),"earlier document uses its original's immutable named history");
+    let offer=gallery.earlier_copy_offer(text(&dir)).expect("exact earlier native material/history offer");
+    assert!(offer.kept_ms>0&&offer.files>4&&offer.bytes>0&&offer.identity.len()==64);
+    assert_eq!(offer,gallery.earlier_copy_offer(text(&dir)).unwrap());
+    let mut stale=offer.clone();
+    stale.identity.replace_range(0..1,if &offer.identity[0..1]=="a"{"b"}else{"a"});
+    assert!(gallery.copy_earlier_version(text(&dir),stale).is_none());
+    assert!(gallery.copy_earlier_version(text(&kept),offer.clone()).is_none(),"not a local visible artwork");
+    assert_eq!(gallery.list(None).len(),1);
+    let missing=crate::layer_store::store_path(&kept,id);
+    let hidden=missing.with_extension("fixture-missing");
+    std::fs::rename(&missing,&hidden).unwrap();
+    assert!(gallery.copy_earlier_version(text(&dir),offer.clone()).is_none());
+    std::fs::rename(&hidden,&missing).unwrap();
+    assert_eq!(gallery.list(None).len(),1);
+    {
+        let s=opened(&dir,&gpu);
+        assert!(gallery.copy_earlier_version(text(&dir),offer.clone()).is_none());
+        assert_eq!(actual(&s),current);
+    }
+    let copy=PathBuf::from(gallery.copy_earlier_version(text(&dir),offer.clone())
+        .expect("verified new earlier artwork"));
+    assert_ne!(copy,dir);
+    assert_eq!(copy.parent(),Some(root.as_path()));
+    assert_eq!(gallery.list(None).len(),2);
+    assert_eq!(std::fs::read(copy.join("artwork.json")).unwrap(),old_document);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&copy,id)).unwrap(),old_store);
+    assert!(copy.join("history").is_dir()&&!copy.join("previous").exists()&&!copy.join("timelapse").exists());
+    {
+        let got=opened(&copy,&gpu);
+        let status=got.material_custody_status();
+        assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::BoundAged);
+        assert!(!status.current_material_refused&&!status.history_refused);
+        assert_eq!(actual(&got),prior);
+        assert!(got.undo().is_some());
+        assert_eq!(actual(&got),prior_first);
+        assert!(got.redo().is_some());
+        assert_eq!(actual(&got),prior);
+    }
+    assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(),current_document);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&dir,id)).unwrap(),current_store);
+    assert_eq!(std::fs::read(kept.join("artwork.json")).unwrap(),old_document);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&kept,id)).unwrap(),old_store);
+    assert_eq!(std::fs::read(kept.join("kept.txt")).unwrap(),note);
+    assert_eq!(gallery.earlier_copy_offer(text(&dir)),Some(offer));
+    assert_eq!(gallery.recover_lost_artworks(),0);
+    assert_eq!(gpu.errors(),0);
+    std::fs::remove_dir_all(root).unwrap();
+    eprintln!("EARLIER COPY NATIVE EXECUTED: exact earlier/current bound paint and shared history; private-copy publication, stale/open/missing/foreign refusal.");
+}
+
 #[test]
 #[ignore = "requires exact local published CIE D65 and 1931 CMF CSVs plus actual native GPU"]
 fn actual_bound_age_metadata_only_native_history_exact_revision_and_store(){

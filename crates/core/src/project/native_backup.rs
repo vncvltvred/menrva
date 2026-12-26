@@ -285,6 +285,16 @@ fn optional(root:&Path,name:String,yes:&mut BTreeSet<String>,no:&mut Vec<String>
     Ok(found)
 }
 fn plan(root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
+    plan_from(root,root,cancelled)
+}
+
+// A kept version owns its own document and pixels, but its immutable
+// history files live with the original artwork. Never substitute the
+// original's current pixels or current history index for that version.
+fn version_file_root<'a>(root:&'a Path,history_root:&'a Path,name:&str)->&'a Path{
+    if name.starts_with("history/"){history_root}else{root}
+}
+fn plan_from(root:&Path,history_root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
     check_cancel(cancelled)?;
     let document_bytes=read_exact_file(&required(root,"artwork.json")?,8<<20)?;
     let raw:serde_json::Value=serde_json::from_slice(&document_bytes).map_err(|e|invalid(e.to_string()))?;
@@ -343,8 +353,8 @@ fn plan(root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
     // A typed current material store is never relabeled or dropped here.
     let history=match &file.undo_history{
         Some(saved)=>{
-            let history=history_file::strict_backup_history(root,saved,doc,&hashes,&stores).map_err(invalid)?;
-            for n in &history.names{required(root,n)?;names.insert(n.clone());}
+            let history=history_file::strict_backup_history(history_root,saved,doc,&hashes,&stores).map_err(invalid)?;
+            for n in &history.names{required(history_root,n)?;names.insert(n.clone());}
             Some(history)
         }
         None=>None,
@@ -353,7 +363,7 @@ fn plan(root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
     if names.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
     let mut total=0u64;
     for name in &names{
-        let len=fs::metadata(required(root,name)?)?.len();
+        let len=fs::metadata(required(version_file_root(root,history_root,name),name)?)?.len();
         if len>MAX_ENTRY{return Err(NativeBackupError::Limit);}
         total=total.checked_add(len).ok_or(NativeBackupError::Limit)?;
         if total>MAX_TOTAL{return Err(NativeBackupError::Limit);}
@@ -361,6 +371,9 @@ fn plan(root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
     Ok(Plan{names,missing,hashes,stores,size,history})
 }
 fn verify_files(root:&Path,plan:&Plan,m:&Manifest,cancelled:&dyn Fn()->bool)->Result<()>{
+    verify_files_from(root,root,plan,m,cancelled)
+}
+fn verify_files_from(root:&Path,history_root:&Path,plan:&Plan,m:&Manifest,cancelled:&dyn Fn()->bool)->Result<()>{
     if plan.names.len()!=m.files.len()||plan.names.iter().zip(&m.files).any(|(n,e)|n!=&e.name){
         return Err(NativeBackupError::Changed);
     }
@@ -369,7 +382,7 @@ fn verify_files(root:&Path,plan:&Plan,m:&Manifest,cancelled:&dyn Fn()->bool)->Re
     }
     for entry in &m.files{
         check_cancel(cancelled)?;
-        let data=read_exact_file(&required(root,&entry.name)?,MAX_ENTRY)?;
+        let data=read_exact_file(&required(version_file_root(root,history_root,&entry.name),&entry.name)?,MAX_ENTRY)?;
         if data.len()as u64!=entry.size||digest(&data)!=entry.sha256{return Err(NativeBackupError::Changed);}
     }
     Ok(())
@@ -539,6 +552,125 @@ fn verify_native_restore(root:&Path,plan:&Plan)->Result<()>{
             }
         }
     }
+    Ok(())
+}
+
+/// Source-bound receipt for making a separate copy of the actual kept
+/// artwork. The fingerprint covers the note and admitted complete file set,
+/// including the older document's own history index and private stores.
+#[derive(Clone,Debug,PartialEq,Eq,uniffi::Record)]
+pub struct EarlierCopyOffer{
+    pub kept_ms:u64,
+    pub identity:String,
+    pub files:u32,
+    pub bytes:u64,
+}
+
+pub(crate) struct EarlierCopy{
+    pub(crate) offer:EarlierCopyOffer,
+    manifest:Manifest,
+}
+
+fn earlier_note(dir:&Path)->Result<(PathBuf,Vec<u8>,u64)>{
+    // A legacy interrupted in-place swap is ambiguous. Its evidence
+    // remains exactly where it is; do not clean it up or interpret it.
+    for name in ["previous.making","previous.replaced","previous.restoring"]{
+        match fs::symlink_metadata(dir.join(name)){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+            Ok(_)=>return Err(invalid("an interrupted earlier-version operation is present")),
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let previous=dir.join(crate::previous::FOLDER);
+    if !fs::symlink_metadata(&previous)?.file_type().is_dir(){
+        return Err(invalid("earlier version is not a regular directory"));
+    }
+    let note=read_exact_file(&previous.join("kept.txt"),4096)?;
+    let when=std::str::from_utf8(&note).ok().and_then(|s|s.lines().next())
+        .and_then(|s|s.trim().parse::<u64>().ok()).filter(|n|*n>0&&*n<=253_402_300_799_999)
+        .ok_or_else(||invalid("earlier-version date is not recorded"))?;
+    Ok((previous,note,when))
+}
+
+/// Called under the original's closed-owner lease. With a fresh staging
+/// path, creates only a copy of the exact files offered; never modifies
+/// the previous version, current document or their shared history.
+pub(crate) fn capture_earlier_copy(dir:&Path,stage:Option<&Path>,expected:Option<&EarlierCopyOffer>)
+    ->Result<EarlierCopy>{
+    let(previous,note,kept_ms)=earlier_note(dir)?;
+    let source=plan_from(&previous,dir,&||false)?;
+    // Names already sorted and bounded by the original strict backup owner.
+    let mut entries=Vec::with_capacity(source.names.len());
+    for name in &source.names{
+        let root=version_file_root(&previous,dir,name);
+        let bytes=read_exact_file(&required(root,name)?,MAX_ENTRY)?;
+        entries.push(Entry{name:name.clone(),size:bytes.len()as u64,sha256:digest(&bytes)});
+    }
+    let manifest=Manifest{
+        format:FORMAT_TAG.to_owned(),version:BACKUP_VERSION,
+        time_lapse_included:false,previous_versions_included:false,files:entries,
+    };
+    let canonical=serde_json::to_vec(&manifest).map_err(|e|invalid(e.to_string()))?;
+    let mut digestor=Sha256::new();
+    digestor.update(b"procraft earlier copy/1\0");
+    // This is a local Gallery offer, not a portable file ID. Identical
+    // document/file bytes in two separate artworks do not authorize a
+    // copy from an artwork other than the one explicitly selected.
+    let source_name=dir.to_str().ok_or_else(||invalid("invalid local artwork path"))?;
+    digestor.update((source_name.len()as u64).to_le_bytes());
+    digestor.update(source_name.as_bytes());
+    digestor.update((note.len()as u64).to_le_bytes());
+    digestor.update(&note);digestor.update(&canonical);
+    let identity=digestor.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().concat();
+    let offer=EarlierCopyOffer{
+        kept_ms,identity,files:u32::try_from(manifest.files.len()).map_err(|_|NativeBackupError::Limit)?,
+        bytes:manifest.files.iter().try_fold(0u64,|total,e|total.checked_add(e.size))
+            .filter(|total|*total<=MAX_TOTAL).ok_or(NativeBackupError::Limit)?,
+    };
+    if expected.is_some_and(|want|want!=&offer){return Err(NativeBackupError::Changed);}
+    if let Some(stage)=stage{
+        // A fresh sibling of the Gallery (not deep inside it): a process
+        // ending before renderer verification cannot publish an artwork.
+        if fs::read_dir(stage)?.next().is_some(){return Err(invalid("earlier copy stage is not empty"));}
+        for entry in manifest.files.iter().filter(|e|e.name!="artwork.json")
+            .chain(manifest.files.iter().filter(|e|e.name=="artwork.json")){
+            let root=version_file_root(&previous,dir,&entry.name);
+            let bytes=read_exact_file(&required(root,&entry.name)?,MAX_ENTRY)?;
+            if bytes.len()as u64!=entry.size||digest(&bytes)!=entry.sha256{return Err(NativeBackupError::Changed);}
+            create_verified_file(stage,&entry.name,&bytes)?;
+        }
+    }
+    let again=plan_from(&previous,dir,&||false)?;
+    if again.names!=source.names||again.missing!=source.missing{return Err(NativeBackupError::Changed);}
+    let(_,again_note,again_ms)=earlier_note(dir)?;
+    if again_note!=note||again_ms!=kept_ms{return Err(NativeBackupError::Changed);}
+    verify_files_from(&previous,dir,&again,&manifest,&||false)?;
+    Ok(EarlierCopy{offer,manifest})
+}
+
+/// Run after releasing the original's closed-owner lease: native opening
+/// of the isolated staging project must not recursively take that lease.
+pub(crate) fn verify_earlier_copy(stage:&Path,capture:&EarlierCopy)->Result<()>{
+    let actual=plan(stage,&||false)?;
+    verify_files(stage,&actual,&capture.manifest,&||false)?;
+    verify_native_restore(stage,&actual)?;
+    verify_files(stage,&actual,&capture.manifest,&||false)?;
+    let mut after=BTreeSet::new();
+    for e in fs::read_dir(stage)?{
+        let e=e?;let name=e.file_name().into_string().map_err(|_|invalid("unexpected earlier-copy file"))?;
+        if e.file_type()?.is_dir()&&matches!(name.as_str(),"layers"|"history"|"about"){
+            for part in fs::read_dir(e.path())?{
+                let part=part?;
+                if !part.file_type()?.is_file(){return Err(invalid("unexpected earlier-copy subdirectory"));}
+                let leaf=part.file_name().into_string().map_err(|_|invalid("unexpected earlier-copy file"))?;
+                after.insert(format!("{name}/{leaf}"));
+                if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
+            }
+        }else if e.file_type()?.is_file(){after.insert(name);}
+        else{return Err(invalid("unexpected earlier-copy owner"));}
+        if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
+    }
+    if after.iter().ne(actual.names.iter()){return Err(invalid("native earlier copy changed its exact saved file set"));}
     Ok(())
 }
 

@@ -1331,6 +1331,85 @@ impl ArtworkStore {
     }
 }
 
+impl ArtworkStore{
+    // Exact local Gallery entry (including a real direct stack), with
+    // no symlink parent or changed, hidden or foreign folder.
+    fn earlier_source(&self,dir:&Path)->bool{
+        let Some(parent)=dir.parent()else{return false};
+        let real_dir=|p:&Path|fs::symlink_metadata(p).is_ok_and(|m|m.file_type().is_dir());
+        let regular_file=|p:&Path|fs::symlink_metadata(p).is_ok_and(|m|m.file_type().is_file());
+        // Only a direct normal child or a normal child of a direct real
+        // stack. A lexical ".." can otherwise pass Path::parent checks.
+        let local=dir.strip_prefix(&self.root).ok().is_some_and(|relative|{
+            use std::path::Component::Normal;
+            let mut parts=relative.components();
+            match(parts.next(),parts.next(),parts.next()){
+                (Some(Normal(_)),None,None)=>parent==self.root.as_path(),
+                (Some(Normal(_)),Some(Normal(_)),None)=>
+                    parent.parent()==Some(self.root.as_path())
+                    &&real_dir(parent)&&regular_file(&parent.join(STACK_FILE)),
+                _=>false,
+            }
+        });
+        local&&real_dir(dir)&&regular_file(&dir.join(ARTWORK_FILE))
+            &&!is_deleted(dir)&&!being_made(dir)&&!crate::project::being_saved(dir)
+            &&!crate::previous::is_version_folder(&name_of(dir))&&read_artwork(dir).is_some()
+    }
+
+    fn with_closed_earlier_source<T>(&self,dir:&Path,
+        read:impl FnOnce()->Result<T,crate::NativeBackupError>)->Result<T,crate::NativeBackupError>{
+        use crate::NativeBackupError as Error;
+        // Source opening lease first, then the established Gallery
+        // order/folder lock, same ordering as the existing put_over owner.
+        crate::folders::unless_in_use(dir,||{
+            let _keeping=keeping();
+            if !self.earlier_source(dir){return Err(Error::Invalid("earlier version requires a closed local Gallery artwork".into()));}
+            read()
+        }).ok_or_else(||Error::Invalid("close the artwork before copying its earlier version".into()))?
+    }
+
+    fn copy_earlier_version_inner(&self,dir:&Path,offer:&crate::EarlierCopyOffer)
+        ->Result<String,crate::NativeBackupError>{
+        use crate::NativeBackupError as Error;
+        if offer.identity.len()!=64||!offer.identity.bytes().all(|b|b.is_ascii_hexdigit()){
+            return Err(Error::Changed);
+        }
+        let parent=self.root.parent().ok_or_else(||Error::Invalid("missing local Gallery parent".into()))?;
+        // Outside the scan/recovery/sweep boundary, yet on the same
+        // storage in the normal app. Only our freshly created stage can
+        // be removed on error; a cut-short run leaves an unpublished copy.
+        let stage=parent.join(format!(".procraft-earlier-{}",fresh_name()));
+        fs::create_dir(&stage)?;
+        struct Stage(PathBuf);
+        impl Drop for Stage{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let stage=Stage(stage);
+        let capture=self.with_closed_earlier_source(dir,||
+            crate::project::native_backup::capture_earlier_copy(dir,Some(&stage.0),Some(offer)))?;
+        crate::project::native_backup::verify_earlier_copy(&stage.0,&capture)?;
+        let dest={
+            let _keeping=keeping();
+            let dest_parent=dir.parent().ok_or_else(||Error::Invalid("missing original Gallery parent".into()))?;
+            if !self.earlier_source(dir){return Err(Error::Changed);}
+            let dest=dest_parent.join(fresh_name());
+            match fs::symlink_metadata(&dest){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+                Ok(_)=>return Err(Error::Exists),
+                Err(e)=>return Err(e.into()),
+            }
+            // Whole, verified directory published in one move; never writes
+            // the old document, history or archive. If storage differs,
+            // rename fails and only the new stage is discarded.
+            fs::rename(&stage.0,&dest)?;
+            let order:Vec<String>=self.order(dest_parent).into_iter()
+                .filter(|n|*n!=name_of(&dest)).collect();
+            let place=order.iter().position(|n|*n==name_of(dir)).map_or(0,|i|i+1);
+            write_order(dest_parent,&moved(&order,&name_of(&dest),place as i64));
+            dest
+        };
+        Ok(dest.to_string_lossy().into_owned())
+    }
+}
+
 /// Separate native saved-project backup admission, not a compatible image
 /// or layered-package import. A fresh Gallery import journal is acquired
 /// before extraction, and an unknown/stale requested stack is refused.
@@ -1489,6 +1568,25 @@ impl ArtworkStore {
     /// or was cancelled): nobody is told if it can't be, but the log says so.
     pub fn discard(&self, dir: String) {
         self.delete(dir);
+    }
+
+    /// Checks the bounded native earlier version, without changing it or
+    /// the current artwork. The offer is exact to its copied file bytes.
+    pub fn earlier_copy_offer(&self,dir:String)->Option<crate::EarlierCopyOffer>{
+        let dir=PathBuf::from(dir);
+        self.with_closed_earlier_source(&dir,||{
+            crate::project::native_backup::capture_earlier_copy(&dir,None,None)
+                .map(|c|c.offer)
+        }).ok()
+    }
+
+    /// Make a separately editable Gallery artwork from the earlier version
+    /// offered to the user. No in-place version swap, no deletion or
+    /// alteration of the original or its earlier folder.
+    pub fn copy_earlier_version(&self,dir:String,offer:crate::EarlierCopyOffer)->Option<String>{
+        self.copy_earlier_version_inner(Path::new(&dir),&offer).inspect_err(|e|{
+            log::warn!("copying an earlier version: {e}");
+        }).ok()
     }
 
     /// When the version of the artwork in `dir` its folder held before was kept (milliseconds
@@ -2106,6 +2204,27 @@ mod tests {
         let list=store.list(None);
         assert!(matches!(list.as_slice(),[GalleryEntry::Artwork{artwork}] if artwork.name=="Big gallery header"&&(artwork.width,artwork.height,artwork.turns)==(800,600,2)));
         drop(store);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn earlier_copy_source_is_only_normal_local_artwork_or_direct_stack_child(){
+        let outside=std::env::temp_dir().join(format!("procraft-earlier-path-{}",fresh_name()));
+        let root=outside.join("gallery");
+        fs::create_dir_all(&root).unwrap();
+        let header=r#"{"name":"Known","document":{"width":32,"height":32}}"#;
+        fs::write(outside.join(ARTWORK_FILE),header).unwrap();
+        fs::write(outside.join(STACK_FILE),r#"{"name":"Not local"}"#).unwrap();
+        for p in [outside.join("foreign"),root.join("own"),root.join("stack").join("inside")]{
+            fs::create_dir_all(&p).unwrap();fs::write(p.join(ARTWORK_FILE),header).unwrap();
+        }
+        fs::write(root.join("stack").join(STACK_FILE),r#"{"name":"Local"}"#).unwrap();
+        let store=ArtworkStore::open(root.to_string_lossy().into_owned());
+        assert!(store.earlier_source(&root.join("own")));
+        assert!(store.earlier_source(&root.join("stack/inside")));
+        assert!(!store.earlier_source(&root.join("..")));
+        assert!(!store.earlier_source(&root.join("../foreign")));
+        assert!(!store.earlier_source(&outside.join("foreign")));
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

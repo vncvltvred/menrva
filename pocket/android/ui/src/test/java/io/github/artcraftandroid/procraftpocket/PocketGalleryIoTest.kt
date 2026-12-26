@@ -44,6 +44,25 @@ class PocketGalleryIoTest {
     }
 
     @Test
+    fun earlierCopyFromOneSwipedArtworkHasItsOwnConfirmationAndNoSwap() {
+        val base = "src/main/java/io/github/artcraftandroid/procraftpocket"
+        val gallery = java.io.File("$base/PocketGalleryScreen.kt").readText()
+        assertTrue(gallery.contains("onEarlier = if (item.isStack || selecting || vm.earlierCopyBusy) null"))
+        assertTrue(gallery.contains("vm.askEarlierCopy(item)"))
+        assertTrue(gallery.contains("listOfNotNull(onEarlier?.let { tr(\"Earlier copy\") to it })"))
+        val vm = java.io.File("$base/PocketViewModel.kt").readText()
+        val owner = vm.substringAfter("private fun canCopyEarlier(").substringBefore("fun duplicateArtworks(")
+        assertTrue(owner.contains("store.earlierCopyOffer(item.dir)"))
+        assertTrue(owner.contains("onAct = { copyEarlierVersion(item, offer) }"))
+        assertTrue(owner.contains("store.copyEarlierVersion(item.dir, offer)"))
+        assertFalse(owner.contains("restorePreviousVersion("))
+        // Four compact buttons fit in the old three-button extent.
+        val last = GalleryPress.MenuTop.value - 15f + 3 * 33f + 31f
+        val old = GalleryPress.MenuTop.value + 2 * GalleryPress.MenuPitch.value + GalleryPress.MenuButton.value
+        assertTrue(last <= old)
+    }
+
+    @Test
     fun theDeleteAlertIsTheMeasuredOne() {
         // two stacked capsules 288 × 49 at x 51, y 434 and 494, as for a palette
         val m = MenuSize

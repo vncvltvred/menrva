@@ -2242,6 +2242,48 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var earlierCopyBusy by mutableStateOf(false)
+        private set
+
+    private fun canCopyEarlier(item: GalleryItem): Boolean = !item.isStack &&
+        screen == PocketScreen.Gallery && session == null && !busy && !earlierCopyBusy &&
+        items.any { it.dir == item.dir && !it.isStack }
+
+    fun askEarlierCopy(item: GalleryItem) {
+        if (!canCopyEarlier(item)) return
+        earlierCopyBusy = true
+        viewModelScope.launch {
+            val offer = try {
+                withContext(Dispatchers.IO) { runCatching { store.earlierCopyOffer(item.dir) }.getOrNull() }
+            } finally { earlierCopyBusy = false }
+            if (!canCopyEarlier(item)) return@launch
+            if (offer == null) {
+                tell(tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed."))
+                return@launch
+            }
+            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
+            alert = AlertShown(
+                tr("Restore the earlier version of “{0}”?", item.name),
+                tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
+                tr("Create copy"), danger = false,
+                onAct = { copyEarlierVersion(item, offer) },
+            )
+        }
+    }
+
+    private fun copyEarlierVersion(item: GalleryItem, offer: io.github.artcraftandroid.procraft.core.EarlierCopyOffer) {
+        if (!canCopyEarlier(item)) return
+        earlierCopyBusy = true
+        viewModelScope.launch {
+            val copied = try {
+                withContext(Dispatchers.IO) { runCatching { store.copyEarlierVersion(item.dir, offer) }.getOrNull() }
+            } finally { earlierCopyBusy = false }
+            refresh()
+            tell(if (copied == null) tr("The earlier version could not be safely copied. The artwork was not changed.")
+                else tr("Earlier version copied as a separate artwork."))
+        }
+    }
+
     fun duplicateArtworks(dirs: Collection<String>) = gallery { dirs.forEach { store.duplicate(it) } }
 
     fun stackArtworks(dirs: Collection<String>) = gallery { if (dirs.size > 1) store.stackPicked(dirs.toList()) }
@@ -2289,7 +2331,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun start(then: () -> Unit = {}, failed: () -> Unit = {}, make: () -> Pair<CanvasSession, String>) {
-        if (busy || session != null) return
+        if (busy || session != null || earlierCopyBusy) return
         busy = true
         newCanvasOpen = false
         viewModelScope.launch {

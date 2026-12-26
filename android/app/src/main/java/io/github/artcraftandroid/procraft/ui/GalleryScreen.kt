@@ -144,6 +144,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     var recovery by remember { mutableStateOf<Float?>(null) }
     var recovered by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Artwork?>(null) }
+    var earlierCopy by remember { mutableStateOf<Pair<Artwork, io.github.artcraftandroid.procraft.core.EarlierCopyOffer>?>(null) }
     // the artwork (by folder) whose actions a swipe left is showing
     var swiped by remember { mutableStateOf<String?>(null) }
     // a drag in the gallery: the artwork dragged, and the cell it would be stacked onto (by folder);
@@ -568,6 +569,19 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                     Text(tr("{0} × {1}px", a.width, a.height), color = Pc.GallerySize, fontSize = 10.sp)
                                 }
                                 if (open > 0f) {
+                                    // A separate single-artwork recovery affordance, above the unchanged
+                                    // three measured swipe pills. Stacks and multi-selection do not get it.
+                                    if (swiped == a.dir.name && !selecting) {
+                                        Box(Modifier.align(Alignment.TopCenter).padding(top = 3.dp)
+                                            .fillMaxWidth(0.8f).height(33.dp).clip(RoundedCornerShape(8.dp))
+                                            .background(SwipePillFill).clickable(enabled = !vm.earlierCopyBusy) {
+                                                swiped = null
+                                                vm.checkEarlierCopy(a) { offer -> earlierCopy = a to offer }
+                                            }, contentAlignment = Alignment.Center) {
+                                            Text(tr("Earlier copy"), color = SwipePillInk, maxLines = 1,
+                                                autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp, stepSize = 0.5.sp))
+                                        }
+                                    }
                                     SwipeActions(
                                         open,
                                         // centred on the thumbnail's frame
@@ -808,6 +822,21 @@ fun GalleryScreen(vm: CanvasViewModel) {
         RecoveryProgress(recovery, recovered)
     }
 
+    Alert(
+        earlierCopy,
+        title = { (a, _) -> tr("Restore the earlier version of “{0}”?", a.name) },
+        message = { (_, offer) ->
+            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
+            tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date)
+        },
+        action = tr("Create copy"),
+        destructive = false,
+        onCancel = { earlierCopy = null },
+        onAction = { (a, offer) ->
+            earlierCopy = null
+            vm.copyEarlierVersion(a, offer)
+        },
+    )
     // deleting what Select picked (a stack with its artworks), or one swiped to
     Alert(
         deletingSelected,

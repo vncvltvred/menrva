@@ -251,6 +251,9 @@ fun PocketGallery(vm: PocketViewModel) {
                             },
                         ),
                         shareAt = shareAt,
+                        onEarlier = if (item.isStack || selecting || vm.earlierCopyBusy) null else {
+                            { swiped = null; vm.askEarlierCopy(item) }
+                        },
                     )
                 }
             }
@@ -602,6 +605,7 @@ private fun GalleryCell(
     onSwipe: (Boolean) -> Unit,
     swipeActions: List<() -> Unit>,
     shareAt: AnchorBox,
+    onEarlier: (() -> Unit)? = null,
 ) {
     val c = LocalPocketColors.current
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -719,7 +723,7 @@ private fun GalleryCell(
                 }
             }
         }
-        if (look.menu) SwipeMenu(swipeActions, shareAt)
+        if (look.menu) SwipeMenu(swipeActions, shareAt, onEarlier)
         Column(Modifier.fillMaxWidth().offset(y = grid.nameTop - 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(item.name, color = labels, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(if (item.isStack) stackCount(item.artworks.size) else "${item.width} × ${item.height}px", color = if (look.ghost || look.menu) labels else c.gallerySize, fontSize = 10.5.sp, maxLines = 1)
@@ -729,7 +733,7 @@ private fun GalleryCell(
 
 /** A swiped cell's menu in its thumbnail's place: Share and Duplicate on light-blue glass (dark glass on the dark interface), Delete red. */
 @Composable
-private fun BoxScope.SwipeMenu(actions: List<() -> Unit>, shareAt: AnchorBox) {
+private fun BoxScope.SwipeMenu(actions: List<() -> Unit>, shareAt: AnchorBox, onEarlier: (() -> Unit)? = null) {
     val c = LocalPocketColors.current
     val p = GalleryPress
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -738,17 +742,29 @@ private fun BoxScope.SwipeMenu(actions: List<() -> Unit>, shareAt: AnchorBox) {
     } else {
         p.MenuDark
     }
-    for ((i, label) in listOf(tr("Share"), tr("Duplicate"), tr("Delete")).withIndex()) {
-        val red = i == 2
+    val buttons = listOf(tr("Share") to actions.getOrNull(0), tr("Duplicate") to actions.getOrNull(1)) +
+        listOfNotNull(onEarlier?.let { tr("Earlier copy") to it }) +
+        listOf(tr("Delete") to actions.getOrNull(2))
+    // Four actual controls fit within the former three-control vertical
+    // footprint; the existing measured stack menu stays exactly unchanged.
+    val compact = onEarlier != null
+    val top = if (compact) p.MenuTop - 15.dp else p.MenuTop
+    val pitch = if (compact) 33.dp else p.MenuPitch
+    val height = if (compact) 31.dp else p.MenuButton
+    for ((i, button) in buttons.withIndex()) {
+        val (label, action) = button
+        val red = i == buttons.lastIndex
         Box(
-            Modifier.align(Alignment.TopCenter).offset(y = p.MenuTop + p.MenuPitch * i).size(p.MenuWidth, p.MenuButton)
+            Modifier.align(Alignment.TopCenter).offset(y = top + pitch * i).size(p.MenuWidth, height)
                 .then(if (i == 0) Modifier.anchored(shareAt, density) else Modifier)
                 .clip(SmoothCornerShape(p.MenuCorner))
                 .background(if (red) androidx.compose.ui.graphics.Color(0xFFFD5F4D) else fills[i % 2])
-                .clickable { actions.getOrNull(i)?.invoke() },
+                .clickable { action?.invoke() },
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, color = if (red) androidx.compose.ui.graphics.Color.White else if (c.light) androidx.compose.ui.graphics.Color(0xFF353535) else p.MenuDarkLabel, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(label, color = if (red) androidx.compose.ui.graphics.Color.White else if (c.light) androidx.compose.ui.graphics.Color(0xFF353535) else p.MenuDarkLabel,
+                fontWeight = FontWeight.SemiBold, maxLines = 1,
+                autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp, stepSize = 0.5.sp))
         }
     }
 }

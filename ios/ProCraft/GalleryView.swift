@@ -139,6 +139,7 @@ struct GalleryView: View {
     @State private var pdfFor: GalleryShare?
     @State private var renaming: Renaming?
     @State private var deleting: GalleryArtwork?
+    @State private var earlierCopy: (artwork: GalleryArtwork, offer: EarlierCopyOffer)?
     /// What Select's Delete is asking about, and a stack swiped to.
     @State private var deletingSelected: GalleryPick?
     @State private var deletingStack: GalleryPick?
@@ -305,6 +306,24 @@ struct GalleryView: View {
                 .padding(.top, 39 + cell.thumb / 2 - swipePillHeight / 2)
                 .offset(x: pillShift(a.dir, cell: cell, columns: columns))
                 .transition(.scale(scale: 0.2, anchor: .trailing).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .top) {
+            if open && !selecting {
+                Button {
+                    swiped = nil
+                    model.checkEarlierCopy(a) { offer in earlierCopy = (a, offer) }
+                } label: {
+                    Text(verbatim: tr("Earlier copy"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(swipePillInk)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: min(cell.pitch * 0.8, 148), minHeight: 32)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(swipePillFill))
+                }
+                .buttonStyle(.plain).disabled(model.earlierCopyBusy)
+                .padding(.top, 3)
             }
         }
         .zIndex(open ? 1 : 0)
@@ -584,6 +603,21 @@ struct GalleryView: View {
 
     /// Everything that asks something over the gallery.
     @ViewBuilder private var alerts: some View {
+        AlertView(
+            content: earlierCopy.map { p in
+                let date = Date(timeIntervalSince1970: Double(p.offer.keptMs) / 1000).formatted(date: .abbreviated, time: .shortened)
+                return AlertContent(
+                    title: tr("Restore the earlier version of “{0}”?", p.artwork.name),
+                    message: tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
+                    action: tr("Create copy"), destructive: false
+                )
+            },
+            onCancel: { earlierCopy = nil },
+            onAction: {
+                if let p = earlierCopy { model.copyEarlierVersion(p.artwork, offer: p.offer) }
+                earlierCopy = nil
+            }
+        )
         AlertView(
             content: deleting.map {
                 AlertContent(title: tr("Delete “{0}”?", $0.name), message: tr("This can't be undone."), action: tr("Delete"), icon: PcIcons.trash)

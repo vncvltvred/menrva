@@ -2948,6 +2948,44 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var earlierCopyBusy by mutableStateOf(false)
+        private set
+
+    private fun canCopyEarlier(a: Artwork): Boolean = !earlierCopyBusy &&
+        screen == Screen.GALLERY && session == null && !opening && closingSaves.get() == 0 &&
+        artworks.any { it.dir == a.dir }
+
+    /** Read only the real retained version's exact receipt; never open or
+     * copy an artwork before a separate explicit confirmation. */
+    fun checkEarlierCopy(a: Artwork, ready: (io.github.artcraftandroid.procraft.core.EarlierCopyOffer) -> Unit) {
+        if (!canCopyEarlier(a)) return
+        earlierCopyBusy = true
+        viewModelScope.launch {
+            val offer = try {
+                withContext(Dispatchers.IO) { runCatching { store.earlierCopyOffer(a) }.getOrNull() }
+            } finally { earlierCopyBusy = false }
+            if (!canCopyEarlier(a)) return@launch
+            if (offer == null) message = tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed.")
+            else ready(offer)
+        }
+    }
+
+    /** The core rechecks the exact offered identity and publishes a new
+     * verified artwork, never restoring in place over the original. */
+    fun copyEarlierVersion(a: Artwork, offer: io.github.artcraftandroid.procraft.core.EarlierCopyOffer) {
+        if (!canCopyEarlier(a)) return
+        earlierCopyBusy = true
+        viewModelScope.launch {
+            val copied = try {
+                withContext(Dispatchers.IO) { runCatching { store.copyEarlierVersion(a, offer) }.getOrNull() }
+            } finally { earlierCopyBusy = false }
+            message = if (copied == null) tr("The earlier version could not be safely copied. The artwork was not changed.")
+                else tr("Earlier version copied as a separate artwork.")
+            galleryVersion++
+            refreshGallery()
+        }
+    }
+
     /** Each of [entries] duplicated right after itself (a stack with a copy of each of its artworks), one after another. */
     fun duplicateEntries(entries: List<io.github.artcraftandroid.procraft.gallery.GalleryEntry>) {
         viewModelScope.launch {
@@ -4211,7 +4249,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun openArtwork(a: Artwork, anyway: Boolean = false, then: (() -> Unit)? = null) {
         // one artwork open at a time: a second session on it would leave the screen on the first
-        if (opening || session != null) return
+        if (opening || session != null || earlierCopyBusy) return
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {

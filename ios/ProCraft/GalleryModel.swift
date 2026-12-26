@@ -108,6 +108,7 @@ final class GalleryModel {
     private(set) var endedOpening: (artwork: GalleryArtwork, animated: AnimatedFormat?)?
     /// An artwork is being read to open, off the main thread.
     private(set) var loadingArtwork = false
+    private(set) var earlierCopyBusy = false
 
     /// Where each thumbnail is on the screen, for what rises from it.
     @ObservationIgnored var thumbAt: [String: CGRect] = [:]
@@ -306,6 +307,43 @@ final class GalleryModel {
         changing { _ = Gallery.store.duplicate(dir: a.dir) }
     }
 
+    private func canCopyEarlier(_ a: GalleryArtwork) -> Bool {
+        !earlierCopyBusy && !loadingArtwork && !OpenCanvas.shared.opening &&
+            OpenCanvas.shared.model == nil && Gallery.closingSaves == 0 &&
+            artworks.contains { $0.dir == a.dir }
+    }
+
+    func checkEarlierCopy(_ a: GalleryArtwork, ready: @escaping (EarlierCopyOffer) -> Void) {
+        guard canCopyEarlier(a) else { return }
+        earlierCopyBusy = true
+        work.async { [weak self] in
+            let offer = onBigStack { Gallery.store.earlierCopyOffer(dir: a.dir) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.earlierCopyBusy = false
+                guard self.canCopyEarlier(a) else { return }
+                if let offer { ready(offer) }
+                else { self.message = tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed.") }
+            }
+        }
+    }
+
+    func copyEarlierVersion(_ a: GalleryArtwork, offer: EarlierCopyOffer) {
+        guard canCopyEarlier(a) else { return }
+        earlierCopyBusy = true
+        work.async { [weak self] in
+            let copied = onBigStack { Gallery.store.copyEarlierVersion(dir: a.dir, offer: offer) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.earlierCopyBusy = false
+                self.artworkSaved()
+                self.message = copied == nil
+                    ? tr("The earlier version could not be safely copied. The artwork was not changed.")
+                    : tr("Earlier version copied as a separate artwork.")
+            }
+        }
+    }
+
     func rename(_ a: GalleryArtwork, _ name: String) {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         changing { Gallery.store.rename(dir: a.dir, name: name) }
@@ -317,7 +355,7 @@ final class GalleryModel {
     /// time it is picked.
     func open(_ a: GalleryArtwork, animated: AnimatedFormat? = nil, anyway: Bool = false) {
         // one at a time: a second session on it would leave the screen on the first
-        guard !loadingArtwork, !OpenCanvas.shared.opening else { return }
+        guard !loadingArtwork, !OpenCanvas.shared.opening, !earlierCopyBusy else { return }
         loadingArtwork = true
         // off the main thread: a large artwork takes a while to read, and the gallery says so
         opener.async { [weak self] in
