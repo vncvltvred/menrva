@@ -3,7 +3,7 @@ grid (824 of 1024, centred, as the system's own icons sit) at every size the Fin
 look up, each kept as a PNG inside. Needs Python 3 alone (no Pillow, no Mac), so it runs on any
 build machine:
 
-    python3 packaging/macos/icns.py assets/app-icon/menrva-1024.png menrva.icns
+    python3 packaging/macos/icns.py assets/app-icon/menrva-1024.png menrva.icns assets/app-icon/hicolor/48x48/apps/menrva.png
 
 Run by package.sh. Shrinking is by area (each pixel the average of what it covers, alpha
 premultiplied), halving first while the picture is at least twice the tile.
@@ -205,24 +205,28 @@ def png(pic):
     return PNG_SIGNATURE + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')
 
 
-def icns(source):
+def icns(source, compact=None):
     """The .icns file's bytes: each type's PNG, those of one size drawn once."""
     drawn, entries, halves = {}, b'', [source]
+    compact_halves = [compact] if compact is not None else None
     for kind, edge in TYPES:
         if edge not in drawn:
-            drawn[edge] = png(on_grid(halves, edge))
+            drawn[edge] = png(on_grid(compact_halves if compact_halves is not None and edge <= 32 else halves, edge))
         body = drawn[edge]
         entries += kind + struct.pack('>I', 8 + len(body)) + body
     return b'icns' + struct.pack('>I', 8 + len(entries)) + entries
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit('usage: icns.py <icon.png (square)> <out.icns>')
+    if len(sys.argv) not in (3, 4):
+        sys.exit('usage: icns.py <icon.png (square)> <out.icns> [compact-icon.png]')
     source = read_png(sys.argv[1])
     if source.w != source.h:
         sys.exit(f'{sys.argv[1]} is not square')
-    data = icns(source)
+    compact = read_png(sys.argv[3]) if len(sys.argv) == 4 else None
+    if compact is not None and (compact.w != compact.h or compact.w < round(32 * GRID)):
+        sys.exit("compact icon must be square and at least the 32px grid size")
+    data = icns(source, compact)
     with open(sys.argv[2], 'wb') as f:
         f.write(data)
     print(f'wrote {sys.argv[2]} ({len(data)} bytes, {len(TYPES)} icons)')

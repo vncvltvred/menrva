@@ -69,7 +69,7 @@ ln -s menrva "$APP/Contents/MacOS/procraft"
 sed -e "s|@VERSION@|$SHORT|g" -e "s|@BUILD@|$BUILD|g" "$HERE/Info.plist" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-python3 "$HERE/icns.py" "$ROOT/assets/app-icon/menrva-1024.png" "$APP/Contents/Resources/menrva.icns"
+python3 "$HERE/icns.py" "$ROOT/assets/app-icon/menrva-1024.png" "$APP/Contents/Resources/menrva.icns" "$ROOT/assets/app-icon/hicolor/48x48/apps/menrva.png"
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   cp "$ROOT/$f" "$APP/Contents/Resources/$f"
 done

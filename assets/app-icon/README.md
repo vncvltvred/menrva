@@ -1,45 +1,35 @@
-# Menrva app icon
+# Menrva app icon — Sentinel Nib
 
-<img src="menrva-512.png" alt="Menrva app icon: a paintbrush in a warm-to-cool blend on black" width="128">
+<img src="menrva-512.png" alt="Menrva Sentinel Nib: a gold, burgundy and teal M forms an owl's brows, over a fountain-pen nib" width="128">
 
-A paintbrush, writing down to the left: a tapered handle in a warm-to-cool blend, a metal ferrule,
-paper bristles with a tip dipped in the blend, and a soft glow of the blend, on a black tile.
+The selected C6 Sentinel Nib combines Menrva's owl with the M monogram and a
+fountain-pen nib, on a burgundy face with a restrained dark fade. Gold,
+burgundy and bright teal remain the primary brand colours. Menrva and
+Menrva Mini share this visual identity; their installed identities are unchanged.
 
-## Palette
+- `sentinel-nib.svg` and `sentinel-nib-compact.svg`: editable masters with a
+  simplified nib at 16–24px.
+- `menrva-{1024,512,256}.png` and `menrva-mini-{1024,512,256}.png`: transparent
+  owl silhouette for the desktop and shared artwork.
+- `menrva-ios-1024.png`: opaque RGB full-bleed gradient for iOS's own mask.
+- `menrva.ico`: Windows ICO with nine independently rendered exact sizes.
+- `hicolor/<size>x<size>/apps/menrva.png`: Linux and compact Mac sources.
+- Android Full and Mini share an adaptive gradient, isolated foreground and
+  one-colour alpha-cutout owl, checked within the central safe circle.
+- Optional `papirus` directory ships six individually snapped SVG sizes for
+  Papirus-Dark and Papirus-Light. Use its installer to add the app-specific
+  user-level overrides; other themes and existing external package files
+  are left alone.
 
-| Colour | Hex | Used for |
-|---|---|---|
-| Ink | `#0b0b0c` | the tile (the launcher's background layer) |
-| Paper | `#efe9dc` | the bristles |
-| Metal | `#c4c6ce`, line `#787a82` | the ferrule |
-| The blend | `#ffc43d` → `#f07a2e` → `#ec4878` → `#8b5cf6` → `#3b82f6` | the handle, the dipped tip, the glow |
+## Regeneration
 
-## Geometry
-
-A 512-unit tile, a rounded square with `rx=112` (drawn at 2048 px and shrunk). On Android the
-tile is the adaptive icon's middle 72 of 108 dp: the background layer is the ink, the
-foreground the brush and its glow, the monochrome layer the brush alone (for themed icons).
-
-## Provenance
-
-Original work, drawn in code by `tools/app-icon/make_icon.py` (Pillow), which writes every size
-below. MIT OR Apache-2.0, like the code.
-
-## Files
-
-| File | What |
-|---|---|
-| `menrva-1024.png`, `menrva-512.png` | the icon on its rounded tile (store listing, README) |
-| `menrva-mini-1024.png`, `-512.png`, `-256.png` | Menrva Mini's icon: the same brush in a black outline on a dark cream tile, `#cab68a` (README) |
-| `res/drawable-*dpi/ic_launcher_foreground.png` | the adaptive icon's foreground, 108 dp |
-| `res/drawable-*dpi/ic_launcher_monochrome.png` | its monochrome layer, for themed icons |
-| `res/drawable-nodpi/procraft_mark.png` | the foreground at 1350 px, for the About screen |
-| `res/mipmap-anydpi/ic_launcher.xml` | the adaptive icon (background `@color/ic_launcher_background`) |
-
-The `res/` paths are under `android/app/src/main/`.
-
-## Regenerate
-
-```
+```sh
 python tools/app-icon/make_icon.py
+python tools/app-icon/make_papirus.py
+python tools/app-icon/verify_icon.py
 ```
+
+Platform regeneration needs Python 3, Pillow and Inkscape. The Papirus
+SVG generator uses Python only. Checked-in generated assets require none
+of these tools at ordinary build time. Original vector artwork, MIT OR
+Apache-2.0 like the project.

@@ -85,6 +85,10 @@ done
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   install -Dm644 "$ROOT/$f" "$STAGE/usr/share/doc/procraft/$f"
 done
+# Ship the optional theme-specific app files as documentation assets rather than
+# claiming ownership of files in the system's third-party Papirus themes.
+mkdir -p "$STAGE/usr/share/doc/procraft/papirus"
+cp -R "$ROOT/assets/app-icon/papirus/." "$STAGE/usr/share/doc/procraft/papirus/"
 # Execute the exact staged binary, not an unstripped Cargo sibling.
 # Both the desktop and its linked core must report this tag. No GUI or
 # user configuration is opened by this command.

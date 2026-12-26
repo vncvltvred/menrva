@@ -12,6 +12,8 @@ for f in package.sh signing.sh Info.plist procraft.entitlements; do
 done
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do printf 'synthetic fixture\n' >"$repo/$f"; done
 printf 'synthetic image\n' >"$repo/assets/app-icon/menrva-1024.png"
+mkdir -p "$repo/assets/app-icon/hicolor/48x48/apps"
+printf 'synthetic compact image\n' >"$repo/assets/app-icon/hicolor/48x48/apps/menrva.png"
 cat >"$repo/packaging/macos/icns.py" <<'PY'
 import sys
 from pathlib import Path

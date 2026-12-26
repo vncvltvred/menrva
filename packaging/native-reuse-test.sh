@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP"' EXIT
 CASE="$TMP/checkout with spaces"
 mkdir -p "$CASE/ios" "$CASE/crates/core" "$CASE/android/bindgen" "$CASE/assets/app-icon" "$CASE/home/.cargo/bin"
 cp "$ROOT/ios/build-rust.sh" "$CASE/ios/build-rust.sh"
-for f in Cargo.lock crates/core/Cargo.toml crates/core/uniffi.toml android/bindgen/Cargo.toml assets/app-icon/menrva-1024.png; do
+for f in Cargo.lock crates/core/Cargo.toml crates/core/uniffi.toml android/bindgen/Cargo.toml assets/app-icon/menrva-ios-1024.png; do
   printf 'fixture %s\n' "$f" >"$CASE/$f"
 done
 MOCK_BINDGEN="$CASE/fixture bindgen"

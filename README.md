@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/app-icon/menrva-1024.png" alt="Menrva's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
+  <img src="assets/app-icon/menrva-1024.png" alt="Menrva’s Sentinel Nib: an owl head with an M brow and gold fountain-pen nib" width="128">
 </p>
 
 <h1 align="center">Menrva</h1>
@@ -69,7 +69,7 @@ current file/brush behavior and the boundaries of platform qualification.
 </p>
 
 <p align="center">
-  <img src="assets/app-icon/menrva-mini-256.png" alt="Menrva Mini's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
+  <img src="assets/app-icon/menrva-mini-256.png" alt="Menrva Mini’s Sentinel Nib owl monogram" width="56" align="absmiddle">&nbsp;&nbsp;
   <b>Menrva Mini</b>
 </p>
 

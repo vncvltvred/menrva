@@ -8,7 +8,7 @@
 #   MenrvaCore.swift                    the bindings, compiled into the app
 #   include/MenrvaCoreFFI.h             their C half, a module on the Swift import path
 #   include/module.modulemap
-#   Assets.xcassets                       the app icon (assets/app-icon/menrva-1024.png)
+#   Assets.xcassets                       the app icon (assets/app-icon/menrva-ios-1024.png)
 #
 # Usage: ios/build-rust.sh [iphoneos | iphonesimulator]
 #
@@ -145,4 +145,4 @@ cat >"$SCRATCH/icon.json" <<'JSON'
 JSON
 update "$SCRATCH/assets.json" "$OUT/Assets.xcassets/Contents.json"
 update "$SCRATCH/icon.json" "$ICON/Contents.json"
-update "$ROOT/assets/app-icon/menrva-1024.png" "$ICON/AppIcon.png"
+update "$ROOT/assets/app-icon/menrva-ios-1024.png" "$ICON/AppIcon.png"
