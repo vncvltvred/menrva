@@ -28020,6 +28020,126 @@ fn framed(s: &CanvasSession, texture: &procraft_gpu::wgpu::Texture, gpu: &procra
 }
 
 #[test]
+fn signed_view_navigation_prerequisite_frames_pick_point_input_and_keeps_artwork() {
+    use procraft_engine::geom::Vec2;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let Some(gpu)=headless_gpu() else {
+        eprintln!("SIGNED VIEW OWNER SKIPPED: no headless GPU");
+        return;
+    };
+    let side=200;
+    // An imported asymmetric picture, not a raw texture or a synthetic display mock.
+    let rgba:Vec<u8>=(0..100*100).flat_map(|i|{
+        let (x,y)=(i%100,i/100);
+        if x<40 && (y<33 || x<15) { [255,0,0,255] }
+        else if x>65 && y<30 { [0,0,255,255] }
+        else { [255;4] }
+    }).collect();
+    let s=CanvasSession::from_image(crate::layers::ThumbnailImage{width:100,height:100,rgba},"Mirror owner proof".to_owned());
+    s.use_gpu(gpu.clone());
+    s.show_in(side,side);
+    let (texture,frame_gpu)=frame_target(&s,side);
+    let at=|image:&[u8],x:usize,y:usize|image[(y*side as usize+x)*4..(y*side as usize+x)*4+4].to_vec();
+    let original=framed(&s,&texture,&frame_gpu,side);
+    assert_eq!(at(&original,50,20),[255,0,0,255]);
+    assert_eq!(at(&original,150,20),[0,0,255,255]);
+    let before=s.info().can_undo;
+    let turns=s.shown_turns();
+    let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir=std::env::temp_dir().join(format!("procraft-signed-view-{}-{nonce}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    struct OwnDir(std::path::PathBuf);
+    impl Drop for OwnDir {
+        fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+    }
+    let _owned=OwnDir(dir.clone());
+    let export=|s:&CanvasSession,name:&str|{
+        let path=dir.join(name);
+        s.export_png(path.to_string_lossy().into_owned()).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let before_png=export(&s,"before.png");
+    {
+        let mut st=s.shared.lock();
+        let ordinary=st.view.unwrap();
+        st.view=Some(ordinary.with_mirror(true,Vec2::new(50.,50.)).unwrap());
+        let raw=PenSample{x:50.,y:20.,pressure:0.63,tilt:0.4,orientation:1.2,roll:-0.25,time_ms:33.};
+        let mapped=st.to_canvas(&[raw]);
+        assert_eq!(mapped.len(),1);
+        assert!(mapped[0].pos.distance(Vec2::new(75.,10.))<1e-4);
+        // Position ownership is qualified here; the existing raw orientation values must
+        // not be silently converted twice. Actual asymmetric stamp ownership is a later gate.
+        assert_eq!((mapped[0].pressure,mapped[0].tilt,mapped[0].azimuth,mapped[0].roll,mapped[0].time_ms),
+            (raw.pressure,raw.tilt,raw.orientation,raw.roll,raw.time_ms));
+        // Real motion owner refuses even a completed opposite-handed transition.
+        st.view_motion=Some(crate::ViewMotion{from:st.view.unwrap(),to:ordinary,start:Instant::now()-Duration::from_secs(10),curve:crate::ViewCurve::Settle});
+        assert!(!st.step_view_motion());
+        assert!(st.view.unwrap().mirrored() && st.view_motion.is_none());
+    }
+    assert_eq!(s.cursor_point(50.,20.),vec![50.,20.]); // point only, not tip orientation
+    let mirrored=framed(&s,&texture,&frame_gpu,side);
+    assert_eq!(at(&mirrored,50,20),[0,0,255,255]);
+    assert_eq!(at(&mirrored,150,20),[255,0,0,255]);
+    assert_eq!(s.pick(50.,20.,16).unwrap().rgb,Some(0x0000ff));
+    assert_eq!(pixel(&s,25,10),[255,0,0,255]);
+    assert_eq!(s.info().can_undo,before);
+    assert_eq!(s.shown_turns(),turns);
+    assert_eq!(export(&s,"mirror.png"),before_png);
+
+    let finish=||{
+        let mut st=s.shared.lock();
+        let motion=st.view_motion.as_mut().expect("settle motion");
+        assert!(motion.from.mirrored() && motion.to.mirrored());
+        motion.start=Instant::now()-Duration::from_secs(10);
+        assert!(!st.step_view_motion());
+        assert!(st.view.unwrap().mirrored());
+    };
+    s.fit_view();
+    s.settle_to_actual_size();
+    finish();
+    assert!((s.shared.lock().view.unwrap().zoom()-1.).abs()<1e-5);
+    assert_eq!(s.settle_to_fit_share(0.65).len(),6);
+    finish();
+    assert!(s.turn_view_to(0.5));
+    finish();
+    assert!((s.view_turn()-0.5).abs()<1e-5);
+    assert!(s.settle_upright());
+    finish();
+    s.settle_to_show([1.,2.,60.,80.]);
+    finish();
+    s.resize_window(240,180);
+    s.fit_view();
+    assert!(s.shared.lock().view.unwrap().mirrored());
+    s.resize_window(side,side);
+    s.fit_view();
+    s.set_room_insets(12.,0.,0.,0.);
+    assert!(s.shared.lock().view.unwrap().mirrored());
+    s.set_room_insets(0.,0.,0.,0.);
+    s.fit_view();
+
+    // Ordinary round pen only: actual point-to-paint ownership, undo, and persisted artwork.
+    s.set_color(0.,0.,0.);
+    s.set_brush_opacity(1.);
+    s.set_brush_size(0.18);
+    stroke_line(&s,(35.,100.),(65.,100.));
+    assert_ne!(pixel(&s,75,50),[255;4]);
+    assert_eq!(pixel(&s,25,50),[255;4]);
+    assert!(s.info().can_undo);
+    s.undo();
+    assert_eq!(export(&s,"undone.png"),before_png);
+    let saved=dir.join("artwork");
+    s.save(saved.to_string_lossy().into_owned()).unwrap();
+    let reopened=CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
+    reopened.use_gpu(gpu.clone());
+    reopened.show_in(side,side);
+    assert!(!reopened.shared.lock().view.unwrap().mirrored());
+    assert_eq!(reopened.shown_turns(),turns);
+    assert_eq!(export(&reopened,"reopened.png"),before_png);
+    assert_eq!(gpu.errors(),0);
+    eprintln!("SIGNED VIEW OWNER EXECUTED: point-only round pen, display and export; directional tip withheld");
+}
+
+#[test]
 fn the_window_shows_canvas_pixels_as_squares_from_100_percent_and_smoothed_short_of_it() {
     // a canvas striped black and white a pixel wide
     let Some(s) = session(16, 64) else { return };

@@ -840,7 +840,7 @@ impl CanvasSession {
         let (rw, rh) = (room(st.window_size.0, left + right), room(st.window_size.1, top + bottom));
         let zoom = 0.94 * (rw / across.max(1.0)).min(rh / down.max(1.0));
         let middle = Vec2::new(x + w / 2.0, y + h / 2.0);
-        let Some(to) = procraft_engine::view::View::centred(middle, zoom, from.rotation(), st.window_size) else {
+        let Some(to) = from.recentered(middle, zoom, from.rotation(), st.window_size) else {
             return;
         };
         // (in the middle of what the interface leaves clear, not of the window)

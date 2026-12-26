@@ -912,6 +912,11 @@ impl State {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn step_view_motion(&mut self) -> bool {
         let Some(m) = self.view_motion else { return false };
+        // Reflection is discrete. Do not commit an opposite-handed destination at the final frame.
+        if m.from.mirrored() != m.to.mirrored() {
+            self.view_motion = None;
+            return false;
+        }
         let t = m.start.elapsed().as_secs_f32();
         let (along, seconds) = m.curve.at(t);
         // there, exactly where it was going
@@ -1641,7 +1646,13 @@ impl State {
         let turns = self.view.map_or(i32::from(self.turns), |v| v.quarter_turns());
         // in the guide editor, the whole window (behind its bars)
         let insets = if self.guide_before.is_some() { [0.0; 4] } else { self.kept_clear() };
-        View::fit_turned((self.doc.width(), self.doc.height()), self.window_size, insets, turns)
+        let fitted = View::fit_turned((self.doc.width(), self.doc.height()), self.window_size, insets, turns);
+        if let Some(previous) = self.view.filter(|v| v.mirrored()) {
+            let centre = Vec2::new(self.doc.width() as f32 / 2.0, self.doc.height() as f32 / 2.0);
+            fitted.with_mirror(true, centre).unwrap_or(previous)
+        } else {
+            fitted
+        }
     }
 
     /// What fitting the canvas keeps clear of: the interface's (with Fit Canvas Inside Interface on)
@@ -5320,7 +5331,7 @@ impl CanvasSession {
         let Some(from) = st.view else { return };
         let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
         let Some(to) =
-            from.screen_to_canvas(middle).and_then(|c| View::centred(c, 1.0, from.rotation(), st.window_size))
+            from.screen_to_canvas(middle).and_then(|c| from.recentered(c, 1.0, from.rotation(), st.window_size))
         else {
             return;
         };
@@ -5339,7 +5350,7 @@ impl CanvasSession {
         }
         let fitted = st.fitted_view();
         let middle = Vec2::new(st.doc.width() as f32 / 2.0, st.doc.height() as f32 / 2.0);
-        let Some(to) = View::centred(middle, fitted.zoom() * share, fitted.rotation(), st.window_size) else {
+        let Some(to) = fitted.recentered(middle, fitted.zoom() * share, fitted.rotation(), st.window_size) else {
             return Vec::new();
         };
         st.view_motion =
@@ -5359,7 +5370,7 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         let Some(from) = st.view.filter(|v| v.rotation().abs() > 1e-5) else { return false };
         let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
-        let Some(to) = from.screen_to_canvas(middle).and_then(|c| View::centred(c, from.zoom(), 0.0, st.window_size))
+        let Some(to) = from.screen_to_canvas(middle).and_then(|c| from.recentered(c, from.zoom(), 0.0, st.window_size))
         else {
             return false;
         };
@@ -5388,7 +5399,7 @@ impl CanvasSession {
         let Some(going) = st.view_motion.take().map(|m| m.to).or(st.view) else { return false };
         let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
         let centred =
-            going.screen_to_canvas(middle).and_then(|c| View::centred(c, going.zoom(), radians, st.window_size));
+            going.screen_to_canvas(middle).and_then(|c| going.recentered(c, going.zoom(), radians, st.window_size));
         let Some(to) = centred else { return false };
         let from = st.view.unwrap_or(going);
         if from == to {

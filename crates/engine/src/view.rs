@@ -11,7 +11,7 @@ pub const MAX_ZOOM: f32 = 64.0;
 /// A canvas let go within this of a right angle (radians, 5°) turns the rest of the way onto it.
 pub const TURN_SNAP: f32 = 5.0 * std::f32::consts::PI / 180.0;
 
-/// The canvas-to-screen map: a move, a uniform zoom and a rotation.
+/// The canvas-to-screen map: a move, a uniform zoom, a rotation, and optional canvas-x reflection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     to_screen: Affine,
@@ -80,6 +80,14 @@ impl View {
     /// way round) and where the canvas point `centre` shows on the screen, each in step.
     pub fn between(a: &View, b: &View, centre: Vec2, t: f32) -> View {
         let t = if t.is_finite() { t } else { 1.0 };
+        // Opposite determinant signs have no continuous nonsingular similarity between them.
+        // The motion owner must cancel such a transition rather than animate a broken map.
+        if a.mirrored() != b.mirrored() {
+            return *a;
+        }
+        if a.mirrored() && (a.signed().is_none() || b.signed().is_none()) {
+            return *a;
+        }
         let (za, zb) = (a.zoom().max(MIN_ZOOM), b.zoom().max(MIN_ZOOM));
         let zoom = za * (zb / za).powf(t);
         let mut turn = b.rotation() - a.rotation();
@@ -96,7 +104,8 @@ impl View {
             .then(Affine::rotate(rotation))
             .then(Affine::scale(zoom.clamp(MIN_ZOOM, MAX_ZOOM)))
             .then(Affine::translate(at));
-        View { to_screen }
+        let view = View { to_screen };
+        if a.mirrored() { view.with_mirror(true, centre).unwrap_or(*a) } else { view }
     }
 
     /// The view turned the rest of the way onto the nearest right angle about `pivot` (screen
@@ -151,7 +160,13 @@ impl View {
     }
 
     pub fn screen_to_canvas(&self, p: Vec2) -> Option<Vec2> {
-        self.to_screen.inverse().map(|m| m.apply(p))
+        if self.mirrored() {
+            // A reflected map's inverse is usable only if both directions passed the checked
+            // similarity admission. Ordinary input keeps its exact pre-existing arithmetic.
+            self.signed()?.inverse().point(p)
+        } else {
+            self.to_screen.inverse().map(|m| m.apply(p))
+        }
     }
 
     pub fn zoom(&self) -> f32 {
@@ -159,7 +174,43 @@ impl View {
     }
 
     pub fn rotation(&self) -> f32 {
-        self.to_screen.rotation()
+        // Reflection reverses only the across axis. The displayed down axis still encodes
+        // the canvas turn, and ordinary views retain their original calculation exactly.
+        if self.mirrored() { (-self.to_screen.c).atan2(self.to_screen.d) } else { self.to_screen.rotation() }
+    }
+
+    /// Whether the viewport is orientation reversing. This isn't an artwork reflection.
+    pub fn mirrored(&self) -> bool {
+        self.to_screen.determinant() < 0.0
+    }
+
+    fn signed(&self) -> Option<signed::SignedMap> {
+        signed::SignedMap::checked(self.to_screen)
+    }
+
+    /// Checked viewport geometry only; does not start or switch any live painting session.
+    /// Admits either handedness, keeping the given canvas point fixed.
+    pub fn with_mirror(self, mirrored: bool, fixed: Vec2) -> Option<Self> {
+        if !fixed.is_finite() {
+            return None;
+        }
+        let map = self.signed()?;
+        if self.mirrored() == mirrored {
+            Some(self)
+        } else {
+            Some(Self::from_affine(map.mirrored_x(fixed.x)?.affine()))
+        }
+    }
+
+    /// A new centred view with this view's handedness. No reflected-to-ordinary fallback.
+    pub fn recentered(&self, centre: Vec2, zoom: f32, rotation: f32, screen: (u32, u32)) -> Option<Self> {
+        let view = Self::centred(centre, zoom, rotation, screen)?;
+        if self.mirrored() {
+            self.signed()?;
+            view.with_mirror(true, centre)
+        } else {
+            Some(view)
+        }
     }
 
     /// One step of a two-finger gesture: the canvas scales by `scale` and turns by `rotation`
@@ -176,7 +227,11 @@ impl View {
             .then(Affine::rotate(rotation))
             .then(Affine::translate(pivot + pan));
         let next = self.to_screen.then(step);
-        if next.is_finite() && next.inverse().is_some() {
+        if self.mirrored() {
+            if next.determinant() < 0.0 && signed::SignedMap::checked(next).is_some() {
+                self.to_screen = next;
+            }
+        } else if next.is_finite() && next.inverse().is_some() {
             self.to_screen = next;
         }
     }
@@ -204,6 +259,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reflected_navigation_keeps_real_geometry_and_refuses_parity_crossing() {
+        let p=Vec2::new(73.0,41.0);
+        let ordinary=View::centred(p,2.4,0.45,(440,330)).unwrap();
+        let reflected=ordinary.with_mirror(true,p).unwrap();
+        let at=ordinary.to_screen().apply(p);
+        let close=|a:Vec2,b:Vec2|assert!(a.distance(b)<1e-3,"{a:?} != {b:?}");
+        assert!(reflected.mirrored());
+        assert!((reflected.rotation()-ordinary.rotation()).abs()<1e-6);
+        close(reflected.to_screen().apply(p),at);
+        for q in [Vec2::ZERO,Vec2::new(12.,14.),Vec2::new(110.,60.)] {
+            let on=reflected.to_screen().apply(q);
+            close(on,ordinary.to_screen().apply(Vec2::new(2.*p.x-q.x,q.y)));
+            close(reflected.screen_to_canvas(on).unwrap(),q);
+        }
+        assert_eq!(reflected.with_mirror(true,p),Some(reflected));
+        assert_eq!(reflected.with_mirror(false,Vec2::new(f32::NAN,0.0)),None);
+        close(reflected.with_mirror(false,p).unwrap().to_screen().apply(Vec2::ZERO),ordinary.to_screen().apply(Vec2::ZERO));
+        let old=View::centred(p,1.7,0.2,(600,320)).unwrap();
+        assert_eq!(ordinary.recentered(p,1.7,0.2,(600,320)),Some(old));
+        let resized=reflected.recentered(p,1.7,0.2,(600,320)).unwrap();
+        assert!(resized.mirrored());
+        close(resized.to_screen().apply(p),Vec2::new(300.,160.));
+
+        let mut moved=reflected;
+        moved.gesture(at,Vec2::new(10.,-5.),1.6,0.2);
+        assert!(moved.mirrored());
+        assert!((moved.rotation()-0.65).abs()<1e-5);
+        close(moved.to_screen().apply(p),at+Vec2::new(10.,-5.));
+        for t in [0.,0.2,0.5,0.8,1.] {
+            let v=View::between(&reflected,&moved,p,t);
+            assert!(v.mirrored() && v.signed().is_some());
+            close(v.to_screen().apply(p),at+Vec2::new(10.,-5.)*t);
+            assert_eq!(View::between(&ordinary,&reflected,p,t),ordinary);
+            assert_eq!(View::between(&reflected,&ordinary,p,t),reflected);
+        }
+        let near=View::centred(p,2.0,0.04,(440,330)).unwrap().with_mirror(true,p).unwrap();
+        let snapped=near.snapped_turn(at).unwrap();
+        assert!(snapped.mirrored() && snapped.rotation().abs()<1e-5);
+        close(snapped.to_screen().apply(p),at);
+        let invalid=View::from_affine(Affine{a:-1.,c:0.3,..Affine::IDENTITY});
+        assert!(invalid.mirrored() && invalid.with_mirror(false,p).is_none());
+        assert!(invalid.screen_to_canvas(at).is_none());
+    }
 
     #[test]
     fn fit_centres_the_canvas() {

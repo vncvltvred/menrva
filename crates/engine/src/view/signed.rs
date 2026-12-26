@@ -35,6 +35,11 @@ impl SignedMap {
             && (f64::from(m.b) + h * f64::from(m.c)).abs() <= tolerance
     }
 
+    /// The checked coefficients for the parent viewport owner.
+    pub(super) fn affine(self) -> Affine {
+        self.map
+    }
+
     /// The checked mapping in the opposite direction; its parity is unchanged.
     pub fn inverse(self) -> Self {
         Self { map: self.back, back: self.map }
