@@ -17778,10 +17778,21 @@ fn a_dropped_colour_fills_up_to_lines_and_is_one_undo_step() {
     s.undo();
     assert_eq!(pixel(&s, 20, 50), [255, 255, 255, 255]);
     assert_eq!(pixel(&s, 50, 50), [0, 0, 0, 255]);
-    // a pour taken back leaves nothing to undo for it
+    // a provisional pour (including a dragged threshold) taken back leaves the actual
+    // artwork, current layer, brush, colour and selection as before.
+    let before_pixels = s.copy_layer_contents(layer).unwrap().rgba;
+    let before_brush = s.current_brush();
+    let before_colour = s.color();
+    let before_selection = s.has_selection();
     assert!(s.pour_begin(80.0, 50.0, 0.0, 0.0, 1.0, 0.5));
+    s.pour_threshold(0.8);
     s.pour_end(false, None);
     assert_eq!(pixel(&s, 80, 50), [255, 255, 255, 255]);
+    assert_eq!(s.copy_layer_contents(layer).unwrap().rgba, before_pixels);
+    assert_eq!(s.current_brush(), before_brush);
+    assert_eq!(s.color(), before_colour);
+    assert_eq!(s.has_selection(), before_selection);
+    assert_eq!(s.layers().iter().find(|l| l.current).map(|l| l.id), Some(layer));
     // a locked layer takes none
     assert!(s.set_layer_locked(layer, true));
     assert!(!s.pour_begin(20.0, 50.0, 1.0, 0.0, 0.0, 0.5));

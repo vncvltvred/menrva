@@ -4581,7 +4581,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun closeArtwork(then: (() -> Unit)? = null) {
         if (leaving) return
+        // A toolbar disposed by leaving must roll back its provisional colour drop before save.
+        dropOwner?.let(::dropDragCancel)
         endFilling()
+        if (drops.pending > 0) {
+            val owner = session
+            drops.afterFills { if (session === owner) closeArtwork(then) }
+            return
+        }
         endLayerOpacity()
         endTransform(true)
         // Color Fill fills as the selection tool closes
@@ -10350,31 +10357,39 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The colour being dragged: where it is and whether it has come to rest (the core's rules). */
     private var colourDrag: hex.vncvltvred.menrva.core.ColourDrag? = null
+    private class DropOwner(val canvas: CanvasSession, val threshold: Float)
+    private var dropOwner: DropOwner? = null
+
+    /** A dragged fill captures its native session; a late cancellation never
+     * ends a provisional fill in another artwork. Continue filling retains
+     * the existing current-session adapter.
+     */
+    private fun dropPours(captured: CanvasSession? = null): DropPours = object : DropPours {
+        private fun canvas() = captured ?: session
+
+        override fun drop(at: Offset, colour: Int, threshold: Float): DropPours.Dropped {
+            val s = canvas() ?: return DropPours.Dropped.NOTHING
+            if (s.whyUnpainted() != null) return DropPours.Dropped.BLOCKED
+            val (r, g, b) = Triple(((colour shr 16) and 0xFF) / 255f, ((colour shr 8) and 0xFF) / 255f, (colour and 0xFF) / 255f)
+            return if (s.pourDrop(at.x, at.y, r, g, b, threshold)) DropPours.Dropped.POURED else DropPours.Dropped.NOTHING
+        }
+
+        override fun pour(at: Offset, r: Float, g: Float, b: Float, threshold: Float): Boolean =
+            canvas()?.pourBegin(at.x, at.y, r, g, b, threshold) == true
+
+        override fun threshold(threshold: Float) {
+            canvas()?.pourThreshold(threshold)
+        }
+
+        override fun end(keep: Boolean) {
+            canvas()?.pourEnd(keep, null)
+        }
+    }
 
     /** The dragged colour's fills, made on the fill's thread: the main thread never waits for one. */
     private val drops: ColorDropFlow by lazy {
         ColorDropFlow(
-            object : DropPours {
-                override fun drop(at: Offset, colour: Int, threshold: Float): DropPours.Dropped {
-                    val s = session ?: return DropPours.Dropped.NOTHING
-                    // (the current layer asked here too: a fill still being made held it)
-                    if (s.whyUnpainted() != null) return DropPours.Dropped.BLOCKED
-                    val (r, g, b) = Triple(((colour shr 16) and 0xFF) / 255f, ((colour shr 8) and 0xFF) / 255f, (colour and 0xFF) / 255f)
-                    // made at once, and shown spreading in from where it landed
-                    return if (s.pourDrop(at.x, at.y, r, g, b, threshold)) DropPours.Dropped.POURED else DropPours.Dropped.NOTHING
-                }
-
-                override fun pour(at: Offset, r: Float, g: Float, b: Float, threshold: Float): Boolean =
-                    session?.pourBegin(at.x, at.y, r, g, b, threshold) == true
-
-                override fun threshold(threshold: Float) {
-                    session?.pourThreshold(threshold)
-                }
-
-                override fun end(keep: Boolean) {
-                    session?.pourEnd(keep, null)
-                }
-            },
+            dropPours(),
             run = { block -> pourThread.execute(block) },
             post = { block -> mainHandler.post(block) },
         ).also { it.onBusy = { busy -> dropFilling = busy } }
@@ -10390,7 +10405,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * A colour starts being dragged from the colour button, or [swatch] from the palette, at
      * uptime [ms], by a pen or not ([pen]), pulled out [from] the button's centre or the swatch.
      */
-    fun dropDragStart(at: Offset, swatch: Int? = null, pen: Boolean = false, ms: Long = android.os.SystemClock.uptimeMillis(), from: Offset = at) {
+    fun dropDragStart(at: Offset, swatch: Int? = null, pen: Boolean = false, ms: Long = android.os.SystemClock.uptimeMillis(), from: Offset = at): Any? {
+        val s = session ?: return null
+        if (leaving || dropOwner != null || drops.pending > 0) return null
         if (swatch == null) {
             closePanels()
             // pulled down from the top edge: the system's bars it may show go again
@@ -10402,12 +10419,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         dropContinues = session?.colourDragContinues() == true
         dropDot = at to (swatch ?: colorRgb())
         dropBand = DropBand.DRAGGING
-        drops.start()
+        val owner = DropOwner(s, dropThreshold)
+        dropOwner = owner
+        drops.start(dropPours(s))
         colourDrag = hex.vncvltvred.menrva.core.ColourDrag(at.x / density, at.y / density, ms.toDouble(), pen, dropThreshold)
         // with the system's animations off it neither stretches nor wobbles
         val still = !android.animation.ValueAnimator.areAnimatorsEnabled()
         dropBlob = hex.vncvltvred.menrva.core.ColourBlob(from.x / density, from.y / density, swatch == null, pen, still, ms.toDouble())
         blobTo(at)
+        return owner
     }
 
     /** The drawn colour goes after window point [p]. */
@@ -10418,7 +10438,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The dragged colour's pointer moved to [at] at uptime [ms]: the dot follows, or, resting, the threshold slides. */
-    fun dropDragMove(at: Offset, ms: Long = android.os.SystemClock.uptimeMillis()) {
+    fun dropDragMove(owner: Any, at: Offset, ms: Long = android.os.SystemClock.uptimeMillis()) {
+        if (dropOwner !== owner || dropOwner?.canvas !== session) return
         val drag = colourDrag ?: return
         val step = drag.moved(at.x / density, at.y / density, ms.toDouble())
         val dot = Offset(step.dotX * density, step.dotY * density)
@@ -10444,14 +10465,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * When (uptime ms) the dragged colour comes to rest if its pointer stays; null once it has, or
      * while it waits for a move after a rest off the artwork.
      */
-    fun dropRestDue(): Long? = colourDrag?.restDue()?.toLong()
+    fun dropRestDue(owner: Any): Long? = if (dropOwner === owner && dropOwner?.canvas === session)
+        colourDrag?.restDue()?.toLong() else null
 
     /**
      * The time is uptime [ms]: the dragged colour comes to rest if it is due, on the artwork off
      * the bars, and fills there at once, the fill showing instead of the dot (a slide then sets
      * the threshold).
      */
-    fun dropDragRest(ms: Long) {
+    fun dropDragRest(owner: Any, ms: Long) {
+        if (dropOwner !== owner || dropOwner?.canvas !== session) return
         val drag = colourDrag ?: return
         val step = drag.now()
         val dot = Offset(step.dotX * density, step.dotY * density)
@@ -10466,7 +10489,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The dragged colour let go at [at] (null: somewhere it doesn't fill, like the top bar). */
-    fun dropDragEnd(at: Offset?) {
+    fun dropDragEnd(owner: Any, at: Offset?) {
+        val admitted = dropOwner?.takeIf { it === owner } ?: return
+        if (session !== admitted.canvas) {
+            dropDragCancel(owner)
+            return
+        }
+        dropOwner = null
         if (dropSwatch == null) hideSystemBars?.invoke()
         val step = colourDrag?.now()
         colourDrag = null
@@ -10481,7 +10510,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val tried = there?.takeIf { made != ColorDropFlow.Fill.POURED && dropAvoid?.contains(it) != true && dropAllowed() }
         // the band offers to go on filling for a moment
         if (made == ColorDropFlow.Fill.POURED) droppedBand()
-        drops.release(tried, dropSwatch ?: colorRgb(), dropThreshold, blocked = { currentTakesChanges(paint = true) }) { kept ->
+        drops.release(tried, dropSwatch ?: colorRgb(), dropThreshold, blocked = { if (session === admitted.canvas) currentTakesChanges(paint = true) }) { kept ->
+            if (session !== admitted.canvas) return@release
             if (kept) {
                 if (dropSliding) transformPrefs.edit().putFloat(DROP_THRESHOLD, dropThreshold).apply()
                 dropSliding = false
@@ -10490,6 +10520,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             } else if (dropBand == DropBand.DRAGGING) {
                 dropBand = DropBand.NONE
             }
+        }
+    }
+
+    /** A canceled pointer is not a release above the artwork. Restore the
+     * pre-drag threshold, remove transient UI and roll back its own provisional
+     * native fill (including a worker that has not returned yet).
+     */
+    fun dropDragCancel(owner: Any) {
+        val admitted = dropOwner?.takeIf { it === owner } ?: return
+        dropOwner = null
+        colourDrag = null
+        dropBlob = null
+        dropDot = null
+        dropThreshold = admitted.threshold
+        dropContinues = false
+        dropSwatch = null
+        endDropBand()
+        drops.cancel { rolledBack ->
+            if (rolledBack && session === admitted.canvas) drops.afterFills { if (session === admitted.canvas) refresh() }
         }
     }
 

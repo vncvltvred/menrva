@@ -95,9 +95,11 @@ internal fun Modifier.dropSource(vm: CanvasViewModel, swatch: (() -> Int)? = nul
                     continue
                 }
                 val c = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (c.isConsumed) break
                 pos = c.position
                 ms = c.uptimeMillis
                 if (!c.pressed) {
+                    if (!c.previousPressed) break
                     c.consume()
                     turn = press.lifted(ms)
                     break
@@ -109,37 +111,61 @@ internal fun Modifier.dropSource(vm: CanvasViewModel, swatch: (() -> Int)? = nul
                 PressTurn.HOLD -> hold?.invoke()
                 PressTurn.NONE -> Unit
                 PressTurn.DRAG -> {
-                    var at = origin + pos
+                    val at = origin + pos
                     val pen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
                     val swatchRgb = colour?.invoke()
-                    vm.dropDragStart(at, swatchRgb, pen, ms, from = if (swatchRgb == null) centre else origin + down.position)
-                    var lifted = false
-                    while (true) {
-                        // held still a moment, the colour comes to rest (a slide then sets the threshold)
-                        val due = vm.dropRestDue()
-                        val event = if (due == null) {
-                            awaitPointerEvent()
-                        } else {
-                            withTimeoutOrNull((due - SystemClock.uptimeMillis()).coerceAtLeast(1L)) { awaitPointerEvent() }
-                        }
-                        if (event == null) {
-                            vm.dropDragRest(SystemClock.uptimeMillis())
-                            continue
-                        }
-                        val c = event.changes.firstOrNull { it.id == down.id } ?: break
-                        c.consume()
-                        at = origin + c.position
-                        if (!c.pressed) {
-                            lifted = true
-                            break
-                        }
-                        vm.dropDragMove(at, c.uptimeMillis)
-                    }
-                    // let go on the top bar, it is put back
-                    vm.dropDragEnd(at.takeIf { lifted && it.y > Pc.barShown.value * vm.density })
+                    val owner = vm.dropDragStart(at, swatchRgb, pen, ms, from = if (swatchRgb == null) centre else origin + down.position)
+                        ?: return@awaitEachGesture
+                    followColourDrop(
+                        down, origin = { origin },
+                        due = { vm.dropRestDue(owner) }, rest = { vm.dropDragRest(owner, it) },
+                        move = { p, time -> vm.dropDragMove(owner, p, time) },
+                        release = { p -> vm.dropDragEnd(owner, p.takeIf { it.y > Pc.barShown.value * vm.density }) },
+                        cancel = { vm.dropDragCancel(owner) },
+                    )
                 }
             }
         }
+    }
+}
+
+/** Owns the active drag until a genuine up, or cancels it exactly once on
+ * pointer loss, consumption, or disposal/reconfiguration of this toolbar.
+ */
+internal suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.followColourDrop(
+    down: androidx.compose.ui.input.pointer.PointerInputChange,
+    origin: () -> Offset,
+    due: () -> Long?,
+    rest: (Long) -> Unit,
+    move: (Offset, Long) -> Unit,
+    release: (Offset) -> Unit,
+    cancel: () -> Unit,
+) {
+    var released = false
+    try {
+        while (true) {
+            val next = due()
+            val event = if (next == null) awaitPointerEvent()
+            else withTimeoutOrNull((next - SystemClock.uptimeMillis()).coerceAtLeast(1L)) { awaitPointerEvent() }
+            if (event == null) {
+                rest(SystemClock.uptimeMillis())
+                continue
+            }
+            val c = event.changes.firstOrNull { it.id == down.id } ?: return
+            if (c.isConsumed) return
+            val at = origin() + c.position
+            if (!c.pressed) {
+                if (!c.previousPressed) return
+                c.consume()
+                released = true
+                release(at)
+                return
+            }
+            c.consume()
+            move(at, c.uptimeMillis)
+        }
+    } finally {
+        if (!released) cancel()
     }
 }
 

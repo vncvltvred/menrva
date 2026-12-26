@@ -262,6 +262,57 @@ class ColorDropFlowTest {
     }
 
     @Test
+    fun cancellingPendingRestedFillRollsBackItsCapturedOwnerNotAnotherSession() {
+        val fallback = Pours(dropMs = 0, slideMs = 0)
+        val original = Pours(dropMs = 100, slideMs = 0)
+        val drops = flow(fallback)
+        var pouredNotice = false
+        var cancelled: Boolean? = null
+        var after = false
+        drops.start(original)
+        drops.begin(Offset(10f, 20f), 0, .3f, poured = { pouredNotice = true }, blocked = {})
+        assertEquals(ColorDropFlow.Fill.PENDING, drops.fill)
+        drops.slide(.7f)
+        drops.cancel { cancelled = it }
+        assertEquals(ColorDropFlow.Fill.NONE, drops.fill)
+        drops.afterFills { after = true }
+        drain { cancelled != null && drops.pending == 0 && after }
+        assertEquals(true, cancelled)
+        assertEquals("drop 10,20", original.calls.first())
+        assertEquals("end false", original.calls.last())
+        assertTrue(original.calls.none { it == "end true" })
+        assertTrue(fallback.calls.isEmpty())
+        assertTrue(!pouredNotice)
+    }
+
+    @Test
+    fun cancellingCompletedRestedFillNeverKeepsItAndUnrestedCancellationNeverPaints() {
+        val owner = Pours(dropMs = 0, slideMs = 0)
+        val drops = flow(owner)
+        drops.start()
+        var cancelled: Boolean? = null
+        drops.cancel { cancelled = it }
+        assertEquals(false, cancelled)
+        assertTrue(owner.calls.isEmpty())
+        drops.start()
+        drops.begin(Offset(5f, 6f), 0, .5f, poured = {}, blocked = {})
+        drain { drops.fill == ColorDropFlow.Fill.POURED && drops.pending == 0 }
+        cancelled = null
+        drops.cancel { cancelled = it }
+        drain { cancelled != null && drops.pending == 0 }
+        assertEquals(true, cancelled)
+        assertEquals(listOf("drop 5,6", "end false"), owner.calls.toList())
+
+        // Ordinary intentional release remains a committed fill.
+        drops.start()
+        var kept: Boolean? = null
+        drops.release(Offset(7f, 8f), 0, .5f, blocked = {}) { kept = it }
+        drain { kept != null && drops.pending == 0 }
+        assertEquals(true, kept)
+        assertEquals(listOf("drop 5,6", "end false", "drop 7,8", "end true"), owner.calls.toList())
+    }
+
+    @Test
     fun withNoFillUnderWayWhatWaitsForThemRunsAtOnce() {
         val drops = flow(Pours())
         var ran = false

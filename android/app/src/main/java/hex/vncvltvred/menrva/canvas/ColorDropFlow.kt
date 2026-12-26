@@ -60,6 +60,7 @@ class ColorDropFlow(
 
     /** Which drag the flow is on: what comes back for an earlier one leaves this one alone. */
     private var drag = 0
+    private var dragPours = pours
 
     /** What the fill's thread last made of a drop, by drag (read and written on that thread only). */
     @Volatile
@@ -75,8 +76,9 @@ class ColorDropFlow(
     private var holding = 0
 
     /** A drag begins: nothing filled yet. */
-    fun start() {
+    fun start(owner: DropPours = pours) {
         drag += 1
+        dragPours = owner
         fill = Fill.NONE
     }
 
@@ -89,15 +91,16 @@ class ColorDropFlow(
         if (fill != Fill.NONE) return
         fill = Fill.PENDING
         val d = drag
+        val owner = dragPours
         submit {
-            val did = pours.drop(at, colour, threshold)
+            val did = owner.drop(at, colour, threshold)
             lastDrop = d to did
             post {
                 if (d == drag && fill == Fill.PENDING) {
                     fill = if (did == DropPours.Dropped.POURED) Fill.POURED else Fill.REFUSED
                     if (did == DropPours.Dropped.POURED) poured()
                 }
-                if (did == DropPours.Dropped.BLOCKED) blocked()
+                if (d == drag && did == DropPours.Dropped.BLOCKED) blocked()
             }
         }
     }
@@ -112,7 +115,8 @@ class ColorDropFlow(
         if (fill != Fill.PENDING && fill != Fill.POURED) return
         // the newest only: one still waiting for the fill's thread takes it
         if (threshold.put(KIND, t) != null) return
-        submit { threshold.remove(KIND)?.let(pours::threshold) }
+        val owner = dragPours
+        submit { threshold.remove(KIND)?.let(owner::threshold) }
     }
 
     /**
@@ -123,6 +127,7 @@ class ColorDropFlow(
     fun release(at: Offset?, colour: Int, threshold: Float, blocked: () -> Unit, done: (Boolean) -> Unit) {
         val made = fill
         val d = drag
+        val owner = dragPours
         fill = Fill.NONE
         // let go before its fill came back, the fill's thread knows how that went
         submit {
@@ -132,16 +137,40 @@ class ColorDropFlow(
                 else -> false
             }
             if (poured) {
-                pours.end(true)
+                owner.end(true)
                 post { done(true) }
                 return@submit
             }
-            val did = at?.let { pours.drop(it, colour, threshold) } ?: DropPours.Dropped.NOTHING
-            if (did == DropPours.Dropped.POURED) pours.end(true)
+            val did = at?.let { owner.drop(it, colour, threshold) } ?: DropPours.Dropped.NOTHING
+            if (did == DropPours.Dropped.POURED) owner.end(true)
             post {
                 if (did == DropPours.Dropped.BLOCKED) blocked()
                 done(did == DropPours.Dropped.POURED)
             }
+        }
+    }
+
+    /**
+     * A real pointer cancellation is not a release over the bar: any provisional
+     * rested or pending fill is taken back, never kept as an undo step. Finish
+     * on the same drag's queued native owner after its outstanding work.
+     */
+    fun cancel(done: (Boolean) -> Unit) {
+        val made = fill
+        val d = drag
+        val owner = dragPours
+        drag += 1 // refuse a late poured/blocked callback for this canceled drag
+        fill = Fill.NONE
+        threshold.remove(KIND)
+        if (made == Fill.NONE || made == Fill.REFUSED) {
+            done(false)
+            return
+        }
+        submit {
+            val poured = made == Fill.POURED ||
+                (made == Fill.PENDING && lastDrop?.let { (of, did) -> of == d && did == DropPours.Dropped.POURED } == true)
+            if (poured) owner.end(false)
+            post { done(poured) }
         }
     }
 
