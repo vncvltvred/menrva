@@ -118,6 +118,9 @@ final class CropTool {
         if reset {
             model.session.cropReset()
         } else {
+            if let reason = model.session.cropMaterialRefusal() {
+                model.showNotice(reason, warning: true)
+            }
             model.session.cropBegin()
         }
         model.refreshView()

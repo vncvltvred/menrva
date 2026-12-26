@@ -4139,6 +4139,9 @@ impl Interface {
             }
             Some(Act::Crop) => {
                 self.open = None;
+                if let Some(reason) = session.crop_material_refusal() {
+                    self.overlays.notice(reason, true);
+                }
                 self.crop.begin(session);
             }
             Some(Act::Study(mode)) => {

@@ -6461,6 +6461,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val (w, _) = canvasSize()
         if (w == 0) return
         // the canvas fitted to the screen and shrunk, in the middle, so the frame's handles are clear
+        if (!reset) session?.cropMaterialRefusal()?.let { showNotice(it, warning = true) }
         if (reset) session?.cropReset() else session?.cropBegin()
         refreshView()
         followView()

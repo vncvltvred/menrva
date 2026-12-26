@@ -9,6 +9,9 @@ use menrva_gpu::{Canvas, Gpu};
 use crate::layers::CANVAS_LAYERS;
 use crate::{CanvasSession, State};
 
+#[cfg(test)]
+mod oil_crop_custody_tests;
+
 /// How long the canvas takes to shrink into place as crop begins.
 const CROP_SHRINK_SECONDS: f32 = 0.3;
 
@@ -20,10 +23,23 @@ const LOST_SAID: &str = crate::message!(
 /// What the apps tell when a smudge stroke couldn't be begun, or couldn't go on.
 const SMUDGE_SAID: &str = crate::message!("There isn't enough graphics memory to smudge on this canvas.");
 
+/// A geometric crop currently copies only visible RGBA, not the
+/// independently owned material plane/age timeline. Even an earlier oil
+/// owner may only be reachable through history, and another crop replaces
+/// the single across-crop carrier or drops redo. Do not imply that exiting
+/// material mode or clearing its visible pixels makes the native stock safe.
+const MATERIAL_CROP_SAID:&str=crate::message!(
+    "Crop and Resize cannot yet preserve private oil material or its retained history. Keep the native artwork and crop a separate ordinary raster copy. No material was changed."
+);
+const PENDING_MATERIAL_CROP_SAID:&str=crate::message!(
+    "Lift the pen before Crop and Resize. The uncommitted Wet Material stroke was not changed."
+);
+
 /// What the apps tell when a crop couldn't be made.
 fn crop_failure_said(e: &menrva_gpu::GpuError) -> String {
     match e {
         menrva_gpu::GpuError::Lost => crate::tr(LOST_SAID),
+        menrva_gpu::GpuError::Failed(reason) if reason==MATERIAL_CROP_SAID => crate::tr(MATERIAL_CROP_SAID),
         _ => crate::tr("The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed."),
     }
     .to_owned()
@@ -53,6 +69,12 @@ fn cropped(
     budget: u64,
     across: Across,
 ) -> Result<Box<Canvas>, menrva_gpu::GpuError> {
+    // This raster constructor is never a material-preserving remap. A
+    // later caller must not fallback to CPU RGBA resampling of private
+    // oil when a native transform is refused.
+    if old.has_oil_state(){
+        return Err(menrva_gpu::GpuError::Failed(MATERIAL_CROP_SAID.to_owned()));
+    }
     let mut canvas = Box::new(Canvas::unfilled(gpu, doc)?);
     canvas.set_resident_budget(budget);
     for &id in ids {
@@ -80,6 +102,16 @@ fn cropped(
 }
 
 impl State {
+    fn crop_material_blocked(&self)->Option<&'static str>{
+        if self.wet_pending.is_some(){return Some(PENDING_MATERIAL_CROP_SAID);}
+        self.retains_oil_material().then_some(MATERIAL_CROP_SAID)
+    }
+    fn refuse_crop_material(&mut self)->bool{
+        let Some(reason)=self.crop_material_blocked()else{return false;};
+        self.crop_edit.failure=Some(crate::tr(reason).to_owned());
+        true
+    }
+
     /// Whether redoing would put an undone crop back: only while nothing new was done since.
     pub(crate) fn crop_redo_ready(&self) -> bool {
         let steps =
@@ -94,11 +126,19 @@ impl State {
 
 #[uniffi::export]
 impl CanvasSession {
+    /// Read-only preflight for the Crop and Resize UI. The editor may
+    /// still change DPI alone. Every actual geometric crop independently
+    /// rechecks at its native mutation owner.
+    pub fn crop_material_refusal(&self)->Option<String>{
+        self.shared.lock().crop_material_blocked().map(|reason|crate::tr(reason).to_owned())
+    }
+
     /// Crops and resizes the canvas, as one undo step: keeps the rectangle `x, y, width, height`
     /// (canvas pixels; it may reach past the edges) turned by `angle` radians about its middle.
     /// With `resample`, what is kept is scaled to `new_width` × `new_height` pixels; otherwise the
-    /// canvas is the rectangle's size. False if the canvas isn't shown yet, or if the GPU couldn't
-    /// make the new canvas (out of memory, its device lost): the canvas is then left as it was,
+    /// canvas is the rectangle's size. False if private oil material or
+    /// its retained history could be lost, the canvas isn't shown yet, or
+    /// the GPU couldn't make the new canvas: the canvas is left as it was
     /// and [`CanvasSession::take_failure`] says why.
     #[allow(clippy::too_many_arguments)]
     pub fn crop_canvas(
@@ -112,11 +152,20 @@ impl CanvasSession {
         new_width: u32,
         new_height: u32,
     ) -> bool {
+        // Reject before any text, transform, pen settlement, document
+        // construction, previous-version marker or allocation. A pending
+        // Wet Material pen can still continue after this refusal.
+        {
+            let mut st=self.shared.lock();
+            if st.refuse_crop_material(){return false;}
+        }
         self.text_end(true);
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if st.refuse_crop_material(){return false;}
         st.finish_stroke();
         st.settle();
+        if st.refuse_crop_material(){return false;}
         if st.canvas.is_none() || st.gpu.is_none() {
             return false;
         }
@@ -139,6 +188,12 @@ impl CanvasSession {
         // in drawing it (one a weak GPU's limits make, logged and lived with as ever) isn't the
         // crop's to fail on
         old.render(gpu, &mut st.doc, None);
+        // A queued owner that became real while the picture was settled
+        // must not enter the visible-only GPU/CPU crop paths either.
+        if old.has_oil_state(){
+            st.crop_edit.failure=Some(crate::tr(MATERIAL_CROP_SAID).to_owned());
+            return false;
+        }
         #[cfg(test)]
         tests::fault_drawing(gpu);
         // the old canvas stays for undo, so this is all more: refused while there is still room,
