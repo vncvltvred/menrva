@@ -73,21 +73,22 @@ pub(crate) struct Pending {
 fn native_rect(r:planes::Rect)->IRect{
     let (x,y,w,h)=r.xywh();IRect::new(x as i32,y as i32,(x+w) as i32,(y+h) as i32)
 }
-fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:planes::Rect)->Result<planes::Region,String>{
-    let raw=if let Some(s)=canvas.store(layer){
+fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:planes::Rect)
+    ->Result<(planes::Region,Option<procraft_gpu::OilMaterialRead>),String>{
+    if let Some(s)=canvas.store(layer){
         if s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
-        // Queue all compact ROI readbacks before waiting for their bytes.
-        let reads=s.planes.iter().map(|id|canvas.start_reading_layer_part(gpu,*id,native_rect(r)))
-            .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-        let data=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-        let data:planes::RawPlanes=data.try_into().map_err(|_|"Incomplete material capture.".to_owned())?;
-        planes::Region::new(r,data).map_err(|e|format!("Material source refused: {e:?}"))?
+        let receipt=canvas.read_oil_material_region(gpu,layer,native_rect(r)).map_err(|e|e.to_string())?;
+        // Keep one bounded CPU copy of the actual capture for independent
+        // exact commit witness; transport receives its own raw staging bytes.
+        let data:planes::RawPlanes=receipt.planes().to_vec().try_into().map_err(|_|"Incomplete material capture.".to_owned())?;
+        let raw=planes::Region::new(r,data).map_err(|e|format!("Material source refused: {e:?}"))?;
+        Ok((raw,Some(receipt)))
     }else{
         let (_,_,w,h)=r.xywh();
         let blank=Film::empty(w as usize,h as usize).map_err(|e|format!("Blank field: {e:?}"))?;
-        planes::Region::of_film(r,&blank).map_err(|e|format!("Blank region: {e:?}"))?
-    };
-    Ok(raw)
+        let raw=planes::Region::of_film(r,&blank).map_err(|e|format!("Blank region: {e:?}"))?;
+        Ok((raw,None))
+    }
 }
 
 impl State {
@@ -208,13 +209,18 @@ impl State {
         let canvas=self.canvas.as_mut().ok_or_else(||"Canvas no longer exists.".to_owned())?;
         let gpu=self.gpu.as_ref().ok_or_else(||"GPU no longer exists.".to_owned())?;
         if canvas.id()!=p.canvas||canvas.layer_version(p.layer)!=p.version{return Err("Material owner changed since pen down; nothing committed.".into())}
-        let captured=capture(canvas,gpu,p.layer,bounds.captured)?;
+        let (captured,source)=capture(canvas,gpu,p.layer,bounds.captured)?;
         let brush=p.settings.brush().map_err(|e|format!("{e:?}"))?;
         let renderer=self.wet_renderer.get_or_insert_with(Renderer::default);
         let Some(edit)=path::stroke(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer)
             .map_err(|e|format!("Wet Material transaction refused: {e:?}"))?else{return Ok(None)};
-        let changed=canvas.commit_oil_material_region(gpu,&self.doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),&edit.visible,edit.raw.planes())
-            .map_err(|e|e.to_string())?;
+        let changed=if let Some(source)=&source{
+            canvas.commit_oil_material_region_from_read(gpu,&self.doc,p.layer,p.canvas,p.version,
+                native_rect(edit.raw.rect()),&edit.visible,edit.raw.planes(),source)
+        }else{
+            canvas.commit_oil_material_region(gpu,&self.doc,p.layer,p.canvas,p.version,
+                native_rect(edit.raw.rect()),&edit.visible,edit.raw.planes())
+        }.map_err(|e|e.to_string())?;
         if !changed{return Ok(None)}
         self.revision+=1;self.info.strokes=self.info.strokes.saturating_add(1);
         Ok(Some(WetReceipt{introduced:brush.stock().volume(),returned:edit.load_after.stock().volume(),

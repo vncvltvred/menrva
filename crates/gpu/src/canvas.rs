@@ -64,7 +64,7 @@ pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
-pub use oil_material::{STORE_OIL_MATERIAL,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,valid_oil_material_planes};
+pub use oil_material::{OilMaterialRead,STORE_OIL_MATERIAL,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,valid_oil_material_planes};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
 

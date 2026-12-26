@@ -60,6 +60,52 @@ fn write(gpu:&Gpu,t:&wgpu::Texture,r:IRect,b:&[u8]){
 }
 struct Staged{ id:LayerId, new:LayerGpu, old:Option<wgpu::Texture> }
 
+/// Exact raw bytes captured from one actual material layer, bound to all of
+/// its layer/plane versions and a checked rectangle. Only Canvas constructs
+/// this witness. It is not a mutable buffer or authorization to change material.
+pub struct OilMaterialRead {
+    canvas:u64, owner:LayerId, version:u64, rect:IRect,
+    ids:Vec<LayerId>, versions:Vec<u64>, raw:Vec<Vec<u8>>,
+}
+
+impl OilMaterialRead {
+    /// The actual raw material region in canonical plane order, read-only.
+    pub fn planes(&self)->&[Vec<u8>]{&self.raw}
+
+    fn current(&self,c:&Canvas,owner:LayerId,rect:IRect)->bool {
+        self.canvas==c.id()&&self.owner==owner&&self.version==c.layer_version(owner)
+            &&self.rect.intersect(rect)==rect&&!rect.is_empty()
+            &&c.store(owner).is_some_and(|s|s.kind==STORE_OIL_MATERIAL&&s.planes==self.ids)
+            &&self.ids.iter().map(|&id|c.layer_version(id)).eq(self.versions.iter().copied())
+    }
+
+    /// Compare every raw byte in the strictly contained destination rectangle,
+    /// without allocating a second cropped image. Caller checks current first.
+    fn same(&self,rect:IRect,planes:&[Vec<u8>])->bool {
+        if planes.len()!=self.raw.len(){return false}
+        let x=(rect.x0-self.rect.x0) as usize;
+        let y=(rect.y0-self.rect.y0) as usize;
+        let stride=self.rect.width() as usize*4;
+        let row=rect.width() as usize*4;
+        self.raw.iter().zip(planes).all(|(old,new)|{
+            new.chunks_exact(row).enumerate().all(|(i,n)|{
+                let start=(y+i)*stride+x*4;
+                old.get(start..start+row)==Some(n)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Only the duplicate commit-side comparison reads, not original capture.
+    static COMPARE_READS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+fn compare_read(){
+    #[cfg(test)]
+    COMPARE_READS.with(|n|n.set(n.get()+1));
+}
+
 impl Canvas{
     /// Internal raw planes are not general drawable/image layer IDs. A
     /// historical-only owner still owns its data until the history expires.
@@ -112,6 +158,26 @@ impl Canvas{
         true
     }
 
+    /// Capture exact raw material bytes and immutable source identity once.
+    /// A later witnessed commit may skip reading the same bytes again; if
+    /// any owner, plane version or rectangle changed, that commit refuses.
+    pub fn read_oil_material_region(&self,gpu:&Gpu,owner:LayerId,rect:IRect)->Result<OilMaterialRead,GpuError>{
+        if gpu.is_lost()||rect.is_empty()||rect.intersect(self.full())!=rect
+            ||self.full().width()>1024||self.full().height()>1024
+            ||self.full().area()>OIL_MATERIAL_MAX_PIXELS as u64||!self.ops.is_empty()
+            ||self.active.is_some()||self.smudge.is_some()||self.held.is_some(){
+            return Err(fail("Invalid or busy oil material source"));
+        }
+        let s=self.store(owner).filter(|s|s.kind==STORE_OIL_MATERIAL&&s.planes.len()==OIL_MATERIAL_PLANES)
+            .ok_or_else(||fail("No current oil material source"))?;
+        let ids=s.planes.clone();
+        let versions=ids.iter().map(|&id|self.layer_version(id)).collect();
+        let reads=ids.iter().map(|&id|self.start_reading_layer_part(gpu,id,rect)).collect::<Result<Vec<_>,_>>()?;
+        let raw=reads.into_iter().map(|r|r.pixels()).collect::<Result<Vec<_>,_>>()?;
+        if !valid_oil_material_planes(&raw,rect.area() as usize){return Err(fail("Invalid captured oil material planes"));}
+        Ok(OilMaterialRead{canvas:self.id(),owner,version:self.layer_version(owner),rect,ids,versions,raw})
+    }
+
     /// Actual explicit material transaction. Caller supplies the exact
     /// source canvas/layer revision from which its region was calculated.
     /// Ok(false) means the bytes were already identical, no new step.
@@ -124,6 +190,23 @@ impl Canvas{
     #[allow(clippy::too_many_arguments)]
     pub fn commit_oil_material_region(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
         expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>])->Result<bool,GpuError>{
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,None)
+    }
+
+    /// Same material transaction, with an exact earlier read of this current
+    /// owner. Source proof can only remove a redundant byte comparison; all
+    /// ordinary validation, private GPU staging and history rules still run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_oil_material_region_from_read(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
+        expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],
+        source:&OilMaterialRead)->Result<bool,GpuError>{
+        self.commit_oil_material_region_inner(gpu,doc,layer,expected_canvas,expected_version,rect,visible,planes,Some(source))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_oil_material_region_inner(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
+        expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>],
+        source:Option<&OilMaterialRead>)->Result<bool,GpuError>{
         let full=self.full();let n=rect.area() as usize;
         if expected_canvas!=self.id()||expected_version!=self.layer_version(layer)
             ||(doc.width(),doc.height())!=self.size()||doc.current()!=layer
@@ -139,6 +222,9 @@ impl Canvas{
         }
         let existing=self.stores.get(&layer).cloned();
         let fresh=existing.is_none();
+        if source.is_some_and(|s|fresh||!s.current(self,layer,rect)){
+            return Err(fail("Stale or mismatched oil material source receipt"));
+        }
         if existing.as_ref().is_some_and(|s|s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=OIL_MATERIAL_PLANES){
             return Err(fail("Selected paint layer carries another store"))
         }
@@ -154,11 +240,22 @@ impl Canvas{
             if visible.iter().all(|&v|v==0)&&planes.iter().all(|p|p.chunks_exact(4).all(|q|q[..3]==[0,0,0])){
                 return Ok(false)
             }
+        } else if let Some(source)=source {
+            // Raw inequality proves a material change even when visible
+            // color has not changed. No duplicate device read is necessary.
+            // Raw equality is not enough: compare actual visible RGBA too.
+            if source.same(rect,planes){
+                compare_read();
+                if self.read_layer_part(gpu,layer,rect)?.as_slice()==visible{return Ok(false)}
+            }
         } else {
-            // Compare the actual current rectangle, not cached color or an
-            // old recipe. A no-op doesn't invalidate redo or mint a revision.
+            // Unwitnessed callers retain the exact old byte comparison;
+            // enqueue every actual read before waiting on its result.
             let incoming=std::iter::once(visible).chain(planes.iter().map(Vec::as_slice));
-            let reads=all.iter().map(|&id|self.start_reading_layer_part(gpu,id,rect)).collect::<Result<Vec<_>,_>>()?;
+            let reads=all.iter().map(|&id|{
+                compare_read();
+                self.start_reading_layer_part(gpu,id,rect)
+            }).collect::<Result<Vec<_>,_>>()?;
             let mut same=true;
             for (read,want) in reads.into_iter().zip(incoming){
                 if read.pixels()?.as_slice()!=want{same=false;}
@@ -323,6 +420,73 @@ mod tests{
         c.put_layer(raw,vec![0;64]);c.clear_layer(raw);
         assert!(c.upload_layer(&gpu,raw,&[0;64]).is_err());
         c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),data);
+    }
+    #[test]
+    fn oil_material_gpu_read_receipt_exact_subrectangle_skips_only_duplicate_reads(){
+        let gpu=Gpu::headless().expect("actual material GPU required");
+        let mut doc=Document::new(64,48);let id=doc.add_layer();
+        let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
+        let r=IRect::new(11,10,29,22);let cap=IRect::new(8,7,32,25);
+        let n=r.area() as usize;
+        let a=planes(n,300);let b=planes(n,600);
+        let vis=[30,25,20,100].repeat(n);
+        let cv=c.id();let rev=c.layer_version(id);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,r,&vis,&a).unwrap());
+        let before=snapshot(&c,&gpu,id);
+        let old=c.read_oil_material_region(&gpu,id,cap).unwrap();
+        let rev=c.layer_version(id);let steps=c.steps_made();
+        let reset=||COMPARE_READS.with(|n|n.replace(0));
+        reset();
+        assert!(!c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&a,&old).unwrap());
+        assert_eq!(reset(),1,"equal raw must still compare actual visible bytes");
+        assert!(c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&b,&old).unwrap());
+        assert_eq!(reset(),0,"actual raw difference needs no repeated read");
+        let changed=snapshot(&c,&gpu,id);
+        assert_eq!(changed.0,before.0);assert_ne!(changed.1,before.1);
+        assert_eq!(c.steps_made(),steps+1);
+        // Stale receipt refuses even with new valid caller revision.
+        let rev=c.layer_version(id);
+        assert!(c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&a,&old).is_err());
+        assert_eq!(reset(),0);assert_eq!(snapshot(&c,&gpu,id),changed);
+        let current=c.read_oil_material_region(&gpu,id,cap).unwrap();
+        // The same document/layer and raw bytes in another actual Canvas
+        // cannot make a receipt authoritative for its owner.
+        let mut foreign=Canvas::new(&gpu,&doc).unwrap();
+        foreign.render(&gpu,&mut doc,None);
+        let fcv=foreign.id();let frev=foreign.layer_version(id);
+        assert_ne!(fcv,cv);
+        assert!(foreign.commit_oil_material_region(&gpu,&doc,id,fcv,frev,r,&vis,&b).unwrap());
+        let foreign_before=snapshot(&foreign,&gpu,id);let fsteps=foreign.steps_made();
+        assert!(foreign.commit_oil_material_region_from_read(&gpu,&doc,id,fcv,foreign.layer_version(id),
+            r,&vis,&a,&current).is_err());
+        assert_eq!(snapshot(&foreign,&gpu,id),foreign_before);assert_eq!(foreign.steps_made(),fsteps);
+        assert_eq!(reset(),0);
+        let outside=IRect::new(0,0,18,12);
+        assert!(c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,outside,&vis,&a,&current).is_err());
+        assert_eq!(reset(),0);
+        // Actual witnessed GPU private-stage allocation failure still
+        // preserves every raw/visible byte, version and history step.
+        let fault_steps=c.steps_made();
+        super::super::tests::material_failure(Some("oil material stage"));
+        let failed=c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis,&a,&current);
+        super::super::tests::material_failure(None);
+        assert!(failed.is_err());
+        assert_eq!(snapshot(&c,&gpu,id),changed);assert_eq!(c.steps_made(),fault_steps);
+        assert_eq!(c.layer_version(id),rev);assert_eq!(reset(),0);
+        // Visible-only changed, same raw: exactly one read and actual commit.
+        let vis2=[50,30,20,100].repeat(n);
+        assert!(c.commit_oil_material_region_from_read(&gpu,&doc,id,cv,rev,r,&vis2,&b,&current).unwrap());
+        assert_eq!(reset(),1);
+        let visible_only=snapshot(&c,&gpu,id);
+        assert_eq!(visible_only.1,changed.1);assert_ne!(visible_only.0,changed.0);
+        let rev=c.layer_version(id);
+        assert!(!c.commit_oil_material_region(&gpu,&doc,id,cv,rev,r,&vis2,&b).unwrap());
+        assert_eq!(reset(),8,"unwitnessed legacy compares all actual planes");
+        // Ordinary native undo retains all exact source bytes.
+        c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),changed);
+        c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),before);
+        c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),changed);
+        assert_eq!(gpu.errors(),0);
     }
     #[test]
     fn oil_material_gpu_real_private_stage_fault_keeps_previous_owner(){
