@@ -588,6 +588,54 @@ fn a_metalness_painted_over_the_material_changes_how_it_shades() {
 }
 
 #[test]
+fn actual_model_invalid_normal_differentials_keep_geometric_normal(){
+    use procraft_gpu::{Light,SurfaceMap};
+    let Some(gpu)=gpu()else{return eprintln!("SKIPPED MODEL NORMAL DIFFERENTIAL NATIVE")};
+    let square="v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n";
+    let faces="f 1/1 2/2 3/3 4/4\n";
+    // A genuine imported rank-one UV chart (V varies, U has collapsed).
+    // It still has actual model geometry, but cannot define two independent
+    // tangent directions for the supplied ordinary normal map.
+    let collapsed=format!("{square}vt 0 0\nvt 0 0\nvt 0 1\nvt 0 1\n{faces}");
+    let valid=format!("{square}vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n{faces}");
+    let mirrored=format!("{square}vt 1 0\nvt 0 0\nvt 0 1\nvt 1 1\n{faces}");
+    let orientation=Orbit{target:[0.,0.,0.],rotation:Orbit::rotation_of(0.,0.),distance:6.,fov:0.9};
+    let make=|source:&str|{
+        let mesh=read_obj(source,None).unwrap();
+        let mut view=MeshView::with_samples(&gpu,&mesh,4,wgpu::TextureFormat::Rgba8Unorm,1);
+        view.orbit=orientation;
+        view.set_base(&gpu,0,[0.5,0.5,0.5]);
+        view.set_material(&gpu,0,1.,0.);
+        // An actual directional variation in the old relative studio lights
+        // makes a valid tangent perturbation visible (not just a flat environment).
+        view.lights=vec![Light{place:[2.,3.,3.],color:[1.;3],intensity:0.65}];
+        view
+    };
+    let normal=|v:[u8;4]|v.repeat(16);
+    let mut bad=make(&collapsed);
+    let plain=draw(&gpu,&mut bad);
+    assert!(pixel(&plain,SIDE/2,SIDE/2)[0]>20,"real visible geometry, not a clear background");
+    // V is otherwise nonzero: previous rank-less derivative code can invent
+    // a sideways normal here, while the geometric surface should remain.
+    bad.set_surface_map(&gpu,0,SurfaceMap::Normal,Some((4,&normal([128,240,160,255]))));
+    assert_eq!(draw(&gpu,&mut bad),plain,"rank-one UV cannot define tangent-space normal");
+    let mut view=make(&valid);
+    let plain=draw(&gpu,&mut view);
+    for map in [[127,128,127,255],[128,128,128,255]]{
+        view.set_surface_map(&gpu,0,SurfaceMap::Normal,Some((4,&normal(map))));
+        assert_eq!(draw(&gpu,&mut view),plain,"near-zero decoded vector has no direction");
+    }
+    view.set_surface_map(&gpu,0,SurfaceMap::Normal,Some((4,&normal([240,128,160,255]))));
+    assert_ne!(draw(&gpu,&mut view),plain,"valid actual normal map still shades geometry");
+    let mut view=make(&mirrored);
+    let plain=draw(&gpu,&mut view);
+    view.set_surface_map(&gpu,0,SurfaceMap::Normal,Some((4,&normal([240,128,160,255]))));
+    assert_ne!(draw(&gpu,&mut view),plain,"mirrored nondegenerate UV remains supported");
+    assert_eq!(gpu.errors(),0);
+    eprintln!("MODEL NORMAL DIFFERENTIAL NATIVE EXECUTED: rank-one UV, zero-map refusal, valid and mirrored actual shading");
+}
+
+#[test]
 fn a_models_own_normal_and_occlusion_maps_shade_it() {
     use procraft_gpu::SurfaceMap;
     let Some(gpu) = gpu() else { return };

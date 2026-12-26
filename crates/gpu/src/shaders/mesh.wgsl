@@ -153,9 +153,34 @@ fn bent(n: vec3<f32>, t: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
     let p1 = cross(n, dp1);
     let tu = p2 * duv1.x + p1 * duv2.x;
     let tv = p2 * duv1.y + p1 * duv2.y;
-    let scale = inverseSqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-20));
     let m = t * 2.0 - 1.0;
-    return normalize(tu * scale * m.x + tv * scale * m.y + n * m.z);
+    // An RGBA8 neutral-center triplet (127/128 in each component) decodes
+    // within sqrt(3)/255 of ZERO, not a meaningful tangent-space direction.
+    // This can also occur when opposite valid directions cancel in filtering.
+    if (!(dot(m, m) > 3.1 / (255.0 * 255.0))) {
+        return n;
+    }
+    let extent2 = max(dot(tu, tu), dot(tv, tv));
+    // No valid differential frame on a rank-zero/invalid chart.
+    if (!(extent2 > 1e-20) || !(extent2 < 1e20)) {
+        return n;
+    }
+    let scale = inverseSqrt(extent2);
+    let u = tu * scale;
+    let v = tv * scale;
+    let area = cross(u, v);
+    // Inspect rank after common normalization. A collapsed U or V, parallel
+    // tangent axes, or an ill-conditioned anisotropy below 1e-6 cannot define
+    // a reliable two-dimensional direction. Refuse perturbing that normal.
+    // Mirrored UVs are valid: only the squared area, not its sign, is tested.
+    if (!(dot(area, area) > 1e-12)) {
+        return n;
+    }
+    let changed = u * m.x + v * m.y + n * m.z;
+    if (!(dot(changed, changed) > 1e-12)) {
+        return n;
+    }
+    return normalize(changed);
 }
 
 @fragment
