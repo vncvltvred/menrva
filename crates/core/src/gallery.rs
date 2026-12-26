@@ -1959,6 +1959,112 @@ fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
     }))
 }
 
+// A move is a distinct admission from an order-file update. In particular, replacing an
+// empty directory on Unix is a successful ordinary rename, not a collision error. That
+// directory may be another accepted artwork's new-folder reservation before its marker is
+// written. Keep the exact source parent and validated member, and publish only to an absent
+// destination leaf with the native exclusive operation.
+struct GalleryMoveSource {
+    parent: OrderDirectory,
+    member: DuplicateDir,
+    stack: bool,
+}
+
+impl GalleryMoveSource {
+    fn capture(store: &ArtworkStore, path: &Path) -> std::io::Result<Self> {
+        use std::path::Component::Normal;
+        let parent = path.parent().ok_or_else(|| duplicate_error("gallery move source has no container"))?;
+        let leaf = path.strip_prefix(parent).ok();
+        if !store.owns_listing(parent) || is_deleted(path)
+            || !leaf.is_some_and(|p| { let mut c = p.components(); matches!((c.next(), c.next()), (Some(Normal(_)), None)) })
+        {
+            return Err(duplicate_error("gallery move source is not a local direct member"));
+        }
+        let parent = OrderDirectory::capture(parent)?;
+        let member = DuplicateDir::capture(path)?;
+        let stack = match listing_controls(path) {
+            Some((true, false)) if read_artwork(path).is_some() => false,
+            Some((false, true)) if parent.pin.path == store.root && listing_stack_named(path) => true,
+            _ => return Err(duplicate_error("gallery move source is not a published artwork or top-level stack")),
+        };
+        let captured = Self { parent, member, stack };
+        captured.verify()?;
+        Ok(captured)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.parent.verify()?;
+        self.member.verify()?;
+        if listing_controls(&self.member.path) != Some((!self.stack, self.stack))
+            || being_made(&self.member.path)
+        {
+            return Err(duplicate_error("gallery move source changed kind or is being made"));
+        }
+        self.parent.verify()
+    }
+
+    fn move_into(&self, destination: &OrderAdmission) -> std::io::Result<()> {
+        self.verify()?;
+        destination.verify()?;
+        let into = destination.dir();
+        if self.stack && into.pin.path != destination.root.pin.path {
+            return Err(duplicate_error("gallery stacks cannot be nested"));
+        }
+        if self.parent.pin.path == into.pin.path {
+            return Ok(()); // ordering within this very directory does not rename it
+        }
+        let leaf = self.member.path.file_name().ok_or_else(|| duplicate_error("gallery move source has no name"))?;
+        exclusive_gallery_move(&self.parent, leaf, into)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags};
+    from.verify()?;
+    into.verify()?;
+    // Pinned rustix 1.1.5 maps NOREPLACE to RENAME_NOREPLACE on Linux/Android
+    // and RENAME_EXCL on Apple. Directory hard-links are not a fallback.
+    // If the primitive/filesystem refuses, the artwork remains in its old place.
+    renameat_with(&from.pin._file, leaf, &into.pin._file, leaf, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    // OrderDirectory already holds both real parent directories without delete sharing.
+    // Resolve only the parents, not the destination leaf (which must not exist).
+    let wide = |parent: &Path| -> std::io::Result<Vec<u16>> {
+        let mut path: Vec<u16> = fs::canonicalize(parent)?.join(leaf).as_os_str().encode_wide().collect();
+        if path.contains(&0) { return Err(duplicate_error("invalid gallery move path")); }
+        path.push(0);
+        Ok(path)
+    };
+    from.verify()?;
+    into.verify()?;
+    let source = wide(&from.pin.path)?;
+    let destination = wide(&into.pin.path)?;
+    from.verify()?;
+    into.verify()?;
+    // SAFETY: terminated buffers live for the synchronous call. Flags 0 prohibit
+    // replacement, cross-volume copy, and delayed moves. Failure keeps the source.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+fn exclusive_gallery_move(_: &OrderDirectory, _: &std::ffi::OsStr, _: &OrderDirectory) -> std::io::Result<()> {
+    Err(duplicate_error("exclusive gallery moves are unavailable on this platform"))
+}
+
 // Exact member names, with cheap stable Unix device/inode evidence and conservative Windows
 // creation/attribute evidence; the publication directory itself is retained by actual handle.
 #[derive(PartialEq, Eq)]
@@ -2482,6 +2588,17 @@ impl ArtworkStore {
         let _keeping = keeping();
         let Some(snapshot) = self.order(&self.root) else { return PathBuf::new(); };
         let before = &snapshot.names;
+        // Empty stack creation remains valid. Every supplied nonempty selection must
+        // be an actual, distinct root artwork before creating a new stack.
+        let mut sources = Vec::with_capacity(artworks.len());
+        let mut admitted = std::collections::HashSet::new();
+        for path in artworks {
+            let Ok(source) = GalleryMoveSource::capture(self, path) else { return PathBuf::new(); };
+            if source.stack || source.parent.pin.path != self.root || !admitted.insert(path) {
+                return PathBuf::new();
+            }
+            sources.push(source);
+        }
         let names: Vec<String> = artworks.iter().map(|a| name_of(a)).collect();
         let inside: Vec<String> = if place.is_some() {
             names.clone()
@@ -2497,9 +2614,9 @@ impl ArtworkStore {
         if !write_stack_name(&dir, STACK) { let _ = fs::remove_dir(&dir); return PathBuf::new(); }
         let Some(child) = self.order(&dir) else { return dir; };
         let mut taken = Vec::new();
-        for a in artworks {
+        for source in &sources {
             if snapshot.admission.verify().is_err() || child.admission.verify().is_err() { break; }
-            if fs::rename(a, dir.join(name_of(a))).is_ok() { taken.push(name_of(a)); }
+            if source.move_into(&child.admission).is_ok() { taken.push(name_of(&source.member.path)); }
         }
         let inside: Vec<String> = inside.into_iter().filter(|n| taken.contains(n)).collect();
         child.commit(&inside, None);
@@ -2873,9 +2990,11 @@ impl ArtworkStore {
         let _keeping = keeping();
         let dir = PathBuf::from(dir);
         let into = into.map_or_else(|| self.parent_of(&dir), PathBuf::from);
+        let Ok(source) = GalleryMoveSource::capture(self, &dir) else { return; };
+        if source.stack && into != self.root { return; }
         let Some(snapshot) = self.order(&into) else { return; };
-        if snapshot.admission.verify().is_err() { return; }
-        if dir.parent() != Some(into.as_path()) && fs::rename(&dir, into.join(name_of(&dir))).is_err() {
+        if let Err(e) = source.move_into(&snapshot.admission) {
+            log::warn!("gallery move refused: {e}");
             return;
         }
         snapshot.commit(&moved(&snapshot.names, &name_of(&dir), to), None);
@@ -2886,13 +3005,18 @@ impl ArtworkStore {
     pub fn put_onto(&self, dir: String, onto: String) {
         let _keeping = keeping();
         let (dir, onto) = (PathBuf::from(dir), PathBuf::from(onto));
-        if !onto.join(STACK_FILE).is_file() {
+        if dir == onto { return; }
+        let Ok(source) = GalleryMoveSource::capture(self, &dir) else { return; };
+        let Ok(target) = GalleryMoveSource::capture(self, &onto) else { return; };
+        if source.stack || source.parent.pin.path != self.root || target.parent.pin.path != self.root { return; }
+        if !target.stack {
             self.make_stack(&[dir, onto.clone()], Some(&onto));
             return;
         }
         let Some(snapshot) = self.order(&onto) else { return; };
-        if snapshot.admission.verify().is_err() { return; }
-        if fs::rename(&dir, onto.join(name_of(&dir))).is_err() {
+        if target.verify().is_err() { return; }
+        if let Err(e) = source.move_into(&snapshot.admission) {
+            log::warn!("gallery stack drop refused: {e}");
             return;
         }
         snapshot.commit(&moved(&snapshot.names, &name_of(&dir), 0), None);
@@ -2955,9 +3079,9 @@ impl ArtworkStore {
         // each moved whole or left where it is (a folder of that name there already, or a move
         // that failed): nothing is lost either way
         let take_in = |from: &Path| {
-            let to = into.join(name_of(from));
-            root_snapshot.admission.verify().is_ok() && into_snapshot.admission.verify().is_ok()
-                && !to.exists() && fs::rename(from, &to).is_ok()
+            if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() { return false; }
+            let Ok(source) = GalleryMoveSource::capture(self, from) else { return false; };
+            !source.stack && source.move_into(&into_snapshot.admission).is_ok()
         };
         let mut inside: Vec<String> = Vec::new();
         for p in &picked {
@@ -3895,6 +4019,65 @@ mod tests {
         assert_ne!(Path::new(&made), Path::new(&dirs["One"]));
         assert_eq!(shown(&store, None), names(&["Stack[A,F]", "One[B,C,D,E]"]));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_gallery_move_never_clobbers_empty_child_reservation_or_nests_stack() {
+        let (root, store, dirs) = mixed_gallery();
+        let a = PathBuf::from(&dirs["A"]);
+        let target = PathBuf::from(&dirs["One"]);
+        let clash = target.join(a.file_name().unwrap());
+        // Represents the exact gap between another new artwork's exclusive
+        // directory reservation and writing its first marker/document. Unix
+        // ordinary rename would silently replace even this empty directory.
+        fs::create_dir(&clash).unwrap();
+        let empty_identity = DuplicateDir::capture(&clash).unwrap();
+        let a_before = fs::read(a.join(ARTWORK_FILE)).unwrap();
+        store.move_entry(dirs["A"].clone(), 0, Some(dirs["One"].clone()));
+        assert_eq!(fs::read(a.join(ARTWORK_FILE)).unwrap(), a_before);
+        empty_identity.verify().unwrap();
+        assert!(fs::read_dir(&clash).unwrap().next().is_none());
+        store.put_onto(dirs["A"].clone(), dirs["One"].clone());
+        assert_eq!(fs::read(a.join(ARTWORK_FILE)).unwrap(), a_before);
+        empty_identity.verify().unwrap();
+        assert!(fs::read_dir(&clash).unwrap().next().is_none());
+        drop(empty_identity);
+        fs::remove_dir(&clash).unwrap();
+        // A legitimate direct drop after removing the collision is still
+        // ordered first; the cover's first artwork becomes the moved one.
+        store.put_onto(dirs["A"].clone(), dirs["One"].clone());
+        assert!(!a.exists());
+        assert_eq!(fs::read(clash.join(ARTWORK_FILE)).unwrap(), a_before);
+        assert_eq!(shown(&store, Some(dirs["One"].clone()))[0], "A");
+        let nested = target.join(name_of(Path::new(&dirs["Two"])));
+        store.move_entry(dirs["Two"].clone(),0,Some(dirs["One"].clone()));
+        store.put_onto(dirs["Two"].clone(),dirs["One"].clone());
+        assert!(Path::new(&dirs["Two"]).join(STACK_FILE).is_file());
+        assert!(!nested.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gallery_moves_refuse_foreign_and_stale_member_paths_without_touching_either_tree() {
+        let (root, store, dirs) = mixed_gallery();
+        let other = std::env::temp_dir().join(format!("menrva-foreign-move-{}",fresh_name()));
+        let external = ArtworkStore::open(other.to_string_lossy().into_owned());
+        let foreign = artwork(&external,"Foreign",None);
+        let path = PathBuf::from(&foreign);
+        let before = fs::read(path.join(ARTWORK_FILE)).unwrap();
+        let local = PathBuf::from(&dirs["A"]);
+        let local_before = fs::read(local.join(ARTWORK_FILE)).unwrap();
+        store.move_entry(foreign.clone(),0,Some(dirs["One"].clone()));
+        store.put_onto(dirs["A"].clone(),foreign.clone());
+        assert!(store.stack(vec![foreign.clone()]).is_empty());
+        assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(),before);
+        assert_eq!(fs::read(local.join(ARTWORK_FILE)).unwrap(),local_before);
+        assert!(!Path::new(&dirs["One"]).join(name_of(&path)).exists());
+        let stale = root.join("absent");
+        store.move_entry(stale.to_string_lossy().into_owned(),0,None);
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(other);
     }
 
     #[test]
