@@ -163,8 +163,10 @@ mod tests {
     thread_local! { static FRAME_TIME:std::cell::Cell<f64>=const{std::cell::Cell::new(0.)}; }
     fn frame(ctx:&Context,p:&mut Panel,s:&CanvasSession,events:Vec<Event>){
         let time=FRAME_TIME.with(|t|{let n=t.get()+0.25;t.set(n);n});
-        let _=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1000.,1500.))),
+        let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1000.,1500.))),
             time:Some(time),events,..Default::default()},|ui|p.show(ui,s));
+        // No painter is installed in this native widget fixture.
+        output.textures_delta.clear();
     }
     fn click(ctx:&Context,p:&mut Panel,s:&CanvasSession,rect:Rect){
         let pos=rect.center();

@@ -563,10 +563,12 @@ mod tests{
         let mut time=0.0;
         let mut frame=|d:&mut BoundaryExchangeDraft,events:Vec<Event>|{
             time+=1./60.;
-            ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(800.,600.))),
+            let mut output=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(800.,600.))),
                 time:Some(time),events,..Default::default()},|ui|{
                 d.show(ui,|ui,label,value|number(ui,label,value,0.0..=1.0,0.01));
-            })
+            });
+            // This test inspects the actual widgets without installing a painter.
+            output.textures_delta.clear();
         };
         let click=|at,pressed|vec![Event::PointerMoved(at),Event::PointerButton{
             pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}];

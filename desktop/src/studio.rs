@@ -3478,14 +3478,23 @@ mod tests {
         open.frame(vec![Event::PointerMoved(point)]);
         open.frame(vec![button(point, true)]);
         let mut raw = initial[0];
-        for x in [point.x - 0.60 * travels[0], point.x - 0.60 * travels[0] + 0.375, tracks[0].0.x - 30.0] {
+        let mut previous_min = initial[1];
+        for (i, x) in [point.x - 0.60 * travels[0], point.x - 0.60 * travels[0] + 0.375, tracks[0].0.x - 30.0].into_iter().enumerate() {
             let next = pos2(x, point.y);
             raw = (raw + (next.x - point.x) / travels[0]).clamp(0.0, 1.0);
             let shapes = open.frame(vec![Event::PointerMoved(next)]);
             assert_eq!(open.studio.value("max_size").to_bits(), raw.to_bits(), "exact fractional drag request");
             let sizes = check(&open, &shapes);
-            assert_eq!(sizes[0].to_bits(), sizes[1].to_bits());
+            // Lowering maximum clamps minimum; a fractional reversal raises
+            // maximum without raising the already-clamped minimum.
+            assert_eq!(sizes[1].to_bits(), previous_min.min(sizes[0]).to_bits());
+            if i == 1 {
+                assert!(sizes[0] > sizes[1], "fractional reversal leaves minimum at previous cap");
+            } else {
+                assert_eq!(sizes[0].to_bits(), sizes[1].to_bits());
+            }
             assert_eq!(open.studio.value("min_size").to_bits(), sizes[1].to_bits());
+            previous_min = sizes[1];
             point = next;
         }
         assert_eq!(raw.to_bits(), 0.0f32.to_bits());
