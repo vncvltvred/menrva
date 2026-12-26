@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: 0BSD
+pkgbase=menrva-bin
+pkgname=('menrva-bin' 'menrva-webview-bin')
+pkgver=@PKGVER@
+pkgrel=1
+arch=('x86_64')
+url='https://github.com/vncvltvred/procraft-munsell'
+license=('MIT OR Apache-2.0')
+source=('menrva-@VERSION@-linux-x86_64.tar.gz')
+sha256sums=('@SHA256@')
+options=('!strip' '!debug')
+
+package_menrva-bin() {
+    pkgdesc='Menrva painting, drawing and sketching studio'
+    provides=("menrva=$pkgver-$pkgrel")
+    conflicts=('menrva')
+    depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcb' 'libxcursor' 'libxi' 'vulkan-icd-loader' 'dbus' 'zenity' 'xdg-utils')
+    optdepends=('menrva-webview-bin: optional plugin web panels' 'ffmpeg: timeline and video' 'poppler: PDF import' 'libglvnd: OpenGL fallback')
+    cd "$srcdir/menrva-@VERSION@-linux-x86_64"
+    install -Dm755 bin/menrva "$pkgdir/usr/bin/menrva"
+    install -Dm644 share/applications/procraft.desktop "$pkgdir/usr/share/applications/hex.vncvltvred.menrva.desktop"
+    install -Dm644 share/mime/packages/procraft.xml "$pkgdir/usr/share/mime/packages/hex.vncvltvred.menrva.xml"
+    local edge
+    for edge in 16 24 32 48 64 128 256 512; do
+        install -Dm644 "share/icons/hicolor/${edge}x${edge}/apps/menrva.png" "$pkgdir/usr/share/icons/hicolor/${edge}x${edge}/apps/menrva.png"
+    done
+    local file
+    for file in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
+        install -Dm644 "share/doc/procraft/$file" "$pkgdir/usr/share/licenses/$pkgname/$file"
+    done
+    install -d "$pkgdir/usr/share/doc/menrva"
+    cp -a share/doc/procraft/papirus "$pkgdir/usr/share/doc/menrva/"
+}
+
+package_menrva-webview-bin() {
+    pkgdesc='Optional native WebKitGTK adapter for Menrva'
+    depends=("menrva-bin=$pkgver-$pkgrel" 'webkit2gtk-4.1')
+    cd "$srcdir/menrva-@VERSION@-linux-x86_64"
+    install -Dm755 lib/procraft/libprocraft_web_view.so "$pkgdir/usr/lib/menrva/libprocraft_web_view.so"
+    local file
+    for file in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
+        install -Dm644 "share/doc/procraft/$file" "$pkgdir/usr/share/licenses/$pkgname/$file"
+    done
+}

@@ -1,0 +1,50 @@
+name: Native Arch Linux package qualification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Menrva release tag containing native package support
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Validate release and exact archive
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$(mktemp)"
+          GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
+          version="$(sed -n 's/^version=//p' "$receipt")"
+          test "$TAG" = "v$version"
+          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          grep -F '../lib/menrva' desktop/src/web_view/loader.rs >/dev/null
+          mkdir -p input artifacts
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-x86_64.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B packaging/linux/arch/prepare.py --version "$version" --archive "input/menrva-$version-linux-x86_64.tar.gz" --checksums input/SHA256SUMS.txt --check
+          printf 'MENRVA_ARCH_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Native makepkg and disposable installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=archlinux:base-devel
+          docker pull "$image"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$image" > artifacts/container-image.txt
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$image" /bin/bash /src/packaging/linux/arch/native-test.sh "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-linux-x86_64
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error

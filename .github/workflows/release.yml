@@ -109,6 +109,7 @@ jobs:
           python3 -B packaging/linux/package-custody-test.py
           python3 -B packaging/linux/tar-payload-test.py
           python3 -B packaging/linux/rpm/test.py
+          python3 -B packaging/linux/arch/test.py
           bash packaging/macos/signing-test.sh
           python3 -I packaging/rebrand-test.py
           python3 -I packaging/iphone-mini-test.py
