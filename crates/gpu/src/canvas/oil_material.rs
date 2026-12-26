@@ -1,0 +1,343 @@
+//! Bounded explicit material-region transaction, separate from the legacy
+//! smudge relief store. Raw data is opaque RGBA8, never blended/sampled.
+//! Mathematical pigment admission and display synthesis belong to the
+//! caller; this owner validates quantities and commits their exact bytes.
+use super::{Canvas,LayerGpu,LayerStore,Snapshot,Step,LAYER_FORMAT,copy_at,extent,texture_descriptor};
+use super::store::PLANE_IDS;
+use crate::{Gpu,GpuError};
+use procraft_engine::{document::{Document,LayerId,LayerKind},geom::IRect};
+
+pub const STORE_OIL_MATERIAL:u32=3;
+pub const OIL_MATERIAL_PLANES:usize=7;
+pub const OIL_MATERIAL_MAX_PIXELS:usize=1024*1024;
+pub fn is_oil_kind(kind:u32)->bool{matches!(kind,super::STORE_OIL_RELIEF|STORE_OIL_MATERIAL)}
+fn fail(why:&str)->GpuError{GpuError::Failed(why.to_owned())}
+
+/// The seven plane RGB triples concatenate to 21 bytes per cell:
+/// [mobile0 LE16,fixed0 LE16,...,mobile4 LE16,fixed4 LE16,reserved0].
+/// Every alpha is 255, including empty cells. No inference from display RGB.
+pub fn valid_oil_material_planes(planes:&[Vec<u8>],pixels:usize)->bool{
+    if pixels==0||pixels>OIL_MATERIAL_MAX_PIXELS||planes.len()!=OIL_MATERIAL_PLANES{return false}
+    let Some(bytes)=pixels.checked_mul(4)else{return false};
+    if planes.iter().any(|p|p.len()!=bytes){return false}
+    for i in 0..pixels{
+        let mut raw=[0u8;21];
+        for (j,p) in planes.iter().enumerate(){
+            let Some(q)=p.get(4*i..4*i+4)else{return false};
+            if q[3]!=255{return false}
+            raw[3*j..3*j+3].copy_from_slice(&q[..3]);
+        }
+        let sum=raw[..20].chunks_exact(2).map(|p|u32::from(u16::from_le_bytes([p[0],p[1]]))).sum::<u32>();
+        if raw[20]!=0||sum>65535{return false}
+    }
+    true
+}
+fn valid_visible(visible:&[u8],pixels:usize)->bool{
+    pixels.checked_mul(4)==Some(visible.len())&&visible.chunks_exact(4).all(|q|q[..3].iter().all(|&v|v<=q[3]))
+}
+fn visible_matches_empty(visible:&[u8],planes:&[Vec<u8>])->bool{
+    visible.chunks_exact(4).enumerate().all(|(i,q)|q[3]==0||planes.iter().any(|p|p[4*i..4*i+3].iter().any(|&v|v!=0)))
+}
+fn gpu_layer(gpu:&Gpu,w:u32,h:u32,material:bool)->LayerGpu{
+    // The visible layer retains all ordinary layer texture usage flags so
+    // future normal editing after explicit flatten is still legal.
+    // Data textures can later enter the generic spare pool. Retain the actual
+    // layer usage flags, notably storage-binding on capable wet GPU paths.
+    let mut desc=texture_descriptor(gpu,"layer",w,h,LAYER_FORMAT);
+    if material{
+        desc.label=Some("oil material stage");
+        #[cfg(test)]
+        if super::tests::fails("oil material stage"){desc.size.width=gpu.device.limits().max_texture_dimension_2d+1;}
+    }
+    let t=gpu.texture(&desc);
+    let view=t.create_view(&wgpu::TextureViewDescriptor::default());
+    LayerGpu{texture:t,view}
+}
+fn write(gpu:&Gpu,t:&wgpu::Texture,r:IRect,b:&[u8]){
+    gpu.queue.write_texture(copy_at(t,r.x0,r.y0),b,
+        wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(r.width()*4),rows_per_image:Some(r.height())},
+        extent(r.width(),r.height()));
+}
+struct Staged{ id:LayerId, new:LayerGpu, old:Option<wgpu::Texture> }
+
+impl Canvas{
+    /// Internal raw planes are not general drawable/image layer IDs. A
+    /// historical-only owner still owns its data until the history expires.
+    pub(super) fn oil_material_reserved_plane(&self,id:LayerId)->bool{
+        let holds=|s:&LayerStore|s.kind==STORE_OIL_MATERIAL&&s.planes.contains(&id);
+        self.stores.values().any(holds)||self.undo.iter().chain(&self.redo)
+            .any(|step|step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(holds)))
+    }
+    fn oil_material_plane_ids(&self)->Result<Vec<LayerId>,GpuError>{
+        let end=self.next_plane.checked_add(OIL_MATERIAL_PLANES as u64).filter(|&v|v<PLANE_IDS)
+            .ok_or_else(||fail("Material plane IDs exhausted"))?;
+        let ids:Vec<LayerId>=(self.next_plane+1..=end).map(|v|LayerId(PLANE_IDS+v)).collect();
+        // Do not allow malformed prior history to reuse an actual plane ID.
+        if ids.iter().any(|id|self.layers.contains_key(id)||self.parked.contains_key(id)
+            ||self.stores.values().any(|s|s.planes.contains(id))
+            ||self.undo.iter().chain(&self.redo).any(|step|step.pixels.iter().any(|p|p.layer==*id)
+                ||step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(|s|s.planes.contains(id))))){
+            return Err(fail("Material plane ID already owned"))
+        }
+        Ok(ids)
+    }
+    /// Opening a saved kind3 store, not an undo step. Exact raw payload
+    /// validated before any live ownership changes. All textures allocated
+    /// and uploaded privately first; failure leaves previous store intact.
+    pub(super) fn put_oil_material_store(&mut self,gpu:&Gpu,layer:LayerId,planes:&[Vec<u8>])->bool{
+        let n=self.full().area() as usize;
+        if !(self.layers.contains_key(&layer)||self.parked.contains_key(&layer))
+            ||self.full().width()>1024||self.full().height()>1024
+            ||!valid_oil_material_planes(planes,n)
+            ||self.read_layer(gpu,layer).ok().is_none_or(|v|!valid_visible(&v,n)||!visible_matches_empty(&v,planes))
+            ||self.stores.contains_key(&layer)
+            ||self.stores.iter().any(|(id,s)|*id!=layer&&is_oil_kind(s.kind)){
+            return false
+        }
+        let Ok(ids)=self.oil_material_plane_ids()else{return false};
+        let (w,h)=self.size();let full=self.full();
+        let Ok(made)=gpu.checked(||{
+            let mut made=Vec::with_capacity(OIL_MATERIAL_PLANES);
+            for bytes in planes{
+                let g=gpu_layer(gpu,w,h,true);
+                write(gpu,&g.texture,full,bytes);made.push(g);
+            }
+            made
+        })else{return false};
+        self.next_plane+=OIL_MATERIAL_PLANES as u64;
+        for (&id,g) in ids.iter().zip(made){self.layers.insert(id,g);self.touched(id);}
+        self.stores.insert(layer,LayerStore{kind:STORE_OIL_MATERIAL,planes:ids});
+        self.touched(layer);
+        self.invalidate();
+        true
+    }
+
+    /// Actual explicit material transaction. Caller supplies the exact
+    /// source canvas/layer revision from which its region was calculated.
+    /// Ok(false) means the bytes were already identical, no new step.
+    /// Any invalid/stale input is Err before a live write. GPU work is
+    /// performed against private replacement textures under checked(), then
+    /// installed together. This whole-texture pilot prioritizes rollback;
+    /// history budgets count the old full textures, size is firmly bounded.
+    /// First admission uses a truly empty ordinary paint layer, not a
+    /// reconstructed approximation of previously painted RGB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_oil_material_region(&mut self,gpu:&Gpu,doc:&Document,layer:LayerId,
+        expected_canvas:u64,expected_version:u64,rect:IRect,visible:&[u8],planes:&[Vec<u8>])->Result<bool,GpuError>{
+        let full=self.full();let n=rect.area() as usize;
+        if expected_canvas!=self.id()||expected_version!=self.layer_version(layer)
+            ||(doc.width(),doc.height())!=self.size()||doc.current()!=layer
+            ||!super::store::oil_document(doc)||full.width()>1024||full.height()>1024||full.area()>OIL_MATERIAL_MAX_PIXELS as u64
+            ||rect.is_empty()||rect.intersect(full)!=rect||!valid_visible(visible,n)||!valid_oil_material_planes(planes,n)||!visible_matches_empty(visible,planes)
+            ||doc.is_locked(layer)||doc.unseen(layer).is_some()
+            ||doc.layer(layer).is_none_or(|l|l.kind!=LayerKind::Paint||l.drawn_from_data()||l.alpha_lock)
+            ||!self.ops.is_empty()||self.active.is_some()||self.smudge.is_some()||self.held.is_some()
+            ||self.transforming.is_some()||!self.transform_more.is_empty()||self.pencil.is_some()
+            ||self.liquify.is_some()||self.fill_preview.is_some()||self.has_selection()||self.mark.is_some()
+            ||self.relaying||self.catching_up||self.stores.iter().any(|(id,s)|*id!=layer&&is_oil_kind(s.kind)){
+            return Err(fail("Invalid, stale or busy oil material region owner"))
+        }
+        let existing=self.stores.get(&layer).cloned();
+        let fresh=existing.is_none();
+        if existing.as_ref().is_some_and(|s|s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=OIL_MATERIAL_PLANES){
+            return Err(fail("Selected paint layer carries another store"))
+        }
+        if fresh && self.read_layer(gpu,layer)?.iter().any(|&v|v!=0){
+            return Err(fail("Oil material requires an actually blank layer"))
+        }
+        let ids=if let Some(s)=&existing{s.planes.clone()}else{self.oil_material_plane_ids()?};
+        let all:Vec<_>=std::iter::once(layer).chain(ids.iter().copied()).collect();
+        let mut unique=std::collections::HashSet::with_capacity(all.len());
+        if all.iter().any(|id|!unique.insert(*id)){return Err(fail("Aliased material plane"))}
+        if fresh {
+            // A blank click is not a store or a history entry.
+            if visible.iter().all(|&v|v==0)&&planes.iter().all(|p|p.chunks_exact(4).all(|q|q[..3]==[0,0,0])){
+                return Ok(false)
+            }
+        } else {
+            // Compare the actual current rectangle, not cached color or an
+            // old recipe. A no-op doesn't invalidate redo or mint a revision.
+            let incoming=std::iter::once(visible).chain(planes.iter().map(Vec::as_slice));
+            let reads=all.iter().map(|&id|self.start_reading_layer_part(gpu,id,rect)).collect::<Result<Vec<_>,_>>()?;
+            let mut same=true;
+            for (read,want) in reads.into_iter().zip(incoming){
+                if read.pixels()?.as_slice()!=want{same=false;}
+            }
+            if same{return Ok(false)}
+        }
+        let (w,h)=self.size();
+        let staged=gpu.checked(||->Result<Vec<Staged>,GpuError>{
+            let mut out=Vec::with_capacity(all.len());
+            let mut encoder=gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("oil material private stage")});
+            for (i,&id) in all.iter().enumerate(){
+                let new=gpu_layer(gpu,w,h,i!=0);
+                let old=if fresh&&i!=0{
+                    // New empty raw planes must be opaque zero, not clear.
+                    let mut zero=vec![0u8;full.area() as usize*4];
+                    for q in zero.chunks_exact_mut(4){q[3]=255;}
+                    write(gpu,&new.texture,full,&zero);
+                    None
+                }else{
+                    // Parked planes after reopen can be staged without
+                    // mutating the actual owner or needing resident space.
+                    let old=if let Some(g)=self.layers.get(&id){g.texture.clone()}else{
+                        let pixels=self.read_layer(gpu,id)?;
+                        let g=gpu_layer(gpu,w,h,i!=0);
+                        write(gpu,&g.texture,full,&pixels);g.texture
+                    };
+                    gpu.copy_texture_to_texture(&mut encoder,copy_at(&old,0,0),copy_at(&new.texture,0,0),extent(w,h));
+                    Some(old)
+                };
+                out.push(Staged{id,new,old});
+            }
+            // Full old copies ordered before the explicit rectangle writes.
+            gpu.queue.submit([encoder.finish()]);
+            for (stage,bytes) in out.iter().zip(std::iter::once(visible).chain(planes.iter().map(Vec::as_slice))){
+                write(gpu,&stage.new.texture,rect,bytes);
+            }
+            Ok(out)
+        })??;
+        let mut snapshots=Vec::with_capacity(staged.len());
+        for stage in staged{
+            if let Some(old)=stage.old{snapshots.push(Snapshot::on_gpu(stage.id,full,old));}
+            self.layers.insert(stage.id,stage.new);
+            self.parked.remove(&stage.id);self.pictures.remove(&stage.id);
+            self.touched(stage.id);self.needed_at.insert(stage.id,self.renders);
+        }
+        // Existing store and its complete raw planes appear together in this
+        // step, so dry_changed leaves it. First admission pushes before
+        // installing the new store: undo removes it, redo retains its real
+        // plane IDs through the inverse store step. No raw plane can be
+        // mistaken for the visible layer.
+        let stores=if fresh{vec![(layer,None)]}else{Vec::new()};
+        self.push_step(Step{made:0,name:Some("Oil material edit".into()),doc:None,pixels:snapshots,
+            selection:None,flip:None,stores});
+        if fresh{
+            self.next_plane+=OIL_MATERIAL_PLANES as u64;
+            self.stores.insert(layer,LayerStore{kind:STORE_OIL_MATERIAL,planes:ids});
+        }
+        self.layers_most=self.layers_most.max(self.layers.len());
+        self.collect_layers(doc);
+        self.invalidate();
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn planes(n:usize,amount:u16)->Vec<Vec<u8>>{
+        let mut p=vec![vec![0;n*4];7];
+        for v in &mut p{for q in v.chunks_exact_mut(4){q[3]=255;}}
+        for q in p[0].chunks_exact_mut(4){q[..2].copy_from_slice(&amount.to_le_bytes());}
+        p
+    }
+    fn snapshot(c:&Canvas,g:&Gpu,id:LayerId)->(Vec<u8>,Option<Vec<Vec<u8>>>){
+        (c.read_layer(g,id).unwrap(),c.store(id).map(|s|s.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect()))
+    }
+    #[test]
+    fn oil_material_gpu_transaction_actual_first_second_undo_redo_blank_stale_and_noop(){
+        let gpu=Gpu::headless().expect("actual material GPU required");
+        let mut doc=Document::new(8,6);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
+        c.render(&gpu,&mut doc,None);
+        let rect=IRect::new(2,1,5,3);let n=rect.area() as usize;
+        let vis=vec![20,15,10,40].repeat(n);let p=planes(n,300);
+        let blank=snapshot(&c,&gpu,id);let steps=c.steps_made();let cv=c.id();let rev=c.layer_version(id);
+        let mut invalid=p.clone();invalid[6][2]=1;
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&invalid).is_err());
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv.wrapping_add(1),rev,rect,&vis,&p).is_err());
+        assert_eq!(snapshot(&c,&gpu,id),blank);assert_eq!(c.steps_made(),steps);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p).unwrap());
+        let first=snapshot(&c,&gpu,id);assert_eq!(c.steps_made(),steps+1);
+        let data=first.1.as_ref().unwrap();assert!(valid_oil_material_planes(data,48));
+        assert_eq!(&data[0][0..4],&[0,0,0,255]);assert_eq!(&data[0][(8+2)*4..(8+2)*4+4],&[44,1,0,255]);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p).is_err());
+        let rev=c.layer_version(id);assert!(!c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p).unwrap());
+        assert_eq!(c.steps_made(),steps+1);
+        let p2=planes(n,600);assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&p2).unwrap());
+        let second=snapshot(&c,&gpu,id);assert_eq!(second.0,first.0);assert_ne!(second.1,first.1);
+        assert!(c.changed().contains(&id),"material only marks actual parent for save");
+        c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),first);
+        c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),blank);
+        c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),first);
+        c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),second);
+        // Ordinary paid pixel edit dries/flat-flattens material; inverse
+        // history reattaches exactly the same physical carrier.
+        c.clear_layer(id);c.render(&gpu,&mut doc,None);assert!(c.store(id).is_none());
+        c.undo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),second);
+        assert_eq!(gpu.errors(),0);
+    }
+    #[test]
+    fn oil_material_gpu_strict_planes_and_nonblank_admission(){
+        let n=2;let mut p=planes(n,65535);
+        assert!(valid_oil_material_planes(&p,n));
+        p[0][2]=1;assert!(!valid_oil_material_planes(&p,n)); // fixed0 increment exceeds cap
+        p[0][2]=0;p[6][2]=1;assert!(!valid_oil_material_planes(&p,n));
+        p[6][2]=0;p[4][3]=254;assert!(!valid_oil_material_planes(&p,n));
+        let gpu=Gpu::headless().expect("actual material GPU required");
+        let mut doc=Document::new(4,4);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
+        c.fill_layer(id,[20,30,40]);c.render(&gpu,&mut doc,None);
+        let before=snapshot(&c,&gpu,id);let cv=c.id();let r=c.layer_version(id);
+        let rect=IRect::new(0,0,2,1);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,r,rect,&[255;8],&planes(n,100)).is_err());
+        assert_eq!(snapshot(&c,&gpu,id),before);
+    }
+
+    #[test]
+    fn oil_material_gpu_history_exact_roles_full_bytes_refuses_corruption(){
+        use super::super::history_file::HistoryKept;
+        use procraft_engine::canvas_history::{Pixels,Store};
+        let gpu=Gpu::headless().expect("actual material history GPU required");
+        let mut doc=Document::new(4,3);let id=doc.add_layer();
+        let mut c=Canvas::new(&gpu,&doc).unwrap();
+        let ids=(1..=7).map(|n|LayerId(PLANE_IDS+n)).collect::<Vec<_>>();
+        let data=planes(12,1000);
+        let mut h=HistoryKept::default();h.next_plane=7;
+        h.stores.push((id,Store{kind:STORE_OIL_MATERIAL,planes:ids.clone()}));
+        h.layers.extend(ids.iter().zip(&data).enumerate().map(|(i,(id,p))|(*id,i as u64+1,Pixels::pack(p))));
+        let mut bad=h.clone();bad.stores[0].1.planes[1]=ids[0];
+        assert!(c.restore_history(&gpu,bad).is_err());assert!(c.store(id).is_none());
+        let mut bad=h.clone();let mut raw=data[6].clone();raw[2]=1;
+        bad.layers[6].2=Pixels::pack(&raw);
+        assert!(c.restore_history(&gpu,bad).is_err());assert!(c.store(id).is_none());
+        let mut bad=h.clone();bad.layers.pop();
+        assert!(c.restore_history(&gpu,bad).is_err());assert!(c.store(id).is_none());
+        c.restore_history(&gpu,h).unwrap();
+        assert_eq!(snapshot(&c,&gpu,id).1,Some(data));
+    }
+    #[test]
+    fn oil_material_gpu_raw_private_planes_reject_ordinary_writes_including_redo(){
+        let gpu=Gpu::headless().expect("actual material GPU required");
+        let mut doc=Document::new(4,4);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
+        c.render(&gpu,&mut doc,None);
+        let cv=c.id();let rev=c.layer_version(id);let rect=IRect::new(0,0,2,2);
+        let vis=[24,15,10,40].repeat(4);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&planes(4,12)).unwrap());
+        let data=snapshot(&c,&gpu,id);let raw=c.store(id).unwrap().planes[0];let steps=c.steps_made();
+        c.write_layer(raw,vec![0;64]);c.put_layer(raw,vec![0;64]);c.clear_layer(raw);
+        c.write_layers(vec![(id,vec![0;64]),(raw,vec![0;64])]); // whole request refuses
+        assert!(c.upload_layer(&gpu,raw,&[0;64]).is_err());
+        c.render(&gpu,&mut doc,None);
+        assert_eq!(snapshot(&c,&gpu,id),data);assert_eq!(c.steps_made(),steps);
+        c.undo();c.render(&gpu,&mut doc,None);assert!(c.store(id).is_none());
+        c.put_layer(raw,vec![0;64]);c.clear_layer(raw);
+        assert!(c.upload_layer(&gpu,raw,&[0;64]).is_err());
+        c.redo();c.render(&gpu,&mut doc,None);assert_eq!(snapshot(&c,&gpu,id),data);
+    }
+    #[test]
+    fn oil_material_gpu_real_private_stage_fault_keeps_previous_owner(){
+        let gpu=Gpu::headless().expect("actual material GPU required");
+        let mut doc=Document::new(4,4);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
+        c.render(&gpu,&mut doc,None);
+        let rect=IRect::new(0,0,2,2);let vis=[24,15,10,40].repeat(4);
+        let cv=c.id();let rev=c.layer_version(id);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&planes(4,12)).unwrap());
+        let old=snapshot(&c,&gpu,id);let steps=c.steps_made();let rev=c.layer_version(id);
+        super::super::tests::material_failure(Some("oil material stage"));
+        let result=c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&planes(4,99));
+        super::super::tests::material_failure(None);
+        assert!(result.is_err(),"actual private GPU texture allocation must fail");
+        assert_eq!(snapshot(&c,&gpu,id),old);assert_eq!(c.steps_made(),steps);assert_eq!(c.layer_version(id),rev);
+        assert!(c.commit_oil_material_region(&gpu,&doc,id,cv,rev,rect,&vis,&planes(4,99)).unwrap());
+    }
+}

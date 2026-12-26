@@ -66,7 +66,7 @@ pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
     LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail, ProvisionalRoom, Readback,
-    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, STORE_OIL_RELIEF, SecondStroke, SelectionLook, ShareSaid, SharedStroke,
+    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, STORE_OIL_RELIEF, STORE_OIL_MATERIAL, OIL_MATERIAL_PLANES, OIL_MATERIAL_MAX_PIXELS, is_oil_kind, valid_oil_material_planes, SecondStroke, SelectionLook, ShareSaid, SharedStroke,
     SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID,
     VeilCell, VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
 };

@@ -41,6 +41,7 @@ mod second_marks;
 mod second_waits;
 mod smudge;
 mod store;
+mod oil_material;
 mod tip_pace;
 pub(crate) mod window_check;
 
@@ -63,6 +64,7 @@ pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
+pub use oil_material::{STORE_OIL_MATERIAL,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,valid_oil_material_planes};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
 
@@ -7008,6 +7010,7 @@ impl Canvas {
 
     /// Starts a stroke on `layer` (finishing one still open).
     pub fn begin_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.drawn_replaced = false;
         // (another brush's rates tell nothing of how fast this one's work goes, until one of its
@@ -7062,6 +7065,7 @@ impl Canvas {
     /// Begins a stroke as [`Canvas::begin_stroke`] does, with a dual brush's second (its stamps
     /// given with [`Canvas::add_second_stamps`]).
     pub fn begin_dual_stroke(&mut self, layer: LayerId, style: StrokeStyle, second: SecondStroke) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.begin_stroke(layer, style);
         if let Some(active) = self.active.as_mut() {
             active.second = Some(second);
@@ -7391,6 +7395,7 @@ impl Canvas {
     /// painting carries a stroke drawn on the screen onto a model's texture); each draw is told
     /// with [`Canvas::stroke_drawn`], and the stroke ends (into `layer`) as any other.
     pub fn begin_drawn_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.begin_stroke(layer, style);
     }
 
@@ -8239,6 +8244,7 @@ impl Canvas {
     /// [`Canvas::lay_within`] says, if it says one; nothing while measuring (see
     /// [`Canvas::measure`]). Pixels of the wrong size are left out.
     pub fn lay_over(&mut self, layer: LayerId, rect: IRect, pixels: Vec<u8>) {
+        if self.oil_material_reserved_plane(layer){return;}
         if self.measuring || rect.is_empty() || pixels.len() != rect.width() as usize * rect.height() as usize * 4 {
             return;
         }
@@ -9449,6 +9455,7 @@ impl Canvas {
     }
 
     pub fn clear_layer(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Clear(layer, None));
     }
@@ -9456,6 +9463,7 @@ impl Canvas {
     /// Inverts a layer's colours within `rect` (where it is painted), as one undo step; on the
     /// GPU, nothing read back.
     pub fn invert_layer(&mut self, layer: LayerId, rect: IRect) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Invert(layer, rect));
     }
@@ -9463,6 +9471,7 @@ impl Canvas {
     /// Fills a layer all over with the opaque colour `rgb`, as one undo step; on the GPU, nothing
     /// sent.
     pub fn fill_layer(&mut self, layer: LayerId, rgb: [u8; 3]) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Fill(layer, rgb));
     }
@@ -9470,6 +9479,7 @@ impl Canvas {
     /// Clears a layer painted only within `painted` (as [`Canvas::painted_boxes`] finds), the undo
     /// step keeping only that.
     pub fn clear_layer_within(&mut self, layer: LayerId, painted: IRect) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Clear(layer, Some(painted)));
     }
@@ -9482,6 +9492,7 @@ impl Canvas {
 
     /// Replaces a layer's pixels with no undo step; a picture of the wrong size is left out.
     pub fn put_layer(&mut self, layer: LayerId, pixels: Vec<u8>) {
+        if self.oil_material_reserved_plane(layer){return;}
         if pixels.len() == self.width as usize * self.height as usize * 4 {
             self.ops.push(Op::Put(layer, pixels));
             self.invalidate();
@@ -9494,6 +9505,7 @@ impl Canvas {
     /// again, around the pictures of the rest when the layer is the one worked on (text typed, a
     /// fill dragged).
     pub fn put_layer_region(&mut self, layer: LayerId, x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8>) {
+        if self.oil_material_reserved_plane(layer){return;}
         let on = width > 0
             && height > 0
             && x.checked_add(width).is_some_and(|r| r <= self.width)
@@ -9506,6 +9518,7 @@ impl Canvas {
     /// Sets a layer's pixels aside, for an edit made of many changes (with [`Canvas::put_layer`])
     /// that ends with [`Canvas::release_layer`].
     pub fn hold_layer(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Hold(layer));
     }
@@ -9514,6 +9527,7 @@ impl Canvas {
     /// clearing (laying a layer's strokes again, say): until [`Canvas::release_layer`], what changes
     /// it makes no undo step of its own, so the edit keeps one copy of the layer, not one for each.
     pub fn hold_layer_quietly(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.hold_layer(layer);
         self.ops.push(Op::HoldQuietly);
     }
@@ -9675,6 +9689,7 @@ impl Canvas {
     /// rows) as one undo step keeping only that part. Left out if `rect` isn't wholly on the
     /// canvas or `part` isn't its size.
     pub fn write_layer_part(&mut self, layer: LayerId, rect: IRect, part: Vec<u8>) {
+        if self.oil_material_reserved_plane(layer){return;}
         let fits = !rect.is_empty() && rect.intersect(self.full()) == rect;
         if !fits || part.len() != rect.width() as usize * rect.height() as usize * 4 {
             return;
@@ -9686,6 +9701,7 @@ impl Canvas {
     /// Mirrors `layers`, left to right (`horizontal`) or top to bottom, as one undo step; on the
     /// GPU, nothing read back.
     pub fn flip_layers(&mut self, layers: Vec<LayerId>, horizontal: bool) {
+        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
         self.end_stroke();
         self.ops.push(Op::Flip { layers, horizontal, before: None });
     }
@@ -9693,6 +9709,7 @@ impl Canvas {
     /// [`Canvas::flip_layers`], changing the document together: one undo step back to the layers
     /// as they were and to `before` (the document as it was).
     pub fn flip_layers_and_document(&mut self, layers: Vec<LayerId>, horizontal: bool, before: Document) {
+        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
         self.end_stroke();
         self.ops.push(Op::Flip { layers, horizontal, before: Some(Box::new(before)) });
         self.invalidate();
@@ -9701,6 +9718,7 @@ impl Canvas {
     /// Replaces several layers' pixels at once, as one undo step; pictures of the wrong size are
     /// left out.
     pub fn write_layers(&mut self, layers: Vec<(LayerId, Vec<u8>)>) {
+        if layers.iter().any(|p|self.oil_material_reserved_plane(p.0)){return;}
         let (size, full) = (self.width as usize * self.height as usize * 4, self.full());
         let layers: Vec<(LayerId, IRect, Vec<u8>)> =
             layers.into_iter().filter(|(_, p)| p.len() == size).map(|(id, p)| (id, full, p)).collect();
@@ -9715,6 +9733,7 @@ impl Canvas {
     /// the pixels and to `before` (the document as it was); parts that don't fit their rectangle,
     /// or the canvas, are left out.
     pub fn write_layer_parts_and_document(&mut self, layers: Vec<(LayerId, IRect, Vec<u8>)>, before: Document) {
+        if layers.iter().any(|p|self.oil_material_reserved_plane(p.0)){return;}
         let full = self.full();
         let fits = |rect: &IRect, part: &[u8]| {
             !rect.is_empty()
@@ -9729,6 +9748,7 @@ impl Canvas {
 
     /// Clears a layer without recording it (for scratch canvases such as brush previews).
     pub fn wipe_layer(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.ops.push(Op::Wipe(layer));
     }
@@ -10525,6 +10545,8 @@ impl Canvas {
     /// Replaces layer `layer`'s pixels with `source` (premultiplied, the layer's format and the
     /// canvas's size), on the GPU, with no undo step. False if the layer has none there yet.
     pub fn copy_to_layer(&mut self, gpu: &Gpu, layer: LayerId, source: &wgpu::Texture) -> bool {
+        if self.oil_material_reserved_plane(layer){return false;}
+        if self.stores.get(&layer).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){return false;}
         let Some(target) = self.layers.get(&layer) else { return false };
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to layer") });
@@ -10661,6 +10683,7 @@ impl Canvas {
 
     /// Copies `layer` aside to transform it (ending a transform still open, kept).
     pub fn begin_transform(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         if self.is_transforming() {
             self.end_transform(true);
@@ -10670,6 +10693,7 @@ impl Canvas {
 
     /// Starts transforming `layers` together (the first as [`Self::begin_transform`] does).
     pub fn begin_transform_layers(&mut self, layers: &[LayerId]) {
+        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
         let Some((first, rest)) = layers.split_first() else { return };
         self.begin_transform(*first);
         self.ops.extend(rest.iter().map(|id| Op::TransformAlso(*id)));
@@ -10700,6 +10724,7 @@ impl Canvas {
     /// Layer `layer` is edited along with the one begun with [`Self::begin_transform`]: liquify
     /// pushes it the same way (a layer's mask), and the edit's end keeps or puts back both.
     pub fn transform_also(&mut self, layer: LayerId) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.ops.push(Op::TransformAlso(layer));
     }
 
@@ -10726,6 +10751,7 @@ impl Canvas {
     /// any stroke and [`Self::end_stroke`] ends it, a step of the mask's (see
     /// [`Self::pencil_undo`]), not the canvas's, which the edit's end makes.
     pub fn begin_pencil_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
+        if self.oil_material_reserved_plane(layer){return;}
         self.end_stroke();
         self.prediction.clear();
         (self.laid_count, self.laid_second_count) = (0, 0);
@@ -12520,6 +12546,11 @@ impl Canvas {
                     self.dirty = self.full();
                 }
                 Op::Put(id, pixels) => {
+                    if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL)
+                        && self.held.as_ref().is_none_or(|h|h.layer!=id){
+                        log::warn!("Untracked Put refused for material-owned layer");
+                        continue;
+                    }
                     if let Some(layer) = self.layers.get(&id) {
                         let (full, row) = (self.full(), self.width as usize * 4);
                         uploaded.extend(self.upload(gpu, &mut encoder, &layer.texture, full, &pixels, 0, row));
@@ -12574,6 +12605,12 @@ impl Canvas {
                 Op::Flip { layers, horizontal, before } => {
                     // undone by flipping again: nothing kept (but the document as it was, if it
                     // changed too); the planes of their stores flipped with them
+                    let mut material_stores=Vec::new();
+                    for &id in &layers{
+                        if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){
+                            material_stores.push((id,self.stores.remove(&id)));
+                        }
+                    }
                     let layers = self.with_planes(&layers);
                     let step = Step {
                         made: 0,
@@ -12582,7 +12619,7 @@ impl Canvas {
                         pixels: Vec::new(),
                         selection: None,
                         flip: Some((layers.clone(), horizontal)),
-                        stores: Vec::new(),
+                        stores: material_stores,
                     };
                     self.push_step(step);
                     self.encode_flip(gpu, &mut encoder, &layers, horizontal);
@@ -16962,6 +16999,7 @@ impl Canvas {
     /// Keeps layer `id`'s pixels (premultiplied RGBA, the canvas's size) compressed, without a
     /// texture, as a layer parked: for an artwork opening with more layers than fit.
     pub fn park_pixels(&mut self, id: LayerId, rgba: &[u8]) -> Result<(), GpuError> {
+        if self.oil_material_reserved_plane(id){return Err(GpuError::Failed("Private oil material plane".into()));}
         let expected = self.width as usize * self.height as usize * 4;
         if rgba.len() != expected {
             return Err(GpuError::Readback(format!("layer {id:?}: {} bytes, expected {expected}", rgba.len())));
@@ -18746,6 +18784,10 @@ impl Canvas {
     /// [`Canvas::upload_layer`] for the pixels inside `rect` only (`part`, its rows): for a layer
     /// with nothing on it elsewhere (a new one). Not an undo step.
     pub fn upload_layer_part(&mut self, gpu: &Gpu, id: LayerId, rect: IRect, part: &[u8]) -> Result<(), GpuError> {
+        if self.oil_material_reserved_plane(id){return Err(GpuError::Failed("Private oil material plane".into()));}
+        if self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){
+            return Err(GpuError::Failed("Flatten oil material before an untracked upload".into()));
+        }
         let expected = rect.width() as usize * rect.height() as usize * 4;
         if rect.is_empty() || rect.intersect(self.full()) != rect || part.len() != expected {
             return Err(GpuError::Readback(format!("layer {id:?}: {} bytes, expected {expected}", part.len())));
@@ -18763,6 +18805,7 @@ impl Canvas {
         rgba: &[u8],
         painted: Option<IRect>,
     ) -> Result<(), GpuError> {
+        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|s.kind==STORE_OIL_MATERIAL){return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
         let full = self.full();
         let expected = full.width() as usize * full.height() as usize * 4;
         if rgba.len() != expected {
@@ -24053,6 +24096,9 @@ mod tests {
     /// Whether a texture labelled `label` is to fail on this thread.
     pub(super) fn fails(label: &str) -> bool {
         FAILING.with(|f| f.get() == Some(label))
+    }
+    pub(super) fn material_failure(label:Option<&'static str>){
+        FAILING.with(|f|f.set(label));
     }
 
     /// A big texture (a canvas's composite, as an export reads it) comes back in strips: what the

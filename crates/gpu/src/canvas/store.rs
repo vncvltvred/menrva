@@ -34,7 +34,7 @@ pub const STORE_OIL_RELIEF: u32 = 2;
 const OIL_PIXELS_MAX: u64 = 2048 * 2048;
 
 /// The ids planes take, counted on from here: no document numbers a layer so high.
-const PLANE_IDS: u64 = 1 << 62;
+pub(super) const PLANE_IDS: u64 = 1 << 62;
 
 /// What a layer keeps besides its pixels for the brushes that paint into it (see the module): its
 /// kind and its planes, each held as a layer's pixels are.
@@ -49,6 +49,7 @@ impl LayerStore {
     pub fn planes_of(kind: u32) -> usize {
         match kind {
             STORE_LIT | STORE_OIL_RELIEF => 2,
+            super::STORE_OIL_MATERIAL => super::OIL_MATERIAL_PLANES,
             _ => 0,
         }
     }
@@ -247,7 +248,7 @@ impl Canvas {
             || style.color.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
             || !style.opacity.is_finite() || !(0.0..=1.0).contains(&style.opacity)
             || self.stores.get(&layer).is_some_and(|s| s.kind != STORE_OIL_RELIEF)
-            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == STORE_OIL_RELIEF)
+            || self.stores.iter().any(|(id,s)| *id != layer && super::is_oil_kind(s.kind))
         { return false; }
         style = style.dry();
         style.tool = super::StrokeTool::Smudge;
@@ -303,10 +304,10 @@ impl Canvas {
     /// Whether any active/pending/history operation has a live oil owner that would
     /// require its exact sRGB encoding to continue or be restored.
     pub fn has_oil_state(&self) -> bool {
-        self.stores.values().any(|s| s.kind == STORE_OIL_RELIEF)
+        self.stores.values().any(|s| super::is_oil_kind(s.kind))
             || self.stroke_style().is_some_and(|s|s.store == STORE_OIL_RELIEF)
             || self.undo.iter().chain(&self.redo)
-                .any(|step|step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(|s|s.kind == STORE_OIL_RELIEF)))
+                .any(|step|step.stores.iter().any(|(_,s)|s.as_ref().is_some_and(|s|super::is_oil_kind(s.kind))))
             || self.ops.iter().any(|op| match op {
                 super::Op::Stamps {style,..} => style.store == STORE_OIL_RELIEF,
                 super::Op::Commit(stroke) => stroke.style.store == STORE_OIL_RELIEF,
@@ -329,13 +330,15 @@ impl Canvas {
     /// the canvas's size each), as an artwork opened kept it: no undo step. False, giving it none,
     /// where they don't hold up (a kind there isn't, planes of another size or number, no layer).
     pub fn put_store(&mut self, gpu: &crate::Gpu, layer: LayerId, kind: u32, planes: &[Vec<u8>]) -> bool {
+        if kind==super::STORE_OIL_MATERIAL{return self.put_oil_material_store(gpu,layer,planes);}
+        if self.stores.get(&layer).is_some_and(|s|s.kind==super::STORE_OIL_MATERIAL){return false;}
         let size = self.width as usize * self.height as usize * 4;
         let known = self.layers.contains_key(&layer) || self.parked.contains_key(&layer);
         if !known || planes.len() != LayerStore::planes_of(kind) || planes.iter().any(|p| p.len() != size) {
             return false;
         }
         if kind == STORE_OIL_RELIEF && (self.full().area() > OIL_PIXELS_MAX
-            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == STORE_OIL_RELIEF)
+            || self.stores.iter().any(|(id,s)| *id != layer && super::is_oil_kind(s.kind))
             || planes.get(1).is_none_or(|p| p.chunks_exact(4).any(|q| {
                 let [r,g,b,a] = q else { return true; };
                 r != a || g != a || b != a
@@ -374,7 +377,7 @@ impl Canvas {
         if kind != STORE_LIT && kind != STORE_OIL_RELIEF { return None; }
         if kind == STORE_OIL_RELIEF && (self.full().area() > OIL_PIXELS_MAX
             || self.stores.get(&layer).is_some_and(|s| s.kind != kind)
-            || self.stores.iter().any(|(id,s)| *id != layer && s.kind == kind))
+            || self.stores.iter().any(|(id,s)| *id != layer && super::is_oil_kind(s.kind)))
         { return None; }
         if let Some(s) = self.stores.get(&layer)
             && s.kind == kind
@@ -574,7 +577,7 @@ impl Canvas {
 
     /// The planes of the stores of `layers` (theirs as well as the layers).
     pub(super) fn with_planes(&self, layers: &[LayerId]) -> Vec<LayerId> {
-        let planes = layers.iter().filter_map(|l| self.stores.get(l)).flat_map(|s| s.planes.iter().copied());
+        let planes = layers.iter().filter_map(|l| self.stores.get(l)).filter(|s|s.kind!=super::STORE_OIL_MATERIAL).flat_map(|s| s.planes.iter().copied());
         layers.iter().copied().chain(planes).collect()
     }
 
