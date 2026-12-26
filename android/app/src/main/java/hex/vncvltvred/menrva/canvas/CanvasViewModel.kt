@@ -3680,7 +3680,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         title: String? = null,
     ) {
         val resolver = getApplication<Application>().contentResolver
-        var why: String? = null
+        var failure: Throwable? = null
         val s = withContext(Dispatchers.IO) {
             runCatching {
                 val file = bytes ?: resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
@@ -3692,11 +3692,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     .also(::loadModelTextures).also { loadBrushes(it) }
             }.onFailure {
                 AppLog.e("ProCraft", "opening a model", it)
-                why = (it as? hex.vncvltvred.menrva.core.MobileException.File)?.reason?.substringAfter(": ", "")
+                failure = it
             }.getOrNull()
         }
         if (s == null) {
-            message = why?.takeIf { it.isNotEmpty() }?.let { tr("This model can't be opened: {0}.", it) } ?: tr("This model can't be opened.")
+            message = modelOpenFailureMessage(failure, tr("This model can't be opened."))
             return
         }
         startRead(s)
