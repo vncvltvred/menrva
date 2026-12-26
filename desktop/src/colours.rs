@@ -274,7 +274,7 @@ pub struct Colours {
     /// the name typed, focused yet); the menu of one (which, and where its button is); the plus's
     /// menu; a swatch held (which palette and slot, since when, whether the hold has acted).
     palette_cards: bool,
-    renaming_palette: Option<(u32, String, bool)>,
+    renaming_palette: Option<(u32, String, bool, String)>,
     palette_note: Option<PaletteNoteEditor>,
     palette_menu: crate::menu::Menu,
     palette_menu_for: Option<(u32, Rect)>,
@@ -2118,14 +2118,14 @@ impl Colours {
 
     fn begin_palette_rename(&mut self, i: u32) {
         if let Some(p) = self.palettes.list().get(i as usize) {
-            self.renaming_palette = Some((i, p.name.clone(), false));
+            self.renaming_palette = Some((i, p.name.clone(), false, p.name.clone()));
         }
     }
 
     /// Shared actual inline name field for both docked and floating cards.
     fn palette_name_field(&mut self, ui: &mut Ui, painter: &egui::Painter, i: u32,
         p: &menrva_core::PaletteInfo, at: Pos2, more: Rect, size: f32, ink: Color32) {
-        if let Some((_, typed, focused)) = self.renaming_palette.as_mut().filter(|(r, _, _)| *r == i) {
+        if let Some((_, typed, focused, initial)) = self.renaming_palette.as_mut().filter(|(r, _, _, _)| *r == i) {
             let field = Rect::from_min_max(pos2(at.x, at.y - 10.0), pos2(more.left() - 4.0, at.y + 10.0));
             let mut output = egui::TextEdit::singleline(typed)
                 .font(Weight::Regular.font(size))
@@ -2145,8 +2145,9 @@ impl Colours {
                 *focused = true;
             } else if output.response.lost_focus() {
                 let name = typed.clone();
+                let edited = name.trim() != initial.trim();
                 self.renaming_palette = None;
-                self.palettes.rename(i, name);
+                if edited { self.palettes.rename(i, name); }
             }
         } else {
             let shown = text(painter, at, Align2::LEFT_CENTER, &p.name, size, Weight::SemiBold, ink);
@@ -2712,6 +2713,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn actual_munsell_palette_unchanged_inline_submit_preserves_generated_title(){
+        use egui::{Event,Key,Modifiers,RawInput};
+        use menrva_core::munsell::{Reference,lookup_notation};
+        let file=std::env::temp_dir().join(format!("munsell-palette-inline-{}-{}.json",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let palettes=Palettes::open(file.to_string_lossy().into_owned());
+        let anchor=lookup_notation("5R 5/2").unwrap();
+        assert!(palettes.add_munsell_study(anchor,Reference::Hue).unwrap().added);
+        let mut c=Colours{palettes,..Colours::default()};
+        let before=c.palettes.list();
+        let raw=std::fs::read(&file).unwrap();
+        let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
+        let name_at=pos2(100.,150.);let more=Rect::from_min_size(pos2(600.,130.),vec2(30.,44.));
+        c.begin_palette_rename(2);
+        let enter=Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        // Real field focus/submit; an unchanged value is not an artist rename.
+        for (frame,events) in [vec![],vec![],vec![enter],vec![]].into_iter().enumerate(){
+            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(frame as f64/60.),events,..Default::default()},|ui|{
+                let painter=ui.painter().clone();
+                c.palette_name_field(ui,&painter,2,&before[2],name_at,more,15.,Color32::WHITE);
+            });output.textures_delta.clear();
+        }
+        assert!(c.renaming_palette.is_none());
+        assert_eq!(c.palettes.list(),before);
+        assert_eq!(std::fs::read(&file).unwrap(),raw);
+        assert!(!c.palettes.add_munsell_study(anchor,Reference::Hue).unwrap().added);
+        let _=std::fs::remove_file(file);
+    }
+
+    #[test]
     fn actual_palette_rename_menu_opens_shared_editor_and_preserves_swatches() {
         use egui::{Event, Key, Modifiers, PointerButton, RawInput};
         let file=std::env::temp_dir().join(format!("palette-rename-menu-{}-{}.json",std::process::id(),
@@ -2731,7 +2763,7 @@ mod tests {
                 c.palette_menu(ui.ctx(),&mut look,&mut Vec::new());
             });output.textures_delta.clear();
         }
-        assert_eq!(c.renaming_palette.as_ref().map(|(i,n,_)|(*i,n.as_str())),Some((1,before[1].name.as_str())));
+        assert_eq!(c.renaming_palette.as_ref().map(|(i,n,_,_)|(*i,n.as_str())),Some((1,before[1].name.as_str())));
         assert!(c.takes_keys());assert_eq!(c.palettes.list(),before,"menu does not rename until edit");
         let name_at=pos2(100.,150.);let more=Rect::from_min_size(pos2(500.,130.),vec2(30.,44.));
         let enter=Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};

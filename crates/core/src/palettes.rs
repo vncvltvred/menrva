@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use menrva_engine::palette::{self, Palette};
+use menrva_engine::palette::{
+    self, MunsellStudy, MunsellStudyIdentity, MunsellStudyPath, MunsellStudySample, MunsellStudySource, Palette,
+};
 
 use crate::storage::{self, Unread};
 use crate::two_runs::merged_lists;
@@ -18,10 +20,104 @@ pub struct PaletteInfo {
     pub colors: Vec<Option<u32>>,
 }
 
+type PaletteMessages = std::collections::HashMap<&'static str, &'static str>;
+
+fn study_sample(c: &crate::munsell::MunsellChip) -> MunsellStudySample {
+    MunsellStudySample { hue: c.hue, value_tenths: c.value_tenths, chroma: c.chroma, rgb: c.rgb, in_gamut: c.in_gamut }
+}
+
+fn study_notation(sample: &MunsellStudySample) -> String {
+    crate::munsell::notation(&crate::munsell::MunsellChip {
+        hue: sample.hue,
+        value_tenths: sample.value_tenths,
+        chroma: sample.chroma,
+        rgb: sample.rgb,
+        in_gamut: sample.in_gamut,
+    })
+}
+
+fn study_value(value_tenths: u8) -> String {
+    if value_tenths.is_multiple_of(10) {
+        (value_tenths / 10).to_string()
+    } else {
+        format!("{}.{}", value_tenths / 10, value_tenths % 10)
+    }
+}
+
+/// Title recipe is a read-only projection of one catalog snapshot. Neither
+/// translated labels nor user-authored names/notes participate in identity.
+fn study_title(identity: &MunsellStudyIdentity, messages: &PaletteMessages) -> String {
+    use MunsellStudySource::*;
+    let label = |key: &'static str| messages.get(key).copied().unwrap_or(key);
+    let pattern = |key: &'static str, fields: &[&str]| {
+        crate::i18n::format_message(label(key), |index, out| {
+            let Some(value) = index.parse::<usize>().ok().and_then(|i| fields.get(i)) else {
+                return false;
+            };
+            out.push_str(value);
+            true
+        })
+    };
+    let (axis, key) = match &identity.source {
+        Chroma { hue, value_tenths } => {
+            (format!("{} V{}", crate::munsell::hue_label(*hue), study_value(*value_tenths)), message!("Chroma"))
+        }
+        Value { hue, chroma } => {
+            (format!("{} C{chroma}", hue.map_or("N", crate::munsell::hue_label)), message!("Value"))
+        }
+        Hue { value_tenths, chroma } => (format!("V{}/C{chroma}", study_value(*value_tenths)), message!("Hue")),
+        PreviousHue { anchor } => (study_notation(anchor), message!("Previous hue")),
+        NextHue { anchor } => (study_notation(anchor), message!("Next hue")),
+        OppositeHue { anchor } => (study_notation(anchor), message!("Opposite hue")),
+        NeutralAtValue { anchor } => (study_notation(anchor), message!("Neutral at value")),
+        Path { path, .. } => (
+            String::new(),
+            match path {
+                MunsellStudyPath::Flat => message!("Flat spiral"),
+                MunsellStudyPath::Cylindrical => message!("Cylindrical spiral"),
+                MunsellStudyPath::Conical => message!("Conical spiral"),
+                MunsellStudyPath::Circuit => message!("Inclined circuit"),
+            },
+        ),
+        WorkingKey { .. } => (String::new(), message!("Munsell working key")),
+    };
+    let base = match &identity.source {
+        WorkingKey { .. } => label(key).to_owned(),
+        Path { .. } => pattern(message!("Munsell {0}"), &[label(key)]),
+        _ => pattern(message!("Munsell {0} · {1}"), &[&axis, label(key)]),
+    };
+    if identity.pages > 1 {
+        pattern(message!("{0} {1}/{2}"), &[&base, &identity.page.to_string(), &identity.pages.to_string()])
+    } else {
+        base
+    }
+}
+
+fn shown_palette_name(p: &Palette, messages: &PaletteMessages) -> String {
+    match p.munsell_study.as_ref().filter(|s| s.generated_title) {
+        // A generated fallback is explicitly stored by the producer. If
+        // an older writer/editor kept provenance but changed the literal
+        // name, preserve that literal rather than masking it.
+        Some(study) if p.name == study_title(&study.identity, &PaletteMessages::new()) => {
+            study_title(&study.identity, messages)
+        }
+        _ => p.name.clone(),
+    }
+}
+
+fn palette_info(p: &Palette, messages: &PaletteMessages) -> PaletteInfo {
+    PaletteInfo { name: shown_palette_name(p, messages), colors: p.colors.clone() }
+}
+
 impl From<&Palette> for PaletteInfo {
     fn from(p: &Palette) -> PaletteInfo {
-        PaletteInfo { name: p.name.clone(), colors: p.colors.clone() }
+        crate::i18n::with_messages(|messages| palette_info(p, messages))
     }
+}
+
+fn same_study_page(a: &Palette, b: &Palette) -> bool {
+    a.colors == b.colors
+        && a.munsell_study.as_ref().zip(b.munsell_study.as_ref()).is_some_and(|(a, b)| a.identity == b.identity)
 }
 
 /// The palettes kept in `file` and which is the default, or why they can't be had.
@@ -50,7 +146,27 @@ fn with_other_runs(
     if theirs == *held {
         return Ok(palette::write_store(&ours.0, ours.1));
     }
-    let all = merged_lists(&held.0, &ours.0, &theirs.0);
+    let mut all = merged_lists(&held.0, &ours.0, &theirs.0);
+    // Concurrent exact generated exports of a previously absent page
+    // need one record, even across locales. Do not collapse old rows,
+    // explicit duplicates, renamed/annotated variations or different RGBs.
+    for page in ours.0.iter().filter(|p| {
+        p.munsell_study.as_ref().is_some_and(|s| s.generated_title)
+            && !held.0.iter().any(|old| {
+                old.munsell_study.as_ref().zip(p.munsell_study.as_ref()).is_some_and(|(a, b)| a.identity == b.identity)
+            })
+            && theirs.0.contains(p)
+    }) {
+        let mut kept = false;
+        all.retain(|p| {
+            if p != page {
+                return true;
+            }
+            let first = !kept;
+            kept = true;
+            first
+        });
+    }
     let default_of = |(list, at): &(Vec<Palette>, usize)| list.get(*at).cloned();
     let place = |of: Option<Palette>| of.and_then(|of| all.iter().position(|p| *p == of));
     // the default chosen there, unless another was here
@@ -65,10 +181,11 @@ fn with_other_runs(
 pub struct PaletteNoteDraft {
     index: u32,
     old: Palette,
+    shown_name: String,
 }
 impl PaletteNoteDraft {
     pub fn name(&self) -> &str {
-        &self.old.name
+        &self.shown_name
     }
     pub fn note(&self) -> &str {
         self.old.note.as_deref().unwrap_or("")
@@ -147,7 +264,8 @@ impl Palettes {
 
     pub fn list(&self) -> Vec<PaletteInfo> {
         self.read_again();
-        self.kept().0.iter().map(PaletteInfo::from).collect()
+        let kept = self.kept();
+        crate::i18n::with_messages(|messages| kept.0.iter().map(|p| palette_info(p, messages)).collect())
     }
 
     /// The palette shown under the colour pickers.
@@ -174,10 +292,18 @@ impl Palettes {
         if name.is_empty() {
             return;
         }
-        self.change(|p, _| {
-            if let Some(q) = p.get_mut(index as usize) {
-                q.name = name;
+        self.change_if(|p, _| {
+            let Some(q) = p.get_mut(index as usize) else {
+                return false;
+            };
+            if crate::i18n::with_messages(|messages| shown_palette_name(q, messages)) == name {
+                return false;
             }
+            q.name = name;
+            if let Some(study) = q.munsell_study.as_mut() {
+                study.generated_title = false;
+            }
+            true
         });
     }
 
@@ -188,7 +314,8 @@ impl Palettes {
             let Some(q) = p.get(i).cloned() else {
                 return false;
             };
-            p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &q.name)]), ..q });
+            let shown = crate::i18n::with_messages(|messages| shown_palette_name(&q, messages));
+            p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &shown)]), munsell_study: None, ..q });
             if *default > i {
                 *default += 1;
             }
@@ -270,7 +397,13 @@ impl Palettes {
     pub fn swatches_file(&self, index: u32) -> Option<Vec<u8>> {
         let kept = self.kept();
         let p = kept.0.get(index as usize)?;
-        Some(palette::write_swatches(p, &crate::layers::srgb_profile()))
+        if p.munsell_study.as_ref().is_some_and(|s| s.generated_title) {
+            let mut shown = p.clone();
+            shown.name = crate::i18n::with_messages(|messages| shown_palette_name(p, messages));
+            Some(palette::write_swatches(&shown, &crate::layers::srgb_profile()))
+        } else {
+            Some(palette::write_swatches(p, &crate::layers::srgb_profile()))
+        }
     }
 
     /// A palette of a picture's colours (`pixels` 0xAARRGGBB, straight, sRGB), by hue, added at
@@ -293,7 +426,7 @@ impl Palettes {
     /// no implicit clipping, interpolation, deduplication or truncation.
     /// A long study is split into 30-slot palette pages in one transaction.
     pub fn add_munsell_study(&self, anchor: usize, kind: crate::munsell::Reference) -> Option<MunsellPaletteReceipt> {
-        use crate::munsell::{Reference, chips, hue_label, notation, reference_indices};
+        use crate::munsell::{Reference, chips, reference_indices};
         let source = chips().get(anchor)?;
         let mut references = reference_indices(anchor, kind);
         if references.is_empty() {
@@ -302,62 +435,18 @@ impl Palettes {
         if !references.contains(&anchor) {
             references.insert(0, anchor);
         }
-        let mut excluded = 0;
-        let mut colors = Vec::with_capacity(references.len());
-        for i in references {
-            let c = chips().get(i)?;
-            if c.in_gamut {
-                colors.push(c.rgb);
-            } else {
-                excluded += 1;
-            }
-        }
-        if colors.is_empty() {
-            return None;
-        }
-        // Name by the locked study axes, so saving the same ramp from a
-        // different swatch on that ramp has exactly the same identity.
-        let hue = source.hue.map_or("N", hue_label);
-        let value = if source.value_tenths.is_multiple_of(10) {
-            (source.value_tenths / 10).to_string()
-        } else {
-            format!("{}.{}", source.value_tenths / 10, source.value_tenths % 10)
+        let anchor = study_sample(source);
+        let source = match kind {
+            Reference::Chroma => MunsellStudySource::Chroma { hue: anchor.hue?, value_tenths: anchor.value_tenths },
+            Reference::Value => MunsellStudySource::Value { hue: anchor.hue, chroma: anchor.chroma },
+            Reference::Hue => MunsellStudySource::Hue { value_tenths: anchor.value_tenths, chroma: anchor.chroma },
+            Reference::AdjacentHueLower => MunsellStudySource::PreviousHue { anchor },
+            Reference::AdjacentHueHigher => MunsellStudySource::NextHue { anchor },
+            Reference::OppositeHue => MunsellStudySource::OppositeHue { anchor },
+            Reference::NeutralAtValue => MunsellStudySource::NeutralAtValue { anchor },
         };
-        let (axis, study) = match kind {
-            Reference::Chroma => (format!("{hue} V{value}"), tr("Chroma")),
-            Reference::Value => (format!("{hue} C{}", source.chroma), tr("Value")),
-            Reference::Hue => (format!("V{value}/C{}", source.chroma), tr("Hue")),
-            Reference::AdjacentHueLower => (notation(source), tr("Previous hue")),
-            Reference::AdjacentHueHigher => (notation(source), tr("Next hue")),
-            Reference::OppositeHue => (notation(source), tr("Opposite hue")),
-            Reference::NeutralAtValue => (notation(source), tr("Neutral at value")),
-        };
-        let base = format!("Munsell {axis} · {study}");
-        let count = colors.len().div_ceil(palette::SLOTS);
-        let mut added = 0;
-        let mut candidate = colors
-            .chunks(palette::SLOTS)
-            .enumerate()
-            .map(|(i, chunk)| {
-                let name = if count > 1 { format!("{base} {}/{count}", i + 1) } else { base.clone() };
-                Palette::new(name, chunk.iter().copied().map(Some))
-            })
-            .collect::<Vec<_>>();
-        self.change_if(|list, _| {
-            for p in candidate.drain(..) {
-                if !list.iter().any(|q| q.name == p.name && q.colors == p.colors) {
-                    list.push(p);
-                    added += 1;
-                }
-            }
-            added != 0
-        });
-        Some(MunsellPaletteReceipt {
-            added: added != 0,
-            swatches: colors.len(),
-            excluded_out_of_gamut: excluded,
-            palettes_added: added,
-        })
+        let samples = references.into_iter().map(|i| chips().get(i).map(study_sample)).collect::<Option<Vec<_>>>()?;
+        self.add_munsell_pages(source, samples, None)
     }
 
     /// Append one complete ordered, displayable trajectory; preserve repeated
@@ -365,34 +454,33 @@ impl Palettes {
     pub fn add_munsell_path(&self, spec: crate::munsell::path::Spec) -> Option<MunsellPaletteReceipt> {
         use crate::munsell::{
             chips,
-            path::{compose, study_receipt},
+            path::{Kind, compose, study_receipt},
         };
         let refs = compose(spec)?;
         if refs.len() > palette::SLOTS || refs.iter().any(|s| !chips()[s.selected].in_gamut) {
             return None;
         }
         let note = study_receipt(spec, &refs);
-        if note.chars().count() > palette::NOTE_CHARS_MAX || note.len() > palette::NOTE_BYTES_MAX {
+        if !palette::valid_note(&note) {
             return None;
         }
-        let mut p =
-            Palette::new(format!("Munsell {}", spec.kind.label()), refs.iter().map(|s| Some(chips()[s.selected].rgb)));
-        p.note = Some(note);
-        let mut added = false;
-        self.change_if(|list, _| {
-            if list.contains(&p) {
-                return false;
-            }
-            list.push(p);
-            added = true;
-            true
-        });
-        Some(MunsellPaletteReceipt {
-            added,
-            swatches: refs.len(),
-            excluded_out_of_gamut: 0,
-            palettes_added: usize::from(added),
-        })
+        let path = match spec.kind {
+            Kind::Flat => MunsellStudyPath::Flat,
+            Kind::Cylindrical => MunsellStudyPath::Cylindrical,
+            Kind::Conical => MunsellStudyPath::Conical,
+            Kind::Circuit => MunsellStudyPath::Circuit,
+        };
+        let source = MunsellStudySource::Path {
+            path,
+            anchor: study_sample(chips().get(spec.anchor)?),
+            steps: spec.steps,
+            hue_travel: spec.hue_travel,
+            value: spec.value,
+            chroma: spec.chroma,
+            displayable: spec.displayable,
+        };
+        let samples = refs.iter().map(|s| study_sample(&chips()[s.selected])).collect();
+        self.add_munsell_pages(source, samples, Some(note))
     }
 
     /// Save an explicitly pinned, ordered set of exact displayable source
@@ -408,26 +496,70 @@ impl Palettes {
         if !palette::valid_note(&note) {
             return None;
         }
-        let colors = ids.iter().map(|&id| chips().get(id).map(|c| c.rgb)).collect::<Option<Vec<_>>>()?;
-        if colors.len() > palette::SLOTS {
+        let samples = ids.iter().map(|&id| chips().get(id).map(study_sample)).collect::<Option<Vec<_>>>()?;
+        if samples.len() > palette::SLOTS {
             return None;
         }
-        let mut p = Palette::new(tr("Munsell working key"), colors.into_iter().map(Some));
-        p.note = Some(note);
-        let mut added = false;
-        self.change_if(|list, _| {
-            if list.contains(&p) {
-                return false;
+        let source = MunsellStudySource::WorkingKey {
+            min_value: key.min_value,
+            max_value: key.max_value,
+            min_chroma: key.min_chroma,
+            max_chroma: key.max_chroma,
+            hue_center: key.hue_center,
+            hue_radius: key.hue_radius,
+            include_neutral: key.include_neutral,
+        };
+        self.add_munsell_pages(source, samples, Some(note))
+    }
+
+    /// Construct the precise original page colours from genuine ordered
+    /// source samples. Native provenance is optional on old/imported rows;
+    /// their titles and swatches are never guessed to be this export.
+    fn add_munsell_pages(
+        &self,
+        source: MunsellStudySource,
+        samples: Vec<MunsellStudySample>,
+        note: Option<String>,
+    ) -> Option<MunsellPaletteReceipt> {
+        let colors = samples.iter().filter(|s| s.in_gamut).map(|s| s.rgb).collect::<Vec<_>>();
+        if colors.is_empty() {
+            return None;
+        }
+        let count = u8::try_from(colors.len().div_ceil(palette::SLOTS)).ok()?;
+        let mut candidates = Vec::with_capacity(usize::from(count));
+        for (index, chunk) in colors.chunks(palette::SLOTS).enumerate() {
+            let identity = MunsellStudyIdentity {
+                version: MunsellStudyIdentity::VERSION,
+                source: source.clone(),
+                samples: samples.clone(),
+                page: (index + 1) as u8,
+                pages: count,
+            };
+            if !identity.valid() {
+                return None;
             }
-            list.push(p);
-            added = true;
-            true
+            // English source title remains a readable fallback for older
+            // native readers; current UI projects the active catalog.
+            let mut p = Palette::new(study_title(&identity, &PaletteMessages::new()), chunk.iter().copied().map(Some));
+            p.note = note.clone();
+            p.munsell_study = Some(MunsellStudy { identity, generated_title: true });
+            candidates.push(p);
+        }
+        let mut added = 0;
+        self.change_if(|list, _| {
+            for p in candidates {
+                if !list.iter().any(|q| same_study_page(q, &p)) {
+                    list.push(p);
+                    added += 1;
+                }
+            }
+            added != 0
         });
         Some(MunsellPaletteReceipt {
-            added,
-            swatches: ids.len(),
-            excluded_out_of_gamut: 0,
-            palettes_added: usize::from(added),
+            added: added != 0,
+            swatches: colors.len(),
+            excluded_out_of_gamut: samples.len() - colors.len(),
+            palettes_added: added,
         })
     }
 
@@ -477,7 +609,9 @@ impl Palettes {
     /// Notes remain native-local metadata, not interoperable swatches.
     pub const NOTE_CHARS_MAX: usize = palette::NOTE_CHARS_MAX;
     pub fn note_draft(&self, index: u32) -> Option<PaletteNoteDraft> {
-        Some(PaletteNoteDraft { index, old: self.kept().0.get(index as usize)?.clone() })
+        let old = self.kept().0.get(index as usize)?.clone();
+        let shown_name = crate::i18n::with_messages(|messages| shown_palette_name(&old, messages));
+        Some(PaletteNoteDraft { index, old, shown_name })
     }
     /// Refuse a stale/changed/deleted target or invalid text, no mutation.
     /// A successful unchanged edit performs no redundant disk write.
@@ -766,6 +900,211 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ))
+    }
+
+    #[test]
+    fn native_munsell_palette_locale_identity_legacy_and_artist_title_custody() {
+        use crate::munsell::{Reference, chips, lookup_notation, reference_indices};
+        // The same real catalog resolver used by configure_app_language;
+        // explicit snapshots avoid racing other native tests' process locale.
+        let en = crate::i18n::messages_for(&["en".into()]);
+        let zh = crate::i18n::messages_for(&["zh-hans".into()]);
+        let de = crate::i18n::messages_for(&["de".into()]);
+        assert_eq!(zh.get("Hue"), Some(&"色相"));
+        assert_eq!(de.get("Hue"), Some(&"Farbton"));
+        let path = palette_test_path("munsell-locale");
+        let owner = Palettes::open(path.to_string_lossy().into_owned());
+        owner.choose_default(1);
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        let other = lookup_notation("5B 5/2").unwrap();
+        let samples = reference_indices(anchor, Reference::Hue)
+            .into_iter()
+            .map(|i| study_sample(&chips()[i]))
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 40);
+        assert!(samples.iter().all(|s| s.in_gamut));
+        // A pre-provenance artist/import row may look exactly like a
+        // generated localized title and contain the same colours. Never guess.
+        let legacy = "Munsell V5/C2 · 色相 1/2";
+        owner.change(|list, _| {
+            let mut old = Palette::new(legacy, samples[..30].iter().map(|s| Some(s.rgb)));
+            old.note = Some("legacy artist title and note".into());
+            list.push(old);
+        });
+        assert_eq!(
+            owner.add_munsell_study(anchor, Reference::Hue).unwrap(),
+            MunsellPaletteReceipt { added: true, swatches: 40, excluded_out_of_gamut: 0, palettes_added: 2 }
+        );
+        let before = owner.kept().0.clone();
+        assert_eq!(before.len(), 5);
+        assert!(before[2].munsell_study.is_none());
+        assert_eq!(before[2].name, legacy);
+        for (index, page) in [(3u32, 1u8), (4, 2)] {
+            let p = &before[index as usize];
+            let provenance = p.munsell_study.as_ref().unwrap();
+            assert!(provenance.generated_title);
+            assert_eq!(provenance.identity.samples, samples);
+            assert_eq!((provenance.identity.page, provenance.identity.pages), (page, 2));
+            assert_eq!(p.name, format!("Munsell V5/C2 · Hue {page}/2"));
+            assert_eq!(palette_info(p, &en).name, p.name);
+            assert_eq!(palette_info(p, &zh).name, format!("Munsell V5/C2 · 色相 {page}/2"));
+            assert_eq!(palette_info(p, &de).name, format!("Munsell V5/C2 · Farbton {page}/2"));
+            assert_eq!(palette_info(p, &zh).colors, p.colors);
+        }
+        assert_eq!(palette_info(&before[2], &de).name, legacy);
+        // The native UI may submit its unchanged prefilled display title.
+        owner.rename(3, owner.list()[3].name.clone());
+        assert!(owner.kept().0[3].munsell_study.as_ref().unwrap().generated_title);
+        assert!(!owner.add_munsell_study(other, Reference::Hue).unwrap().added);
+        let artist = "Hue {0} — 色相, our study";
+        owner.rename(3, artist.into());
+        let draft = owner.note_draft(3).unwrap();
+        assert_eq!(draft.name(), artist);
+        assert!(owner.commit_note(&draft, "our actual artist annotation"));
+        owner.duplicate(3);
+        let kept = owner.kept().0.clone();
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[3].name, artist);
+        assert!(!kept[3].munsell_study.as_ref().unwrap().generated_title);
+        assert_eq!(
+            kept[3].munsell_study.as_ref().unwrap().identity,
+            before[3].munsell_study.as_ref().unwrap().identity
+        );
+        assert!(kept[4].munsell_study.is_none(), "a deliberate manual copy has no export identity");
+        assert_eq!(kept[4].note, kept[3].note);
+        for catalog in [&en, &zh, &de] {
+            assert_eq!(palette_info(&kept[3], catalog).name, artist);
+            assert_eq!(palette_info(&kept[2], catalog).name, legacy);
+        }
+        let shared = palette::read_swatches(&owner.swatches_file(3).unwrap()).unwrap();
+        assert_eq!(shared.name, artist);
+        assert!(shared.munsell_study.is_none() && shared.note.is_none());
+        assert_eq!(shared.colors, kept[3].colors);
+        assert!(owner.take_failure().is_none());
+        drop(owner);
+        let reopen = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopen.kept().0, kept);
+        assert_eq!(palette_info(&reopen.kept().0[5], &zh).name, "Munsell V5/C2 · 色相 2/2");
+        assert_eq!(reopen.default_palette(), 1);
+        assert!(!reopen.add_munsell_study(other, Reference::Hue).unwrap().added);
+        // Repair only the removed original page. A changed artist page
+        // survives, but no longer stands for the exact original RGB page.
+        reopen.delete(5);
+        assert_eq!(reopen.add_munsell_study(anchor, Reference::Hue).unwrap().palettes_added, 1);
+        let changed = kept[3].colors[0].unwrap() ^ 0xFF_FFFF;
+        reopen.set_swatch(3, 0, Some(changed));
+        assert_eq!(reopen.add_munsell_study(other, Reference::Hue).unwrap().palettes_added, 1);
+        assert_eq!(reopen.kept().0[3].name, artist);
+        assert_eq!(reopen.kept().0[3].colors[0], Some(changed));
+        assert_eq!(reopen.note_draft(3).unwrap().note(), "our actual artist annotation");
+        assert_eq!(reopen.kept().0.last().unwrap().colors, kept[3].colors);
+        assert_eq!(reopen.default_palette(), 1);
+        assert!(!reopen.add_munsell_study(anchor, Reference::Hue).unwrap().added);
+        assert!(reopen.take_failure().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_munsell_palette_exact_path_key_and_excluded_source_identity() {
+        use crate::munsell::{
+            Reference, chips, lookup_notation,
+            path::{Kind, Spec, compose, study_receipt},
+            range::{Key, selection_receipt},
+            reference_indices,
+        };
+        let owner = Palettes::in_memory();
+        let anchor = lookup_notation("10RP 1/12").unwrap();
+        let expected = reference_indices(anchor, Reference::Chroma)
+            .into_iter()
+            .map(|i| study_sample(&chips()[i]))
+            .collect::<Vec<_>>();
+        let receipt = owner.add_munsell_study(anchor, Reference::Chroma).unwrap();
+        assert_eq!(receipt.excluded_out_of_gamut, expected.iter().filter(|s| !s.in_gamut).count());
+        assert!(receipt.excluded_out_of_gamut > 0);
+        let kept = owner.kept().0.last().unwrap().clone();
+        assert_eq!(kept.munsell_study.unwrap().identity.samples, expected);
+        assert_eq!(
+            kept.colors.iter().flatten().copied().collect::<Vec<_>>(),
+            expected.iter().filter(|s| s.in_gamut).map(|s| s.rgb).collect::<Vec<_>>()
+        );
+
+        let a = lookup_notation("5R 5/2").unwrap();
+        let b = lookup_notation("2.5R 5/2").unwrap();
+        let spec =
+            Spec { anchor: a, kind: Kind::Flat, steps: 24, hue_travel: 1, value: 5, chroma: 2, displayable: true };
+        let steps = compose(spec).unwrap();
+        assert!(steps.iter().any(|s| s.repeated));
+        let index = owner.list().len() as u32;
+        assert!(owner.add_munsell_path(spec).unwrap().added);
+        let original = owner.kept().0[index as usize].clone();
+        let provenance = original.munsell_study.as_ref().unwrap();
+        assert_eq!(
+            provenance.identity.samples,
+            steps.iter().map(|s| study_sample(&chips()[s.selected])).collect::<Vec<_>>()
+        );
+        assert_eq!(original.note.as_deref(), Some(study_receipt(spec, &steps).as_str()));
+        owner.rename(index, "Artist trajectory".into());
+        assert!(owner.commit_note(&owner.note_draft(index).unwrap(), "my edited note"));
+        assert!(!owner.add_munsell_path(spec).unwrap().added);
+        // Flat paths ignore the V endpoint in composition; the user's
+        // distinct requested controls still must not be collapsed by RGB.
+        let another = Spec { value: 6, ..spec };
+        assert!(owner.add_munsell_path(another).unwrap().added);
+        let other = owner.kept().0.last().unwrap().clone();
+        assert_eq!(other.colors, original.colors);
+        assert_ne!(other.munsell_study.unwrap().identity, provenance.identity);
+        assert_eq!(owner.note_draft(index).unwrap().name(), "Artist trajectory");
+        assert_eq!(owner.note_draft(index).unwrap().note(), "my edited note");
+
+        let ids = [a, b];
+        let key = Key::default();
+        let index = owner.list().len() as u32;
+        assert!(owner.add_munsell_key_selection(key, &ids).unwrap().added);
+        let original = owner.kept().0[index as usize].clone();
+        assert_eq!(original.note.as_deref(), Some(selection_receipt(key, &ids).unwrap().as_str()));
+        owner.rename(index, "Artist key".into());
+        assert!(owner.commit_note(&owner.note_draft(index).unwrap(), "key annotation"));
+        assert!(!owner.add_munsell_key_selection(key, &ids).unwrap().added);
+        let narrow = Key { min_value: 50, max_value: 50, ..key };
+        assert!(owner.add_munsell_key_selection(narrow, &ids).unwrap().added);
+        assert_eq!(owner.kept().0.last().unwrap().colors, original.colors);
+        assert_ne!(
+            owner.kept().0.last().unwrap().munsell_study.as_ref().unwrap().identity,
+            original.munsell_study.as_ref().unwrap().identity
+        );
+        assert!(owner.add_munsell_key_selection(key, &[b, a]).unwrap().added);
+        assert_eq!(owner.note_draft(index).unwrap().name(), "Artist key");
+        assert_eq!(owner.note_draft(index).unwrap().note(), "key annotation");
+        assert!(owner.add_munsell_key_selection(key, &[a, a]).is_none());
+        assert_eq!(owner.default_palette(), 0);
+    }
+
+    #[test]
+    fn native_munsell_palette_two_open_owners_merge_only_new_identical_pages() {
+        use crate::munsell::{Reference, lookup_notation};
+        let path = palette_test_path("munsell-two-windows");
+        let first = Palettes::open(path.to_string_lossy().into_owned());
+        first.choose_default(1);
+        first.add();
+        first.rename(2, "Artist row".into());
+        let second = Palettes::open(path.to_string_lossy().into_owned());
+        let a = lookup_notation("5R 5/2").unwrap();
+        let b = lookup_notation("5B 5/2").unwrap();
+        assert_eq!(first.add_munsell_study(a, Reference::Hue).unwrap().palettes_added, 2);
+        assert_eq!(second.add_munsell_study(b, Reference::Hue).unwrap().palettes_added, 2);
+        assert!(first.take_failure().is_none() && second.take_failure().is_none());
+        let reopened = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopened.list().len(), 5);
+        assert_eq!(reopened.list()[2].name, "Artist row");
+        assert_eq!(reopened.default_palette(), 1);
+        assert!(!reopened.add_munsell_study(a, Reference::Hue).unwrap().added);
+        // Deliberate native duplicate is ordinary user custody, never
+        // collapsed just because its original has identical swatches.
+        reopened.duplicate(3);
+        assert_eq!(reopened.list().len(), 6);
+        assert!(reopened.kept().0[4].munsell_study.is_none());
+        assert!(!reopened.add_munsell_study(a, Reference::Hue).unwrap().added);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
