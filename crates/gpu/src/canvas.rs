@@ -19251,6 +19251,29 @@ impl Canvas {
         Ok(start_reading(gpu, &layer.texture, self.width, self.height))
     }
 
+    /// Kind3/kind4 planes do not follow an ordinary visible transform or
+    /// held-edit preview; only an actual committed edit flattens that owner
+    /// into one undoable ordinary step. A save must never pair preview pixels
+    /// with those retained raw planes. Include actual held owners and queued
+    /// acquisition of those owners, even before the first preview is rendered.
+    /// Queued completion is conservatively refused until rendered.
+    pub fn material_projection_held(&self, id: LayerId) -> bool {
+        if !self.stores.get(&id).is_some_and(|store| is_material_kind(store.kind)) {
+            return false;
+        }
+        self.transforming.iter().chain(&self.transform_more).any(|t| t.layer == id)
+            || self.held.as_ref().is_some_and(|h| h.layer == id)
+            || self.ops.iter().any(|op| {
+                matches!(op, Op::TransformBegin(layer) | Op::TransformAlso(layer) | Op::Hold(layer) if *layer == id)
+            })
+    }
+
+    /// A material store may be present on an unrelated untouched layer: only
+    /// its actual held/queued owner can block snapshot admission.
+    pub fn has_held_material_projection(&self) -> bool {
+        self.stores.keys().any(|&id| self.material_projection_held(id))
+    }
+
     /// The layers a tool still open (a transform, an adjustment, a held edit) set aside as they were
     /// before it. None while its work, or work from before it, is still to be laid.
     pub fn layers_set_aside(&self) -> Option<Vec<LayerId>> {

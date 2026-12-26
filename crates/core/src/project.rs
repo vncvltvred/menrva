@@ -818,6 +818,15 @@ impl crate::State {
         if self.lost_device() {
             return Err(file_error(crate::message!("reading the layers"), crate::tr("the graphics device was lost")));
         }
+        // Refuse held material projections independently of 'before': an
+        // explicit save otherwise has an empty aside set and can read the
+        // transformed visible bytes ahead, but keep the untransformed store.
+        // Do not flatten, release, consume changed IDs or write anything.
+        let held_material_error = || file_error(crate::message!("saving a layer's store"),
+            "Finish the held material-layer edit before saving.");
+        if self.canvas.as_ref().is_some_and(|canvas|canvas.has_held_material_projection()) {
+            return Err(held_material_error());
+        }
         // the layers a tool still open changes: read as it set them aside, and still changed after
         let aside = match (&before, self.canvas.as_deref()) {
             (None, _) => Vec::new(),
@@ -827,18 +836,6 @@ impl crate::State {
             },
             (Some(_), _) => return Ok(None),
         };
-        if self.canvas.as_ref().is_some_and(|canvas|aside.iter().any(|id|
-            canvas.store(*id).is_some_and(|s|menrva_gpu::is_material_kind(s.kind)))){
-            return Err(file_error(crate::message!("saving a layer's store"),"Finish the held material-layer edit before saving."));
-        }
-        // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
-        // away (and before the canvas's changed layers are taken: stopped here after, they were
-        // forgotten, and the next save that got through left their files as they were)
-        let gone: Vec<LayerId> = self.unreadable.iter().copied().filter(|id| self.doc.layer(*id).is_none()).collect();
-        for id in gone {
-            keep_unreadable_aside(dir, id)?;
-            self.unreadable.remove(&id);
-        }
         // the time on it up to now saved with it
         self.count_tracked_time();
         let model = self.model_snapshot()?;
@@ -892,6 +889,21 @@ impl crate::State {
             && let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref())
         {
             canvas.render(gpu, &mut self.doc, None);
+        }
+        // Rendering can resolve queued owner changes (e.g. history restore
+        // followed by a transform). Recheck the actual current holder before
+        // any disk custody or taking the changed layers, not merely the earlier
+        // planned owner state.
+        if self.canvas.as_ref().is_some_and(|canvas|canvas.has_held_material_projection()) {
+            return Err(held_material_error());
+        }
+        // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
+        // away (and before the canvas's changed layers are taken: stopped here after, they were
+        // forgotten, and the next save that got through left their files as they were)
+        let gone: Vec<LayerId> = self.unreadable.iter().copied().filter(|id| self.doc.layer(*id).is_none()).collect();
+        for id in gone {
+            keep_unreadable_aside(dir, id)?;
+            self.unreadable.remove(&id);
         }
         // bounded: what is left to read of the undo history must come back after the hold too
         if bounded
@@ -1574,10 +1586,15 @@ impl CanvasSession {
             let st = self.shared.lock();
             let (Some(canvas), Some(gpu)) = (st.canvas.as_ref(), st.gpu.as_ref()) else { return Ok(()) };
             let changed = canvas.changed();
+            // A live preview is not a physical raw-material receipt. Drop any
+            // cached owner read and skip current visible readback for it; the
+            // snapshot's independent admission guard also refuses that owner.
+            ahead.layers.retain(|&id,_| !canvas.material_projection_held(id));
             let ids: Vec<LayerId> = st
                 .doc
                 .pixel_layer_ids()
                 .filter(|&id| changed.contains(&id) || !there.contains(&id))
+                .filter(|&id| !canvas.material_projection_held(id))
                 // (one whose file couldn't be read is the snapshot's to see to)
                 .filter(|id| !st.unreadable.contains(id))
                 .filter(|&id| !ahead.has(id, canvas.id(), canvas.layer_version(id)))
@@ -1595,6 +1612,11 @@ impl CanvasSession {
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };
                 let mut reads = Vec::new();
                 for &id in lot {
+                    // The material edit may have begun since the first look.
+                    if canvas.material_projection_held(id) {
+                        ahead.layers.remove(&id);
+                        continue;
+                    }
                     let (on, version) = (canvas.id(), canvas.layer_version(id));
                     if st.doc.layer(id).is_none() || ahead.has(id, on, version) {
                         continue;
@@ -4831,6 +4853,189 @@ fn thumbnail_row_as(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod material_projection_save_tests {
+    use super::*;
+    use crate::history_size_tests::{new_canvas,opened,text};
+    use menrva_engine::{geom::IRect,material_binding::{BlobKind,BlobRef,MaterialBinding}};
+    use menrva_gpu::{Gpu,STORE_OIL_MATERIAL,STORE_OIL_BOUND};
+    use std::collections::BTreeMap;
+    use std::sync::PoisonError;
+
+    #[derive(Debug,PartialEq,Eq)]
+    struct NativeState {
+        visible:Vec<u8>,
+        store:Option<(u32,Vec<Vec<u8>>,Option<MaterialBinding>)>,
+    }
+    fn actual(s:&CanvasSession,id:LayerId)->NativeState{
+        let mut guard=s.shared.lock();
+        let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,id).unwrap();
+        let store=c.store(id).map(|store|(store.kind,
+            store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect(),
+            store.material.clone()));
+        NativeState{visible,store}
+    }
+    fn inventory(dir:&Path)->BTreeMap<PathBuf,Vec<u8>>{
+        fn walk(root:&Path,at:&Path,out:&mut BTreeMap<PathBuf,Vec<u8>>){
+            for entry in fs::read_dir(at).unwrap(){
+                let p=entry.unwrap().path();
+                if p.is_dir(){walk(root,&p,out);}
+                else{out.insert(p.strip_prefix(root).unwrap().to_path_buf(),fs::read(&p).unwrap());}
+            }
+        }
+        let mut out=BTreeMap::new();
+        walk(dir,dir,&mut out);
+        out
+    }
+    fn native_projection_guard(palette:Option<BlobRef>){
+        let gpu=Gpu::headless().expect("actual native GPU required for material snapshot witness");
+        let dir=std::env::temp_dir().join(format!("menrva-held-material-save-{}",crate::gallery::fresh_name()));
+        let s=new_canvas(&gpu,16,16);
+        let id=s.shared.lock().doc.current();
+        let kind=if palette.is_some(){STORE_OIL_BOUND}else{STORE_OIL_MATERIAL};
+        let commit=|s:&CanvasSession,n:u8,revision:u64|{
+            let mut guard=s.shared.lock();
+            let st=&mut *guard;
+            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+            c.render(g,&mut st.doc,None);
+            // Carrier fixture, not a claimed spectral or measured optical
+            // result. Physical stock and opaque/visible bytes are actual GPU
+            // transactions. Kind4 uses the canonical local-standard palette.
+            let mut raw=vec![[0,0,0,255].repeat(16);7];
+            for q in raw[0].chunks_exact_mut(4){q[0]=n;}
+            let shown=[n*10,20,10,255].repeat(16);
+            let rect=IRect::new(2,2,6,6);
+            let cv=c.id();let version=c.layer_version(id);
+            let result=if let Some(palette)=&palette{
+                let binding=MaterialBinding::new(revision,palette.clone(),None).unwrap();
+                c.commit_bound_oil_material_region(g,&st.doc,id,cv,version,rect,&shown,&raw,binding)
+            }else{
+                c.commit_oil_material_region(g,&st.doc,id,cv,version,rect,&shown,&raw)
+            };
+            assert!(result.unwrap());
+        };
+        let store_path=crate::layer_store::store_path(&dir,id);
+        let check_disk=|wanted:&NativeState|{
+            let bytes=fs::read(&store_path).unwrap();
+            let stored=crate::layer_store::decode(&bytes,(16,16)).unwrap();
+            let(kind,raw,binding)=wanted.store.as_ref().unwrap();
+            assert_eq!(stored.kind,*kind);
+            assert_eq!(&stored.planes,raw);
+            assert_eq!(&stored.material,binding);
+            assert_eq!(stored.layer_hash,pixels_hash(&wanted.visible));
+            let pixels=layer_png(&fs::read(layer_path(&dir,id)).unwrap(),16,16).unwrap();
+            assert_eq!(pixels,wanted.visible);
+        };
+
+        commit(&s,5,1);
+        let first=actual(&s,id);
+        assert_eq!(first.store.as_ref().unwrap().0,kind);
+        s.save(text(&dir)).unwrap();
+        check_disk(&first);
+        let last_disk=inventory(&dir);
+
+        // A real newer material edit before Transform makes pre-tool autosave
+        // have work to keep; the old disk state remains intact on refusal.
+        commit(&s,8,2);
+        let before=actual(&s,id);
+        assert_ne!(before,first);
+        assert!(s.transform_begin().is_some());
+        assert!(s.transform_set_size(8.0,8.0).is_some());
+        let preview=actual(&s,id);
+        assert_ne!(preview.visible,before.visible,"actual moved/scaled GPU preview");
+        assert_eq!(preview.store,before.store,"raw material did not follow the preview");
+        let changed={
+            let st=s.shared.lock();
+            let c=st.canvas.as_ref().unwrap();
+            assert!(c.material_projection_held(id));
+            assert!(c.has_held_material_projection());
+            c.changed().clone()
+        };
+        assert!(changed.contains(&id));
+
+        // Read-ahead refuses the actual visible held owner, and removes a
+        // previously cached preview receipt. Also drive snapshot admission
+        // against that exact current cached preview and the fallback path.
+        let (mut ahead,known)={
+            let mut saved=s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            (LayersAhead::new(&dir,&mut saved),saved.known(&dir))
+        };
+        {
+            let st=s.shared.lock();
+            let(c,g)=(st.canvas.as_ref().unwrap(),st.gpu.as_ref().unwrap());
+            let bytes=c.start_reading_layer(g,id).unwrap().pixels().unwrap();
+            assert_eq!(bytes,preview.visible);
+            ahead.layers.insert(id,ReadLayer{canvas:c.id(),version:c.layer_version(id),
+                hash:pixels_hash(&bytes),rgba:Some(bytes)});
+        }
+        {
+            let mut st=s.shared.lock();
+            assert!(st.save_snapshot(&dir,&known,Some(&mut ahead),false,None).is_err(),
+                "current-preview read ahead cannot publish retained raw material");
+            assert!(st.save_snapshot(&dir,&known,None,false,None).is_err(),
+                "fallback cannot pair pre-transform pixels with the live preview");
+            let prior_doc=st.before_tool().expect("ordinary transform pre-tool doc");
+            assert!(st.save_snapshot(&dir,&known,Some(&mut ahead),true,Some(prior_doc)).is_err(),
+                "pre-tool snapshot still refuses held material");
+        }
+        s.read_layers_ahead(&mut ahead,&dir,&known).unwrap();
+        assert!(!ahead.layers.contains_key(&id),"held owner's preview cache purged");
+        {
+            let mut saved=s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.save_before_tool(&mut saved,&text(&dir)).is_err(),"actual pre-tool autosave owner refusal");
+        }
+        assert!(s.save(text(&dir)).is_err(),"actual explicit save must refuse");
+        assert_eq!(inventory(&dir),last_disk,"previous complete artwork and history are untouched");
+        assert_eq!(actual(&s,id),preview,"refusal did not commit, flatten, cancel or repaint preview");
+        assert!(s.shared.lock().canvas.as_ref().unwrap().changed().contains(&id),"dirty receipt survived refusal");
+
+        s.transform_end(false);
+        assert_eq!(actual(&s,id),before,"cancel restores exactly the original visible and raw owner");
+        assert!(!s.shared.lock().canvas.as_ref().unwrap().has_held_material_projection());
+        s.save(text(&dir)).unwrap();
+        check_disk(&before);
+
+        // Commit the ordinary transform deliberately: its existing one-step
+        // flatten is not changed by this fix, and undo restores exact kind3/4
+        // raw and visible bytes, including via durable history reopen.
+        assert!(s.transform_begin().is_some());
+        assert!(s.transform_set_size(8.0,8.0).is_some());
+        s.transform_end(true);
+        let committed=actual(&s,id);
+        assert_ne!(committed.visible,before.visible);
+        assert!(committed.store.is_none(),"ordinary transform commit flattens the material owner");
+        s.save(text(&dir)).unwrap();
+        assert!(!store_path.exists());
+        drop(s);
+        let reopened=opened(&dir,&gpu);
+        assert_eq!(actual(&reopened,id),committed);
+        assert!(reopened.undo().is_some());
+        assert_eq!(actual(&reopened,id),before,"durable inverse restores both material and visible pixels");
+        reopened.save(text(&dir)).unwrap();
+        check_disk(&before);
+        assert_eq!(gpu.errors(),0);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+        eprintln!("MATERIAL HELD SNAPSHOT NATIVE EXECUTED kind={kind}: cache/fallback/pre-tool/explicit refusal, cancel, commit, durable inverse");
+    }
+    #[test]
+    fn actual_kind3_transform_preview_never_saves_a_split_material_owner(){
+        native_projection_guard(None);
+    }
+    #[test]
+    #[ignore = "requires exact original local CIE D65 and 1931 CMF files and native GPU"]
+    fn actual_kind4_transform_preview_never_saves_a_split_material_owner(){
+        let bytes=|key:&str|fs::read(std::env::var_os(key).expect("authorized local CIE source path")).unwrap();
+        let palette=crate::spectral_palette::Palette::authored_four(
+            &bytes("PROCRAFT_PIGMENT_D65_CSV"),&bytes("PROCRAFT_PIGMENT_CMF_CSV")).unwrap();
+        let blob=BlobRef::from_body(BlobKind::Palette,palette.wire_arc()).unwrap();
+        native_projection_guard(Some(blob));
+    }
 }
 
 #[cfg(test)]
