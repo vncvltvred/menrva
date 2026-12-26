@@ -892,6 +892,77 @@ fn copy_artwork(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+
+ // Gallery listing needs only the two dimensions of a saved document.
+ // Deserialize discarded fields with the same ordinary JSON scalar/sequence
+ // validation as the former Value tree (including number range and nested
+ // parse errors), but without allocating all layers, profiles and guides.
+ // This is a header read, never admission of a whole saved document.
+struct Discarded;
+impl<'de> serde::Deserialize<'de> for Discarded{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
+        use serde::de::{MapAccess,SeqAccess,Visitor};
+        struct Discard;
+        impl<'de> Visitor<'de> for Discard{
+            type Value=Discarded;
+            fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("a JSON value")}
+            fn visit_unit<E:serde::de::Error>(self)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_bool<E:serde::de::Error>(self,_:bool)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_i64<E:serde::de::Error>(self,_:i64)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_u64<E:serde::de::Error>(self,_:u64)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_f64<E:serde::de::Error>(self,_:f64)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_str<E:serde::de::Error>(self,_:&str)->Result<Self::Value,E>{Ok(Discarded)}
+            fn visit_seq<S:SeqAccess<'de>>(self,mut seq:S)->Result<Self::Value,S::Error>{
+                while seq.next_element::<Discarded>()?.is_some(){}
+                Ok(Discarded)
+            }
+            fn visit_map<M:MapAccess<'de>>(self,mut map:M)->Result<Self::Value,M::Error>{
+                while map.next_entry::<String,Discarded>()?.is_some(){}
+                Ok(Discarded)
+            }
+        }
+        d.deserialize_any(Discard)
+    }
+}
+#[derive(Default)]
+struct GalleryDimensions{width:u32,height:u32}
+impl<'de> serde::Deserialize<'de> for GalleryDimensions{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
+        use serde::de::{MapAccess,SeqAccess,Visitor};
+        struct Dimensions;
+        impl<'de> Visitor<'de> for Dimensions{
+            type Value=GalleryDimensions;
+            fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("the artwork's document")}
+            // The previous Value projection returned zero dimensions for
+            // a non-object document. Keep that discoverability/fallback.
+            fn visit_unit<E:serde::de::Error>(self)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_bool<E:serde::de::Error>(self,_:bool)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_i64<E:serde::de::Error>(self,_:i64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_u64<E:serde::de::Error>(self,_:u64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_f64<E:serde::de::Error>(self,_:f64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_str<E:serde::de::Error>(self,_:&str)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
+            fn visit_seq<S:SeqAccess<'de>>(self,mut seq:S)->Result<Self::Value,S::Error>{
+                while seq.next_element::<Discarded>()?.is_some(){}
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_map<M:MapAccess<'de>>(self,mut map:M)->Result<Self::Value,M::Error>{
+                let mut found=GalleryDimensions::default();
+                while let Some(key)=map.next_key::<String>()?{
+                    match key.as_str(){
+                        // retain exactly the Value::as_u64 convention,
+                        // last repeated field wins, and the old u32 cast.
+                        "width"=>found.width=map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0)as u32,
+                        "height"=>found.height=map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0)as u32,
+                        _=>{map.next_value::<Discarded>()?;}
+                    }
+                }
+                Ok(found)
+            }
+        }
+        d.deserialize_any(Dimensions)
+    }
+}
+
 fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     // still being imported
     if being_made(dir) {
@@ -900,7 +971,7 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     let file = dir.join(ARTWORK_FILE);
     #[derive(serde::Deserialize)]
     struct Header {
-        document: serde_json::Value,
+        document: GalleryDimensions,
         #[serde(default)]
         name: serde_json::Value,
         #[serde(default)]
@@ -908,12 +979,11 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     }
     let input = std::io::BufReader::new(fs::File::open(&file).ok()?);
     let json: Header = serde_json::from_reader(input).ok()?;
-    let side = |k: &str| json.document.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
     Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
         name: json.name.as_str().unwrap_or(crate::tr(UNTITLED)).to_owned(),
-        width: side("width"),
-        height: side("height"),
+        width: json.document.width,
+        height: json.document.height,
         modified_ms: modified(&file),
         turns: json.turns.as_u64().map_or(0, |t| (t % 4) as u32),
     })
@@ -1907,6 +1977,46 @@ mod tests {
         assert_eq!(moved(&order, "c", -1), names(&["c", "a", "b", "d"]));
         // a name not there yet is put in
         assert_eq!(moved(&order, "e", 1), names(&["a", "e", "b", "c", "d"]));
+    }
+
+    #[test]
+    fn gallery_header_streams_large_document_without_changing_old_projection(){
+        let root=std::env::temp_dir().join(format!("procraft-header-projection-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let store=ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir=PathBuf::from(store.new_folder(None));
+        let path=dir.join(ARTWORK_FILE);
+        // Compare to the previous actual projection, including malformed
+        // number types/nonobject documents and repeated dimensions.
+        #[derive(serde::Deserialize)]
+        struct Old{document:serde_json::Value,#[serde(default)]name:serde_json::Value,#[serde(default)]turns:serde_json::Value}
+        let cases=[
+            r#"{"name":"Art","turns":7,"document":{"width":44,"height":99,"layers":[{"foreign":[1,2,{"x":null}]}]}}"#.to_owned(),
+            r#"{"document":{"width":12,"width":23,"height":-4},"name":null}"#.to_owned(),
+            r#"{"document":[1,true,{"x":"\u0041"}],"name":false,"turns":1.0}"#.to_owned(),
+            r#"{"document":{"width":1.5,"height":4294967300},"turns":8}"#.to_owned(),
+            r#"{"document":false,"name":"épreuve"}"#.to_owned(),
+            r#"{"document":{"width":3,"layer":{"broken":1e99999}}}"#.to_owned(),
+            r#"{"document":{"width":3,"layer":[1,2,]}}"#.to_owned(),
+            r#"{"name":"missing document"}"#.to_owned(),
+        ];
+        let check=|json:&str|{
+            fs::write(&path,json).unwrap();
+            let old=serde_json::from_str::<Old>(json).ok().map(|h|(
+                h.name.as_str().unwrap_or(crate::tr(UNTITLED)).to_owned(),
+                h.document.get("width").and_then(serde_json::Value::as_u64).unwrap_or(0)as u32,
+                h.document.get("height").and_then(serde_json::Value::as_u64).unwrap_or(0)as u32,
+                h.turns.as_u64().map_or(0,|t|(t%4)as u32)));
+            let actual=read_artwork(&dir).map(|a|(a.name,a.width,a.height,a.turns));
+            assert_eq!(actual,old,"header projection: {:.100}",json);
+        };
+        for json in cases{check(&json);}
+        let large=format!(r#"{{"name":"Big gallery header","turns":6,"document":{{"width":800,"height":600,"layers":[{}0],"icc":{{"private":"{}"}}}}}}"#,
+            "{\"ignored\":[1,2,3],\"value\":\"test\"},".repeat(30000),"x".repeat(500000));
+        check(&large);
+        let list=store.list(None);
+        assert!(matches!(list.as_slice(),[GalleryEntry::Artwork{artwork}] if artwork.name=="Big gallery header"&&(artwork.width,artwork.height,artwork.turns)==(800,600,2)));
+        drop(store);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
