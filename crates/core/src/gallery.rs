@@ -406,15 +406,46 @@ pub fn gallery_pick_ending(
 /// The order of the folders `present` (name and time changed), given the order `saved` before:
 /// those not placed yet first, newest first, then the rest as they were.
 fn arrange(present: &[(String, i64)], saved: &[String]) -> Vec<String> {
-    let mut placed: Vec<String> = Vec::new();
+    use std::collections::HashSet;
+    let present_names: HashSet<&str> = present.iter().map(|(name, _)| name.as_str()).collect();
+    let mut placed_names = HashSet::with_capacity(present.len().min(saved.len()));
+    let mut placed = Vec::new();
+    // Lookup only: the persisted order and original directory iteration
+    // are still the authority. In particular equal-time new entries
+    // retain their original order, and repeated saved names appear once.
     for name in saved {
-        if present.iter().any(|(p, _)| p == name) && !placed.contains(name) {
+        if present_names.contains(name.as_str()) && placed_names.insert(name.as_str()) {
             placed.push(name.clone());
         }
     }
-    let mut new: Vec<&(String, i64)> = present.iter().filter(|(p, _)| !placed.contains(p)).collect();
+    let mut new: Vec<_> = present.iter().filter(|(name, _)| !placed_names.contains(name.as_str())).collect();
     new.sort_by_key(|p| std::cmp::Reverse(p.1));
     new.into_iter().map(|(p, _)| p.clone()).chain(placed).collect()
+}
+
+// Project a complete Gallery listing in the retained order, without
+// repeatedly deriving/allocating every candidate name and cloning every
+// full stack. Match the old first-result behavior even for a corrupt or
+// lossy path-name collision: repeated order names repeat that first entry.
+fn ordered_entries(read: Vec<GalleryEntry>, order: &[String]) -> Vec<GalleryEntry> {
+    use std::collections::HashMap;
+    let mut by_name = HashMap::with_capacity(read.len());
+    for (i, entry) in read.iter().enumerate() {
+        by_name.entry(name_of(Path::new(entry.dir()))).or_insert(i);
+    }
+    let mut read: Vec<Option<GalleryEntry>> = read.into_iter().map(Some).collect();
+    let mut result = Vec::<GalleryEntry>::with_capacity(read.len());
+    let mut first = HashMap::<usize, usize>::with_capacity(read.len());
+    for name in order {
+        let Some(&i) = by_name.get(name) else { continue };
+        if let Some(entry) = read.get_mut(i).and_then(Option::take) {
+            first.insert(i, result.len());
+            result.push(entry);
+        } else if let Some(entry) = first.get(&i).and_then(|&j| result.get(j)).cloned() {
+            result.push(entry);
+        }
+    }
+    result
 }
 
 /// `order` with `name` taken out and put back at `to` (its place in the order without it).
@@ -1211,7 +1242,7 @@ impl ArtworkStore {
             })
             .collect();
         let order = Self::order_with(at, &dirs, &read);
-        order.iter().filter_map(|n| read.iter().find(|e| name_of(Path::new(e.dir())) == *n).cloned()).collect()
+        ordered_entries(read, &order)
     }
 
     /// Every folder in `at` in order, those that can't be read this moment (being written) too.
@@ -1228,13 +1259,19 @@ impl ArtworkStore {
         let saved: Vec<String> = fs::read_to_string(at.join(ORDER_FILE))
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
+        // A directory path lookup replaces the repeated linear search of
+        // every readable artwork. First match remains authoritative.
+        let mut by_path = std::collections::HashMap::with_capacity(read.len());
+        for entry in read {
+            by_path.entry(Path::new(entry.dir())).or_insert(entry);
+        }
         // a folder being written keeps its place; if new, its folder's time places it
         let present: Vec<(String, i64)> = dirs
             .iter()
             .map(|d| {
-                let when = read.iter().find(|e| Path::new(e.dir()) == d).map_or_else(
+                let when = by_path.get(d.as_path()).map_or_else(
                     || modified(d),
-                    |e| match e {
+                    |&e| match e {
                         GalleryEntry::Artwork { artwork } => artwork.modified_ms,
                         GalleryEntry::Stack { artworks, .. } => {
                             artworks.iter().map(|a| a.modified_ms).max().unwrap_or_else(|| modified(d))
@@ -1965,6 +2002,58 @@ mod tests {
     fn gone_folders_and_repeats_leave_the_order() {
         let now = present(&[("a", 1), ("b", 2)]);
         assert_eq!(arrange(&now, &names(&["b", "x", "a", "b"])), names(&["b", "a"]));
+    }
+
+    #[test]
+    fn indexed_gallery_order_matches_the_previous_algorithm_including_ties_and_repeats() {
+        fn old(present: &[(String, i64)], saved: &[String]) -> Vec<String> {
+            let mut placed = Vec::new();
+            for name in saved {
+                if present.iter().any(|(p, _)| p == name) && !placed.contains(name) {
+                    placed.push(name.clone());
+                }
+            }
+            let mut new: Vec<_> = present.iter().filter(|(p, _)| !placed.contains(p)).collect();
+            new.sort_by_key(|p| std::cmp::Reverse(p.1));
+            new.into_iter().map(|(p, _)| p.clone()).chain(placed).collect()
+        }
+        let mut rng = 19u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) as usize
+        };
+        for n in 0..250 {
+            let many = next()%150;
+            let present:Vec<_> = (0..many).map(|_| (format!("n{}",next()%110), (next()%11)as i64-5)).collect();
+            let saved:Vec<_> = (0..n).map(|_| format!("n{}",next()%150)).collect();
+            assert_eq!(arrange(&present,&saved),old(&present,&saved),"case {n}");
+        }
+        // Large already-arranged galleries perform membership indexing,
+        // not N full walks. New unseen documents first by descending
+        // time, then precisely the existing order, including repeats and
+        // absent (never shown) names; no timing-dependent assertion.
+        let present:Vec<_> = (0..25_000).map(|i|(format!("artwork-{i}"), i as i64)).collect();
+        let mut saved:Vec<_> = (0..24_000).rev().map(|i|format!("artwork-{i}")).collect();
+        saved.extend(["missing".to_owned(),"artwork-0".to_owned(),"artwork-1".to_owned()]);
+        assert_eq!(arrange(&present,&saved),(0..25_000).rev().map(|i|format!("artwork-{i}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn indexed_gallery_projects_first_matching_entry_even_if_a_name_repeats() {
+        let artwork = |dir:&str,name:&str| GalleryEntry::Artwork { artwork: GalleryArtwork{
+            dir:dir.to_owned(),name:name.to_owned(),width:9,height:12,modified_ms:7,turns:0,
+        }};
+        let read=vec![
+            artwork("/one/a","first"),
+            GalleryEntry::Stack{dir:"/one/stack".into(),name:"Stack".into(),artworks:vec![match artwork("/one/stack/p","Inside"){
+                GalleryEntry::Artwork{artwork}=>artwork,_=>unreachable!(),
+            }]},
+            artwork("/two/a","second"),
+            artwork("/one/b","third"),
+        ];
+        let order=names(&["stack","a","gone","b","a"]);
+        let old:Vec<_>=order.iter().filter_map(|n|read.iter().find(|e|name_of(Path::new(e.dir()))==*n).cloned()).collect();
+        assert_eq!(ordered_entries(read,&order),old);
     }
 
     #[test]
