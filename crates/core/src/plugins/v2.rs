@@ -753,7 +753,7 @@ impl Plugins {
             craft_plugin_host::folders::regrant(storage, store, id, handle, location, &folder_label(name))
         };
         if kept {
-            self.folders.chosen_again();
+            self.folders.grant_reissued();
             self.hooks.bump();
         }
         kept

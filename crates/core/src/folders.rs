@@ -671,6 +671,9 @@ impl Folders {
 
     pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
+    /// A generic picker grant reauthorization is independent of card-folder selection epochs.
+    pub(crate) fn grant_reissued(&self) { self.reached(); }
+
     /// `result` of the access, any failure noted: an unreachable folder told once, any other logged.
     fn noted<T>(&self, result: Result<T, FolderError>) -> Option<T> {
         match result {

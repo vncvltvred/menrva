@@ -1428,6 +1428,14 @@ fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::F
     if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
     let grants = plugins.folder_grants(&state.shared.id);
     if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
+    // Actual messages establish their generic grant receipt on first access. Do not adopt a
+    // different incarnation during subsequent calls in the same plugin message.
+    if state.folder_generation.is_some() {
+        let mut seen = state.generic_grants.borrow_mut();
+        if let Some(previous) = &*seen {
+            if !previous.same_grant_generations(&grants) { return Err(ApiError::refused("a granted folder changed")); }
+        } else { *seen = Some(grants.clone()); }
+    }
     let access = plugins.folder_access().map(|access| crate::folders::HostAccess(access, folders, generation));
     let scratch = store.join(&state.shared.id).join(crate::plugin_file::PASSING);
     let data = data_folder(store, &state.shared.id);

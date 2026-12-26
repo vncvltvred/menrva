@@ -232,6 +232,7 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     if held()? != before {
                         return Err(DocumentError::Busy("it changed as the file was read".into()).to_api());
                     }
+                    from.ensure_current()?;
                     access.import(&local, &from.name(), placing, naming)
                 }
             };

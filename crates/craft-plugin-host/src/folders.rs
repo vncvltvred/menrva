@@ -14,7 +14,7 @@
 //! - [`call`]: the `files.*` methods with a `folder`, and `files.copy` between the plugin's own
 //!   folder and its granted ones, answered through both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -185,11 +185,47 @@ pub const MOST_NOTE: usize = 16 << 20;
 /// The folder in a plugin's own where the notes of the folders it picked are kept.
 pub const NOTES_FOLDER: &str = "folder-notes";
 
+/// Serialize the persisted grant transition with note I/O inside this process. Provider
+/// calls are checked immediately before admission, but an already admitted external call
+/// cannot safely be interrupted by a UI revocation.
+static GRANT_TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn grant_transition() -> std::sync::MutexGuard<'static, ()> {
+    GRANT_TRANSITION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn valid_handle(handle: &str) -> bool {
+    handle.strip_prefix('f').is_some_and(|s| !s.is_empty() && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok())
+}
+
+fn valid_generation(generation: &str) -> bool {
+    generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The fresh identity is persisted with the grant before it is exposed. Do not allocate a
+/// namespace already occupied by an orphaned receipt (even a directory or a foreign link).
+fn generation_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let half = |tag: u8| {
+        let mut hash = std::collections::hash_map::RandomState::new().build_hasher();
+        hash.write_u128(now);
+        hash.write_u8(tag);
+        hash.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
+}
+
 /// A plugin's folders, by their handles (`f1`, `f2`, …), kept in its folder; and where each one's
-/// notes are kept. Two are the same if they grant the same folders.
+/// notes are kept. A location and its durable generation identify a grant, not its handle alone.
 #[derive(Clone, Debug, Default)]
 pub struct Grants {
     folders: BTreeMap<String, Grant>,
+    /// Optional only for the older, already-authorized legacy records.
+    generations: BTreeMap<String, String>,
+    /// Generic grant identities captured from the durable table, not transient card controls.
+    persisted: BTreeSet<String>,
     /// Where the notes of a folder granted another way are kept, by its handle.
     notes: BTreeMap<String, PathBuf>,
     /// The plugin's own folder, where the notes of those it picked are kept.
@@ -198,44 +234,116 @@ pub struct Grants {
 
 impl PartialEq for Grants {
     fn eq(&self, other: &Grants) -> bool {
-        self.folders == other.folders
+        self.folders == other.folders && self.generations == other.generations
     }
 }
 
 impl Eq for Grants {}
 
 impl Grants {
-    /// Plugin `id`'s grants as kept under `store` (none if there are none, or they don't read).
+    /// Read-only display fails closed. Mutations use read_checked, never treat a damaged table
+    /// as fresh and overwrite the last possible grant/receipt identity.
     pub fn read(store: &Path, id: &str) -> Grants {
-        let text = std::fs::read_to_string(store.join(id).join(GRANTS_FILE)).unwrap_or_default();
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let mut folders = BTreeMap::new();
-        if let Some(map) = value.as_object() {
-            for (handle, grant) in map.iter().take(MOST_GRANTS) {
-                let location = grant.get("location").and_then(Value::as_str);
-                let label = grant.get("label").and_then(Value::as_str).unwrap_or_default();
-                if let Some(location) = location.filter(|l| !l.is_empty()) {
-                    folders.insert(handle.clone(), Grant { location: location.to_owned(), label: label.to_owned() });
-                }
+        Self::read_checked(&store.join(id)).unwrap_or_else(|e| {
+            log::warn!("plugin grants couldn't be read: {e}");
+            Grants::default()
+        })
+    }
+
+    fn read_checked(home: &Path) -> std::io::Result<Grants> {
+        use std::io::{Error, ErrorKind};
+        let mut grants = Grants { home: Some(home.to_path_buf()), ..Grants::default() };
+        let Some(value) = read_note(&home.join(GRANTS_FILE))? else { return Ok(grants) };
+        let map = value.as_object().filter(|m| m.len() <= MOST_GRANTS)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid grant inventory"))?;
+        for (handle, grant) in map {
+            let location = grant.get("location").and_then(Value::as_str)
+                .filter(|l| !l.trim().is_empty() && !l.contains('\0'))
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid granted folder location"))?;
+            if !valid_handle(handle) { return Err(Error::new(ErrorKind::InvalidData, "invalid grant handle")); }
+            if grant.get("label").is_some_and(|v| !v.is_string()) {
+                return Err(Error::new(ErrorKind::InvalidData, "invalid grant label"));
             }
+            let label = grant.get("label").and_then(Value::as_str).unwrap_or_default();
+            if let Some(generation) = grant.get("generation") {
+                let generation = generation.as_str().filter(|s| valid_generation(s))
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid grant generation"))?;
+                if grants.generations.values().any(|known| known == generation) {
+                    return Err(Error::new(ErrorKind::InvalidData, "duplicate grant generation"));
+                }
+                grants.generations.insert(handle.clone(), generation.to_owned());
+            }
+            grants.folders.insert(handle.clone(), Grant { location: location.to_owned(), label: label.to_owned() });
+            grants.persisted.insert(handle.clone());
         }
-        Grants { folders, notes: BTreeMap::new(), home: Some(store.join(id)) }
+        Ok(grants)
     }
 
     /// Kept for plugin `id` under `store`, whole.
-    pub fn write(&self, storage: &dyn Storage, store: &Path, id: &str) -> std::io::Result<()> {
-        let map: serde_json::Map<String, Value> = self
-            .folders
-            .iter()
-            .map(|(h, g)| (h.clone(), json!({ "location": g.location, "label": g.label })))
-            .collect();
-        let text = serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default();
-        storage.write_whole(&store.join(id).join(GRANTS_FILE), text.as_bytes())
+    pub fn write(&mut self, storage: &dyn Storage, store: &Path, id: &str) -> std::io::Result<()> {
+        let _transition = grant_transition();
+        self.write_locked(storage, store, id)
+    }
+
+    fn write_locked(&mut self, storage: &dyn Storage, store: &Path, id: &str) -> std::io::Result<()> {
+        if self.folders.keys().any(|h| !valid_handle(h)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cannot persist a card-control handle"));
+        }
+        let map: serde_json::Map<String, Value> = self.folders.iter().map(|(h, g)| {
+            let mut value = json!({ "location": g.location, "label": g.label });
+            if let Some(generation) = self.generations.get(h) { value["generation"] = json!(generation); }
+            (h.clone(), value)
+        }).collect();
+        let text = serde_json::to_vec_pretty(&Value::Object(map)).map_err(std::io::Error::other)?;
+        let home = store.join(id);
+        storage.write_whole(&home.join(GRANTS_FILE), &text)?;
+        self.home = Some(home);
+        self.persisted = self.folders.keys().cloned().collect();
+        Ok(())
+    }
+
+    /// Compare only authoritative generic grant incarnations, not card controls or display labels.
+    /// Used by the app to prevent one multi-call message adopting a newly chosen destination.
+    pub fn same_grant_generations(&self, other: &Grants) -> bool {
+        self.persisted == other.persisted && self.persisted.iter().all(|handle|
+            self.folders.get(handle).map(|g| &g.location) == other.folders.get(handle).map(|g| &g.location)
+                && self.generations.get(handle) == other.generations.get(handle))
+    }
+
+    fn fresh_generation(&self, handle: &str) -> Option<String> {
+        for _ in 0..32 {
+            let generation = generation_token();
+            if self.generations.values().any(|known| known == &generation) { continue; }
+            if let Some(home) = &self.home {
+                let path = home.join(NOTES_FOLDER).join(format!("{handle}-{generation}.json"));
+                match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                    Ok(_) => continue,
+                }
+            }
+            return Some(generation);
+        }
+        None
+    }
+
+    /// A FolderCall/Place captures a grant, not just a handle string. The actual persisted
+    /// location+generation must still match before use. Same-location relabels preserve authority.
+    fn current(&self, handle: &str) -> Result<(), ApiError> {
+        let prior = self.folders.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
+        if !self.persisted.contains(handle) { return Ok(()); }
+        let home = self.home.as_ref().ok_or_else(|| ApiError::refused("folder grant identity unavailable"))?;
+        let now = Self::read_checked(home).map_err(|_| ApiError::refused("folder grant identity unavailable"))?;
+        if now.folders.get(handle).is_some_and(|g| g.location == prior.location)
+            && now.generations.get(handle) == self.generations.get(handle) {
+            Ok(())
+        } else { Err(ApiError::refused("folder grant changed or was revoked")) }
     }
 
     /// The folder at `location` granted, called `label`: its handle (the one it had, if it was
     /// granted before); none past [`MOST_GRANTS`].
     pub fn grant(&mut self, location: &str, label: &str) -> Option<String> {
+        if location.trim().is_empty() || location.contains('\0') { return None; }
         if let Some((handle, _)) = self.folders.iter().find(|(_, g)| g.location == location) {
             return Some(handle.clone());
         }
@@ -243,25 +351,33 @@ impl Grants {
             return None;
         }
         let handle = (1..).map(|n| format!("f{n}")).find(|h| !self.folders.contains_key(h))?;
+        let generation = self.fresh_generation(&handle)?;
+        self.generations.insert(handle.clone(), generation);
         self.folders.insert(handle.clone(), Grant { location: location.to_owned(), label: label.to_owned() });
         Some(handle)
     }
 
     /// Folder `handle` taken back; whether it was granted.
     pub fn revoke(&mut self, handle: &str) -> bool {
+        self.generations.remove(handle);
+        self.persisted.remove(handle);
+        self.notes.remove(handle);
         self.folders.remove(handle).is_some()
     }
 
     /// A folder granted another way, under `handle` of the app's choosing (a folder control on the
     /// plugin's card, by its key), in place of any there.
     pub fn insert(&mut self, handle: &str, grant: Grant) {
+        self.generations.remove(handle);
+        self.persisted.remove(handle);
+        self.notes.remove(handle);
         self.folders.insert(handle.to_owned(), grant);
     }
 
     /// The same, its notes kept at `notes` (where the app keeps what it notes of that folder, gone
     /// when another folder is chosen).
     pub fn insert_noted(&mut self, handle: &str, grant: Grant, notes: PathBuf) {
-        self.folders.insert(handle.to_owned(), grant);
+        self.insert(handle, grant);
         self.notes.insert(handle.to_owned(), notes);
     }
 
@@ -274,7 +390,10 @@ impl Grants {
             return Some(path.clone());
         }
         let home = self.home.as_ref()?;
-        crate::text::safe_path(handle).then(|| home.join(NOTES_FOLDER).join(format!("{handle}.json")))
+        crate::text::safe_path(handle).then(|| {
+            let filename = self.generations.get(handle).map_or_else(|| format!("{handle}.json"), |g| format!("{handle}-{g}.json"));
+            home.join(NOTES_FOLDER).join(filename)
+        })
     }
 
     /// Folder `handle`, if it is granted.
@@ -289,7 +408,8 @@ impl Grants {
 
     /// The grants as `files.folders` answers them.
     pub fn to_json(&self) -> Value {
-        Value::Array(self.all().map(|(h, g)| json!({ "folder": h, "label": g.label })).collect())
+        Value::Array(self.all().filter(|(h, _)| self.current(h).is_ok())
+            .map(|(h, g)| json!({ "folder": h, "label": g.label })).collect())
     }
 }
 
@@ -349,7 +469,7 @@ pub fn passing(scratch: &Path) -> Result<Passing, ApiError> {
 /// of its granted folders.
 pub enum Place<'a> {
     Own(PathBuf),
-    Folder { location: &'a str, name: &'a str, access: &'a dyn FolderAccess },
+    Folder { location: &'a str, name: &'a str, access: &'a dyn FolderAccess, handle: &'a str, grants: &'a Grants },
 }
 
 impl<'a> Place<'a> {
@@ -363,7 +483,8 @@ impl<'a> Place<'a> {
                     .ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
                 let access =
                     at.access.ok_or_else(|| ApiError::unsupported("this app can't reach folders outside it"))?;
-                Ok(Place::Folder { location: &grant.location, name: named(args, "path")?, access })
+                at.grants.current(handle)?;
+                Ok(Place::Folder { location: &grant.location, name: named(args, "path")?, access, handle, grants: at.grants })
             }
             None => {
                 let path =
@@ -374,6 +495,15 @@ impl<'a> Place<'a> {
                 let data = at.data.ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
                 Ok(Place::Own(data.join(path)))
             }
+        }
+    }
+
+    /// Recheck a previously captured folder identity just before admission. A long read or
+    /// document export must not continue on a stale FolderCall after a revoke/regrant.
+    pub fn ensure_current(&self) -> Result<(), ApiError> {
+        match self {
+            Place::Own(_) => Ok(()),
+            Place::Folder { handle, grants, .. } => grants.current(handle),
         }
     }
 
@@ -391,16 +521,21 @@ impl<'a> Place<'a> {
         match self {
             Place::Own(path) if path.is_file() => Ok((path.clone(), None)),
             Place::Own(_) => Err(ApiError::not_found("no such file")),
-            Place::Folder { location, name, access } => {
+            Place::Folder { location, name, access, .. } => {
                 let file = passing(scratch)?;
-                access.read_whole(location, name, &file.0).map_err(|e| match e {
-                    FolderError::Failed(_)
-                        if !access.list(location).is_ok_and(|l| l.iter().any(|e| e.name == *name)) =>
-                    {
-                        ApiError::not_found(format!("no file `{name}` there"))
-                    }
-                    e => e.to_api(),
-                })?;
+                self.ensure_current()?;
+                if let Err(e) = access.read_whole(location, name, &file.0) {
+                    self.ensure_current()?;
+                    return Err(match e {
+                        FolderError::Failed(_)
+                            if !access.list(location).is_ok_and(|l| l.iter().any(|e| e.name == *name)) =>
+                        {
+                            ApiError::not_found(format!("no file `{name}` there"))
+                        }
+                        e => e.to_api(),
+                    });
+                }
+                self.ensure_current()?;
                 Ok((file.0.clone(), Some(file)))
             }
         }
@@ -418,7 +553,8 @@ impl<'a> Place<'a> {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 Ok(json!({ "name": name, "size": bytes.len() }))
             }
-            Place::Folder { location, name, access } => {
+            Place::Folder { location, name, access, .. } => {
+                self.ensure_current()?;
                 let written = access.write_whole(location, name, from).map_err(|e| e.to_api())?;
                 Ok(entry_json(&written))
             }
@@ -433,6 +569,7 @@ fn copy(args: &Value, at: &FolderCall<'_>) -> Answer {
     let to = args.get("to").ok_or_else(|| ApiError::bad("`to` is missing"))?;
     let (from, to) = (Place::of(from, at)?, Place::of(to, at)?);
     let (local, _passing) = from.local(at.scratch)?;
+    from.ensure_current()?;
     to.write_from(&local, at.storage)
 }
 
@@ -466,7 +603,9 @@ pub fn read_note(path: &Path) -> std::io::Result<Option<Value>> {
 /// when another folder takes its place.
 fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
-    at.grants.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
+    // The checked persisted identity and the note mutation are one local transition.
+    let _transition = at.grants.persisted.contains(handle).then(grant_transition);
+    at.grants.current(handle)?;
     let path = at.grants.notes_path(handle).ok_or_else(|| ApiError::unsupported("no notes are kept of that folder"))?;
     if method == "files.note" {
         let note = read_note(&path).map_err(|e| ApiError::refused(format!("the folder note couldn't be read: {e}")))?
@@ -507,10 +646,11 @@ pub fn pick_folder(platform: Option<&dyn PluginPlatform>, plugin: &str, request:
 /// folder under `store`, and the message the app tells it, `{ "type": "folder_picked", "request",
 /// "folder": <handle or null>, "label" }`. A folder granted before keeps its handle.
 pub fn picked(storage: &dyn Storage, store: &Path, id: &str, request: u64, picked: Option<(&str, &str)>) -> Value {
-    let granted = picked.filter(|(location, _)| !location.is_empty()).and_then(|(location, label)| {
-        let mut grants = Grants::read(store, id);
+    let _transition = grant_transition();
+    let granted = picked.filter(|(location, _)| !location.trim().is_empty() && !location.contains('\0')).and_then(|(location, label)| {
+        let mut grants = Grants::read_checked(&store.join(id)).ok()?;
         let handle = grants.grant(location, label)?;
-        grants.write(storage, store, id).ok()?;
+        grants.write_locked(storage, store, id).ok()?;
         Some((handle, label.to_owned()))
     });
     match granted {
@@ -524,34 +664,45 @@ pub fn picked(storage: &dyn Storage, store: &Path, id: &str, request: u64, picke
 /// Folder `handle` taken back from plugin `id` (on its card), with its notes; whether it was
 /// granted. The grants left are kept whole.
 pub fn revoke(storage: &dyn Storage, store: &Path, id: &str, handle: &str) -> bool {
-    let mut grants = Grants::read(store, id);
+    let _transition = grant_transition();
+    let Ok(mut grants) = Grants::read_checked(&store.join(id)) else { return false };
     let notes = grants.notes_path(handle);
-    if !grants.revoke(handle) || grants.write(storage, store, id).is_err() {
+    if !grants.revoke(handle) || grants.write_locked(storage, store, id).is_err() {
         return false;
     }
-    if let Some(notes) = notes {
-        let _ = std::fs::remove_file(notes);
-    }
+    if let Some(notes) = notes { remove_retired_note(&notes); }
     true
+}
+
+/// Cleanup is best effort only after the old identity was durably retired. Unremovable old
+/// data remains isolated in its namespace and cannot ever become a new grant's note.
+fn remove_retired_note(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {
+            if let Err(e) = std::fs::remove_file(path) { log::warn!("retired folder note could not be removed: {e}"); }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => log::warn!("retired folder note isn't an observed regular file; left alone"),
+    }
 }
 
 /// Folder `handle` of plugin `id` picked again on its card, at `location` (called `label`): the
 /// plugin keeps its handle, now reaching that folder (its permission given again, or another folder
 /// in its place). What it noted of another folder goes. Whether it was granted and is kept.
 pub fn regrant(storage: &dyn Storage, store: &Path, id: &str, handle: &str, location: &str, label: &str) -> bool {
-    let mut grants = Grants::read(store, id);
+    let _transition = grant_transition();
+    let Ok(mut grants) = Grants::read_checked(&store.join(id)) else { return false };
     let Some(before) = grants.get(handle).cloned() else { return false };
-    if location.is_empty() {
-        return false;
+    if location.trim().is_empty() || location.contains('\0') { return false; }
+    let changed = before.location != location;
+    let notes = grants.notes_path(handle).filter(|_| changed);
+    if changed {
+        let Some(generation) = grants.fresh_generation(handle) else { return false };
+        grants.generations.insert(handle.to_owned(), generation);
     }
-    let notes = grants.notes_path(handle).filter(|_| before.location != location);
-    grants.insert(handle, Grant { location: location.to_owned(), label: label.to_owned() });
-    if grants.write(storage, store, id).is_err() {
-        return false;
-    }
-    if let Some(notes) = notes {
-        let _ = std::fs::remove_file(notes);
-    }
+    grants.folders.insert(handle.to_owned(), Grant { location: location.to_owned(), label: label.to_owned() });
+    if grants.write_locked(storage, store, id).is_err() { return false; }
+    if let Some(notes) = notes { remove_retired_note(&notes); }
     true
 }
 
@@ -566,12 +717,14 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
         _ => {}
     }
     let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
+    at.grants.current(handle)?;
     let grant = at.grants.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
     let access = at.access.ok_or_else(|| ApiError::unsupported("this app can't reach folders outside it"))?;
     let location = grant.location.as_str();
     match method {
         "files.list" => {
             let listed = access.list(location).map_err(|e| e.to_api())?;
+            at.grants.current(handle)?;
             Ok(Value::Array(listed.iter().map(entry_json).collect()))
         }
         "files.read" => {
@@ -582,7 +735,9 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
                 return Err(ApiError::new("too_big", format!("`{name}` is over {MOST_FILE} bytes")));
             }
             let file = passing(at.scratch)?;
+            at.grants.current(handle)?;
             access.read_whole(location, name, &file.0).map_err(|e| e.to_api())?;
+            at.grants.current(handle)?;
             let bytes = std::fs::read(&file.0).map_err(|e| ApiError::refused(e.to_string()))?;
             Ok(json!({ "data": crate::text::base64_encode(&bytes) }))
         }
@@ -594,13 +749,16 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
             }
             let file = passing(at.scratch)?;
             std::fs::write(&file.0, &bytes).map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
+            at.grants.current(handle)?;
             let written = access.write_whole(location, name, &file.0).map_err(|e| e.to_api())?;
             Ok(entry_json(&written))
         }
         "files.fingerprint" => {
             let name = named(args, "path")?;
             let exact = || -> Result<FolderEntry, ApiError> {
+                at.grants.current(handle)?;
                 let listed = access.list(location).map_err(|e| e.to_api())?;
+                at.grants.current(handle)?;
                 let mut matching = listed.into_iter().filter(|e| e.name == name);
                 let found = matching.next().ok_or_else(|| ApiError::not_found(format!("no file `{name}` there")))?;
                 if matching.next().is_some() {
@@ -613,7 +771,9 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
                 return Err(ApiError::new("too_big", "file exceeds the rename verification limit"));
             }
             let staged = passing(at.scratch)?;
+            at.grants.current(handle)?;
             access.read_whole(location, name, staged.path()).map_err(|e| e.to_api())?;
+            at.grants.current(handle)?;
             if std::fs::metadata(staged.path()).map_err(|e| ApiError::refused(e.to_string()))?.len() != before.size {
                 return Err(ApiError::refused("the file's size changed during verification"));
             }
@@ -625,6 +785,7 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
         }
         "files.rename" => {
             let (from, to) = (named(args, "path")?, named(args, "to")?);
+            at.grants.current(handle)?;
             let renamed = access.rename(location, from, to).map_err(|e| e.to_api())?;
             Ok(entry_json(&renamed))
         }

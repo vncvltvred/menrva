@@ -610,6 +610,51 @@ fn folder_picker_probe() -> Vec<u8> {
         told_len=told.len(),pick_len=pick.len(),write_len=write.len(),cat_len=cat.len()))
 }
 
+/// Actual plugin API message captures generic grant incarnation. Regrant during that message
+/// cannot redirect later file/note calls, while a new message sees the explicitly selected owner.
+#[test]
+fn plugin_message_cannot_adopt_a_reissued_generic_folder_handle_mid_message() {
+    let dir = store("grant-message-custody");
+    let a = std::env::temp_dir().join(format!("menrva-plugin-grant-a-{}", std::process::id()));
+    let b = std::env::temp_dir().join(format!("menrva-plugin-grant-b-{}", std::process::id()));
+    for p in [&a, &b] {
+        let _ = std::fs::remove_dir_all(p);
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let plugins = Plugins::with_store(dir.clone());
+    assert!(plugins.set_restricted(false));
+    plugins.use_folder_access(Arc::new(crate::folders::PlainFolderAccess), dir.clone());
+    let id = "jane.generation";
+    assert_eq!(plugins.install(package(&manifest(id, "Generation"), &quiet())), None);
+    assert!(plugins.set_on(id.into(), true));
+    until("plugin live", || plugins.hooks.v2_host(id).is_some_and(|h| h.idle()));
+    let a_location = a.to_string_lossy().into_owned();
+    let b_location = b.to_string_lossy().into_owned();
+    let grant = craft_plugin_host::folders::picked(&crate::plugin_api::AppStorage, Path::new(&dir), id, 1,
+        Some((&a_location, "A")));
+    assert_eq!(grant["folder"], "f1");
+    let host = plugins.hooks.v2_host(id).unwrap();
+    let mut state = crate::plugin_host::tests::state_of(host);
+    state.begin_message();
+    assert!(crate::plugin_api::call(&mut state, "files.set_note", json!({ "folder": "f1", "note": [1] })).is_ok());
+    let key = format!("{id}/folders/f1");
+    // A genuine unchanged reauthorization preserves receipt and same-message access.
+    assert!(plugins.set_folder(key.clone(), a_location, "A again".into()));
+    assert!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "f1" })).is_ok());
+    assert!(plugins.set_folder(key, b_location, "B".into()));
+    assert_eq!(crate::plugin_api::call(&mut state, "files.set_note", json!({ "folder": "f1", "note": [2] })).map_err(|e| e.code), Err("refused"));
+    let write = json!({ "folder": "f1", "path": "Cat.txt", "data": crate::plugin_api::base64(b"cat") });
+    assert_eq!(crate::plugin_api::call(&mut state, "files.write", write.clone()).map_err(|e| e.code), Err("refused"));
+    assert!(!a.join("Cat.txt").exists() && !b.join("Cat.txt").exists());
+    state.begin_message();
+    assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "f1" })).unwrap()["note"], serde_json::Value::Null);
+    assert!(crate::plugin_api::call(&mut state, "files.write", write).is_ok());
+    assert_eq!(std::fs::read(b.join("Cat.txt")).unwrap(), b"cat");
+    assert!(!a.join("Cat.txt").exists());
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
 #[test]
 fn a_folder_picked_for_a_plugin_is_granted_shown_on_its_card_picked_again_and_taken_back() {
     let dir = store("pick-folder");

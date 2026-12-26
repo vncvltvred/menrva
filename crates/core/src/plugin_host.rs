@@ -663,6 +663,8 @@ pub(crate) struct HostState {
     artwork: RefCell<Option<Weak<CanvasSession>>>,
     /// This message's chosen folder generation, never silently redirected mid-message.
     pub(crate) folder_generation: Option<u64>,
+    /// Generic granted-folder incarnations seen by this message. Card epochs are independent.
+    pub(crate) generic_grants: RefCell<Option<craft_plugin_host::folders::Grants>>,
     /// How long this message waited for a stroke being drawn to end: not counted against its time.
     waited: Duration,
     /// What its last utility made (`craft_plugin_host::utilities`), until it reads it.
@@ -681,6 +683,7 @@ impl HostState {
         self.waited = Duration::ZERO;
         *self.artwork.get_mut() = None;
         self.folder_generation = self.shared.plugins.upgrade().map(|p| p.folders().generation());
+        *self.generic_grants.get_mut() = None;
     }
 
     /// The artwork open, unless this message reached another before it was left: every artwork's
@@ -997,6 +1000,7 @@ impl Running {
                 step: RefCell::default(),
                 artwork: RefCell::default(),
                 folder_generation: None,
+                generic_grants: RefCell::default(),
                 waited: Duration::ZERO,
                 answer: Vec::new(),
             },
@@ -1143,6 +1147,7 @@ pub(crate) mod tests {
             step: RefCell::default(),
             artwork: RefCell::default(),
             folder_generation: None,
+            generic_grants: RefCell::default(),
             waited: Duration::ZERO,
             answer: Vec::new(),
         }
