@@ -99,7 +99,11 @@ fn locked_routes(p:Option<Arc<crate::spectral_palette::Palette>>){
         assert_eq!(c.undo_steps(),before.undo+1);}
     assert_eq!(s.undo().as_deref(),Some("Flatten"));
     let restored=snapshot(&s,child);equal_material(&restored,&before);
-    assert_eq!(restored.document,before.document);assert_eq!(restored.undo,before.undo);
+    // The document deliberately retains the allocator watermark across Undo,
+    // so a flattened layer's id cannot be reused while its pixels remain in redo.
+    let mut expected_document=before.document.clone();
+    assert_eq!(expected_document.take_id(),flattened);
+    assert_eq!(restored.document,expected_document);assert_eq!(restored.undo,before.undo);
     assert_eq!(restored.steps,before.steps+1);
     assert_eq!(s.redo().as_deref(),Some("Flatten"));
     assert_eq!(s.copy_layer_contents(flattened).unwrap(),flat_pixels);
