@@ -66,6 +66,13 @@ transport pulse conserves the exact integer quantities across the local
 material and brush. A stroke introduces one explicitly finite charge and
 returns its remaining load on lift. Pickup cannot deposit the same newly
 picked-up material in the corresponding pulse, and fixed stock is not mobile.
+Each dab apportions its **actually accepted** deposit once from its pre-dab
+stock, then splits this fixed integer sample cumulatively across recipients.
+This avoids binder-only depletion when a broad contact has many one-unit
+deposits. Cell headroom, total permitted volume, and per-dab pickup ordering
+are unchanged; clipped offers remain on the brush. Individual one-unit cells
+cannot represent a fractional mixture, so this is a deterministic bounded
+digital allocation, not a claim about physical pigment homogeneity.
 Closed borders, original receiver headroom and bounded work prevent silent
 mass loss, saturation loss and same-pulse long-distance hops. Oversized or
 stale strokes fail without partial publication.

@@ -6,7 +6,7 @@
 //! network is never picked up or moved; old mobile left on the brush at lift
 //! is a typed export receipt, not automatically fresh paint for another stroke.
 use super::*;
-use crate::oil_transport::{Motion, Rates, BRUSH_CAP, ONE};
+use crate::oil_transport::{Motion, Rates, StockPortions, cumulative_quota_delta, BRUSH_CAP, ONE};
 mod flow;
 pub use flow::{CohortFlow,FlowPrepared,FlowPulse,FlowReceipt};
 use std::collections::BTreeMap;
@@ -148,7 +148,7 @@ impl Brush {
 
 #[derive(Clone, Copy)]
 struct CellOffer {
-    cell: u32, pickup: u32, weight: u32, space: u32,
+    cell: u32, pickup: u32, weight: u32, space: u32, deposit:u32,
 }
 
 /// Exact before-state admission and worst-case bounds precede cloning or
@@ -284,26 +284,59 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
         let weight=if space>0{u32::from(touch)}else{0};
         if weight>0 {max_touch=max_touch.max(touch);}
         if pickup>0||weight>0 {
-            contacts.push(CellOffer{cell,pickup,weight,space});
+            contacts.push(CellOffer{cell,pickup,weight,space,deposit:0});
             total_pick+=u64::from(pickup);total_weight+=u64::from(weight);
         }
     }
     let pre_brush=lot_sum(&brush.lots);
     let free=u64::from(brush.cap).checked_sub(pre_brush).ok_or(Error::Custody)?;
     let pick_budget=total_pick.min(free);
-    let mut offers=brush.offers();
+    let offers=brush.offers();
     let offered=offers.iter().sum::<u64>();
     let dep_budget=u64::from(scale(scale(offered as u32,rates.deposit),max_touch));
+    // Choose the actually accepted total from the original footprint and
+    // receiver headroom. Do not redistribute capacity-clipped shares or
+    // obtain room from this dab's pickup.
+    let(mut dep_prefix,mut dep_assigned,mut accepted)=(0u64,0u64,0u32);
+    for c in &mut contacts{
+        dep_prefix+=u64::from(c.weight);
+        let dn=share(dep_budget,dep_prefix,total_weight);
+        c.deposit=((dn-dep_assigned) as u32).min(c.space);
+        dep_assigned=dn;
+        accepted=accepted.checked_add(c.deposit).ok_or(Error::Custody)?;
+    }
+    if dep_assigned!=dep_budget||u64::from(accepted)>offered{return Err(Error::Custody);}
+    // Fix the age-lot quotas against their ORIGINAL workability offers,
+    // then take one canonical proportional channel sample from each lot.
+    // The sample is still pre-dab brush stock, not newly picked material.
+    // No u16 cell cap applies to this cross-cell sample itself.
+    let mut lot_prefix=Vec::with_capacity(brush.lots.len()+1);
+    lot_prefix.push(0u32);
+    let mut samples=Vec::with_capacity(brush.lots.len());
+    let(mut pref,mut prior)=(0u64,0u64);
+    for (lot,offer) in brush.lots.iter_mut().zip(offers){
+        pref+=offer;
+        let upto=share(u64::from(accepted),pref,offered);
+        let take=(upto-prior)as u32;
+        if u64::from(take)>offer{return Err(Error::Custody);}
+        let mut source=Stock::new(*lot)?;
+        if take>source.volume(){return Err(Error::Custody);}
+        samples.push(StockPortions::new(source.take(take)));
+        *lot=source.units();
+        lot_prefix.push(u32::try_from(upto).map_err(|_|Error::Custody)?);
+        prior=upto;
+    }
+    if prior!=u64::from(accepted){return Err(Error::Custody);}
+    let mut shares=vec![0u32;samples.len()];
     let mut got=vec![[0;CHANNELS];brush.lots.len()];
-    let (mut pick_prefix,mut pick_assigned,mut dep_prefix,mut dep_assigned)=(0,0,0,0);
+    let(mut pick_prefix,mut pick_assigned)=(0u64,0u64);
+    let mut placed=0u32;
     for c in contacts {
         pick_prefix+=u64::from(c.pickup);
-        dep_prefix+=u64::from(c.weight);
         let pn=share(pick_budget,pick_prefix,total_pick);
-        let dn=share(dep_budget,dep_prefix,total_weight);
         let picked=(pn-pick_assigned) as u32;
-        let deposit=((dn-dep_assigned) as u32).min(c.space);
-        pick_assigned=pn;dep_assigned=dn;
+        let deposit=c.deposit;
+        pick_assigned=pn;
         if picked==0&&deposit==0 {continue;}
 
         // The max four rows of this cell are small and the local stage is
@@ -330,16 +363,15 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
         }
 
         if deposit>0 {
-            let n=offers.iter().sum::<u64>();
-            if u64::from(deposit)>n{return Err(Error::Custody);}
-            let mut pref=0u64;let mut prior=0u64;
-            for (i,(lot,offer)) in brush.lots.iter_mut().zip(&mut offers).enumerate(){
-                pref+=*offer;
-                let upto=share(u64::from(deposit),pref,n);
-                let take=(upto-prior) as u32;prior=upto;
+            let end=placed.checked_add(deposit).filter(|&n|n<=accepted).ok_or(Error::Custody)?;
+            cumulative_quota_delta(&lot_prefix,placed,end,&mut shares);
+            placed=end;
+            for (i,(sample,&take)) in samples.iter_mut().zip(&shares).enumerate(){
                 if take==0{continue;}
-                *offer=offer.checked_sub(u64::from(take)).ok_or(Error::Custody)?;
-                let amount=take_units(lot,take)?;
+                let units=sample.take(take).ok_or(Error::Custody)?.units();
+                // Every portion is below the unchanged recipient CELL_CAP.
+                if units.iter().any(|&q|q>CELL_CAP){return Err(Error::Custody);}
+                let amount=units.map(|q|q as u16);
                 let id=if i==0{
                     let id=stage.fresh_id(source)?;
                     for (v,q) in stage.fresh_placed.iter_mut().zip(amount){*v+=u64::from(q);}
@@ -366,7 +398,7 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
         if parts!=old {mark(&mut stage.dirty,c.cell%canvas_w,c.cell/canvas_w);}
         stage.changed.insert(c.cell,parts);
     }
-    if pick_assigned!=pick_budget||dep_assigned!=dep_budget{return Err(Error::Custody);}
+    if pick_assigned!=pick_budget||placed!=accepted||samples.iter().any(|s|s.remaining()!=0){return Err(Error::Custody);}
     for (lot,picked) in brush.lots.iter_mut().zip(got){
         for (a,b) in lot.iter_mut().zip(picked){*a=a.checked_add(b).ok_or(Error::Capacity)?;}
     }

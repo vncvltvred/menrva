@@ -54,7 +54,7 @@ impl Stock {
     /// Take a proportional integer sample. Prefix differences exactly sum to
     /// the requested volume; channel rounding error is <1 unit on each take.
     /// A take cannot exceed or counterfeit any of the source channels.
-    fn take(&mut self, wanted: u32) -> Self {
+    pub(crate) fn take(&mut self, wanted: u32) -> Self {
         let volume = self.volume();
         assert!(wanted <= volume);
         if wanted == 0 { return Self::EMPTY; }
@@ -77,6 +77,56 @@ impl Stock {
     }
     fn subtract(&mut self, other: Self) {
         for (a,b) in self.0.iter_mut().zip(other.0) { *a -= b; }
+    }
+}
+
+/// Partition a *fixed accepted integer inventory* into consecutive recipient
+/// portions. The prefix is monotone and its final minus first entry is this
+/// node's total stock. At a balanced binary split, floor(q*left/total) and
+/// its complementary q-floor(...) are each monotone in q. Recursing both
+/// cumulative endpoints therefore gives nonnegative per-channel/lot deltas
+/// with an exact sum, bounded by their original quantities. Unlike subtracting
+/// independently rounded flat prefix samples, no component can go backwards.
+/// Work is O(number of leaves), never O(number of paint quanta).
+pub(crate) fn cumulative_quota_delta(prefix:&[u32],before:u32,after:u32,out:&mut[u32]){
+    let total=prefix[out.len()]-prefix[0];
+    debug_assert_eq!(prefix.len(),out.len()+1);
+    debug_assert!(before<=after&&after<=total);
+    if before==after{out.fill(0);return;}
+    if out.len()==1{out[0]=after-before;return;}
+    let middle=out.len()/2;
+    let weight=prefix[middle]-prefix[0];
+    let left=|n:u32|->u32{
+        if n==0||weight==0{0}
+        else if n==total||weight==total{if n==total{weight}else{n}}
+        else{(u64::from(n)*u64::from(weight)/u64::from(total))as u32}
+    };
+    let (a,b)=(left(before),left(after));
+    let (lo,hi)=out.split_at_mut(middle);
+    cumulative_quota_delta(&prefix[..=middle],a,b,lo);
+    cumulative_quota_delta(&prefix[middle..],before-a,after-b,hi);
+}
+
+/// A single pre-dab proportional stock sample, split exactly across all
+/// accepted recipients; no re-sampling the shrinking remainder per cell.
+pub(crate) struct StockPortions{
+    prefix:[u32;CHANNELS+1],
+    used:u32,
+}
+impl StockPortions{
+    pub(crate) fn new(stock:Stock)->Self{
+        let mut prefix=[0;CHANNELS+1];
+        for(i,q)in stock.units().into_iter().enumerate(){prefix[i+1]=prefix[i]+q;}
+        Self{prefix,used:0}
+    }
+    pub(crate) fn remaining(&self)->u32{self.prefix[CHANNELS]-self.used}
+    pub(crate) fn take(&mut self,wanted:u32)->Option<Stock>{
+        if wanted>self.remaining(){return None;}
+        let next=self.used+wanted;
+        let mut units=[0;CHANNELS];
+        cumulative_quota_delta(&self.prefix,self.used,next,&mut units);
+        self.used=next;
+        Some(Stock(units))
     }
 }
 
@@ -377,20 +427,29 @@ impl Film {
         // Deposit weights are not capacity offers; distribute volume by
         // normalized footprint weight, then use ORIGINAL cell headroom.
         distribute(&weights,u64::from(volume),&mut deposits);
+        // Capacity clipping is still local (unused offers stay on the
+        // brush). Determine the EXACT accepted total before any pickup,
+        // sample composition once, then share that sample cumulatively.
+        // Repeated take(1) on a shrinking 50/50 stock otherwise drains
+        // binder first and leaves a falsely pigment-rich returned brush.
+        for (d,cell) in deposits.iter_mut().zip(&self.cells){*d=(*d).min(cell.space());}
+        let accepted=deposits.iter().copied().sum::<u32>();
         let mut old_brush=brush.stock;
+        let mut sample=StockPortions::new(old_brush.take(accepted));
         let mut got=Stock::EMPTY;
         for i in 0..n {
             let q=pickups[i];
-            let d=deposits[i].min(self.cells[i].space());
+            let d=deposits[i];
             // Eligibility and room were measured after flux, before this
             // cell's pickup; no new room is borrowed from that pickup.
             let carried=self.cells[i].mobile.take(q);
             got.add(carried);
-            let placed=old_brush.take(d);
+            let placed=sample.take(d).expect("accepted recipient volume");
             self.cells[i].mobile.add(placed);
             report.picked+=u64::from(q);
             report.deposited+=u64::from(d);
         }
+        debug_assert_eq!(sample.remaining(),0);
         old_brush.add(got);
         brush.stock=old_brush;
         debug_assert!(brush.stock.volume()<=brush.capacity);
@@ -424,6 +483,9 @@ fn allocate(weights:&[u32], budget:u64, out:&mut[u32]) {
     distribute(weights,budget,out);
     debug_assert!(out.iter().zip(weights).all(|(a,b)|a<=b));
 }
+
+#[cfg(test)]
+mod deposit_tests;
 
 #[cfg(test)]
 mod tests {

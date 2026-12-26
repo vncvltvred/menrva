@@ -41,7 +41,12 @@ identity, spectrum or age of existing RGB pixels or older material stores.
    age and fixed material. A completely inhibited native dab (including one
    whose effective contact quantizes entirely to zero) is not a redistribution
    or time pulse. Partial actual contact still admits local leveling. Older paint left on the brush at lift is recorded as export, never quietly
-   treated as new supply.
+   treated as new supply. Deposit quantities are first accepted against
+   original cell headroom, then apportioned once over the pre-dab age-lot
+   workability offers. Each selected lot's exact pigment/binder sample is
+   split cumulatively across accepted recipients, rather than repeatedly
+   resampling the remainder at each cell. This preserves lot origin and
+   aggregate composition even when many recipient cells get one unit.
 
 A bound palette is immutable for the life of the layer. Preparing another
 palette in Pigment Lab does not change the material. Ordinary RGB preview
