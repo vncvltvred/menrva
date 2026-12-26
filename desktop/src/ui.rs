@@ -7388,6 +7388,44 @@ mod tests {
     }
 
     #[test]
+    fn native_continuous_wet_material_control_and_canvas_pen() {
+        let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
+        let before = w.session.edits();
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        let tab = w.text_at(tr("Wet Material")).expect("actual Wet Material tab");
+        w.click(tab);
+        w.frame();
+        let toggle = w.text_at(tr("Continuous bristle contact")).expect("actual analytic contact toggle");
+        w.click(toggle);
+        w.frame();
+        let apply = w.text_at(tr("Activate / apply draft")).expect("actual material activation control");
+        w.click(apply);
+        w.frame();
+        assert!(w.session.wet_material_settings().is_some_and(|s| s.continuous_contact));
+        assert_eq!(w.session.edits(), before);
+        assert_eq!(w.painted(), 0);
+        let close = w.text_at(tr("Close")).unwrap();
+        w.click(close);
+        w.frame();
+        w.session.set_brush_size(0.18);
+        let c = w.paper().center();
+        w.pen_stroke(c - vec2(35., 0.), c + vec2(35., 0.), 12);
+        for _ in 0..3 {
+            w.frame();
+        }
+        assert!(w.painted() > 0);
+        assert!(w.session.wet_material_receipt().is_some_and(|r| r.deposited > 0 && r.continuous_dabs > 0));
+        assert!(w.session.undo().is_some());
+        w.frame();
+        assert_eq!(w.painted(), 0);
+        assert_eq!(w.gpu.errors(), 0);
+        eprintln!("CONTINUOUS WET UI EXECUTED: actual checkbox, native pen and committed analytic contacts");
+    }
+
+    #[test]
     fn native_wet_material_studio_actual_controls_and_canvas_pen() {
         let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
         let original = w.session.current_brush();

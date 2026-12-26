@@ -6,6 +6,15 @@ use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, live_oil::{s
     oil_native_path as path,oil_render::Renderer};
 use procraft_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
 use procraft_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
+use procraft_engine::oil_bristle_continuous::{self as continuous,Footprint};
+impl planes::AnalyticContact for Footprint{
+    fn raster(&self,center:[f64;2],radius:f64,rect:planes::Rect)->Result<Vec<f32>,planes::Error>{
+        let(x,y,w,h)=rect.xywh();
+        Footprint::raster(self,center,radius/procraft_engine::oil_bristle::MASK_RADIUS_SCALE,
+            continuous::Rect{origin:[x as i32,y as i32],size:[w as usize,h as usize]})
+            .map(|r|r.coverage).map_err(|_|planes::Error::Contact)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WetPigment { WarmEarth, DeepBlue, LakeRed, PaleLight }
@@ -28,6 +37,7 @@ impl WetBristle {
 pub struct WetSettings {
     pub material:WetPigment,
     pub bristle:WetBristle,
+    pub continuous_contact:bool,
     /// Finite amount introduced when one stroke begins; zero picks/smears only.
     /// Returned paint leaves the brush on lift, not a persistent hidden supply.
     pub stroke_load:u32,
@@ -40,7 +50,7 @@ pub struct WetSettings {
     pub deposit:u16,
 }
 impl Default for WetSettings {
-    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,
+    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,continuous_contact:false,
         stroke_load:350_000,binder_share:360,mobility:t::ONE,viscosity:150,
         drag:350,leveling:120,pickup:200,deposit:300}}
 }
@@ -64,6 +74,7 @@ impl WetSettings {
 pub struct WetReceipt {
     pub introduced:u32,pub returned:u32,pub moved:u64,pub picked:u64,pub deposited:u64,
     pub fixed:u64,pub pixels:u32,pub source:[u32;t::CHANNELS],pub returned_stock:[u32;t::CHANNELS],
+    pub continuous_dabs:u32,
 }
 pub(crate) struct Pending {
     settings:WetSettings,layer:LayerId,canvas:u64,version:u64,
@@ -186,24 +197,40 @@ impl State {
         self.flush();
         let extent=planes::Extent::new(self.doc.width(),self.doc.height()).map_err(|e|format!("{e:?}"))?;
         let preset=p.settings.bristle.preset();
-        let (_,bank)=preset.contact_bank().ok_or_else(||"No admitted bristle bank.".to_owned())?;
+        let bank=if p.settings.continuous_contact{None}else{
+            Some(preset.contact_bank().ok_or_else(||"No admitted bristle bank.".to_owned())?.1)
+        };
         let parameters=preset.bristle_parameters().ok_or_else(||"No admitted bristle parameters.".to_owned())?;
         let model=procraft_engine::oil_bristle::BrushContact::new(parameters).map_err(|e|format!("{e:?}"))?;
-        let mut builder=StrokeBuilder::with_seed(live_oil::brush(preset),p.diameter,p.pointer,17)
-            .scaled(p.scale).with_input(p.input).on_view_turned(p.rotation).on_canvas_made_turned(p.turns).with_oil_bristle(model);
+        let mut brush=live_oil::brush(preset);
+        // Path-follow retroactively turns early Placed stamps. Continuous geometry
+        // already has canvas axes; use fixed ferrule orientation with real drag.
+        if p.settings.continuous_contact{brush.shape.follow=0.;}
+        let builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
+            .scaled(p.scale).with_input(p.input).on_view_turned(p.rotation).on_canvas_made_turned(p.turns);
+        let mut builder=if p.settings.continuous_contact{builder.with_continuous_oil_bristle(model)}
+            else{builder.with_oil_bristle(model)};
         for sample in &p.samples{
             builder.add(std::slice::from_ref(sample));
             if builder.stamp_count()>512{return Err("Material stroke exceeds settled dab budget.".into());}
         }
         let stamps=builder.finish();
         if stamps.len()>512{return Err("Material stroke exceeds settled dab budget.".into());}
+        let footprints=if p.settings.continuous_contact{
+            Some(builder.settled_oil_footprints().map_err(|e|format!("Settled continuous contact refused: {e:?}"))?)
+        }else{None};
         let mut dabs=Vec::with_capacity(stamps.len());
         for s in &stamps{
             if s.alpha<=0.0{continue}
-            let tip=bank.images.get(s.tip as usize).ok_or_else(||"Invalid admitted bristle mask index.".to_owned())?;
+            let tip=if let Some(f)=&footprints{
+                planes::Tip::continuous(f.get(s.tip as usize).ok_or_else(||"Invalid settled continuous bristle index.".to_owned())?)
+            }else{
+                let bytes=bank.as_ref().and_then(|b|b.images.get(s.tip as usize))
+                    .ok_or_else(||"Invalid admitted bristle mask index.".to_owned())?;
+                planes::Tip::new(64,bytes).map_err(|e|format!("{e:?}"))?
+            };
             dabs.push(path::ContactDab{dab:planes::Dab{center:[s.center.x,s.center.y],radius:s.radius,
-                roundness:s.roundness,angle:s.angle,alpha:s.alpha,opacity:p.opacity,flip:s.flip},
-                tip:planes::Tip::new(64,tip).map_err(|e|format!("{e:?}"))?});
+                roundness:s.roundness,angle:s.angle,alpha:s.alpha,opacity:p.opacity,flip:s.flip},tip});
         }
         let Some(bounds)=path::bounds(extent,&dabs).map_err(|_|"Stroke exceeds the bounded material footprint or work budget; shorten the stroke or reduce the brush size.".to_owned())?else{return Ok(None)};
         let canvas=self.canvas.as_mut().ok_or_else(||"Canvas no longer exists.".to_owned())?;
@@ -225,7 +252,8 @@ impl State {
         self.revision+=1;self.info.strokes=self.info.strokes.saturating_add(1);
         Ok(Some(WetReceipt{introduced:brush.stock().volume(),returned:edit.load_after.stock().volume(),
             moved:edit.report.moved,picked:edit.report.picked,deposited:edit.report.deposited,fixed:edit.report.fixed,
-            pixels:edit.work.output_pixels,source:brush.stock().units(),returned_stock:edit.load_after.stock().units()}))
+            pixels:edit.work.output_pixels,source:brush.stock().units(),returned_stock:edit.load_after.stock().units(),
+            continuous_dabs:if footprints.is_some(){dabs.len() as u32}else{0}}))
     }
 }
 

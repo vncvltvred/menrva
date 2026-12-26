@@ -17,6 +17,7 @@ pub mod base64;
 pub mod board;
 pub mod brush;
 pub mod oil_bristle;
+pub mod oil_bristle_continuous;
 pub mod brushfile;
 pub mod brushlibrary;
 pub mod canvas_history;

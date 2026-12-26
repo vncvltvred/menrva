@@ -1,0 +1,288 @@
+//! Continuous virtual multi-bundle contact for the CPU-owned Wet Material path.
+//! Geometry only. Neither this module nor its weights own pigment, binder, alpha,
+//! time-based material setting or the physical accuracy of a real brush.
+use crate::oil_bristle::{Contact, Continuity, GROUPS, MASK_RADIUS_SCALE};
+
+pub const BUNDLES:usize=GROUPS*2;
+pub const MAX_SIDE:usize=256;
+pub const MAX_PIXELS:usize=MAX_SIDE*MAX_SIDE;
+pub const MAX_DABS:usize=512;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error{Contact,Time,Bounds,Budget}
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+struct Elastic{trail:[f64;2],compression:f64}
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+struct Lobe{offset:[f64;2],radii:[f64;2],angle:f64,engagement:f64}
+#[derive(Clone,Debug,PartialEq)]
+pub struct Footprint{lobes:[Lobe;BUNDLES],peak:f64,pressure:f64}
+fn finite2(a:[f64;2])->bool{a.into_iter().all(f64::is_finite)}
+fn norm([x,y]:[f64;2])->f64{x.hypot(y)}
+fn add([x,y]:[f64;2],[u,v]:[f64;2])->[f64;2]{[x+u,y+v]}
+fn mul([x,y]:[f64;2],s:f64)->[f64;2]{[x*s,y*s]}
+fn rotate([x,y]:[f64;2],s:f64,c:f64)->[f64;2]{[c*x-s*y,s*x+c*y]}
+fn soften(x:f64)->f64{let x=x.clamp(0.,1.);x*x*(3.-2.*x)}
+fn ease(a:f64,b:f64,k:f64)->f64{a+(b-a)*k}
+impl Footprint{
+    pub fn active(&self)->usize{self.lobes.iter().filter(|l|l.engagement>0.).count()}
+    pub fn pressure(&self)->f64{self.pressure}
+    /// Dimensionless relative geometric occupancy, NOT material or native pressure.
+    pub fn coverage_at(&self,at:[f64;2])->f64{
+        if self.peak<=0. || !finite2(at){return 0.}
+        self.lobes.iter().filter(|l|l.engagement>0.).map(|l|{
+            let(s,c)=l.angle.sin_cos();
+            let [x,y]=rotate([at[0]-l.offset[0],at[1]-l.offset[1]],-s,c);
+            let d=(x/l.radii[0]).hypot(y/l.radii[1]);
+            soften((1.-d)*5.)*l.engagement/self.peak
+        }).fold(0.,f64::max).clamp(0.,1.)
+    }
+    /// Articulated contact, already in canvas axes relative to the admitted dab.
+    /// Use real nominal radius (native expanded stamp radius / MASK_RADIUS_SCALE).
+    /// Pixel-center samples of the same analytic geometry for any caller-chosen ROI.
+    /// The caller must separately enforce the real complete footprint + flux halo.
+    /// This routine NEVER normalizes by clipped ROI or adds native alpha/opacity.
+    pub fn raster(&self,center:[f64;2],radius:f64,rect:Rect)->Result<Raster,Error>{
+        if !finite2(center)||center.into_iter().any(|v|v.abs()>16_777_216.)||
+            !radius.is_finite()||!(0.1..=24.000_01).contains(&radius){return Err(Error::Bounds);}
+        let count=rect.count()?;
+        let mut coverage=vec![0_f32;count];
+        let mut work=Work::default();
+        if self.peak<=0.{return Ok(Raster{coverage,work});}
+        let [x0,y0]=rect.origin;
+        let [w,h]=rect.size;
+        for l in self.lobes.iter().filter(|l|l.engagement>0.){
+            let (s,c)=l.angle.sin_cos();
+            let [a,b]=l.radii.map(|v|v*radius);
+            let [x,y]=add(center,mul(l.offset,radius));
+            let ex=(a*c).hypot(b*s);let ey=(a*s).hypot(b*c);
+            let lo_x=((x-ex-f64::from(x0)-0.5).ceil() as i64).clamp(0,w as i64) as usize;
+            let hi_x=((x+ex-f64::from(x0)-0.5).floor() as i64+1).clamp(0,w as i64) as usize;
+            let lo_y=((y-ey-f64::from(y0)-0.5).ceil() as i64).clamp(0,h as i64) as usize;
+            let hi_y=((y+ey-f64::from(y0)-0.5).floor() as i64+1).clamp(0,h as i64) as usize;
+            if lo_x>=hi_x||lo_y>=hi_y{continue}
+            let gain=l.engagement/self.peak;
+            // Per-lobe sin/cos, inverse radii and support bounds only once.
+            let ia=1./a;let ib=1./b;
+            for iy in lo_y..hi_y{
+                let dy=f64::from(y0)+iy as f64+0.5-y;
+                let dx=f64::from(x0)+lo_x as f64+0.5-x;
+                let mut u=(c*dx+s*dy)*ia;let mut v=(-s*dx+c*dy)*ib;
+                for ix in lo_x..hi_x{
+                    work.visits+=1;
+                    let d2=u*u+v*v;
+                    if d2<1.{
+                        let value=(soften((1.-d2.sqrt())*5.)*gain) as f32;
+                        // Indexed only by validated bounded rect and clipped lobe.
+                        if let Some(cell)=coverage.get_mut(iy*w+ix){*cell=cell.max(value);}
+                    }
+                    u+=c*ia;v-=s*ib;
+                }
+            }
+        }
+        // Geometry is relative to actual center, not re-fit to canvas edge.
+        Ok(Raster{coverage,work})
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Rect{pub origin:[i32;2],pub size:[usize;2]}
+impl Rect{
+    fn count(self)->Result<usize,Error>{
+        if self.size.into_iter().any(|v|v==0||v>MAX_SIDE)||
+            self.origin.into_iter().any(|v|v.unsigned_abs()>16_777_216){return Err(Error::Bounds);}
+        let [w,h]=self.size;
+        w.checked_mul(h).filter(|&n|n<=MAX_PIXELS).ok_or(Error::Bounds)
+    }
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Work{pub visits:usize}
+#[derive(Clone,Debug,PartialEq)]
+pub struct Raster{pub coverage:Vec<f32>,pub work:Work}
+#[derive(Clone,Debug,PartialEq)]
+pub struct ContinuousBrush{state:[Elastic;BUNDLES],last:Option<(Contact,Footprint)>}
+impl Default for ContinuousBrush{
+    fn default()->Self{Self{state:[Elastic::default();BUNDLES],last:None}}
+}
+impl ContinuousBrush{
+    pub fn reset(&mut self){*self=Self::default();}
+    /// Advance exactly once per admitted base Contact. The existing native coarse spring
+    /// already owns causal speed, basic pressure, ferrule, tilt and explicit discontinuity.
+    /// Paired sub-bundles have unequal relaxation and load. No extra alpha or material.
+    pub fn advance(&mut self,base:Contact)->Result<Footprint,Error>{
+        let pose=base.pose.validate().map_err(|_|Error::Contact)?;
+        if !finite2(base.velocity)||norm(base.velocity)>300.00001||
+            base.marks.iter().any(|m|!finite2(m.offset)||norm(m.offset)>2.5||
+                !finite2(m.radii)||m.radii.into_iter().any(|v|!(0.01..=1.).contains(&v))||
+                !m.angle.is_finite()||!(0.0..=1.0).contains(&m.coverage)){
+            return Err(Error::Contact);
+        }
+        if let Some((old,foot))=&self.last{
+            if *old==base{return Ok(foot.clone());}
+        }
+        let dt=if matches!(base.continuity,Continuity::Continued){
+            let old=self.last.as_ref().ok_or(Error::Time)?.0;
+            let dt=pose.time_ms-old.pose.time_ms;
+            if dt<=0.||dt>250.{return Err(Error::Time)}
+            dt
+        }else{0.};
+        let (s,c)=pose.ferrule_angle.sin_cos();
+        let [vx,vy]=rotate(base.velocity,-s,c);
+        let speed=norm(base.velocity);
+        let mut next=self.state;
+        let mut lobes=[Lobe::default();BUNDLES];
+        for (i,((state,lobe),mark)) in next.iter_mut().zip(&mut lobes)
+            .zip(base.marks.iter().flat_map(|m|[m,m])).enumerate(){
+            let side=if i%2==0{-1.}else{1.};
+            // Paired fibre groups are authored geometry, not measured individual hairs.
+            // A stiffer half trails less and recovers faster; outer and inner tufts
+            // differ in compliance. Follow actual causal direction in ferrule axes.
+            let compliance=if side<0.{0.62}else{1.0};
+            let tau=if side<0.{22.}else{76.};
+            let slip=1./(12.+speed);
+            // Ferrule axes admit different longitudinal/transverse drag response.
+            let target=mul([-0.10*vx*slip,-0.16*vy*slip],compliance*pose.pressure.sqrt());
+            let target_load=mark.coverage*(if side<0.{0.94}else{1.0});
+            let gain=if dt==0.{1.}else{-(-dt/tau).exp_m1()};
+            state.trail=[ease(state.trail[0],target[0],gain),ease(state.trail[1],target[1],gain)];
+            state.compression=ease(state.compression,target_load,gain);
+            // No contact at a lifted pen or a nonengaged base group, even if it
+            // retains historical compression. Immediate small engaged component
+            // avoids inventing an initial dead interval.
+            let engagement=if pose.pressure==0.||mark.coverage==0.{0.}
+                else{mark.coverage*(0.40+0.60*state.compression)};
+            let load=state.compression.clamp(0.,1.);
+            let local=add([side*mark.radii[0]*0.34,0.],state.trail);
+            let offset=add(mark.offset,rotate(local,s,c));
+            let radii=[mark.radii[0]*(0.64+0.12*load),mark.radii[1]*(0.90+0.20*load)];
+            let angle=mark.angle+side*(0.04+0.20*load)+state.trail[1]*0.65;
+            // Conservative envelope within existing expanded stamp radius,
+            // preserving actual ROI and halo; no invisible outside deposit.
+            let outer=norm(offset)+radii.into_iter().fold(0.,f64::max);
+            let scale=(MASK_RADIUS_SCALE/outer.max(MASK_RADIUS_SCALE)).min(1.);
+            *lobe=Lobe{offset:mul(offset,scale),radii:mul(radii,scale),angle,engagement};
+        }
+        let peak=lobes.iter().map(|l|l.engagement).fold(0.,f64::max);
+        let footprint=Footprint{lobes,peak,pressure:pose.pressure};
+        self.state=next;
+        self.last=Some((base,footprint.clone()));
+        Ok(footprint)
+    }
+}
+// Constant-time persistent journal for native replay/checkpoints. A cloned
+// builder shares an immutable prefix and its own state, never mutable history.
+use std::sync::Arc;
+#[derive(Clone,Debug)]
+struct Node{previous:Option<Arc<Node>>,footprint:Footprint}
+#[derive(Clone,Debug,Default)]
+pub struct Journal{tail:Option<Arc<Node>>,len:usize,overflow:bool}
+impl Journal{
+    pub fn push(&mut self,footprint:Footprint)->Result<u32,Error>{
+        if self.len>=MAX_DABS{self.overflow=true;return Err(Error::Budget);}
+        let id=self.len as u32;
+        self.tail=Some(Arc::new(Node{previous:self.tail.clone(),footprint}));
+        self.len+=1;Ok(id)
+    }
+    /// Exactly bounded settled order; no guessed fallback on overflow.
+    pub fn settled(&self)->Result<Vec<Footprint>,Error>{
+        if self.overflow{return Err(Error::Budget);}
+        let mut out=Vec::with_capacity(self.len);
+        let mut p=self.tail.as_deref();
+        while let Some(node)=p{out.push(node.footprint.clone());p=node.previous.as_deref();}
+        if out.len()!=self.len{return Err(Error::Contact);}
+        out.reverse();Ok(out)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::oil_bristle::{BrushContact,Parameters,Pose,Layout};
+    fn pose(x:f64,t:f64,p:f64)->Pose{Pose{position:[x,0.],radius_px:10.,pressure:p,tilt:0.55,azimuth:0.3,
+        ferrule_angle:0.18,time_ms:t,break_before:false}}
+    fn make()->(BrushContact,ContinuousBrush){(BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap(),ContinuousBrush::default())}
+    fn advance(a:&mut BrushContact,b:&mut ContinuousBrush,p:Pose)->Footprint{b.advance(a.advance(p).unwrap()).unwrap()}
+    fn roi()->Rect{Rect{origin:[-24,-24],size:[48,48]}}
+    #[test]fn continuous_low_pressure_contact_and_exact_no_contact(){
+        let(mut a,mut b)=make();
+        let low=advance(&mut a,&mut b,pose(0.,0.,0.2));
+        let high=advance(&mut a,&mut b,pose(0.,40.,0.9));
+        assert!(low.active()>0&&high.active()>low.active());
+        let r=low.raster([0.,0.],10.,roi()).unwrap();
+        assert!(r.coverage.iter().any(|&x|x>0.25));
+        let zero=advance(&mut a,&mut b,pose(0.,50.,0.));
+        assert_eq!(zero.raster([0.,0.],10.,roi()).unwrap().coverage.iter().copied().fold(0.,f32::max),0.);
+    }
+    #[test]fn distinct_continuous_shapes_within_same_cached_tier(){
+        let(mut a,mut b)=make();
+        let x=a.advance(pose(0.,0.,0.69)).unwrap();
+        let f=b.advance(x).unwrap();
+        let y=a.advance(pose(0.,1.,0.71)).unwrap();
+        let g=b.advance(y).unwrap();
+        assert_eq!(x.mask_index(),y.mask_index());
+        assert_ne!(f.raster([0.,0.],10.,roi()).unwrap().coverage,g.raster([0.,0.],10.,roi()).unwrap().coverage);
+    }
+    #[test]fn history_changes_equal_final_pose_and_duplicate_is_idempotent(){
+        let(mut a,mut b)=make();let(mut c,mut d)=make();
+        advance(&mut a,&mut b,pose(0.,0.,0.9));advance(&mut c,&mut d,pose(20.,0.,0.9));
+        advance(&mut a,&mut b,pose(10.,50.,0.9));advance(&mut c,&mut d,pose(10.,50.,0.9));
+        let p=pose(10.,55.,0.9);
+        let x=advance(&mut a,&mut b,p);let y=advance(&mut c,&mut d,p);
+        assert_ne!(x,y);
+        let held=b.clone();assert_eq!(b.advance(a.advance(p).unwrap()).unwrap(),x);assert_eq!(b,held);
+        let mut broken=p;broken.time_ms=0.;broken.break_before=true;
+        assert_eq!(advance(&mut a,&mut b,broken),advance(&mut c,&mut d,broken));
+    }
+    #[test]fn raster_matches_scalar_and_clipped_crop_no_refit(){
+        let(mut a,mut b)=make();let f=advance(&mut a,&mut b,pose(0.,0.,0.84));
+        let r=f.raster([0.25,0.75],10.,roi()).unwrap();
+        for(y,row) in r.coverage.chunks_exact(48).enumerate(){for(x,&v) in row.iter().enumerate(){
+            let p=[(x as f64-24.+0.5-0.25)/10.,(y as f64-24.+0.5-0.75)/10.];
+            assert!((f64::from(v)-f.coverage_at(p)).abs()<1e-6);
+        }}
+        let crop=f.raster([0.25,0.75],10.,Rect{origin:[-8,-6],size:[16,12]}).unwrap();
+        for(y,row) in crop.coverage.chunks_exact(16).enumerate(){for(&a,&b) in row.iter().zip(&r.coverage[(y+18)*48+16..(y+18)*48+32]){assert!((a-b).abs()<1e-6);}}
+        assert!(r.work.visits<48*48*BUNDLES/4);
+    }
+    #[test]fn rejects_bad_bounds_and_atomic_invalid_contact(){
+        let(mut a,mut b)=make();let f=advance(&mut a,&mut b,pose(0.,0.,0.9));
+        assert_eq!(f.raster([0.,0.],10.,Rect{origin:[0,0],size:[257,1]}),Err(Error::Bounds));
+        assert_eq!(f.raster([0.,0.],f64::NAN,roi()),Err(Error::Bounds));
+        let held=b.clone();let mut invalid=*a.last().unwrap();invalid.marks[0].coverage=f64::NAN;
+        assert_eq!(b.advance(invalid),Err(Error::Contact));assert_eq!(b,held);
+    }
+    #[test]fn maximum_native_footprint_has_bounded_finite_support(){
+        let(mut a,mut b)=make();
+        let mut p=pose(0.,0.,1.);p.tilt=std::f64::consts::FRAC_PI_2;
+        advance(&mut a,&mut b,p);
+        p.position=[500.,-500.];p.time_ms=100.;
+        let f=advance(&mut a,&mut b,p);
+        let r=f.raster([0.,0.],24.,Rect{origin:[-61,-61],size:[122,122]}).unwrap();
+        assert_eq!(r.coverage.len(),122*122);
+        assert!(r.coverage.iter().all(|&v|(0.0..=1.0).contains(&v)));
+        assert!(r.coverage.iter().any(|&v|v>0.));
+        assert!(r.work.visits<122*122*BUNDLES/4);
+        assert_eq!(f.coverage_at([2.500001,0.]),0.);
+    }
+    #[test]#[ignore="release-mode timing receipt, not a unit-test threshold"]
+    fn benchmark_continuous_roi(){
+        use std::{hint::black_box,time::Instant};
+        let(mut a,mut b)=make();
+        let rect=Rect{origin:[-61,-61],size:[122,122]};
+        let start=Instant::now();
+        let mut visits=0usize;
+        for i in 0..512{
+            let p=pose((i%30) as f64,i as f64*2.,0.4+(i%60) as f64/100.);
+            let f=advance(&mut a,&mut b,p);
+            let r=f.raster([0.1,0.3],24.,rect).unwrap();
+            visits+=r.work.visits;black_box(r.coverage);
+        }
+        eprintln!("CONTINUOUS ROI BENCH 512 dabs, visits={visits}, elapsed={:?}",start.elapsed());
+        assert!(visits<512*122*122*BUNDLES/4);
+    }
+    #[test]fn persistent_journal_forks_and_refuses_overflow(){
+        let(mut a,mut b)=make();let f=advance(&mut a,&mut b,pose(0.,0.,0.9));
+        let mut j=Journal::default();assert_eq!(j.push(f.clone()),Ok(0));let prefix=j.clone();
+        let g=advance(&mut a,&mut b,pose(5.,50.,0.9));assert_eq!(j.push(g.clone()),Ok(1));
+        assert_eq!(prefix.settled().unwrap(),vec![f.clone()]);
+        assert_eq!(j.settled().unwrap(),vec![f.clone(),g]);
+        for _ in 2..MAX_DABS{j.push(f.clone()).unwrap();}
+        assert_eq!(j.push(f.clone()),Err(Error::Budget));assert_eq!(j.settled(),Err(Error::Budget));
+    }
+}

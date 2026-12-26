@@ -363,12 +363,19 @@ pub fn dab_roi(extent:Extent,dab:Dab)->Result<Option<Rect>,Error> {
 /// Actual native tip alpha pixels. This projection defines the precise digital
 /// footprint for transport, not a claim of a calibrated bristle area or a
 /// bit-identical replica of the historical smudge shader.
+/// Relative geometry only; neither pressure alpha nor stock authority.
+pub(crate) trait AnalyticContact{
+    fn raster(&self,center:[f64;2],radius:f64,rect:Rect)->Result<Vec<f32>,Error>;
+}
 #[derive(Clone,Copy)]
-pub struct Tip<'a>{side:usize,alpha:&'a[u8]}
+pub struct Tip<'a>{side:usize,alpha:&'a[u8],continuous:Option<&'a dyn AnalyticContact>}
 impl<'a> Tip<'a>{
     pub fn new(side:usize,alpha:&'a[u8])->Result<Self,Error>{
         if side==0||side>256||alpha.len()!=side*side{return Err(Error::Contact);}
-        Ok(Self{side,alpha})
+        Ok(Self{side,alpha,continuous:None})
+    }
+    pub(crate) fn continuous(footprint:&'a dyn AnalyticContact)->Self{
+        Self{side:0,alpha:&[],continuous:Some(footprint)}
     }
     fn at(self,x:i64,y:i64)->f64 {
         if x<0||y<0||x>=self.side as i64||y>=self.side as i64{0.0}
@@ -401,10 +408,23 @@ pub fn raster_contact(extent:Extent,rect:Rect,dab:Dab,tip:Tip<'_>,allowed:&[bool
         ||u32::from(motion.x.unsigned_abs())+u32::from(motion.y.unsigned_abs())>u32::from(ONE){
         return Err(Error::Contact);
     }
+    let gain=f64::from(dab.alpha)*f64::from(dab.opacity);
+    if let Some(footprint)=tip.continuous{
+        // Already in canvas axes; do not rotate the actual contact twice.
+        if (dab.roundness-1.).abs()>1e-6||dab.flip!=[false;2]{return Err(Error::Contact);}
+        let shape=footprint.raster([f64::from(dab.center[0]),f64::from(dab.center[1])],
+            f64::from(dab.radius),rect)?;
+        if shape.len()!=rect.pixels()||shape.iter().any(|&v|!(0.0..=1.0).contains(&v)){
+            return Err(Error::Contact);
+        }
+        let touch=shape.into_iter().zip(allowed).map(|(shape,&yes)|if yes{
+            (f64::from(shape)*gain*f64::from(ONE)).round().clamp(0.0,f64::from(ONE)) as u16
+        }else{0}).collect();
+        return Ok(RasterContact{writable:allowed.to_vec(),touch,motion});
+    }
     let (sin,cos)=f64::from(dab.angle).sin_cos();
     let radius=f64::from(dab.radius);
     let ratio=f64::from(dab.roundness);
-    let gain=f64::from(dab.alpha)*f64::from(dab.opacity);
     let mut touch=vec![0;rect.pixels()];
     for (i,cell) in touch.iter_mut().enumerate() {
         if !allowed[i]{continue;}
@@ -615,6 +635,28 @@ mod tests {
         assert_eq!(dab_roi(extent,Dab{radius:61.0,..d}),Err(Error::Contact));
         assert_eq!(raster_contact(extent,Rect::new(extent,1,1,2,2).unwrap(),d,tip,&[true;4],Motion::default()),Err(Error::Contact));
         assert!(Tip::new(2,&[0;3]).is_err());
+    }
+
+    #[test]
+    fn analytic_contact_uses_single_native_gain_and_refuses_untrusted_shape(){
+        struct Geometry(f32,bool);
+        impl AnalyticContact for Geometry {
+            fn raster(&self,_:[f64;2],_:f64,r:Rect)->Result<Vec<f32>,Error>{
+                Ok(vec![self.0;r.pixels()-if self.1{1}else{0}])
+            }
+        }
+        let extent=Extent::new(8,8).unwrap();
+        let d=Dab{alpha:0.5,opacity:0.5,..dab([2.,2.])};
+        let r=dab_roi(extent,d).unwrap().unwrap();
+        let mut allowed=vec![true;r.pixels()];allowed[0]=false;
+        let half=Geometry(0.5,false);
+        let touch=raster_contact(extent,r,d,Tip::continuous(&half),&allowed,Motion::default()).unwrap();
+        assert_eq!(touch.touch()[0],0);
+        assert!(touch.touch().iter().skip(1).all(|&v|v==ONE/8));
+        for bad in [Geometry(f32::NAN,false),Geometry(1.01,false),Geometry(0.5,true)]{
+            assert_eq!(raster_contact(extent,r,d,Tip::continuous(&bad),&allowed,Motion::default()),Err(Error::Contact));
+        }
+        assert_eq!(raster_contact(extent,r,Dab{flip:[true,false],..d},Tip::continuous(&half),&allowed,Motion::default()),Err(Error::Contact));
     }
 
     #[test]

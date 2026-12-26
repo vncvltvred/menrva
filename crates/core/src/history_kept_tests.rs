@@ -966,6 +966,66 @@ fn actual_live_bristle_pen_footprints_and_prediction() {
 }
 
 #[test]
+fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens(){
+    use crate::{PenSample,PointerKind,wet_material::WetSettings,oil_transport_planes as planes};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED CONTINUOUS WET MATERIAL NATIVE");return};
+    let dir=folder("continuous-wet-native");
+    let extent=planes::Extent::new(96,96).unwrap();
+    let actual=|s:&CanvasSession|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let layer=st.doc.current();
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,layer).unwrap();
+        let raw=c.store(layer).map(|store|{
+            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
+        });
+        (visible,raw)
+    };
+    let paint=|s:&CanvasSession,enabled:bool,prediction:bool|{
+        s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+        assert!(s.set_wet_material_settings(Some(WetSettings{continuous_contact:enabled,..WetSettings::default()})));
+        let sample=|i:u32|PenSample{x:25.+i as f32*2.,y:40.,pressure:if i<5{0.20}else{0.85},
+            time_ms:100.+f64::from(i)*8.,tilt:0.5,orientation:0.7,roll:0.};
+        s.stroke_begin(PointerKind::Stylus,vec![sample(0)]);
+        if prediction{s.stroke_predict(vec![PenSample{x:90.,y:90.,..sample(1)}]);}
+        s.stroke_add((1..12).map(sample).collect());
+        s.stroke_end(vec![sample(12)]);
+        let r=s.wet_material_receipt().unwrap();
+        assert!(r.deposited>0&&r.introduced>0);
+        assert_eq!(r.continuous_dabs>0,enabled);
+        let a=actual(s);
+        let stock=planes::validate_full(extent,a.1.as_ref().unwrap()).unwrap();
+        for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(r.returned_stock[i]),u64::from(r.source[i]));}
+        assert!((82..96).all(|y|(82..96).all(|x|a.0[(y*96+x)*4+3]==0)));
+        // A genuine faint-pressure early mark is not lost to double pressure attenuation.
+        assert!((30..50).any(|y|(20..29).any(|x|a.0[(y*96+x)*4+3]>0)));
+        a
+    };
+    let cached=new_canvas(&gpu,96,96);
+    let baseline=paint(&cached,false,false);
+    drop(cached);
+    let continuous=new_canvas(&gpu,96,96);
+    let initial=actual(&continuous);
+    let result=paint(&continuous,true,true);
+    assert_ne!(result.1,baseline.1,"actual analytic mode changes native material distribution");
+    assert!(continuous.undo().is_some());assert_eq!(actual(&continuous),initial);
+    assert!(continuous.redo().is_some());assert_eq!(actual(&continuous),result);
+    assert!(continuous.save_if_idle(text(&dir)).unwrap());
+    drop(continuous);
+    let opened=opened(&dir,&gpu);assert_eq!(actual(&opened),result);
+    assert!(opened.undo().is_some());assert_eq!(actual(&opened),initial);
+    assert!(opened.redo().is_some());assert_eq!(actual(&opened),result);
+    drop(opened);
+    let replay=new_canvas(&gpu,96,96);
+    assert_eq!(paint(&replay,true,false),result,"prediction cannot alter committed contact journal");
+    assert_eq!(gpu.errors(),0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("CONTINUOUS WET NATIVE EXECUTED: actual cached / analytic pen, five-channel custody, replay, history and reopened material");
+}
+
+#[test]
 fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment},oil_transport_planes as planes,oil_curing};
     let Some(gpu)=gpu()else{eprintln!("SKIPPED WET MATERIAL NATIVE");return};

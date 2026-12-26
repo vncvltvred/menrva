@@ -13,6 +13,7 @@ impl WetMaterialPanel {
         ui.small(tr("Bounded first native edition: up to 1024 × 1024 pixels, compact strokes with a maximum 48-pixel nominal brush diameter, committed on pen lift. No selection or symmetry. Existing RGB layers are never retroactively reclassified."));
         if let Some(active)=session.wet_material_settings() {
             ui.strong(format!("{} · {} / {}",tr("Active"),active.material.label(),active.bristle.label()));
+            ui.label(if active.continuous_contact{tr("Continuous contact active")}else{tr("Cached contact active")});
             if ui.button(tr("Use active settings as draft")).clicked(){self.draft=active;}
         }else{ui.weak(tr("Currently inactive"));}
         ui.separator();
@@ -36,6 +37,8 @@ impl WetMaterialPanel {
         ui.small(tr("Each stroke introduces only its named finite charge. Pickup and redeposit transfer exact quantities within the stroke; remaining stock is returned on lift. Set zero to move existing mobile paint without adding new pigment."));
         control(ui,&mut self.draft.binder_share,tr("Binder share"));
         ui.strong(tr("Transport and contact"));
+        ui.checkbox(&mut self.draft.continuous_contact,tr("Continuous bristle contact"));
+        ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
         control(ui,&mut self.draft.mobility,tr("Mobility"));
         control(ui,&mut self.draft.viscosity,tr("Viscosity"));
         control(ui,&mut self.draft.drag,tr("Directional drag"));
@@ -57,6 +60,7 @@ impl WetMaterialPanel {
             ui.label(format!("{}: {} | {}: {}",tr("Introduced"),r.introduced,tr("Returned"),r.returned));
             ui.label(format!("{}: {} | {}: {} | {}: {} | {}: {}",tr("Deposited"),r.deposited,tr("Picked up"),r.picked,tr("Moved"),r.moved,tr("Fixed"),r.fixed));
             ui.monospace(format!("Source: {:?}\nReturned: {:?}",r.source,r.returned_stock));
+            if r.continuous_dabs>0{ui.label(format!("{}: {}",tr("Continuous settled dabs"),r.continuous_dabs));}
         }
         ui.separator();
         ui.strong(tr("Model-derived setting target"));
