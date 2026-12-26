@@ -638,6 +638,29 @@ impl Canvas {
         self.dirty = rects.iter().fold(self.dirty, |d, r| d.union(*r));
     }
 
+    /// Explicit structural raster edit: move the exact oil descriptors,
+    /// and therefore the existing plane custody, to this operation's
+    /// history step. Removed owners must not remain active merely because
+    /// their old visible layer and planes are still needed for undo.
+    /// No pixel or store is copied, relabeled, transferred or reconstructed.
+    pub(super) fn retire_oil_stores(
+        &mut self,
+        ids: impl IntoIterator<Item = LayerId>,
+    ) -> Vec<(LayerId, Option<LayerStore>)> {
+        if self.stores.is_empty() {
+            return Vec::new();
+        }
+        let mut retired = Vec::new();
+        for id in ids {
+            if self.stores.get(&id).is_some_and(|s| super::is_oil_kind(s.kind)) {
+                let old = self.stores.remove(&id);
+                self.touched(id);
+                retired.push((id, old));
+            }
+        }
+        retired
+    }
+
     /// The stores of the layers whose pixels `step` changes without changing their planes too:
     /// their paint dried as it shows, each store kept in the step to come back with it.
     pub(super) fn dry_changed(&mut self, step: &mut Step) {

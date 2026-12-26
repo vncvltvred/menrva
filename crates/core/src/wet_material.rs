@@ -267,6 +267,46 @@ fn capture(canvas:&menrva_gpu::Canvas,gpu:&menrva_gpu::Gpu,layer:LayerId,r:plane
 }
 
 impl State {
+    /// The active mode's real target (bound preparations are exact; a
+    /// legacy/relief mode with an existing actual store follows that owner,
+    /// not whichever unrelated row was selected most recently).
+    pub(crate) fn oil_mode_owner(&self, prior_current:LayerId)->Option<LayerId>{
+        let kind=if self.wet_settings.is_some(){
+            if let Some(p)=&self.wet_preparation{return Some(p.layer);}
+            STORE_OIL_MATERIAL
+        }else if self.live_oil.is_some(){
+            menrva_gpu::STORE_OIL_RELIEF
+        }else{return None;};
+        Some(self.canvas.as_ref().and_then(|c|c.stores().into_iter().find_map(|(id,s)|(s.kind==kind).then_some(id)))
+            .unwrap_or(prior_current))
+    }
+    /// End an opt-in material mode explicitly after its target was
+    /// rasterized/removed. Restoring a store by Undo does not re-enable it.
+    pub(crate) fn close_oil_mode_for_structure(&mut self){
+        let notice="Material mode ended: the explicit layer edit removed or rasterized its owner. Exact retained material can return through undo; choose a material mode again.";
+        if self.wet_settings.is_some(){
+            self.wet_cancel_pending();
+            self.wet_settings=None;self.wet_preparation=None;
+            self.wet_notice=Some((notice.into(),false));
+        }
+        if self.live_oil.take().is_some(){
+            self.live_oil_notice=Some((notice.into(),false));
+        }
+    }
+    /// Call only after the explicit structural document change succeeded
+    /// and its matching native operation was queued. Ordinary grouping,
+    /// selection and metadata changes pass no retired owner. Settle the
+    /// exact bounded oil transition now, so a subsequent activation cannot
+    /// see a ghost active store while the queued inverse is still pending.
+    pub(crate) fn finish_oil_layer_structure(&mut self, affected:&[LayerId],prior_current:LayerId){
+        if affected.is_empty(){return;}
+        let real=self.canvas.as_ref().is_some_and(|c|affected.iter().any(|id|
+            c.store(*id).is_some_and(|s|is_oil_kind(s.kind))));
+        if self.oil_mode_owner(prior_current).is_some_and(|id|affected.contains(&id)){
+            self.close_oil_mode_for_structure();
+        }
+        if real{self.flush();}
+    }
     fn wet_common_reason(&self)->Option<&'static str>{
         if self.tool!=ToolKind::Paint{return Some("Choose Paint for Wet Material.")}
         if !crate::layer_store::oil_encoding(&self.doc){return Some("Wet Material requires built-in sRGB.")}

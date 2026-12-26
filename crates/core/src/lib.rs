@@ -6136,11 +6136,29 @@ impl CanvasSession {
         let before = st.canvas.as_ref().map(|c| (c.undo_step(), c.redo_step()));
         let counts = ahead(st);
         let held = st.layer_data_held(false);
+        // Undo/redo may replay a structural removal/rasterization on an
+        // owner the artist explicitly re-enabled in the meantime.
+        let oil_mode = st.oil_mode_owner(st.doc.current()).map(|owner| {
+            (
+                owner,
+                st.doc.layers().len(),
+                st.canvas.as_ref().is_some_and(|c| c.store(owner).is_some_and(|s| menrva_gpu::is_oil_kind(s.kind))),
+            )
+        });
         let mut moved = false;
         if let Some(canvas) = st.canvas.as_mut() {
             f(canvas);
             st.flush();
             moved = ahead(st) != counts;
+            if moved && let Some((owner, count, had_store)) = oil_mode {
+                let gone = st.doc.layer(owner).is_none();
+                let retired = had_store
+                    && count != st.doc.layers().len()
+                    && st.canvas.as_ref().is_none_or(|c| c.store(owner).is_none());
+                if gone || retired {
+                    st.close_oil_mode_for_structure();
+                }
+            }
             // a stroke on a model's colour painted its roughness and metalness too; a tile's choice
             // chooses again what was before (or after) it
             if let Some(before) = before {

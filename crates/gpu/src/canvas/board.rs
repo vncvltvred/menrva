@@ -497,7 +497,7 @@ impl Canvas {
     /// Every document the history keeps, undone or still to undo, and those queued to join it.
     pub fn history_documents(&self) -> impl Iterator<Item = &Document> {
         let queued = self.ops.iter().filter_map(|op| match op {
-            Op::Record(d) | Op::RecordChosen(d) => Some(&**d),
+            Op::Record(d, _) | Op::RecordChosen(d) => Some(&**d),
             _ => None,
         });
         self.undo.iter().chain(&self.redo).filter_map(|s| s.doc.as_deref()).chain(queued)

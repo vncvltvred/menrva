@@ -1,6 +1,9 @@
 //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
+#[cfg(test)]
+mod oil_custody_tests;
+
 use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
 
 use crate::CanvasSession;
@@ -857,10 +860,13 @@ impl CanvasSession {
             return None;
         }
         let before = st.doc.clone();
+        let affected = before.contents(LayerId(id));
+        let prior_current = before.current();
         let layer = st.doc.flatten(LayerId(id))?;
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.flatten_group(LayerId(id), layer, before);
         }
+        st.finish_oil_layer_structure(&affected, prior_current);
         // the version last saved kept by the next save (see `previous.rs`)
         self.shared.previous_due.store(crate::previous::DUE_FLATTEN, std::sync::atomic::Ordering::Relaxed);
         st.revision += 1;
@@ -1093,6 +1099,7 @@ impl CanvasSession {
             return false;
         }
         let before = st.doc.clone();
+        let prior_current = before.current();
         // a layer changes the one below only where it is painted: only that much is kept for undo
         // (none at all for an empty one), not a copy of the whole of it; a filter layer, painted
         // nowhere, changes it wherever it is, all of it kept
@@ -1108,6 +1115,7 @@ impl CanvasSession {
         }
         let had = st.doc.layers().len();
         st.doc.finish_merge_down(id);
+        st.finish_oil_layer_structure(&[upper, lower], prior_current);
         note_layers(crate::message!("merge down"), had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
@@ -1574,6 +1582,7 @@ impl CanvasSession {
                     return false;
                 }
                 let before = st.doc.clone();
+                let prior_current = before.current();
                 if let Some(canvas) = st.canvas.as_mut() {
                     canvas.name_next_step(crate::message!("merge mask"));
                     canvas.apply_mask(layer, mask, before);
@@ -1581,6 +1590,7 @@ impl CanvasSession {
                 st.doc.delete_layer(mask);
                 st.doc.set_current(layer);
                 st.doc.rasterize(layer);
+                st.finish_oil_layer_structure(&[layer], prior_current);
                 st.revision += 1;
                 self.shared.frame(st);
                 return true;
@@ -1596,6 +1606,12 @@ impl CanvasSession {
             st.doc = chosen_before;
             return false;
         };
+        // Only the exact rasterized rows/descendants belong to this
+        // transition, not unrelated wet owners or mere selection changes.
+        let affected = std::iter::once(base).chain(uppers.iter().copied()).flat_map(|id| {
+            std::iter::once(id).chain(st.doc.contents(id))
+        }).collect::<Vec<_>>();
+        let prior_current = chosen_before.current();
         // undone, the layers come back chosen as they were before the pinch
         let before = chosen_before;
         // a group at the bottom goes whole: flattened into one layer first (named after its bottom
@@ -1615,6 +1631,7 @@ impl CanvasSession {
                 if let Some(canvas) = st.canvas.as_mut() {
                     canvas.collapse_steps();
                 }
+                st.finish_oil_layer_structure(&affected, prior_current);
                 st.revision += 1;
                 self.shared.frame(st);
                 return true;
@@ -1662,6 +1679,7 @@ impl CanvasSession {
         }
         let had = st.doc.layers().len();
         st.doc.finish_merge_chosen(lower, &uppers);
+        st.finish_oil_layer_structure(&affected, prior_current);
         note_layers(crate::message!("merge layers"), had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
@@ -1697,6 +1715,8 @@ impl CanvasSession {
             st.doc = before;
             return None;
         }
+        let removed = before.pixel_layer_ids().filter(|id|st.doc.layer(*id).is_none()).collect::<Vec<_>>();
+        let prior_current = before.current();
         note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
@@ -1704,9 +1724,10 @@ impl CanvasSession {
             if only_chosen(&before, &st.doc) {
                 canvas.record_chosen(before);
             } else {
-                canvas.record_document(before);
+                canvas.record_document_transition(before, &st.doc);
             }
         }
+        st.finish_oil_layer_structure(&removed, prior_current);
         st.revision += 1;
         self.shared.frame(st);
         Some(out)

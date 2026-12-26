@@ -4198,8 +4198,9 @@ enum Op {
     /// A layer filled all over with an opaque colour (RGB), as one undo step keeping the whole of
     /// it.
     Fill(LayerId, [u8; 3]),
-    /// The document changed structurally; `before` is how it was.
-    Record(Box<Document>),
+    /// The document changed structurally; `before` is how it was, and
+    /// the explicitly removed pixel owners belong to this exact step.
+    Record(Box<Document>, Vec<LayerId>),
     /// The document changed only in which layers are chosen; `before` is how it was (see
     /// [`Canvas::record_chosen`]).
     RecordChosen(Box<Document>),
@@ -4619,7 +4620,7 @@ fn makes_step(op: &Op) -> bool {
             Op::Clear(..)
                 | Op::Invert(..)
                 | Op::Fill(..)
-                | Op::Record(_)
+                | Op::Record(..)
                 | Op::RecordChosen(_)
                 | Op::OutsideChange(_)
                 | Op::Duplicate { .. }
@@ -9950,7 +9951,18 @@ impl Canvas {
     pub fn record_document(&mut self, before: Document) {
         self.dragged = None;
         self.end_stroke();
-        self.ops.push(Op::Record(Box::new(before)));
+        self.ops.push(Op::Record(Box::new(before), Vec::new()));
+        self.invalidate();
+    }
+
+    /// A structural document transition with its own exact after-image.
+    /// Removed oil owners belong to this undo step, never to a later frame's
+    /// document. Ordinary metadata-only callers may keep using record_document.
+    pub fn record_document_transition(&mut self, before: Document, after: &Document) {
+        let removed = before.pixel_layer_ids().filter(|id| after.layer(*id).is_none()).collect();
+        self.dragged = None;
+        self.end_stroke();
+        self.ops.push(Op::Record(Box::new(before), removed));
         self.invalidate();
     }
 
@@ -11220,7 +11232,7 @@ impl Canvas {
         let mut ids: Vec<LayerId> = doc.pixel_layer_ids().collect();
         for op in &self.ops {
             match op {
-                Op::Record(d)
+                Op::Record(d, _)
                 | Op::RecordChosen(d)
                 | Op::Duplicate { before: d, .. }
                 | Op::MergeDown { before: d, .. }
@@ -11316,7 +11328,7 @@ impl Canvas {
             keep.extend(step.pixels.iter().map(|s| s.layer));
         }
         for op in &self.ops {
-            if let Op::Record(d)
+            if let Op::Record(d, _)
             | Op::RecordChosen(d)
             | Op::Duplicate { before: d, .. }
             | Op::MergeDown { before: d, .. }
@@ -13166,7 +13178,13 @@ impl Canvas {
                     }
                     self.dirty = self.full();
                 }
-                Op::Record(before) | Op::RecordChosen(before) => {
+                op @ (Op::Record(..) | Op::RecordChosen(_)) => {
+                    let (before, removed) = match op {
+                        Op::Record(before, removed) => (before, removed),
+                        Op::RecordChosen(before) => (before, Vec::new()),
+                        _ => unreachable!(),
+                    };
+                    let stores = self.retire_oil_stores(removed);
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -13174,7 +13192,7 @@ impl Canvas {
                         pixels: Vec::new(),
                         selection: None,
                         flip: None,
-                        stores: Vec::new(),
+                        stores,
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -13226,6 +13244,9 @@ impl Canvas {
                         within,
                     );
                     self.blend_layer_into(gpu, &mut encoder, &mut uniforms, &before, upper, lower);
+                    // A wet upper needs retirement even without a pixel
+                    // snapshot; the lower becomes an ordinary raster too.
+                    let stores = self.retire_oil_stores([upper, lower]);
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -13233,7 +13254,7 @@ impl Canvas {
                         pixels,
                         selection: None,
                         flip: None,
-                        stores: Vec::new(),
+                        stores,
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -13264,6 +13285,10 @@ impl Canvas {
                             self.draw_clip_group_onto(gpu, &mut encoder, &mut uniforms, &before, upper, clipped, lower);
                         }
                     }
+                    let retired = uppers.iter().flat_map(|&id| {
+                        std::iter::once(id).chain(before.contents(id))
+                    }).chain([lower]);
+                    let stores = self.retire_oil_stores(retired);
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -13271,7 +13296,7 @@ impl Canvas {
                         pixels,
                         selection: None,
                         flip: None,
-                        stores: Vec::new(),
+                        stores,
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -13279,6 +13304,7 @@ impl Canvas {
                 Op::ApplyMask { layer, mask, before } => {
                     let pixels =
                         self.masked_in_place(gpu, &mut encoder, &mut uniforms, layer, mask).into_iter().collect();
+                    let stores = self.retire_oil_stores([layer]);
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -13286,7 +13312,7 @@ impl Canvas {
                         pixels,
                         selection: None,
                         flip: None,
-                        stores: Vec::new(),
+                        stores,
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -13295,6 +13321,7 @@ impl Canvas {
                     // a new layer: no pixels of its own to keep
                     self.flatten(gpu, &mut encoder, &mut uniforms, &before, group, into);
                     let pixels = Vec::new();
+                    let stores = self.retire_oil_stores(before.contents(group));
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -13302,7 +13329,7 @@ impl Canvas {
                         pixels,
                         selection: None,
                         flip: None,
-                        stores: Vec::new(),
+                        stores,
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -14915,11 +14942,11 @@ impl Canvas {
         let name = step.name.clone();
         let step_flip = step.flip;
         let stores = self.swap_stores(step.stores);
-        // A binding-only undo/redo has no pixel Snapshot. Mark the actual
-        // material parent's save receipt dirty nonetheless.
+        // Binding-only or structural oil retirement undo/redo may have
+        // no pixel Snapshot. Mark the actual owner save receipt dirty.
         for (layer,prior) in &stores{
-            if prior.as_ref().is_some_and(|s|s.kind==STORE_OIL_BOUND)
-                ||self.stores.get(layer).is_some_and(|s|s.kind==STORE_OIL_BOUND){
+            if prior.as_ref().is_some_and(|s|is_oil_kind(s.kind))
+                ||self.stores.get(layer).is_some_and(|s|is_oil_kind(s.kind)){
                 self.touched(*layer);
             }
         }
