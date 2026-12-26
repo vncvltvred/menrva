@@ -152,6 +152,9 @@ impl CanvasSession {
         let result=(||->Result<Preparation,String>{
             if st.wet_pending.is_some(){return Err("Lift the pen before changing bound material settings.".into());}
             if !settings.valid(){return Err("Invalid wet material settings.".into());}
+            if settings.native_paper_contact&&!st.plugin_paper.as_ref().is_some_and(path::paper::PaperContact::valid){
+                return Err("Select an actual valid native paper before using its material contact.".into());
+            }
             validate_aged_settings(settings,curing)?;
             if let Some(why)=st.wet_common_reason(){return Err(why.into());}
             let layer=st.doc.current();
@@ -260,8 +263,12 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
         let fresh=if brush.stock().volume()==0{None}else{Some(book.fresh_supply(brush.stock(),
             cure.formulation,cure.depth,cure.initial_oxygen,cure.conditioning)
             .map_err(|e|format!("Fresh material refused: {e:?}"))?)};
-        let Some(edit)=path::cohort_path::cohort_stroke(extent,bounds,&capture,&book,book.owner(),
-            fresh.as_ref(),brush.capacity(),dabs,p.settings.rates(),renderer).map_err(cohort_path_notice)?
+        let staged=if p.paper.is_some(){
+            path::cohort_path::cohort_stroke_with_paper(extent,bounds,&capture,&book,book.owner(),
+                fresh.as_ref(),brush.capacity(),dabs,p.settings.rates(),renderer,p.paper.as_ref())
+        }else{path::cohort_path::cohort_stroke(extent,bounds,&capture,&book,book.owner(),
+            fresh.as_ref(),brush.capacity(),dabs,p.settings.rates(),renderer)};
+        let Some(edit)=staged.map_err(cohort_path_notice)?
             else{return Ok(None)};
         edit.prepared.revalidate(&book,fresh.as_ref()).map_err(|e|format!("{e:?}"))?;
         let after=edit.prepared.after();
@@ -288,7 +295,10 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
     }else{
         if prior.is_some_and(|b|b.cohorts().is_some()){return Err("Age history requires age-tracked stroke owner.".into());}
         let (raw,_)=capture(canvas,gpu,p.layer,bounds.captured)?;
-        let Some(edit)=path::stroke(extent,bounds,raw,dabs,brush,p.settings.rates(),renderer)
+        let staged=if p.paper.is_some(){
+            path::stroke_with_paper(extent,bounds,raw,dabs,brush,p.settings.rates(),renderer,p.paper.as_ref())
+        }else{path::stroke(extent,bounds,raw,dabs,brush,p.settings.rates(),renderer)};
+        let Some(edit)=staged
             .map_err(|e|optical_path_notice("Bound spectral stroke refused",e))?else{return Ok(None)};
         let next=make_binding(p.layer,&prep.palette,prior,None)?;
         let receipt=WetReceipt{introduced:brush.stock().volume(),returned:edit.load_after.stock().volume(),

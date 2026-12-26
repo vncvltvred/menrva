@@ -342,6 +342,57 @@ impl State {
     }
 }
 
+/// A prospective source edit is scoped to one real Studio brush, with the exact
+/// untouched brush captured before the workshop. No IDs or settings are accepted from a UI
+/// string. Native single-brush only: do not promise plugin or dual-engine tip behavior.
+pub struct NativeTipOwner {
+    session: std::sync::Weak<crate::Shared>,
+    id: u64,
+    before: Brush,
+}
+
+impl CanvasSession {
+    pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {
+        let st = self.shared.lock();
+        let at = st.studio_at()?;
+        let brush = st.library.get(at.0)?.brushes.get(at.1)?;
+        if st.studio_second || brush.engine.is_some() || brush.secondary.is_some() {
+            return None;
+        }
+        let id=st.brush_id(at);
+        if id==0 { return None; }
+        Some(NativeTipOwner { session: Arc::downgrade(&self.shared), id, before: brush.clone() })
+    }
+
+    /// Explicitly accepts the editor's generated 256² grayscale source. Check current
+    /// owner and brush under the same lock as the ordinary source edit. The studio's
+    /// existing Cancel/Done, reset point and saved library remain authoritative.
+    pub fn apply_studio_native_tip(&self, owner: &NativeTipOwner, pixels: Vec<u8>) -> bool {
+        let n = textures::TEXTURE_SIZE;
+        if !owner.session.upgrade().is_some_and(|session| Arc::ptr_eq(&session, &self.shared)) || pixels.len() != n*n {
+            return false;
+        }
+        let Some(source) = Source::new(pixels) else { return false };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(at) = st.studio_at() else { return false };
+        let Some(brush) = st.library.get(at.0).and_then(|set| set.brushes.get(at.1)) else { return false };
+        if st.studio_second || st.brush_id(at) != owner.id || brush != &owner.before
+            || brush.engine.is_some() || brush.secondary.is_some()
+            || brush.shape.source.as_ref() == Some(&source)
+        {
+            return false;
+        }
+        let Some(brush) = st.studio_change() else { return false };
+        // Same owner and fields as set_studio_source(Shape) at native Source size;
+        // a previously retained full shape is no longer current unless its source matches.
+        brush.shape.source = Some(source);
+        brush.stock.shape = None;
+        self.shared.desk_seen(st);
+        true
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// Opens the studio on the brush the current tool uses (a studio already open is kept);

@@ -83,6 +83,7 @@ impl WetMaterialPanel {
         if let Some(active)=session.wet_material_settings() {
             ui.strong(format!("{} · {} / {}",tr("Active"),slot_label(active.material,active_palette.as_deref()),active.bristle.label()));
             ui.label(if active.continuous_contact{tr("Continuous contact active")}else{tr("Cached contact active")});
+            if active.native_paper_contact{ui.small(tr("Native paper contact active"));}
             if ui.button(tr("Use active settings as draft")).clicked(){
                 self.draft=active;
                 if let Some(cure)=session.wet_cure_settings(){self.cure=cure;}
@@ -129,6 +130,11 @@ impl WetMaterialPanel {
         control(ui,&mut self.draft.binder_share,tr("Binder share"));
         ui.strong(tr("Transport and contact"));
         ui.checkbox(&mut self.draft.continuous_contact,tr("Continuous bristle contact"));
+        ui.checkbox(&mut self.draft.native_paper_contact,tr("Use active paper tooth for material contact"));
+        ui.small(tr("Uses the current native paper grain with its real scale, strength and tooth on pen down. This gates contact; it is not absorption. Leveling remains a separate material process."));
+        if self.draft.native_paper_contact&&!session.wet_native_paper_available(){
+            ui.colored_label(ui.visuals().warn_fg_color,tr("Choose a valid native Paper plugin source before applying this draft."));
+        }
         ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
         control(ui,&mut self.draft.mobility,tr("Mobility"));
         control(ui,&mut self.draft.viscosity,tr("Viscosity"));

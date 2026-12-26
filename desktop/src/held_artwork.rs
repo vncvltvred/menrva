@@ -40,6 +40,21 @@ impl Held {
     }
 }
 
+/// A native backup is an exact saved-owner receipt and cannot use the
+/// ordinary opener's historical fail-open lock behavior. Hold the same
+/// artwork lock from before reading through final archive publication.
+pub(crate) fn hold_native_backup(dir:&str,locks:&Path)->Result<File,String>{
+    let refuse=|e:std::io::Error|format!("{}: {e}",procraft_core::tr("Can't lock the saved artwork for native backup"));
+    std::fs::create_dir_all(locks).map_err(refuse)?;
+    let lock=File::options().read(true).write(true).create(true).truncate(false)
+        .open(locks.join(lock_name(dir))).map_err(refuse)?;
+    match lock.try_lock(){
+        Ok(())=>Ok(lock),
+        Err(TryLockError::WouldBlock)=>Err(procraft_core::tr("Close the artwork in the other ProCraft window before making its native backup.").to_owned()),
+        Err(TryLockError::Error(e))=>Err(refuse(e)),
+    }
+}
+
 /// Whether the artwork in folder `dir`, or one in the stack there, is open in another ProCraft.
 pub fn open_elsewhere(dir: &str, locks: &Path) -> bool {
     let locked = |dir: &str| {
@@ -191,6 +206,23 @@ fn lock_name(dir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_backup_strictly_holds_existing_artwork_lock(){
+        let root=std::env::temp_dir().join(format!("procraft-native-backup-lock-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        let dir="/gallery/stack/artwork";
+        let mut other=Held::default();
+        assert!(other.take(dir,&root));
+        assert!(hold_native_backup(dir,&root).is_err());
+        other.keep_only(&[]);
+        let lease=hold_native_backup(dir,&root).unwrap();
+        assert!(!other.take(dir,&root));
+        drop(lease);
+        assert!(other.take(dir,&root));
+        other.keep_only(&[]);
+        let _=std::fs::remove_dir_all(root);
+    }
 
     /// A second run (its own locks on the same files) can't take an artwork the first has open, may
     /// take another, and takes it once the first let go.

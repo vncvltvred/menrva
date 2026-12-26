@@ -285,6 +285,8 @@ mod stock_library;
 mod storage;
 mod stroke_lag;
 mod stroke_sound;
+pub mod procedural_tip;
+pub mod stroke_lab;
 mod studio;
 mod studio_desk;
 mod surround;
@@ -503,6 +505,7 @@ pub use project::{
 };
 pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
 pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};
+pub use project::native_backup::{NativeBackupError,NativeBackupReceipt,export_saved_native_backup};
 pub use quick_menu::{
     QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved,
     pen_button_choices, pen_button_plugin_actions, pen_buttons_saved, phone_quick_actions_listed, quick_action_adjusts,
@@ -546,7 +549,7 @@ pub use storage::{
     NO_ROOM, save_failure_to_tell, set_unreadable_aside, storage_full_writes, storage_was_full, write_whole,
 };
 pub use studio::{
-    SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
+    NativeTipOwner, SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
     small_source, source_from_copy, source_from_picture, source_library, source_size, studio_library_image,
     studio_pages_named, studio_source_library,
 };

@@ -1624,6 +1624,73 @@ fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
     assert_eq!(actual.material.as_ref(),Some(&e.2));
     assert_eq!(actual.planes,e.1);
     drop(s);
+    // Independent portable native backup: the real saved, closed project
+    // contains actual two-cohort materials, the current PCSTORE/3 and the
+    // complete active native undo/redo carrier, not a flattened package.
+    let backup_root=folder("native-backup-aged-actual");
+    std::fs::create_dir_all(&backup_root).unwrap();
+    let archive=backup_root.join("age.pcbak");
+    let original_doc=std::fs::read(dir.join("artwork.json")).unwrap();
+    let original_store=std::fs::read(crate::layer_store::store_path(&dir,original_layer)).unwrap();
+    let receipt=crate::export_saved_native_backup(&dir,&archive,&||false,&|_|{}).unwrap();
+    assert!(receipt.files>4&&receipt.bytes>0);
+    let archived=std::fs::read(&archive).unwrap();
+    assert!(matches!(crate::export_saved_native_backup(&dir,&archive,&||false,&|_|{}),Err(crate::NativeBackupError::Exists)));
+    assert_eq!(std::fs::read(&archive).unwrap(),archived);
+    assert!(matches!(crate::export_saved_native_backup(&dir,&backup_root.join("cancelled.pcbak"),&||true,&|_|{}),Err(crate::NativeBackupError::Cancelled)));
+    assert!(!backup_root.join("cancelled.pcbak").exists());
+    let restored_root=backup_root.join("gallery");
+    let gallery=crate::ArtworkStore::open(text(&restored_root));
+    assert!(gallery.list(None).is_empty());
+    let foreign=backup_root.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("stack.json"),"{}").unwrap();
+    assert!(gallery.restore_native_backup(&archive,Some(text(&foreign)),&||false,&|_|{}).is_err());
+    assert!(gallery.list(None).is_empty());
+    let (restored,back)=gallery.restore_native_backup(&archive,None,&||false,&|_|{}).unwrap();
+    assert_eq!(back,receipt);
+    assert_eq!(gallery.list(None).len(),1);
+    let restored=PathBuf::from(restored);
+    assert_ne!(restored,dir);
+    assert_eq!(std::fs::read(restored.join("artwork.json")).unwrap(),original_doc);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&restored,original_layer)).unwrap(),original_store);
+    {
+        let recovered=opened(&restored,&gpu);
+        assert_eq!(snapshot(&recovered),e);
+        let status=recovered.material_custody_status();
+        assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::BoundAged);
+        assert_eq!(status.revision,Some(5));
+        assert_eq!(status.unavailable_layers,0);
+        assert!(!status.current_material_refused&&!status.history_refused);
+        assert!(recovered.take_material_recovery_notice().is_none());
+        assert!(recovered.undo().is_some());assert_eq!(snapshot(&recovered),d);
+        assert!(recovered.redo().is_some());assert_eq!(snapshot(&recovered),e);
+        assert!(recovered.advance_bound_wet_material(oil_curing::Environment::default(),8*12));
+        let progress=snapshot(&recovered);
+        assert_eq!(progress.3.clock(),e.3.clock()+8*12);
+        assert_eq!(progress.3.custody().total(),e.3.custody().total());
+    }
+    // Change one exact stored document body. CRC or SHA256 must reject it,
+    // without exposing a partial new artwork or modifying the original.
+    let damaged=backup_root.join("wrong.pcbak");
+    let mut wrong=archived.clone();
+    let pos=wrong.windows(original_doc.len()).position(|window|window==original_doc.as_slice()).unwrap();
+    wrong[pos]^=1;
+    std::fs::write(&damaged,wrong).unwrap();
+    assert!(gallery.restore_native_backup(&damaged,None,&||false,&|_|{}).is_err());
+    assert_eq!(gallery.list(None).len(),1);
+    let escaping=backup_root.join("escaping.pcbak");
+    let mut zip=procraft_engine::zip::ZipWriter::new();
+    zip.add_aligned("../escape",&original_doc,1);
+    std::fs::write(&escaping,zip.finish()).unwrap();
+    assert!(gallery.restore_native_backup(&escaping,None,&||false,&|_|{}).is_err());
+    assert!(!restored_root.join("escape").exists());
+    assert_eq!(gallery.list(None).len(),1);
+    assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(),original_doc);
+    assert_eq!(std::fs::read(crate::layer_store::store_path(&dir,original_layer)).unwrap(),original_store);
+    drop(gallery);
+    std::fs::remove_dir_all(&backup_root).unwrap();
+    eprintln!("NATIVE PORTABLE BACKUP EXECUTED: actual closed aged material, raw project bytes, CPU/GPU native history, no-overwrite, corrupt and foreign refusal.");
     let o=opened(&dir,&gpu);
     assert_eq!(snapshot(&o),e);
     let info=o.bound_wet_material_info().unwrap();

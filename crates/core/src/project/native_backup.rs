@@ -1,0 +1,470 @@
+//! Separate versioned native saved-project archive. Compatible .procraft
+//! and .procreate package bytes are not changed. The first native backup
+//! scope is bounded ordinary 2D projects and exact current/active history.
+//! Time-lapse and previous-version folders are deliberately NOT included;
+//! unsupported external artwork/crop/Board/plugin owners are refused.
+//! All source paths are actual saved owner paths. Manifest SHA256 verifies
+//! bytes, not authorship. Import also runs real typed and GPU native restore
+//! admission before a fresh Gallery project can become visible.
+
+use super::{ArtworkFile,CanvasSession,FORMAT,VERSION,history_file,pixels_hash};
+use procraft_engine::{document::{Document,LayerId},zip::{ZipReader,ZipWriter}};
+use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
+use std::{collections::{BTreeSet,HashMap},fs,io::{Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
+
+pub(super) const MAX_ENTRY:u64=64*1024*1024;
+pub(super) const MAX_HISTORY:u64=128*1024*1024;
+pub(super) const MAX_FILES:usize=2048;
+const MAX_TOTAL:u64=256*1024*1024;
+const MAX_MANIFEST:u64=1024*1024;
+const MANIFEST:&str="ProCraftNativeBackup.json";
+const FORMAT_TAG:&str="procraft-native-saved-backup";
+const BACKUP_VERSION:u32=1;
+const MAX_LAYERS:usize=128;
+static NEXT_PART:AtomicU64=AtomicU64::new(0);
+
+#[derive(Debug)]
+pub enum NativeBackupError{
+    Invalid(String),Unsupported(&'static str),Io(std::io::Error),
+    Exists,Changed,Cancelled,Limit,
+}
+impl std::fmt::Display for NativeBackupError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self{
+            Self::Invalid(s)=>write!(f,"{}: {s}",crate::tr("Invalid native backup")),
+            Self::Unsupported(s)=>f.write_str(crate::tr(s)),
+            Self::Io(e)=>write!(f,"{}: {e}",crate::tr("Native backup file error")),
+            Self::Exists=>f.write_str(crate::tr("The native backup destination already exists. Nothing was overwritten.")),
+            Self::Changed=>f.write_str(crate::tr("The saved project changed during backup. Save and close it, then try again.")),
+            Self::Cancelled=>f.write_str(crate::tr("Native backup cancelled.")),
+            Self::Limit=>f.write_str(crate::tr("This project exceeds the initial native backup size or file-count limits.")),
+        }
+    }
+}
+impl std::error::Error for NativeBackupError{}
+impl From<std::io::Error> for NativeBackupError{fn from(e:std::io::Error)->Self{Self::Io(e)}}
+type Result<T>=std::result::Result<T,NativeBackupError>;
+fn invalid(s:impl Into<String>)->NativeBackupError{NativeBackupError::Invalid(s.into())}
+fn unsupported()->NativeBackupError{
+    NativeBackupError::Unsupported("Native backup currently supports bounded ordinary 2D projects without a model, plugin, Board, off-canvas layer data or retained crop. Save a compatible copy separately if you need another format.")
+}
+fn check_cancel(cancelled:&dyn Fn()->bool)->Result<()>{
+    if cancelled(){Err(NativeBackupError::Cancelled)}else{Ok(())}
+}
+fn digest(bytes:&[u8])->[u8;32]{Sha256::digest(bytes).into()}
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry{name:String,size:u64,sha256:[u8;32]}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest{
+    format:String,version:u32,
+    /// Explicit format contract: no incompatible package interpretation.
+    time_lapse_included:bool,previous_versions_included:bool,
+    files:Vec<Entry>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeBackupReceipt{pub identity:[u8;32],pub files:usize,pub bytes:u64}
+fn receipt(m:&Manifest,bytes:&[u8])->NativeBackupReceipt{
+    NativeBackupReceipt{identity:digest(bytes),files:m.files.len(),bytes:m.files.iter().map(|e|e.size).sum()}
+}
+fn safe_component(s:&str)->bool{
+    !s.is_empty()&&s.len()<=128&&s!="."&&s!=".."&&
+        s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))
+}
+fn safe_name(name:&str)->bool{
+    // Only actual native file families. Exact named-file admission below
+    // additionally rejects any unused, unowned, or unknown archive entry.
+    let mut p=name.split('/');
+    match(p.next(),p.next(),p.next()){
+        (Some(n),None,None)=>safe_component(n)&&(n=="artwork.json"||n=="thumbnail.png"||
+            n=="reference.png"||(n.starts_with("reference-")&&n.ends_with(".png"))),
+        (Some("layers"),Some(n),None)=>safe_component(n)&&(n.ends_with(".png")||n.ends_with(".store")),
+        (Some("history"),Some(n),None)=>safe_component(n),
+        (Some("about"),Some(n),None)=>matches!(n,"photo.jpg"|"signature.json"),
+        _=>false,
+    }
+}
+
+/// A named file inside the actual saved tree. No symlink traversal or
+/// arbitrary directory walks; each parent is an admitted regular directory.
+fn named_file(root:&Path,name:&str)->Result<Option<PathBuf>>{
+    if !safe_name(name){return Err(invalid("unsafe saved file name"));}
+    let mut path=root.to_path_buf();
+    let mut components=name.split('/').peekable();
+    while let Some(part)=components.next(){
+        path.push(part);
+        let meta=match fs::symlink_metadata(&path){
+            Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Err(e)=>return Err(e.into()),
+        };
+        if if components.peek().is_some(){!meta.file_type().is_dir()}else{!meta.file_type().is_file()}{
+            return Err(invalid("saved path is not a regular native file or directory"));
+        }
+    }
+    Ok(Some(path))
+}
+fn required(root:&Path,name:&str)->Result<PathBuf>{
+    named_file(root,name)?.ok_or_else(||invalid(format!("missing {name}")))
+}
+pub(super) fn read_exact_file(path:&Path,limit:u64)->Result<Vec<u8>>{
+    let meta=fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file(){return Err(invalid("not a regular file"));}
+    if meta.len()>limit{return Err(NativeBackupError::Limit);}
+    let mut file=fs::File::open(path)?;
+    let mut data=Vec::with_capacity(usize::try_from(meta.len()).map_err(|_|NativeBackupError::Limit)?);
+    std::io::Read::by_ref(&mut file).take(limit+1).read_to_end(&mut data)?;
+    if data.len()as u64!=meta.len(){return Err(NativeBackupError::Changed);}
+    Ok(data)
+}
+pub(super) fn ordinary_document(doc:&Document)->bool{
+    let(w,h)=(doc.width(),doc.height());
+    w>0&&h>0&&w<=1024&&h<=1024&&doc.layers().len()<=MAX_LAYERS
+        &&doc.board.is_empty()
+        &&doc.layers().iter().all(|l|!l.drawn_from_data()&&l.plugin.is_none()&&l.outside.is_none())
+        &&doc.clone().repaired()==*doc
+}
+
+/// Native trimmed ordinary PNG: the saved extent can be smaller than the
+/// canvas only for exact trailing transparent zeros. Decode the *entire*
+/// stored PNG; do not use the ordinary recovery decoder that can stop on
+/// a damaged row and leave unknown pixels transparent.
+fn strict_layer_png(bytes:&[u8],w:u32,h:u32)->Result<Vec<u8>>{
+    if !bytes.ends_with(&[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82]){
+        return Err(invalid("incomplete saved layer PNG"));
+    }
+    let mut reader=png::Decoder::new(std::io::Cursor::new(bytes)).read_info().map_err(|e|invalid(e.to_string()))?;
+    let info=reader.info();let(pw,ph)=(info.width,info.height);
+    if pw==0||ph==0||pw>w||ph>h||info.interlaced||info.animation_control.is_some()
+        ||reader.output_color_type()!=(png::ColorType::Rgba,png::BitDepth::Eight){
+        return Err(invalid("unsupported saved layer PNG extent or format"));
+    }
+    let n=pw as usize*ph as usize*4;
+    if reader.output_buffer_size()!=Some(n){return Err(invalid("saved layer PNG size"));}
+    let mut exact=vec![0;n];
+    let frame=reader.next_frame(&mut exact).map_err(|e|invalid(e.to_string()))?;
+    if frame.buffer_size()!=n{return Err(invalid("short saved layer PNG"));}
+    reader.finish().map_err(|e|invalid(e.to_string()))?;
+    let mut whole=vec![0;w as usize*h as usize*4];
+    let stride=w as usize*4;let row=pw as usize*4;
+    for (to,from) in whole.chunks_exact_mut(stride).zip(exact.chunks_exact(row)){
+        to.get_mut(..row).ok_or_else(||invalid("saved layer row"))?.copy_from_slice(from);
+    }
+    Ok(whole)
+}
+
+struct Plan{
+    names:Vec<String>,missing:Vec<String>,hashes:HashMap<LayerId,u64>,
+    stores:Vec<(LayerId,Vec<u8>)>,size:(u32,u32),history:Option<history_file::BackupHistory>,
+}
+fn optional(root:&Path,name:String,yes:&mut BTreeSet<String>,no:&mut Vec<String>)->Result<Option<PathBuf>>{
+    let found=named_file(root,&name)?;
+    if found.is_some(){yes.insert(name);}else{no.push(name);}
+    Ok(found)
+}
+fn plan(root:&Path,cancelled:&dyn Fn()->bool)->Result<Plan>{
+    check_cancel(cancelled)?;
+    let document_bytes=read_exact_file(&required(root,"artwork.json")?,8<<20)?;
+    let raw:serde_json::Value=serde_json::from_slice(&document_bytes).map_err(|e|invalid(e.to_string()))?;
+    let file:ArtworkFile=serde_json::from_slice(&document_bytes).map_err(|e|invalid(e.to_string()))?;
+    if file.format!=FORMAT||file.version!=VERSION||!ordinary_document(&file.document)
+        ||file.model.is_some()||file.plugin.is_some()||!file.outside.is_empty()||!file.rough.is_empty()
+        ||file.plugin_layer.is_some()||!file.plugin_values.is_empty()
+        ||file.history.is_some()&&file.undo_history.is_none()
+        ||file.references.len()>=crate::reference_window::MOST_REFERENCE_WINDOWS{
+        return Err(unsupported());
+    }
+    // The ordinary document reader can drop an unreadable Layer record.
+    // A verified portable backup cannot call that a complete project.
+    let canonical_doc:serde_json::Value=serde_json::from_slice(
+        &serde_json::to_vec(&file.document).map_err(|e|invalid(e.to_string()))?
+    ).map_err(|e|invalid(e.to_string()))?;
+    if raw.get("document")!=Some(&canonical_doc){
+        return Err(invalid("one or more saved document fields could not be admitted without repair"));
+    }
+    let doc=&file.document;let size=(doc.width(),doc.height());
+    let mut names=BTreeSet::new();let mut missing=Vec::new();
+    names.insert("artwork.json".to_owned());
+    for n in ["thumbnail.png","about/photo.jpg","about/signature.json"]{
+        optional(root,n.to_owned(),&mut names,&mut missing)?;
+    }
+    if file.reference.is_some(){optional(root,"reference.png".into(),&mut names,&mut missing)?;}
+    for i in 0..file.references.len(){
+        optional(root,crate::reference_window::more_picture(i),&mut names,&mut missing)?;
+    }
+    let mut hashes=HashMap::new();let mut stores=Vec::new();
+    for layer in doc.layers(){
+        check_cancel(cancelled)?;
+        let id=layer.id;
+        let pixel=doc.pixel_layer_ids().any(|p|p==id);
+        let image=optional(root,format!("layers/{}.png",id.0),&mut names,&mut missing)?;
+        optional(root,format!("layers/{}.thumb.png",id.0),&mut names,&mut missing)?;
+        let store=optional(root,format!("layers/{}.store",id.0),&mut names,&mut missing)?;
+        if !pixel&&(image.is_some()||store.is_some()){return Err(invalid("non-pixel layer has a saved pixel/store owner"));}
+        if let Some(path)=image{
+            let bytes=read_exact_file(&path,MAX_ENTRY)?;
+            let rgba=strict_layer_png(&bytes,size.0,size.1)?;
+            hashes.insert(id,pixels_hash(&rgba));
+        }
+        if let Some(path)=store{
+            let bytes=read_exact_file(&path,MAX_ENTRY)?;
+            let opened=crate::layer_store::decode(&bytes,size).ok_or_else(||invalid("invalid current private material store"))?;
+            if !procraft_gpu::is_material_kind(opened.kind)||!crate::layer_store::oil_encoding(doc)
+                ||opened.bound_owner.is_some_and(|owner|owner!=id)||hashes.get(&id)!=Some(&opened.layer_hash){
+                return Err(invalid("private store does not match its actual pixel/owner/profile"));
+            }
+            stores.push((id,bytes));
+            if stores.len()>1{return Err(invalid("multiple incompatible current material owners"));}
+        }
+    }
+    // Old private relief or plugin store owners may be supported later.
+    // A typed current material store is never relabeled or dropped here.
+    let history=match &file.undo_history{
+        Some(saved)=>{
+            let history=history_file::strict_backup_history(root,saved,doc,&hashes,&stores).map_err(invalid)?;
+            for n in &history.names{required(root,n)?;names.insert(n.clone());}
+            Some(history)
+        }
+        None=>None,
+    };
+    let names:Vec<_>=names.into_iter().collect();
+    if names.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
+    let mut total=0u64;
+    for name in &names{
+        let len=fs::metadata(required(root,name)?)?.len();
+        if len>MAX_ENTRY{return Err(NativeBackupError::Limit);}
+        total=total.checked_add(len).ok_or(NativeBackupError::Limit)?;
+        if total>MAX_TOTAL{return Err(NativeBackupError::Limit);}
+    }
+    Ok(Plan{names,missing,hashes,stores,size,history})
+}
+fn verify_files(root:&Path,plan:&Plan,m:&Manifest,cancelled:&dyn Fn()->bool)->Result<()>{
+    if plan.names.len()!=m.files.len()||plan.names.iter().zip(&m.files).any(|(n,e)|n!=&e.name){
+        return Err(NativeBackupError::Changed);
+    }
+    for name in &plan.missing{
+        if named_file(root,name)?.is_some(){return Err(NativeBackupError::Changed);}
+    }
+    for entry in &m.files{
+        check_cancel(cancelled)?;
+        let data=read_exact_file(&required(root,&entry.name)?,MAX_ENTRY)?;
+        if data.len()as u64!=entry.size||digest(&data)!=entry.sha256{return Err(NativeBackupError::Changed);}
+    }
+    Ok(())
+}
+struct Part(PathBuf);
+impl Drop for Part{fn drop(&mut self){let _=fs::remove_file(&self.0);}}
+fn create_part(parent:&Path)->Result<(Part,fs::File)>{
+    for _ in 0..128{
+        let name=format!(".procraft-native-backup-{}-{}.part",std::process::id(),NEXT_PART.fetch_add(1,Ordering::Relaxed));
+        let path=parent.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path){
+            Ok(f)=>return Ok((Part(path),f)),
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    Err(NativeBackupError::Exists)
+}
+
+/// The desktop caller must keep its strict closed-Gallery source lease for
+/// this whole method; the duplicate exact-byte verification also catches
+/// a changed saved document/source. Never ordinary-save or re-export pixels.
+pub fn export_saved_native_backup(
+    source:&Path,target:&Path,cancelled:&dyn Fn()->bool,progress:&dyn Fn(f32),
+)->Result<NativeBackupReceipt>{
+    if !fs::symlink_metadata(source)?.file_type().is_dir(){return Err(invalid("source is not a saved Gallery directory"));}
+    let root=fs::canonicalize(source)?;
+    let parent=fs::canonicalize(target.parent().ok_or_else(||invalid("no backup destination folder"))?)?;
+    let name=target.file_name().ok_or_else(||invalid("no backup destination name"))?;
+    let target=parent.join(name);
+    if parent.starts_with(&root){return Err(invalid("backup destination is inside the source project"));}
+    if fs::symlink_metadata(&target).is_ok(){return Err(NativeBackupError::Exists);}
+    let source=plan(&root,cancelled)?;
+    let (part,out)=create_part(&parent)?;
+    let mut zip=ZipWriter::to(std::io::BufWriter::new(out));
+    let mut files=Vec::with_capacity(source.names.len());let mut total=0u64;
+    for (i,name) in source.names.iter().enumerate(){
+        check_cancel(cancelled)?;
+        let bytes=read_exact_file(&required(&root,name)?,MAX_ENTRY)?;
+        total=total.checked_add(bytes.len()as u64).ok_or(NativeBackupError::Limit)?;
+        if total>MAX_TOTAL{return Err(NativeBackupError::Limit);}
+        files.push(Entry{name:name.clone(),size:bytes.len()as u64,sha256:digest(&bytes)});
+        // Native layers/material/history are already compressed; do not
+        // waste CPU or another full archive allocation re-deflating them.
+        zip.add_aligned(name,&bytes,1);
+        progress((i+1)as f32/source.names.len()as f32*0.8);
+    }
+    let manifest=Manifest{format:FORMAT_TAG.into(),version:BACKUP_VERSION,
+        time_lapse_included:false,previous_versions_included:false,files};
+    let bytes=serde_json::to_vec(&manifest).map_err(|e|invalid(e.to_string()))?;
+    if bytes.len()as u64>MAX_MANIFEST{return Err(NativeBackupError::Limit);}
+    zip.add_aligned(MANIFEST,&bytes,1);
+    let mut out=zip.finish_to()?;out.flush()?;out.get_ref().sync_all()?;drop(out);
+    // Validate again that the source and copied raw data still belong to
+    // the same actual saved document and carrier. Verify the written ZIP
+    // before publishing it, not merely the writer's success return.
+    let second=plan(&root,cancelled)?;
+    if source.names!=second.names||source.missing!=second.missing{return Err(NativeBackupError::Changed);}
+    verify_files(&root,&second,&manifest,cancelled)?;
+    {
+        let(zip,back,back_bytes)=read_archive(&part.0)?;
+        if back!=manifest||back_bytes!=bytes{return Err(invalid("archive manifest changed on disk"));}
+        for e in &manifest.files{check_cancel(cancelled)?;let _=entry_bytes(&zip,e)?;}
+    }
+    progress(0.95);check_cancel(cancelled)?;
+    // Atomic no-overwrite publication. A destination filesystem without
+    // hard-link support fails explicitly rather than copying over a file.
+    fs::hard_link(&part.0,&target).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{
+        NativeBackupError::Exists
+    }else{e.into()})?;
+    progress(1.0);
+    Ok(receipt(&manifest,&bytes))
+}
+
+fn read_archive(path:&Path)->Result<(ZipReader<'static>,Manifest,Vec<u8>)>{
+    let m=fs::symlink_metadata(path)?;
+    if !m.file_type().is_file()||m.len()>MAX_TOTAL+MAX_MANIFEST+(4<<20){return Err(NativeBackupError::Limit);}
+    let zip=ZipReader::open(path).ok_or_else(||invalid("native backup archive is unreadable"))?;
+    if !zip.names_agree(){return Err(invalid("archive names disagree"));}
+    let mut found=std::collections::BTreeMap::new();
+    for e in zip.facts(){
+        let entry_max=if e.name==MANIFEST{MAX_MANIFEST}else{MAX_ENTRY};
+        if !e.plain||e.encrypted||(!safe_name(e.name)&&e.name!=MANIFEST)
+            ||(e.size as u64)>entry_max
+            ||e.compressed as u64>MAX_ENTRY||found.insert(e.name.to_owned(),e.size as u64).is_some(){
+            return Err(invalid("unsafe, duplicate, or oversized native backup entry"));
+        }
+        if found.len()>MAX_FILES+1{return Err(NativeBackupError::Limit);}
+    }
+    if !found.contains_key(MANIFEST){return Err(invalid("native backup manifest missing"));}
+    let bytes=zip.read(MANIFEST).ok_or_else(||invalid("native backup manifest unreadable"))?;
+    let manifest:Manifest=serde_json::from_slice(&bytes).map_err(|e|invalid(e.to_string()))?;
+    if serde_json::to_vec(&manifest).map_err(|e|invalid(e.to_string()))?!=bytes
+        ||manifest.format!=FORMAT_TAG||manifest.version!=BACKUP_VERSION
+        ||manifest.time_lapse_included||manifest.previous_versions_included
+        ||manifest.files.is_empty()||manifest.files.len()>MAX_FILES
+        ||manifest.files.iter().zip(manifest.files.iter().skip(1)).any(|(a,b)|a.name>=b.name){
+        return Err(invalid("noncanonical or unsupported native backup manifest"));
+    }
+    found.remove(MANIFEST);
+    if found.len()!=manifest.files.len()||!found.contains_key("artwork.json"){return Err(invalid("native backup manifest file set"));}
+    let mut total=0u64;
+    for e in &manifest.files{
+        if !safe_name(&e.name)||found.get(&e.name)!=Some(&e.size){return Err(invalid("native backup entry is not its declared file"));}
+        total=total.checked_add(e.size).ok_or(NativeBackupError::Limit)?;
+        if e.size>MAX_ENTRY||total>MAX_TOTAL{return Err(NativeBackupError::Limit);}
+    }
+    Ok((zip,manifest,bytes))
+}
+fn entry_bytes(zip:&ZipReader<'_>,e:&Entry)->Result<Vec<u8>>{
+    let bytes=zip.read(&e.name).ok_or_else(||invalid(format!("unreadable {}",e.name)))?;
+    if bytes.len()as u64!=e.size||digest(&bytes)!=e.sha256{return Err(invalid(format!("digest mismatch {}",e.name)));}
+    Ok(bytes)
+}
+fn create_verified_file(root:&Path,name:&str,data:&[u8])->Result<()>{
+    if !safe_name(name){return Err(invalid("unsafe restore name"));}
+    let path=root.join(name);
+    let parent=path.parent().ok_or_else(||invalid("missing restore parent"))?;
+    if parent!=root{
+        match fs::create_dir(parent){
+            Ok(())=>(),
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists&&
+                fs::symlink_metadata(parent).is_ok_and(|m|m.file_type().is_dir())=>(),
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(data)?;f.sync_all()?;Ok(())
+}
+
+/// Actual native offscreen restore of the staged saved project, including
+/// GPU history's existing structural guards, not a success inferred just
+/// from ZIP hashes or a lenient CanvasSession::open. No save or brush edit
+/// is made. Whole stage remains hidden behind the Gallery import journal.
+fn verify_native_restore(root:&Path,plan:&Plan)->Result<()>{
+    let session=CanvasSession::open(root.to_string_lossy().into_owned()).map_err(|e|invalid(e.to_string()))?;
+    if !session.prepare_offscreen(){return Err(invalid("native renderer could not verify this project"));}
+    // The current native recovery owner reports independent material or
+    // history refusal even if a visible-layer fallback is renderable.
+    // Never call a fallback backup verified merely because it looks intact.
+    let custody=session.material_custody_status();
+    if custody.unavailable_layers!=0||custody.current_material_refused||custody.history_refused
+        ||custody.kind==crate::material_status::MaterialOwnerKind::InvalidBinding{
+        return Err(invalid("native restore refused saved material or undo history"));
+    }
+    let mut st=session.shared.lock();
+    let st=&mut *st;
+    let(c,g)=(st.canvas.as_mut().ok_or_else(||invalid("native canvas unavailable"))?,
+        st.gpu.as_ref().ok_or_else(||invalid("native GPU unavailable"))?);
+    c.render(g,&mut st.doc,None);
+    let counts=plan.history.as_ref().map_or((0,0),|h|h.counts);
+    if c.steps_ahead()!=counts||plan.history.as_ref().is_some_and(|h|c.steps_made()!=h.steps_made)
+        ||c.stores().len()!=plan.stores.len(){return Err(invalid("native restore did not retain the named undo/redo or material owners"));}
+    for(&id,&hash)in &plan.hashes{
+        let rgba=c.read_layer(g,id).map_err(|e|invalid(e.to_string()))?;
+        if pixels_hash(&rgba)!=hash{return Err(invalid("native restored layer differs from saved pixels"));}
+    }
+    for (id,bytes)in &plan.stores{
+        let expected=crate::layer_store::decode(bytes,plan.size).ok_or_else(||invalid("saved material store"))?;
+        let actual=c.store(*id).ok_or_else(||invalid("missing actual restored material store"))?;
+        if actual.kind!=expected.kind||actual.material!=expected.material||actual.planes.len()!=expected.planes.len(){
+            return Err(invalid("native restored material metadata differs"));
+        }
+        for (p,want)in actual.planes.iter().zip(&expected.planes){
+            if c.read_layer(g,*p).map_err(|e|invalid(e.to_string()))?.as_slice()!=want.as_slice(){
+                return Err(invalid("native restored raw material differs"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Gallery alone creates this fresh directory, holds its import journal
+/// and removes it on failure. No direct restore over any existing artwork.
+pub(crate) fn restore_into_new_gallery_folder(
+    archive:&Path,root:&Path,journal:&str,cancelled:&dyn Fn()->bool,progress:&dyn Fn(f32),
+)->Result<NativeBackupReceipt>{
+    let initial=fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
+    if initial.len()!=1||!initial.iter().all(|e|e.file_name()==std::ffi::OsStr::new(journal)&&e.file_type().is_ok_and(|t|t.is_file())){
+        return Err(invalid("restore requires a fresh, held Gallery import directory"));
+    }
+    let(zip,manifest,bytes)=read_archive(archive)?;
+    let mut wrote=0usize;
+    // The document is written last; the import journal hides the entire
+    // new directory until actual native validation below has succeeded.
+    for e in manifest.files.iter().filter(|e|e.name!="artwork.json")
+        .chain(manifest.files.iter().filter(|e|e.name=="artwork.json")){
+        check_cancel(cancelled)?;
+        let data=entry_bytes(&zip,e)?;
+        create_verified_file(root,&e.name,&data)?;
+        wrote+=1;progress(wrote as f32/manifest.files.len()as f32*0.75);
+    }
+    drop(zip);
+    let actual=plan(root,cancelled)?;
+    verify_files(root,&actual,&manifest,cancelled)?;
+    check_cancel(cancelled)?;
+    verify_native_restore(root,&actual)?;
+    // Staging the native reader must not modify the retained artwork files.
+    verify_files(root,&actual,&manifest,cancelled)?;
+    let mut after=BTreeSet::new();
+    for e in fs::read_dir(root)?{
+        let e=e?;let name=e.file_name().into_string().map_err(|_|invalid("unexpected restore file"))?;
+        if name==journal&&e.file_type()?.is_file(){continue;}
+        if e.file_type()?.is_dir()&&matches!(name.as_str(),"layers"|"history"|"about"){
+            for part in fs::read_dir(e.path())?{
+                let part=part?;
+                if !part.file_type()?.is_file(){return Err(invalid("unexpected restore subdirectory"));}
+                let leaf=part.file_name().into_string().map_err(|_|invalid("unexpected restore file"))?;
+                after.insert(format!("{name}/{leaf}"));
+                if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
+            }
+        }else if e.file_type()?.is_file(){after.insert(name);}
+        else{return Err(invalid("unexpected restore owner"));}
+        if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
+    }
+    if after.iter().ne(actual.names.iter()){return Err(invalid("native restore changed its saved file set"));}
+    progress(1.0);Ok(receipt(&manifest,&bytes))
+}

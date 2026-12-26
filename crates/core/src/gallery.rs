@@ -1224,6 +1224,69 @@ impl ArtworkStore {
     }
 }
 
+/// Separate native saved-project backup admission, not a compatible image
+/// or layered-package import. A fresh Gallery import journal is acquired
+/// before extraction, and an unknown/stale requested stack is refused.
+impl ArtworkStore {
+    pub fn restore_native_backup(
+        &self,archive:&Path,folder:Option<String>,cancelled:&dyn Fn()->bool,progress:&dyn Fn(f32),
+    )->Result<(String,crate::NativeBackupReceipt),crate::NativeBackupError>{
+        use crate::NativeBackupError as Error;
+        let invalid=|s:&str|Error::Invalid(s.to_owned());
+        let dest={
+            let _keeping=keeping();
+            let root=fs::canonicalize(&self.root)?;
+            let parent=match folder{
+                Some(name)=>{
+                    let path=PathBuf::from(name);
+                    if !fs::symlink_metadata(&path)?.file_type().is_dir(){
+                        return Err(invalid("requested Gallery stack is not a directory"));
+                    }
+                    let path=fs::canonicalize(path)?;
+                    if path.parent()!=Some(root.as_path())||!fs::symlink_metadata(path.join(STACK_FILE))
+                        .is_ok_and(|m|m.file_type().is_file()){
+                        return Err(invalid("requested Gallery stack is no longer an actual local stack"));
+                    }
+                    path
+                }
+                None=>root,
+            };
+            let dest=parent.join(fresh_name());
+            fs::create_dir(&dest)?;
+            dest
+        };
+        let importing=Importing::begin(&dest);
+        if importing.held.is_none(){
+            drop(importing);
+            let _=fs::remove_dir_all(&dest);
+            return Err(invalid("could not hold a fresh Gallery import journal"));
+        }
+        match crate::project::native_backup::restore_into_new_gallery_folder(
+            archive,&dest,MAKING,cancelled,progress,
+        ){
+            Ok(receipt)=>{
+                importing.done();
+                if being_made(&dest){
+                    // Keep the verified hidden folder, rather than deleting
+                    // a successfully restored project if publication fails.
+                    return Err(invalid("restored project retained, but the Gallery could not publish it"));
+                }
+                if read_artwork(&dest).is_none(){
+                    return Err(invalid("restored project retained, but the Gallery could not read its header"));
+                }
+                Ok((dest.to_string_lossy().into_owned(),receipt))
+            }
+            Err(e)=>{
+                drop(importing);
+                // Only our freshly allocated private directory is removed.
+                // The archive, destination stack and old projects are not touched.
+                if let Err(clean)=fs::remove_dir_all(&dest){log::warn!("native backup cleanup: {clean}");}
+                Err(e)
+            }
+        }
+    }
+}
+
 #[uniffi::export]
 impl ArtworkStore {
     /// The artworks kept in `root` (made if it isn't there). What runs of the app that ended left

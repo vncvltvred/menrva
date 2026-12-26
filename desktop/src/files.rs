@@ -689,6 +689,7 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
     let artworks = [
         "procraft",
         "procreate",
+        "pcbak",
         "psd",
         "psb",
         "pdf",
@@ -1360,6 +1361,45 @@ fn confirm_compatible_material_copy()->bool{
         .set_description(tr("This compatible layered package keeps the visible layer pixels but not native oil relief, Wet Material, spectral pigment or curing records, or undo history. Your original Gallery files are not changed. Continue exporting this pixel-layer copy?"))
         .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
 }
+
+/// Native saved-project backup is distinct from a compatible image or
+/// layered package. It includes the exact saved private material and active
+/// undo files, plus saved embedded references and About pictures. The first
+/// version explicitly excludes time-lapse and previous-version copies.
+pub fn share_native_backup(a:&procraft_core::GalleryArtwork,card:&mut crate::export_card::ExportCard){
+    if card.busy(){return;}
+    use rfd::{MessageButtons,MessageDialogResult};
+    let accepted=message().set_title(tr("Native project backup"))
+        .set_level(MessageLevel::Info).set_buttons(MessageButtons::OkCancel)
+        .set_description(tr("A native backup keeps the saved 2D project, its active undo/redo history, private material data, and any embedded references or About pictures. Time-lapse and previous versions are not included. Unsupported or damaged projects are refused. The source remains unchanged and an existing destination is never overwritten."))
+        .show()==MessageDialogResult::Ok;
+    if !accepted{return;}
+    let Some(path)=dialog().set_title(tr("Share native project backup"))
+        .add_filter(tr("Native project backup"),&["pcbak"])
+        .set_file_name(format!("{}.pcbak",export_file_name(a.name.clone(),false))).save_file()else{return;};
+    let path=with_extension(path,"pcbak");
+    // Acquire the saved-owner guard before the export is handed off. Do not
+    // use the ordinary Gallery lock's fail-open behavior for exact backups.
+    let lease=match crate::held_artwork::hold_native_backup(&a.dir,&crate::held_artwork::locks()){
+        Ok(lease)=>lease,
+        Err(e)=>{tell(tr("Can't make native backup"),&e);return;}
+    };
+    let source=PathBuf::from(&a.dir);
+    let progress=Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let following=Arc::clone(&progress);
+    let exporting=card.start(move||f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
+    write_meanwhile(false,move||{
+        let _lease=lease;
+        let result=procraft_core::export_saved_native_backup(&source,&path,&||exporting.cancelled(),
+            &|v|progress.store(v.to_bits(),std::sync::atomic::Ordering::Relaxed));
+        exporting.ended(result.is_ok());
+        if let Err(e)=result{
+            if !exporting.cancelled(){tell_later(tr("Can't make native backup"),&e.to_string());}
+        }
+    });
+}
+
+pub(crate) fn is_native_backup_file(path:&Path)->bool{extension_of(path)=="pcbak"}
 
 /// Artworks from the gallery written as `format`: one where the user picks, several into a folder
 /// the user picks, each named by its name (a number after it when two share one). Each is opened

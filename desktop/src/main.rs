@@ -167,6 +167,11 @@ enum ImportStage {
     /// Read, waiting for the artwork open to be left (whether to leave it unsaved being asked).
     Read(Arc<CanvasSession>, Option<std::path::PathBuf>),
     TakingTimeLapse(std::thread::JoinHandle<()>, Arc<CanvasSession>, String),
+    /// Separate native archive restoration binds the original queued Gallery
+    /// destination. It creates a new saved project without altering the
+    /// artwork the person may have opened meanwhile.
+    NativeBackup(std::path::PathBuf),
+    RestoringNativeBackup(std::thread::JoinHandle<Result<String,String>>),
 }
 
 impl ImportStage {
@@ -175,6 +180,8 @@ impl ImportStage {
             ImportStage::Reading(t) => t.is_finished(),
             ImportStage::Read(..) => true,
             ImportStage::TakingTimeLapse(t, ..) => t.is_finished(),
+            ImportStage::NativeBackup(..)=>true,
+            ImportStage::RestoringNativeBackup(t)=>t.is_finished(),
         }
     }
 }
@@ -184,8 +191,11 @@ impl Importing {
     /// reading. The next artwork does not inherit the previous stack.
     fn next(mut artworks:std::collections::VecDeque<ImportJob>)->Option<Importing>{
         let ImportJob{paths,folder}=artworks.pop_front()?;
-        let reading=std::thread::spawn(move||files::open_artwork_files(paths));
-        Some(Importing{since:Instant::now(),stage:ImportStage::Reading(reading),folder,rest:artworks})
+        let stage=match paths.as_slice(){
+            [one] if files::is_native_backup_file(one)=>ImportStage::NativeBackup(one.clone()),
+            _=>ImportStage::Reading(std::thread::spawn(move||files::open_artwork_files(paths))),
+        };
+        Some(Importing{since:Instant::now(),stage,folder,rest:artworks})
     }
 
     /// Plan the entire selected batch before enqueuing any part. An MTL
@@ -1643,6 +1653,11 @@ impl App {
             }
             Some(gallery::Asked::DragOut(artwork)) => self.drag_out(&artwork),
             // opened (read as Open reads it), then shared
+            Some(gallery::Asked::NativeBackup(artwork))=>{
+                if !busy&&self.session.is_none(){
+                    files::share_native_backup(&artwork,&mut self.ui.export_card);
+                }
+            }
             Some(gallery::Asked::ShareAnimated(artwork, format)) => {
                 if !busy {
                     self.read_artwork(artwork.dir, Some(format));
@@ -1923,12 +1938,38 @@ impl App {
         }
         let Some(importing) = self.importing.take_if(|i| i.stage.is_finished()) else { return };
         let Importing { since, stage, folder, rest } = importing;
+        let stage=match stage{
+            ImportStage::NativeBackup(path)=>{
+                let store=Arc::clone(&self.gallery.store);
+                let destination=folder.clone();
+                let restoring=std::thread::spawn(move||{
+                    store.restore_native_backup(&path,destination,&||false,&|_|{})
+                        .map(|(dir,_)|dir).map_err(|e|e.to_string())
+                });
+                self.importing=Some(Importing{since,stage:ImportStage::RestoringNativeBackup(restoring),folder,rest});
+                return;
+            }
+            ImportStage::RestoringNativeBackup(restoring)=>{
+                match restoring.join(){
+                    Ok(Ok(_))=>{
+                        self.gallery.refresh();
+                        files::say(tr("Native project backup restored as a new Gallery artwork. Its original and any open artwork are unchanged."));
+                    }
+                    Ok(Err(e))=>files::tell(tr("Can't restore native backup"),&e),
+                    Err(_)=>files::tell(tr("Can't restore native backup"),tr("The restore worker stopped.")),
+                }
+                self.importing=Importing::next(rest);
+                return;
+            }
+            stage=>stage,
+        };
         // read (now, or before the artwork open was asked whether to be left unsaved), or with its
         // time-lapse taken in
         let read = match stage {
             ImportStage::Reading(reading) => Ok(reading.join().ok().flatten()),
             ImportStage::Read(session, package) => Ok(Some((session, package))),
             ImportStage::TakingTimeLapse(taking, session, dir) => Err((taking, session, dir)),
+            ImportStage::NativeBackup(..)|ImportStage::RestoringNativeBackup(..)=>return,
         };
         let (session, dir) = match read {
             Ok(read) => {
@@ -2462,6 +2503,20 @@ mod tests {
         let roles=classify(&ambiguous);
         assert_eq!(Importing::plan(&ambiguous,&roles,None,None).unwrap_err(),ImportQuestion::UnassignedLibraries);
         drop(model_session);drop(image);std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn native_backup_remains_an_independent_destination_bound_queue_job(){
+        use super::{files,ImportJob,ImportStage,Importing};
+        let path=std::path::PathBuf::from("actual.PCBAK");
+        assert!(files::is_native_backup_file(&path));
+        let pending=std::collections::VecDeque::from([
+            ImportJob{paths:vec![path.clone()],folder:Some("first-stack".to_owned())},
+            ImportJob{paths:vec!["picture.png".into()],folder:Some("other-stack".to_owned())}]);
+        let Importing{stage,folder,rest,..}=Importing::next(pending).unwrap();
+        assert!(matches!(stage,ImportStage::NativeBackup(p) if p==path));
+        assert_eq!(folder.as_deref(),Some("first-stack"));
+        assert_eq!(rest.front().and_then(|j|j.folder.as_deref()),Some("other-stack"));
     }
 
     /// The title marks an artwork with changes no save has yet, and is looked at again a second

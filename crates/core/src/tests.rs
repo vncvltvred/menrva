@@ -14708,6 +14708,151 @@ fn a_brush_paints_with_a_shape_of_the_users_own_and_keeps_it() {
 }
 
 #[test]
+fn procedural_tip_native_owner_refusal_cancel_and_library_roundtrip() {
+    use crate::procedural_tip::{TipFamily,TipRecipe};
+    use crate::SourceKind::Shape;
+    use std::sync::Arc;
+    let s=CanvasSession::new(128,128);
+    assert!(s.studio_native_tip_owner().is_none());
+    s.studio_begin();
+    let initial=s.studio_source_picture(Shape);
+    let owner=s.studio_native_tip_owner().expect("native ordinary brush");
+    let mask=TipRecipe::new(TipFamily::SplitChisel,55,75).unwrap().raster();
+    let foreign=CanvasSession::new(128,128);
+    foreign.studio_begin();
+    assert!(!foreign.apply_studio_native_tip(&owner,mask.clone()));
+    foreign.studio_end(false);
+    assert!(!s.apply_studio_native_tip(&owner,vec![255;10]));
+    assert_eq!(s.studio_source_picture(Shape),initial);
+    // The unchanged original brush is preserved until an actual accept, and a changed
+    // exact baseline makes the prospective source receipt stale.
+    s.set_studio_setting("spacing".to_owned(),0.73);
+    assert!(!s.apply_studio_native_tip(&owner,mask.clone()));
+    assert_eq!(s.studio_source_picture(Shape),initial);
+    s.studio_end(false);
+    assert!(!s.apply_studio_native_tip(&owner,mask.clone()));
+    s.studio_begin();
+    let fresh=s.studio_native_tip_owner().unwrap();
+    assert!(s.apply_studio_native_tip(&fresh,mask.clone()));
+    assert_eq!(s.studio_source_picture(Shape),mask);
+    assert!(!s.apply_studio_native_tip(&fresh,mask.clone()));
+    s.studio_end(false);
+    s.studio_begin();
+    assert_eq!(s.studio_source_picture(Shape),initial);
+    let fresh=s.studio_native_tip_owner().unwrap();
+    assert!(s.apply_studio_native_tip(&fresh,mask.clone()));
+    s.studio_end(true);
+    let saved=s.saved_brush_library();
+    let t=CanvasSession::new(128,128);
+    assert!(t.load_brush_library(saved));
+    t.studio_begin();
+    assert_eq!(t.studio_source_picture(Shape),mask);
+    t.studio_end(false);
+
+    // Ordinary editor ownership cannot be used to claim that an outside engine obeys
+    // our native shape. Real outside-brush metadata disqualifies the exact studio owner,
+    // even with the plugin unavailable. The existing fallback route is not rewritten.
+    let refused=CanvasSession::new(64,64);
+    {
+        let mut st=refused.shared.lock();
+        let at=st.brush_ref(st.tool);
+        st.library[at.0].brushes[at.1].engine=Some(procraft_engine::brush::OutsideBrush {
+            engine:"test.unavailable".into(),data:Arc::from([1u8,2,3].as_slice()),
+        });
+    }
+    refused.studio_begin();
+    assert!(refused.studio_native_tip_owner().is_none());
+    refused.studio_end(false);
+    let dual=CanvasSession::new(64,64);
+    {
+        let mut st=dual.shared.lock();
+        let at=st.brush_ref(st.tool);
+        let brush=&mut st.library[at.0].brushes[at.1];
+        let second=brush.clone();
+        brush.secondary=Some(Box::new(second));
+    }
+    dual.studio_begin();
+    assert!(dual.studio_native_tip_owner().is_none());
+    dual.studio_end(false);
+}
+
+#[test]
+fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
+    use crate::procedural_tip::{TipFamily,TipRecipe};
+    use crate::SourceKind::Shape;
+    let Some(s)=session(256,256) else { return eprintln!("procedural native witness SKIPPED: no headless GPU"); };
+    let (set,index)=library_brush(&s,|b|b.name=="Round Brush" && b.engine.is_none() && b.secondary.is_none())
+        .expect("ordinary native Round Brush");
+    assert!(s.select_brush(set,index));
+    s.set_color(0.0,0.0,0.0);
+    s.set_brush_opacity(1.0);
+    s.set_brush_size(0.45);
+    let mut previews=Vec::new();
+    let mut marks=Vec::new();
+    for (i,family) in TipFamily::ALL.into_iter().enumerate() {
+        s.studio_begin();
+        let owner=s.studio_native_tip_owner().unwrap();
+        let mask=TipRecipe::new(family,60,70).unwrap().raster();
+        assert!(s.apply_studio_native_tip(&owner,mask.clone()));
+        assert_eq!(s.studio_source_picture(Shape),mask);
+        // Genuine native studio renderer, not the workshop's grayscale tip image.
+        let preview=s.studio_preview(530,162).expect("native Studio sample").rgba;
+        assert!(preview.chunks_exact(4).filter(|p| p[3]>0).count()>50);
+        previews.push(preview);
+        s.studio_end(true);
+        let layer=s.add_layer();
+        s.stroke_begin(PointerKind::Finger,vec![sample(128.0,128.0,100.0*i as f64)]);
+        s.stroke_end(vec![]);
+        let rgba=s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let alpha:Vec<_>=rgba.chunks_exact(4).map(|p|p[3]).collect();
+        let covered=alpha.iter().filter(|&&a|a>32).count();
+        assert!(covered>20,"actual admitted selected mark: {family:?}, {covered}");
+        assert_eq!(alpha[0],0);
+        println!("actual procedural tip {family:?}: {covered} canvas alpha>32; {} native Studio preview alpha>0", previews.last().unwrap().chunks_exact(4).filter(|p|p[3]>0).count());
+        marks.push(alpha);
+    }
+    for i in 0..marks.len() {
+        for j in i+1..marks.len() {
+            assert_ne!(marks[i],marks[j],"genuinely different native canvas marks");
+            assert_ne!(previews[i],previews[j],"genuinely different actual Studio previews");
+        }
+    }
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+}
+
+#[test]
+fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation(){
+    use crate::stroke_lab::{Scenario,Error};
+    let Some(s)=session(128,128) else{return eprintln!("stroke lab actual GPU witness skipped");};
+    let (set,index)=library_brush(&s,|b| b.name=="Round Brush"&&b.engine.is_none()&&b.secondary.is_none()).unwrap();
+    assert!(s.select_brush(set,index));
+    assert!(matches!(s.studio_stroke_lab(Scenario::Uniform,32),Err(Error::NoStudio)));
+    s.studio_begin();
+    let library=s.saved_brush_library();
+    let before=s.studio_stroke_lab(Scenario::Uniform,32).expect("actual paired native preview");
+    assert!(before.same_final_stamps);
+    assert_eq!(before.original.dabs,before.current.dabs);
+    assert!(before.original.image.rgba.chunks_exact(4).filter(|p|p[3]>0).count()>50);
+    assert!(before.current.image.rgba.chunks_exact(4).filter(|p|p[3]>0).count()>50);
+    assert_eq!(s.saved_brush_library(),library);
+    let doc_before=s.shared.lock().doc.clone();
+    s.set_studio_setting("spacing".into(),0.9);
+    let edited=s.saved_brush_library();
+    let after=s.studio_stroke_lab(Scenario::Uniform,32).expect("actual edited native preview");
+    assert_eq!(after.original.dabs,before.original.dabs);
+    assert!(!after.same_final_stamps);
+    assert_ne!(after.original.summary.dabs,after.current.summary.dabs);
+    assert_ne!(after.original.image.rgba,after.current.image.rgba);
+    assert_eq!(s.saved_brush_library(),edited);
+    assert_eq!(s.shared.lock().doc,doc_before);
+    assert!(!s.info().can_undo);
+    println!("actual stroke lab {} vs {} final dabs, native render {}×{}",
+        after.original.summary.dabs,after.current.summary.dabs,after.current.image.width,after.current.image.height);
+    s.studio_end(false);
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+}
+
+#[test]
 fn a_picture_becomes_a_source_fitted_on_black() {
     let n = crate::studio::source_size() as usize;
     // twice as wide as tall: white on the left, see-through white on the right

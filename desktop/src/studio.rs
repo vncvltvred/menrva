@@ -5,6 +5,9 @@
 
 use procraft_core::tr;
 
+#[path="stroke_lab.rs"]
+mod stroke_lab;
+
 use crate::scroll::ScrollArea;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -121,6 +124,7 @@ enum Control {
     /// A card that a tap on its title opens to show its controls.
     Disclosure(&'static str, &'static [Control]),
     PreviewCard,
+    StrokeLab,
     About,
 }
 
@@ -610,7 +614,7 @@ const PAGES: &[Page] = &[
         icon: &icons::STUDIO_PREVIEW,
         icon_size: 45.0,
         sections: &[
-            Section { title: Some(procraft_core::message!("Preview render")), controls: &[Control::PreviewCard] },
+            Section { title: Some(procraft_core::message!("Preview render")), controls: &[Control::PreviewCard,Control::StrokeLab] },
             Section {
                 title: Some(procraft_core::message!("Preview properties")),
                 controls: &[
@@ -823,6 +827,7 @@ pub struct Studio {
     preview: Option<TextureHandle>,
     preview_due: Option<Instant>,
     preview_drawing: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
+    stroke_lab:stroke_lab::Panel,
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
     open_cards: HashSet<&'static str>,
@@ -866,6 +871,7 @@ impl Studio {
     /// away).
     pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, new: Option<u64>) {
         self.name = session.studio_begin();
+        self.stroke_lab.close();
         self.renaming = None;
         self.dual = session.studio_is_dual();
         self.second = false;
@@ -1131,6 +1137,7 @@ impl Studio {
         }
         self.new_brush = None;
         self.open = false;
+        self.stroke_lab.close();
         self.pad = None;
         self.pad_texture = None;
         self.pad_menu = false;
@@ -1149,6 +1156,7 @@ impl Studio {
         if !self.open {
             return None;
         }
+        if self.stroke_lab.is_open(){self.stroke_lab.show(ctx,session);return None;}
         self.plugin_rows = plugin_rows(&prefs.plugins);
         if let Some(drawing) = &self.preview_drawing {
             match drawing.try_recv() {
@@ -1701,6 +1709,13 @@ impl Studio {
                     });
                 }
             }
+            Control::StrokeLab=>{
+                let(row,hit)=ui.allocate_exact_size(vec2(width,46.0),Sense::click());
+                ui.painter().rect_filled(row,12,argb(BUTTON));
+                text_in(ui.painter(),row.center(),Align2::CENTER_CENTER,tr("Stroke Conformance Lab"),
+                    16.0,Weight::Regular,argb(BUTTON_INK),row.width()-12.0);
+                if hit.clicked(){self.stroke_lab.open();}
+            }
             Control::PreviewCard => {
                 let (card, _) = ui.allocate_exact_size(vec2(width, width * 91.5 / 278.5), Sense::hover());
                 ui.painter().rect_filled(card, 12, argb(PREVIEW_FILL));
@@ -2197,6 +2212,7 @@ fn control_height(c: &Control, width: f32) -> f32 {
         Control::Roundness => width * 231.5 / 283.0,
         Control::Disclosure(..) => 60.0,
         Control::PreviewCard => width * 91.5 / 278.5,
+        Control::StrokeLab => 46.0,
         Control::About => 300.0,
     }
 }
@@ -2999,6 +3015,53 @@ mod tests {
             }
         }
         shapes.iter().find_map(|c| find(&c.shape, words))
+    }
+
+    #[test]
+    fn stroke_lab_native_preview_page_route_opens_without_brush_edits(){
+        let mut open=Open{ctx:egui::Context::default(),look:Look::default(),prefs:crate::prefs::Prefs::default(),
+            studio:Studio::default(),session:CanvasSession::new(64,64),time:0.0};
+        open.studio.begin(&open.ctx.clone(),&open.session,None);
+        open.studio.tab=PAGES.iter().position(|p|p.name=="Preview").unwrap();
+        let before=open.session.saved_brush_library();
+        open.frame(Vec::new());
+        let shapes=open.frame(Vec::new());
+        let button=drawn(&shapes,"Stroke Conformance Lab").expect("actual Preview page control");
+        open.click(button+vec2(12.0,8.0));
+        assert!(open.studio.stroke_lab.is_open());
+        // egui Area's first pass is deliberately invisible while sizing.
+        // Observe the presented frame, then use only painted and unclipped text
+        // centres for real native pointer clicks.
+        fn visible(shapes:&[egui::epaint::ClippedShape],words:&str)->Option<Pos2> {
+            fn find(shape:&egui::Shape,words:&str,clip:Rect)->Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text()==words=>
+                        Some(t.pos+t.galley.size()/2.0).filter(|&p|clip.contains(p)),
+                    egui::Shape::Vec(all)=>all.iter().find_map(|s|find(s,words,clip)),
+                    _=>None,
+                }
+            }
+            shapes.iter().find_map(|s|find(&s.shape,words,s.clip_rect))
+        }
+        open.frame(Vec::new());
+        let modal=open.frame(Vec::new());
+        assert!(visible(&modal,"Run comparison").is_some());
+        assert_eq!(open.session.saved_brush_library(),before);
+        // The actual ComboBox menu must be above the modal shield, not merely
+        // built behind it. Change to an independent recipe via its drawn option.
+        open.click(visible(&modal,"Pressure ramp").expect("visible current trace selector"));
+        open.frame(Vec::new());
+        let recipes=open.frame(Vec::new());
+        open.click(visible(&recipes,"Single tap").expect("visible native recipe popup"));
+        open.frame(Vec::new());
+        let changed=open.frame(Vec::new());
+        assert!(visible(&changed,"One contact sample and immediate lift.").is_some());
+        assert!(visible(&changed,"Run comparison").is_some());
+        let close=visible(&changed,"Close lab").expect("visible close button");
+        open.click(close);
+        assert!(!open.studio.stroke_lab.is_open());
+        assert_eq!(open.session.saved_brush_library(),before);
+        open.studio.close(&open.session,false);
     }
 
     #[test]

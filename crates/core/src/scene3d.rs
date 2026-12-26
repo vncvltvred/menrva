@@ -148,6 +148,13 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Bounded read-only UV diagnostic of the actual selected texture set.
+    /// This is a Rust desktop report, not a new file format or channel owner.
+    pub fn model_uv_diagnostic(&self)->Option<Result<procraft_engine::mesh::uv_diagnostic::Report,procraft_engine::mesh::uv_diagnostic::Error>>{
+        let st=self.shared.lock();
+        let scene=st.scene.as_ref()?;
+        Some(procraft_engine::mesh::uv_diagnostic::report(&scene.mesh,scene.current,scene.texture_size))
+    }
     /// Moves the picture being placed as `change` says.
     fn change_picture(&self, change: impl FnOnce(&mut PicturePlace)) {
         let mut guard = self.shared.lock();

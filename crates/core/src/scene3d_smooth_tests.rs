@@ -356,6 +356,31 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence(){
 }
 
 #[test]
+fn native_model_uv_report_is_actual_selected_set_not_color_or_view(){
+    use procraft_engine::mesh::uv_diagnostic::Coverage;
+    // Two imported actual texture sets: first fills a square, second repeats.
+    let obj="v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 2 0\nusemtl first\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\nusemtl second\nf 5/1 6/5 7/4\n";
+    let s=CanvasSession::open_model(obj.as_bytes().to_vec(),"uv.obj".into(),Vec::new(),"UV".into(),128).unwrap();
+    assert_eq!(s.model_info().unwrap().texture_sets.len(),2);
+    let before=(s.edits(),s.current_brush(),s.layers(),s.model_channel(),s.model_flat());
+    let a=s.model_uv_diagnostic().unwrap().unwrap();
+    assert_eq!((a.set,a.texture_side,a.triangles),(0,128,2));
+    assert!(matches!(a.coverage,Coverage::Sampled{unused:0,unique:65536,shared:0,..}));
+    assert_eq!((s.edits(),s.current_brush(),s.layers(),s.model_channel(),s.model_flat()),before);
+    s.set_model_flat(true);
+    s.set_model_channel(1);
+    assert_eq!(s.model_uv_diagnostic().unwrap().unwrap(),a,"geometry report independent of scalar vs color channel or camera");
+    s.choose_texture_set(1);
+    let b=s.model_uv_diagnostic().unwrap().unwrap();
+    assert_eq!((b.set,b.texture_side,b.triangles),(1,128,1));
+    assert_eq!(b.outside_unit,1);
+    assert_eq!(b.coverage,Coverage::OutsideUnitDomain);
+    s.choose_texture_set(0);
+    assert_eq!(s.model_uv_diagnostic().unwrap().unwrap(),a);
+    eprintln!("NATIVE MODEL UV REPORT EXECUTED: actual selected OBJ set, unique/repeat semantics, no source mutation");
+}
+
+#[test]
 fn a_stroke_carried_where_it_changed_lands_as_one_carried_whole() {
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     for (name, model) in [("two parts", TWO_PARTS), ("cube", CUBE)] {

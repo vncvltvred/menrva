@@ -4,6 +4,7 @@
 //! and the parts each material covers (a texture set each).
 
 use std::collections::HashMap;
+pub mod uv_diagnostic;
 
 /// The most triangles a model may have.
 pub const MAX_TRIANGLES: usize = 2_000_000;

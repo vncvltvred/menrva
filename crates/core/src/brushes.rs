@@ -1118,6 +1118,45 @@ impl CanvasSession {
         keep: bool,
         at: Option<(u32, u32)>,
     ) -> Option<ThumbnailImage> {
+        self.sample_stroke_with(brush,width,height,keep,at,None)
+    }
+
+    /// Compare the studio's opened and current ordinary native brush on one
+    /// deterministic synthetic input. The actual brushes and artwork remain untouched.
+    /// A global try-lock bounds reports even if an interface is dismissed.
+    pub fn studio_stroke_lab(&self,scenario:crate::stroke_lab::Scenario,diameter:u8)
+        ->Result<crate::stroke_lab::Report,crate::stroke_lab::Error>
+    {
+        use crate::stroke_lab::{self,Error,Report};
+        static LAB:std::sync::Mutex<()>=std::sync::Mutex::new(());
+        let _job=LAB.try_lock().map_err(|_|Error::Busy)?;
+        let (name,original,current)={
+            let st=self.shared.lock();
+            let (at,original)=st.studio.as_ref().ok_or(Error::NoStudio)?;
+            let current=st.library.get(at.0).and_then(|set|set.brushes.get(at.1)).ok_or(Error::NoStudio)?;
+            if st.brush_id(*at)==0||st.studio_second||!stroke_lab::admitted(original)
+                ||!stroke_lab::admitted(current)||st.live_oil.is_some()||st.wet_settings.is_some(){
+                return Err(Error::Unsupported);
+            }
+            if st.gpu.is_none(){return Err(Error::PreviewUnavailable);}
+            (st.brush_display_name(*at).unwrap_or_else(||current.name.clone()),original.clone(),current.clone())
+        };
+        let a=stroke_lab::trace(original.clone(),scenario,diameter,stroke_lab::SEED)?;
+        let b=stroke_lab::trace(current.clone(),scenario,diameter,stroke_lab::SEED)?;
+        let same_final_stamps=a.stamps==b.stamps;
+        let(w,h)=stroke_lab::PREVIEW_SIZE;
+        let first=self.sample_stroke_with(original,w,h,false,None,Some(&a.stamps)).ok_or(Error::PreviewUnavailable)?;
+        let second=self.sample_stroke_with(current,w,h,false,None,Some(&b.stamps)).ok_or(Error::PreviewUnavailable)?;
+        Ok(Report{name,scenario,diameter,seed:stroke_lab::SEED,same_final_stamps,
+            original:a.complete(first),current:b.complete(second)})
+    }
+
+    fn sample_stroke_with(
+        &self,
+        brush: procraft_engine::brush::Brush,
+        width:u32,height:u32,keep:bool,at:Option<(u32,u32)>,
+        scripted:Option<&[Stamp]>,
+    )->Option<ThumbnailImage>{
         use crate::drawn_previews::{
             disk_key, forget_on_disk, keep_on_disk_soon, kept_on_disk, look_key, packed, unpacked,
         };
@@ -1125,7 +1164,7 @@ impl CanvasSession {
 
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
-        if let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels) {
+        if scripted.is_none() && let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels) {
             let rgba = if (tw, th) == (w, h) { rgba } else { preview::fit_image(&rgba, (tw, th), w, h) };
             return Some(ThumbnailImage { width: w, height: h, rgba });
         }
@@ -1134,7 +1173,7 @@ impl CanvasSession {
         let (hooks, brushes, gpu) = {
             let st = self.shared.lock();
             let hooks =
-                st.hooks.clone().filter(|h| brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
+                st.hooks.clone().filter(|h| scripted.is_none() && brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
             (hooks, st.brushes_dir.clone(), st.gpu.clone())
         };
         let look = look_key(&brush);
@@ -1146,6 +1185,7 @@ impl CanvasSession {
             hash.finish()
         });
         let kept_stroke = || {
+            if scripted.is_some(){return None;}
             let png = self.shared.lock().drawn_previews.find(key)?;
             let rgba = unpacked(cw, ch, &png)?;
             Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) })
@@ -1155,7 +1195,7 @@ impl CanvasSession {
         }
         // drawn in an earlier run (or by another session) on this GPU: kept on disk, and from now
         // on in memory too (one that can't be unpacked is drawn again)
-        let on_disk = brushes.filter(|_| hooks.is_none()).zip(gpu.as_ref()).map(|(dir, gpu)| (dir, disk_key(key, gpu)));
+        let on_disk = brushes.filter(|_| scripted.is_none() && hooks.is_none()).zip(gpu.as_ref()).map(|(dir, gpu)| (dir, disk_key(key, gpu)));
         if let Some((dir, disk)) = &on_disk
             && let Some(png) = kept_on_disk(dir, *disk)
         {
@@ -1181,7 +1221,7 @@ impl CanvasSession {
         if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
-        self.shared.lock().drawn_previews.missed += 1;
+        if scripted.is_none(){self.shared.lock().drawn_previews.missed += 1;}
         if let Some(at) = at {
             self.warm_after(at, on_disk.as_ref().map(|(dir, _)| dir.as_path()));
         }
@@ -1220,7 +1260,11 @@ impl CanvasSession {
                     (canvas, doc)
                 }
             };
-            let rgba = self.draw_preview(&brush, hooks.as_ref(), &gpu, &mut canvas, &mut doc);
+            let rgba=if scripted.is_some(){
+                self.draw_preview_with(&brush,None,&gpu,&mut canvas,&mut doc,scripted)
+            }else{
+                self.draw_preview(&brush,hooks.as_ref(),&gpu,&mut canvas,&mut doc)
+            };
             let whole = !canvas.take_work_left_out();
             Some((rgba, whole, canvas, doc))
         });
@@ -1261,7 +1305,7 @@ impl CanvasSession {
         // and on disk for the next run; kept before the next is drawn, so an ask for it that waited
         // its turn finds it rather than drawing it again (the GPU can lay the same work a level
         // apart here and there when other programs work it hard: one brush, two strokes)
-        if keep {
+        if keep && scripted.is_none() {
             let (png, shown) = packed(cw, ch, rgba);
             rgba = shown;
             if let Some(png) = png {
@@ -1343,6 +1387,16 @@ impl CanvasSession {
         canvas: &mut Canvas,
         doc: &mut Document,
     ) -> Option<Vec<u8>> {
+        self.draw_preview_with(brush,hooks,gpu,canvas,doc,None)
+    }
+
+    fn draw_preview_with(
+        &self,brush:&procraft_engine::brush::Brush,
+        hooks:Option<&std::sync::Arc<crate::hooks::Hooks>>,
+        gpu:&procraft_gpu::Gpu,canvas:&mut Canvas,doc:&mut Document,
+        scripted:Option<&[Stamp]>,
+    )->Option<Vec<u8>>{
+        if scripted.is_some() && !crate::stroke_lab::admitted(brush){return None;}
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
         let layer = doc.current();
         canvas.wipe_layer(layer);
@@ -1363,7 +1417,7 @@ impl CanvasSession {
         canvas.use_sources(gpu, &mut style, brush);
         self.use_full_sources(gpu, canvas, &mut style, brush);
         // a dual brush's second, drawn along the same sample stroke at its size beside the first's
-        let stamp_only = brush.setting("preview_stamp") >= 0.5;
+        let stamp_only = scripted.is_none() && brush.setting("preview_stamp") >= 0.5;
         let second = brush.secondary.as_deref().filter(|_| !stamp_only && style.takes_second()).and_then(|second| {
             let second = second.clone().as_second();
             let mut second_style =
@@ -1388,7 +1442,11 @@ impl CanvasSession {
             }
             None => canvas.begin_stroke(layer, style),
         }
-        if stamp_only {
+        if let Some(stamps)=scripted{
+            // The finalized native trace is exactly the stamp list given to the
+            // existing GPU preview renderer, not mock geometry or a stock thumbnail.
+            canvas.add_stamps(stamps);
+        } else if stamp_only {
             // the brush's stamp on its own in the middle, its preview size of the way from its
             // least size to its most (a big one reaching past the preview, as there)
             let (most, share) = (brush.biggest(), brush.setting("preview_size").clamp(0.0, 1.0));

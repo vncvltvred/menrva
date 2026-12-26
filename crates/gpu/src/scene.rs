@@ -373,6 +373,22 @@ struct Levels {
     each: Vec<wgpu::TextureView>,
     all: wgpu::TextureView,
     of: Option<wgpu::TextureView>,
+    // Only native tests need direct subresource readback of the real chain.
+    #[cfg(test)]
+    texture: wgpu::Texture,
+}
+
+/// Exact destination texels whose area support intersects a source dirty rectangle.
+/// Clip in source coordinates first: an invalid/off-edge rect cannot acquire pixels.
+fn mip_dirty(rect:IRect,src:u32,dst:u32)->IRect {
+    if src==0||dst==0{return IRect::EMPTY;}
+    let r=rect.intersect(IRect::from_size(src,src));
+    if r.is_empty(){return IRect::EMPTY;}
+    let s=i64::from(src);let d=i64::from(dst);
+    let lo=|x:i32|(i64::from(x)*d/s) as i32;
+    let hi=|x:i32|((i64::from(x)*d+s-1)/s) as i32;
+    IRect::new(lo(r.x0),lo(r.y0),hi(r.x1),hi(r.y1))
+        .intersect(IRect::from_size(dst,dst))
 }
 
 /// What the model is drawn with beside its target, for a size of it: the depth, and the samples
@@ -1218,7 +1234,8 @@ impl MeshView {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                    | if cfg!(test){wgpu::TextureUsages::COPY_SRC}else{wgpu::TextureUsages::empty()},
                 view_formats: &[],
             });
             let each = (0..count)
@@ -1230,30 +1247,28 @@ impl MeshView {
                     })
                 })
                 .collect();
-            Levels { each, all: texture.create_view(&wgpu::TextureViewDescriptor::default()), of: None }
+            Levels { each, all: texture.create_view(&wgpu::TextureViewDescriptor::default()), of: None,
+                #[cfg(test)]
+                texture,
+            }
         });
         let shown = levels.of.as_ref() == Some(albedo);
         let mut rects = match changed.filter(|_| shown && !self.carries_whole) {
             Some(changed) => changed.to_vec(),
             None => vec![IRect::from_size(side, side)],
         };
-        // the albedo into the first level, then each level a quarter of the one before
+        // Copy level zero, then area-filter the previous level. A dirty source
+        // texel can overlap two target texels when either extent is odd.
         let mut source = albedo;
+        let mut previous_size=side;
         for (level, target) in levels.each.iter().enumerate() {
             let size = side.checked_shr(level as u32).unwrap_or(0).max(1);
             let full = IRect::from_size(size, size);
             for r in &mut rects {
-                if level > 0 {
-                    // every texel that has one of the changed under it
-                    *r = IRect::new(
-                        r.x0.div_euclid(2),
-                        r.y0.div_euclid(2),
-                        r.x1.saturating_add(1).div_euclid(2),
-                        r.y1.saturating_add(1).div_euclid(2),
-                    );
-                }
+                if level > 0 {*r=mip_dirty(*r,previous_size,size);}
                 *r = r.intersect(full);
             }
+            previous_size=size;
             rects.retain(|r| !r.is_empty());
             if rects.is_empty() {
                 break;
@@ -3236,8 +3251,8 @@ fn tile_rects(words: &[u32], across: u32, tile: u32, side: u32) -> Vec<IRect> {
     out
 }
 
-/// What makes an albedo's smaller levels: a copy into the first, then each level the average of
-/// the four texels under each of its own.
+/// What makes an albedo's smaller levels: a copy into the first, then an
+/// area average of the actual previous-level support (including odd edges).
 struct Mipper {
     copy: wgpu::RenderPipeline,
     halve: wgpu::RenderPipeline,
@@ -3923,6 +3938,139 @@ fn mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_dirty_exact_fractional_support_matches_independent_interval_oracle(){
+        // Exhaustive small rectangles along one axis; floating reference uses
+        // continuous target footprint endpoints and positive-measure intersection.
+        for src in 1..=97u32{
+            let dst=(src/2).max(1);
+            for a in 0..src{
+                let b=src.min(a+3);
+                let hits:Vec<_>=(0..dst).filter(|&j|{
+                    let l=f64::from(j)*f64::from(src)/f64::from(dst);
+                    let r=f64::from(j+1)*f64::from(src)/f64::from(dst);
+                    l<f64::from(b)&&r>f64::from(a)
+                }).collect();
+                let actual=mip_dirty(IRect::new(a as i32,a as i32,b as i32,b as i32),src,dst);
+                assert_eq!(actual,IRect::new(*hits.first().unwrap() as i32,*hits.first().unwrap() as i32,
+                    (*hits.last().unwrap()+1) as i32,(*hits.last().unwrap()+1) as i32));
+            }
+        }
+        assert_eq!(mip_dirty(IRect::new(64,64,65,65),65,32),IRect::new(31,31,32,32));
+        assert_eq!(mip_dirty(IRect::new(2,2,3,3),3,1),IRect::new(0,0,1,1));
+        assert_eq!(mip_dirty(IRect::new(65,65,66,66),65,32),IRect::EMPTY);
+        assert_eq!(mip_dirty(IRect::new(-5,-5,0,0),65,32),IRect::EMPTY);
+    }
+
+    #[test]
+    fn actual_model_odd_mip_edges_and_dirty_chain_match_area_oracle(){
+        let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL ODD MIP NATIVE")};
+        let mesh=procraft_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",None).unwrap();
+        // A direct f64 geometric oracle, using the observed previous actual
+        // level to isolate this level's filtering and avoid compounded RGBA8
+        // rounding differences. GPU normalized conversion allows <=1 code.
+        fn oracle(previous:&[u8],src:usize)->Vec<u8>{
+            let dst=(src/2).max(1);
+            let mut out=vec![0u8;dst*dst*4];
+            let span=src as f64/dst as f64;
+            for y in 0..dst{for x in 0..dst{
+                let (l,r)=(x as f64*span,(x+1) as f64*span);
+                let (t,b)=(y as f64*span,(y+1) as f64*span);
+                let mut sum=[0f64;4];
+                for sy in t.floor() as usize..(b.ceil() as usize).min(src){
+                    for sx in l.floor() as usize..(r.ceil() as usize).min(src){
+                        let area=(r.min((sx+1) as f64)-l.max(sx as f64)).max(0.)*
+                            (b.min((sy+1) as f64)-t.max(sy as f64)).max(0.);
+                        for k in 0..4{sum[k]+=f64::from(previous[(sy*src+sx)*4+k])*area;}
+                    }
+                }
+                for k in 0..4{out[(y*dst+x)*4+k]=(sum[k]/(span*span)).round().clamp(0.,255.) as u8;}
+            }}
+            out
+        }
+        // Read the actual allocated production chain, without another shader.
+        fn read_levels(gpu:&Gpu,view:&MeshView,side:u32)->Vec<Vec<u8>>{
+            let levels=view.parts.first().unwrap().mips.as_ref().unwrap();
+            levels.each.iter().enumerate().map(|(level,_)|{
+                let n=(side>>level).max(1);
+                let size=wgpu::Extent3d{width:n,height:n,depth_or_array_layers:1};
+                let out=gpu.texture(&wgpu::TextureDescriptor{
+                    label:Some("real mip readback"),size,mip_level_count:1,sample_count:1,
+                    dimension:wgpu::TextureDimension::D2,format:ALBEDO,
+                    usage:wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[],
+                });
+                let mut e=gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("real mip copy")});
+                gpu.copy_texture_to_texture(&mut e,
+                    wgpu::TexelCopyTextureInfo{texture:&levels.texture,mip_level:level as u32,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},
+                    out.as_image_copy(),size);
+                gpu.queue.submit([e.finish()]);
+                read_texture(gpu,&out,n,n).unwrap()
+            }).collect()
+        }
+        fn compare(levels:&[Vec<u8>],pixels:&[u8],side:u32){
+            assert_eq!(levels[0],pixels);
+            let mut src=side as usize;
+            for pair in levels.windows(2){
+                let expected=oracle(&pair[0],src);
+                assert_eq!(pair[1].len(),expected.len());
+                assert!(pair[1].iter().zip(expected).all(|(&a,b)|a.abs_diff(b)<=1),
+                    "actual mip area mismatch from {src}px");
+                src=(src/2).max(1);
+            }
+        }
+        for side in [64u32,65]{
+            let size=wgpu::Extent3d{width:side,height:side,depth_or_array_layers:1};
+            let input=gpu.texture(&wgpu::TextureDescriptor{
+                label:Some("mip actual input"),size,mip_level_count:1,sample_count:1,
+                dimension:wgpu::TextureDimension::D2,format:ALBEDO,
+                usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[],
+            });
+            let v=input.create_view(&Default::default());
+            let mut m=MeshView::with_samples(&gpu,&mesh,side,ALBEDO,1);
+            let mut pixels=vec![0u8;(side*side*4) as usize];
+            for (i,p) in pixels.chunks_exact_mut(4).enumerate(){
+                // Nontrivial encoded premult bytes; no sRGB conversion in this fix.
+                let k=(i%31) as u8;
+                p.copy_from_slice(&[0,0,k,255]);
+            }
+            let upload=|bytes:&[u8]|gpu.write_texture(input.as_image_copy(),bytes,
+                wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(side*4),rows_per_image:Some(side)},size);
+            let update=|m:&mut MeshView,changed:Option<&[IRect]>|{
+                let mut e=gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("actual mip update")});
+                m.set_albedo_filtered(&gpu,&mut e,0,&v,changed);gpu.queue.submit([e.finish()]);
+            };
+            upload(&pixels);update(&mut m,None);
+            let initial=read_levels(&gpu,&m,side);compare(&initial,&pixels,side);
+            // Change only the last original column and row. Their descendants
+            // must still be included in the actual dirty chain at odd sizes.
+            for y in 0..side{for x in 0..side{
+                let i=((y*side+x)*4) as usize;
+                if x==side-1{pixels[i]=255;}
+                if y==side-1{pixels[i+1]=255;}
+            }}
+            upload(&pixels);
+            let edge=side as i32-1;let end=side as i32;
+            let dirty=[IRect::new(edge,0,end,end),IRect::new(0,edge,end,end)];
+            let mark=m.texels_drawn();update(&mut m,Some(&dirty));
+            let dirty_work=m.texels_drawn()-mark;
+            let incremental=read_levels(&gpu,&m,side);
+            compare(&incremental,&pixels,side);
+            // Last mip is one texel: both edge channels must survive.
+            let last=incremental.last().unwrap();
+            assert_eq!(last.len(),4);assert!(last[0]>0&&last[1]>0);
+            assert_ne!(incremental[1],initial[1]);
+            let mark=m.texels_drawn();update(&mut m,None);
+            let full_work=m.texels_drawn()-mark;
+            let full=read_levels(&gpu,&m,side);
+            assert_eq!(full,incremental,"actual odd dirty/full chain parity");
+            assert!(dirty_work<full_work,"fix must not disable incremental mips");
+            eprintln!("MODEL MIP {side}: actual dirty {dirty_work} vs full {full_work} texels");
+        }
+        assert_eq!(gpu.errors(),0);
+        eprintln!("MODEL ODD MIP NATIVE EXECUTED: actual even/odd area oracle, edge custody, exact dirty/full");
+    }
 
     #[test]
     fn a_point_past_the_integers_reach_rounds_to_their_edge() {

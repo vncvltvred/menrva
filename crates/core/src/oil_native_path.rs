@@ -6,6 +6,7 @@ use crate::{oil_transport::{self as t, BrushLoad, Cell, Film, Rates, Report},
     oil_render::{self, Renderer}};
 
 pub(crate) mod cohort_path;
+pub(crate) mod paper;
 
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;
@@ -57,7 +58,11 @@ pub(crate) struct MaterialEdit {
 /// finite brush stock, and actual shape/opacity. Output includes its unchanged
 /// adjacent data cells and refreshed relief halo to commit as one native step.
 pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
-    mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer)->Result<Option<MaterialEdit>,Error>{
+    brush:BrushLoad,rates:Rates,renderer:&mut Renderer)->Result<Option<MaterialEdit>,Error>{
+    stroke_with_paper(extent,expected,capture,dabs,brush,rates,renderer,None)
+}
+pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
+    mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer,paper:Option<&paper::PaperContact>)->Result<Option<MaterialEdit>,Error>{
     if bounds(extent,dabs)?!=Some(expected)||capture.rect()!=expected.captured{return Err(Error::Capture)}
     let (bx,by,bw,bh)=capture.rect().xywh();
     let source=capture.film().map_err(|_|Error::Capture)?;
@@ -76,7 +81,8 @@ pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[Contact
         previous=Some(item.dab.center);
         let motion=planes::directional_motion(tangent,t::ONE).map_err(|_|Error::Transport)?;
         let allowed=vec![true;roi.pixels()]; // native owner explicitly refuses even partial selections
-        let contact=planes::raster_contact(extent,roi,item.dab,item.tip,&allowed,motion).map_err(|_|Error::Transport)?;
+        let mut contact=planes::raster_contact(extent,roi,item.dab,item.tip,&allowed,motion).map_err(|_|Error::Transport)?;
+        if let Some(p)=paper{p.apply(roi,&mut contact).map_err(|_|Error::Transport)?;}
         let report=field.step(&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
         aggregate.moved+=report.moved;
         aggregate.flux_edges+=report.flux_edges;

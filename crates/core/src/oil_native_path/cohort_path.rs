@@ -40,6 +40,12 @@ pub(crate) fn cohort_stroke(extent:Extent,expected:Bounds,capture:&Region,layer:
     owner:Owner,source:Option<&FreshSupply>,capacity:u32,dabs:&[ContactDab<'_>],
     rates:Rates,renderer:&mut Renderer)->Result<Option<CohortMaterialEdit>,Error>
 {
+    cohort_stroke_with_paper(extent,expected,capture,layer,owner,source,capacity,dabs,rates,renderer,None)
+}
+pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Region,layer:&Layer,
+    owner:Owner,source:Option<&FreshSupply>,capacity:u32,dabs:&[ContactDab<'_>],
+    rates:Rates,renderer:&mut Renderer,paper:Option<&super::paper::PaperContact>)->Result<Option<CohortMaterialEdit>,Error>
+{
     if layer.owner()!=owner||owner.extent()!=extent||bounds(extent,dabs)?!=Some(expected)
         ||capture.rect()!=expected.captured||layer.projection(expected.captured)?!=*capture{
         return Err(Error::Capture);
@@ -63,7 +69,8 @@ pub(crate) fn cohort_stroke(extent:Extent,expected:Bounds,capture:&Region,layer:
             planes::directional_motion(delta,ONE)?
         }else{Motion::default()};
         let allowed=vec![true;r.pixels()];
-        let raster=planes::raster_contact(extent,r,d.dab,d.tip,&allowed,motion)?;
+        let mut raster=planes::raster_contact(extent,r,d.dab,d.tip,&allowed,motion)?;
+        if let Some(p)=paper{p.apply(r,&mut raster)?;}
         contact.push((r,raster,motion));
     }
     let staged=if flow_enabled{

@@ -7611,6 +7611,205 @@ mod tests {
     }
 
     #[test]
+    fn actual_model_region_palettes_reopened_native_swatch_paint_and_one_undo() {
+        use procraft_core::{
+            ScientificRoute, ScientificSnapshotError, ScientificSource,
+            scientific_analysis::{AnalysisOptions, Region},
+        };
+        use procraft_gpu::wgpu;
+        let mut w = Window::open(vec2(1200., 1200.), false).expect("actual native GPU required");
+        let dir = std::env::temp_dir().join(format!(
+            "procraft-model-region-palette-paint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json").to_string_lossy().into_owned();
+        let owner = procraft_core::Palettes::open(file.clone());
+        let count = owner.list().len();
+        let active = owner.default_palette();
+
+        // A genuine shown model, with its own physical texture owner on the
+        // same native GPU. This is not a generated reference or lit-view
+        // screenshot. The model and the fresh 2D canvas are independent.
+        let mesh = "v -1 -1 0\nv 1 -1 0\nv 1 1 -0.6\nv -1 1 -0.6\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let model =
+            CanvasSession::open_model(mesh.into(), "source.obj".into(), Vec::new(), "Source model".into(), 64).unwrap();
+        model.set_display_scale(1.0);
+        model.use_gpu(w.gpu.clone());
+        model.show_in(400, 300);
+        assert_eq!(model.model_info().unwrap().texture_size, 64);
+        let source_rgb = 0xb41f39_u32;
+        let source = [180, 31, 57, 255].repeat(64 * 64);
+        assert!(model.set_model_texture(0, 0, source.clone()));
+        let target = w.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native model source"),
+            size: wgpu::Extent3d { width: 400, height: 300, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let model_gpu = w.gpu.clone();
+        let capture = || {
+            for _ in 0..20 {
+                let _ = model.draw(
+                    &view,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    (400, 300),
+                    procraft_engine::profile::Profile::Srgb,
+                    std::time::Instant::now(),
+                );
+                model_gpu.flush();
+                match model.scientific_snapshot(ScientificSource::ModelAlbedo) {
+                    Ok(s) => return s,
+                    Err(ScientificSnapshotError::Changed) => continue,
+                    Err(e) => panic!("actual model albedo unavailable: {e}"),
+                }
+            }
+            panic!("actual model texture never settled");
+        };
+        let snap = capture();
+        assert_eq!(snap.stamp.route, ScientificRoute::ModelAlbedoSrgb);
+        assert_eq!(snap.stamp.model_texture_set(), Some(0));
+        assert_eq!(snap.pixels.rgba, source);
+        let original = (model.edits(), model.color(), model.layers(), model.current_brush());
+        let opts = AnalysisOptions::new(Region { x: 5, y: 7, width: 11, height: 13 });
+        let draft = model.prepare_scientific_region_palette(&snap, &opts).unwrap();
+        let nearest = procraft_core::munsell::nearest(source_rgb).unwrap();
+        let expected = procraft_core::munsell::chips().get(nearest.0).unwrap().rgb;
+        assert_eq!(draft.entries().len(), 1);
+        assert_eq!(draft.entries().first().unwrap().rgb, source_rgb);
+        assert_eq!(draft.entries().first().unwrap().nearest, nearest.0);
+        assert_eq!(draft.entries().first().unwrap().weight, 143 * 255);
+        assert_eq!(owner.list().len(), count);
+        assert!(model.save_scientific_region_palette(&owner, &draft, false).unwrap().added);
+        assert!(model.save_scientific_region_palette(&owner, &draft, true).unwrap().added);
+        assert!(owner.take_failure().is_none());
+        let saved = owner.list();
+        assert_eq!(saved.len(), count + 2);
+        assert_eq!(saved[count].colors.iter().flatten().copied().collect::<Vec<_>>(), [source_rgb]);
+        assert_eq!(saved[count + 1].colors.iter().flatten().copied().collect::<Vec<_>>(), [expected]);
+        assert_eq!(owner.default_palette(), active);
+        drop(owner);
+        // Open the exact real palette file as the ordinary application's
+        // native palette owner. The Munsell RGB is an ordinary saved color,
+        // not a prescription for a spectral/chemical paint material.
+        let reopened = procraft_core::Palettes::open(file);
+        assert!(reopened.take_unread().is_none());
+        assert_eq!(reopened.list(), saved);
+        assert_eq!(reopened.default_palette(), active);
+        let id = (count + 1) as u32;
+        reopened.choose_default(id);
+        assert_eq!(reopened.default_palette(), id);
+        w.ui.colours.palettes = reopened;
+        let title = saved[count + 1].name.clone();
+        w.ui.colours.mode = crate::colours::Mode::Disc;
+        assert_eq!(w.session.scientific_stamp(ScientificSource::Canvas).unwrap().route, ScientificRoute::BuiltinSrgb);
+        w.ui.colours.set_rgb(&w.session, 0x123456);
+        assert_ne!(expected, 0x123456);
+        let initial = w.session.edits();
+        let brush = w
+            .session
+            .brush_library()
+            .into_iter()
+            .flat_map(|set| set.brushes)
+            .find(|b| b.name == "Hard Brush")
+            .expect("native stock opaque brush");
+        assert!(w.session.select_brush_by_id(brush.id));
+        w.session.set_brush_size(0.23);
+        w.session.set_brush_opacity(1.0);
+        let button = w.tool_button(BarButton::Colour, 1.0);
+        w.click(button);
+        // Let the real egui Area's 200ms opening fade settle before matching exact RGB ink.
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert_eq!(w.ui.open, Some(Popover::Colour));
+        let heading = w.text_at(&title).expect("the reopened native default palette is shown");
+        let rgb = egui::Color32::from_rgb((expected >> 16) as u8, (expected >> 8) as u8, expected as u8);
+        // Find the actual first-row swatch below its own palette name,
+        // not a history/current swatch with the same code. Click it
+        // through the ordinary picker event path.
+        fn swatch(shape: &egui::Shape, heading: Pos2, rgb: egui::Color32) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Rect(r)
+                    if r.fill == rgb
+                        && (r.rect.height() - 36.0).abs() < 2.0
+                        && r.rect.center().y > heading.y + 15.0
+                        && r.rect.center().y < heading.y + 75.0 =>
+                {
+                    Some(r.rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| swatch(s, heading, rgb)),
+                _ => None,
+            }
+        }
+        let at = w
+            .shapes
+            .iter()
+            .find_map(|s| swatch(&s.shape, heading, rgb).filter(|at| s.clip_rect.contains(*at)))
+            .expect("actual visible saved Munsell swatch");
+        let pre_pick = w.session.edits();
+        w.click(at);
+        w.frame();
+        let exact: [f32; 3] = w.session.color().try_into().unwrap();
+        assert_eq!(crate::colours::to_hex(exact), expected);
+        assert_eq!(crate::colours::to_hex(w.ui.colours.rgb()), expected);
+        assert_eq!(w.session.edits(), pre_pick);
+        assert_eq!(w.painted(), 0);
+        assert_eq!(w.steps(), (false, false));
+        assert!(w.session.wet_material_settings().is_none());
+        w.click(button);
+        w.frame();
+        assert_eq!(w.ui.open, None);
+        // A real full-pressure native short dab, not a sampled or copied
+        // pixel. Its opaque core must contain the selected exact sRGB bytes.
+        w.draw_canvas();
+        let at = w.paper().center() - vec2(12.0, 0.0);
+        w.hover(at);
+        w.pen_pressed(TouchPhase::Started, at, 1.0);
+        w.frame();
+        for k in 1..=8 {
+            w.pen_pressed(TouchPhase::Moved, at + vec2(3.0 * k as f32, 0.0), 1.0);
+            w.frame();
+        }
+        w.pen_pressed(TouchPhase::Ended, at + vec2(24.0, 0.0), 1.0);
+        w.frame();
+        for _ in 0..8 {
+            w.frame();
+        }
+        let layer = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
+        let raw = w.session.copy_layer_contents(layer).unwrap().rgba;
+        let pixel = [(expected >> 16) as u8, (expected >> 8) as u8, expected as u8, 255];
+        assert!(
+            raw.as_chunks::<4>().0.iter().any(|p| *p == pixel),
+            "actual opaque exact selected color on painted native layer"
+        );
+        assert!(w.session.edits() > initial);
+        assert_eq!(w.steps(), (true, false));
+        assert!(w.session.undo().is_some());
+        w.frame();
+        assert!(w.session.copy_layer_contents(layer).unwrap().rgba.iter().all(|&v| v == 0));
+        assert_eq!(w.steps(), (false, true));
+        assert!(w.session.undo().is_none(), "there was only the independently painted dab");
+        assert_eq!((model.edits(), model.color(), model.layers(), model.current_brush()), original);
+        let back = capture();
+        assert_eq!(back.stamp, snap.stamp);
+        assert_eq!(back.pixels, snap.pixels);
+        assert_eq!(w.gpu.errors(), 0);
+        drop(w);
+        drop(model);
+        std::fs::remove_dir_all(&dir).unwrap();
+        eprintln!(
+            "MODEL REGION PALETTE PAINT EXECUTED: actual albedo source, persisted RGB+Munsell palettes, normal picker, opaque color, one undo; source model unchanged"
+        );
+    }
+
+    #[test]
     fn native_oil_catalogue_draft_selector_actual_ui_no_mutation_until_explicit_paint() {
         let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
         let original = w.session.current_brush();

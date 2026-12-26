@@ -13,7 +13,8 @@ use egui::epaint::RectShape;
 use egui::{
     Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, pos2, vec2,
 };
-use procraft_core::{CanvasSession, SourceKind};
+use procraft_core::{CanvasSession, NativeTipOwner, SourceKind};
+use procraft_core::procedural_tip::{TipFamily, TipRecipe};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
@@ -77,6 +78,11 @@ pub struct SourceEditor {
     /// Import's menu (the frame it opened in), and the source library, while they show.
     importing: Option<u64>,
     library: Option<Library>,
+    /// A workshop replaces only an editor draft until the existing tick; its real native owner
+    /// is captured when this editor opens. Plugin and dual brushes retain only existing tools.
+    tip_owner: Option<NativeTipOwner>,
+    tip_workshop: Option<TipWorkshop>,
+    tip_draft: bool,
     /// Auto repeat, and its settings.
     repeating: bool,
     scale: f32,
@@ -102,6 +108,9 @@ impl SourceEditor {
             shipped: None,
             importing: None,
             library: None,
+            tip_owner: if kind == SourceKind::Shape { session.studio_native_tip_owner() } else { None },
+            tip_workshop: None,
+            tip_draft: false,
             repeating: false,
             scale: 0.0,
             rotate: 0.0,
@@ -153,6 +162,7 @@ impl SourceEditor {
         if let Some(pixels) = pixels.filter(|p| !p.is_empty()) {
             self.image = pixels;
             self.shipped = None;
+            self.tip_draft = false;
             self.stale = true;
         }
     }
@@ -160,6 +170,11 @@ impl SourceEditor {
     /// The tick: the brush's source becomes the image (or the shipped one it is). True when the
     /// brush changed.
     fn keep(&self, session: &CanvasSession) -> bool {
+        if self.tip_draft {
+            return self.tip_owner.as_ref().is_some_and(|owner| {
+                session.apply_studio_native_tip(owner, self.result())
+            });
+        }
         match self.shipped.filter(|_| !self.repeating) {
             Some(index) => session.set_studio_library_source(self.kind, index),
             None => {
@@ -172,6 +187,19 @@ impl SourceEditor {
     /// Shows the editor over the studio (`wide`: beside the pages' card). Some once it closes:
     /// whether the brush changed.
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, wide: bool) -> Option<bool> {
+        if let Some(workshop) = self.tip_workshop.as_mut() {
+            let response = workshop.show(ctx);
+            match response {
+                TipDecision::Open => {}
+                TipDecision::Cancel => self.tip_workshop = None,
+                TipDecision::Use(pixels) => {
+                    self.tip_workshop = None;
+                    self.take(Some(pixels));
+                    self.tip_draft = true;
+                }
+            }
+            return None;
+        }
         if self.stale {
             self.stale = false;
             self.shown = picture(ctx, &self.preview(), self.kind == SourceKind::Shape, self.repeating);
@@ -384,7 +412,9 @@ impl SourceEditor {
             crate::look::layout_no_wrap(ui.painter(), title.to_owned(), Weight::Bold.font(22.0), Color32::WHITE)
                 .size()
                 .y;
-        let height = panel::ARROW_HEIGHT + 16.0 + title_height + 12.0 + 3.0 * 44.0 + 2.0 + 20.0 + 44.0 + 8.0;
+        let procedural = self.kind == SourceKind::Shape && self.tip_owner.is_some();
+        let height = panel::ARROW_HEIGHT + 16.0 + title_height + 12.0 + 3.0 * 44.0 + 2.0 + 20.0 + 44.0
+            + (if procedural { 56.0 } else { 0.0 }) + 8.0;
         let rect = Rect::from_min_size(pos2(import.center().x - 160.0, import.top() + 47.0), vec2(320.0, height));
         // nothing under it is touched
         let _ = ui.interact(rect, ui.scope_id().with("import menu"), Sense::click());
@@ -416,6 +446,16 @@ impl SourceEditor {
                 picked = Some(k);
             }
         }
+        if procedural {
+            let row = Rect::from_min_size(pos2(second.left(), second.bottom()+12.0), vec2(second.width(),44.0));
+            ui.painter().rect_filled(row,14,argb(LIGHT_ROW));
+            look.icon(ui, &icons::SOURCE_BOOKS_FILL, pos2(row.left()+30.0,row.center().y),30.0,argb(MENU_BLUE));
+            text(ui.painter(),pos2(row.left()+64.0,row.center().y),Align2::LEFT_CENTER,
+                tr("Procedural tip workshop"),17.0,Weight::Regular,argb(LIGHT_TEXT));
+            if ui.interact(row,ui.scope_id().with("procedural tip workshop"),Sense::click()).clicked() {
+                picked=Some(4);
+            }
+        }
         let opened = self.importing.unwrap_or(0);
         let pressed_elsewhere = ui.input(|i| {
             i.pointer.any_pressed()
@@ -432,7 +472,9 @@ impl SourceEditor {
                 self.take(picked);
             }
             2 => self.library = Some(Library::new(self.grain())),
-            _ => self.take(pasted()),
+            3 => self.take(pasted()),
+            4 if procedural => self.tip_workshop = Some(TipWorkshop::default()),
+            _ => {}
         }
     }
 
@@ -535,6 +577,7 @@ impl SourceEditor {
             if !pixels.is_empty() {
                 self.image = pixels;
                 self.shipped = Some(index);
+                self.tip_draft = false;
                 self.stale = true;
                 close = true;
             }
@@ -542,6 +585,188 @@ impl SourceEditor {
         if close {
             self.library = None;
         }
+    }
+}
+
+enum TipDecision {
+    Open,
+    Cancel,
+    Use(Vec<u8>),
+}
+
+/// A detached authoring draft. Sliders use exact integer values, and only regenerate the
+/// small source on a recipe change: no allocation/material simulation per frame or dab.
+struct TipWorkshop {
+    family: TipFamily,
+    width: u8,
+    detail: u8,
+    cached: Option<TipRecipe>,
+    pixels: Vec<u8>,
+    texture: Option<TextureHandle>,
+}
+
+impl Default for TipWorkshop {
+    fn default() -> Self {
+        Self { family: TipFamily::SplitChisel, width: 60, detail: 50, cached: None,
+            pixels: Vec::new(), texture: None }
+    }
+}
+
+impl TipWorkshop {
+    fn refresh(&mut self,ctx:&egui::Context) {
+        let recipe=TipRecipe::new(self.family,self.width,self.detail).expect("bounded workshop controls");
+        if self.cached!=Some(recipe) {
+            self.cached=Some(recipe);
+            self.pixels=recipe.raster();
+            self.texture=picture(ctx,&self.pixels,true,false);
+        }
+    }
+
+    fn show(&mut self,ctx:&egui::Context)->TipDecision {
+        if crate::ui::escape(ctx) && ctx.memory(|m|m.focused().is_none()) {
+            return TipDecision::Cancel;
+        }
+        let screen=ctx.content_rect();
+        let mut answer=TipDecision::Open;
+        // The native Modal owns a separate full-screen backdrop and registers the active
+        // modal layer. Its foreground content has an independent cursor and clip, not a
+        // child of a UI whose full-screen shield already consumed the layout.
+        let width=(screen.width()-24.0).clamp(1.0,610.0);
+        let height=(screen.height()-24.0).max(1.0);
+        let id=Id::unique("procedural tip workshop");
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).default_size(vec2(width,height)).fade_in(false))
+            .frame(egui::Frame::NONE).backdrop_color(argb(PAGE))
+            .show(ctx,|ui|{
+                ui.set_width(width);
+                ui.set_height(height);
+                // Scroll at compact dimensions; keep actions at the beginning, not clipped
+                // below a fixed 600-pixel preview. Outside clicks do not accept the draft.
+                egui::ScrollArea::vertical().auto_shrink([false,false]).max_height(height).show(ui,|ui|{
+                    ui.heading(tr("Procedural Tip Workshop"));
+                    ui.small(tr("Original grayscale mark geometry. Editing this draft does not alter the brush."));
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button(tr("Cancel workshop")).clicked() { answer=TipDecision::Cancel; }
+                        if ui.button(tr("Use tip in editor")).clicked() {
+                            self.refresh(ctx);
+                            answer=TipDecision::Use(self.pixels.clone());
+                        }
+                    });
+                    ui.small(tr("Use tip replaces only the Shape Editor draft. Its tick then updates the Studio brush; Studio Cancel still restores it."));
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui|{
+                        for family in TipFamily::ALL {
+                            ui.selectable_value(&mut self.family,family,tr(family.name()));
+                        }
+                    });
+                    ui.label(tr(self.family.description()));
+                    ui.add(egui::Slider::new(&mut self.width,0..=100).text(tr("Width")));
+                    ui.add(egui::Slider::new(&mut self.detail,0..=100).text(tr(self.family.detail_label())));
+                    self.refresh(ctx);
+                    if let Some(texture)=&self.texture {
+                        let side=ui.available_width().clamp(0.0,300.0);
+                        let (rect,_)=ui.allocate_exact_size(vec2(side,side),Sense::hover());
+                        ui.painter().rect_filled(rect,4,Color32::BLACK);
+                        ui.painter().image(texture.id(),rect,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
+                    }
+                    ui.small(tr("256 × 256 source • 4 × 4 coverage samples per pixel. White deposits, black leaves a gap. This is a tip mask; the real Studio pad uses your brush's other settings."));
+                });
+            });
+        answer
+    }
+}
+
+#[cfg(test)]
+mod procedural_tip_ui_tests {
+    use super::*;
+    use egui::{Event,PointerButton,RawInput};
+
+    struct Open {
+        ctx: egui::Context,
+        look: Look,
+        session: std::sync::Arc<CanvasSession>,
+        editor: SourceEditor,
+        time: f64,
+        closed: Option<bool>,
+    }
+
+    impl Open {
+        fn new()->Self {
+            let session=CanvasSession::new(64,64);
+            session.studio_begin();
+            let editor=SourceEditor::new(SourceKind::Shape,&session);
+            Self { ctx:egui::Context::default(),look:Look::default(),session,editor,time:0.0,closed:None }
+        }
+        fn frame(&mut self,events:Vec<Event>)->Vec<egui::epaint::ClippedShape> {
+            self.time+=1.0/60.0;
+            let raw=RawInput { screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1000.0,720.0))),
+                time:Some(self.time),events,..RawInput::default() };
+            let ctx=self.ctx.clone();
+            let mut output=ctx.run_ui(raw,|ui|{
+                self.closed=self.editor.show(ui.ctx(),&mut self.look,&self.session,false);
+            });
+            // This headless pointer harness examines paint shapes, not texture uploads.
+            output.textures_delta.clear();
+            output.shapes
+        }
+        fn click(&mut self,at:Pos2) {
+            let event=|pressed| Event::PointerButton { pos:at,button:PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(at),event(true)]);
+            self.frame(vec![event(false)]);
+        }
+        fn click_label(&mut self,label:&str) {
+            fn find(s:&egui::Shape,label:&str)->Option<Pos2> {
+                match s {
+                    egui::Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.size()/2.0),
+                    egui::Shape::Vec(children)=>children.iter().find_map(|s|find(s,label)),
+                    _=>None,
+                }
+            }
+            // egui Areas/Modals have an invisible first sizing pass. Click only
+            // actual painted text inside its clip once the layout is presented.
+            self.frame(Vec::new());
+            let shapes=self.frame(Vec::new());
+            let at=shapes.iter().find_map(|s|find(&s.shape,label).filter(|&at|s.clip_rect.contains(at)))
+                .unwrap_or_else(||panic!("missing visible actual native label {label}"));
+            self.click(at);
+        }
+    }
+
+    #[test]
+    fn procedural_tip_native_shape_editor_menu_draft_cancel_tick_and_studio_cancel() {
+        let mut open=Open::new();
+        let initial=open.session.studio_source_picture(SourceKind::Shape);
+        open.frame(Vec::new());
+        open.click_label("Import");
+        open.click_label("Procedural tip workshop");
+        assert!(open.editor.tip_workshop.is_some());
+        open.click_label("Bristle comb");
+        open.click_label("Cancel workshop");
+        assert!(open.editor.tip_workshop.is_none());
+        assert!(!open.editor.tip_draft);
+        assert_eq!(open.session.studio_source_picture(SourceKind::Shape),initial);
+
+        open.click_label("Import");
+        open.click_label("Procedural tip workshop");
+        open.click_label("Folded nib");
+        open.click_label("Use tip in editor");
+        assert!(open.editor.tip_workshop.is_none() && open.editor.tip_draft);
+        let expected=TipRecipe::new(TipFamily::FoldedNib,60,50).unwrap().raster();
+        assert_eq!(open.editor.image,expected);
+        assert_eq!(open.session.studio_source_picture(SourceKind::Shape),initial);
+        // The editor's own modal layer resumes after the workshop closes. Wait
+        // for actual editor presentation before the real tick pointer sequence.
+        open.frame(Vec::new());
+        open.frame(Vec::new());
+        // The existing source editor tick: real drawn position in this screen geometry.
+        open.click(pos2(958.0,42.5));
+        assert_eq!(open.closed,Some(true));
+        assert_eq!(open.session.studio_source_picture(SourceKind::Shape),expected);
+        open.session.studio_end(false);
+        open.session.studio_begin();
+        assert_eq!(open.session.studio_source_picture(SourceKind::Shape),initial);
+        open.session.studio_end(false);
     }
 }
 

@@ -436,6 +436,18 @@ impl RasterContact{
     pub fn contact(&self)->Contact<'_>{
         Contact{writable:&self.writable,touch:&self.touch,motion:self.motion}
     }
+    /// Single additional admitted contact gate, not a selection or transport
+    /// boundary. The existing tip alpha/opacity is already in touch.
+    pub(crate) fn modulate_touch(&mut self,r:Rect,mut gate:impl FnMut(u32,u32)->u16)->Result<(),Error>{
+        if self.touch.len()!=r.pixels(){return Err(Error::Contact);}
+        let(x,y,w,_)=r.xywh();
+        for(i,v)in self.touch.iter_mut().enumerate(){
+            let q=gate(x+i as u32%w,y+i as u32/w);
+            if q>ONE{return Err(Error::Contact);}
+            *v=((u32::from(*v)*u32::from(q)+u32::from(ONE)/2)/u32::from(ONE))as u16;
+        }
+        Ok(())
+    }
     pub fn touch(&self)->&[u16]{&self.touch}
     pub fn writable(&self)->&[bool]{&self.writable}
 }

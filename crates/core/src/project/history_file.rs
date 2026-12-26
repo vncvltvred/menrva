@@ -1952,6 +1952,85 @@ fn planes_from_stores(
     true
 }
 
+
+/// Strict saved-history receipt needed by the separate portable native
+/// backup. Unlike the normal artwork opener this cannot lose one step,
+/// layer, current store or bound material metadata and still report a
+/// complete admitted backup. The first backup version does not carry a
+/// second canvas across a crop, plugin data, Board or off-canvas paint.
+pub(super) struct BackupHistory {
+    pub(super) names:Vec<String>,
+    pub(super) counts:(usize,usize),
+    pub(super) steps_made:u64,
+}
+pub(super) fn strict_backup_history(
+    dir:&Path,save:&str,doc:&Document,
+    hashes:&HashMap<LayerId,u64>,stores:&[(LayerId,Vec<u8>)],
+)->Result<BackupHistory,String>{
+    let invalid=||"Saved undo history did not pass exact native backup admission.".to_owned();
+    let safe=|name:&str|!name.is_empty()&&name.len()<=128&&name!="."&&name!=".."
+        &&name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'));
+    if !safe(save){return Err(invalid());}
+    let at=dir.join(FOLDER);
+    if !std::fs::symlink_metadata(&at).is_ok_and(|m|m.file_type().is_dir()){return Err(invalid());}
+    let index_file=index_name(save);
+    if !safe(&index_file){return Err(invalid());}
+    let metadata=|name:&str|->Option<u64>{
+        let m=std::fs::symlink_metadata(at.join(name)).ok()?;
+        (m.file_type().is_file()&&m.len()<=super::native_backup::MAX_ENTRY).then_some(m.len())
+    };
+    let index_size=metadata(&index_file).ok_or_else(invalid)?;
+    let bytes=super::native_backup::read_exact_file(&at.join(&index_file),super::native_backup::MAX_ENTRY)
+        .map_err(|e|e.to_string())?;
+    if bytes.len()as u64!=index_size{return Err(invalid());}
+    let (index,parts)=decode::<Index>(INDEX,&bytes).ok_or_else(invalid)?;
+    if !matches!(index.version,VERSION|PLAIN_VERSION|MATERIAL_VERSION|BOUND_MATERIAL_VERSION)
+        ||index.crop.is_some()||!index.held.is_empty()||!index.data.is_empty()
+        ||decode_material_table(&index,parts).is_none(){return Err(invalid());}
+    let counts=(index.canvas.undo.len(),index.canvas.redo.len());
+    let steps_made=index.canvas.steps_made;
+    let mut names=std::collections::BTreeSet::new();
+    names.insert(index_file);
+    for name in index.files(){
+        if !safe(name){return Err(invalid());}
+        names.insert(name.clone());
+    }
+    if names.len()>super::native_backup::MAX_FILES{return Err(invalid());}
+    let mut total=0u64;
+    for name in &names{
+        total=total.checked_add(metadata(name).ok_or_else(invalid)?).ok_or_else(invalid)?;
+        if total>super::native_backup::MAX_HISTORY{return Err(invalid());}
+    }
+    let(mut h,_)=read(dir,save).ok_or_else(invalid)?;
+    if h.crop.is_some()||h.canvas.undo.len()!=counts.0||h.canvas.redo.len()!=counts.1
+        ||h.canvas.steps_made!=steps_made||!h.oil_profiles_valid(doc)
+        ||h.canvas.layers.len()!=index.canvas.layers.len()||h.canvas.stores.len()!=index.canvas.stores.len()
+        ||h.canvas.selection.is_some()!=index.canvas.selection.is_some()
+        ||h.canvas.stores.iter().any(|(_,s)|!procraft_gpu::is_material_kind(s.kind))
+        ||h.canvas.undo.iter().chain(&h.canvas.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
+            v.as_ref().is_some_and(|s|!procraft_gpu::is_material_kind(s.kind))))
+        ||h.hashes.iter().any(|(id,hash)|hashes.get(id)!=Some(hash))
+        ||h.documents().any(|d|!super::native_backup::ordinary_document(d)){
+        return Err(invalid());
+    }
+    h.keep_whole(doc);
+    if h.crop.is_some()||h.canvas.undo.len()!=counts.0||h.canvas.redo.len()!=counts.1{
+        return Err(invalid());
+    }
+    let has_bound=h.canvas.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND)
+        ||h.canvas.undo.iter().chain(&h.canvas.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
+            v.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND)));
+    if has_bound&&h.canvas.layers.iter().any(|(id,_,_)|doc.pixel_layer_ids().any(|p|p==*id)){
+        return Err(invalid());
+    }
+    let size=(doc.width(),doc.height());
+    if !planes_from_stores(&mut h.canvas,doc,stores,hashes,size)
+        ||h.canvas.undo.len()!=counts.0||h.canvas.redo.len()!=counts.1
+        ||!typed_material_timeline(&h.canvas,size){return Err(invalid());}
+    Ok(BackupHistory{names:names.into_iter().map(|n|format!("{FOLDER}/{n}")).collect(),counts,steps_made})
+}
+
+
 /// What a history's files are written from besides itself.
 pub(super) struct Beside<'a> {
     pub(super) doc: &'a Document,

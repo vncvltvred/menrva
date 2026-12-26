@@ -42,6 +42,8 @@ pub struct WetSettings {
     pub material:WetPigment,
     pub bristle:WetBristle,
     pub continuous_contact:bool,
+    /// Explicit actual native paper height contact, not absorption.
+    pub native_paper_contact:bool,
     /// Finite amount introduced when one stroke begins; zero picks/smears only.
     /// Returned paint leaves the brush on lift, not a persistent hidden supply.
     pub stroke_load:u32,
@@ -54,7 +56,7 @@ pub struct WetSettings {
     pub deposit:u16,
 }
 impl Default for WetSettings {
-    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,continuous_contact:false,
+    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,continuous_contact:false,native_paper_contact:false,
         stroke_load:350_000,binder_share:360,mobility:t::ONE,viscosity:150,
         drag:350,leveling:120,pickup:200,deposit:300}}
 }
@@ -108,12 +110,13 @@ mod catalogue_material_tests{
     #[test]
     fn oil_catalogue_age_flow_variant_exactly_preserves_independent_drag_and_curative_identity(){
         let base=WetSettings{material:WetPigment::DeepBlue,bristle:WetBristle::Fan,
-            continuous_contact:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
+            continuous_contact:true,native_paper_contact:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
         for id in 1..=100{
             let safe=base.with_oil_study(id,true).unwrap();
             let live=base.with_oil_study_aged_flow(id).unwrap();
             let stock=base.with_oil_study(id,false).unwrap();
             assert_eq!(live,stock);
+            assert!(live.native_paper_contact&&safe.native_paper_contact);
             assert_eq!(live.drag,base.drag);
             assert_eq!((safe.drag,safe.leveling),(0,0));
             assert_eq!((live.material,live.bristle,live.continuous_contact,live.binder_share,live.mobility),
@@ -162,6 +165,7 @@ pub struct WetReceipt {
 pub(crate) struct Pending {
     settings:WetSettings,layer:LayerId,canvas:u64,version:u64,
     preparation:Option<Preparation>,binding:Option<MaterialBinding>,
+    paper:Option<path::paper::PaperContact>,
     pointer:Pointer,diameter:f32,opacity:f32,scale:f32,rotation:f32,turns:u8,input:InputSettings,
     samples:Vec<Sample>,refused:bool,view:Option<procraft_engine::view::View>,travel:f32,
 }
@@ -282,6 +286,11 @@ impl State {
         if let Some(why)=self.wet_reason(){self.wet_error(why);return}
         self.flush();
         if let Some(why)=self.wet_reason(){self.wet_error(why);return;}
+        let paper=if settings.native_paper_contact{
+            let Some(p)=self.plugin_paper.as_ref().and_then(path::paper::PaperContact::new)else{
+                self.wet_error("Select an actual valid native paper before using its material contact.");return;
+            };Some(p)
+        }else{None};
         let Some(canvas)=self.canvas.as_ref()else{return};
         let layer=self.doc.current();
         let preparation=self.wet_preparation.clone();
@@ -299,7 +308,7 @@ impl State {
         // The projected bristle bank expands nominal radius 2.5x. A 48 px
         // nominal tip is therefore the largest admitted 120 px ROI footprint.
         let diameter=live_oil::diameter(sliders.size,scale).clamp(2.,48.);
-        self.wet_pending=Some(Pending{settings,layer,canvas:canvas.id(),version:canvas.layer_version(layer),preparation,binding,
+        self.wet_pending=Some(Pending{settings,layer,canvas:canvas.id(),version:canvas.layer_version(layer),preparation,binding,paper,
             pointer:pointer.into(),diameter,opacity:sliders.opacity.clamp(0.,1.),scale,
             rotation:self.view.map_or(0.,|v|v.rotation()),turns:self.doc.made_turns,
             input:self.input.clone(),samples:Vec::new(),refused:false,view:self.view,travel:0.});
@@ -350,6 +359,9 @@ impl State {
         }
         if let Some(why)=self.wet_reason(){return Err(why.into())}
         self.flush();
+        if p.paper.as_ref().is_some_and(|paper|!paper.matches(self.plugin_paper.as_ref())){
+            return Err("Native paper changed since pen down; nothing committed.".into());
+        }
         let extent=planes::Extent::new(self.doc.width(),self.doc.height()).map_err(|e|format!("{e:?}"))?;
         let preset=p.settings.bristle.preset();
         let bank=if p.settings.continuous_contact{None}else{
@@ -403,7 +415,10 @@ impl State {
         let (captured,source)=capture(canvas,gpu,p.layer,bounds.captured)?;
         let brush=p.settings.brush().map_err(|e|format!("{e:?}"))?;
         let renderer=select_native_renderer(&mut self.wet_renderer,canvas,p.layer,None)?;
-        let Some(edit)=path::stroke(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer)
+        let staged=if p.paper.is_some(){
+            path::stroke_with_paper(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer,p.paper.as_ref())
+        }else{path::stroke(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer)};
+        let Some(edit)=staged
             .map_err(|e|optical_path_notice("Wet Material transaction refused",e))?else{return Ok(None)};
         let changed=if let Some(source)=&source{
             canvas.commit_oil_material_region_from_read(gpu,&self.doc,p.layer,p.canvas,p.version,
@@ -422,7 +437,52 @@ impl State {
     }
 }
 
+#[cfg(test)]
+impl CanvasSession{
+    /// Observe the current actual pending pen's settled contact without
+    /// committing it. Use the production seed, model, tip, input and raster.
+    /// Motion does not influence raster touch; test isolates contact only.
+    pub(crate) fn wet_pending_paper_contact_support(&self)->Option<(usize,u16,u16)>{
+        let mut st=self.shared.lock();
+        self.shared.take_queued_input(&mut st);
+        let p=st.wet_pending.as_ref()?;
+        if p.refused||!p.settings.continuous_contact{return None;}
+        let paper=path::paper::PaperContact::new(st.plugin_paper.as_ref()?)?;
+        let extent=planes::Extent::new(st.doc.width(),st.doc.height()).ok()?;
+        let preset=p.settings.bristle.preset();
+        let parameters=preset.bristle_parameters()?;
+        let model=procraft_engine::oil_bristle::BrushContact::new(parameters).ok()?;
+        let mut brush=live_oil::brush(preset);brush.shape.follow=0.;
+        let mut builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
+            .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns)
+            .with_continuous_oil_bristle(model);
+        for s in &p.samples{builder.add(std::slice::from_ref(s));if builder.stamp_count()>512{return None;}}
+        let stamps=builder.finish();if stamps.len()>512{return None;}
+        let footprints=builder.settled_oil_footprints().ok()?;
+        let(mut count,mut min,mut max)=(0usize,t::ONE,0u16);
+        for s in stamps{
+            if s.alpha<=0.0{continue;}
+            let tip=planes::Tip::continuous(footprints.get(s.tip as usize)?);
+            let dab=planes::Dab{center:[s.center.x,s.center.y],radius:s.radius,
+                roundness:s.roundness,angle:s.angle,alpha:s.alpha,opacity:p.opacity,flip:s.flip};
+            let Some(r)=planes::dab_roi(extent,dab).ok()?else{continue;};
+            let allowed=vec![true;r.pixels()];
+            let contact=planes::raster_contact(extent,r,dab,tip,&allowed,t::Motion::default()).ok()?;
+            let(x,y,w,_)=r.xywh();
+            for(i,&before)in contact.touch().iter().enumerate(){
+                if before==0{continue;}
+                let q=paper.gate(x+i as u32%w,y+i as u32/w);
+                count+=1;min=min.min(q);max=max.max(q);
+            }
+        }
+        Some((count,min,max))
+    }
+}
 impl CanvasSession {
+    /// Lightweight current owner availability; does not copy or reinterpret paper.
+    pub fn wet_native_paper_available(&self)->bool{
+        self.shared.lock().plugin_paper.as_ref().is_some_and(path::paper::PaperContact::valid)
+    }
     pub fn wet_material_settings(&self)->Option<WetSettings>{self.shared.lock().wet_settings}
     pub fn wet_material_receipt(&self)->Option<WetReceipt>{self.shared.lock().wet_receipt}
     pub fn take_wet_material_notice(&self)->Option<(String,bool)>{self.shared.lock().wet_notice.take()}
@@ -431,6 +491,9 @@ impl CanvasSession {
         if let Some(s)=settings{
             if st.wet_pending.is_some(){st.wet_error("Lift the pen before changing material settings.");self.shared.frame(st);return false}
             if !s.valid(){st.wet_error("Invalid wet material settings.");self.shared.frame(st);return false}
+            if s.native_paper_contact&&!st.plugin_paper.as_ref().is_some_and(path::paper::PaperContact::valid){
+                st.wet_error("Select an actual valid native paper before using its material contact.");self.shared.frame(st);return false;
+            }
             if let Some(why)=st.wet_reason_for(None){st.wet_error(why);self.shared.frame(st);return false}
             st.finish_stroke();st.settle_but_beside();st.flush();
             // Only explicit activation switches mode. Material on a document

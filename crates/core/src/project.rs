@@ -24,6 +24,7 @@ use procraft_engine::formats::{self, PsdKind, PsdLayer};
 use crate::{CanvasSession, MobileError};
 
 pub(crate) mod history_file;
+pub(crate) mod native_backup;
 use history_file::{Captured, HistoryAhead, HistoryFiles};
 
 /// The gallery thumbnail's longest side, pixels.

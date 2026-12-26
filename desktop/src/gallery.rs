@@ -172,6 +172,8 @@ pub enum Asked {
     SharePdf(Vec<GalleryArtwork>, u8, String),
     /// The artwork opened to be shared as this animation, the gallery back after.
     ShareAnimated(GalleryArtwork, Animated),
+    /// A separate exact saved-project archive, from one closed artwork.
+    NativeBackup(GalleryArtwork),
     /// The artwork lifted and dragged out of the window: handed to the system as a file.
     DragOut(GalleryArtwork),
 }
@@ -202,6 +204,7 @@ fn formats_beside(pill: Rect, screen: Rect, size: egui::Vec2) -> (Rect, f32, boo
 enum ShareRow {
     Still(crate::files::Format),
     Animated(Animated),
+    NativeBackup,
 }
 
 impl ShareRow {
@@ -209,12 +212,13 @@ impl ShareRow {
         match self {
             ShareRow::Still(format) => format.name(),
             ShareRow::Animated(format) => format.title(),
+            ShareRow::NativeBackup => tr("Native project backup"),
         }
     }
 }
 
 /// Share's formats, as their list shows them, the animated ones last.
-const SHARE_ROWS: [ShareRow; 11] = [
+const SHARE_ROWS: [ShareRow; 12] = [
     ShareRow::Still(crate::files::Format::Procraft),
     ShareRow::Still(crate::files::Format::Package),
     ShareRow::Still(crate::files::Format::Psd),
@@ -226,6 +230,7 @@ const SHARE_ROWS: [ShareRow; 11] = [
     ShareRow::Animated(Animated::Png),
     ShareRow::Animated(Animated::Mp4),
     ShareRow::Animated(Animated::Hevc),
+    ShareRow::NativeBackup,
 ];
 const FORMATS_WIDTH: f32 = 260.0;
 
@@ -1956,7 +1961,11 @@ impl Gallery {
             self.share_models = (ids.into_iter().map(str::to_owned).collect(), any);
         }
         let models = self.share_models.1;
-        let height = 55.0 + 40.0 * n + (n - 1.0) + 10.0;
+        // Fit the added row without hiding the prior formats in a short
+        // desktop window. At ordinary sizes keep the exact existing 40 pt.
+        let free=screen.height()-if from.is_some(){4.0}else{69.0};
+        let row_height=((free-65.0-(n-1.0))/n).clamp(26.0,40.0);
+        let height = 55.0 + row_height * n + (n - 1.0) + 10.0;
         let (rect, arrow) = match from {
             Some(pill) => {
                 let (rect, arrow_y, right) = formats_beside(pill, screen, vec2(width, height));
@@ -2002,20 +2011,21 @@ impl Gallery {
                 ui.painter(),
                 pos2(rect.left() + 22.0, rect.top() + 27.5),
                 Align2::LEFT_CENTER,
-                tr("Image Format"),
+                tr("Share Format"),
                 24.0,
                 Weight::Bold,
                 ink,
             );
             let group = Rect::from_min_size(
                 pos2(rect.left() + 10.0, rect.top() + 55.0),
-                vec2(width - 20.0, 40.0 * n + n - 1.0),
+                vec2(width - 20.0, row_height * n + n - 1.0),
             );
             ui.painter().rect_filled(group, 18.0, argb(ACTIONS_GROUP));
             for (i, format) in SHARE_ROWS.into_iter().enumerate() {
                 let row =
-                    Rect::from_min_size(pos2(group.left(), group.top() + 41.0 * i as f32), vec2(group.width(), 40.0));
-                let off = models && matches!(format, ShareRow::Still(crate::files::Format::Package));
+                    Rect::from_min_size(pos2(group.left(),group.top()+(row_height+1.0)*i as f32),vec2(group.width(),row_height));
+                let off=(models&&matches!(format,ShareRow::Still(crate::files::Format::Package)))
+                    ||(matches!(format,ShareRow::NativeBackup)&&(models||list.len()!=1));
                 if i > 0 {
                     let line = Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
                     ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
@@ -2051,6 +2061,7 @@ impl Gallery {
                 self.end_selecting();
                 Some(Asked::ShareAnimated(first, format))
             }
+            ShareRow::NativeBackup => list.into_iter().next().map(Asked::NativeBackup),
         }
     }
 
@@ -3461,6 +3472,33 @@ mod tests {
         assert_eq!(fit.buttons.len(), 3);
         assert!(fit.more.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn actual_gallery_native_backup_row_dispatches_one_artwork_and_rejects_stack_in_short_window(){
+        let(mut shown,stack,root)=with_a_stack("native-backup");
+        shown.size=vec2(900.0,550.0);
+        let list=shown.gallery.store.list(Some(stack)).into_iter().filter_map(|e|
+            match e{GalleryEntry::Artwork{artwork}=>Some(artwork),_=>None}).collect::<Vec<_>>();
+        assert_eq!(list.len(),2);
+        let one=list.first().unwrap().clone();
+        // Actual native Share area at a compact height. Use the exact
+        // source row geometry and actual pointer press/release, not a
+        // synthetic direct callback. Multiple artwork scope disables it.
+        let centre=450.0;
+        shown.gallery.share_button=Rect::from_center_size(pos2(centre,30.0),vec2(90.0,35.0));
+        let row_height=((550.0_f32-69.0-65.0-(SHARE_ROWS.len()as f32-1.0))/SHARE_ROWS.len()as f32).clamp(26.0,40.0);
+        let at=pos2(centre,69.0+55.0+(row_height+1.0)*(SHARE_ROWS.len()-1)as f32+row_height*0.5);
+        assert!(at.y<550.0);
+        shown.gallery.sharing=Some((list.clone(),None,"Pair".into()));
+        shown.frame(Vec::new());
+        let _=shown.frame(vec![Event::PointerMoved(at),Shown::button(at,true)]);
+        assert!(!matches!(shown.frame(vec![Shown::button(at,false)]),Some(Asked::NativeBackup(_))));
+        shown.gallery.sharing=Some((vec![one.clone()],None,"One".into()));
+        shown.frame(Vec::new());
+        let _=shown.frame(vec![Event::PointerMoved(at),Shown::button(at,true)]);
+        assert!(matches!(shown.frame(vec![Shown::button(at,false)]),Some(Asked::NativeBackup(a)) if a.dir==one.dir));
+        let _=std::fs::remove_dir_all(root);
     }
 
     #[test]

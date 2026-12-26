@@ -6172,6 +6172,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Actual plugin-owned original user-picture source, actual settled pen
+    // and native GPU raw/visible storage. No hand-built CanvasPaper authority.
+    fn actual_wet_paper_pen_case(aged:bool){
+        use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings},
+            oil_transport as t,oil_transport_planes as planes,history_size_tests::{gpu,new_canvas,folder,opened,text}};
+        let Some(gpu)=gpu()else{eprintln!("SKIPPED NATIVE WET PAPER CONTACT");return};
+        const PAPER:&str=INFINITE;
+        let dir=store(if aged{"wet-paper-aged"}else{"wet-paper-plain"});
+        let plugins=featured_app(&dir,PAPER,"paper");
+        assert!(plugins.set_on(PAPER.to_owned(),true));
+        assert!(plugins.set_slider(format!("{PAPER}.kind"),6.0).is_some());
+        let side=40usize;
+        let rgba=(0..side*side).flat_map(|i|if i%side<side/2{[0,0,0,255]}else{[255,255,255,255]}).collect::<Vec<_>>();
+        let png=crate::project::png_of(side as u32,side as u32,&rgba).unwrap();
+        assert!(plugins.set_picture_file(format!("{PAPER}.picture"),"black-white.png".into(),png));
+        assert!(plugins.set_slider(format!("{PAPER}.grain"),1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.size"),1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"),1.0).is_some());
+        let palette=aged.then(||crate::oil_render::spectral_fixture_pair()[0].clone());
+        let cure=aged.then(CureSettings::default);
+        let base=WetSettings{drag:0,leveling:0,pickup:0,deposit:t::ONE,stroke_load:300_000,
+            continuous_contact:true,..WetSettings::default()};
+        let sample=|x:f32,i:u32|PenSample{x:x+f32::from(i as u16)*0.8,y:80.,
+            pressure:0.85,tilt:0.4,orientation:0.6,roll:0.,time_ms:100.+4.*f64::from(i)};
+        let stroke=|s:&crate::CanvasSession,x:f32|{
+            s.stroke_begin(PointerKind::Stylus,vec![sample(x,0)]);
+            // All actual accepted samples are now in Pending. The lift
+            // carries no extra sample, so its settled builder is identical.
+            s.stroke_add((1..=12).map(|i|sample(x,i)).collect());
+            let (count,min,max)=s.wet_pending_paper_contact_support().expect("actual pending settled contact");
+            assert!(count>0,"paper plateau proof requires actual positive original contact");
+            let expected=if x==40.{0}else{t::ONE};
+            assert_eq!((min,max),(expected,expected),"actual nonzero settled footprint entirely in selected gate plateau");
+            eprintln!("WET PAPER ACTUAL CONTACT SUPPORT x={x} count={count} min={min} max={max}");
+            s.stroke_end(Vec::new());
+        };
+        let read=|s:&crate::CanvasSession|{
+            let mut st=s.shared.lock();
+            let st=&mut *st;let id=st.doc.current();
+            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+            c.render(g,&mut st.doc,None);
+            let visible=c.read_layer(g,id).unwrap();
+            let raw=c.store(id).map(|store|store.planes.iter().map(|id|c.read_layer(g,*id).unwrap()).collect::<Vec<_>>());
+            (visible,raw)
+        };
+        let mut controls=Vec::new();
+        for (enabled,x) in [(false,40.),(true,40.),(true,200.)]{
+            let s=new_canvas(&gpu,256,256);
+            let requested=WetSettings{native_paper_contact:true,..base};
+            if aged{assert!(!s.set_bound_wet_material_settings(requested,palette.clone(),cure));}
+            else{assert!(!s.set_wet_material_settings(Some(requested)));}
+            assert!(s.wet_material_settings().is_none(),"missing actual paper cannot activate the requested route");
+            s.use_plugins(Arc::clone(&plugins));
+            // Artwork-scoped controls reset on each newly adopted session.
+            assert!(plugins.set_slider(format!("{PAPER}.kind"),6.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.grain"),1.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.size"),1.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.tooth"),1.0).is_some());
+            s.use_plugins(Arc::clone(&plugins));
+            let p=s.shared.lock().plugin_paper.clone().unwrap();
+            let gate=crate::oil_native_path::paper::PaperContact::new(&p).unwrap();
+            assert_eq!((gate.gate(40,80),gate.gate(200,80)),(0,t::ONE));
+            // Native picture owner folds the first 16 columns against
+            // the opposite edge. Only true interior plateaus are constant.
+            // The actual positive contact support is checked separately
+            // immediately before lift, not guessed from these scanlines.
+            assert!(gate.gate(0,80)>0,"native periodic fold is not a black plateau");
+            for xx in 24..105{assert_eq!(gate.gate(xx,80),0);}
+            for xx in 160..240{assert_eq!(gate.gate(xx,80),t::ONE);}
+            s.set_brush_size(0.08);s.set_brush_opacity(0.8);
+            let original=s.current_brush();
+            let before=read(&s);let undo_before=s.info().can_undo;
+            let settings=WetSettings{native_paper_contact:enabled,..base};
+            if aged{assert!(s.set_bound_wet_material_settings(settings,palette.clone(),cure));}
+            else{assert!(s.set_wet_material_settings(Some(settings)));}
+            assert_eq!(read(&s),before);assert_eq!(s.current_brush(),original);
+            stroke(&s,x);
+            let got=read(&s);
+            if enabled&&x==40.{
+                assert_eq!(got,before);assert!(s.wet_material_receipt().is_none());
+                assert_eq!(s.info().can_undo,undo_before,"no contact means no new material history edit");
+            }else{
+                let receipt=s.wet_material_receipt().unwrap();assert!(receipt.deposited>0);
+                let stock=planes::validate_full(planes::Extent::new(256,256).unwrap(),got.1.as_ref().unwrap()).unwrap();
+                for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(receipt.returned_stock[i]),u64::from(receipt.source[i]));}
+                if aged{
+                    let info=s.bound_wet_material_info().unwrap();
+                    assert!(info.aged);assert_eq!(info.palette.id(),palette.as_ref().unwrap().id());
+                    assert!(s.wet_cohort_receipt().unwrap().stroke.is_some());
+                }
+                assert_ne!(got,before);
+                assert!(s.undo().is_some());assert_eq!(read(&s),before);
+                assert!(s.redo().is_some());assert_eq!(read(&s),got);
+                controls.push(receipt.deposited);
+                if enabled{
+                    // Exact current source changes while actual pen is down,
+                    // not an artificial direct mutation of the raw owner.
+                    s.stroke_begin(PointerKind::Stylus,vec![sample(x,0)]);
+                    assert!(plugins.set_slider(format!("{PAPER}.tooth"),0.0).is_some());
+                    s.use_plugins(Arc::clone(&plugins));
+                    s.stroke_add((1..12).map(|i|sample(x,i)).collect());
+                    s.stroke_end(vec![sample(x,12)]);
+                    assert_eq!(read(&s),got);
+                    assert!(s.take_wet_material_notice().is_some_and(|(msg,error)|error&&msg.contains("paper")||error&&msg.contains("cancel")));
+                    let save=folder(if aged{"wet-paper-native-aged"}else{"wet-paper-native-stock"});
+                    assert!(s.save_if_idle(text(&save)).unwrap());
+                    let peer=opened(&save,&gpu);assert_eq!(read(&peer),got);
+                    assert!(peer.wet_material_settings().is_none());
+                    std::fs::remove_dir_all(&save).unwrap();
+                }
+            }
+        }
+        assert_eq!(controls.len(),2);
+        assert_eq!(controls[0],controls[1],"same translated real pen has full contact in source white plateau");
+        assert_eq!(gpu.errors(),0);
+        let _=std::fs::remove_dir_all(&dir);
+        eprintln!("NATIVE WET PAPER CONTACT EXECUTED: aged={aged}, real plugin picture/pen, raw stock and stale controls");
+    }
+    #[test]
+    fn actual_native_wet_paper_contact_closes_black_and_preserves_white_stock(){
+        actual_wet_paper_pen_case(false);
+    }
+    #[test]
+    #[ignore="needs original local CIE references for actual bound spectral material"]
+    fn actual_native_aged_wet_paper_contact_preserves_real_cohort_stock(){
+        actual_wet_paper_pen_case(true);
+    }
+
     #[test]
     fn paper_of_your_own_picture_any_colour_and_a_tooth_reach_the_canvas_and_off_leave_it_as_it_was() {
         const PAPER: &str = INFINITE;

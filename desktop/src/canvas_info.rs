@@ -92,6 +92,7 @@ pub struct CanvasInfo {
     profile: String,
     /// Independent preview target, never assigned to the artwork.
     proof_target: String,
+    uv_report:Option<(u32,Result<procraft_engine::mesh::uv_diagnostic::Report,procraft_engine::mesh::uv_diagnostic::Error>)>,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
     /// The time-lapse recorded so far: its frames and what they take on disk (bytes), and its
@@ -124,6 +125,7 @@ impl CanvasInfo {
             new_photo: None,
             profile: session.profile(),
             proof_target: session.profile(),
+            uv_report:None,
             lapse,
             video: procraft_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),
@@ -365,6 +367,36 @@ impl CanvasInfo {
                     let each: Vec<_> =
                         sets.iter().map(|s| (s.name.as_str(), format!("{} of {}", s.used, s.maximum))).collect();
                     rows(ui, width, &each, 50.0);
+                    egui::CollapsingHeader::new(tr("Selected texture UV diagnostic")).show(ui,|ui|{
+                        use procraft_engine::mesh::uv_diagnostic::{Coverage,SIDE};
+                        let set=session.texture_set();
+                        if self.uv_report.as_ref().is_some_and(|(old,_)|*old!=set){self.uv_report=None;}
+                        ui.small(tr("Read-only sampled UV atlas occupancy, not exact continuous intersection or physical measurement. Includes all geometry sharing this texture set."));
+                        if ui.button(tr("Analyze selected texture set")).clicked(){
+                            self.uv_report=session.model_uv_diagnostic().map(|r|(set,r));
+                        }
+                        if let Some((_,result))=&self.uv_report{
+                            match result{
+                                Err(e)=>{ui.label(tr(e.label()));}
+                                Ok(r)=>{
+                                    ui.label(format!("{} {} · {} triangles · {}px",tr("Texture set"),r.set+1,r.triangles,r.texture_side));
+                                    ui.label(format!("{}: {} / {}",tr("Degenerate UV / geometry"),r.uv_degenerate,r.surface_degenerate));
+                                    ui.label(format!("{}: {}",tr("Triangles outside unit UV"),r.outside_unit));
+                                    if let Some(d)=r.aggregate_texels_per_source_unit{
+                                        ui.label(format!("{}: {d:.3}",tr("Aggregate texels per source coordinate unit (not unique area)")));
+                                    }
+                                    match r.coverage{
+                                        Coverage::Sampled{unused,unique,shared,..}=>{
+                                            ui.label(format!("{SIDE}×{SIDE} · {} {unused} · {} {unique} · {} {shared}",
+                                                tr("Unused"),tr("Unique"),tr("Shared")));
+                                        }
+                                        Coverage::OutsideUnitDomain=>{ui.label(tr("Coverage unavailable: UV outside the unit tile; current model repeats instead of assigning independent UDIM tiles."));}
+                                        Coverage::Budget=>{ui.label(tr("Coverage unavailable: bounded sample work exceeded; no partial count."));}
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
                 ui.add_space(21.0);
                 let kinds = [
