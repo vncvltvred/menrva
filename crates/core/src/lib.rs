@@ -159,6 +159,7 @@ mod modes_open_tests;
 pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
+pub mod oil_curing;
 pub mod oil_studio;
 #[cfg(test)]
 mod open_cost_tests;
@@ -176,6 +177,7 @@ mod pen_pressure_tests;
 mod perceptual_palette;
 mod pick;
 mod pickers;
+pub mod pigment_mixture;
 #[cfg(test)]
 mod psd_fit_tests;
 pub mod scientific_analysis;

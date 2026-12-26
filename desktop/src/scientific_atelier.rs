@@ -33,9 +33,11 @@ enum Tab {
     Film,
     Paper,
     Ground,
+    Pigments,
+    Curing,
 }
 impl Tab {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Scale,
         Self::Values,
         Self::Edges,
@@ -45,6 +47,8 @@ impl Tab {
         Self::Film,
         Self::Paper,
         Self::Ground,
+        Self::Pigments,
+        Self::Curing,
     ];
     fn uses_snapshot(self) -> bool {
         matches!(self, Self::Scale | Self::Values | Self::Edges | Self::Regions | Self::Structure | Self::Ground)
@@ -60,6 +64,8 @@ impl Tab {
             Self::Film => tr("Film Lab"),
             Self::Paper => tr("Paper / Tooth"),
             Self::Ground => tr("Backings"),
+            Self::Curing => tr("Oil Curing"),
+            Self::Pigments => tr("Pigment Lab"),
         }
     }
 }
@@ -319,6 +325,10 @@ pub(crate) struct Atelier {
     film: crate::scientific_film_panel::FilmPanel,
     paper_tooth: crate::scientific_paper_tooth_panel::PaperToothStudio,
     ground: crate::scientific_ground_panel::GroundPanel,
+    curing: crate::oil_curing_panel::CuringPanel,
+    pigment: crate::scientific_pigment_panel::PigmentPanel,
+    pigment_preview_allowed: bool,
+    pigment_preview: Option<u32>,
 }
 impl Default for Atelier {
     fn default() -> Self {
@@ -346,6 +356,10 @@ impl Default for Atelier {
             film: Default::default(),
             paper_tooth: Default::default(),
             ground: Default::default(),
+            curing: Default::default(),
+            pigment: Default::default(),
+            pigment_preview_allowed: false,
+            pigment_preview: None,
         }
     }
 }
@@ -481,7 +495,41 @@ impl Atelier {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
-    /// Full-screen native tool; Close returns to the unchanged artwork.
+    #[cfg(test)]
+    pub(crate) fn fixture_pigment_pair(
+        &mut self,
+        light: &std::path::Path,
+        observer: &std::path::Path,
+    ) -> Result<(), String> {
+        self.tab = Tab::Reference; // Actual tab must still be entered by a click.
+        self.pigment.fixture_original_pair(light, observer)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_pigment_rgb(&self) -> Option<u32> {
+        self.pigment.fixture_rgb()
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_pigment_apply_rect(&self) -> Option<Rect> {
+        self.pigment.fixture_apply_rect()
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_pigment_calculate_rect(&self) -> Option<Rect> {
+        self.pigment.fixture_calculate_rect()
+    }
+
+    pub(crate) fn pigment_tab(&self) -> bool {
+        self.tab == Tab::Pigments
+    }
+    pub(crate) fn allow_pigment_preview(&mut self, allow: bool) {
+        self.pigment_preview_allowed = allow;
+        self.pigment_preview = None;
+    }
+    pub(crate) fn take_pigment_preview(&mut self) -> Option<u32> {
+        self.pigment_preview.take()
+    }
+
+    /// Full-screen native tool; Close returns to the unchanged artwork. An
+    /// explicit pigment preview request may set the ordinary brush color.
     pub(crate) fn show(&mut self, ctx: &Context, session: &Arc<CanvasSession>) -> bool {
         self.read(ctx, session);
         let screen = ctx.content_rect();
@@ -498,7 +546,7 @@ impl Atelier {
                     ui.heading(tr("Scientific Atelier"));
                     if ui.button(tr("Close")).clicked(){close=true;}
                 });
-                ui.small(tr("Read-only display study · original painting, undo, brush and export unchanged."));
+                ui.small(tr("Read-only display study · original painting, undo and export unchanged. Only an explicit Pigment Lab preview request can select the next ordinary brush color."));
                 ui.horizontal_wrapped(|ui|for tab in Tab::ALL{
                     if ui.selectable_label(self.tab==tab,tab.name()).clicked(){self.tab=tab;}
                 });
@@ -507,7 +555,16 @@ impl Atelier {
                     .max_height((body.bottom()-ui.cursor().top()).max(1.)).show(ui,|ui|{
                     if self.tab==Tab::Reference{self.reference.show(ui);return;}
                     if self.tab==Tab::Film{self.film.show(ui);return;}
+                    if self.tab==Tab::Pigments{
+                        self.pigment_preview=self.pigment.show(ui,self.pigment_preview_allowed);
+                        return;
+                    }
                     if self.tab==Tab::Paper{self.paper_tooth.show(ui,session);return;}
+                    if self.tab==Tab::Curing{
+                        // Exact independent sample proposal stays in this study until an
+                        // explicit, separately admitted material-owner action consumes it.
+                        let _=self.curing.show(ui);return;
+                    }
                     self.source_bar(ui,session);
                     // The paired backing proof has its own explicit alpha model.
                     if self.tab!=Tab::Ground{self.settings(ui);}
@@ -541,7 +598,7 @@ impl Atelier {
                                 self.ground.show(ui,&source);
                             }else{ui.label(tr("Source changed; refresh before rendering a backing proof."));}
                         }
-                        Tab::Reference|Tab::Film|Tab::Paper=>{}
+                        Tab::Reference|Tab::Film|Tab::Paper|Tab::Pigments|Tab::Curing=>{}
                     }
                 });
             });
@@ -924,6 +981,70 @@ mod tests {
         assert!(a.read.is_none(), "reference receipt tab does not read canvas source");
     }
     #[test]
+    fn scientific_atelier_curing_actual_tab_is_independent_of_artwork_owner() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let session = CanvasSession::new(64, 64);
+        let before = session.info();
+        let edits = session.edits();
+        let layers = session.layers();
+        let color = session.color();
+        let profile = session.profile();
+        let brush = session.current_brush();
+        let mut a = Atelier::default();
+        a.tab = Tab::Reference;
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |a: &mut Atelier, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 1000.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| assert!(!a.show(ui.ctx(), &session)),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        frame(&mut a, vec![]);
+        let out = frame(&mut a, vec![]);
+        let at = out.shapes.iter().find_map(|s| find(&s.shape, tr("Oil Curing"))).expect("actual Oil Curing tab");
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        frame(&mut a, pointer(true));
+        frame(&mut a, pointer(false));
+        let out = frame(&mut a, vec![]);
+        assert_eq!(a.tab, Tab::Curing);
+        assert!(out.shapes.iter().any(|s| find(&s.shape, tr("Oil Curing Studio")).is_some()));
+        assert!(a.read.is_none() && a.snapshot.is_none(), "native curing tab requests no painting source");
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (before.revision, before.opacity, before.can_undo, before.can_redo)
+        );
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.profile(), profile);
+        assert_eq!(session.current_brush(), brush);
+        assert_eq!(session.live_oil_preset(), None);
+    }
+
+    #[test]
     fn scientific_atelier_film_tab_is_independent_of_native_canvas() {
         let session = CanvasSession::new(4, 4);
         let initial = session.edits();
@@ -1020,7 +1141,6 @@ mod tests {
         assert_eq!(session.edits(), edits);
         assert_eq!(session.profile(), profile);
     }
-
     #[test]
     fn scientific_atelier_paper_tooth_child_opens_by_actual_tab_without_artwork_snapshot() {
         use egui::{Event, Modifiers, PointerButton, RawInput};

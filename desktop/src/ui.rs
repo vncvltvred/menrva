@@ -796,12 +796,33 @@ impl Interface {
             self.show_command_palette(&ctx, session, input);
             return;
         }
-        // A dedicated read-only page suppresses ordinary painting/pen commands before they run.
-        if let Some(atelier) = self.scientific_atelier.as_mut() {
+        // Study blocks ordinary painting/pen commands. Pigment Lab may
+        // return one explicit, in-gamut sRGB preview to the real color
+        // owner; this never commits a paint stroke or spectral material.
+        if self.scientific_atelier.is_some() {
+            let allowed = self.pigment_preview_allowed(session, input);
             self.canvas_rect = Rect::NOTHING;
             input.covered = true;
             input.hover_shown = false;
-            if atelier.show(&ctx, session) {
+            let (close, preview) = if let Some(atelier) = self.scientific_atelier.as_mut() {
+                atelier.allow_pigment_preview(allowed);
+                let close = atelier.show(&ctx, session);
+                (close, atelier.take_pigment_preview())
+            } else {
+                (true, None)
+            };
+            if !close && let Some(rgb) = preview {
+                if allowed && self.pigment_preview_allowed(session, input) {
+                    self.colours.picked(session, rgb);
+                    self.colours.keep();
+                } else {
+                    self.overlays.notice(
+                        tr("The native ordinary paint color target changed; no preview color was applied."),
+                        true,
+                    );
+                }
+            }
+            if close {
                 self.scientific_atelier = None;
             }
             session.set_backdrops(Vec::new());
@@ -835,8 +856,8 @@ impl Interface {
         if seen && let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
             self.overlays.notice(said, true);
         }
-        if seen && let Some((message,warning))=session.take_live_oil_notice(){
-            self.overlays.notice(message,warning);
+        if seen && let Some((message, warning)) = session.take_live_oil_notice() {
+            self.overlays.notice(message, warning);
         }
         // a crop or a smudge the GPU had no memory for
         if seen && let Some(why) = session.take_failure() {
@@ -1044,10 +1065,15 @@ impl Interface {
         if self.bars_hidden {
             // full screen: the canvas alone (the overlays still show)
             self.canvas_rect = Rect::EVERYTHING;
-            if let Some(preset)=session.live_oil_preset(){
-                let p=ui.painter();
-                p.text(ui.max_rect().left_top()+egui::vec2(8.0,8.0),egui::Align2::LEFT_TOP,
-                    format!("LIVE {}",preset.short()),egui::FontId::proportional(11.0),Color32::from_rgb(255,210,128));
+            if let Some(preset) = session.live_oil_preset() {
+                let p = ui.painter();
+                p.text(
+                    ui.max_rect().left_top() + egui::vec2(8.0, 8.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("LIVE {}", preset.short()),
+                    egui::FontId::proportional(11.0),
+                    Color32::from_rgb(255, 210, 128),
+                );
             }
             self.hover_cursor(&ctx, session, &info, input);
             self.overlays.show(ui, &mut self.look, colour, false);
@@ -1125,16 +1151,21 @@ impl Interface {
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
         self.gallery_button = bar.rect(BarButton::Gallery);
-        if let Some(preset)=session.live_oil_preset()
-            && let Some(r)=bar.rect(BarButton::Paint)
+        if let Some(preset) = session.live_oil_preset()
+            && let Some(r) = bar.rect(BarButton::Paint)
         {
             // Passive badge, within the existing actual button, no overlay hit target.
-            let badge=Rect::from_center_size(r.center_bottom()-egui::vec2(0.0,5.0),
-                egui::vec2(r.width().min(36.0),10.0));
-            let p=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("live oil badge")));
-            p.rect_filled(badge,2.0,Color32::from_rgb(36,24,18));
-            p.text(badge.center(),egui::Align2::CENTER_CENTER,preset.short(),
-                egui::FontId::proportional(8.0),Color32::from_rgb(255,210,128));
+            let badge =
+                Rect::from_center_size(r.center_bottom() - egui::vec2(0.0, 5.0), egui::vec2(r.width().min(36.0), 10.0));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("live oil badge")));
+            p.rect_filled(badge, 2.0, Color32::from_rgb(36, 24, 18));
+            p.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                preset.short(),
+                egui::FontId::proportional(8.0),
+                Color32::from_rgb(255, 210, 128),
+            );
         }
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
@@ -4580,6 +4611,40 @@ impl Interface {
             || self.adjustments.takes_keys()
     }
 
+    /// The existing ScientificRoute verifies the actual built-in profile,
+    /// not the display name of an arbitrary imported ICC. Restrict this
+    /// explicit ordinary brush action to a real idle flat native sRGB
+    /// paint layer and no alternative text, mask, plugin, selection or
+    /// spectral material owner. Existing RGB Live Oil may use this next display color.
+    fn pigment_preview_allowed(&self, session: &CanvasSession, input: &Input) -> bool {
+        self.scientific_atelier.as_ref().is_some_and(|a| a.pigment_tab())
+            && input.idle()
+            && !self.text.editing()
+            && !self.transform.on
+            && !self.selection.on
+            && !self.drop.filling()
+            && !session.recolor_on()
+            && session.touch_layer_opacity().is_none()
+            && session.adjustment_shown().adjustment.is_none()
+            && self.overlays.shape.is_none()
+            && session.editing_text().is_none()
+            && !session.has_selection()
+            && session.info().tool == procraft_core::ToolKind::Paint
+            && self.colours.accepts_pigment_preview()
+            && session
+                .scientific_stamp(procraft_core::ScientificSource::Canvas)
+                .is_ok_and(|s| s.route == procraft_core::ScientificRoute::BuiltinSrgb)
+            && session.layers().iter().any(|l| {
+                l.current
+                    && l.kind == procraft_core::LayerType::Paint
+                    && l.visible
+                    && !l.locked
+                    && !l.text
+                    && l.plugin_kind.is_none()
+                    && l.filter.is_none()
+            })
+    }
+
     /// Nothing covers the canvas: no full-screen page or editor is open.
     fn canvas_shown(&self) -> bool {
         !(self.studio.open
@@ -7249,6 +7314,68 @@ mod tests {
         w.session.stop_autosave();
         let _ = std::fs::remove_file(&blocked);
         assert!(told, "never told");
+    }
+
+    #[test]
+    #[ignore = "requires actual local CIE files and a headless native GPU; uses real native color owner"]
+    fn native_spectral_pigment_interface_actual_preview_color_not_artwork_or_oil_recipe() {
+        let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").expect("original CIE D65 local CSV");
+        let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").expect("original CIE 1931 local CSV");
+        let mut w = Window::open(vec2(1100., 2400.), false).expect("native GPU required");
+        assert!(w.session.set_new_profile("Display P3".into()));
+        w.ui.colours.set_rgb(&w.session, 0x123456);
+        w.frame();
+        let initial = w.session.color();
+        let mut atelier = crate::scientific_atelier::Atelier::default();
+        atelier.fixture_pigment_pair(std::path::Path::new(&light), std::path::Path::new(&observer)).unwrap();
+        w.ui.scientific_atelier = Some(atelier);
+        for _ in 0..3 {
+            w.frame();
+        }
+        let tab = w.text_at(tr("Pigment Lab")).expect("real native Pigment Lab tab");
+        w.click(tab);
+        w.frame();
+        assert!(w.ui.scientific_atelier.as_ref().unwrap().pigment_tab());
+        let calculate = w.ui.scientific_atelier.as_ref().unwrap().fixture_pigment_calculate_rect().unwrap();
+        w.click(calculate.center());
+        w.frame();
+        let a = w.ui.scientific_atelier.as_ref().unwrap();
+        let expected = a.fixture_pigment_rgb().expect("actual official in-gamut calculation");
+        let apply = a.fixture_pigment_apply_rect().expect("actual Use preview control");
+        assert_ne!(expected, 0x123456);
+        w.click(apply.center());
+        w.frame();
+        assert_eq!(w.session.color(), initial, "non-sRGB native profile refuses the exact candidate");
+        assert!(w.session.set_new_profile("sRGB IEC61966-2.1".into()));
+        assert!(w.session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Body)));
+        for _ in 0..3 {
+            w.frame();
+        }
+        let before = w.session.info();
+        let before_colour = w.session.color();
+        let before_edits = w.session.edits();
+        let before_layers = w.session.layers();
+        let before_painted = w.painted();
+        let before_oil = w.session.live_oil_preset();
+        let a = w.ui.scientific_atelier.as_ref().unwrap();
+        assert_eq!(a.fixture_pigment_rgb(), Some(expected));
+        assert_eq!(w.session.color(), before_colour, "no automatic color selection on profile change");
+        let apply = a.fixture_pigment_apply_rect().unwrap();
+        w.click(apply.center());
+        w.frame();
+        assert_eq!(crate::colours::to_hex(w.ui.colours.rgb()), expected);
+        let actual = w.session.color();
+        let rgb: [f32; 3] = actual.try_into().expect("native RGB triple");
+        assert_eq!(crate::colours::to_hex(rgb), expected);
+        assert_eq!(w.session.live_oil_preset(), before_oil, "preview is not a physical pigment recipe or mode change");
+        assert_eq!(w.session.edits(), before_edits);
+        assert_eq!(w.session.layers(), before_layers);
+        assert_eq!(w.painted(), before_painted);
+        let after = w.session.info();
+        assert_eq!(
+            (after.revision, after.can_undo, after.can_redo, after.size, after.opacity),
+            (before.revision, before.can_undo, before.can_redo, before.size, before.opacity)
+        );
     }
 
     #[test]

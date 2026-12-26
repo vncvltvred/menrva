@@ -665,6 +665,9 @@ impl Colours {
         self.send(session);
     }
 
+    /// A Pigment Lab preview must not select a mask or a background color.
+    pub(crate) fn accepts_pigment_preview(&self)->bool{!self.on_mask&&!self.background}
+
     /// The brush colour and masks', whichever is in use.
     pub fn brush_and_mask(&self) -> ([f32; 3], [f32; 3]) {
         if self.on_mask { (self.other, self.hsv) } else { (self.hsv, self.other) }

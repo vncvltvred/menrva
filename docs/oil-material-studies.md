@@ -1,0 +1,67 @@
+# Oil material studies and deformable contact
+
+The Scientific Atelier now offers two separate, opt-in model studios.
+
+## Pigment Lab
+
+The finite homogeneous diffuse two-flux model uses separate wavelength-dependent
+absorption K and scattering S on the common 380–780 nm grid in 5 nm increments.
+Mixtures use explicit normalized constituent volume parts under one compatible
+declared formulation and protocol; they are not averaged RGB or K/S ratios.
+Choose the original authored virtual set or import actual separate coefficient
+CSV files. Set film thickness and an ideal or explicitly admitted backing
+spectrum. The model reports reflection, film absorption, backing absorption and
+the original coefficient curves. The kernel also supports constrained fitting
+from two contrasting known drawdowns; that inverse method is not exposed as
+a shortcut for identifying unknown pigments from RGB.
+
+For an sRGB preview import original CIE standard illuminant D65 and 1931 2°
+matching-function CSVs from their source pages. Exact original byte digests and
+full grids must pass the existing CIE parser. The app does not bundle CIE files,
+fabricate observer values, or download anything automatically. The calculation
+reports sampled relative XYZ, the small sampled-white adaptation to D65,
+linear sRGB before clipping, and gamut status. An out-of-gamut or unverified
+display result does not become a native paint color. An explicit in-gamut
+preview selection only changes the next sRGB brush color, including the
+existing RGB Live Oil brush; the current artwork and material history do not
+change. It does not assign a spectral material to the canvas.
+
+Numerical context: [Kubelka's two-flux theory](https://opg.optica.org/josa/abstract.cfm?uri=josa-38-5-448),
+[effective absorption/scattering determination](https://pubmed.ncbi.nlm.nih.gov/19531287/),
+[two-constant model](https://www.tandfonline.com/doi/abs/10.1179/sic.2007.52.4.299),
+[oil-paint calibration limits](https://www.nature.com/articles/s40494-018-0181-6).
+Data: [CIE D65](https://doi.org/10.25039/CIE.DS.hjfjmt59) and
+[CIE 1931](https://doi.org/10.25039/CIE.DS.xvudnb9b), both separately licensed
+CC BY-SA 4.0. Original files were used for validation only.
+
+## Oil Curing
+
+Two independently created virtual film columns have eight depth cells,
+explicit oxygen and volatile transport budgets, precursor, network and retained
+non-network binder-site inventories. Actual oxygen availability limits
+activation; network formation is irreversible in this model. Thickness,
+illustrative oil/medium, boundary oxygen, temperature and reversible humidity
+conditioning affect the modeled profiles. Volatile loss is separate from
+chemical-network development. Time is advanced only by explicit fixed-step
+model controls; nothing advances on render, sleep, reopening or wall-clock
+elapsed time. The studio compares depth curves and numerical inventories, and
+can prepare a model sample's absolute fixed-fraction target.
+
+These are original illustrative parameters, not measured oil kinetics,
+chemical identification, a laboratory drying schedule, conservation advice or
+a physical viscosity calibration. A uniform sample does not identify the
+chemical history of a real painting. The previous RGB relief layer does not
+gain chemical state from this study; no canvas material is changed by the
+study or its transient target.
+
+Research: [Thomson, Oxygen Starvation in Paint and Other Films](https://www.nationalgallery.org.uk/media/15858/thomson1978.pdf),
+[DePolo et al., Comprehensive Characterization of Drying Oil Oxidation and Polymerization](https://doi.org/10.1021/acs.macromol.4c01164),
+[Modugno et al., Relative humidity effects](https://doi.org/10.1038/s41598-019-41893-9),
+[Ranquet et al., Egg yolk in Old Masters' oil paints](https://doi.org/10.1038/s41467-023-36859-5),
+[Structure characterization of cured drying-oil films](https://doi.org/10.1002/app.31260).
+
+Deformable Live Oil round, flat and fan contacts are documented separately in
+[live oil relief](live-oil-relief.md). They work through the real native paint
+path; exact spectral pigments and aged chemistry are not inferred from their
+existing RGB/relief storage. Wet-film material transport is a subsequent owner
+integration, not completed by the studies above.
