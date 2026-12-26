@@ -22,12 +22,15 @@ pub struct Library {
 }
 
 /// Where the app looks for the library, in turn: `PROCRAFT_WEB_VIEW` (a file), beside the app,
-/// then `../lib/procraft/` from it (the packages' `/usr/lib/procraft/`).
+/// then the historical `../lib/procraft/`, followed by native Menrva private
+/// lib64/lib directories (RPM and future native packages).
 pub fn places(app: Option<&Path>, told: Option<PathBuf>) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = told.into_iter().collect();
     if let Some(dir) = app.and_then(Path::parent) {
         places.push(dir.join(abi::FILE));
         places.push(dir.join("../lib/procraft").join(abi::FILE));
+        places.push(dir.join("../lib64/menrva").join(abi::FILE));
+        places.push(dir.join("../lib/menrva").join(abi::FILE));
     }
     places
 }
@@ -83,7 +86,9 @@ mod tests {
     fn a_missing_library_is_told_with_each_place_looked_in() {
         let app = Path::new("/nowhere/procraft-test/bin/menrva");
         let places = places(Some(app), Some(PathBuf::from("/nowhere/told.so")));
-        assert_eq!(places.len(), 3);
+        assert_eq!(places.len(), 5);
+        assert_eq!(places[3], app.parent().unwrap().join("../lib64/menrva").join(abi::FILE));
+        assert_eq!(places[4], app.parent().unwrap().join("../lib/menrva").join(abi::FILE));
         assert!(places[1].ends_with(abi::FILE) && places[2].to_string_lossy().contains("lib/procraft"));
         let Err(why) = find(&places) else { panic!("a library loaded from nowhere") };
         for place in &places {

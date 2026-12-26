@@ -1,0 +1,68 @@
+name: Native Linux RPM qualification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Menrva release tag containing RPM packaging and loader support
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  native:
+    name: RPM / ${{ matrix.distro }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [fedora, opensuse]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - distro: fedora
+            image: registry.fedoraproject.org/fedora:44
+          - distro: opensuse
+            image: registry.opensuse.org/opensuse/leap:16.0
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Validate release identity and download exact payload
+        env:
+          TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$(mktemp)"
+          GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
+          version="$(sed -n 's/^version=//p' "$receipt")"
+          test "$TAG" = "v$version"
+          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          grep -F '../lib64/menrva' desktop/src/web_view/loader.rs >/dev/null
+          mkdir -p input artifacts
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-$ARCH.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B packaging/linux/rpm/build.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --check
+          printf 'MENRVA_RPM_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Native package build and disposable installation
+        env:
+          IMAGE: ${{ matrix.image }}
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" > artifacts/container-image.txt
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$IMAGE" /bin/bash /src/packaging/linux/rpm/native-test.sh "$MENRVA_RPM_VERSION" "$ARCH" "/input/menrva-$MENRVA_RPM_VERSION-linux-$ARCH.tar.gz" /input/SHA256SUMS.txt /out/rpms
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-${{ matrix.distro }}-${{ matrix.arch }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
