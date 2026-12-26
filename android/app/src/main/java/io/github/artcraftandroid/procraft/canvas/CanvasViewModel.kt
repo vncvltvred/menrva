@@ -562,6 +562,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var cursorStyle by mutableStateOf(CursorStyle.entries.getOrElse(interfacePrefs.getInt(CURSOR_STYLE, 2)) { CursorStyle.BRUSH })
         private set
+    /** Some pen drivers report an unvarying maximum hover distance. Keep
+     * actual hover events and optional distance fade separately selectable. */
+    var cursorUsesPenHeight by mutableStateOf(interfacePrefs.getBoolean(CURSOR_USES_PEN_HEIGHT, true))
+        private set
+
+    fun changeCursorUsesPenHeight(on: Boolean) {
+        cursorUsesPenHeight = on
+        interfacePrefs.edit().putBoolean(CURSOR_USES_PEN_HEIGHT, on).apply()
+    }
 
     /**
      * A pen has been sensed held over this screen (kept between runs): until then the screen is as
@@ -674,7 +683,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session?.let { s ->
             if (hovering) {
                 // turned as a stamp laid where it hovers; fading in as the hover goes on
-                val shown = s.cursorHoverAt(at.x, at.y, pen, now / 1000.0, height)
+                val shown = s.cursorHoverAt(at.x, at.y, pen, now / 1000.0, cursorHoverHeight(height, cursorUsesPenHeight))
                 cursorTurn = shown.turn
                 cursorShown = shown.outline
                 cursorFillShown = shown.fill
@@ -11930,6 +11939,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val LIGHT_INTERFACE = "light_interface"
         const val BRUSH_CURSOR = "brush_cursor"
         const val CURSOR_SHOWS = "cursor_shows"
+        const val CURSOR_USES_PEN_HEIGHT = "cursor_uses_pen_height"
         const val PEN_HOVERED = "pen_hovered"
         const val CURSOR_STYLE = "cursor_style"
         const val BRUSH_ON_SCREEN = "brush_on_screen"

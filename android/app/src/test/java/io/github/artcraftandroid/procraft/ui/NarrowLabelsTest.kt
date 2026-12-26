@@ -34,6 +34,30 @@ class NarrowLabelsTest {
     }
 
     @Test
+    fun actualPreferredFallbackScriptsNeverInheritUnrelatedResourceTracking() {
+        assertFalse(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(listOf("ar-EG"), "en-US"))
+        assertFalse(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(listOf("fr", "ar", "en"), "en-US"))
+        assertFalse(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(listOf("und", "ar"), "en-US"))
+        assertTrue(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(listOf("en", "ar"), "ar"))
+        assertTrue(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(listOf("en"), "ar"))
+        assertFalse(io.github.artcraftandroid.procraft.preferredScriptsTakeTracking(emptyList(), "ar"))
+        assertTrue(source("ui/Type.kt").contains("procraft.interfaceTakesTracking(LocalConfiguration.current.locales"))
+    }
+
+    @Test
+    fun theGalleryOffersTheExistingLanguageSettingAndAdjustmentTitleFitsAvailableWidth() {
+        val about = source("ui/GalleryScreen.kt").substringAfter("private fun AboutApp(").substringBefore("// as measured:")
+        assertTrue(about.contains("Text(tr(\"Language\")"))
+        assertTrue(about.contains("io.github.artcraftandroid.procraft.SettingsActivity::class.java"))
+        assertTrue(about.contains(".background(AboutButtonFill).clickable(onClick = onRecover)"))
+        val settings = source("SettingsActivity.kt")
+        assertTrue(settings.contains("\"\" to listOf(Language)"))
+        val adjustments = source("ui/AdjustmentsUi.kt").substringAfter("Text(tr(\"Adjustments\")").substringBefore("Column(")
+        assertTrue(adjustments.contains("Modifier.fillMaxWidth().padding(end = 12.dp)"))
+        assertTrue(adjustments.contains("maxFontSize = 24.sp"))
+    }
+
+    @Test
     fun aSetsNameTakesItsCellsWholeWidthAndGalleryFitsItsButton() {
         val library = source("ui/BrushLibrary.kt")
         // the name beside the icon gets all the room there, not only what it measured (a hair short)

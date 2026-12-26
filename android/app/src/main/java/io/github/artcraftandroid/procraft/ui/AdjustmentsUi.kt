@@ -118,7 +118,9 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modif
             }
         } else {
             Box(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, top = 22.5.dp)) {
-                Text(tr("Adjustments"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(tr("Adjustments"), color = Pc.PanelTitle, fontWeight = FontWeight.Bold, maxLines = 1,
+                    modifier = Modifier.fillMaxWidth().padding(end = 12.dp),
+                    autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 17.sp, maxFontSize = 24.sp, stepSize = 0.5.sp))
             }
         }
         Column(

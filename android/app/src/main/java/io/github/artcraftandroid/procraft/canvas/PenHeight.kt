@@ -17,6 +17,11 @@ internal fun penHeight(distance: Float, least: Float?, most: Float?): Float? {
     return ((distance - least) / span).coerceIn(0f, 1f)
 }
 
+/** Explicit local override for inaccurate distance sensors. Unknown
+ * height keeps the real hover transition while disabling only height fade. */
+internal fun cursorHoverHeight(reported: Float?, usesPenHeight: Boolean): Float? =
+    if (usesPenHeight) reported else null
+
 /** How high the pen of hover event [e] is (see [penHeight]). */
 internal fun penHeight(e: MotionEvent): Float? {
     val range = e.device?.getMotionRange(MotionEvent.AXIS_DISTANCE, e.source) ?: return null

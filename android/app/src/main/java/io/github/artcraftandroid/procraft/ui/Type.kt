@@ -39,9 +39,6 @@ import io.github.artcraftandroid.procraft.core.Plugins
 /** Letter spacing that brings the bundled face to the measured text widths (over 18–24 pt labels). */
 private const val TRACKING = -0.045f
 
-/** The languages among the interface's written in scripts other than Latin, Cyrillic and Greek. */
-private val UNTRACKED_LANGUAGES = setOf("ar", "fa", "ur", "he", "hi", "mr", "ne", "bn", "pa", "gu", "ta", "te", "kn", "ml", "si", "th", "lo", "km", "my", "ja", "ko", "zh")
-
 /**
  * Whether the interface's text in [language] (a language tag) takes [TRACKING]: in the scripts the
  * bundled face was measured in (Latin, Cyrillic, Greek), yes; in others (Arabic, the Indian
@@ -49,12 +46,7 @@ private val UNTRACKED_LANGUAGES = setOf("ar", "fa", "ur", "he", "hi", "mr", "ne"
  * script's letters out without letter spacing but measures them with it, so a label sized to its
  * word came out too narrow for it and wrapped its last letter or two out of sight (Arabic: discord).
  */
-internal fun takesTracking(language: String): Boolean {
-    val parts = language.split('-', '_').filter { it.isNotEmpty() }
-    val script = parts.drop(1).firstOrNull { it.length == 4 && it.all(Char::isLetter) }
-    if (script != null) return script.lowercase() in setOf("latn", "cyrl", "grek")
-    return parts.firstOrNull()?.lowercase() !in UNTRACKED_LANGUAGES
-}
+internal fun takesTracking(language: String): Boolean = io.github.artcraftandroid.procraft.uiScriptTakesTracking(language)
 
 /** The interface's text: Inter from [assets], [tracked] in the scripts that take it ([takesTracking]), no font padding. */
 internal fun interfaceTextStyle(assets: android.content.res.AssetManager, tracked: Boolean): TextStyle {
@@ -76,7 +68,7 @@ internal fun interfaceTextStyle(assets: android.content.res.AssetManager, tracke
 fun ProCraftTheme(interfaceSize: Float = 1f, clear: Clearance = Clearance(), content: @Composable () -> Unit) {
     val assets = LocalContext.current.assets
     // (in the interface's language's script)
-    val tracked = takesTracking(LocalConfiguration.current.locales.get(0)?.toLanguageTag().orEmpty())
+    val tracked = io.github.artcraftandroid.procraft.interfaceTakesTracking(LocalConfiguration.current.locales.get(0)?.toLanguageTag().orEmpty())
     val text = remember(assets, tracked) { interfaceTextStyle(assets, tracked) }
     val typography = remember(text) {
         val t = Typography()

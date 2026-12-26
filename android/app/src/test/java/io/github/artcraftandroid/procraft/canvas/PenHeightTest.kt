@@ -2,6 +2,7 @@ package io.github.artcraftandroid.procraft.canvas
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PenHeightTest {
@@ -23,6 +24,20 @@ class PenHeightTest {
         assertNull(penHeight(3f, 0f, 0f))
         assertNull(penHeight(3f, 5f, 1f))
         assertNull(penHeight(Float.NaN, 0f, 255f))
+    }
+
+    @Test
+    fun unreliableReportedHeightCanBeIgnoredWithoutChangingDefaultHover() {
+        assertEquals(1f, cursorHoverHeight(1f, true)!!, 0f)
+        assertEquals(0.35f, cursorHoverHeight(0.35f, true)!!, 0f)
+        assertNull(cursorHoverHeight(null, true))
+        assertNull(cursorHoverHeight(1f, false))
+        assertNull(cursorHoverHeight(0.35f, false))
+        val vm = java.io.File("src/main/java/io/github/artcraftandroid/procraft/canvas/CanvasViewModel.kt").readText()
+        assertTrue(vm.contains("cursorHoverHeight(height, cursorUsesPenHeight)"))
+        assertTrue(vm.contains("interfacePrefs.getBoolean(CURSOR_USES_PEN_HEIGHT, true)"))
+        val ui = java.io.File("src/main/java/io/github/artcraftandroid/procraft/ui/ActionsPanel.kt").readText()
+        assertTrue(ui.contains("vm.changeCursorUsesPenHeight(it)"))
     }
 
     @Test

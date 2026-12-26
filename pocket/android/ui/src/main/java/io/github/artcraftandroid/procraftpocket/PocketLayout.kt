@@ -111,7 +111,7 @@ object PocketSize {
      * for 138.3, Actions 79.8 for 80, Gradient Library 149.8 for 153.7; without it 134.2, 76.9 and
      * 142.5). Other words take none ([PocketTypography]).
      */
-    val TitleTracking = 0.5.sp
+    val TitleTracking get() = if (io.github.artcraftandroid.procraft.interfaceTakesTracking()) 0.5.sp else 0.sp
     val SheetRoundButton = 43.dp
     val RowHeight = 44.dp
     val RowPitch = 45.dp

@@ -29,6 +29,16 @@ class PocketHelpLogTest {
     }
 
     @Test
+    fun galleryExposesTheActualSettingsRouteWithoutOpeningArtwork() {
+        val gallery = source("PocketGalleryScreen.kt")
+        val title = gallery.substringAfter("if (stack == null) {\n                // Language").substringBefore("} else StackTitle")
+        assertTrue(title.contains("Text(tr(\"Language\")"))
+        assertTrue(title.contains("clickable { openAppSettings(context) }"))
+        assertTrue(source("PocketTools.kt").contains("Intent.ACTION_APPLICATION_PREFERENCES).setPackage(context.packageName)"))
+        assertTrue(source("PocketLayout.kt").contains("if (io.github.artcraftandroid.procraft.interfaceTakesTracking()) 0.5.sp else 0.sp"))
+    }
+
+    @Test
     fun theAppSharesItsLogFromHereAsTheFullInterfaceDoes() {
         val app = "../../../android/app/src/main/java/io/github/artcraftandroid/procraft"
         // the same log, share sheet and words as the full interface's Help

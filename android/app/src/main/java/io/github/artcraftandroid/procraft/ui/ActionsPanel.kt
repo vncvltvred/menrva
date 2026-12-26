@@ -688,6 +688,9 @@ private fun CursorPage(vm: CanvasViewModel, onBack: () -> Unit) {
         ChoiceGroup(listOf(tr("Show while hovering"), tr("Show while painting"), tr("Show both")), vm.cursorShows.ordinal) {
             vm.changeCursorShows(CanvasViewModel.CursorShows.entries[it])
         }
+        Group(listOf(Toggle(tr("Fade cursor with pen height"), vm.cursorUsesPenHeight) { vm.changeCursorUsesPenHeight(it) }))
+        Text(tr("Turn off if your pen reports an unreliable hover distance."), color = CursorHeading,
+            fontSize = 12.sp, modifier = Modifier.padding(start = 14.dp, top = 6.dp, end = 12.dp))
         Text(tr("Brush outline style"), color = CursorHeading, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 28.dp, bottom = 8.dp))
         ChoiceGroup(listOf(tr("High contrast"), tr("Active color"), tr("Per brush")), vm.cursorStyle.ordinal) {
             vm.changeCursorStyle(CanvasViewModel.CursorStyle.entries[it])

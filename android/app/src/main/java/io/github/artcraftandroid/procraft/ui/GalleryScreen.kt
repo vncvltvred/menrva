@@ -2033,6 +2033,17 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
             )
         }
         Box(
+            Modifier.align(Alignment.TopCenter).padding(top = AboutButtonTop - 50.dp).size(220.dp, 38.dp).clip(RoundedCornerShape(8.dp))
+                .background(AboutButtonFill).clickable {
+                    runCatching {
+                        context.startActivity(android.content.Intent(context, io.github.artcraftandroid.procraft.SettingsActivity::class.java))
+                    }.onSuccess { onClose() }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(tr("Language"), color = AboutButtonInk, fontSize = 15.sp, maxLines = 1)
+        }
+        Box(
             Modifier.align(Alignment.TopCenter).padding(top = AboutButtonTop).size(220.dp, 38.dp).clip(RoundedCornerShape(8.dp))
                 .background(AboutButtonFill).clickable(onClick = onRecover),
             contentAlignment = Alignment.Center,

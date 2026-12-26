@@ -176,11 +176,14 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
             keyboard?.show()
         }
     }
-    // the bar rides on the keyboard: put away, it goes with it
+    // Software keyboard: ride above its real height. A connected hardware
+    // keyboard can type with no IME pixels; keep Edit style at the bottom.
     val reach = rememberKeyboardReach()
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val reachDp = with(androidx.compose.ui.platform.LocalDensity.current) { reach.toDp() }
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { covered = it.height }.padding(bottom = reachDp)) {
-        if (vm.textStyleOpen) TextStyleSheet(vm, info) else if (reach > 0) TextBar(vm)
+        if (vm.textStyleOpen) TextStyleSheet(vm, info)
+        else if (textActionBarVisible(reach, configuration.keyboard, configuration.hardKeyboardHidden)) TextBar(vm)
     }
 }
 
@@ -189,6 +192,14 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
  * sheet is open, as the sheet has the keyboard's place (its keyboard button swaps them back).
  */
 internal fun textTouchBringsKeyboard(styleOpen: Boolean): Boolean = !styleOpen
+
+/** Actual IME reach or a present, usable physical keyboard. Connecting
+ * hardware must not make text styling unreachable. Preserve the ordinary
+ * hidden software-only keyboard behavior and style-sheet owner. */
+internal fun textActionBarVisible(reach: Int, keyboard: Int, hardKeyboardHidden: Int): Boolean =
+    reach > 0 || ((keyboard == android.content.res.Configuration.KEYBOARD_QWERTY ||
+        keyboard == android.content.res.Configuration.KEYBOARD_12KEY) &&
+        hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES)
 
 /** Less of the window than this share between its bottom and what shows above is a system bar, not a keyboard. */
 private const val KEYBOARD_LEAST = 0.15f

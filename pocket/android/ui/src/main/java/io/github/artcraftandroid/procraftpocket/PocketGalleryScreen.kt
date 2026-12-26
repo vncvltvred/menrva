@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -192,7 +193,16 @@ fun PocketGallery(vm: PocketViewModel) {
             val titleX = if (landscape) side else PocketSize.GalleryTitleX
             val titleTop = if (landscape) 26.dp else top + PocketSize.GalleryTitleTop
             val stack = vm.openStack
-            if (stack == null) Wordmark(Modifier.padding(start = titleX, top = titleTop)) else StackTitle(stack.name, titleX, titleTop) { vm.closeStack() }
+            if (stack == null) {
+                // Language is now reachable without opening or creating artwork.
+                Row(Modifier.fillMaxWidth().padding(start = titleX, top = titleTop, end = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Wordmark(Modifier.weight(1f))
+                    Text(tr("Language"), color = c.galleryTitle, maxLines = 1,
+                        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 15.sp, stepSize = 0.5.sp),
+                        modifier = Modifier.widthIn(max = 108.dp).clickable { openAppSettings(context) }.padding(8.dp))
+                }
+            } else StackTitle(stack.name, titleX, titleTop) { vm.closeStack() }
             LazyVerticalGrid(
                 GridCells.Fixed(grid.columns),
                 Modifier.fillMaxSize(),
@@ -383,7 +393,8 @@ private fun Wordmark(modifier: Modifier) {
             withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("ProCraft") }
             append(" Pocket")
         },
-        modifier.height(42.dp), color = c.galleryTitle, fontSize = 34.sp, letterSpacing = PocketSize.TitleTracking,
+        modifier.height(42.dp), color = c.galleryTitle, letterSpacing = PocketSize.TitleTracking, maxLines = 1,
+        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 20.sp, maxFontSize = 34.sp, stepSize = 0.5.sp),
     )
 }
 

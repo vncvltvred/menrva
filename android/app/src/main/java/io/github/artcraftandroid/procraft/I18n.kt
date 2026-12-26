@@ -21,7 +21,7 @@ class ProCraftApplication : Application() {
     }
 }
 
-private var preferred = emptyList<String>()
+@Volatile private var preferred = emptyList<String>()
 @Volatile private var messages = emptyMap<String, String>()
 
 /** The core's words for languages (its catalog), a stand-in's in the JVM's tests, which have no core. */
@@ -87,6 +87,35 @@ internal fun languagePicked(context: Context, tags: List<String>) {
 
 /** The languages the words are in now. */
 internal fun languageShown(): List<String> = preferred
+
+/** The shared art interface's deliberate title tracking is suitable only
+ * for its measured Latin, Cyrillic and Greek scripts, not joined scripts. */
+private val UNTRACKED_UI_LANGUAGES = setOf("ar", "fa", "ur", "he", "hi", "mr", "ne", "bn", "pa", "gu", "ta", "te", "kn", "ml", "si", "th", "lo", "km", "my", "ja", "ko", "zh")
+
+internal fun uiScriptTakesTracking(language: String): Boolean {
+    val parts = language.substringBefore('.').substringBefore('@').split('-', '_').filter { it.isNotEmpty() }
+    val script = parts.drop(1).firstOrNull { it.length == 4 && it.all(Char::isLetter) }
+    if (script != null) return script.lowercase() in setOf("latn", "cyrl", "grek")
+    return parts.firstOrNull()?.lowercase() !in UNTRACKED_UI_LANGUAGES
+}
+
+/**
+ * The native catalog takes fallback language entries until explicit
+ * English. Use the actual preferred words, not a possibly unrelated
+ * activity-resource locale (pre-13 or a mixed fallback catalog). If any
+ * possible displayed catalog uses an unmeasured script, conservatively
+ * omit tracking across the interface. Never change the actual locale.
+ */
+internal fun preferredScriptsTakeTracking(tags: List<String>, fallback: String = ""): Boolean {
+    for (tag in tags.ifEmpty { listOf(fallback) }) {
+        val base = tag.substringBefore('.').substringBefore('@').split('-', '_').firstOrNull()?.lowercase()
+        if (base == "en") break
+        if (!uiScriptTakesTracking(tag)) return false
+    }
+    return true
+}
+internal fun interfaceTakesTracking(fallback: String = ""): Boolean =
+    preferredScriptsTakeTracking(languageShown(), fallback)
 
 /**
  * The language an activity's interface was made in. Back in sight with the words in another (one
