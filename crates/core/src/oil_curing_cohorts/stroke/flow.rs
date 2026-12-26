@@ -169,8 +169,9 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
             if !dest.writable{continue;}
             let slope=src.height.saturating_sub(dest.height);
             let level=scale(response(slope,rates),rates.leveling)/4;
-            let directed=scale(drag,directional(motion,d));
-            *offer=(directed+level).min(CELL_CAP-dest.height);
+            let direction=directional(motion,d);
+            let directed=scale(drag,direction);
+            *offer=rates.flow_offer(directed+level,slope,touch,direction).min(CELL_CAP-dest.height);
         }
         *out=distribute(wanted,cap);
     }
@@ -266,6 +267,42 @@ mod tests{
     fn pulse<'a>(l:&Layer,allowed:&'a[bool],touch:&'a[u16],m:Motion)->FlowPulse<'a>{
         FlowPulse{contact:Pulse{rect:extent(l),writable:allowed,touch},motion:m}
     }
+    #[test]
+    fn shared_yield_face_gate_reduces_actual_two_age_transfer_without_chemical_changes(){
+        let mut l=layer(2,1);
+        let old=add(&mut l,0,[4000,0,0,0,4000],0.5);
+        l.advance(l.owner(),Environment::default(),8*24).unwrap();
+        let fresh=add(&mut l,0,[0,4000,0,0,4000],2.0);
+        assert_ne!(old,fresh);
+        assert!(l.cell(0).unwrap().fixed().volume()>0);
+        let original=l.encode();
+        let p=pulse(&l,&[true;2],&[ONE/4,0],motion(ONE as i16,0));
+        let r=rates(ONE,0);
+        let base=stage_with_flow(&l,l.owner(),None,65535,&[p],r).unwrap().unwrap();
+        let gated=stage_with_flow(&l,l.owner(),None,65535,&[p],
+            Rates{yield_threshold:ONE/8,..r}).unwrap().unwrap();
+        assert!(base.flow().moved>0&&gated.flow().moved>0);
+        assert_eq!(gated.flow().moved,base.flow().moved/2);
+        assert_eq!(gated.flow().edges,1);
+        assert_eq!(gated.flow().signed,[gated.flow().moved as i64,0]);
+        assert_eq!(gated.after().custody(),l.custody());
+        assert_eq!(gated.after().clock(),l.clock());
+        assert_eq!(gated.after().cohorts(),l.cohorts());
+        assert_eq!(gated.after().cell(0).unwrap().fixed(),l.cell(0).unwrap().fixed());
+        for id in [old,fresh] {
+            assert_eq!(gated.after().cohort(id),l.cohort(id));
+            assert_eq!(gated.after().cohort_custody(id),l.cohort_custody(id));
+            assert!(gated.flow().cohorts.iter().any(|f|f.cohort==id));
+        }
+        assert!(stage_with_flow(&l,l.owner(),None,65535,&[p],
+            Rates{yield_threshold:ONE/4,..r}).unwrap().is_none());
+        assert!(stage_with_flow(&l,l.owner(),None,65535,&[p],
+            Rates{yield_threshold:ONE,..r}).unwrap().is_none());
+        assert!(matches!(stage_with_flow(&l,l.owner(),None,65535,&[p],
+            Rates{yield_threshold:ONE+1,..r}),Err(Error::Amount)));
+        assert_eq!(l.encode(),original);
+    }
+
     #[test]
     fn exact_one_face_per_real_pulse_preserves_age_and_signed_custody(){
         let mut l=layer(3,1);

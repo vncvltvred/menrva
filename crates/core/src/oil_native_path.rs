@@ -82,7 +82,7 @@ pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dab
         let motion=planes::directional_motion(tangent,t::ONE).map_err(|_|Error::Transport)?;
         let allowed=vec![true;roi.pixels()]; // native owner explicitly refuses even partial selections
         let mut contact=planes::raster_contact(extent,roi,item.dab,item.tip,&allowed,motion).map_err(|_|Error::Transport)?;
-        if let Some(p)=paper{p.apply(roi,&mut contact).map_err(|_|Error::Transport)?;}
+        if let Some(p)=paper{p.apply_for_tip(roi,&mut contact,item.tip).map_err(|_|Error::Transport)?;}
         let report=field.step(&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
         aggregate.moved+=report.moved;
         aggregate.flux_edges+=report.flux_edges;

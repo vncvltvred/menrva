@@ -159,7 +159,7 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow:bool) -> Re
     if rates.setting != 0 || (!flow && (rates.drag != 0 || rates.leveling != 0)) {
         return Err(Error::Unsupported);
     }
-    if [rates.mobility,rates.viscosity,rates.pickup,rates.deposit,rates.drag,rates.leveling].into_iter().any(|n|n>ONE) {
+    if [rates.mobility,rates.viscosity,rates.pickup,rates.deposit,rates.drag,rates.leveling,rates.yield_threshold].into_iter().any(|n|n>ONE) {
         return Err(Error::Amount);
     }
     let mut cells = 0usize;
@@ -184,7 +184,10 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow:bool) -> Re
     // Per cell: row grouping, <=4 constituent pickup, <=65 distinct lot
     // shares/channel samples in worst case, plus bounded book lookup. Skip
     // actual zero contacts in the pulse, but charge their whole raster ROI.
-    let per_cell=64 + (layer.cohorts.len() as u64+2)*12 + if flow{192}else{0};
+    // Four optional per-face threshold evaluations, conservatively charged
+    // only when flow and the new gate are enabled (zero preserves the old budget).
+    let yield_work=if flow&&rates.yield_threshold!=0{32}else{0};
+    let per_cell=64 + (layer.cohorts.len() as u64+2)*12 + if flow{192+yield_work}else{0};
     if (cells as u64).saturating_mul(per_cell)>MAX_STROKE_WORK {
         return Err(Error::Limit);
     }

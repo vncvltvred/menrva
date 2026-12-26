@@ -70,7 +70,7 @@ pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Re
         }else{Motion::default()};
         let allowed=vec![true;r.pixels()];
         let mut raster=planes::raster_contact(extent,r,d.dab,d.tip,&allowed,motion)?;
-        if let Some(p)=paper{p.apply(r,&mut raster)?;}
+        if let Some(p)=paper{p.apply_for_tip(r,&mut raster,d.tip)?;}
         contact.push((r,raster,motion));
     }
     let staged=if flow_enabled{

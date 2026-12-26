@@ -406,6 +406,9 @@ pub fn dab_roi(extent:Extent,dab:Dab)->Result<Option<Rect>,Error> {
 /// Relative geometry only; neither pressure alpha nor stock authority.
 pub(crate) trait AnalyticContact{
     fn raster(&self,center:[f64;2],radius:f64,rect:Rect)->Result<Vec<f32>,Error>;
+    /// Actual settled normalized contact load, independently of the native stamp alpha.
+    /// A geometry-only source must not invent a pressure for a physical support gate.
+    fn normal_load(&self)->Option<f64>{None}
 }
 #[derive(Clone,Copy)]
 pub struct Tip<'a>{side:usize,alpha:&'a[u8],continuous:Option<&'a dyn AnalyticContact>}
@@ -417,6 +420,7 @@ impl<'a> Tip<'a>{
     pub(crate) fn continuous(footprint:&'a dyn AnalyticContact)->Self{
         Self{side:0,alpha:&[],continuous:Some(footprint)}
     }
+    pub(crate) fn normal_load(self)->Option<f64>{self.continuous.and_then(|f|f.normal_load())}
     fn at(self,x:i64,y:i64)->f64 {
         if x<0||y<0||x>=self.side as i64||y>=self.side as i64{0.0}
         else{f64::from(self.alpha[y as usize*self.side+x as usize])/255.0}

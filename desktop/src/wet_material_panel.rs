@@ -83,7 +83,9 @@ impl WetMaterialPanel {
         if let Some(active)=session.wet_material_settings() {
             ui.strong(format!("{} · {} / {}",tr("Active"),slot_label(active.material,active_palette.as_deref()),active.bristle.label()));
             ui.label(if active.continuous_contact{tr("Continuous contact active")}else{tr("Cached contact active")});
+            if active.ribbon_strain>0{ui.small(format!("{}: {}",tr("Compliant ribbon strain active"),active.ribbon_strain));}
             if active.native_paper_contact{ui.small(tr("Native paper contact active"));}
+            if active.pressure_paper_reach{ui.small(tr("Pressure-sensitive paper reach active"));}
             if ui.button(tr("Use active settings as draft")).clicked(){
                 self.draft=active;
                 if let Some(cure)=session.wet_cure_settings(){self.cure=cure;}
@@ -130,8 +132,24 @@ impl WetMaterialPanel {
         control(ui,&mut self.draft.binder_share,tr("Binder share"));
         ui.strong(tr("Transport and contact"));
         ui.checkbox(&mut self.draft.continuous_contact,tr("Continuous bristle contact"));
+        if !self.draft.continuous_contact{self.draft.ribbon_strain=0;}
+        ui.add_enabled_ui(self.draft.continuous_contact,|ui|{
+            control(ui,&mut self.draft.ribbon_strain,tr("Compliant ribbon strain"));
+        });
+        if self.draft.ribbon_strain>0{
+            ui.small(tr("Bristle contact stretches along real motion, narrows across it, remembers turns and relaxes if motion settles. Zero keeps the original analytic footprint. This virtual geometry is not measured bristle mechanics or extra opacity."));
+        }
         ui.checkbox(&mut self.draft.native_paper_contact,tr("Use active paper tooth for material contact"));
+        let reach_available=self.draft.continuous_contact&&self.draft.native_paper_contact;
+        if !reach_available{self.draft.pressure_paper_reach=false;}
+        ui.add_enabled(reach_available,egui::Checkbox::new(&mut self.draft.pressure_paper_reach,
+            tr("Pressure-sensitive paper reach")));
         ui.small(tr("Uses the current native paper grain with its real scale, strength and tooth on pen down. This gates contact; it is not absorption. Leveling remains a separate material process."));
+        if !reach_available{
+            ui.small(tr("Pressure-sensitive paper reach requires both continuous bristle contact and active paper tooth."));
+        }else if self.draft.pressure_paper_reach{
+            ui.small(tr("The settled bristle load reaches deeper into the paper tooth as it increases. This is virtual contact geometry, not calibrated force, paper absorption or additional opacity."));
+        }
         if self.draft.native_paper_contact&&!session.wet_native_paper_available(){
             ui.colored_label(ui.visuals().warn_fg_color,tr("Choose a valid native Paper plugin source before applying this draft."));
         }
@@ -140,6 +158,8 @@ impl WetMaterialPanel {
         control(ui,&mut self.draft.viscosity,tr("Viscosity"));
         control(ui,&mut self.draft.drag,tr("Directional drag"));
         control(ui,&mut self.draft.leveling,tr("Leveling"));
+        control(ui,&mut self.draft.yield_threshold,tr("Yield threshold (virtual)"));
+        ui.small(tr("Optional local resistance to face flow: weak drag or shallow height-driven leveling can stop while stronger admitted drives can still move mobile material. Zero retains the original flow; pickup and deposit are independent. This is not measured yield stress."));
         if self.bound&&self.chronological{
             ui.small(tr("Age-tracked motion transfers only mobile material between adjacent cells, preserving its recorded age. Directional drag follows settled brush contact; leveling uses local film-height differences inside the stroke. Fixed material stays in place. These are bounded virtual controls, not calibrated fluid dynamics."));
             ui.collapsing(tr("Fresh supply chemistry"),|ui|{

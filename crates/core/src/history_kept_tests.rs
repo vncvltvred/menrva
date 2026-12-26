@@ -1367,6 +1367,112 @@ fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens(){
     eprintln!("CONTINUOUS WET NATIVE EXECUTED: actual cached / analytic pen, five-channel custody, replay, history and reopened material");
 }
 
+// Exercise the true native owner, not a synthetic brush load or standalone mask.
+// Compare enabled and neutral on the very same artwork after exact undo.
+fn actual_native_ribbon_case(age:Option<bool>){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings,WetReceipt},
+        oil_transport_planes as planes,oil_transport as t};
+    let gpu=gpu().expect("native ribbon material proof requires GPU");
+    let dir=folder(match age{None=>"native-ribbon-kind3",Some(false)=>"native-ribbon-kind4",Some(true)=>"native-ribbon-aged"});
+    let extent=planes::Extent::new(96,96).unwrap();
+    let s=new_canvas(&gpu,96,96);
+    let palette=age.map(|_|crate::oil_render::spectral_fixture_pair()[0].clone());
+    let cure=age.filter(|&v|v).map(|_|CureSettings::default());
+    #[derive(Debug,PartialEq,Eq)]
+    struct Actual{visible:Vec<u8>,raw:Option<Vec<Vec<u8>>>,binding:Option<menrva_engine::material_binding::MaterialBinding>}
+    let actual=|session:&CanvasSession|{
+        let mut g=session.shared.lock();let st=&mut *g;let id=st.doc.current();
+        let (c,gpu)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(gpu,&mut st.doc,None);
+        let visible=c.read_layer(gpu,id).unwrap();let store=c.store(id);
+        let raw=store.map(|v|v.planes.iter().map(|id|c.read_layer(gpu,*id).unwrap()).collect());
+        let binding=store.and_then(|v|v.material.clone());
+        Actual{visible,raw,binding}
+    };
+    let steps=|session:&CanvasSession|session.shared.lock().canvas.as_ref().unwrap().steps_made();
+    let settings=WetSettings{continuous_contact:true,stroke_load:850_000,deposit:32,
+        mobility:0,drag:0,leveling:0,pickup:0,..WetSettings::default()};
+    let set=|session:&CanvasSession,recipe:WetSettings|{
+        if age.is_some(){session.set_bound_wet_material_settings(recipe,palette.clone(),cure)}
+        else{session.set_wet_material_settings(Some(recipe))}
+    };
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let brush=s.current_brush();let color=s.color();
+    let initial=actual(&s);assert!(initial.raw.is_none());
+    let initial_steps=steps(&s);
+    assert!(!set(&s,WetSettings{continuous_contact:false,ribbon_strain:1,..settings}));
+    assert!(!set(&s,WetSettings{ribbon_strain:1025,..settings}));
+    assert_eq!(actual(&s),initial);assert_eq!(steps(&s),initial_steps);
+    let stroke=|session:&CanvasSession,moving:bool,pressure:f32,predict:bool,batched:bool|{
+        let sample=|i:u32|PenSample{
+            x:if moving{25.+i.min(12) as f32*2.}else{40.},
+            y:if moving{40.+i.saturating_sub(12) as f32*2.}else{40.},
+            pressure,time_ms:100.+f64::from(i)*6.,tilt:0.5,orientation:0.7,roll:0.,
+        };
+        session.stroke_begin(PointerKind::Stylus,vec![sample(0)]);
+        if predict{session.stroke_predict(vec![PenSample{x:90.,y:90.,..sample(2)}]);}
+        if batched{session.stroke_add((1..20).map(sample).collect());}
+        else{for i in 1..20{session.stroke_add(vec![sample(i)]);}}
+        session.stroke_end(vec![sample(20)]);
+    };
+    let run=|session:&CanvasSession,strength:u16,moving:bool,pred:bool,batched:bool|{
+        assert!(set(session,WetSettings{ribbon_strain:strength,..settings}));
+        assert_eq!(actual(session),initial);
+        stroke(session,moving,0.85,pred,batched);
+        let r:WetReceipt=session.wet_material_receipt().expect("actual ribbon material receipt");
+        assert!(r.deposited>0&&r.continuous_dabs>0);
+        assert_eq!(r.introduced,settings.stroke_load);
+        assert_eq!((r.picked,r.moved,r.fixed),(0,0,0));
+        let now=actual(session);
+        let stock=planes::validate_full(extent,now.raw.as_ref().unwrap()).unwrap();
+        for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(r.returned_stock[i]),u64::from(r.source[i]));}
+        assert_eq!(r.deposited+r.returned as u64,u64::from(r.introduced));
+        assert!(r.returned>0,"fixture must use finite unsaturated charge");
+        assert!((82..96).all(|y|(82..96).all(|x|now.visible[(y*96+x)*4+3]==0)), "prediction remains invisible");
+        if let Some(p)=&palette{
+            let info=session.bound_wet_material_info().unwrap();
+            assert_eq!(info.palette.id(),p.id());
+            assert_eq!(info.aged,age.unwrap());
+            if info.aged{assert!(session.wet_cohort_receipt().unwrap().stroke.is_some());}
+        }
+        assert_eq!(session.current_brush(),brush);assert_eq!(session.color(),color);
+        (now,r)
+    };
+    // A stationary touch has no directional stimulus or prior strain.
+    let neutral_point=run(&s,0,false,false,true);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),initial);
+    assert_eq!(run(&s,1024,false,false,true),neutral_point);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),initial);
+    let neutral=run(&s,0,true,false,true);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),initial);
+    let strained=run(&s,1024,true,true,true);
+    assert_ne!(strained.0.raw,neutral.0.raw,"actual directional geometry must change raw stock, not just a badge");
+    assert_ne!(strained.0.visible,neutral.0.visible);
+    let after_steps=steps(&s);
+    // Capability is already measured by the preceding real stylus work.
+    // A zero-pressure input (not a fabricated pressureless mouse) adds nothing.
+    stroke(&s,true,0.,false,true);
+    assert_eq!(actual(&s),strained.0);assert_eq!(steps(&s),after_steps);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),initial);
+    assert_eq!(run(&s,1024,true,false,false),strained,"same admitted samples, no guessed prediction");
+    assert!(s.undo().is_some());assert_eq!(actual(&s),initial);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),strained.0);
+    assert!(s.save_if_idle(text(&dir)).unwrap());drop(s);
+    let reopened=opened(&dir,&gpu);assert_eq!(actual(&reopened),strained.0);
+    assert!(reopened.undo().is_some());assert_eq!(actual(&reopened),initial);
+    assert!(reopened.redo().is_some());assert_eq!(actual(&reopened),strained.0);
+    drop(reopened);assert_eq!(gpu.errors(),0);std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("NATIVE RIBBON MATERIAL EXECUTED {age:?}: real directional strain, stationary neutrality, zero load, exact finite channel custody and replay/history/reopen");
+}
+#[test]
+fn actual_native_directional_ribbon_material(){actual_native_ribbon_case(None);}
+#[test]
+#[ignore="requires actual GPU and original local CIE D65 and 1931 2 degree source files"]
+fn actual_native_bound_directional_ribbon_material(){actual_native_ribbon_case(Some(false));}
+#[test]
+#[ignore="requires actual GPU and original local CIE D65 and 1931 2 degree source files"]
+fn actual_native_aged_directional_ribbon_material(){actual_native_ribbon_case(Some(true));}
+
 #[test]
 fn actual_oil_catalogue_draft_changes_native_finite_pen_stock_without_rgb_rebinding(){
     use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment},oil_transport_planes as planes};
@@ -1520,6 +1626,86 @@ fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     drop(o);std::fs::remove_dir_all(&dir).unwrap();
 }
 
+
+#[test]
+fn actual_wet_yield_threshold_affects_native_flow_not_custody_replay_or_history(){
+    use crate::{PenSample,PointerKind,wet_material::WetSettings,oil_transport_planes as planes,oil_transport as t};
+    let gpu=gpu().expect("actual native wet threshold requires GPU");
+    let dir=folder("native-wet-yield-threshold");
+    let s=new_canvas(&gpu,96,96);
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let layer=menrva_engine::document::LayerId(current(&s));
+    let extent=planes::Extent::new(96,96).unwrap();
+    let actual=|session:&CanvasSession|{
+        let mut guard=session.shared.lock();let st=&mut *guard;
+        let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,layer).unwrap();
+        let store=c.store(layer).expect("actual wet material owner");
+        assert_eq!(store.kind,menrva_gpu::STORE_OIL_MATERIAL);
+        let raw=store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
+        (visible,raw)
+    };
+    let steps=|session:&CanvasSession|session.shared.lock().canvas.as_ref().unwrap().steps_made();
+    let stroke=|session:&CanvasSession,from:f32,to:f32,time:f64|{
+        let point=|i:u32|{let f=i as f32/12.;PenSample{x:from+(to-from)*f,y:40.,pressure:0.85,
+            tilt:0.4,orientation:0.6,roll:0.,time_ms:time+f64::from(i)*5.}};
+        session.stroke_begin(PointerKind::Stylus,vec![point(0)]);
+        session.stroke_predict(vec![PenSample{x:90.,y:90.,..point(2)}]);
+        session.stroke_add((1..12).map(point).collect());
+        session.stroke_end(vec![point(12)]);
+    };
+    let base=WetSettings{drag:0,leveling:0,pickup:0,deposit:t::ONE,viscosity:0,..WetSettings::default()};
+    assert!(s.set_wet_material_settings(Some(base)));
+    stroke(&s,25.,59.,100.);
+    assert!(s.wet_material_receipt().unwrap().deposited>0);
+    assert!(s.apply_wet_setting_target(16384)); // explicit only; some mobile, some immobile
+    let before=actual(&s);
+    let inventory=planes::validate_full(extent,&before.1).unwrap();
+    assert!(inventory.mobile.iter().sum::<u64>()>0&&inventory.fixed.iter().sum::<u64>()>0);
+    let before_steps=steps(&s);
+    let flow=WetSettings{stroke_load:0,deposit:0,pickup:0,drag:t::ONE,leveling:0,mobility:t::ONE,..base};
+    let blocked=WetSettings{yield_threshold:t::ONE,..flow};
+    assert!(s.set_wet_material_settings(Some(blocked)));
+    assert!(!s.set_wet_material_settings(Some(WetSettings{yield_threshold:t::ONE+1,..flow})));
+    assert_eq!(s.wet_material_settings(),Some(blocked));
+    let previous_receipt=s.wet_material_receipt();
+    stroke(&s,25.,59.,200.);
+    assert_eq!(actual(&s),before);
+    assert_eq!(steps(&s),before_steps);
+    assert_eq!(s.wet_material_receipt(),previous_receipt,"last committed operation is unchanged by a closed face");
+    assert!(s.set_wet_material_settings(Some(WetSettings{drag:0,leveling:t::ONE,..blocked})));
+    stroke(&s,42.,42.,300.);
+    assert_eq!(actual(&s),before);
+    assert_eq!(steps(&s),before_steps);
+
+    // Zero threshold retains the old actual drag. An enabled finite threshold
+    // still permits strong actual contact, but changes its raw result.
+    assert!(s.set_wet_material_settings(Some(flow)));
+    stroke(&s,25.,59.,400.);
+    let ungated=actual(&s);
+    assert_ne!(ungated.1,before.1);
+    assert!(s.wet_material_receipt().unwrap().moved>0);
+    assert_eq!(planes::validate_full(extent,&ungated.1).unwrap(),inventory);
+    assert!(s.undo().is_some());assert_eq!(actual(&s),before);
+    assert!(s.set_wet_material_settings(Some(WetSettings{yield_threshold:t::ONE/8,..flow})));
+    stroke(&s,25.,59.,500.);
+    let gated=actual(&s);
+    let receipt=s.wet_material_receipt().unwrap();
+    assert!(receipt.moved>0);
+    assert_eq!((receipt.introduced,receipt.returned,receipt.picked,receipt.deposited,receipt.fixed),(0,0,0,0,0));
+    assert_ne!(gated.1,before.1);assert_ne!(gated.1,ungated.1);
+    assert_eq!(planes::validate_full(extent,&gated.1).unwrap(),inventory);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    drop(s);
+    let opened=opened(&dir,&gpu);
+    assert!(opened.wet_material_settings().is_none(),"draft is not a fabricated persisted recipe");
+    assert_eq!(actual(&opened),gated);
+    assert!(opened.undo().is_some());assert_eq!(actual(&opened),before);
+    assert!(opened.redo().is_some());assert_eq!(actual(&opened),gated);
+    assert_eq!(gpu.errors(),0);
+    drop(opened);std::fs::remove_dir_all(&dir).unwrap();
+}
 
 #[test]
 #[ignore="requires actual native GPU and exact original CIE D65 / 1931 files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
@@ -1883,10 +2069,29 @@ fn actual_bound_aged_material_signed_flow_two_ages_leveling_and_both_native_carr
     assert!(s.set_bound_wet_material_settings(WetSettings{drag:0,..drag},None,Some(second)));
     stroke(&s,(25.,40.),(59.,40.),500.);
     assert_eq!(snapshot(&s),mixed);
+    // The new threshold applies to both original age-aware face drives. Maximum
+    // cannot move or transfer an age with an empty brush; not even one history step.
+    let steps=s.shared.lock().canvas.as_ref().unwrap().steps_made();
+    let blocked=WetSettings{yield_threshold:t::ONE,leveling:t::ONE,..drag};
+    assert!(s.set_bound_wet_material_settings(blocked,None,Some(second)));
+    stroke(&s,(25.,40.),(59.,40.),600.);
+    assert_eq!(snapshot(&s),mixed);
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().steps_made(),steps);
+    assert!(s.set_bound_wet_material_settings(WetSettings{yield_threshold:t::ONE/8,..drag},None,Some(second)));
+    stroke(&s,(25.,40.),(59.,40.),700.);
+    let yielded=snapshot(&s);
+    let flow=s.wet_cohort_receipt().unwrap().flow.unwrap();
+    assert!(flow.signed[0]>0);
+    witness(&mixed.3,&yielded.3,&flow);
+    assert_ne!(yielded.1,east.1);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),mixed);
+    assert!(s.redo().is_some());assert_eq!(snapshot(&s),yielded);
+    assert!(s.undo().is_some());assert_eq!(snapshot(&s),mixed);
+
     // Explicit leveling at stationary actual contact is not a forged tangent.
     let leveling=WetSettings{drag:0,leveling:t::ONE,..drag};
     assert!(s.set_bound_wet_material_settings(leveling,None,Some(second)));
-    stroke(&s,(42.,40.),(42.,40.),600.);
+    stroke(&s,(42.,40.),(42.,40.),800.);
     let level=snapshot(&s);
     let f=s.wet_cohort_receipt().unwrap().flow.unwrap();
     assert_eq!(s.wet_material_receipt().unwrap().moved,f.moved);
@@ -1905,7 +2110,7 @@ fn actual_bound_aged_material_signed_flow_two_ages_leveling_and_both_native_carr
     assert!(o.redo().is_some());assert_eq!(snapshot(&o),level);
     assert!(!o.apply_wet_setting_target(u16::MAX));
     assert!(o.set_bound_wet_material_settings(drag,None,Some(second)));
-    stroke(&o,(25.,40.),(59.,40.),700.);
+    stroke(&o,(25.,40.),(59.,40.),900.);
     let reopened=snapshot(&o);
     let f=o.wet_cohort_receipt().unwrap().flow.unwrap();
     witness(&level.3,&reopened.3,&f);

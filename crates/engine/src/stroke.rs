@@ -1817,6 +1817,15 @@ impl StrokeBuilder {
             continuous:Some(NativeContinuous::default())}));
         self
     }
+    /// Opt-in bounded shape strain on the same continuous contact journal.
+    /// No other brush, cached tip or outside engine gains this geometry.
+    pub fn with_continuous_oil_ribbon(mut self,contact:BrushContact,strength:u16)
+        ->Result<Self,crate::oil_bristle_continuous::Error>{
+        let model=ContinuousBrush::with_ribbon_strength(strength)?;
+        self.bristle=Some(Arc::new(NativeBristle{model:contact,origin_ms:None,
+            continuous:Some(NativeContinuous{model,..NativeContinuous::default()})}));
+        Ok(self)
+    }
     pub fn settled_oil_footprints(&self)->Result<Vec<Footprint>,crate::oil_bristle_continuous::Error>{
         let c=self.bristle.as_ref().and_then(|n|n.continuous.as_ref())
             .ok_or(crate::oil_bristle_continuous::Error::Contact)?;
@@ -8617,6 +8626,34 @@ mod actual_bristle_stroke_tests {
         partitioned.add(&samples[13..]);partitioned.finish();
         assert_eq!(partitioned.stamps(),stamps);
         assert_eq!(partitioned.settled_oil_footprints().unwrap(),journal);
+    }
+
+    #[test]
+    fn native_ribbon_contact_replays_settled_direction_without_prediction(){
+        fn build(strength:Option<u16>)->StrokeBuilder{
+            let mut b=Brush::round_pen();b.spacing=0.20;b.pressure_size=0.;b.pressure_opacity=0.;
+            b.set_setting("pressure_flow",1.);b.set_setting("input_style",2.);
+            b.shape.follow=0.;b.pen_taper=Taper::NONE;b.touch_taper=Taper::NONE;
+            let s=StrokeBuilder::with_seed(b,20.,Pointer::Stylus,53).exact_path();
+            let model=BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap();
+            match strength{None=>s.with_continuous_oil_bristle(model),Some(v)=>s.with_continuous_oil_ribbon(model,v).unwrap()}
+        }
+        let samples:Vec<_>=(0..28).map(|i|Sample{
+            pos:if i<14{Vec2::new(60.+i as f32*3.,70.)}
+                else{Vec2::new(99.,70.+(i-13) as f32*3.)},
+            pressure:if i<10{0.2}else{0.9},tilt:0.5,azimuth:0.8,roll:0.,
+            time_ms:5.+f64::from(i)*8.,
+        }).collect();
+        let settled=|mut b:StrokeBuilder|{b.add(&samples);b.finish();(b.stamps(),b.settled_oil_footprints().unwrap())};
+        let old=settled(build(None));assert_eq!(settled(build(Some(0))),old);
+        let strained=settled(build(Some(1024)));
+        assert_eq!(strained.0,old.0,"shape strain does not own pressure, spacing or stamp alpha");
+        assert_ne!(strained.1,old.1);
+        assert!(strained.0.iter().all(|p|strained.1.get(p.tip as usize).is_some_and(|f|f.active()>0)));
+        let mut b=build(Some(1024));b.add(&samples[..13]);
+        let mut prediction=b.clone();prediction.add(&[Sample::at(Vec2::new(190.,150.),1.,130.)]);prediction.finish();
+        b.add(&samples[13..]);b.finish();
+        assert_eq!((b.stamps(),b.settled_oil_footprints().unwrap()),strained);
     }
 
     #[test]

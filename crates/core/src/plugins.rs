@@ -6359,6 +6359,240 @@ mod tests {
         actual_wet_paper_pen_case(true);
     }
 
+    /// The same actual artwork, Paper plugin picture and native stroke are used
+    /// for static/low/high/zero controls; the receipt must be raw material, not a
+    /// shaded preview. Bound modes use the same gate and retain palette/age identity.
+    fn actual_pressure_paper_reach_case(mode: Option<bool>) {
+        use crate::{
+            PenSample, PointerKind,
+            history_size_tests::{folder, gpu, new_canvas, opened, text},
+            oil_transport as t, oil_transport_planes as planes,
+            wet_material::{CureSettings, WetSettings},
+        };
+        let Some(gpu) = gpu() else {
+            eprintln!("SKIPPED NATIVE PRESSURE PAPER REACH");
+            return;
+        };
+        const PAPER: &str = INFINITE;
+        let tag = match mode {
+            None => "plain",
+            Some(false) => "bound",
+            Some(true) => "aged",
+        };
+        let dir = store(&format!("wet-paper-reach-{tag}"));
+        let plugins = featured_app(&dir, PAPER, "paper");
+        assert!(plugins.set_on(PAPER.to_owned(), true));
+        let side = 40usize;
+        let rgba = (0..side * side)
+            .flat_map(|i| {
+                let g = match i % side {
+                    0..=7 => 0,
+                    8..=31 => 128,
+                    _ => 255,
+                };
+                [g, g, g, 255]
+            })
+            .collect::<Vec<_>>();
+        let png = crate::project::png_of(side as u32, side as u32, &rgba).unwrap();
+        assert!(plugins.set_picture_file(format!("{PAPER}.picture"), "three-heights.png".into(), png));
+        let palette = mode.map(|_| crate::oil_render::spectral_fixture_pair()[0].clone());
+        let cure = (mode == Some(true)).then(CureSettings::default);
+        let settings = WetSettings {
+            drag: 0,
+            leveling: 0,
+            pickup: 0,
+            deposit: t::ONE,
+            stroke_load: 350_000,
+            continuous_contact: true,
+            native_paper_contact: true,
+            pressure_paper_reach: true,
+            ..WetSettings::default()
+        };
+        let s = new_canvas(&gpu, 256, 256);
+        let activate = |settings| {
+            if mode.is_some() {
+                s.set_bound_wet_material_settings(settings, palette.clone(), cure)
+            } else {
+                s.set_wet_material_settings(Some(settings))
+            }
+        };
+        assert!(!activate(settings), "no actual native paper");
+        assert!(!activate(WetSettings { native_paper_contact: false, ..settings }));
+        assert!(!activate(WetSettings { continuous_contact: false, ..settings }));
+        assert!(s.wet_material_settings().is_none());
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_slider(format!("{PAPER}.kind"), 6.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.grain"), 1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.size"), 1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 1.0).is_some());
+        s.use_plugins(Arc::clone(&plugins));
+        let paper = s.shared.lock().plugin_paper.clone().unwrap();
+        assert_eq!(paper.tile.iter().copied().max(), Some(255));
+        // Original plugin source folds the first 16 columns and resamples its
+        // picture. Assert a genuinely interior middle plateau, not a guessed edge.
+        assert!(paper.tile[80 * 256 + 128].abs_diff(128) <= 1);
+        let old = crate::oil_native_path::paper::PaperContact::new(&paper).unwrap();
+        assert_eq!(old.gate(128, 80), 0);
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.8);
+        let original = s.current_brush();
+        let color = s.color();
+        let sample = |pressure: f32, i: u32| PenSample {
+            x: 124. + i as f32 * 0.8,
+            y: 80.,
+            pressure,
+            tilt: 0.5,
+            orientation: 0.7,
+            roll: 0.,
+            time_ms: 100. + 4. * f64::from(i),
+        };
+        let stroke = |pressure: f32, expected: Option<u16>| {
+            s.stroke_begin(PointerKind::Stylus, vec![sample(pressure, 0)]);
+            s.stroke_add((1..=12).map(|i| sample(pressure, i)).collect());
+            if let Some(expected) = expected {
+                let (count, min, max) =
+                    s.wet_pending_paper_contact_support().expect("actual settled continuous contact");
+                assert!(count > 0, "nonzero actual original footprint before tooth gating, pressure={pressure}");
+                assert_eq!((min, max), (expected, expected), "entire actual positive support in the interior plateau");
+            }
+            s.stroke_end(Vec::new());
+        };
+        let read = || {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let id = st.doc.current();
+            let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            c.render(g, &mut st.doc, None);
+            let visible = c.read_layer(g, id).unwrap();
+            let raw = c
+                .store(id)
+                .map(|store| store.planes.iter().map(|id| c.read_layer(g, *id).unwrap()).collect::<Vec<_>>());
+            (visible, raw)
+        };
+        let before = read();
+        let undo_before = s.info().can_undo;
+        assert!(activate(WetSettings { pressure_paper_reach: false, ..settings }));
+        stroke(0.9, Some(0)); // old static route remains unchanged
+        assert_eq!(read(), before);
+        assert!(activate(settings));
+        stroke(0.2, Some(0)); // genuine footprint, but insufficient reach into the middle-height support
+        stroke(0., None); // no geometric contact at all
+        assert_eq!(read(), before);
+        assert_eq!(s.info().can_undo, undo_before);
+        assert!(s.wet_material_receipt().is_none());
+        stroke(0.9, Some(t::ONE));
+        let after = read();
+        assert_ne!(after, before);
+        let receipt = s.wet_material_receipt().expect("real high-load material deposit");
+        assert!(receipt.deposited > 0 && receipt.continuous_dabs > 0);
+        assert_eq!((receipt.picked, receipt.moved, receipt.fixed), (0, 0, 0));
+        let stock = planes::validate_full(planes::Extent::new(256, 256).unwrap(), after.1.as_ref().unwrap()).unwrap();
+        for i in 0..t::CHANNELS {
+            assert_eq!(
+                stock.mobile[i] + stock.fixed[i] + u64::from(receipt.returned_stock[i]),
+                u64::from(receipt.source[i])
+            );
+        }
+        if let Some(aged) = mode {
+            let info = s.bound_wet_material_info().unwrap();
+            assert_eq!(info.aged, aged);
+            assert_eq!(info.palette.id(), palette.as_ref().unwrap().id());
+            if aged {
+                assert!(s.wet_cohort_receipt().unwrap().stroke.is_some());
+            }
+        }
+        assert_eq!(s.current_brush(), original);
+        assert_eq!(s.color(), color);
+        assert!(s.undo().is_some());
+        assert_eq!(read(), before);
+        assert!(s.redo().is_some());
+        assert_eq!(read(), after);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(0.9, 0)]);
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 0.0).is_some());
+        s.use_plugins(Arc::clone(&plugins));
+        // Changing an artwork-scoped plugin value is itself a legitimate metadata
+        // revision. Capture it after that action, before the rejected paint lift.
+        let revision = s.info().revision;
+        s.stroke_add((1..=12).map(|i| sample(0.9, i)).collect());
+        s.stroke_end(Vec::new());
+        assert_eq!(read(), after);
+        assert_eq!(s.info().revision, revision);
+        assert!(
+            s.take_wet_material_notice()
+                .is_some_and(|(msg, error)| error && (msg.contains("paper") || msg.contains("cancel")))
+        );
+        let save = folder(&format!("wet-paper-reach-{tag}"));
+        assert!(s.save_if_idle(text(&save)).unwrap());
+        let peer = opened(&save, &gpu);
+        {
+            let mut st = peer.shared.lock();
+            let st = &mut *st;
+            let id = st.doc.current();
+            let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            c.render(g, &mut st.doc, None);
+            let visible = c.read_layer(g, id).unwrap();
+            let raw = c
+                .store(id)
+                .map(|store| store.planes.iter().map(|id| c.read_layer(g, *id).unwrap()).collect::<Vec<_>>());
+            assert_eq!((visible, raw), after);
+        }
+        assert!(peer.wet_material_settings().is_none(), "reach is an explicit session choice");
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&save);
+
+        // Same artifact, actual zero-tooth control. The static soft grain is
+        // deliberately not pressure-gated; matching real input gives exact raw
+        // and displayed bytes/receipt with reach on or off.
+        assert!(s.undo().is_some());
+        assert_eq!(read(), before);
+        let compare = |enabled| {
+            assert!(activate(WetSettings { pressure_paper_reach: enabled, ..settings }));
+            stroke(0.2, None);
+            let got = read();
+            assert_ne!(got, before, "actual low-pressure positive control");
+            let rr = s.wet_material_receipt().unwrap();
+            assert!(rr.deposited > 0);
+            assert!(s.undo().is_some());
+            assert_eq!(read(), before);
+            (got, rr)
+        };
+        let current = s.shared.lock().plugin_paper.clone().unwrap();
+        assert_eq!(current.tooth, 0.);
+        assert_eq!(compare(false), compare(true), "tooth zero leaves the native soft grain exact");
+
+        // The actual Paper plugin turns a constant original picture into a flat
+        // tile. No peak/trough difference exists for the new reach mechanism.
+        let flat = vec![128u8; side * side * 4];
+        let flat = flat.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<_>>();
+        let png = crate::project::png_of(side as u32, side as u32, &flat).unwrap();
+        assert!(plugins.set_picture_file(format!("{PAPER}.picture"), "flat-support.png".into(), png));
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 1.0).is_some());
+        s.use_plugins(Arc::clone(&plugins));
+        let flat = s.shared.lock().plugin_paper.clone().unwrap();
+        assert!(flat.tile.iter().all(|&v| v == 255));
+        assert_eq!(compare(false), compare(true), "actual flat native support remains identical");
+        assert_eq!(gpu.errors(), 0);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "NATIVE PRESSURE PAPER REACH EXECUTED mode={tag}: actual support, pen .2/.9/0, owner/refusal, exact stock, undo/reopen, flat and zero-tooth"
+        );
+    }
+    #[test]
+    fn actual_native_pressure_paper_reach_controls_material_not_opacity() {
+        actual_pressure_paper_reach_case(None);
+    }
+    #[test]
+    #[ignore = "needs original local CIE references for actual bound spectral material"]
+    fn actual_native_bound_pressure_paper_reach_preserves_palette() {
+        actual_pressure_paper_reach_case(Some(false));
+    }
+    #[test]
+    #[ignore = "needs original local CIE references for actual chronological material"]
+    fn actual_native_aged_pressure_paper_reach_preserves_cohorts() {
+        actual_pressure_paper_reach_case(Some(true));
+    }
+
     #[test]
     fn paper_of_your_own_picture_any_colour_and_a_tooth_reach_the_canvas_and_off_leave_it_as_it_was() {
         const PAPER: &str = INFINITE;

@@ -14,7 +14,18 @@ pigment identities or fresh wet paint.
    virtual pigment (warm earth, deep blue, lake red, pale light), a round, flat
    or fan deformable contact, and its finite per-stroke brush charge. Controls
    include binder share, mobility, viscosity, directional drag, leveling,
-   pickup and deposit. The charge and quantities are virtual integer units,
+   pickup and deposit. **Yield threshold (virtual)** is an optional local
+   face-flow resistance: zero keeps the original flow; nonzero values resist
+   weak admitted drag or shallow local leveling until their combined virtual
+   driving proxy exceeds the threshold. This changes neighboring mobile-stock
+   offers only, not pressure, pickup, deposit, fixed stock or chemistry.
+   At maximum, neighboring transport stops; explicit brush exchange still
+   works. It's a dimensionless virtual gate, not calibrated yield stress,
+   measured pressure or a Bingham fluid model. Real separation of yielding
+   and brushability is motivated by [Ranquet et al. (2023)](https://doi.org/10.1038/s41467-023-36859-5)
+   and [Weidner (2020)](https://doi.org/10.1007/s11998-019-00260-z); their
+   material-specific measurements/model coefficients are not fitted or used.
+   The charge and quantities are virtual integer units,
    not paint milliliters, measured viscosity, or named physical formulations.
 3. Choose **Activate / apply draft** and close the studio. The Wet badge on
    Paint indicates the active mode. Paint with the native pen/finger input and
@@ -22,10 +33,11 @@ pigment identities or fresh wet paint.
    nominal diameter; bounded complete strokes commit on lift. The source
    captures every admitted native dab at actual canvas resolution, using
    the compact stroke footprint with the necessary neighbor halo.
-4. Overlap distinct wet strokes to pick up, move and redeposit actual stock.
+4. Optional **Pressure-sensitive paper reach** requires both continuous bristle contact and the active native Paper tooth. It uses the actual settled bristle's normalized contact load, not stamp alpha/opacity, to extend virtual contact below the original paper peak. Non-pressure pointers keep the bristle model's existing full-load convention. Only the tooth branch changes; the prior soft grain, zero-tooth and zero-strength controls retain their old behavior. A flat support has no pressure-dependent tooth relief. It is not measured force or micrometer depth, absorption, paint-film indentation, or any additional paint budget. The setting is off by default and is session-only; palette-only and chronological native paint use the same contact gate. A changed/missing paper or noncontinuous geometry refuses the operation rather than guessing a load.
+5. Overlap distinct wet strokes to pick up, move and redeposit actual stock.
    A zero-charge brush only moves or picks up existing mobile stock.
    Exiting Wet Material alone does not flatten the material.
-5. To test setting, prepare an explicit model sample target in **Oil Curing**,
+6. To test setting, prepare an explicit model sample target in **Oil Curing**,
    return to **Wet Material**, and choose **Apply model setting target to
    current material layer**. That single edit transfers the newly due mobile
    quantity into the fixed pool, independently per channel. It does not
@@ -57,6 +69,32 @@ It is separate from the exact 81-band reference calculation in Pigment Lab and
 the separately admitted [full-spectrum native material](spectral-chronological-material.md),
 which deliberately admits actual colorimetric source tables before making an
 sRGB preview. Raw stock is never modified to fit the display.
+
+## Compliant ribbon contact (optional)
+
+Enable **Continuous bristle contact**, then adjust **Compliant ribbon strain**
+in the Wet Material draft. Zero uses the original analytic footprint exactly;
+the cached contact bank and all ordinary RGB brushes are unchanged. A fresh
+stationary touch also has no directional strain. Native causal motion and
+normalized contact pressure drive an unoriented canvas-axis shape strain:
+continuous motion stretches the existing small contact ellipses along their
+shared direction and narrows them across it; turns and a pause relax their
+shape over an explicit virtual 58 ms time scale. Existing signed bundle trails
+still own material contact displacement. A reversal changes actual drag, but
+does not invent a new stretch axis. Every ellipse retains its area before the
+existing footprint envelope is enforced, and no new contact lobe, stamp,
+pigment, binder, opacity, curing rate or age is introduced by this control.
+
+This is an artist-controlled reduced-order shape response, motivated by
+direction-dependent compliant brush contact, not a solved set of 3D elastic
+rods, calibrated friction, measured force or observed bristle recovery times.
+The session recipe is not added to the file format. The same native settled
+journal controls normal, bound spectral and chronological material paths.
+It adds a fixed-size shape state and at most 24 small ellipse transforms per
+dab, without adding a per-pixel deformation solve, private plane or larger
+region/stock budget. Nonzero shape strain requires continuous contact.
+Old material custody, undo, retained pixels and source palette checks remain
+authoritative.
 
 ## Durable state
 

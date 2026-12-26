@@ -18,6 +18,7 @@ impl planes::AnalyticContact for Footprint{
             continuous::Rect{origin:[x as i32,y as i32],size:[w as usize,h as usize]})
             .map(|r|r.coverage).map_err(|_|planes::Error::Contact)
     }
+    fn normal_load(&self)->Option<f64>{Some(self.pressure())}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +43,14 @@ pub struct WetSettings {
     pub material:WetPigment,
     pub bristle:WetBristle,
     pub continuous_contact:bool,
+    /// Optional compliant directional shape strain on continuous native lobes.
+    /// Session draft, not an extra pressure, pigment, age or opacity multiplier.
+    pub ribbon_strain:u16,
     /// Explicit actual native paper height contact, not absorption.
     pub native_paper_contact:bool,
+    /// Optional normalized load-dependent contact with the original native paper.
+    /// Requires the actual continuous bristle footprint; not the stroke opacity.
+    pub pressure_paper_reach:bool,
     /// Finite amount introduced when one stroke begins; zero picks/smears only.
     /// Returned paint leaves the brush on lift, not a persistent hidden supply.
     pub stroke_load:u32,
@@ -52,13 +59,16 @@ pub struct WetSettings {
     pub viscosity:u16,
     pub drag:u16,
     pub leveling:u16,
+    /// Explicit virtual face-flow resistance; zero retains the original transport.
+    /// Not a calibrated yield stress, nor an additional contact/opacity gate.
+    pub yield_threshold:u16,
     pub pickup:u16,
     pub deposit:u16,
 }
 impl Default for WetSettings {
-    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,continuous_contact:false,native_paper_contact:false,
+    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,continuous_contact:false,ribbon_strain:0,native_paper_contact:false,pressure_paper_reach:false,
         stroke_load:350_000,binder_share:360,mobility:t::ONE,viscosity:150,
-        drag:350,leveling:120,pickup:200,deposit:300}}
+        drag:350,leveling:120,yield_threshold:0,pickup:200,deposit:300}}
 }
 impl WetSettings {
     /// Explicitly map an original Oil Studio material-study catalogue ID to
@@ -90,12 +100,14 @@ impl WetSettings {
         self.with_oil_study(id,false)
     }
     fn valid(self)->bool {
+        (self.ribbon_strain==0||self.continuous_contact)&&self.ribbon_strain<=continuous::MAX_RIBBON_STRAIN&&
+        (!self.pressure_paper_reach||(self.native_paper_contact&&self.continuous_contact))&&
         self.stroke_load<=t::BRUSH_CAP/2&&
-        [self.binder_share,self.mobility,self.viscosity,self.drag,self.leveling,self.pickup,self.deposit].iter().all(|&n|n<=t::ONE)
+        [self.binder_share,self.mobility,self.viscosity,self.drag,self.leveling,self.yield_threshold,self.pickup,self.deposit].iter().all(|&n|n<=t::ONE)
     }
     fn rates(self)->Rates {
         Rates{mobility:self.mobility,viscosity:self.viscosity,drag:self.drag,
-            leveling:self.leveling,pickup:self.pickup,deposit:self.deposit,setting:0}
+            leveling:self.leveling,yield_threshold:self.yield_threshold,pickup:self.pickup,deposit:self.deposit,setting:0}
     }
     fn brush(self)->Result<BrushLoad,t::Error>{
         let binder=(u64::from(self.stroke_load)*u64::from(self.binder_share)/u64::from(t::ONE))as u32;
@@ -110,13 +122,14 @@ mod catalogue_material_tests{
     #[test]
     fn oil_catalogue_age_flow_variant_exactly_preserves_independent_drag_and_curative_identity(){
         let base=WetSettings{material:WetPigment::DeepBlue,bristle:WetBristle::Fan,
-            continuous_contact:true,native_paper_contact:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
+            continuous_contact:true,native_paper_contact:true,pressure_paper_reach:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
         for id in 1..=100{
             let safe=base.with_oil_study(id,true).unwrap();
             let live=base.with_oil_study_aged_flow(id).unwrap();
             let stock=base.with_oil_study(id,false).unwrap();
             assert_eq!(live,stock);
             assert!(live.native_paper_contact&&safe.native_paper_contact);
+            assert!(live.pressure_paper_reach&&safe.pressure_paper_reach);
             assert_eq!(live.drag,base.drag);
             assert_eq!((safe.drag,safe.leveling),(0,0));
             assert_eq!((live.material,live.bristle,live.continuous_contact,live.binder_share,live.mobility),
@@ -125,6 +138,32 @@ mod catalogue_material_tests{
         assert_eq!(base.with_oil_study_aged_flow(11).unwrap().leveling,983);
         assert_eq!(base.with_oil_study_aged_flow(71).unwrap().leveling,82);
         assert!(base.with_oil_study_aged_flow(0).is_none());
+    }
+    #[test]
+    fn virtual_yield_is_independent_of_oil_studies_and_default_is_exactly_disabled(){
+        let default=WetSettings::default();
+        assert_eq!(default.yield_threshold,0);
+        assert_eq!(default.rates().yield_threshold,0);
+        let selected=WetSettings{yield_threshold:384,..default};
+        for id in 1..=100 {
+            assert_eq!(selected.with_oil_study(id,false).unwrap().rates().yield_threshold,384);
+            assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().yield_threshold,384);
+        }
+        assert!(!WetSettings{yield_threshold:t::ONE+1,..default}.valid());
+    }
+
+    #[test]
+    fn oil_ribbon_strength_is_explicit_and_independent_of_catalogue_transport(){
+        let default=WetSettings::default();
+        assert_eq!(default.ribbon_strain,0);
+        assert!(!WetSettings{ribbon_strain:1,..default}.valid());
+        let selected=WetSettings{continuous_contact:true,ribbon_strain:736,..default};
+        assert!(selected.valid());
+        assert!(!WetSettings{ribbon_strain:continuous::MAX_RIBBON_STRAIN+1,..selected}.valid());
+        for id in 1..=100{
+            assert_eq!(selected.with_oil_study(id,false).unwrap().ribbon_strain,736);
+            assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().ribbon_strain,736);
+        }
     }
     #[test]
     fn oil_catalogue_all_100_unique_explicit_wet_drafts_and_age_subset(){
@@ -285,7 +324,7 @@ impl State {
         let paper=if settings.native_paper_contact{
             let Some(p)=self.plugin_paper.as_ref().and_then(path::paper::PaperContact::new)else{
                 self.wet_error("Select an actual valid native paper before using its material contact.");return;
-            };Some(p)
+            };Some(p.with_pressure_reach(settings.pressure_paper_reach))
         }else{None};
         let Some(canvas)=self.canvas.as_ref()else{return};
         let layer=self.doc.current();
@@ -371,8 +410,10 @@ impl State {
         if p.settings.continuous_contact{brush.shape.follow=0.;}
         let builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
             .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns);
-        let mut builder=if p.settings.continuous_contact{builder.with_continuous_oil_bristle(model)}
-            else{builder.with_oil_bristle(model)};
+        let mut builder=if p.settings.continuous_contact{
+            builder.with_continuous_oil_ribbon(model,p.settings.ribbon_strain)
+                .map_err(|e|format!("Virtual bristle shape refused: {e:?}"))?
+        }else{builder.with_oil_bristle(model)};
         for sample in &p.samples{
             builder.add(std::slice::from_ref(sample));
             if builder.stamp_count()>512{return Err("Material stroke exceeds settled dab budget.".into());}
@@ -443,7 +484,12 @@ impl CanvasSession{
         self.shared.take_queued_input(&mut st);
         let p=st.wet_pending.as_ref()?;
         if p.refused||!p.settings.continuous_contact{return None;}
-        let paper=path::paper::PaperContact::new(st.plugin_paper.as_ref()?)?;
+        // The native route captured this exact paper on pen down. The existing
+        // disabled-paper diagnostic may still explicitly inspect the current static paper.
+        let fallback=if p.paper.is_none(){
+            Some(path::paper::PaperContact::new(st.plugin_paper.as_ref()?)?)
+        }else{None};
+        let paper=p.paper.as_ref().or(fallback.as_ref())?;
         let extent=planes::Extent::new(st.doc.width(),st.doc.height()).ok()?;
         let preset=p.settings.bristle.preset();
         let parameters=preset.bristle_parameters()?;
@@ -451,7 +497,7 @@ impl CanvasSession{
         let mut brush=live_oil::brush(preset);brush.shape.follow=0.;
         let mut builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
             .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns)
-            .with_continuous_oil_bristle(model);
+            .with_continuous_oil_ribbon(model,p.settings.ribbon_strain).ok()?;
         for s in &p.samples{builder.add(std::slice::from_ref(s));if builder.stamp_count()>512{return None;}}
         let stamps=builder.finish();if stamps.len()>512{return None;}
         let footprints=builder.settled_oil_footprints().ok()?;
@@ -467,7 +513,7 @@ impl CanvasSession{
             let(x,y,w,_)=r.xywh();
             for(i,&before)in contact.touch().iter().enumerate(){
                 if before==0{continue;}
-                let q=paper.gate(x+i as u32%w,y+i as u32/w);
+                let q=paper.gate_for_tip(x+i as u32%w,y+i as u32/w,tip).ok()?;
                 count+=1;min=min.min(q);max=max.max(q);
             }
         }

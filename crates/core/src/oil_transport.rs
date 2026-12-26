@@ -139,22 +139,45 @@ pub struct Rates {
     pub viscosity: u16,
     pub drag: u16,
     pub leveling: u16,
+    /// Optional local virtual flow-yield gate (0 = exact original transport).
+    /// This affects only cardinal face transport, not pickup, deposit or setting.
+    pub yield_threshold: u16,
     pub pickup: u16,
     pub deposit: u16,
     pub setting: u16,
 }
 impl Default for Rates {
     fn default() -> Self {
-        Self {mobility: ONE, viscosity: 0, drag: 0, leveling: 0, pickup: 0, deposit: 0, setting: 0}
+        Self {mobility: ONE, viscosity: 0, drag: 0, leveling: 0, yield_threshold: 0, pickup: 0, deposit: 0, setting: 0}
     }
 }
 impl Rates {
     fn valid(self) -> bool {
-        [self.mobility,self.viscosity,self.drag,self.leveling,self.pickup,self.deposit,self.setting]
+        [self.mobility,self.viscosity,self.drag,self.leveling,self.yield_threshold,self.pickup,self.deposit,self.setting]
             .iter().all(|&v| v <= ONE)
     }
     fn wet_response(self, volume: u32) -> u32 {
         scaled(scaled(volume, self.mobility), ONE - self.viscosity)
+    }
+
+    /// Shared local drive gate for both ordinary and chronological transport.
+    /// The old already bounded directed+leveling offer is never increased.
+    /// The Q10 drive surrogate sums admitted touch × signed face tangent × drag
+    /// and the original face height difference / CELL_CAP × leveling. This
+    /// is a virtual threshold response, not a stress measurement, Bingham
+    /// constitutive solver, calibrated pressure or change to chemical age.
+    /// Donor/receiver limits and exact stock apportionment still apply after it.
+    #[inline]
+    pub(crate) fn flow_offer(self, offered:u32, slope:u32, touch:u16, direction:u16)->u32 {
+        // Exact compatibility at zero, with no extra products or division.
+        if self.yield_threshold==0||offered==0 {return offered;}
+        let drag_drive=scaled(scaled(u32::from(self.drag),touch),direction);
+        let slope_q=((u64::from(slope.min(CELL_CAP))*u64::from(ONE))/u64::from(CELL_CAP))as u32;
+        let level_drive=scaled(slope_q,self.leveling);
+        let drive=(drag_drive+level_drive).min(u32::from(ONE));
+        let excess=drive.saturating_sub(u32::from(self.yield_threshold));
+        if excess==0 {return 0;}
+        (u64::from(offered)*u64::from(excess)/u64::from(drive))as u32
     }
 }
 
@@ -289,8 +312,9 @@ impl Film {
                 // Bounded local leveling: at most a quarter of the chosen
                 // height difference per face, and never move fixed film.
                 let level=scaled(r.wet_response(slope),r.leveling)/4;
-                let directed=scaled(drag,c.motion.in_direction(d));
-                *w=(directed+level).min(dest.space());
+                let direction=c.motion.in_direction(d);
+                let directed=scaled(drag,direction);
+                *w=r.flow_offer(directed+level,slope,c.touch[i],direction).min(dest.space());
             }
             let total:u64=wanted.iter().map(|&v|u64::from(v)).sum();
             allocate(&wanted,u64::from(wet).min(total),request);
@@ -647,6 +671,83 @@ mod tests {
     }
 
     #[test]
+    fn virtual_yield_face_gate_exact_arithmetic_defaults_and_two_forces() {
+        let r=Rates{drag:ONE,leveling:ONE,..Rates::default()};
+        let initial=film(2,1,vec![wet(s(16_384,0,0)),Cell::default()]);
+        let mut brush=BrushLoad::empty(100_000).unwrap();
+        let touch=[ONE/4,0];
+        let motion=Motion{x:ONE as i16,y:0};
+        let run=|rates:Rates| {
+            let mut f=initial.clone();
+            let mut b=brush;
+            let report=pulse(&mut f,&mut b,&touch,&[true;2],motion,rates);
+            assert_eq!(b,brush);
+            (f,report.moved)
+        };
+        // One east face, slope=16384 (normalized height gradient=256).
+        // Directed offer=4096 and leveling offer=4096, drives=256 each.
+        assert_eq!(r.flow_offer(8192,16_384,ONE/4,ONE),8192);
+        let (old,n)=run(r);assert_eq!(n,8192);
+        let (gated,n)=run(Rates{yield_threshold:384,..r});
+        assert_eq!(n,2048);assert_eq!(gated.cell(1,0).unwrap().mobile().volume(),2048);
+        assert_ne!(old,gated);
+        assert_eq!(run(Rates{yield_threshold:512,..r}),(initial.clone(),0));
+        assert_eq!(run(Rates{yield_threshold:ONE,..r}),(initial.clone(),0));
+        assert_eq!(run(Rates{leveling:0,yield_threshold:384,..r}),(initial.clone(),0));
+        assert_eq!(run(Rates{drag:0,yield_threshold:384,..r}),(initial.clone(),0));
+        // A low individual drag force crosses its own threshold only if sufficient.
+        assert_eq!(run(Rates{leveling:0,yield_threshold:ONE/8,..r}).1,2048);
+        assert_eq!(run(Rates{leveling:0,yield_threshold:ONE/4,..r}),(initial.clone(),0));
+        let mut f=initial.clone();let before=brush;
+        assert_eq!(f.step(&mut brush,Contact{writable:&[true;2],touch:&touch,motion},
+            Rates{yield_threshold:ONE+1,..r}),Err(Error::Rate));
+        assert_eq!(f,initial);assert_eq!(brush,before);
+    }
+
+    #[test]
+    fn virtual_yield_offer_is_monotone_in_threshold_without_extra_stock(){
+        for slope in [0,1,63,64,8192,CELL_CAP/2,CELL_CAP] {
+            for touch in [0,1,ONE/4,ONE] {
+                for direction in [0,ONE/2,ONE] {
+                    let base=Rates{drag:ONE,leveling:ONE,..Rates::default()};
+                    let offered=32_768;
+                    let mut previous=base.flow_offer(offered,slope,touch,direction);
+                    assert_eq!(previous,offered);
+                    for threshold in 1..=ONE {
+                        let next=Rates{yield_threshold:threshold,..base}.flow_offer(offered,slope,touch,direction);
+                        assert!(next<=previous&&next<=offered);
+                        previous=next;
+                    }
+                    assert_eq!(previous,0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yield_stops_flow_not_exchange_or_fixed_custody_and_respects_original_room() {
+        let moving=Cell::new(s(1200,800,200),s(0,500,500)).unwrap();
+        let initial=film(3,1,vec![moving,fixed(s(CELL_CAP-2000,0,0)),Cell::default()]);
+        let brush=BrushLoad::new(10000,s(900,100,200)).unwrap();
+        let r=Rates{drag:ONE,leveling:0,pickup:ONE/2,deposit:ONE/2,..Rates::default()};
+        let touch=[ONE,0,ONE];
+        let allowed=[true,true,false];
+        let motion=Motion{x:ONE as i16,y:0};
+        let mut blocked=initial.clone();let mut b=brush;
+        let mut no_flow=initial.clone();let mut b2=brush;
+        let got=pulse(&mut blocked,&mut b,&touch,&allowed,motion,Rates{yield_threshold:ONE,..r});
+        let expected=pulse(&mut no_flow,&mut b2,&touch,&allowed,motion,Rates{drag:0,..r});
+        assert_eq!((blocked,b,got),(no_flow,b2,expected));
+        assert_eq!(got.moved,0);assert!(got.picked>0&&got.deposited>0);
+        let mut f=initial.clone();let mut b=brush;
+        let moved=pulse(&mut f,&mut b,&touch,&allowed,motion,Rates{yield_threshold:ONE/2,pickup:0,deposit:0,..r});
+        assert_eq!(moved.moved,1100);
+        assert_eq!(f.cell(0,0).unwrap().fixed(),moving.fixed());
+        assert_eq!(f.cell(1,0).unwrap().fixed(),initial.cell(1,0).unwrap().fixed());
+        assert_eq!(f.cell(2,0),initial.cell(2,0));
+    }
+
+    #[test]
     fn deterministic_random_pressure_flow_caps_and_all_five_custody_channels() {
         fn random(x:&mut u64)->u32 {
             *x=x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -671,7 +772,7 @@ mod tests {
             let rem=1024-x.unsigned_abs();
             let y=(random(&mut seed)%(u32::from(rem)*2+1)) as i16-rem as i16;
             let mut rate=||(random(&mut seed)%1025) as u16;
-            let r=Rates{mobility:rate(),viscosity:rate(),drag:rate(),leveling:rate(),pickup:rate(),deposit:rate(),setting:rate()/40};
+            let r=Rates{mobility:rate(),viscosity:rate(),drag:rate(),leveling:rate(),yield_threshold:0,pickup:rate(),deposit:rate(),setting:rate()/40};
             let p=pulse(&mut f,&mut b,&touch,&allow,Motion{x,y},r);
             let q=f2.step(&mut b2,Contact{writable:&allow,touch:&touch,motion:Motion{x,y}},r).unwrap();
             assert_eq!(p,q);assert_eq!(f,f2);assert_eq!(b,b2);

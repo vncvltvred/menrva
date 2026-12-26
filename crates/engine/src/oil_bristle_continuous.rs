@@ -7,6 +7,8 @@ pub const BUNDLES:usize=GROUPS*2;
 pub const MAX_SIDE:usize=256;
 pub const MAX_PIXELS:usize=MAX_SIDE*MAX_SIDE;
 pub const MAX_DABS:usize=512;
+/// Artist-controlled Q10 magnitude, not a measured fibre modulus.
+pub const MAX_RIBBON_STRAIN:u16=1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Contact,Time,Bounds,Budget}
 #[derive(Clone,Copy,Debug,Default,PartialEq)]
@@ -22,6 +24,55 @@ fn mul([x,y]:[f64;2],s:f64)->[f64;2]{[x*s,y*s]}
 fn rotate([x,y]:[f64;2],s:f64,c:f64)->[f64;2]{[c*x-s*y,s*x+c*y]}
 fn soften(x:f64)->f64{let x=x.clamp(0.,1.);x*x*(3.-2.*x)}
 fn ease(a:f64,b:f64,k:f64)->f64{a+(b-a)*k}
+
+/// Bounded canvas-axis shape strain. The two components encode an unoriented
+/// axis at twice its angle, not a signed drag displacement. Thus a reversal
+/// preserves its axis and a real change of direction rotates it causally.
+/// Individual tuft trails above still own the signed drag displacement.
+#[derive(Clone,Copy,Debug)]
+struct RibbonWarp{xx:f64,xy:f64,yy:f64}
+impl RibbonWarp{
+    fn from_strain(strain:[f64;2],strength:u16)->Option<Self>{
+        let length=norm(strain);
+        if strength==0||length<=f64::EPSILON{return None;}
+        // Positive, area-preserving map with principal stretches lambda and
+        // 1/lambda. The virtual artistic limit is at most 1.60x per lobe.
+        let lambda=1.+0.60*f64::from(strength)/f64::from(MAX_RIBBON_STRAIN)*length.min(1.);
+        let midpoint=(lambda+1./lambda)*0.5;
+        let deviation=(lambda-1./lambda)*0.5;
+        let [qx,qy]=mul(strain,1./length);
+        Some(Self{xx:midpoint+deviation*qx,xy:deviation*qy,yy:midpoint-deviation*qx})
+    }
+    /// Transform the actual existing ellipse and recover its principal axes.
+    /// Its area is unchanged before the already-existing support envelope.
+    /// This does not transform offsets, raster alpha or material quantities.
+    fn ellipse(self,[a,b]:[f64;2],angle:f64)->([f64;2],f64){
+        let(s,c)=angle.sin_cos();
+        let u=[a*(self.xx*c+self.xy*s),a*(self.xy*c+self.yy*s)];
+        let v=[b*(-self.xx*s+self.xy*c),b*(-self.xy*s+self.yy*c)];
+        let xx=u[0]*u[0]+v[0]*v[0];let yy=u[1]*u[1]+v[1]*v[1];
+        let xy=u[0]*u[1]+v[0]*v[1];
+        let major=((xx+yy+(xx-yy).hypot(2.*xy))*0.5).sqrt();
+        // det(warp)=1; recover the smaller axis from the original determinant,
+        // avoiding cancellation in the small eigenvalue.
+        ([major,a*b/major],0.5*(2.*xy).atan2(xx-yy))
+    }
+}
+fn ribbon_strain(previous:[f64;2],velocity:[f64;2],pressure:f64,dt:f64)->[f64;2]{
+    // Explicit discontinuity (including first contact and >250ms gap) is
+    // unloaded shape memory; no artificial deformation from a prior stroke.
+    if dt==0.{return [0.;2];}
+    let speed=norm(velocity);
+    let target=if speed>0.{
+        let [x,y]=velocity.map(|v|v/speed);
+        let load=pressure*speed/(12.+speed);
+        mul([x*x-y*y,2.*x*y],load)
+    }else{[0.;2]};
+    // First-order relaxation: constant target has exact time subdivision.
+    // This virtual 58ms timescale is NOT a calibrated bristle response.
+    let gain=-(-dt/58.).exp_m1();
+    [ease(previous[0],target[0],gain),ease(previous[1],target[1],gain)]
+}
 impl Footprint{
     pub fn active(&self)->usize{self.lobes.iter().filter(|l|l.engagement>0.).count()}
     pub fn pressure(&self)->f64{self.pressure}
@@ -97,12 +148,22 @@ pub struct Work{pub visits:usize}
 #[derive(Clone,Debug,PartialEq)]
 pub struct Raster{pub coverage:Vec<f32>,pub work:Work}
 #[derive(Clone,Debug,PartialEq)]
-pub struct ContinuousBrush{state:[Elastic;BUNDLES],last:Option<(Contact,Footprint)>}
+pub struct ContinuousBrush{
+    state:[Elastic;BUNDLES],last:Option<(Contact,Footprint)>,
+    ribbon_strength:u16,ribbon_strain:[f64;2],
+}
 impl Default for ContinuousBrush{
-    fn default()->Self{Self{state:[Elastic::default();BUNDLES],last:None}}
+    fn default()->Self{Self{state:[Elastic::default();BUNDLES],last:None,
+        ribbon_strength:0,ribbon_strain:[0.;2]}}
 }
 impl ContinuousBrush{
-    pub fn reset(&mut self){*self=Self::default();}
+    /// The neutral value executes the original geometry exactly. Strength is
+    /// frozen at construction and cloned along with the native replay state.
+    pub fn with_ribbon_strength(strength:u16)->Result<Self,Error>{
+        if strength>MAX_RIBBON_STRAIN{return Err(Error::Contact);}
+        Ok(Self{ribbon_strength:strength,..Self::default()})
+    }
+    pub fn reset(&mut self){*self=Self{ribbon_strength:self.ribbon_strength,..Self::default()};}
     /// Advance exactly once per admitted base Contact. The existing native coarse spring
     /// already owns causal speed, basic pressure, ferrule, tilt and explicit discontinuity.
     /// Paired sub-bundles have unequal relaxation and load. No extra alpha or material.
@@ -126,6 +187,10 @@ impl ContinuousBrush{
         let (s,c)=pose.ferrule_angle.sin_cos();
         let [vx,vy]=rotate(base.velocity,-s,c);
         let speed=norm(base.velocity);
+        let (strain,warp)=if self.ribbon_strength==0{([0.;2],None)}else{
+            let strain=ribbon_strain(self.ribbon_strain,base.velocity,pose.pressure,dt);
+            (strain,RibbonWarp::from_strain(strain,self.ribbon_strength))
+        };
         let mut next=self.state;
         let mut lobes=[Lobe::default();BUNDLES];
         for (i,((state,lobe),mark)) in next.iter_mut().zip(&mut lobes)
@@ -153,6 +218,7 @@ impl ContinuousBrush{
             let offset=add(mark.offset,rotate(local,s,c));
             let radii=[mark.radii[0]*(0.64+0.12*load),mark.radii[1]*(0.90+0.20*load)];
             let angle=mark.angle+side*(0.04+0.20*load)+state.trail[1]*0.65;
+            let (radii,angle)=warp.map_or((radii,angle),|w|w.ellipse(radii,angle));
             // Conservative envelope within existing expanded stamp radius,
             // preserving actual ROI and halo; no invisible outside deposit.
             let outer=norm(offset)+radii.into_iter().fold(0.,f64::max);
@@ -162,6 +228,7 @@ impl ContinuousBrush{
         let peak=lobes.iter().map(|l|l.engagement).fold(0.,f64::max);
         let footprint=Footprint{lobes,peak,pressure:pose.pressure};
         self.state=next;
+        self.ribbon_strain=strain;
         self.last=Some((base,footprint.clone()));
         Ok(footprint)
     }
@@ -275,6 +342,88 @@ mod tests{
         }
         eprintln!("CONTINUOUS ROI BENCH 512 dabs, visits={visits}, elapsed={:?}",start.elapsed());
         assert!(visits<512*122*122*BUNDLES/4);
+    }
+    #[test]fn virtual_ribbon_strain_rotates_recovers_and_preserves_pre_envelope_area(){
+        // Independent ellipse support: a circle stretches with actual motion
+        // along its axis, not along the screen or the ferrule by default.
+        let x=RibbonWarp::from_strain([1.,0.],MAX_RIBBON_STRAIN).unwrap();
+        let y=RibbonWarp::from_strain([-1.,0.],MAX_RIBBON_STRAIN).unwrap();
+        let axis_extent=|r:[f64;2],a:f64|{let(s,c)=a.sin_cos();[(r[0]*c).hypot(r[1]*s),(r[0]*s).hypot(r[1]*c)]};
+        let(rx,ax)=x.ellipse([0.3,0.3],0.71);
+        let(ry,ay)=y.ellipse([0.3,0.3],-0.52);
+        let ex=axis_extent(rx,ax);let ey=axis_extent(ry,ay);
+        assert!((ex[0]-0.48).abs()<1e-12&&(ex[1]-0.1875).abs()<1e-12);
+        assert!((ey[1]-0.48).abs()<1e-12&&(ey[0]-0.1875).abs()<1e-12);
+        for (strain,strength) in [([0.3,-0.6],512),([-0.72,0.5],1024),([0.1,0.01],1)]{
+            let w=RibbonWarp::from_strain(strain,strength).unwrap();
+            assert!((w.xx*w.yy-w.xy*w.xy-1.).abs()<1e-12);
+            for a in [-2.1,0.,0.3,1.7]{
+                let(r,angle)=w.ellipse([0.17,0.31],a);
+                assert!((r[0]*r[1]-0.17*0.31).abs()<1e-12&&angle.is_finite());
+            }
+        }
+        assert!(RibbonWarp::from_strain([1.,0.],0).is_none());
+        assert!(RibbonWarp::from_strain([0.;2],MAX_RIBBON_STRAIN).is_none());
+        // Real analytic contact poses, exact same supplied input to neutral
+        // and strain modes; positive contact is not a new opacity source.
+        let(mut a,mut legacy)=make();
+        let mut neutral=ContinuousBrush::with_ribbon_strength(0).unwrap();
+        let mut ribbon=ContinuousBrush::with_ribbon_strength(MAX_RIBBON_STRAIN).unwrap();
+        assert!(ContinuousBrush::with_ribbon_strength(MAX_RIBBON_STRAIN+1).is_err());
+        let mut p=pose(0.,0.,0.9);
+        let base=a.advance(p).unwrap();
+        let first=legacy.advance(base).unwrap();
+        assert_eq!(neutral.advance(base).unwrap(),first);
+        assert_eq!(ribbon.advance(base).unwrap(),first);
+        p.position=[10.,0.];p.time_ms=50.;
+        let base=a.advance(p).unwrap();
+        let old=legacy.advance(base).unwrap();let f=ribbon.advance(base).unwrap();
+        assert_eq!(neutral.advance(base).unwrap(),old);
+        assert_eq!(legacy,neutral);
+        assert_ne!(f,old);
+        assert_eq!((f.peak,f.pressure,f.active()),(old.peak,old.pressure,old.active()));
+        assert!(f.lobes.iter().zip(&old.lobes).all(|(r,o)|r.engagement==o.engagement));
+        assert!(ribbon.ribbon_strain[0]>0.1&&ribbon.ribbon_strain[1].abs()<1e-12);
+        let held=ribbon.clone();assert_eq!(ribbon.advance(base).unwrap(),f);assert_eq!(ribbon,held);
+        let mut rest=held.clone();let mut rest_base=a.clone();
+        let q=norm(rest.ribbon_strain);
+        p.time_ms=100.;rest.advance(rest_base.advance(p).unwrap()).unwrap();
+        assert!(norm(rest.ribbon_strain)<q&&norm(rest.ribbon_strain)>0.);
+        // A fast vertical change first retains the horizontal axis, then
+        // flexes into the new motion instead of snapping on the first sample.
+        p.position=[10.,1.];p.time_ms=55.;
+        ribbon.advance(a.advance(p).unwrap()).unwrap();
+        assert!(ribbon.ribbon_strain[0]>0.);
+        p.position=[10.,21.];p.time_ms=155.;
+        let turned=ribbon.advance(a.advance(p).unwrap()).unwrap();
+        assert!(ribbon.ribbon_strain[0]<0.);
+        let raster=turned.raster([0.,0.],24.,Rect{origin:[-61,-61],size:[122,122]}).unwrap();
+        assert!(raster.coverage.iter().any(|&v|v>0.));
+        assert!(raster.coverage.iter().all(|&v|(0.0..=1.0).contains(&v)));
+        assert!(turned.lobes.iter().all(|l|norm(l.offset)+l.radii.into_iter().fold(0.,f64::max)<=MASK_RADIUS_SCALE+1e-12));
+        assert!(raster.work.visits<122*122*BUNDLES/4);
+        // An independent low-load path produces less shape strain; zero
+        // pressure is still zero geometric contact despite retained strain.
+        let(mut low_base,_)=make();let mut low=ContinuousBrush::with_ribbon_strength(MAX_RIBBON_STRAIN).unwrap();
+        low.advance(low_base.advance(pose(0.,0.,0.2)).unwrap()).unwrap();
+        low.advance(low_base.advance(pose(10.,50.,0.2)).unwrap()).unwrap();
+        assert!(norm(low.ribbon_strain)>0.&&norm(low.ribbon_strain)<norm(held.ribbon_strain));
+        p.pressure=0.;p.time_ms=170.;
+        let zero=ribbon.advance(a.advance(p).unwrap()).unwrap();
+        assert_eq!(zero.active(),0);
+        assert!(zero.raster([0.,0.],10.,roi()).unwrap().coverage.iter().all(|&v|v==0.));
+        p.pressure=0.9;p.time_ms=471.;
+        let gap=a.advance(p).unwrap();let f=ribbon.advance(gap).unwrap();
+        assert_eq!(ribbon.ribbon_strain,[0.;2]);
+        assert_eq!(f,ContinuousBrush::default().advance(gap).unwrap());
+        ribbon.reset();assert_eq!(ribbon,ContinuousBrush::with_ribbon_strength(MAX_RIBBON_STRAIN).unwrap());
+        // No new orientation at a reverse of the same movement axis.
+        let u=ribbon_strain([0.;2],[20.,0.],0.9,50.);
+        assert_eq!(u,ribbon_strain([0.;2],[-20.,0.],0.9,50.));
+        let split=ribbon_strain(ribbon_strain([0.;2],[20.,0.],0.9,20.),[20.,0.],0.9,30.);
+        assert!((u[0]-split[0]).abs()<1e-12&&u[1]==split[1]);
+        let subnormal=ribbon_strain([0.;2],[f64::from_bits(1),0.],1.,8.);
+        assert!(finite2(subnormal));
     }
     #[test]fn persistent_journal_forks_and_refuses_overflow(){
         let(mut a,mut b)=make();let f=advance(&mut a,&mut b,pose(0.,0.,0.9));
