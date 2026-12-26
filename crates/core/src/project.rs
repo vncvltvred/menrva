@@ -1260,6 +1260,7 @@ impl CanvasSession {
         let mine = {
             let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saved.autosave = saved.autosave.wrapping_add(1);
+            self.shared.nudge.saver_generation(saved.autosave);
             // nothing changed since what is there: nor is there anything to save as a tool opens
             if saved.apart.is_none() && self.edits() == kept {
                 saved.apart = self.shared.lock().apart_from_tool();
@@ -1283,7 +1284,7 @@ impl CanvasSession {
             let mut pressed = false;
             loop {
                 // nothing is looked for until something changes (or, the app away, it shows again)
-                let Some(now) = nudge.wait_past(seen, unsaved) else { return };
+                let Some(now) = nudge.wait_past(mine, seen, unsaved) else { return };
                 let woken = now != seen;
                 seen = now;
                 {
@@ -1301,8 +1302,8 @@ impl CanvasSession {
                 // (a look again after a wait for nothing is made at once); the changes made
                 // meanwhile are this look's, not a reason for another after it
                 if woken {
-                    std::thread::sleep(wait);
-                    seen = nudge.seen();
+                    let Some(now) = nudge.saver_delay(mine, wait) else { return };
+                    seen = now;
                 }
                 wait = every;
                 let Some(session) = session.upgrade() else { return };
@@ -1348,8 +1349,11 @@ impl CanvasSession {
                 // a tool open: the artwork as it was before it, once, the tool left open
                 if !session.shared.lock().settled() {
                     match session.save_before_tool(&mut saved, &dir) {
-                        Ok(true) => due = None,
-                        Err(e) if !lost() => log::error!("keeping the artwork saved, a tool open: {e}"),
+                        Ok(true) => {
+                            due = None;
+                            session.autosave_worked();
+                        }
+                        Err(e) if !lost() => session.autosave_failed(", a tool open", &e),
                         _ => {}
                     }
                     wait = again;
@@ -1380,11 +1384,10 @@ impl CanvasSession {
                     unsaved = None;
                     continue;
                 }
-                let mut failure = session.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
                     Ok(Some(took)) => {
                         kept = now;
-                        failure.1 = false;
+                        session.autosave_worked();
                         unsaved = None;
                         // one that slowed the painting, a longer wait before the next
                         wait = autosave_pause(every, took.reading + took.held);
@@ -1394,11 +1397,7 @@ impl CanvasSession {
                         unsaved = Some(unsaved.map_or(again, |w| (w * 2).min(AUTOSAVE_LONGEST)));
                     }
                     Err(e) => {
-                        let full = if crate::storage::full() { " (the storage was found full)" } else { "" };
-                        log::error!("keeping the artwork saved: {e}{full}");
-                        if !failure.1 {
-                            *failure = (Some(e.to_string()), true);
-                        }
+                        session.autosave_failed("", &e);
                         // tried again with the next change, or before long; a failing save (the
                         // storage full) reads and encodes as much as one that works, so it is
                         // spaced as one is
@@ -1410,6 +1409,23 @@ impl CanvasSession {
         });
         if let Err(e) = started {
             log::error!("keeping the artwork saved: {e}");
+        }
+    }
+
+    // A durable save has worked, including one of the content before a still-open tool.
+    // An idle deferral is not recovery; keep a previous undelivered notice for the app to take.
+    fn autosave_worked(&self) {
+        self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+    }
+
+    // Both save paths report the same failure episode. Only actual successful publication
+    // re-arms the notice; a lost device is already reported by its own path.
+    fn autosave_failed(&self, context: &str, e: &MobileError) {
+        let full = if crate::storage::full() { " (the storage was found full)" } else { "" };
+        log::error!("keeping the artwork saved{context}: {e}{full}");
+        let mut failure = self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner());
+        if !failure.1 {
+            *failure = (Some(e.to_string()), true);
         }
     }
 
@@ -2588,8 +2604,8 @@ impl CanvasSession {
     pub fn stop_autosave(&self) {
         let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
         saved.autosave = saved.autosave.wrapping_add(1);
-        // its thread, waiting for a change, sees it is to end
-        self.shared.nudge.nudge();
+        // Its thread, waiting for a change or gathering changes during a delay, sees it is to end.
+        self.shared.nudge.saver_generation(saved.autosave);
     }
 
     /// Gives an artwork opened only to be exported (never shown) a GPU device, so its exports

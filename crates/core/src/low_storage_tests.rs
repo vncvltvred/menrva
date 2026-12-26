@@ -210,6 +210,152 @@ fn an_artwork_opens_paints_and_closes_on_a_full_disk_with_its_last_save_whole() 
     simulated::fresh();
 }
 
+/// A save of the work before a still-open Transform is an actual autosave: an ENOSPC there
+/// must not be hidden from the app, repeating failures must not repeat the notice, and a durable
+/// recovery with the tool still open must re-arm it (no full/explicit save to mask the defect).
+#[test]
+fn an_autosave_with_transform_open_reports_full_storage_once_and_rearms_after_recovery() {
+    let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    simulated::fresh();
+    let root = std::env::temp_dir().join(format!("procraft-transform-full-{}", crate::gallery::fresh_name()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("artwork");
+    let path = dir.to_string_lossy().into_owned();
+    let s = session(64, 64).expect("native headless GPU required");
+    let id = s.shared.lock().doc.current();
+    let file = dir.join("layers").join(format!("{}.png", id.0));
+    let pixels = || {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render_finished(gpu, &mut st.doc);
+        canvas.start_reading_layer(gpu, id).unwrap().pixels().unwrap()
+    };
+    let paint = |y: f32, color: (f32, f32, f32)| {
+        s.set_color(color.0, color.1, color.2);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(10.0, y, 0.0)]);
+        s.stroke_add(vec![sample(20.0, y, 8.0), sample(28.0, y, 16.0)]);
+        s.stroke_end(vec![]);
+        let _ = pixel(&s, 0, 0);
+    };
+    let start_transform = || {
+        let before = pixels();
+        assert!(s.transform_begin().is_some());
+        for _ in 0..6 {
+            let _ = s.transform_arrow(1.0, 0.0);
+        }
+        let preview = pixels();
+        assert_ne!(preview, before, "real Transform preview must differ");
+        assert!(!s.shared.lock().settled());
+        (before, preview)
+    };
+    let durable = || {
+        // The primary document and layer are left intact on failure. Optional previous-version
+        // and undo history custody retains its existing full-storage policy.
+        (std::fs::read(dir.join("artwork.json")).unwrap(), std::fs::read(&file).unwrap())
+    };
+    let wait_until = |message: &str, predicate: &mut dyn FnMut() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            if predicate() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{message}");
+    };
+    let start_autosave = || {
+        let kept = s.edits_saved().expect("previous save");
+        Arc::clone(&s).keep_saved_since(path.clone(), Duration::from_millis(20), Duration::from_millis(5), kept);
+        s.shared.nudge.nudge();
+    };
+    let receive_full_notice = || {
+        let mut reason = None;
+        wait_until("actual active-tool autosave failure was not reported", &mut || {
+            reason = s.take_save_failure();
+            reason.is_some()
+        });
+        let reason = reason.unwrap();
+        assert!(crate::storage::says_full(&reason), "unexpected failure: {reason}");
+        assert_eq!(crate::save_failure_to_tell(reason).as_deref(), Some(NO_ROOM));
+        assert!(!s.shared.lock().settled(), "autosave must not end Transform");
+    };
+    let retry_without_duplicate = |disk: &FullDisk| {
+        // Observe a fresh real refused write, not just another worker look or a UI poll.
+        let refused = disk.refused();
+        s.shared.nudge.nudge();
+        wait_until("no further failed write", &mut || disk.refused() > refused);
+        // Lock serializes with the worker, so its publication result and failure latch are final.
+        let _saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(s.shared.save_failure.lock().unwrap_or_else(PoisonError::into_inner).1);
+        assert_eq!(s.take_save_failure(), None, "same failure episode was reported again");
+    };
+
+    paint(10.0, (0.2, 0.3, 0.8));
+    s.save(path.clone()).unwrap();
+    let first = durable();
+    paint(30.0, (0.8, 0.2, 0.3));
+    let (before, preview) = start_transform();
+    assert_ne!(crate::project::layer_png(&first.1, 64, 64).unwrap(), before);
+    let disk = FullDisk::at(&root, 0);
+    start_autosave();
+    receive_full_notice();
+    retry_without_duplicate(&disk);
+    assert_eq!(durable(), first);
+    assert_eq!(pixels(), preview);
+
+    // Room returns while still in Transform. Only the active-tool partial save may reset the
+    // notice here, and its pixels must be those before the preview, not the visible preview.
+    drop(disk);
+    s.shared.nudge.nudge();
+    wait_until("active-tool autosave did not recover", &mut || {
+        let _saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = std::fs::read(&file).ok().and_then(|f| crate::project::layer_png(&f, 64, 64).ok());
+        recorded.as_ref() == Some(&before)
+            && !s.shared.save_failure.lock().unwrap_or_else(PoisonError::into_inner).1
+    });
+    assert!(!crate::storage::full());
+    assert!(!s.shared.lock().settled());
+    assert_eq!(pixels(), preview);
+    assert_eq!(s.take_save_failure(), None);
+    // Stop before ending Transform, to prohibit an idle save from re-arming our second episode.
+    s.stop_autosave();
+    let last = durable();
+    let _ = s.transform_end(true);
+    let _ = pixel(&s, 0, 0);
+    paint(45.0, (0.2, 0.8, 0.3));
+    let (before2, preview2) = start_transform();
+    assert_ne!(crate::project::layer_png(&last.1, 64, 64).unwrap(), before2);
+    let disk = FullDisk::at(&root, 0);
+    start_autosave();
+    receive_full_notice();
+    retry_without_duplicate(&disk);
+    assert_eq!(durable(), last);
+    assert_eq!(pixels(), preview2);
+
+    // Stop while the failing active-tool worker has a retry backoff. No save follows, even
+    // when room returns and another edit notification wakes the now-stale generation.
+    s.stop_autosave();
+    let looks = s.activity().autosave_looks;
+    drop(disk);
+    s.shared.nudge.nudge();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(s.activity().autosave_looks, looks);
+    assert_eq!(durable(), last);
+    assert_eq!(s.take_save_failure(), None);
+    assert!(!s.shared.lock().settled());
+    let _ = s.transform_end(false);
+    assert_eq!(pixels(), before2);
+    s.save(path.clone()).unwrap();
+    assert_eq!(crate::project::layer_png(&durable().1, 64, 64).unwrap(), before2);
+    assert!(!crate::storage::full());
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    println!("ACTIVE TOOL FULL-STORAGE AUTOSAVE NATIVE EXECUTED");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+    simulated::fresh();
+}
+
 /// Once room is made, the next save works and says so: the time-lapse records again, and a disk
 /// that fills again is told again, once.
 #[test]

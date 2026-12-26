@@ -110,7 +110,8 @@ impl Drop for Alive {
 /// a count that moves with each, and whether the session has gone.
 #[derive(Default)]
 pub(crate) struct Nudge {
-    state: Mutex<(u64, bool)>,
+    // Changes, closed, and the generation of the current autosave.
+    state: Mutex<(u64, bool, u64)>,
     changed: Condvar,
 }
 
@@ -133,16 +134,32 @@ impl Nudge {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
+    /// Starts or invalidates a saver. Called under the saving lock, with that lock's generation.
+    /// Both the idle wait and the delay gathering changes (even a long failure backoff) end.
+    pub(crate) fn saver_generation(&self, mine: u64) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).2 = mine;
+        self.changed.notify_all();
+    }
+
     /// Waits until the count has moved from `seen` (at most `timeout`, if given): the count then,
-    /// or none once the session has gone. Past the timeout with nothing changed, `seen` again.
-    pub(crate) fn wait_past(&self, seen: u64, timeout: Option<Duration>) -> Option<u64> {
+    /// or none once the session or this saver has gone. At the timeout without changes, `seen` again.
+    pub(crate) fn wait_past(&self, mine: u64, seen: u64, timeout: Option<Duration>) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let unchanged = |s: &mut (u64, bool)| s.0 == seen && !s.1;
+        let unchanged = |s: &mut (u64, bool, u64)| s.0 == seen && !s.1 && s.2 == mine;
         let state = match timeout {
             Some(t) => self.changed.wait_timeout_while(state, t, unchanged).unwrap_or_else(PoisonError::into_inner).0,
             None => self.changed.wait_while(state, unchanged).unwrap_or_else(PoisonError::into_inner),
         };
-        (!state.1).then_some(state.0)
+        (!state.1 && state.2 == mine).then_some(state.0)
+    }
+
+    /// Coalesces ordinary changes until the original delay ends, not restarting or shortening
+    /// it with each change. Stopping/replacing the saver or closing the session ends it early.
+    pub(crate) fn saver_delay(&self, mine: u64, delay: Duration) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.changed.wait_timeout_while(state, delay, |s| !s.1 && s.2 == mine)
+            .unwrap_or_else(PoisonError::into_inner).0;
+        (!state.1 && state.2 == mine).then_some(state.0)
     }
 }
 
@@ -156,7 +173,7 @@ mod tests {
         let seen = nudge.seen();
         // nothing changes: a wait with a limit ends at it, unchanged
         let started = std::time::Instant::now();
-        assert_eq!(nudge.wait_past(seen, Some(Duration::from_millis(30))), Some(seen));
+        assert_eq!(nudge.wait_past(0, seen, Some(Duration::from_millis(30))), Some(seen));
         assert!(started.elapsed() >= Duration::from_millis(30));
         // a change from another thread ends a wait without a limit
         let other = std::sync::Arc::clone(&nudge);
@@ -164,7 +181,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             other.nudge();
         });
-        assert_eq!(nudge.wait_past(seen, None), Some(seen + 1));
+        assert_eq!(nudge.wait_past(0, seen, None), Some(seen + 1));
         changer.join().unwrap();
         // the session going ends it too, and says so
         let other = std::sync::Arc::clone(&nudge);
@@ -172,8 +189,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             other.close();
         });
-        assert_eq!(nudge.wait_past(seen + 1, None), None);
+        assert_eq!(nudge.wait_past(0, seen + 1, None), None);
         closer.join().unwrap();
-        assert_eq!(nudge.wait_past(0, None), None);
+        assert_eq!(nudge.wait_past(0, 0, None), None);
+    }
+
+    #[test]
+    fn saver_stop_or_replacement_interrupts_both_waits_and_not_ordinary_edits() {
+        use std::sync::{Arc, Barrier, mpsc};
+        let nudge = Arc::new(Nudge::default());
+        nudge.saver_generation(1);
+        // Regular edits still coalesce for the original delay; no early return.
+        let start = std::time::Instant::now();
+        let other = Arc::clone(&nudge);
+        let edit = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            other.nudge();
+        });
+        assert_eq!(nudge.saver_delay(1, Duration::from_millis(40)), Some(1));
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        edit.join().unwrap();
+
+        // The stopped generation can't wait for an edit or a 30-second backoff again. The
+        // barrier and initial timeout ensure we observe cancellation of outstanding waits.
+        let ready = Arc::new(Barrier::new(3));
+        let (tx, rx) = mpsc::channel();
+        let mut workers = Vec::new();
+        for delay in [false, true] {
+            let (nudge, ready, tx) = (Arc::clone(&nudge), Arc::clone(&ready), tx.clone());
+            workers.push(std::thread::spawn(move || {
+                ready.wait();
+                let result = if delay {
+                    nudge.saver_delay(1, Duration::from_secs(30))
+                } else {
+                    nudge.wait_past(1, 1, None)
+                };
+                tx.send((delay, result)).unwrap();
+            }));
+        }
+        ready.wait();
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
+        nudge.saver_generation(2);
+        let first = rx.recv_timeout(Duration::from_secs(2)).expect("stopped saver exits promptly");
+        let second = rx.recv_timeout(Duration::from_secs(2)).expect("both waits were stopped");
+        assert_ne!(first.0, second.0);
+        assert_eq!((first.1, second.1), (None, None));
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        // Stop/start before the worker enters its wait is not lost either.
+        assert_eq!(nudge.wait_past(1, nudge.seen(), None), None);
+        assert_eq!(nudge.saver_delay(1, Duration::from_secs(30)), None);
+        assert_eq!(nudge.saver_delay(2, Duration::ZERO), Some(1));
     }
 }
