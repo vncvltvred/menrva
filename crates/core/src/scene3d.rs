@@ -3275,6 +3275,18 @@ impl State {
         out
     }
 
+    /// Exact currently admitted base-color texture, independent of the camera.
+    /// A study cannot switch channels, select another set, or settle a live stroke.
+    pub(crate) fn scientific_albedo_set(&self)->Result<u32,crate::ScientificSnapshotError>{
+        use crate::ScientificSnapshotError as E;
+        let scene=self.scene.as_ref().ok_or(E::Unavailable)?;
+        if scene.channel!=0{return Err(E::ModelColorOnly);}
+        if scene.stroking||scene.placing.is_some()||scene.flat_for_tool||self.stroke.is_some()
+            ||!self.held_pen.is_empty()||self.adjusting||self.transform.is_some()||self.shape.is_some()
+            ||self.filling.is_some(){return Err(E::Changed);}
+        u32::try_from(scene.current).map_err(|_|E::Unavailable)
+    }
+
     /// Whether a model is shown (and strokes and gestures go to it), not a flat canvas: a model
     /// open and not showing its 2D texture.
     pub(crate) fn scene_shown(&self) -> bool {

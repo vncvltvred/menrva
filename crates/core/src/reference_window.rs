@@ -478,11 +478,12 @@ impl CanvasSession {
 // Reference window/cache is unchanged; these types do not enter UniFFI,
 // a document, history, plug-in API, a brush or any export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScientificSource { Canvas, Reference(u32) }
+pub enum ScientificSource { Canvas, ModelAlbedo, Reference(u32) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScientificRoute {
     BuiltinSrgb,
+    ModelAlbedoSrgb,
     P3ToSrgb,
     PressProofP3ToSrgb,
     ReferenceProxySrgb,
@@ -491,6 +492,7 @@ impl ScientificRoute {
     pub fn label(self) -> &'static str {
         match self {
             Self::BuiltinSrgb => "Native Reference canvas · sRGB display codes",
+            Self::ModelAlbedoSrgb => "Selected model base-color texture · unlit sRGB display codes, not surface radiance",
             Self::P3ToSrgb => "Native Reference canvas · Display P3 → clipped sRGB",
             Self::PressProofP3ToSrgb => "Native Reference press-proof preview · P3 → clipped sRGB",
             Self::ReferenceProxySrgb => "Stored Reference picture · sRGB display interpretation; original ICC and extent unverified",
@@ -498,6 +500,12 @@ impl ScientificRoute {
     }
 }
 
+/// Exact active texture owner; multiple sets/channels can have identical extent,
+/// profile and local edit counts. Keep identity and unambiguous layer versions.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ModelAlbedoOwner {
+    set:u32,canvas:u64,versions:Vec<(procraft_engine::document::LayerId,u64)>,
+}
 /// Transient receipt, only meaningful with this currently held session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScientificStamp {
@@ -509,8 +517,23 @@ pub struct ScientificStamp {
     revision: u64,
     profile_key: usize,
     dimensions: [u32; 2],
+    model:Option<ModelAlbedoOwner>,
+}
+impl ScientificStamp{
+    pub fn model_texture_set(&self)->Option<u32>{self.model.as_ref().map(|m|m.set)}
 }
 
+/// Private captured identity; public study fields remain editable copies but
+/// a changed copy cannot be exported through the actual-source palette path.
+#[derive(Clone, Debug)]
+struct ScientificSeal {
+    owner:std::sync::Weak<crate::Shared>,
+    stamp:ScientificStamp,
+    encoding:crate::scientific_analysis::Encoding,
+    source_dimensions:[u32;2],
+    pixel_dimensions:[u32;2],
+    digest:[u8;32],
+}
 #[derive(Clone, Debug)]
 pub struct ScientificSnapshot {
     pub stamp: ScientificStamp,
@@ -519,12 +542,38 @@ pub struct ScientificSnapshot {
     /// Original canvas extent or actual retained reference proxy extent.
     /// This never purports to know the original imported photo's extent.
     pub source_dimensions: [u32; 2],
+    seal:ScientificSeal,
+}
+impl ScientificSnapshot{
+    /// Only an untouched copy of this actual session's admitted capture.
+    fn captured_digest(&self,owner:&std::sync::Arc<crate::Shared>)->Option<[u8;32]>{
+        use sha2::{Sha256,Digest};
+        let s=&self.seal;
+        if !s.owner.upgrade().is_some_and(|o|std::sync::Arc::ptr_eq(owner,&o))
+            ||s.stamp!=self.stamp||s.encoding!=self.encoding
+            ||s.source_dimensions!=self.source_dimensions
+            ||s.pixel_dimensions!=[self.pixels.width,self.pixels.height]{return None;}
+        let digest:[u8;32]=Sha256::digest(&self.pixels.rgba).into();
+        (digest==s.digest).then_some(digest)
+    }
 }
 
+/// Ephemeral, session-bound result from the actual admitted Study snapshot.
+/// The displayed entries and current receipt stay fixed until explicit export.
+pub struct ScientificRegionPalette {
+    session:std::sync::Weak<CanvasSession>,
+    stamp:ScientificStamp,
+    entries:Vec<crate::scientific_analysis::RegionSwatch>,
+    note:String,
+}
+impl ScientificRegionPalette {
+    pub fn entries(&self)->&[crate::scientific_analysis::RegionSwatch]{&self.entries}
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScientificSnapshotError {
     Unavailable,
     FlatOnly,
+    ModelColorOnly,
     UnsupportedProfile,
     TooLarge,
     InvalidImage,
@@ -534,7 +583,8 @@ impl std::fmt::Display for ScientificSnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unavailable => "No current canvas or stored Reference picture.",
-            Self::FlatOnly => "Scientific Atelier reads flat artwork only, not a lit 3D view.",
+            Self::FlatOnly => "Choose an ordinary flat artwork or the explicit model albedo source, not a lit view.",
+            Self::ModelColorOnly => "Select the model's Color channel first. Roughness and metallic are material data, not display color.",
             Self::UnsupportedProfile => "This profile has no verified sRGB study route. No colorimetric report was made.",
             Self::TooLarge => "Stored Reference exceeds the bounded study input limit.",
             Self::InvalidImage => "Stored Reference could not be decoded as a bounded picture.",
@@ -557,6 +607,13 @@ fn scientific_reference(st: &crate::State, index: u32) -> Option<Arc<Vec<u8>>> {
 fn scientific_stamp(st: &crate::State, source: ScientificSource) -> Result<ScientificStamp, ScientificSnapshotError> {
     use procraft_engine::profile::Profile;
     use ScientificSnapshotError as E;
+    let model=if source==ScientificSource::ModelAlbedo{
+        let set=st.scientific_albedo_set()?;
+        let canvas=st.canvas.as_ref().filter(|_|st.gpu.is_some()).ok_or(E::Unavailable)?;
+        if st.doc.icc.is_some()||st.doc.press().is_some()||st.doc.profile.is_p3(){return Err(E::UnsupportedProfile);}
+        Some(ModelAlbedoOwner{set,canvas:canvas.id(),versions:st.doc.pixel_layer_ids()
+            .map(|id|(id,canvas.layer_version(id))).collect()})
+    }else{None};
     let (route, profile, key, dimensions, revision) = match source {
         ScientificSource::Reference(index) => {
             let picture = scientific_reference(st, index).ok_or(E::Unavailable)?;
@@ -564,8 +621,11 @@ fn scientific_stamp(st: &crate::State, source: ScientificSource) -> Result<Scien
             (ScientificRoute::ReferenceProxySrgb, "Stored Reference proxy".to_owned(),
              Arc::as_ptr(&picture) as usize, [0, 0], st.revision)
         }
+        ScientificSource::ModelAlbedo=>{
+            (ScientificRoute::ModelAlbedoSrgb,st.doc.profile_name(),0,[st.doc.width(),st.doc.height()],st.revision)
+        }
         ScientificSource::Canvas => {
-            if st.scene_shown() || st.sphere.is_some() { return Err(E::FlatOnly); }
+            if st.scene.is_some() || st.sphere.is_some() { return Err(E::FlatOnly); }
             if st.canvas.is_none() || st.gpu.is_none() { return Err(E::Unavailable); }
             let profile = st.doc.profile_name();
             let (route, key) = if let Some(press) = st.doc.press() {
@@ -589,9 +649,9 @@ fn scientific_stamp(st: &crate::State, source: ScientificSource) -> Result<Scien
         }
     };
     Ok(ScientificStamp {
-        source, route, profile, profile_key: key, dimensions, revision,
-        edits: if source == ScientificSource::Canvas { st.edits() } else { 0 },
-        composite: if source == ScientificSource::Canvas { composites(st) } else { 0 },
+        source, route, profile, profile_key: key, dimensions, revision,model,
+        edits: if !matches!(source,ScientificSource::Reference(_)) { st.edits() } else { 0 },
+        composite: if !matches!(source,ScientificSource::Reference(_)) { composites(st) } else { 0 },
     })
 }
 
@@ -671,6 +731,54 @@ fn scientific_cached_canvas(st:&crate::State,stamp:&ScientificStamp,pixels:&crat
 }
 
 impl CanvasSession {
+    /// Prepare a palette from the current immutable ScientificSnapshot.
+    /// Called only on explicit Study intent, not on frame updates.
+    pub fn prepare_scientific_region_palette(self:&std::sync::Arc<Self>,source:&ScientificSnapshot,
+        options:&crate::scientific_analysis::AnalysisOptions)->Result<ScientificRegionPalette,String>{
+        let digest=source.captured_digest(&self.shared)
+            .ok_or("Study snapshot is not an unchanged capture from this session.")?;
+        if self.scientific_stamp(source.stamp.source).ok().as_ref()!=Some(&source.stamp){
+            return Err("Source changed; refresh the study first.".into())
+        }
+        let entries=crate::scientific_analysis::region_swatches(source.pixels.width,source.pixels.height,
+            &source.pixels.rgba,source.encoding,options,8).map_err(|e|e.to_string())?;
+        // Display snapshot content identity, not original file provenance.
+        let digest=digest.iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let r=options.roi;
+        let mut note=format!("Scientific Region · {:?} · {} · {} · source {:?} preview {}x{}; ROI {},{} {}x{}; {:?}; snapshot RGBA SHA256 {}. Coverage-ranked display values; nearest displayed atlas HEX by CIEDE2000, not physical paint.",
+            source.stamp.source,source.stamp.route.label(),source.stamp.profile,source.source_dimensions,
+            source.pixels.width,source.pixels.height,r.x,r.y,r.width,r.height,options.alpha,digest);
+        if let Some(set)=source.stamp.model_texture_set(){
+            note.push_str(&format!(" Model texture set {} (unlit base color).",set+1));
+        }
+        for e in &entries{
+            let c=crate::munsell::chips().get(e.nearest).ok_or("Atlas changed")?;
+            note.push_str(&format!("
+#{:06X} {}px w{} → {} #{:06X} ΔE00 {:.3}",
+                e.rgb,e.count,e.weight,crate::munsell::notation(c),c.rgb,e.delta_e00));
+        }
+        if self.scientific_stamp(source.stamp.source).ok().as_ref()!=Some(&source.stamp){
+            return Err("Source changed; refresh the study first.".into())
+        }
+        Ok(ScientificRegionPalette{session:std::sync::Arc::downgrade(self),stamp:source.stamp.clone(),entries,note})
+    }
+    /// Explicit save to the ordinary palette owner; no brush or document
+    /// mutation. Hold the source identity guard across the palette commit.
+    pub fn save_scientific_region_palette(self:&std::sync::Arc<Self>,owner:&crate::Palettes,
+        draft:&ScientificRegionPalette,atlas:bool)->Result<crate::MunsellPaletteReceipt,String>{
+        if !draft.session.upgrade().is_some_and(|s|std::sync::Arc::ptr_eq(self,&s)){
+            return Err("Palette draft belongs to another session.".into())
+        }
+        let st=self.shared.lock();
+        if scientific_stamp(&st,draft.stamp.source).ok().as_ref()!=Some(&draft.stamp){
+            return Err("Source changed; refresh the study first.".into())
+        }
+        let result=owner.add_scientific_region_palette(&draft.entries,&draft.note,atlas)
+            .ok_or_else(||"Palette note or atlas references unavailable.".to_owned());
+        drop(st);
+        result
+    }
+
     /// Lightweight current identity/provenance; does not draw or read GPU.
     pub fn scientific_stamp(&self, source:ScientificSource)->Result<ScientificStamp,ScientificSnapshotError>{
         scientific_stamp(&self.shared.lock(),source)
@@ -687,6 +795,22 @@ impl CanvasSession {
             ScientificSource::Canvas=>{
                 let picture=self.reference_canvas(SCIENTIFIC_SIDE).ok_or(E::Unavailable)?;
                 (picture,Encoding::SrgbPremultipliedRgba8,before.dimensions)
+            }
+            ScientificSource::ModelAlbedo=>{
+                // Bypass the ordinary Reference cache (whose owner is a flat
+                // canvas). Queue one settled native texture copy under the exact
+                // owner lock and wait for bytes with the guard released.
+                let pending={
+                    let(mut guard,laid)=self.shared.lock_beside_frames();
+                    let st=&mut *guard;
+                    if !laid||scientific_stamp(st,source)?!=before{return Err(E::Changed);}
+                    let (Some(canvas),Some(gpu))=(st.canvas.as_mut(),st.gpu.as_ref())else{return Err(E::Unavailable)};
+                    if canvas.busy(){return Err(E::Changed);}
+                    canvas.start_composite_thumbnail_without(gpu,&mut st.doc,SCIENTIFIC_SIDE,&[])
+                };
+                let t=pending.pixels().map_err(|_|E::Unavailable)?;
+                (crate::ThumbnailImage{width:t.width,height:t.height,rgba:t.rgba},
+                    Encoding::SrgbPremultipliedRgba8,before.dimensions)
             }
             ScientificSource::Reference(index)=>{
                 let bytes=scientific_reference(&self.shared.lock(),index).ok_or(E::Unavailable)?;
@@ -712,7 +836,11 @@ impl CanvasSession {
             Profile::DisplayP3.convert_pixels(&mut pixels.rgba,Profile::Srgb);
         }
         if self.scientific_stamp(source)?!=before{return Err(E::Changed);}
-        Ok(ScientificSnapshot{stamp:before,pixels,encoding,source_dimensions})
+        use sha2::{Sha256,Digest};
+        let seal=ScientificSeal{owner:std::sync::Arc::downgrade(&self.shared),
+            stamp:before.clone(),encoding,source_dimensions,
+            pixel_dimensions:[pixels.width,pixels.height],digest:Sha256::digest(&pixels.rgba).into()};
+        Ok(ScientificSnapshot{stamp:before,pixels,encoding,source_dimensions,seal})
     }
 }
 
@@ -728,7 +856,7 @@ mod tests {
         let mut st=session.shared.lock();
         let stamp=ScientificStamp{source:ScientificSource::Canvas,edits:st.edits(),
             composite:composites(&st),route:ScientificRoute::BuiltinSrgb,profile:st.doc.profile_name(),
-            revision:0,profile_key:0,dimensions:[1,1]};
+            revision:0,profile_key:0,dimensions:[1,1],model:None};
         let pixels=crate::ThumbnailImage{width:1,height:1,rgba:vec![7,9,11,255]};
         assert!(!scientific_cached_canvas(&st,&stamp,&pixels));
         let profile=ReferenceCanvasProfile::of(&st.doc);
@@ -766,6 +894,51 @@ mod tests {
         session.set_reference_picture(b"invalid PNG".to_vec());
         assert_ne!(session.scientific_stamp(src).unwrap(),stamp);
         assert!(matches!(session.scientific_snapshot(src),Err(ScientificSnapshotError::InvalidImage)));
+    }
+
+    #[test]
+    fn scientific_region_palette_actual_proxy_explicit_owner_stale_and_foreign() {
+        use crate::scientific_analysis::{AnalysisOptions,Region};
+        let session=CanvasSession::new(64,48);
+        let image=image::RgbaImage::from_raw(2,2,vec![255,0,0,255,0,255,0,128,0,0,255,0,50,60,70,255]).unwrap();
+        let mut bytes=Cursor::new(Vec::new());
+        image.write_to(&mut bytes,image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(bytes.into_inner());
+        let snapshot=session.scientific_snapshot(ScientificSource::Reference(0)).unwrap();
+        let before=(session.edits(),session.reference_picture(),session.reference_window());
+        let owner=crate::Palettes::in_memory();
+        let count=owner.list().len();
+        let options=AnalysisOptions::new(Region{x:0,y:0,width:2,height:2});
+        let mut forged=snapshot.clone();
+        forged.pixels.rgba[0]=3;
+        assert!(session.prepare_scientific_region_palette(&forged,&options).is_err());
+        let mut forged=snapshot.clone();
+        forged.encoding=crate::scientific_analysis::Encoding::SrgbPremultipliedRgba8;
+        assert!(session.prepare_scientific_region_palette(&forged,&options).is_err());
+        let mut forged=snapshot.clone();forged.source_dimensions=[1,4];
+        assert!(session.prepare_scientific_region_palette(&forged,&options).is_err());
+        let mut forged=snapshot.clone();forged.stamp.profile.push('X');
+        assert!(session.prepare_scientific_region_palette(&forged,&options).is_err());
+        let draft=session.prepare_scientific_region_palette(&snapshot,&options).unwrap();
+        assert_eq!(draft.entries().iter().map(|e|(e.rgb,e.weight)).collect::<Vec<_>>(),
+            [(0x323c46,255),(0xff0000,255),(0x00ff00,128)]);
+        assert_eq!(owner.list().len(),count);
+        let foreign=CanvasSession::new(64,48);
+        foreign.set_reference_picture(session.reference_picture().unwrap());
+        assert!(foreign.prepare_scientific_region_palette(&snapshot,&options).is_err());
+        assert!(foreign.save_scientific_region_palette(&owner,&draft,true).is_err());
+        assert!(session.save_scientific_region_palette(&owner,&draft,false).unwrap().added);
+        assert!(session.save_scientific_region_palette(&owner,&draft,true).unwrap().added);
+        assert!(!session.save_scientific_region_palette(&owner,&draft,true).unwrap().added);
+        let list=owner.list();
+        assert_eq!(list.len(),count+2);
+        assert_eq!(list[count].colors.iter().flatten().copied().collect::<Vec<_>>(),[0x323c46,0xff0000,0x00ff00]);
+        assert_eq!(list[count+1].colors.iter().flatten().copied().collect::<Vec<_>>(),
+            draft.entries().iter().map(|e|crate::munsell::chips()[e.nearest].rgb).collect::<Vec<_>>());
+        assert_eq!((session.edits(),session.reference_picture(),session.reference_window()),before);
+        session.clear_reference_picture();
+        assert!(session.save_scientific_region_palette(&owner,&draft,false).is_err());
+        assert_eq!(owner.list().len(),count+2);
     }
 
     #[test]

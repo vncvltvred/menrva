@@ -431,6 +431,27 @@ impl Palettes {
         })
     }
 
+    pub(crate) fn add_scientific_region_palette(&self,entries:&[crate::scientific_analysis::RegionSwatch],
+        note:&str,atlas:bool)->Option<MunsellPaletteReceipt>{
+        let note=format!("{}
+{}",if atlas{"Atlas display matches"}else{"Interpreted source RGB"},note);
+        if entries.is_empty()||entries.len()>8||!palette::valid_note(&note){return None;}
+        let mut colors=Vec::with_capacity(entries.len());
+        for e in entries{
+            let c=crate::munsell::chips().get(e.nearest)?;
+            if !c.in_gamut{return None;}
+            colors.push(Some(if atlas{c.rgb}else{e.rgb}));
+        }
+        let mut p=Palette::new(if atlas{"Scientific region · Munsell"}else{"Scientific region · source RGB"},colors);
+        p.note=Some(note);
+        let mut added=false;
+        self.change_if(|list,_|{
+            if list.contains(&p){return false;}
+            list.push(p);added=true;true
+        });
+        Some(MunsellPaletteReceipt{added,swatches:entries.len(),excluded_out_of_gamut:0,palettes_added:usize::from(added)})
+    }
+
     /// Notes remain native-local metadata, not interoperable swatches.
     pub const NOTE_CHARS_MAX: usize = palette::NOTE_CHARS_MAX;
     pub fn note_draft(&self, index: u32) -> Option<PaletteNoteDraft> {

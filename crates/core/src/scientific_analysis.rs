@@ -8,6 +8,65 @@ pub const MAX_BAND_CUTS: usize = 15;
 pub mod ground;
 pub mod structure;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionSwatch {
+    pub rgb: u32,
+    pub count: u32,
+    pub weight: u64,
+    pub nearest: usize,
+    pub delta_e00: f64,
+}
+/// Exact coverage-ranked interpreted RGB8 values in one bounded source ROI.
+/// No clustering, pigment inference, or estimated atlas chips.
+pub fn region_swatches(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+    limit: usize,
+) -> Result<Vec<RegionSwatch>, AnalysisError> {
+    let (sw, _, _, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
+    let roi = options.roi;
+    let mut counts = std::collections::BTreeMap::<u32, (u32, u64)>::new();
+    let encode = |v: f64| {
+        let v = v.clamp(0., 1.);
+        let v = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+        (v * 255.).round().clamp(0., 255.) as u32
+    };
+    for yy in roi.y..roi.y + roi.height {
+        for xx in roi.x..roi.x + roi.width {
+            let at = 4 * (yy as usize * sw + xx as usize);
+            let px = rgba
+                .get(at..at + 4)
+                .ok_or(AnalysisError::InvalidLength)?
+                .try_into()
+                .map_err(|_| AnalysisError::InvalidLength)?;
+            let n = node(px, encoding, options.alpha, neutral)?;
+            if n.weight == 0 {
+                continue;
+            }
+            let [r, g, b] = n.rgb().map(encode);
+            let e = counts.entry((r << 16) | (g << 8) | b).or_default();
+            e.0 += 1;
+            e.1 += n.weight;
+        }
+    }
+    if counts.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_unstable_by_key(|(rgb, (_, weight))| (std::cmp::Reverse(*weight), *rgb));
+    ranked
+        .into_iter()
+        .take(limit.clamp(1, 8))
+        .map(|(rgb, (count, weight))| {
+            let (nearest, delta_e00) = crate::munsell::nearest(rgb).ok_or(AnalysisError::InvalidImageAtlas)?;
+            Ok(RegionSwatch { rgb, count, weight, nearest, delta_e00 })
+        })
+        .collect()
+}
+
 /// The explicit owner of the RGB numbers. Premultiplied here specifically
 /// means *encoded sRGB code times coverage*, NOT linear-light premultiplied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +115,7 @@ pub enum AnalysisError {
     InvalidBands,
     InvalidPremultiplication,
     Empty,
+    InvalidImageAtlas,
 }
 impl fmt::Display for AnalysisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,6 +128,7 @@ impl fmt::Display for AnalysisError {
             Self::InvalidBands => "Bands require at most 15 increasing finite interior boundaries",
             Self::InvalidPremultiplication => "Invalid encoded premultiplied RGBA within region",
             Self::Empty => "No admitted visible pixels under this alpha policy",
+            Self::InvalidImageAtlas => "The exact Munsell display reference is unavailable",
         })
     }
 }
@@ -146,11 +207,15 @@ pub struct RegionContrast {
     pub mean_oklab_distance: f32,
 }
 pub fn compare_regions(a: &Report, b: &Report) -> RegionContrast {
-    let (a_y, b_y) = (a.contrasts.mean_luminance, b.contrasts.mean_luminance);
+    compare_contrasts(&a.contrasts, &b.contrasts)
+}
+/// Same comparison over either complete reports or exact region summaries.
+pub fn compare_contrasts(a: &Contrast, b: &Contrast) -> RegionContrast {
+    let (a_y, b_y) = (a.mean_luminance, b.mean_luminance);
     let s = a_y + b_y;
     let d = b_y - a_y;
-    let [al, aa, ab] = a.contrasts.mean_oklab;
-    let [bl, ba, bb] = b.contrasts.mean_oklab;
+    let [al, aa, ab] = a.mean_oklab;
+    let [bl, ba, bb] = b.mean_oklab;
     RegionContrast {
         delta_luminance: d,
         michelson_mean: if s > 0. { d.abs() / s } else { 0. },
@@ -444,6 +509,136 @@ pub fn analyze(
         levels,
         contrasts,
     })
+}
+
+/// Exact same base-region quantities as Report, without histogram, quantile
+/// sort, band indices or multiscale allocations. Not a reduced-resolution
+/// analysis. The same admission and base edge algorithms are retained.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionSummary {
+    pub included: u32,
+    pub contrasts: Contrast,
+}
+pub fn analyze_summary(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+) -> Result<RegionSummary, AnalysisError> {
+    let (sw, w, h, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
+    let roi = options.roi;
+    let mut nodes = Vec::with_capacity(w * h);
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    let mut included = 0_u32;
+    let mut weight = 0_u64;
+    let (mut sum, mut sq) = (0., 0.);
+    let mut lab_sum = [0.; 3];
+    for yy in roi.y..roi.y + roi.height {
+        let row = yy as usize * sw;
+        for xx in roi.x..roi.x + roi.width {
+            let at = 4 * (row + xx as usize);
+            let px: [u8; 4] = rgba
+                .get(at..at + 4)
+                .ok_or(AnalysisError::InvalidLength)?
+                .try_into()
+                .map_err(|_| AnalysisError::InvalidLength)?;
+            let n = node(px, encoding, options.alpha, neutral)?;
+            nodes.push(n);
+            if n.weight == 0 {
+                continue;
+            }
+            let rgb = n.rgb();
+            let v = y(rgb);
+            let wt = n.weight;
+            minimum = minimum.min(v);
+            maximum = maximum.max(v);
+            included += 1;
+            weight += wt;
+            sum += v * wt as f64;
+            sq += v * v * wt as f64;
+            for (s, c) in lab_sum.iter_mut().zip(lab(rgb)) {
+                *s += c * wt as f64;
+            }
+        }
+    }
+    if weight == 0 {
+        return Err(AnalysisError::Empty);
+    }
+    let first = level(&nodes, w, h)?;
+    let denom = weight as f64;
+    let mean = sum / denom;
+    let mean_square = sq / denom;
+    let edge_mean = |edges: &[f32]| -> f32 {
+        (edges.iter().zip(&nodes).map(|(&e, n)| f64::from(e) * n.weight as f64).sum::<f64>() / denom) as f32
+    };
+    let contrasts = Contrast {
+        mean_luminance: mean as f32,
+        min_luminance: minimum as f32,
+        max_luminance: maximum as f32,
+        rms_luminance: mean_square.sqrt() as f32,
+        rms_contrast: (mean_square - mean * mean).max(0.).sqrt() as f32,
+        mean_luma_edge: edge_mean(&first.luma_edge),
+        mean_chroma_edge: edge_mean(&first.chroma_edge),
+        mean_oklab: lab_sum.map(|v| (v / denom) as f32),
+        weight,
+    };
+    Ok(RegionSummary { included, contrasts })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    #[test]
+    fn native_summary_exact_report_parity_with_odd_roi_alpha_and_errors() {
+        let (w, h) = (13, 11);
+        let mut straight = Vec::new();
+        let mut premult = Vec::new();
+        for i in 0..w * h {
+            let a = (i * 73 % 256) as u8;
+            let rgb = [(i * 29 % 256) as u8, (i * 47 % 256) as u8, (i * 97 % 256) as u8];
+            straight.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+            premult.extend(rgb.map(|v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8));
+            premult.push(a);
+        }
+        for (bytes, encoding) in
+            [(&straight, Encoding::SrgbStraightRgba8), (&premult, Encoding::SrgbPremultipliedRgba8)]
+        {
+            for alpha in [
+                AlphaPolicy::ExcludeTransparent,
+                AlphaPolicy::CompositeOnNeutral(0),
+                AlphaPolicy::CompositeOnNeutral(117),
+            ] {
+                for roi in [
+                    Region { x: 0, y: 0, width: w, height: h },
+                    Region { x: 3, y: 2, width: 7, height: 5 },
+                    Region { x: 5, y: 3, width: 1, height: 6 },
+                ] {
+                    let mut opt = AnalysisOptions::new(roi);
+                    opt.alpha = alpha;
+                    let old = analyze(w, h, bytes, encoding, &opt).unwrap();
+                    let new = analyze_summary(w, h, bytes, encoding, &opt).unwrap();
+                    assert_eq!(new, RegionSummary { included: old.included, contrasts: old.contrasts });
+                    assert_eq!(compare_regions(&old, &old), compare_contrasts(&new.contrasts, &old.contrasts));
+                }
+            }
+        }
+        let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: 1, height: 1 });
+        for (b, e) in [
+            ([0, 0, 0, 0], Encoding::SrgbStraightRgba8),
+            ([9, 0, 0, 1], Encoding::SrgbPremultipliedRgba8),
+            ([0, 0, 0, 255], Encoding::DisplayP3Rgba8),
+        ] {
+            assert_eq!(analyze(1, 1, &b, e, &opt).unwrap_err(), analyze_summary(1, 1, &b, e, &opt).unwrap_err());
+        }
+        let mut bad = opt;
+        bad.bands = vec![0.8, 0.2];
+        assert_eq!(
+            analyze_summary(1, 1, &[0, 0, 0, 255], Encoding::SrgbStraightRgba8, &bad),
+            Err(AnalysisError::InvalidBands)
+        );
+    }
 }
 
 #[cfg(test)]
