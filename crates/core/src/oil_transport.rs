@@ -294,7 +294,10 @@ impl Rates {
         [self.mobility,self.viscosity,self.drag,self.leveling,self.yield_threshold,self.pickup,self.deposit,self.setting]
             .iter().all(|&v| v <= ONE)
     }
-    fn wet_response(self, volume: u32) -> u32 {
+    /// Common responsive mobile-stock budget, used by both actual oil
+    /// paths. The caller supplies original eligible stock: all mobile in
+    /// legacy oil, chemistry-limited mobile in chronological oil.
+    pub(crate) fn wet_response(self, volume: u32) -> u32 {
         scaled(scaled(volume, self.mobility), ONE - self.viscosity)
     }
 
@@ -439,8 +442,9 @@ impl Film {
             if !c.writable[i] { continue; }
             let source=self.cells[i];
             let wet=source.mobile.volume();
-            if wet==0 { continue; }
-            let drag=scaled(scaled(r.wet_response(wet),r.drag),c.touch[i]);
+            let cap=r.wet_response(wet);
+            if cap==0 { continue; }
+            let drag=scaled(scaled(cap,r.drag),c.touch[i]);
             let mut wanted=[0u32;4];
             for (d,w) in wanted.iter_mut().enumerate() {
                 let Some(j)=self.neighbor(i,d) else {continue};
@@ -454,8 +458,10 @@ impl Film {
                 let directed=scaled(drag,direction);
                 *w=r.flow_offer(directed+level,slope,c.touch[i],direction).min(dest.space());
             }
-            let total:u64=wanted.iter().map(|&v|u64::from(v)).sum();
-            allocate(&wanted,u64::from(wet).min(total),request);
+            // Directional drag and height-driven leveling both spend
+            // the same responsive mobile-stock budget. Changing two
+            // controls cannot bypass mobility or viscosity.
+            *request=allocate_faces(wanted,cap);
         }
         // Several sources may converge. Each recipient's ORIGINAL free space
         // is apportioned across its incoming face offers. This cannot borrow
@@ -466,9 +472,7 @@ impl Film {
             for (d,q) in incoming.iter_mut().enumerate() {
                 if let Some(j)=self.neighbor(i,d) { *q=flux[j][(d+2)%4]; }
             }
-            let total:u64=incoming.iter().map(|&q|u64::from(q)).sum();
-            let mut accepted=[0u32;4];
-            allocate(&incoming,u64::from(self.cells[i].space()).min(total),&mut accepted);
+            let accepted=allocate_faces(incoming,self.cells[i].space());
             for (d,&q) in accepted.iter().enumerate() {
                 if let Some(j)=self.neighbor(i,d) {flux[j][(d+2)%4]=q;}
             }
@@ -574,6 +578,16 @@ fn allocate(weights:&[u32], budget:u64, out:&mut[u32]) {
     debug_assert!(budget<=weights.iter().map(|&v|u64::from(v)).sum());
     distribute(weights,budget,out);
     debug_assert!(out.iter().zip(weights).all(|(a,b)|a<=b));
+}
+
+/// Shared exact cardinal-face apportionment. The donor's responsive
+/// inventory and each recipient's original free volume are separate
+/// upper bounds; neither path can spend an arrival/outgoing room here.
+pub(crate) fn allocate_faces(offers:[u32;4],budget:u32)->[u32;4]{
+    let total=offers.iter().map(|&n|u64::from(n)).sum();
+    let mut accepted=[0;4];
+    allocate(&offers,u64::from(budget).min(total),&mut accepted);
+    accepted
 }
 
 #[cfg(test)]

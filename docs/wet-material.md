@@ -15,7 +15,7 @@ pigment identities or fresh wet paint.
    or fan deformable contact, and its finite per-stroke brush charge. Controls
    include binder share, mobility, viscosity, directional drag, leveling,
    pickup and deposit. **Yield threshold (virtual)** is an optional local
-   face-flow resistance: zero keeps the original flow; nonzero values resist
+   face-flow resistance: zero disables the optional threshold; nonzero values resist
    weak admitted drag or shallow local leveling until their combined virtual
    driving proxy exceeds the threshold. This changes neighboring mobile-stock
    offers only, not pressure, pickup, deposit, fixed stock or chemistry.
@@ -46,6 +46,15 @@ pigment identities or fresh wet paint.
    after shape, opacity and paper/tooth gating. A wholly inhibited dab never
    triggers spontaneous local leveling or adds a history step. Partial contact
    retains the local writable footprint and neighbor transport.
+   Directional drag and leveling now share a single per-dab responsive
+   mobile-stock ceiling: the original admitted mobile quantity is reduced
+   once by mobility and the inverse viscosity control, with integer
+   truncation at each step. Chronological material further admits only
+   the cohort's modeled workable mobile fraction. Stacking drag and
+   leveling cannot overspend that shared ceiling. This corrects the
+   former ordinary-material excess flow (the full-mobility/zero-viscosity
+   limit is unchanged); it does not re-simulate already stored material,
+   chemistry, saved stroke pixels or their undo history.
    Exiting Wet Material alone does not flatten the material.
 6. To test setting, prepare an explicit model sample target in **Oil Curing**,
    return to **Wet Material**, and choose **Apply model setting target to

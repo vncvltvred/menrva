@@ -110,8 +110,14 @@ in any one cell, 65,536 nonempty cell/cohort fragments, and at most 4096 time
 ticks per action, with a tighter actual work cap. Age-paint strokes have a
 512-dab / 1,048,576 contact-cell budget. The age-aware directional and leveling route uses synchronous bounded
 cardinal transfers from each actual dab, preserving pre-flux donor stock and
-receiver headroom. It never relays just-arrived paint twice in the same dab
-or moves fixed material. Palette-only wet material retains its own route. Exceeding a budget or failing a validation refuses the
+receiver headroom. Its modeled workable mobile fraction supplies the same
+mobility/viscosity-reduced aggregate response ceiling as palette-only or
+ordinary wet material. This ceiling is shared by drag and leveling rather
+than spent separately. Fresh Neat stock with full workability has the same
+response under identical contact/controls; other formulations and aging
+may reduce their admitted mobile quantity. It never relays just-arrived paint
+twice in the same dab or moves fixed material. Palette-only wet material
+retains its own route. Exceeding a budget or failing a validation refuses the
 whole operation rather than thinning, replacing or discarding material.
 
 ## Optical, scientific and performance limits

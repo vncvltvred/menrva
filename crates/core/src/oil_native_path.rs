@@ -9,6 +9,8 @@ pub(crate) mod cohort_path;
 pub(crate) mod paper;
 #[cfg(test)]
 mod no_contact_tests;
+#[cfg(test)]
+mod shared_flow_tests;
 
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;

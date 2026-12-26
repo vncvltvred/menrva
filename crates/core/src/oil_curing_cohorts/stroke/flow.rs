@@ -5,7 +5,7 @@
 //! donors until a subsequent actual dab. Then existing finite brush-exchange
 //! phase runs with the post-flux field and pre-exchange brush.
 use super::*;
-use crate::oil_transport::Motion;
+use crate::oil_transport::{Motion,allocate_faces};
 
 #[derive(Clone,Copy)]
 pub struct FlowPulse<'a>{
@@ -98,17 +98,8 @@ fn neighbor(i:usize,w:usize,h:usize,d:usize)->Option<usize>{
         _=>None,
     }
 }
-fn response(v:u32,r:Rates)->u32{scale(scale(v,r.mobility),ONE-r.viscosity)}
-fn distribute(offers:[u32;4],budget:u32)->[u32;4]{
-    let total=offers.into_iter().map(u64::from).sum::<u64>();
-    let limited=u64::from(budget).min(total);
-    let mut prefix=0u64;let mut prior=0u64;
-    offers.map(|w|{
-        prefix+=u64::from(w);
-        let q=share(limited,prefix,total);
-        let a=(q-prior)as u32;prior=q;a
-    })
-}
+// Responsive stock and cardinal allocation are the same as ordinary
+// material. Age contributes only the independently admitted eligible stock.
 
 #[derive(Default)]
 struct CellBefore{
@@ -158,7 +149,7 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
     let mut flux=vec![[0u32;4];n];
     for(i,(src,out)) in field.iter().zip(&mut flux).enumerate(){
         if !src.writable||src.eligible==0{continue;}
-        let cap=response(src.eligible,rates);
+        let cap=rates.wet_response(src.eligible);
         if cap==0{continue;}
         let touch=p.touch.get(i).copied().ok_or(Error::Custody)?;
         let drag=scale(scale(cap,rates.drag),touch);
@@ -168,12 +159,12 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
             let dest=field.get(j).ok_or(Error::Custody)?;
             if !dest.writable{continue;}
             let slope=src.height.saturating_sub(dest.height);
-            let level=scale(response(slope,rates),rates.leveling)/4;
+            let level=scale(rates.wet_response(slope),rates.leveling)/4;
             let direction=directional(motion,d);
             let directed=scale(drag,direction);
             *offer=rates.flow_offer(directed+level,slope,touch,direction).min(CELL_CAP-dest.height);
         }
-        *out=distribute(wanted,cap);
+        *out=allocate_faces(wanted,cap);
     }
     // Simultaneous convergent capacity: each receiver can admit only its
     // ORIGINAL vacant volume. Outgoing flux cannot lend it extra headroom.
@@ -185,7 +176,7 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
                 *q=flux.get(j).and_then(|a|a.get((d+2)%4)).copied().ok_or(Error::Custody)?;
             }
         }
-        let accepted=distribute(incoming,CELL_CAP-dest.height);
+        let accepted=allocate_faces(incoming,CELL_CAP-dest.height);
         for(d,q)in accepted.into_iter().enumerate(){
             if let Some(j)=neighbor(i,wu,hu,d){
                 *flux.get_mut(j).and_then(|a|a.get_mut((d+2)%4)).ok_or(Error::Custody)?=q;
