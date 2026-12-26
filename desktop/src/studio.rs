@@ -790,6 +790,34 @@ fn shown_value(v: f32, shown: Shown, most: f32) -> String {
     }
 }
 
+/// A combined Preview card's image slot in this frame only. Reserve its place
+/// below the border/name while laying out controls, then paint after all input has
+/// potentially advanced the brush revision. Never retain a Painter between frames.
+struct PreviewCardPaint {
+    painter: egui::Painter,
+    image: egui::layers::ShapeIdx,
+    card: Rect,
+}
+
+impl PreviewCardPaint {
+    fn finish(self, texture: Option<&TextureHandle>, pending: bool) {
+        if let Some(t) = texture {
+            // The stroke fills the card's height, cropped at its sides, exactly as before.
+            let [w, h] = t.size().map(|v| v.max(1) as f32);
+            let k = self.card.height() / h;
+            let shown_w = (self.card.width() / (w * k)).min(1.0);
+            let uv = Rect::from_min_max(pos2(0.5 - shown_w / 2.0, 0.0), pos2(0.5 + shown_w / 2.0, 1.0));
+            self.painter.set(self.image, egui::Shape::image(t.id(), self.card, uv, Color32::WHITE));
+        } else {
+            // No old brush result masquerades as a current sample while it is being
+            // regenerated. A failed render is distinct from one still pending.
+            text_in(&self.painter, pos2(self.card.center().x, self.card.bottom() - 14.0),
+                Align2::CENTER_CENTER, tr(if pending { "Updating…" } else { "Preview unavailable" }),
+                13.0, Weight::Regular, argb(PREVIEW_NAME), (self.card.width() - 16.0).max(0.0));
+        }
+    }
+}
+
 /// What the studio asks of the app.
 pub enum Asked {
     /// Closed (kept or not): the library shows the brush as it now is.
@@ -809,6 +837,9 @@ pub struct Studio {
     /// Confirmed by the current Studio view (which may be the ordered provisional desk).
     /// Keep the raw values entry for exactly the previous relative-drag arithmetic.
     spacing_display: Option<f32>,
+    /// The accepted max, min and common size scale. Size requests stay raw only
+    /// during their own pointer gesture; the other row always sees the coupled result.
+    size_display: Option<[f32; 3]>,
     /// A new brush: cancelled, it goes.
     new_brush: Option<u64>,
     /// The drawing pad: its canvas, where it shows (points), its picture, whether its first
@@ -881,6 +912,7 @@ impl Studio {
         self.preview=None;
         self.part_previews=[None,None];
         self.spacing_display = None;
+        self.size_display = None;
         #[cfg(test)] {self.preview_presented=None;}
         self.name = session.studio_begin();
         self.stroke_lab.close();
@@ -918,6 +950,7 @@ impl Studio {
         let values = session.studio_settings(keys.clone());
         self.values = keys.into_iter().zip(values).collect();
         self.spacing_display = self.values.get("spacing").copied();
+        self.accept_sizes(Some(["max_size", "min_size", "most_size"].map(|key| self.value(key))), None);
         self.read_sources(ctx, session);
         self.about = Some(AboutShown::read(ctx, session));
         let points = session.studio_curve();
@@ -947,6 +980,18 @@ impl Studio {
         self.values.get(key).copied().unwrap_or(0.0)
     }
 
+    /// Keep the active drag's exact fractional arithmetic, but never let a dependent
+    /// row retain an impossible requested value. A new gesture starts at its real value.
+    fn accept_sizes(&mut self, sizes: Option<[f32; 3]>, raw: Option<(&str, f32)>) {
+        self.size_display = sizes;
+        if let Some(sizes) = sizes {
+            for (key, actual) in ["max_size", "min_size", "most_size"].into_iter().zip(sizes) {
+                let value = raw.filter(|(edited, _)| *edited == key).map_or(actual, |(_, v)| v);
+                self.values.insert(key.to_owned(), value);
+            }
+        }
+    }
+
     /// Shows a dual brush's first or `second`, each on the page it was left on.
     fn show_part(&mut self, ctx: &egui::Context, session: &CanvasSession, second: bool) {
         if second != self.second {
@@ -961,6 +1006,10 @@ impl Studio {
     /// block the window, compete with an active pad redraw, or publish an old generation.
     fn mark_previews(&mut self, due:Instant){
         self.preview_generation=self.preview_generation.wrapping_add(1);
+        // The installed combined texture is a result of its previous revision too.
+        // Worker acceptance alone cannot make that old image fit the new controls.
+        self.preview=None;
+        #[cfg(test)] { self.preview_presented=None; }
         self.preview_due=Some(due);
         self.parts_stale=self.dual;
     }
@@ -1170,13 +1219,14 @@ impl Studio {
             // desk result can be provisional until ordered replay on the canvas.
             let receipt = session.set_studio_spacing_view(value);
             self.spacing_display = receipt.map(|(actual, _, _)| actual);
-            if let Some((_, sizes, _)) = receipt {
+            if receipt.is_some() {
                 // Preserve the exact raw request as the next drag's arithmetic origin.
                 self.values.insert(key.to_owned(), value);
-                for (k, v) in ["max_size", "min_size", "most_size"].into_iter().zip(sizes) {
-                    self.values.insert(k.to_owned(), v);
-                }
             }
+            self.accept_sizes(receipt.map(|(_, sizes, _)| sizes), None);
+        } else if matches!(key, "max_size" | "min_size") {
+            let receipt = session.set_studio_size_view(key, value);
+            self.accept_sizes(receipt.map(|(sizes, _)| sizes), Some((key, value)));
         } else {
             self.values.insert(key.to_owned(), value);
             session.set_studio_setting(key.to_owned(), value);
@@ -1214,6 +1264,7 @@ impl Studio {
         self.new_brush = None;
         self.open = false;
         self.spacing_display = None;
+        self.size_display = None;
         self.stroke_lab.close();
         self.pad = None;
         self.pad_texture = None;
@@ -1239,6 +1290,17 @@ impl Studio {
             return None;
         }
         if self.stroke_lab.is_open(){self.stroke_lab.show(ctx,session);return None;}
+        // End the relative size request with its gesture. A fresh drag from a
+        // clamped knob must not start at an invisible request beyond the bound.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            for (key, actual) in ["max_size", "min_size"].into_iter()
+                .zip(self.size_display.into_iter().flatten())
+            {
+                if self.value(key).to_bits() != actual.to_bits() {
+                    self.values.insert(key.to_owned(), actual);
+                }
+            }
+        }
         self.plugin_rows = plugin_rows(&prefs.plugins);
         let screen = ctx.content_rect();
         let wide = side_by_side(screen.width(), screen.height());
@@ -1269,6 +1331,7 @@ impl Studio {
             }
         }
         let mut asked = None;
+        let mut preview_paint = None;
         egui::Area::new(Id::unique("brush studio")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             ui.allocate_rect(screen, Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0, argb(BACK));
@@ -1312,7 +1375,7 @@ impl Studio {
             } else {
                 self.rail(ui, look, pages);
             }
-            self.settings(ui, look, session, settings);
+            preview_paint = self.settings(ui, look, session, settings);
             let randomises = prefs.plugins.randomises_brushes();
             if let Some(done) = self.pad_view(ui, look, pad, randomises) {
                 self.close(session, done);
@@ -1355,11 +1418,23 @@ impl Studio {
                 self.read_sources(ctx, session);
                 // Source editing is not the slider hot path. Refresh the displayed
                 // owner, without round-tripping the raw drag origin through a label.
-                self.spacing_display = session.studio_settings(vec!["spacing".into()]).first().copied();
+                let confirmed = session.studio_settings(
+                    ["spacing", "max_size", "min_size", "most_size"].map(str::to_owned).to_vec());
+                self.spacing_display = confirmed.first().copied();
+                // Shape source changes can change size_unit (round tip versus image).
+                self.accept_sizes(confirmed.get(1..4).and_then(|values| values.try_into().ok()), None);
                 self.changed(session);
             }
         }
-        if self.open{self.read_previews(ctx,session);}
+        if self.open {
+            self.read_previews(ctx, session);
+            // This includes settings, pad menu, keypad, reset, parts and source
+            // editor input. A result invalidated anywhere in this frame cannot
+            // have already emitted an image mesh for its old generation.
+            if let Some(card) = preview_paint {
+                card.finish(self.preview.as_ref(), self.preview_due.is_some() || self.preview_drawing.is_some());
+            }
+        }
         asked
     }
 
@@ -1416,8 +1491,9 @@ impl Studio {
     }
 
     /// The open page's settings, in sections, spaced as the Android app spaces them.
-    fn settings(&mut self, ui: &mut Ui, look: &mut Look, session: &Arc<CanvasSession>, area: Rect) {
-        let Some(page) = PAGES.get(self.tab) else { return };
+    fn settings(&mut self, ui: &mut Ui, look: &mut Look, session: &Arc<CanvasSession>, area: Rect) -> Option<PreviewCardPaint> {
+        let page = PAGES.get(self.tab)?;
+        let mut preview_paint = None;
         // another page ends a name being typed, as it was typed
         if !page.sections.iter().any(|s| matches!(s.controls.first(), Some(Control::About))) {
             self.renaming = None;
@@ -1452,7 +1528,7 @@ impl Studio {
                         }
                         for control in section.controls {
                             ui.add_space(gap(above, Some(control)));
-                            self.control(ui, look, session, control, width);
+                            self.control(ui, look, session, control, width, &mut preview_paint);
                             above = Edge::Control(control);
                         }
                     }
@@ -1472,6 +1548,7 @@ impl Studio {
                     ui.add_space(77.0);
                 });
         });
+        preview_paint
     }
 
     /// The About page's heading: the brush's name, clicked to change it there. Named as it is
@@ -1571,7 +1648,8 @@ impl Studio {
         }
     }
 
-    fn control(&mut self, ui: &mut Ui, look: &mut Look, session: &Arc<CanvasSession>, c: &'static Control, width: f32) {
+    fn control(&mut self, ui: &mut Ui, look: &mut Look, session: &Arc<CanvasSession>, c: &'static Control,
+        width: f32, preview_paint: &mut Option<PreviewCardPaint>) {
         match c {
             Control::Slider(key, label, how, by) => {
                 let enabled = self.enabled(*by);
@@ -1580,17 +1658,21 @@ impl Studio {
                 let typing = self.keypad.as_ref().is_some_and(|k| k.key == *key);
                 let value = self.value(key);
                 let spacing = *key == "spacing";
-                let display = if spacing { self.spacing_display } else { Some(value) };
+                let size = match *key { "max_size" => Some(0), "min_size" => Some(1), _ => None };
+                let display = if spacing { self.spacing_display }
+                    else if let Some(i) = size { self.size_display.map(|sizes| sizes[i]) }
+                    else { Some(value) };
                 let hit = studio_slider(ui, row, tr(label), value, display, *how, most, enabled, key, typing, |v| {
-                    if spacing {
+                    if spacing || size.is_some() {
                         self.set(session, key, v);
-                        self.spacing_display
+                        if spacing { self.spacing_display }
+                        else { size.and_then(|i| self.size_display.map(|sizes| sizes[i])) }
                     } else {
                         // Unchanged rendering/edit ordering for every other control.
                         display
                     }
                 });
-                if !spacing && let Some(v) = hit.set {
+                if !spacing && size.is_none() && let Some(v) = hit.set {
                     self.set(session, key, v);
                 }
                 if let Some(pill) = hit.pill {
@@ -1787,7 +1869,7 @@ impl Studio {
                             if let Some(a) = above {
                                 ui.add_space(gap(Edge::Control(a), Some(c)));
                             }
-                            self.control(ui, look, session, c, inner.width());
+                            self.control(ui, look, session, c, inner.width(), preview_paint);
                             above = Some(c);
                         }
                     });
@@ -1803,14 +1885,11 @@ impl Studio {
             Control::PreviewCard => {
                 let (card, _) = ui.allocate_exact_size(vec2(width, width * 91.5 / 278.5), Sense::hover());
                 ui.painter().rect_filled(card, 12, argb(PREVIEW_FILL));
-                if let Some(t) = &self.preview {
-                    // the stroke filling the card's height, cropped at its sides
-                    let [w, h] = t.size().map(|v| v.max(1) as f32);
-                    let k = card.height() / h;
-                    let shown_w = (card.width() / (w * k)).min(1.0);
-                    let uv = Rect::from_min_max(pos2(0.5 - shown_w / 2.0, 0.0), pos2(0.5 + shown_w / 2.0, 1.0));
-                    ui.painter().image(t.id(), card, uv, Color32::WHITE);
-                }
+                *preview_paint = Some(PreviewCardPaint {
+                    painter: ui.painter().clone(),
+                    image: ui.painter().add(egui::Shape::Noop),
+                    card,
+                });
                 ui.painter().rect_stroke(card, 12, Stroke::new(1.0, argb(PREVIEW_EDGE)), egui::StrokeKind::Inside);
                 let galley = crate::look::layout_no_wrap(
                     ui.painter(),
@@ -1841,7 +1920,7 @@ impl Studio {
                 }
                 ui.add_space(4.5);
                 if let Some(link) = LINK_TIPS.get(usize::from(*start == "touch_taper_start")) {
-                    self.control(ui, look, session, link, width);
+                    self.control(ui, look, session, link, width, preview_paint);
                 }
             }
             Control::PressureCurve => {
@@ -2389,8 +2468,8 @@ fn studio_slider(
             Some((value + dx / travel * span).clamp(if both { -1.0 } else { 0.0 }, 1.0))
         } else { None }
     } else { None };
-    // Spacing's edit has now returned an actual active-view receipt. Other sliders'
-    // callback returns their original display and they edit after drawing as before.
+    // Spacing or Size's edit has now returned an actual active-view receipt. Other
+    // sliders return their original display and edit after drawing as before.
     let shown = set.map_or(display, confirmed);
     let (galley, pill) = if shown.map(f32::to_bits) == display.map(f32::to_bits) {
         (galley, hit_pill)
@@ -3264,6 +3343,187 @@ mod tests {
     }
 
     #[test]
+    fn actual_studio_size_drag_draws_both_confirmed_controls_and_rebases_after_clamp() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        let plain = session.brush_library().into_iter().flat_map(|s| s.brushes)
+            .find(|b| b.name == "Round Pen").expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        session.add_layer();
+        session.add_layer();
+        session.undo();
+        let history = session.steps_ahead();
+        assert!(history.0 > 0 && history.1 > 0);
+        session.studio_begin();
+        for (key, value) in [("spacing", 0.35), ("max_size", 0.8), ("min_size", 0.6)] {
+            session.set_studio_setting(key.into(), value);
+        }
+        session.studio_end(true);
+        let mut open = Open { ctx: egui::Context::default(), look: Look::default(),
+            prefs: crate::prefs::Prefs::default(), studio: Studio::default(), session, time: 0.0 };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        open.studio.tab = PAGES.iter().position(|p| p.name == "Properties").unwrap();
+        let before = open.session.saved_brush_library();
+        const KEYS: [&str; 3] = ["max_size", "min_size", "most_size"];
+        let engine = |open: &Open| -> [f32; 3] {
+            open.session.studio_settings(KEYS.map(str::to_owned).to_vec()).try_into().unwrap()
+        };
+        let initial = engine(&open);
+        assert!(initial[0] > 0.7 && initial[1] > 0.5);
+        fn visit(s: &egui::Shape, f: &mut impl FnMut(&egui::Shape)) {
+            if let egui::Shape::Vec(all) = s {
+                for child in all { visit(child, f); }
+            } else { f(s); }
+        }
+        fn settled(open: &mut Open) -> Vec<egui::epaint::ClippedShape> {
+            let frames = (open.ctx.global_style().animation_time * 60.0).ceil() as usize + 3;
+            for _ in 0..frames { open.frame(Vec::new()); }
+            open.frame(Vec::new())
+        }
+        fn track(shapes: &[egui::epaint::ClippedShape], label: Pos2) -> (Pos2, Pos2) {
+            let mut found = None;
+            for clipped in shapes { visit(&clipped.shape, &mut |s| {
+                if let egui::Shape::LineSegment { points, stroke } = s
+                    && stroke.width == 3.0 && stroke.color == argb(TRACK)
+                    && points[0].y > label.y && points[0].y < label.y + 55.0
+                    && points[1].x - points[0].x > 180.0 && clipped.clip_rect.contains(points[0])
+                { found = Some((points[0], points[1])); }
+            }); }
+            found.expect("actual visible size track")
+        }
+        fn knob_at(shapes: &[egui::epaint::ClippedShape], y: f32) -> Option<Rect> {
+            let mut found = None;
+            for clipped in shapes { visit(&clipped.shape, &mut |s| {
+                if let egui::Shape::Rect(r) = s && r.fill == Color32::WHITE
+                    && r.rect.size() == vec2(16.0, 10.0) && (r.rect.center().y - y).abs() < 0.01
+                    && clipped.clip_rect.contains(r.rect.center())
+                { found = Some(r.rect); }
+            }); }
+            found
+        }
+        fn pill_at(shapes: &[egui::epaint::ClippedShape], label: Pos2, wanted: &str) -> Option<Pos2> {
+            let mut found = None;
+            for clipped in shapes { visit(&clipped.shape, &mut |s| {
+                if let egui::Shape::Text(t) = s && t.galley.text() == wanted
+                    && (t.pos.y - label.y).abs() < 8.0 && t.pos.x > label.x + 90.0
+                    && clipped.clip_rect.contains(t.pos)
+                { found = Some(t.pos + t.galley.size() / 2.0); }
+            }); }
+            found
+        }
+        let shapes = settled(&mut open);
+        let labels = [tr("Maximum size"), tr("Minimum size")].map(|label|
+            drawn(&shapes, label).expect("actual visible size label"));
+        let tracks = labels.map(|label| track(&shapes, label));
+        let travels = tracks.map(|(a,b)| b.x - a.x - 2.0 * KNOB_INSET);
+        let check = |open: &Open, shapes: &[egui::epaint::ClippedShape]| {
+            let sizes = engine(open);
+            assert_eq!(open.studio.size_display.unwrap().map(f32::to_bits), sizes.map(f32::to_bits));
+            assert!(sizes[1] <= sizes[0]);
+            for i in 0..2 {
+                let (a, _) = tracks[i];
+                let expected = Rect::from_center_size(
+                    pos2(a.x + KNOB_INSET + travels[i] * sizes[i].clamp(0.0, 1.0), a.y), vec2(16.0, 10.0));
+                assert_eq!(knob_at(shapes, a.y), Some(expected), "same-frame real knob: {}", KEYS[i]);
+                assert!(pill_at(shapes, labels[i], &shown_value(sizes[i], Shown::Size, sizes[2])).is_some(),
+                    "same-frame real pill: {}", KEYS[i]);
+            }
+            sizes
+        };
+        check(&open, &shapes);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE };
+
+        // Move Maximum below Minimum; both actual rows must change in that frame.
+        let mut point = knob_at(&shapes, tracks[0].0.y).unwrap().center();
+        open.frame(vec![Event::PointerMoved(point)]);
+        open.frame(vec![button(point, true)]);
+        let mut raw = initial[0];
+        for x in [point.x - 0.60 * travels[0], point.x - 0.60 * travels[0] + 0.375, tracks[0].0.x - 30.0] {
+            let next = pos2(x, point.y);
+            raw = (raw + (next.x - point.x) / travels[0]).clamp(0.0, 1.0);
+            let shapes = open.frame(vec![Event::PointerMoved(next)]);
+            assert_eq!(open.studio.value("max_size").to_bits(), raw.to_bits(), "exact fractional drag request");
+            let sizes = check(&open, &shapes);
+            assert_eq!(sizes[0].to_bits(), sizes[1].to_bits());
+            assert_eq!(open.studio.value("min_size").to_bits(), sizes[1].to_bits());
+            point = next;
+        }
+        assert_eq!(raw.to_bits(), 0.0f32.to_bits());
+        assert!(engine(&open)[0] > 0.0, "engine's half-pixel floor is visible, not raw zero");
+        let shapes = open.frame(vec![button(point, false)]);
+        let sizes = check(&open, &shapes);
+        assert_eq!(open.studio.value("max_size").to_bits(), sizes[0].to_bits());
+
+        // A new gesture starts at the visible floor; raise max without raising min.
+        let point = knob_at(&shapes, tracks[0].0.y).unwrap().center();
+        open.frame(vec![Event::PointerMoved(point)]);
+        open.frame(vec![button(point, true)]);
+        let next = pos2(point.x + travels[0] * 0.4, point.y);
+        let shapes = open.frame(vec![Event::PointerMoved(next)]);
+        let raised = check(&open, &shapes);
+        assert!(raised[0] > raised[1]);
+        assert_eq!(raised[1].to_bits(), sizes[1].to_bits());
+        let shapes = open.frame(vec![button(next, false)]);
+
+        // Push Minimum beyond Maximum. It paints its actual cap, then a fresh
+        // reverse gesture starts at that cap rather than an invisible excess.
+        let point = knob_at(&shapes, tracks[1].0.y).unwrap().center();
+        open.frame(vec![Event::PointerMoved(point)]);
+        open.frame(vec![button(point, true)]);
+        let next = pos2(tracks[1].1.x + 25.0, point.y);
+        let shapes = open.frame(vec![Event::PointerMoved(next)]);
+        let capped = check(&open, &shapes);
+        assert_eq!(capped[0].to_bits(), capped[1].to_bits());
+        assert!(open.studio.value("min_size") > capped[1]);
+        let shapes = open.frame(vec![button(next, false)]);
+        let point = knob_at(&shapes, tracks[1].0.y).unwrap().center();
+        open.frame(vec![Event::PointerMoved(point)]);
+        open.frame(vec![button(point, true)]);
+        let next = pos2(point.x - travels[1] * 0.07, point.y);
+        let shapes = open.frame(vec![Event::PointerMoved(next)]);
+        let lowered = check(&open, &shapes);
+        assert!(lowered[1] < capped[1]);
+        assert_eq!(lowered[0].to_bits(), capped[0].to_bits());
+        let shapes = open.frame(vec![button(next, false)]);
+        let pill = pill_at(&shapes, labels[1], &shown_value(lowered[1], Shown::Size, lowered[2])).unwrap();
+        open.click(pill);
+        assert!(open.studio.keypad.as_ref().is_some_and(|k| k.key == "min_size"));
+        open.click(pos2(1180.0, 680.0));
+        assert!(open.studio.keypad.is_none());
+
+        // No owner can claim another value; the maximum edit rejects both shown sizes.
+        let ready = settled(&mut open);
+        let point = knob_at(&ready, tracks[0].0.y).unwrap().center();
+        open.session.studio_end(false);
+        open.frame(vec![Event::PointerMoved(point)]);
+        open.frame(vec![button(point, true)]);
+        let next = pos2(point.x + 25.0, point.y);
+        let rejected = open.frame(vec![Event::PointerMoved(next)]);
+        assert!(open.studio.size_display.is_none());
+        for i in 0..2 {
+            assert!(knob_at(&rejected, tracks[i].0.y).is_none());
+            assert!(pill_at(&rejected, labels[i], "—").is_some());
+        }
+        open.frame(vec![button(next, false)]);
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), before);
+        assert_eq!(open.session.steps_ahead(), history);
+        open.studio.begin(&open.ctx, &open.session, None);
+        assert_eq!(engine(&open).map(f32::to_bits), initial.map(f32::to_bits));
+        open.studio.set(&open.session, "max_size", 0.3);
+        let kept = engine(&open);
+        open.studio.close(&open.session, true);
+        open.studio.begin(&open.ctx, &open.session, None);
+        assert_eq!(engine(&open).map(f32::to_bits), kept.map(f32::to_bits));
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.steps_ahead(), history);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_studio_sample_workers_only_visible_and_stale_generation_never_published(){
         let gpu=menrva_gpu::Gpu::headless().expect("native GPU required");
         let session=CanvasSession::new(64,64);
@@ -3304,6 +3564,103 @@ mod tests {
         open.studio.close(&open.session,false);
         assert!(open.session.saved_brush_library()==before,"Cancel or preview changed the exact post-open saved brush owner");
         assert_eq!(gpu.errors(),0);
+    }
+
+    #[test]
+    fn native_studio_preview_card_rejects_installed_and_completed_old_sample_on_size_input_frame() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        let plain = session.brush_library().into_iter().flat_map(|s| s.brushes)
+            .find(|b| b.name == "Round Pen").expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        let mut open = Open { ctx: egui::Context::default(), look: Look::default(),
+            prefs: crate::prefs::Prefs::default(), studio: Studio::default(), session, time: 0.0 };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        let before = open.session.saved_brush_library();
+        open.studio.tab = PAGES.iter().position(|p| p.name == "Preview").unwrap();
+        fn visit(s: &egui::Shape, f: &mut impl FnMut(&egui::Shape)) {
+            if let egui::Shape::Vec(all) = s {
+                for child in all { visit(child, f); }
+            } else { f(s); }
+        }
+        fn image_present(shapes: &[egui::epaint::ClippedShape], id: TextureId) -> bool {
+            let mut found = false;
+            for clipped in shapes { visit(&clipped.shape, &mut |s| {
+                if let egui::Shape::Mesh(mesh) = s && mesh.texture_id == id
+                    && mesh.vertices.iter().any(|v| clipped.clip_rect.contains(v.pos)) {
+                    found = true;
+                }
+            }); }
+            found
+        }
+        let wait_for_current = |open: &mut Open| {
+            let began = Instant::now();
+            loop {
+                let shapes = open.frame(Vec::new());
+                if let Some(texture) = open.studio.preview.as_ref()
+                    && open.studio.preview_presented == Some(open.studio.preview_generation)
+                    && image_present(&shapes, texture.id())
+                {
+                    assert_eq!(texture.size(), [1060, 324], "unchanged native full sample");
+                    break (texture.id(), shapes);
+                }
+                assert!(began.elapsed() < Duration::from_secs(60), "real current sample never painted");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (old_id, _) = wait_for_current(&mut open);
+        let old_generation = open.studio.preview_generation;
+        // Complete ordinary fade before extracting the real slider's track and knob.
+        for _ in 0..(open.ctx.global_style().animation_time * 60.0).ceil() as usize + 3 {
+            open.frame(Vec::new());
+        }
+        let shapes = open.frame(Vec::new());
+        assert!(image_present(&shapes, old_id));
+        let label = drawn(&shapes, tr("Size")).expect("actual Preview size row");
+        let mut track = None;
+        for clipped in &shapes { visit(&clipped.shape, &mut |s| {
+            if let egui::Shape::LineSegment { points, stroke } = s
+                && stroke.width == 3.0 && stroke.color == argb(TRACK)
+                && points[0].y > label.y && points[0].y < label.y + 55.0
+                && points[1].x - points[0].x > 180.0 && clipped.clip_rect.contains(points[0])
+            { track = Some(*points); }
+        }); }
+        let [a, b] = track.expect("actual visible Preview size track");
+        let travel = b.x - a.x - 2.0 * KNOB_INSET;
+        let previous = open.studio.value("preview_size");
+        let point = pos2(a.x + KNOB_INSET + travel * previous, a.y);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        open.frame(vec![Event::PointerMoved(point)]);
+        let pressed = open.frame(vec![button(point, true)]);
+        assert!(image_present(&pressed, old_id), "press without motion does not invalidate");
+        assert!(open.studio.preview_drawing.is_none());
+        // A completed, genuinely rendered old sample is waiting for delivery in
+        // this very input frame. No worker timing or synthetic image is needed.
+        let old = open.session.studio_preview(1060, 324).expect("native old preview");
+        let image = egui::ColorImage::from_rgba_premultiplied([old.width as usize, old.height as usize], &old.rgba);
+        let (done, rx) = std::sync::mpsc::channel();
+        done.send(Some(image)).unwrap();
+        open.studio.preview_drawing = Some((old_generation, rx));
+        let next = point + vec2(if previous > 0.5 { -25.0 } else { 25.0 }, 0.0);
+        let edited = open.frame(vec![Event::PointerMoved(next)]);
+        assert_ne!(open.studio.value("preview_size").to_bits(), previous.to_bits(), "actual pointer caused edit");
+        assert_ne!(open.studio.preview_generation, old_generation);
+        assert!(open.studio.preview.is_none() && open.studio.preview_presented.is_none());
+        assert!(open.studio.preview_drawing.is_none(), "obsolete completed channel consumed, not published");
+        assert!(!image_present(&edited, old_id), "already installed old image not drawn on the input frame");
+        assert!(drawn(&edited, tr("Updating…")).is_some());
+        open.frame(vec![button(next, false)]);
+        let (new_id, current) = wait_for_current(&mut open);
+        assert_ne!(new_id, old_id);
+        assert!(!image_present(&current, old_id));
+        assert!(image_present(&current, new_id));
+        assert!(drawn(&current, tr("Updating…")).is_none());
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), before);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]

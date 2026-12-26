@@ -381,6 +381,22 @@ impl CanvasSession {
         }).and_then(|(receipt, deferred)| receipt.map(|(value, sizes)| (value, sizes, deferred)))
     }
 
+    /// Rust-only desktop size edit receipt. The engine may floor Maximum size or
+    /// clamp Minimum size to Maximum; read both and their common scale from the same
+    /// accepted part, including ordered provisional desk edits, not a second admission.
+    pub fn set_studio_size_view(&self, key: &str, value: f32) -> Option<([f32; 3], bool)> {
+        let key = match key {
+            "max_size" => "max_size",
+            "min_size" => "min_size",
+            _ => return None,
+        };
+        self.shared.studio_edit_with_origin(move |b| {
+            let brush = b.change()?;
+            move_studio_control(brush, key, value);
+            Some(["max_size", "min_size", "most_size"].map(|key| brush.setting(key)))
+        }).and_then(|(receipt, deferred)| receipt.map(|sizes| (sizes, deferred)))
+    }
+
     pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {
         let st = self.shared.lock();
         let at = st.studio_at()?;

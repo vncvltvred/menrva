@@ -451,6 +451,46 @@ mod tests {
         assert!(s.set_studio_spacing_view(0.5).is_none());
     }
 
+    #[test]
+    fn desktop_size_receipt_confirms_the_coupled_pair_and_ordered_replay() {
+        let s = CanvasSession::new(64, 64);
+        const KEYS: [&str; 3] = ["max_size", "min_size", "most_size"];
+        let bits = |brush: &menrva_engine::brush::Brush| KEYS.map(|key| brush.setting(key).to_bits());
+        assert!(s.set_studio_size_view("max_size", 0.5).is_none());
+        s.studio_begin();
+        s.set_studio_setting("spacing".into(), 0.35);
+        s.set_studio_setting("max_size".into(), 0.8);
+        s.set_studio_setting("min_size".into(), 0.6);
+        let mut oracle = s.shared.lock().studio_part(false).unwrap();
+        let before = bits(&oracle);
+        assert!(oracle.setting("min_size") > 0.5);
+        oracle.set_setting("max_size", 0.2);
+        let (sizes, deferred) = s.set_studio_size_view("max_size", 0.2).unwrap();
+        assert!(!deferred);
+        assert_eq!(sizes.map(f32::to_bits), bits(&oracle));
+        assert_eq!(sizes[0].to_bits(), sizes[1].to_bits(), "lowering maximum clamps the other control");
+        assert_ne!(sizes[1].to_bits(), before[1]);
+        assert_eq!(s.studio_settings(KEYS.map(str::to_owned).to_vec()), sizes);
+        let mut held = s.shared.lock();
+        let held_before = bits(&held.studio_part(false).unwrap());
+        assert!(s.set_studio_size_view("spacing", 0.1).is_none(), "no unrelated setting admission");
+        for (key, value) in [("min_size", 1.0), ("max_size", 0.0), ("max_size", 0.4), ("min_size", f32::NAN)] {
+            oracle.set_setting(key, value);
+            let (sizes, deferred) = s.set_studio_size_view(key, value).unwrap();
+            assert!(deferred);
+            assert_eq!(sizes.map(f32::to_bits), bits(&oracle));
+            assert!(sizes[1] <= sizes[0]);
+            assert_eq!(s.studio_settings(KEYS.map(str::to_owned).to_vec()), sizes);
+        }
+        assert_eq!(bits(&held.studio_part(false).unwrap()), held_before);
+        assert_eq!(s.shared.desk.lock().later.len(), 4, "exactly one queued engine write per size edit");
+        drop(held);
+        s.await_canvas();
+        assert_eq!(bits(&s.shared.lock().studio_part(false).unwrap()), bits(&oracle));
+        s.studio_end(false);
+        assert!(s.set_studio_size_view("min_size", 0.3).is_none());
+    }
+
     /// The studio's controls never wait for the canvas: with another thread holding it for two
     /// seconds (a tablet's autosave held it more than ten, and the app was ended as not responding),
     /// every call returns within [`CALL_MOST`] and reads what was last set, and the brush has every

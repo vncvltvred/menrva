@@ -373,6 +373,8 @@ pub struct Gallery {
     /// flies back into a stack as it is left.
     stack_cells: HashMap<String, Rect>,
     drawn_cells: Vec<(GalleryEntry, Rect)>,
+    #[cfg(test)]
+    cell_widget_ids: HashMap<String, Id>,
 }
 
 /// A stack just left: its folder and name, its artworks and where each was, and since when.
@@ -547,6 +549,8 @@ impl Gallery {
             leaving_stack: None,
             stack_cells: HashMap::new(),
             drawn_cells: Vec::new(),
+            #[cfg(test)]
+            cell_widget_ids: HashMap::new(),
         };
         gallery.refresh();
         gallery
@@ -1520,6 +1524,16 @@ impl Gallery {
         let mut asked = None;
         let mut into_stack = false;
         let entries = Arc::clone(&self.entries);
+        let root = self.store.root();
+        // The window owns Alt+Enter fullscreen off a Mac. egui also turns Enter
+        // on a focused clickable cell into a click, irrespective of modifiers.
+        let fullscreen_enter = !cfg!(target_os = "macos") && ui.input(|input| {
+            input.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd))
+        });
+        #[cfg(test)]
+        self.cell_widget_ids.clear();
         // the cells laid out this frame, for where a drag would land
         let mut cells: Vec<(usize, Rect)> = Vec::new();
         let mut drawn = Vec::new();
@@ -1579,7 +1593,9 @@ impl Gallery {
                     if let GalleryEntry::Stack { dir, .. } = entry {
                         self.stack_cells.insert(dir.clone(), cell);
                     }
-                    let response = ui.interact(cell, ui.scope_id().with(("gallery cell", i)), Sense::click_and_drag());
+                    let response = ui.interact(cell, gallery_cell_id(ui.scope_id(), &root, entry), Sense::click_and_drag());
+                    #[cfg(test)]
+                    self.cell_widget_ids.insert(entry_dir(entry).to_owned(), response.id);
                     cells.push((i, cell));
                     // held still, it lifts; a lift let go where it was is no tap
                     if self.lifted.is_none()
@@ -1599,7 +1615,8 @@ impl Gallery {
                             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_S - held));
                         }
                     }
-                    let tapped = response.clicked() && self.lifted.is_none();
+                    let tapped = (response.clicked_by(egui::PointerButton::Primary)
+                        || (!fullscreen_enter && response.clicked())) && self.lifted.is_none();
                     // its picture shrinks under a press and grows as it lifts
                     let dir = entry_dir(entry);
                     let pressed = ui.input(|inp| inp.pointer.press_start_time().map_or(0.0, |t| inp.time - t));
@@ -2931,6 +2948,17 @@ fn earlier_copy_view(mut root: Vec<GalleryEntry>, destination: &str) -> Option<E
     }
 }
 
+/// A keyboard-focus/click owner is the current artwork in this source root, not
+/// the position a different artwork may later occupy. Reorder keeps focus on the
+/// same artwork revision; a removed/revised row cannot lend focus to its successor.
+fn gallery_cell_id(scope: Id, root: &str, entry: &GalleryEntry) -> Id {
+    match entry {
+        GalleryEntry::Artwork { artwork } =>
+            scope.with(("gallery artwork cell", root, artwork.dir.as_str(), artwork.modified_ms)),
+        GalleryEntry::Stack { dir, .. } => scope.with(("gallery stack cell", root, dir.as_str())),
+    }
+}
+
 fn entry_dir(e: &GalleryEntry) -> &str {
     match e {
         GalleryEntry::Artwork { artwork } => &artwork.dir,
@@ -3862,11 +3890,16 @@ mod tests {
 
     impl Shown {
         fn frame(&mut self, events: Vec<Event>) -> Option<Asked> {
+            self.frame_with_modifiers(events, egui::Modifiers::NONE)
+        }
+
+        fn frame_with_modifiers(&mut self, events: Vec<Event>, modifiers: egui::Modifiers) -> Option<Asked> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
+                modifiers,
                 ..RawInput::default()
             };
             let Shown { ctx, look, gallery, .. } = self;
@@ -3885,6 +3918,10 @@ mod tests {
         /// The gallery as the window shows it: deletes under way gone on with and what is asked or told
         /// over it too.
         fn whole(&mut self, events: Vec<Event>) {
+            let _ = self.whole_asked(events);
+        }
+
+        fn whole_asked(&mut self, events: Vec<Event>) -> Option<Asked> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -3894,10 +3931,12 @@ mod tests {
             };
             let colours = crate::colours::Colours::default();
             let Shown { ctx, look, gallery, .. } = self;
+            let mut asked = None;
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                let _ = gallery.show(ui.ctx(), look, &colours);
+                asked = gallery.show(ui.ctx(), look, &colours);
             });
             output.textures_delta.clear();
+            asked
         }
 
         /// A frame of the whole page, its header too.
@@ -3946,6 +3985,102 @@ mod tests {
                 self.frame(Vec::new());
             }
         }
+    }
+
+    fn key_tap(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
+        [true, false].into_iter().map(|pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        }).collect()
+    }
+
+    #[test]
+    fn native_gallery_cell_focus_follows_same_artwork_not_recycled_position_or_revision() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let root = Scratch(std::env::temp_dir().join(format!("menrva-gallery-keyboard-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let store = ArtworkStore::open(root.0.to_string_lossy().into_owned());
+        let artwork = || {
+            let dir = store.new_folder(None);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"),
+                r#"{"name":"Same name","document":{"width":64,"height":32}}"#).unwrap();
+            dir
+        };
+        let (a, b, c) = (artwork(), artwork(), artwork());
+        for (i, dir) in [&a, &b, &c].into_iter().enumerate() {
+            store.move_entry(dir.clone(), i as i64, None);
+        }
+        let mut shown = Shown {
+            ctx: egui::Context::default(), look: Look::default(), gallery: Gallery::with_store(store.clone()),
+            time: 0.0, size: vec2(1200.0, 900.0),
+        };
+        assert!(shown.frame(Vec::new()).is_none());
+        let b_id = shown.gallery.cell_widget_ids[&b];
+        assert_ne!(b_id, shown.gallery.cell_widget_ids[&c]);
+        let b_entry = shown.gallery.entries.iter().find(|e| entry_dir(e) == b.as_str()).unwrap();
+        assert_ne!(gallery_cell_id(Id::new("test"), "root A", b_entry),
+                   gallery_cell_id(Id::new("test"), "root B", b_entry));
+        shown.ctx.memory_mut(|m| m.request_focus(b_id));
+        let enter = || key_tap(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+
+        // A current result reordered B; the owner follows B, not its old row index.
+        store.move_entry(b.clone(), 0, None);
+        shown.gallery.refresh();
+        assert_eq!(entry_dir(&shown.gallery.entries[0]), b);
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+        assert_eq!(shown.gallery.cell_widget_ids[&b], b_id);
+
+        store.move_entry(b.clone(), 1, None);
+        shown.gallery.refresh();
+        assert_eq!(entry_dir(&shown.gallery.entries[1]), b);
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+
+        // Alt+Enter is the existing fullscreen chord on non-Mac platforms, never a
+        // second invitation to open the currently focused artwork.
+        if !cfg!(target_os = "macos") {
+            let alt = egui::Modifiers { alt: true, ..egui::Modifiers::NONE };
+            assert!(shown.frame_with_modifiers(key_tap(egui::Key::Enter, alt), alt).is_none());
+            assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+        }
+
+        // B vanishes while focused; same-named C immediately recycles its slot.
+        // This first frame is the important one: egui still has B's previous focus.
+        std::fs::remove_dir_all(&b).unwrap();
+        shown.gallery.refresh();
+        assert_eq!(entry_dir(&shown.gallery.entries[1]), c);
+        assert!(shown.frame(enter()).is_none(), "B's focus must never activate C");
+        assert!(!shown.gallery.cell_widget_ids.contains_key(&b));
+        assert_ne!(shown.gallery.cell_widget_ids[&c], b_id);
+
+        // The visible replacement can be explicitly focused and opened.
+        let c_id = shown.gallery.cell_widget_ids[&c];
+        shown.ctx.memory_mut(|m| m.request_focus(c_id));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == c));
+
+        // A new revision of the very same C source cannot retain a stale action.
+        let mut revision = shown.gallery.entries.as_ref().clone();
+        let artwork = revision.iter_mut().find_map(|entry| match entry {
+            GalleryEntry::Artwork { artwork } if artwork.dir == c => Some(artwork),
+            _ => None,
+        }).expect("expected artwork");
+        artwork.modified_ms += 1;
+        shown.gallery.publish_entries(revision);
+        assert!(shown.frame(enter()).is_none());
+        let refreshed = shown.gallery.cell_widget_ids[&c];
+        assert_ne!(refreshed, c_id);
+        shown.ctx.memory_mut(|m| m.request_focus(refreshed));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == c));
+
+        // Existing Escape handling is a separate native overlay action; it does not
+        // dispatch Open or mutate the source listing.
+        shown.gallery.about = true;
+        assert!(shown.whole_asked(key_tap(egui::Key::Escape, egui::Modifiers::NONE)).is_none());
+        assert!(!shown.gallery.about);
+        assert!(shown.whole_asked(key_tap(egui::Key::Escape, egui::Modifiers::NONE)).is_none());
+        assert_eq!(shown.gallery.entries.len(), 2);
     }
 
     /// A gallery of its own holding a stack, "Pair", of two artworks; the stack's folder.
