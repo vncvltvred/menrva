@@ -4637,10 +4637,17 @@ pub fn package_time_lapse(path: String, dir: String) -> Result<Option<PackageTim
 /// saved; false if it brings none (or it can't be kept).
 #[uniffi::export]
 pub fn keep_package_thumbnail(path: String, dir: String) -> bool {
-    let Some(png) = menrva_engine::zip::ZipReader::open(Path::new(&path)).and_then(|zip| zip.read(PACKAGE_PREVIEW))
-    else {
+    // Bound the *optional* preview before ZIP extraction, not the artwork package. The
+    // retained bytes remain opaque: thumbnail display has its own format/extent admission.
+    const MAX_PREVIEW_ENTRY: usize = 8 << 20;
+    let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&path)) else { return false; };
+    let mut matches = zip.facts().filter(|f| f.name == PACKAGE_PREVIEW);
+    let Some(fact) = matches.next() else { return false; };
+    if matches.next().is_some() || !fact.plain || fact.encrypted
+        || fact.size > MAX_PREVIEW_ENTRY || fact.compressed > MAX_PREVIEW_ENTRY {
         return false;
-    };
+    }
+    let Some(png) = zip.read(PACKAGE_PREVIEW) else { return false; };
     let kept = write_atomically(&Path::new(&dir).join("thumbnail.png"), |p| {
         crate::storage::write(p, &png).map_err(|e| file_error(crate::message!("keeping the package's preview"), e))
     });
@@ -5086,6 +5093,21 @@ mod signature_tests {
         fs::write(root.join("not.zip"), b"not a zip").unwrap();
         assert!(!keep_package_thumbnail(path(&root.join("not.zip")), path(&dir)));
         assert!(!keep_package_thumbnail(path(&root.join("gone.procreate")), path(&dir)));
+        assert_eq!(fs::read(dir.join("thumbnail.png")).unwrap(), [7u8; 3]);
+        // A small compressed member with an oversized extracted preview is refused before
+        // extraction; this is independent of PNG validity or the artwork's own size.
+        let oversized = root.join("oversized.procreate");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add(PACKAGE_PREVIEW, &vec![0; (8 << 20) + 1]);
+        fs::write(&oversized, zip.finish()).unwrap();
+        assert!(!keep_package_thumbnail(path(&oversized), path(&dir)));
+        assert_eq!(fs::read(dir.join("thumbnail.png")).unwrap(), [7u8; 3]);
+        let repeated = root.join("repeated.procreate");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add(PACKAGE_PREVIEW, b"first");
+        zip.add(PACKAGE_PREVIEW, b"second");
+        fs::write(&repeated, zip.finish()).unwrap();
+        assert!(!keep_package_thumbnail(path(&repeated), path(&dir)));
         assert_eq!(fs::read(dir.join("thumbnail.png")).unwrap(), [7u8; 3]);
         // no file left beside it by the writes
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);

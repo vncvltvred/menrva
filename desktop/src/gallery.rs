@@ -588,10 +588,9 @@ impl Gallery {
         let brought = self.bringing.take()?.join().ok()?;
         if brought.added + brought.updated + brought.copies > 0 {
             self.thumbs.clear();
-            // A new imported owner can retain the same name/time. Cancel
-            // old reader mail, not just its textures.
-            self.reader = None;
-            self.reading.clear();
+            // The new published generation refuses older mail even at matching path/time.
+            // Keep the single bounded reader until its outstanding requests drain instead of
+            // creating another decoding worker during each plugin refresh.
             self.refresh();
         }
         brought.notice
@@ -612,9 +611,9 @@ impl Gallery {
     fn publish_entries(&mut self, entries: Vec<GalleryEntry>) {
         self.entries = Arc::new(entries);
         self.entry_stamps=gallery_entry_stamps(&self.entries);
-        // A negative thumbnail is rechecked lazily when visible after
-        // this actual refresh; unchanged observations skip decode and
-        // cache replacement. No filesystem walk of the cache here.
+        // Both positive and negative receipts are rechecked lazily after a real
+        // refresh. No filesystem walk of the cache, no decode for an unchanged
+        // owner, and no stale image upload or display before verification.
         self.thumbnail_refresh=self.thumbnail_refresh.saturating_add(1);
     }
 
@@ -1404,24 +1403,28 @@ impl Gallery {
         if side <= THUMBNAIL_SIDE {
             return None;
         }
-        let again = self
-            .sharp
-            .as_ref()
-            .is_none_or(|s| s.dir != a.dir || s.modified_ms != a.modified_ms || (s.read.is_none() && side > s.side));
-        if again {
-            self.sharp = Some(Sharp::start(a, side, Arc::clone(&self.in_hand)));
-        }
-        self.sharp.as_mut()?.texture(ctx)
+        if self.entry_stamps.get(&a.dir)!=Some(&a.modified_ms){self.sharp=None;return None;}
+        if self.sharp.as_ref().is_some_and(|s| s.refresh!=self.thumbnail_refresh
+            && !s.owner.still_current(&s.dir,s.modified_ms)){self.sharp=None;}
+        let again=self.sharp.as_ref().is_none_or(|s|s.dir!=a.dir||s.modified_ms!=a.modified_ms||(s.read.is_none()&&side>s.side));
+        if again { self.sharp=Sharp::start(a,side,Arc::clone(&self.in_hand),self.thumbnail_refresh); }
+        let sharp=self.sharp.as_mut()?;
+        sharp.refresh=self.thumbnail_refresh;
+        sharp.texture(ctx)
     }
 
     /// Preview's artwork `a`, if it is animated: its frames read on a thread, then played as its
     /// settings say (its thumbnail shows until then).
     fn play(&mut self, ctx: &egui::Context, a: &GalleryArtwork) {
-        if self.played.as_ref().is_none_or(|p| p.dir != a.dir) {
-            let side = self.screen_px.0.max(self.screen_px.1);
-            self.played = Some(Played::start(a.dir.clone(), side, Arc::clone(&self.in_hand)));
+        if self.entry_stamps.get(&a.dir)!=Some(&a.modified_ms){self.played=None;return;}
+        if self.played.as_ref().is_some_and(|p|p.refresh!=self.thumbnail_refresh
+            && !p.owner.still_current(&p.dir,p.modified_ms)){self.played=None;}
+        if self.played.as_ref().is_none_or(|p|p.dir!=a.dir||p.modified_ms!=a.modified_ms){
+            let side=self.screen_px.0.max(self.screen_px.1);
+            self.played=Played::start(a,side,Arc::clone(&self.in_hand),self.thumbnail_refresh);
         }
-        if let Some(p) = self.played.as_mut() {
+        if let Some(p)=self.played.as_mut(){
+            p.refresh=self.thumbnail_refresh;
             p.go_on(ctx);
         }
     }
@@ -2032,7 +2035,7 @@ impl Gallery {
             if free&&!self.store.restore_previous_version(dir.clone()){
                 log::warn!("the artwork's earlier version couldn't be put back");
             }
-            self.thumbs.remove(&dir);self.reader=None;self.reading.clear();self.refresh();
+            self.thumbs.remove(&dir);self.refresh();
         }
     }
 
@@ -2356,6 +2359,7 @@ impl Gallery {
     /// An artwork's thumbnail: read on the reader's thread the first time (and after it
     /// changes), the one before (or none) shown meanwhile.
     fn texture(&mut self, ctx:&egui::Context, a: &GalleryArtwork) -> Option<egui::TextureId> {
+        if self.entry_stamps.get(&a.dir)!=Some(&a.modified_ms){return None;}
         let now=Instant::now();
         let(fresh,waiting)=self.thumbs.request_state(&a.dir,a.modified_ms,now,self.thumbnail_refresh);
         if let Some(wait)=waiting{ctx.request_repaint_after(wait);}
@@ -2367,12 +2371,12 @@ impl Gallery {
             // an earlier asynchronous result.
             if let Some(token)=self.thumbnail_request.checked_add(1){
                 self.thumbnail_request=token;
-                let request=ThumbnailRequest{dir:a.dir.clone(),modified:a.modified_ms,token,
-                    negative_hint:self.thumbs.negative_hint(&a.dir,a.modified_ms)};
+                let request=ThumbnailRequest{dir:a.dir.clone(),modified:a.modified_ms,token,refresh:self.thumbnail_refresh,
+                    hint:self.thumbs.observation_hint(&a.dir,a.modified_ms)};
                 let reader=self.reader.get_or_insert_with(ThumbnailReader::start);
                 match reader.asks.try_send(request){
                     Ok(())=>{
-                        self.reading.insert(a.dir.clone(),ThumbnailPending{token,asked:a.modified_ms,wanted:a.modified_ms});
+                        self.reading.insert(a.dir.clone(),ThumbnailPending{token,asked:a.modified_ms,wanted:a.modified_ms,refresh:self.thumbnail_refresh});
                         ctx.request_repaint_after(Duration::from_millis(16));
                     }
                     Err(std::sync::mpsc::TrySendError::Full(_))=>(),
@@ -2383,12 +2387,9 @@ impl Gallery {
                 }
             }
         }
-        // As before, while a newer revision is being read the old
-        // thumbnail may be displayed. It is not relabeled as the new one.
-        self.thumbs.entries.get_mut(&a.dir).and_then(|entry|{
-            entry.used=self.thumbnail_frame.unwrap_or(0);
-            entry.texture.as_ref().map(TextureHandle::id)
-        })
+        // A retained old texture is never painted for a different or unverified owner.
+        self.thumbs.visible(&a.dir,a.modified_ms,self.thumbnail_refresh,self.thumbnail_frame.unwrap_or(0))
+            .map(TextureHandle::id)
     }
 
     /// The artworks in `dirs` duplicated, each beside itself, on a thread of their own (one batch
@@ -2558,7 +2559,8 @@ impl Gallery {
                     // before visible cells ran. No Gallery-wide scan in a
                     // reply admission path, including stack children.
                     let actual=self.entry_stamps.get(&dir).copied();
-                    if !accept_thumbnail_reply(&mut self.reading,&dir,reply.request.token,when,actual){continue;}
+                    if !accept_thumbnail_reply(&mut self.reading,&dir,reply.request.token,when,reply.request.refresh,actual,self.thumbnail_refresh){continue;}
+                    let unchanged=matches!(&reply.read,ThumbnailRead::Unchanged{..});
                     // A different source can also arrive after the
                     // worker's final check, while its reply waited in
                     // the mailbox. Recheck the exact bounded observation
@@ -2571,24 +2573,24 @@ impl Gallery {
                             continue;
                         }
                     };
-                    // A stable negative recheck with identical file stamps
-                    // is a cache hit. Do not retire/reinsert the entry.
-                    if image.is_none()&&self.thumbs.unchanged_negative(&dir,when,&observation,self.thumbnail_refresh){continue;}
-                    let negative=image.is_none().then_some(observation);
+                    // A reverified hit may have been evicted while the request waited. Do not
+                    // manufacture a negative in that case; the next visible request decodes.
+                    if unchanged {
+                        self.thumbs.unchanged_observation(&dir,when,&observation,self.thumbnail_refresh);
+                        continue;
+                    }
                     let bytes=image.as_ref().map_or(0,|image|image.pixels.len().saturating_mul(4));
                     // Evict old textures (with no references from this
                     // frame) before allocating the new one; cache counts
                     // actual logical RGBA bytes, not an assumed 512².
-                    if !self.thumbs.room_for(&dir,bytes){continue;}
+                    if !self.thumbs.room_for_protected(&dir,bytes,self.thumbnail_frame.map(|f|f.saturating_sub(1))){continue;}
                     let crisp=egui::TextureOptions{
                         magnification:egui::TextureFilter::Nearest,
                         ..egui::TextureOptions::LINEAR
                     };
                     let texture=image.map(|pixels|ctx.load_texture(format!("thumbnail {dir}"),pixels,crisp));
                     self.thumbs.insert(dir.clone(),when,texture,bytes,self.thumbnail_frame.unwrap_or(0));
-                    if let Some(observation)=negative{
-                        self.thumbs.record_negative(&dir,observation,self.thumbnail_refresh);
-                    }
+                    self.thumbs.record_observation(&dir,observation,self.thumbnail_refresh);
                     if bytes>=8<<20{break;}
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty)=>break,
@@ -3068,6 +3070,8 @@ const THUMBNAIL_SIDE: u32 = 512;
 struct Sharp {
     dir: String,
     modified_ms: i64,
+    owner: PreviewOwner,
+    refresh: u64,
     side: u32,
     read: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
     texture: Option<TextureHandle>,
@@ -3075,12 +3079,16 @@ struct Sharp {
 
 impl Sharp {
     /// Starts making it; `in_hand` is let go of once the artwork's files are.
-    fn start(a: &GalleryArtwork, side: u32, in_hand: Arc<()>) -> Sharp {
+    fn start(a: &GalleryArtwork, side: u32, in_hand: Arc<()>,refresh:u64) -> Option<Sharp> {
+        let owner=PreviewOwner::observe(&a.dir,a.modified_ms)?;
+        let proof=owner.clone();
+        let modified=a.modified_ms;
         let (done, read) = std::sync::mpsc::channel();
         let dir = a.dir.clone();
         let _ = std::thread::Builder::new().name("preview".into()).spawn(move || {
-            let left = menrva_core::artwork_plays(dir.clone()) || menrva_core::opening_ended_app(dir.clone());
-            let made = if left { None } else { menrva_core::artwork_preview_png(dir, side) };
+            let left=!proof.still_current(&dir,modified)||menrva_core::artwork_plays(dir.clone())||menrva_core::opening_ended_app(dir.clone());
+            let made=if left{None}else{menrva_core::artwork_preview_png(dir.clone(),side)};
+            let made=made.filter(|_|proof.still_current(&dir,modified));
             let image = made
                 .and_then(|png| crate::files::png_rgba(&png))
                 .filter(|(w, h, rgba)| rgba.len() == *w as usize * *h as usize * 4)
@@ -3088,7 +3096,7 @@ impl Sharp {
             drop(in_hand);
             let _ = done.send(image);
         });
-        Sharp { dir: a.dir.clone(), modified_ms: a.modified_ms, side, read: Some(read), texture: None }
+        Some(Sharp { dir: a.dir.clone(), modified_ms: a.modified_ms, owner, refresh, side, read: Some(read), texture: None })
     }
 
     /// The picture once made (looked for again soon until then).
@@ -3097,7 +3105,8 @@ impl Sharp {
             match read.try_recv() {
                 Ok(image) => {
                     self.read = None;
-                    self.texture = image.map(|i| ctx.load_texture("preview", i, egui::TextureOptions::LINEAR));
+                    self.texture=image.filter(|_|self.owner.still_current(&self.dir,self.modified_ms))
+                        .map(|i|ctx.load_texture("preview",i,egui::TextureOptions::LINEAR));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.read = None,
@@ -3118,6 +3127,9 @@ struct PlayedFrames {
 /// An animated artwork in Preview: being read, then played.
 struct Played {
     dir: String,
+    modified_ms: i64,
+    owner: PreviewOwner,
+    refresh: u64,
     read: Option<std::sync::mpsc::Receiver<Option<PlayedFrames>>>,
     frames: Vec<TextureHandle>,
     order: Vec<u32>,
@@ -3131,18 +3143,23 @@ struct Played {
 impl Played {
     /// Starts reading the artwork in `dir`, if it plays, at no more than `side` pixels; `in_hand` is
     /// let go of once its files are.
-    fn start(dir: String, side: u32, in_hand: Arc<()>) -> Played {
-        let (done, read) = std::sync::mpsc::channel();
-        let (from, plays) = (dir.clone(), menrva_core::artwork_plays(dir.clone()));
-        if plays {
-            std::thread::spawn(move || {
-                let frames = read_frames(from, side);
+    fn start(a:&GalleryArtwork,side:u32,in_hand:Arc<()>,refresh:u64)->Option<Played>{
+        let dir=a.dir.clone();
+        let modified=a.modified_ms;
+        let owner=PreviewOwner::observe(&dir,modified)?;
+        let proof=owner.clone();
+        let (done,read)=std::sync::mpsc::channel();
+        let (from,plays)=(dir.clone(),menrva_core::artwork_plays(dir.clone()));
+        if plays{
+            std::thread::spawn(move||{
+                let frames=if proof.still_current(&from,modified){read_frames(from.clone(),side)}else{None};
+                let frames=frames.filter(|_|proof.still_current(&from,modified));
                 drop(in_hand);
-                let _ = done.send(frames);
+                let _=done.send(frames);
             });
         }
-        Played {
-            dir,
+        Some(Played {
+            dir,modified_ms:modified,owner,refresh,
             read: plays.then_some(read),
             frames: Vec::new(),
             order: Vec::new(),
@@ -3151,7 +3168,7 @@ impl Played {
             at: 0,
             step: 1,
             due: None,
-        }
+        })
     }
 
     /// Takes in what was read, and moves on when the time has come.
@@ -3160,7 +3177,7 @@ impl Played {
             match read.try_recv() {
                 Ok(frames) => {
                     self.read = None;
-                    if let Some(f) = frames {
+                    if let Some(f)=frames.filter(|_|self.owner.still_current(&self.dir,self.modified_ms)){
                         self.frames = f
                             .pictures
                             .iter()
@@ -3235,13 +3252,13 @@ fn read_frames(dir: String, side: u32) -> Option<PlayedFrames> {
     })
 }
 
-/// The ordinary persisted Gallery thumbnail is at most 512 pixels a
-/// side. Imported layered packages can legitimately bring a larger
-/// QuickLook PNG, so admit up to 4096 per side without resampling it.
-/// Anything larger is not decoded in the Gallery; the saved artwork and
-/// full-resolution Preview remain separate and untouched.
-const THUMBNAIL_MAX_SIDE:u32=4096;
-const THUMBNAIL_MAX_BYTES:usize=64<<20;
+/// Native Gallery thumbnails are at most 512, exported package QuickLook previews
+/// 1024. Preserve every admitted pixel; oversize previews are not decoded here,
+/// independently of the full-resolution Sharp/Played Preview and saved artwork.
+const THUMBNAIL_MAX_SIDE:u32=1024;
+const THUMBNAIL_MAX_BYTES:usize=4<<20;
+const THUMBNAIL_MAX_COMPRESSED:usize=8<<20;
+const THUMBNAIL_DECODER_SCRATCH:usize=16<<20;
 const THUMBNAIL_CACHE_BYTES:usize=64<<20;
 const THUMBNAIL_CACHE_ENTRIES:usize=256;
 const THUMBNAIL_REQUESTS:usize=8;
@@ -3272,10 +3289,10 @@ struct CachedThumbnail<T>{
     texture:Option<T>,
     bytes:usize,
     used:u64,
-    // A transient race is never relabeled as a successful negative
-    // for the new revision. Retain the old picture while retry waits.
+    // A transient race is not a new owner. Keep the old cache receipt, but hide
+    // an unverified texture until its current Gallery generation is admitted.
     retry:Option<ThumbnailRetry>,
-    negative:Option<ThumbnailObservation>,
+    observation:Option<ThumbnailObservation>,
     checked_refresh:u64,
 }
 struct ThumbnailCache<T>{
@@ -3291,17 +3308,31 @@ impl<T> ThumbnailCache<T>{
     // Called only before texture creation at the beginning of a frame.
     // Empty/missing pictures consume an entry even though they use no
     // texture bytes. Ties use the folder name for deterministic eviction.
+    #[cfg(test)]
     fn room_for(&mut self,dir:&str,bytes:usize)->bool{
+        self.room_for_protected(dir,bytes,None)
+    }
+    fn room_for_protected(&mut self,dir:&str,bytes:usize,visible_frame:Option<u64>)->bool{
         if bytes>THUMBNAIL_CACHE_BYTES{return false;}
-        self.remove(dir);
-        if self.entries.len()<THUMBNAIL_CACHE_ENTRIES&&self.bytes<=THUMBNAIL_CACHE_BYTES-bytes{return true;}
-        let mut oldest:Vec<_>=self.entries.iter().map(|(name,entry)|(entry.used,name.clone())).collect();
-        oldest.sort_unstable();
-        for(_,name)in oldest{
-            if self.entries.len()<THUMBNAIL_CACHE_ENTRIES&&self.bytes<=THUMBNAIL_CACHE_BYTES-bytes{break;}
-            self.remove(&name);
+        let mut held=self.bytes.saturating_sub(self.entries.get(dir).map_or(0,|e|e.bytes));
+        let mut count=self.entries.len()-(self.entries.contains_key(dir) as usize);
+        if count<THUMBNAIL_CACHE_ENTRIES&&held<=THUMBNAIL_CACHE_BYTES-bytes{
+            self.remove(dir);
+            return true;
         }
-        self.entries.len()<THUMBNAIL_CACHE_ENTRIES&&self.bytes<=THUMBNAIL_CACHE_BYTES-bytes
+        let mut oldest:Vec<_>=self.entries.iter().filter(|(name,entry)|name.as_str()!=dir
+            &&!(entry.texture.is_some()&&visible_frame==Some(entry.used)))
+            .map(|(name,entry)|(entry.used,name.clone(),entry.bytes)).collect();
+        oldest.sort_unstable();
+        let mut victims=Vec::new();
+        for(_,name,b)in oldest{
+            if count<THUMBNAIL_CACHE_ENTRIES&&held<=THUMBNAIL_CACHE_BYTES-bytes{break;}
+            held=held.saturating_sub(b);count-=1;victims.push(name);
+        }
+        if count>=THUMBNAIL_CACHE_ENTRIES||held>THUMBNAIL_CACHE_BYTES-bytes{return false;}
+        self.remove(dir);
+        for name in victims{self.remove(&name);}
+        true
     }
     fn insert(&mut self,dir:String,modified:i64,texture:Option<T>,bytes:usize,used:u64){
         // room_for is required before actual creation; retain a safe
@@ -3310,13 +3341,13 @@ impl<T> ThumbnailCache<T>{
         if self.entries.len()>=THUMBNAIL_CACHE_ENTRIES||bytes>THUMBNAIL_CACHE_BYTES
             ||self.bytes>THUMBNAIL_CACHE_BYTES-bytes{return;}
         self.bytes+=bytes;
-        self.entries.insert(dir,CachedThumbnail{modified,texture,bytes,used,retry:None,negative:None,checked_refresh:0});
+        self.entries.insert(dir,CachedThumbnail{modified,texture,bytes,used,retry:None,observation:None,checked_refresh:0});
     }
     fn request_state(&self,dir:&str,modified:i64,now:Instant,refresh:u64)->(bool,Option<Duration>){
         let Some(entry)=self.entries.get(dir)else{return(true,None)};
         let retry=entry.retry.filter(|r|r.modified==modified);
         let waiting=retry.and_then(|r|r.due.checked_duration_since(now)).filter(|d|!d.is_zero());
-        let recheck=entry.texture.is_none()&&entry.negative.is_some()&&entry.checked_refresh!=refresh;
+        let recheck=entry.observation.is_some()&&entry.checked_refresh!=refresh;
         (entry.modified!=modified||retry.is_some()||recheck,waiting)
     }
     fn defer(&mut self,dir:&str,modified:i64,now:Instant,used:u64){
@@ -3327,38 +3358,47 @@ impl<T> ThumbnailCache<T>{
             return;
         }
         // A temporary empty slot also counts against the existing bound.
-        if self.room_for(dir,0){
+        if self.room_for_protected(dir,0,Some(used.saturating_sub(1))){
             self.insert(dir.to_owned(),modified,None,0,used);
             if let Some(entry)=self.entries.get_mut(dir){entry.retry=Some(retry);}
         }
     }
-    fn negative_hint(&self,dir:&str,modified:i64)->Option<ThumbnailObservation>{
+    fn observation_hint(&self,dir:&str,modified:i64)->Option<ThumbnailObservation>{
         let entry=self.entries.get(dir)?;
-        if entry.modified!=modified||entry.texture.is_some(){return None;}
-        entry.negative.clone()
+        if entry.modified!=modified{return None;}
+        entry.observation.clone()
     }
-    fn record_negative(&mut self,dir:&str,observation:ThumbnailObservation,refresh:u64){
-        if let Some(entry)=self.entries.get_mut(dir)&&entry.texture.is_none(){
-            entry.negative=Some(observation);
+    fn record_observation(&mut self,dir:&str,observation:ThumbnailObservation,refresh:u64){
+        if let Some(entry)=self.entries.get_mut(dir){
+            entry.observation=Some(observation);
             entry.checked_refresh=refresh;
         }
     }
-    fn unchanged_negative(&mut self,dir:&str,modified:i64,observation:&ThumbnailObservation,refresh:u64)->bool {
+    fn unchanged_observation(&mut self,dir:&str,modified:i64,observation:&ThumbnailObservation,refresh:u64)->bool {
         let Some(entry)=self.entries.get_mut(dir)else{return false};
-        if entry.modified!=modified||entry.texture.is_some()||entry.negative.as_ref()!=Some(observation){return false;}
+        if entry.modified!=modified||entry.observation.as_ref()!=Some(observation){return false;}
         entry.checked_refresh=refresh;
         entry.retry=None;
         true
     }
+    fn visible(&mut self,dir:&str,modified:i64,refresh:u64,frame:u64)->Option<&T>{
+        let entry=self.entries.get_mut(dir)?;
+        if entry.modified!=modified||entry.checked_refresh!=refresh||entry.observation.is_none()||entry.retry.is_some(){return None;}
+        let texture=entry.texture.as_ref()?;
+        entry.used=frame;
+        Some(texture)
+    }
 }
 
 #[derive(Clone,Copy)]
-struct ThumbnailPending{token:u64,asked:i64,wanted:i64}
-struct ThumbnailRequest{dir:String,modified:i64,token:u64,negative_hint:Option<ThumbnailObservation>}
+struct ThumbnailPending{token:u64,asked:i64,wanted:i64,refresh:u64}
+struct ThumbnailRequest{dir:String,modified:i64,token:u64,refresh:u64,hint:Option<ThumbnailObservation>}
 struct ThumbnailReply{request:ThumbnailRequest,read:ThumbnailRead}
 
 enum ThumbnailRead{
     Stable{image:Option<egui::ColorImage>,observation:ThumbnailObservation},
+    // A verified existing positive OR negative cache receipt, with no second decode.
+    Unchanged{observation:ThumbnailObservation},
     // Source was not a stable instance of the requested document and
     // thumbnail; not a genuine negative for that artwork revision.
     Retry,
@@ -3367,39 +3407,102 @@ impl ThumbnailRead{
     fn current(self,dir:&str,modified:i64)->Result<(Option<egui::ColorImage>,ThumbnailObservation),()>{
         match self{
             Self::Stable{image,observation} if observation.still_current(dir,modified)=>Ok((image,observation)),
+            Self::Unchanged{observation} if observation.still_current(dir,modified)=>Ok((None,observation)),
             _=>Err(()),
         }
     }
 }
 
 fn accept_thumbnail_reply(pending:&mut HashMap<String,ThumbnailPending>,dir:&str,
-    token:u64,modified:i64,actual:Option<i64>)->bool{
+    token:u64,modified:i64,refresh:u64,actual:Option<i64>,actual_refresh:u64)->bool{
     let Some(p)=pending.get(dir).copied()else{return false};
     // A stale result cannot remove a newer in-flight request.
-    if p.token!=token||p.asked!=modified{return false;}
+    if p.token!=token||p.asked!=modified||p.refresh!=refresh{return false;}
     pending.remove(dir);
-    p.wanted==modified&&actual.is_none_or(|stamp|stamp==modified)
+    p.wanted==modified&&actual==Some(modified)&&refresh==actual_refresh
 }
+
+type ThumbnailIdentity=(u64,[u8;16]);
+
+fn open_preview_source(path:&std::path::Path,directory:bool)->Option<std::fs::File>{
+    let before=std::fs::symlink_metadata(path).ok()?;
+    if (directory&&!before.file_type().is_dir())||(!directory&&!before.file_type().is_file()){return None;}
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt as _;
+        if before.file_attributes()&0x400!=0{return None;}
+    }
+    let mut options=std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|if directory{libc::O_DIRECTORY}else{0});
+    }
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // OPEN_REPARSE_POINT, plus BACKUP_SEMANTICS for a directory metadata handle.
+        options.custom_flags(0x0020_0000|if directory{0x0200_0000}else{0});
+        if directory{options.access_mode(0x80);}
+    }
+    #[cfg(not(any(unix,windows)))]
+    return None;
+    let file=options.open(path).ok()?;
+    let meta=file.metadata().ok()?;
+    if (directory&&!meta.is_dir())||(!directory&&!meta.is_file()){return None;}
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes()&0x400!=0{return None;}
+    }
+    Some(file)
+}
+
+#[cfg(unix)]
+fn preview_source_key(file:&std::fs::File)->Option<(ThumbnailIdentity,(i64,i64))>{
+    use std::os::unix::fs::MetadataExt as _;
+    let meta=file.metadata().ok()?;
+    if meta.ino()==0{return None;}
+    Some(((meta.dev(),u128::from(meta.ino()).to_le_bytes()),(meta.ctime(),meta.ctime_nsec())))
+}
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn preview_source_key(file:&std::fs::File)->Option<(ThumbnailIdentity,(i64,i64))>{
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_ID_INFO,FILE_BASIC_INFO,FileIdInfo,FileBasicInfo,GetFileInformationByHandleEx};
+    let mut id=FILE_ID_INFO::default();
+    let mut basic=FILE_BASIC_INFO::default();
+    // SAFETY: the File keeps its handle live; initialized correctly sized output records.
+    unsafe{
+        GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()),FileIdInfo,(&mut id as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>()as u32).ok()?;
+        GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()),FileBasicInfo,(&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>()as u32).ok()?;
+    }
+    if id.FileId.Identifier==[0;16]{return None;}
+    Some(((id.VolumeSerialNumber,id.FileId.Identifier),(basic.ChangeTime,0)))
+}
+#[cfg(not(any(unix,windows)))]
+fn preview_source_key(_: &std::fs::File)->Option<(ThumbnailIdentity,(i64,i64))>{None}
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct ThumbnailFileStamp{
     len:u64,
     modified:std::time::SystemTime,
-    #[cfg(unix)] dev:u64,
-    #[cfg(unix)] ino:u64,
+    key:ThumbnailIdentity,
+    changed:(i64,i64),
 }
 impl ThumbnailFileStamp{
-    fn new(meta:&std::fs::Metadata)->Option<Self>{
-        if !meta.file_type().is_file(){return None;}
-        #[cfg(unix)] use std::os::unix::fs::MetadataExt;
-        Some(Self{
-            len:meta.len(),modified:meta.modified().ok()?,
-            #[cfg(unix)] dev:meta.dev(),
-            #[cfg(unix)] ino:meta.ino(),
-        })
+    fn opened(file:&std::fs::File)->Option<Self>{
+        let meta=file.metadata().ok()?;
+        if !meta.is_file(){return None;}
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt as _;
+            if meta.file_attributes()&0x400!=0{return None;}
+        }
+        let(key,changed)=preview_source_key(file)?;
+        Some(Self{len:meta.len(),modified:meta.modified().ok()?,key,changed})
     }
     fn path(path:&std::path::Path)->Option<Self>{
-        Self::new(&std::fs::symlink_metadata(path).ok()?)
+        Self::opened(&open_preview_source(path,false)?)
     }
     fn gallery_time(&self)->i64{
         self.modified.duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis()as i64)
@@ -3407,8 +3510,26 @@ impl ThumbnailFileStamp{
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
+struct PreviewOwner{
+    folder:ThumbnailIdentity,
+    parent:ThumbnailIdentity,
+    document:ThumbnailFileStamp,
+}
+impl PreviewOwner{
+    fn observe(dir:&str,modified:i64)->Option<Self>{
+        let path=std::path::Path::new(dir);
+        let folder=preview_source_key(&open_preview_source(path,true)?)?.0;
+        let parent=preview_source_key(&open_preview_source(path.parent()?,true)?)?.0;
+        let document=ThumbnailFileStamp::path(&path.join("artwork.json"))?;
+        if document.gallery_time()!=modified{return None;}
+        Some(Self{folder,parent,document})
+    }
+    fn still_current(&self,dir:&str,modified:i64)->bool{Self::observe(dir,modified).as_ref()==Some(self)}
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
 struct ThumbnailObservation{
-    owner:ThumbnailFileStamp,
+    owner:PreviewOwner,
     // None is the stable absence of a regular readable thumbnail source,
     // including a path refused for not being a regular file.
     source:Option<ThumbnailFileStamp>,
@@ -3416,10 +3537,9 @@ struct ThumbnailObservation{
 impl ThumbnailObservation{
     fn observe(dir:&str,modified:i64)->Option<Self>{
         let root=std::path::Path::new(dir);
-        let owner=ThumbnailFileStamp::path(&root.join("artwork.json"))?;
-        if owner.gallery_time()!=modified{return None;}
+        let owner=PreviewOwner::observe(dir,modified)?;
         let source=match std::fs::symlink_metadata(root.join("thumbnail.png")){
-            Ok(meta) if meta.file_type().is_file()=>Some(ThumbnailFileStamp::new(&meta)?),
+            Ok(meta) if meta.file_type().is_file()=>Some(ThumbnailFileStamp::path(&root.join("thumbnail.png"))?),
             Ok(_)=>None,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
             // Permission failure/unavailable filesystem metadata is not
@@ -3443,8 +3563,8 @@ fn read_gallery_thumbnail(dir:&str,modified:i64)->ThumbnailRead{
     let path=std::path::Path::new(dir).join("thumbnail.png");
     let image=match observation.source.as_ref(){
         Some(source) if source.len<=128<<20=>{
-            let Ok(file)=std::fs::File::open(&path)else{return ThumbnailRead::Retry};
-            let actual=file.metadata().ok().as_ref().and_then(ThumbnailFileStamp::new);
+            let Some(file)=open_preview_source(&path,false)else{return ThumbnailRead::Retry};
+            let actual=ThumbnailFileStamp::opened(&file);
             if actual.as_ref()!=Some(source){return ThumbnailRead::Retry;}
             match decode_gallery_thumbnail(file){
                 Ok(image)=>image,
@@ -3461,7 +3581,30 @@ fn read_gallery_thumbnail(dir:&str,modified:i64)->ThumbnailRead{
 /// the former reader also displayed its straight RGBA rather than
 /// interpreting ICC. Limits apply to Gallery thumbnails alone, never
 /// full Preview, import, native paint or export.
-fn decode_gallery_thumbnail(file:std::fs::File)->Result<Option<egui::ColorImage>,()>{
+fn decode_gallery_thumbnail(mut file:std::fs::File)->Result<Option<egui::ColorImage>,()>{
+    use std::io::Read as _;
+    let len=usize::try_from(file.metadata().map_err(|_|())?.len()).ok();
+    let Some(len)=len.filter(|&n|(33..=THUMBNAIL_MAX_COMPRESSED).contains(&n))else{return Ok(None)};
+    let mut header=[0u8;33];
+    if let Err(e)=file.read_exact(&mut header){
+        return if e.kind()==std::io::ErrorKind::UnexpectedEof{Ok(None)}else{Err(())};
+    }
+    // Before PNG's read_info can allocate row/interlace/metadata state, admit the literal IHDR.
+    if &header[..8]!=b"\x89PNG\r\n\x1a\n"||header[8..12]!=[0,0,0,13]||&header[12..16]!=b"IHDR"{return Ok(None);}
+    let w=u32::from_be_bytes(header[16..20].try_into().map_err(|_|())?);
+    let h=u32::from_be_bytes(header[20..24].try_into().map_err(|_|())?);
+    if w==0||h==0||w>THUMBNAIL_MAX_SIDE||h>THUMBNAIL_MAX_SIDE{return Ok(None);}
+    if (w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(4)).is_none_or(|n|n>THUMBNAIL_MAX_BYTES){return Ok(None);}
+    // Bounded compressed scratch: do not allow a growing file to expand this read.
+    let mut encoded=vec![0u8;len];
+    encoded[..header.len()].copy_from_slice(&header);
+    file.read_exact(&mut encoded[header.len()..]).map_err(|_|())?;
+    // Probe a single byte without growing the bounded allocation.
+    let mut extra=[0u8;1];
+    match file.read_exact(&mut extra){
+        Err(e)if e.kind()==std::io::ErrorKind::UnexpectedEof=>(),
+        _=>return Err(()),
+    }
     // A short malformed regular file can be a stable negative when its
     // exact source stamp survives the surrounding checks. An unrelated
     // underlying I/O error is not an assertion that the artwork has
@@ -3473,15 +3616,14 @@ fn decode_gallery_thumbnail(file:std::fs::File)->Result<Option<egui::ColorImage>
             Err(_)=>Ok(None),
         }
     }
-    let mut decoder=png::Decoder::new(std::io::BufReader::new(file));
+    let mut decoder=png::Decoder::new(std::io::Cursor::new(encoded));
     decoder.set_transformations(png::Transformations::normalize_to_color8()|png::Transformations::ALPHA);
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_ignore_text_chunk(true);
-    decoder.set_limits(png::Limits{bytes:128<<20});
+    decoder.set_limits(png::Limits{bytes:THUMBNAIL_DECODER_SCRATCH});
     let Some(mut reader)=decode(decoder.read_info())?else{return Ok(None)};
     let info=reader.info();
-    let(w,h)=(info.width,info.height);
-    if w==0||h==0||w>THUMBNAIL_MAX_SIDE||h>THUMBNAIL_MAX_SIDE{return Ok(None);}
+    if (info.width,info.height)!=(w,h){return Ok(None);}
     let Some(pixels)=(w as usize).checked_mul(h as usize)else{return Ok(None)};
     if pixels.checked_mul(4).is_none_or(|n|n>THUMBNAIL_MAX_BYTES){return Ok(None);}
     let Some(size)=reader.output_buffer_size()else{return Ok(None)};
@@ -3496,21 +3638,19 @@ fn decode_gallery_thumbnail(file:std::fs::File)->Result<Option<egui::ColorImage>
     Ok(Some(match frame.color_type{
         png::ColorType::Rgba if data.len()==pixels*4=>egui::ColorImage::from_rgba_unmultiplied(dimensions,data),
         png::ColorType::GrayscaleAlpha if data.len()==pixels*2=>{
-            let rgba:Vec<u8>=data.as_chunks::<2>().0.iter().flat_map(|&[g,a]|[g,g,g,a]).collect();
-            egui::ColorImage::from_rgba_unmultiplied(dimensions,&rgba)
+            egui::ColorImage::new(dimensions,data.as_chunks::<2>().0.iter()
+                .map(|&[g,a]|Color32::from_rgba_unmultiplied(g,g,g,a)).collect())
         }
         _=>return Ok(None),
     }))
 }
 
-/// Recheck a cached negative at a real list refresh. If its exact
-/// observation is unchanged the worker does not decode and the UI does
-/// not replace its cache entry. A new file or owner goes through actual
-/// bounded decoding again.
+/// Recheck either cached outcome at a real list refresh. An exact unchanged
+/// observation skips decode/GPU allocation; a new owner or source must decode again.
 fn read_thumbnail_request(request:&ThumbnailRequest,read_one:&impl Fn(&str,i64)->ThumbnailRead)->ThumbnailRead{
-    if let Some(observation)=request.negative_hint.as_ref()
+    if let Some(observation)=request.hint.as_ref()
         &&observation.still_current(&request.dir,request.modified){
-        ThumbnailRead::Stable{image:None,observation:observation.clone()}
+        ThumbnailRead::Unchanged{observation:observation.clone()}
     }else{read_one(&request.dir,request.modified)}
 }
 
@@ -3554,10 +3694,14 @@ mod bounded_gallery_thumbnail_tests{
         cache.insert("new".into(),8,Some(3),half,5);
         assert_eq!(cache.bytes,THUMBNAIL_CACHE_BYTES);
         assert!(!cache.room_for("giant",THUMBNAIL_CACHE_BYTES+1));
-        for i in 0..(THUMBNAIL_CACHE_ENTRIES*3){
-            let name=format!("negative-{i}");
-            assert!(cache.room_for(&name,0));
-            cache.insert(name,9,None,0,(i+10)as u64);
+        assert!(!cache.room_for_protected("pinned",THUMBNAIL_CACHE_BYTES,Some(4)));
+        assert!(cache.entries.contains_key("first"),"a failed budget admission preserves a visible texture");
+        for i in 0..10_000{
+            let name=format!("visible-{i}");
+            let bytes=if i%3==0{THUMBNAIL_MAX_BYTES}else{0};
+            assert!(cache.room_for(&name,bytes));
+            cache.insert(name,9,(bytes!=0).then_some(i as u32),bytes,(i+10)as u64);
+            assert!(cache.entries.len()<=THUMBNAIL_CACHE_ENTRIES&&cache.bytes<=THUMBNAIL_CACHE_BYTES);
         }
         assert!(cache.entries.len()<=THUMBNAIL_CACHE_ENTRIES&&cache.bytes<=THUMBNAIL_CACHE_BYTES);
         cache.clear();assert_eq!(cache.bytes,0);assert!(cache.entries.is_empty());
@@ -3566,17 +3710,21 @@ mod bounded_gallery_thumbnail_tests{
     #[test]
     fn stale_thumbnail_reply_cannot_replace_or_remove_the_actual_newer_request(){
         let mut p=HashMap::new();
-        p.insert("a".to_owned(),ThumbnailPending{token:8,asked:33,wanted:44});
-        assert!(!accept_thumbnail_reply(&mut p,"a",7,33,Some(44)));
+        p.insert("a".to_owned(),ThumbnailPending{token:8,asked:33,wanted:44,refresh:1});
+        assert!(!accept_thumbnail_reply(&mut p,"a",7,33,1,Some(44),1));
         assert_eq!(p.get("a").unwrap().token,8);
-        assert!(!accept_thumbnail_reply(&mut p,"a",8,33,Some(44)));
+        assert!(!accept_thumbnail_reply(&mut p,"a",8,33,1,Some(44),1));
         assert!(p.is_empty());
-        p.insert("a".to_owned(),ThumbnailPending{token:9,asked:44,wanted:44});
-        assert!(!accept_thumbnail_reply(&mut p,"a",8,44,Some(44)));
-        assert!(accept_thumbnail_reply(&mut p,"a",9,44,Some(44)));
-        assert!(!accept_thumbnail_reply(&mut p,"a",9,44,Some(44)));
-        p.insert("a".to_owned(),ThumbnailPending{token:10,asked:44,wanted:44});
-        assert!(!accept_thumbnail_reply(&mut p,"a",10,44,Some(55)));
+        p.insert("a".to_owned(),ThumbnailPending{token:9,asked:44,wanted:44,refresh:1});
+        assert!(!accept_thumbnail_reply(&mut p,"a",8,44,1,Some(44),1));
+        assert!(accept_thumbnail_reply(&mut p,"a",9,44,1,Some(44),1));
+        assert!(!accept_thumbnail_reply(&mut p,"a",9,44,1,Some(44),1));
+        p.insert("a".to_owned(),ThumbnailPending{token:10,asked:44,wanted:44,refresh:1});
+        assert!(!accept_thumbnail_reply(&mut p,"a",10,44,1,Some(55),1));
+        p.insert("a".to_owned(),ThumbnailPending{token:11,asked:44,wanted:44,refresh:1});
+        assert!(!accept_thumbnail_reply(&mut p,"a",11,44,1,Some(44),2));
+        p.insert("a".to_owned(),ThumbnailPending{token:12,asked:44,wanted:44,refresh:2});
+        assert!(!accept_thumbnail_reply(&mut p,"a",12,44,2,None,2));
     }
 
     #[test]
@@ -3657,15 +3805,15 @@ mod bounded_gallery_thumbnail_tests{
         let mut cache=ThumbnailCache::<u32>::new();
         let(_,observed)=read_gallery_thumbnail(&root,when).current(&root,when).unwrap();
         assert!(cache.room_for(&root,0));cache.insert(root.to_string(),when,None,0,5);
-        cache.record_negative(&root,observed.clone(),1);
+        cache.record_observation(&root,observed.clone(),1);
         let now=Instant::now();
         assert_eq!(cache.request_state(&root,when,now,1),(false,None));
         assert_eq!(cache.request_state(&root,when,now,2),(true,None));
-        let request=ThumbnailRequest{dir:root.to_string(),modified:when,token:1,negative_hint:cache.negative_hint(&root,when)};
+        let request=ThumbnailRequest{dir:root.to_string(),modified:when,token:1,refresh:2,hint:cache.observation_hint(&root,when)};
         let unchanged=read_thumbnail_request(&request,&|_,_|panic!("unchanged negative must not decode"));
         let(image,verified)=unchanged.current(&root,when).unwrap();
         assert!(image.is_none());
-        assert!(cache.unchanged_negative(&root,when,&verified,2));
+        assert!(cache.unchanged_observation(&root,when,&verified,2));
         assert_eq!(cache.request_state(&root,when,now,2),(false,None));
         assert_eq!(cache.entries.len(),1);assert_eq!(cache.bytes,0);
         assert_eq!(cache.entries.get(root.as_ref()).unwrap().used,5);
@@ -3698,6 +3846,54 @@ mod bounded_gallery_thumbnail_tests{
     }
 
     #[test]
+    fn positive_thumbnail_revalidates_after_refresh_same_timestamp_and_never_draws_stale_owner(){
+        use std::fs;
+        let parent=std::env::temp_dir().join(format!("menrva-thumb-owner-{}",std::process::id()));
+        let _=fs::remove_dir_all(&parent);fs::create_dir_all(&parent).unwrap();
+        let dir=parent.join("art");
+        fs::create_dir(&dir).unwrap();
+        let doc=dir.join("artwork.json");
+        fs::write(&doc,br#"{"name":"same","document":{"width":1,"height":1}}"#).unwrap();
+        let stamp=ThumbnailFileStamp::path(&doc).unwrap();
+        let when=stamp.gallery_time();
+        let put=|path:&std::path::Path,rgba:&[u8]|{
+            let mut e=png::Encoder::new(fs::File::create(path).unwrap(),1,1);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut w=e.write_header().unwrap();w.write_image_data(rgba).unwrap();w.finish().unwrap();
+        };
+        put(&dir.join("thumbnail.png"),&[255,0,0,255]);
+        let root=dir.to_string_lossy().into_owned();
+        let (image,observed)=read_gallery_thumbnail(&root,when).current(&root,when).unwrap();
+        assert!(image.is_some());
+        let mut cache=ThumbnailCache::new();
+        assert!(cache.room_for(&root,4));cache.insert(root.clone(),when,Some(1u32),4,1);
+        cache.record_observation(&root,observed.clone(),1);
+        assert_eq!(cache.visible(&root,when,1,1),Some(&1));
+        assert!(cache.visible(&root,when,2,2).is_none(),"unverified prior generation is hidden");
+        let request=ThumbnailRequest{dir:root.clone(),modified:when,token:1,refresh:2,hint:cache.observation_hint(&root,when)};
+        let hit=read_thumbnail_request(&request,&|_,_|panic!("unchanged positive must not decode"));
+        assert!(matches!(&hit,ThumbnailRead::Unchanged{..}));
+        let (_,verified)=hit.current(&root,when).unwrap();
+        assert!(cache.unchanged_observation(&root,when,&verified,2));
+        assert_eq!(cache.visible(&root,when,2,2),Some(&1));
+        let stale=read_gallery_thumbnail(&root,when);
+        fs::rename(&dir,parent.join("old-art")).unwrap();fs::create_dir(&dir).unwrap();
+        fs::copy(parent.join("old-art/artwork.json"),&doc).unwrap();
+        fs::File::options().write(true).open(&doc).unwrap().set_modified(stamp.modified).unwrap();
+        put(&dir.join("thumbnail.png"),&[0,255,0,255]);
+        assert_eq!(ThumbnailFileStamp::path(&doc).unwrap().gallery_time(),when);
+        assert!(stale.current(&root,when).is_err());
+        assert!(cache.visible(&root,when,3,3).is_none());
+        let replacement=read_thumbnail_request(&request,&read_gallery_thumbnail);
+        let (image,owner)=replacement.current(&root,when).unwrap();
+        assert_eq!(image.unwrap().pixels,[Color32::from_rgba_unmultiplied(0,255,0,255)]);
+        assert_ne!(owner,observed);
+        assert!(!cache.unchanged_observation(&root,when,&owner,3));
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
     fn thumbnail_worker_bounds_queued_jobs_and_drops_pending_when_gallery_closes(){
         use std::sync::{Barrier,atomic::{AtomicUsize,Ordering}};
         let entered=Arc::new(Barrier::new(2));
@@ -3708,7 +3904,7 @@ mod bounded_gallery_thumbnail_tests{
             c.fetch_add(1,Ordering::SeqCst);
             e.wait();r.wait();ThumbnailRead::Retry
         });
-        let request=|token|ThumbnailRequest{dir:format!("test-{token}"),modified:0,token,negative_hint:None};
+        let request=|token|ThumbnailRequest{dir:format!("test-{token}"),modified:0,token,refresh:1,hint:None};
         assert!(reader.asks.try_send(request(0)).is_ok());entered.wait();
         for token in 1..=THUMBNAIL_REQUESTS as u64{assert!(reader.asks.try_send(request(token)).is_ok());}
         assert!(matches!(reader.asks.try_send(request(99)),Err(std::sync::mpsc::TrySendError::Full(_))));
@@ -3737,11 +3933,25 @@ mod bounded_gallery_thumbnail_tests{
         let got=read_gallery_thumbnail(&root,when).current(&root,when).unwrap().0.unwrap();
         assert_eq!(got.size,want.size);assert_eq!(got.pixels,want.pixels);
         assert!(read_gallery_thumbnail(&root,when.wrapping_add(1)).current(&root,when.wrapping_add(1)).is_err());
-        // A legitimate imported larger QuickLook remains exact.
-        png(THUMBNAIL_MAX_SIDE,1,&vec![77;THUMBNAIL_MAX_SIDE as usize*4]);
-        assert_eq!(read_gallery_thumbnail(&root,when).current(&root,when).unwrap().0.unwrap().size,[THUMBNAIL_MAX_SIDE as usize,1]);
-        // Valid PNG bytes, but not an admitted Gallery thumbnail extent.
-        png(THUMBNAIL_MAX_SIDE+1,1,&vec![77;(THUMBNAIL_MAX_SIDE as usize+1)*4]);
+        // The largest native package QuickLook remains pixel-for-pixel, not downscaled.
+        let square=vec![77;THUMBNAIL_MAX_BYTES];
+        png(THUMBNAIL_MAX_SIDE,THUMBNAIL_MAX_SIDE,&square);
+        let image=read_gallery_thumbnail(&root,when).current(&root,when).unwrap().0.unwrap();
+        assert_eq!(image.size,[1024,1024]);assert_eq!(image.pixels.len()*4,THUMBNAIL_MAX_BYTES);
+        assert!(image.pixels.iter().all(|pixel|*pixel==Color32::from_rgba_unmultiplied(77,77,77,77)));
+        // Real IHDR headers claiming excessive extents, refused before PNG read_info or pixel allocation.
+        for side in [1025u32,32768] {
+            let mut header=[0u8;33];
+            header[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            header[8..12].copy_from_slice(&13u32.to_be_bytes());header[12..16].copy_from_slice(b"IHDR");
+            header[16..20].copy_from_slice(&side.to_be_bytes());header[20..24].copy_from_slice(&side.to_be_bytes());
+            header[24]=8;header[25]=6;
+            std::fs::write(&path,header).unwrap();
+            assert!(read_gallery_thumbnail(&root,when).current(&root,when).unwrap().0.is_none());
+        }
+        // Compressed/file bytes bound independent of image dimensions.
+        png(1,1,&[1,2,3,255]);
+        std::fs::File::options().write(true).open(&path).unwrap().set_len((THUMBNAIL_MAX_COMPRESSED+1)as u64).unwrap();
         assert!(read_gallery_thumbnail(&root,when).current(&root,when).unwrap().0.is_none());
         #[cfg(unix)]{
             let outside=dir.join("elsewhere.png");
