@@ -47,6 +47,7 @@ jobs:
       # the release workflow's tag check and a nightly's notes
       - run: bash packaging/release-test.sh
       - run: python3 packaging/android-release-verify.py --self-test
+      - run: python3 packaging/android-elf-alignment.py --self-test
       - run: python3 tools/stock-preview-cache.py selftest
       - run: bash packaging/native-reuse-test.sh
       - run: python3 packaging/linux/appimage-update.py --self-test
@@ -166,20 +167,12 @@ jobs:
       - name: Unit tests
         working-directory: android
         run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
-      - name: 16 KB pages
+      - name: Verify actual 16 KiB native libraries and APK alignment
         run: |
+          set -euo pipefail
           apk=android/app/build/outputs/apk/full/release/app-full-release.apk
           tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          "$tools/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
           readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          dir=$(mktemp -d)
-          unzip -q "$apk" 'lib/*' -d "$dir"
-          for so in "$dir"/lib/*/*.so; do
-            for align in $("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }'); do
-              if [ $((align)) -lt 16384 ]; then
-                echo "$so: a segment aligned to $align"
-                exit 1
-              fi
-            done
-          done
-          echo "every library's segments are aligned to 16 KB"
+          # The default Full CI APK contains both 64-bit ABIs. Read every
+          # packaged library, and reject missing, failed or incomplete evidence.
+          python3 packaging/android-elf-alignment.py --readelf "$readelf" --zipalign "$tools/zipalign" --apk arm64-v8a,x86_64 "$apk"

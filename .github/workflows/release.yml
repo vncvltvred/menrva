@@ -111,6 +111,7 @@ jobs:
           python3 -I packaging/iphone-mini-test.py
           python3 packaging/android-release-verify.py --self-test
           python3 packaging/android-native-symbols.py --self-test
+          python3 packaging/android-elf-alignment.py --self-test
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
@@ -313,6 +314,25 @@ jobs:
             python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$mini" "$mini_build" >>"$GITHUB_STEP_SUMMARY"
           python3 ../packaging/android-native-symbols.py "$GITHUB_WORKSPACE/dist" >>"$GITHUB_STEP_SUMMARY"
           echo "mini_version=$mini" >>"$GITHUB_OUTPUT"
+
+      - name: Verify actual ELF LOAD and APK page alignment
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          MINI_VERSION: ${{ steps.assemble.outputs.mini_version }}
+        run: |
+          set -euo pipefail
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
+          args=()
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
+            abi="${build%:*}"
+            suffix="${build#*:}"
+            args+=(--apk "$abi" "dist/menrva-$VERSION-android-$suffix.apk")
+            args+=(--apk "$abi" "dist/menrva-mini-$MINI_VERSION-android-$suffix.apk")
+          done
+          # 16 KiB for both 64-bit ABIs; the explicitly legacy ARMv7 build
+          # is verified against its 4 KiB ABI gate. All six must verify before upload.
+          python3 packaging/android-elf-alignment.py --readelf "$readelf" --zipalign "${tools}zipalign" "${args[@]}" >>"$GITHUB_STEP_SUMMARY"
 
       - name: APK
         run: |
