@@ -34,6 +34,22 @@ Original-file capture is bounded (64 MiB encoded, 24 million pixels, 16,384-pixe
 side, 128 MiB decoded admission); decoder allocation hints are not a process
 memory guarantee. No capture is written or embedded in the artwork.
 
+The Reference tab's optional **Save new Study Capsule** creates a separate
+bounded (64 KiB), versioned JSON receipt. Use it for a reference photograph or
+oil swatch study with no landmarks, or a complete valid manual planar
+registration. It records exact original and decoder-metadata fingerprints,
+encoded/upright/preview dimensions, normalized landmarks, manual target pixel
+coordinates, and the numerical fit and residuals. It includes no image bytes,
+source path, raw metadata, color conversion or inferred physical measurement;
+it never replaces an existing destination. An unchanged source is required
+before publication. **Open Study Capsule** separately asks for the matching
+original PNG/JPEG, validates the exact receipt and recomputes the fit to a
+declared small numerical tolerance; missing, altered, malformed or mismatched
+sources/results are refused. The previous study stays in place on refusal.
+This is a reproducible analytical image-coordinate record, not authentication,
+calibrated color data, or a chemical/oil simulation; it does not restore
+Perspective construction UI state, document data or brush settings.
+
 Canvas Information's profile diagnostic distinguishes actual selected matrix/ICC
 capabilities, direction, fallback, and unclipped linear channel excursions from
 the existing clipped conversion. It is not a new per-document rendering-intent

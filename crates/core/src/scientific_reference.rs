@@ -9,6 +9,8 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use sha2::{Digest, Sha256};
 
+pub mod capsule;
+
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_SIDE: u32 = 16384;
 pub const MAX_PIXELS: u64 = 24 * 1024 * 1024;
@@ -165,8 +167,8 @@ impl CaptureReceipt {
     }
 }
 
-fn admit_original(info: &std::fs::Metadata) -> Result<(), ReferenceError> {
-    if !info.is_file() || info.len() > MAX_FILE_BYTES {
+fn admit_original(info: &std::fs::Metadata, limit: u64) -> Result<(), ReferenceError> {
+    if !info.is_file() || info.len() > limit {
         return Err(ReferenceError::Budget);
     }
     Ok(())
@@ -196,12 +198,16 @@ fn original_changed() -> ReferenceError {
 }
 
 fn read_original(path: &Path) -> Result<Vec<u8>, ReferenceError> {
-    let initial = std::fs::metadata(path)?;
-    admit_original(&initial)?;
-    read_admitted_original(path, &initial)
+    read_bounded_original(path, MAX_FILE_BYTES)
 }
 
-fn read_admitted_original(path: &Path, initial: &std::fs::Metadata) -> Result<Vec<u8>, ReferenceError> {
+fn read_bounded_original(path: &Path, limit: u64) -> Result<Vec<u8>, ReferenceError> {
+    let initial = std::fs::metadata(path)?;
+    admit_original(&initial, limit)?;
+    read_admitted_original(path, &initial, limit)
+}
+
+fn read_admitted_original(path: &Path, initial: &std::fs::Metadata, limit: u64) -> Result<Vec<u8>, ReferenceError> {
     // A preflight regular-file stat alone cannot make a blocking open safe:
     // the pathname may have become a writerless FIFO since the stat. Match
     // the existing spectral importer: nonblocking open, then inspect the fd
@@ -219,30 +225,31 @@ fn read_admitted_original(path: &Path, initial: &std::fs::Metadata) -> Result<Ve
     #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
     let opened = file.metadata()?;
-    admit_original(&opened)?;
+    admit_original(&opened, limit)?;
     if !same_original(initial, &opened) {
         return Err(original_changed());
     }
-    read_opened_original(path, file, &opened)
+    read_opened_original(path, file, &opened, limit)
 }
 
 fn read_opened_original(
     path: &Path,
     mut file: std::fs::File,
     opened: &std::fs::Metadata,
+    limit: u64,
 ) -> Result<Vec<u8>, ReferenceError> {
     let mut bytes = Vec::new();
-    (&mut file).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(ReferenceError::Budget);
     }
     // A truncation/replacement must not yield a successful partial capture
     // or be presented as the original selected source. This is a best-effort
     // stable snapshot check, not locking the path against hostile writers.
     let after = file.metadata()?;
-    admit_original(&after)?;
+    admit_original(&after, limit)?;
     let current = std::fs::metadata(path)?;
-    admit_original(&current)?;
+    admit_original(&current, limit)?;
     if bytes.len() as u64 != opened.len() || !same_original(opened, &after) || !same_original(&after, &current) {
         return Err(original_changed());
     }
@@ -860,7 +867,7 @@ mod tests {
         // the alias between the real preflight and the real opened-file gate.
         std::fs::remove_file(&selected).unwrap();
         symlink(&second, &selected).unwrap();
-        assert!(matches!(read_admitted_original(&selected, &initial), Err(ReferenceError::Io(_))));
+        assert!(matches!(read_admitted_original(&selected, &initial, MAX_FILE_BYTES), Err(ReferenceError::Io(_))));
         assert!(!receipt.matches_original(&selected).unwrap());
         assert_eq!(std::fs::read(&first).unwrap(), bytes);
         assert_eq!(std::fs::read(&second).unwrap(), other);
@@ -874,11 +881,11 @@ mod tests {
         std::fs::write(&selected, &bytes).unwrap();
         let file = std::fs::File::open(&selected).unwrap();
         let opened = file.metadata().unwrap();
-        admit_original(&opened).unwrap();
+        admit_original(&opened, MAX_FILE_BYTES).unwrap();
         // The descriptor really referred to an admissible regular original;
         // truncate it before the actual bounded read, not a mocked reader.
         std::fs::OpenOptions::new().write(true).open(&selected).unwrap().set_len(7).unwrap();
-        assert!(matches!(read_opened_original(&selected, file, &opened), Err(ReferenceError::Io(_))));
+        assert!(matches!(read_opened_original(&selected, file, &opened, MAX_FILE_BYTES), Err(ReferenceError::Io(_))));
         assert_eq!(std::fs::read(&selected).unwrap(), &bytes[..7]);
         // A later explicit valid read succeeds and exactly matches its bytes.
         std::fs::write(&selected, &bytes).unwrap();
@@ -905,7 +912,7 @@ mod tests {
         let worker_path = selected.clone();
         let (send, recv) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = read_admitted_original(&worker_path, &initial);
+            let result = read_admitted_original(&worker_path, &initial, MAX_FILE_BYTES);
             let _ = send.send(result);
         });
         match recv.recv_timeout(Duration::from_secs(5)) {

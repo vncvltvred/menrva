@@ -1,5 +1,6 @@
 //! Session-only original reference study, reached from Scientific Atelier.
-//! No CanvasSession, file writer, brush, legacy reference or board mutation.
+//! No CanvasSession, brush, legacy reference or board mutation. An explicit
+//! independent Study Capsule is the only file output; not artwork or source bytes.
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
 use menrva_core::{reference_picture_size, scientific_reference as sr, tr};
+use sr::capsule::{ReferenceStudyCapsule, StudyLandmark};
 
 mod construction;
 
@@ -26,6 +28,9 @@ struct Preview {
     receipt: sr::CaptureReceipt,
     map: sr::PixelMap,
     rgba: Vec<u8>,
+    // Session-only. Never included in a capsule or artwork.
+    origin: Option<PathBuf>,
+    replayed: Option<Draft>,
 }
 impl Preview {
     fn from_capture(receipt: sr::CaptureReceipt, picture: image::DynamicImage) -> Result<Self, sr::ReferenceError> {
@@ -44,17 +49,36 @@ impl Preview {
         if rgba.len() as u64 != u64::from(kept.width) * u64::from(kept.height) * 4 {
             return Err(sr::ReferenceError::Proxy);
         }
-        Ok(Self { receipt, map, rgba })
+        Ok(Self { receipt, map, rgba, origin: None, replayed: None })
     }
     fn open(path: &std::path::Path) -> Result<Self, sr::ReferenceError> {
         let (receipt, picture) = sr::capture(path)?;
-        Self::from_capture(receipt, picture)
+        let mut preview = Self::from_capture(receipt, picture)?;
+        preview.origin = Some(path.to_path_buf());
+        Ok(preview)
+    }
+    fn reopen(capsule_path: &std::path::Path, original: &std::path::Path) -> Result<Self, String> {
+        let capsule = ReferenceStudyCapsule::open(capsule_path).map_err(|e| e.to_string())?;
+        let mut preview = Self::open(original).map_err(|e| e.to_string())?;
+        let actual = capsule.replay(preview.receipt).map_err(|e| e.to_string())?;
+        let marks = actual
+            .landmarks
+            .into_iter()
+            .map(|p| Mark {
+                unit: Some(p.normalized),
+                target_x: format!("{:e}", p.target.x),
+                target_y: format!("{:e}", p.target.y),
+            })
+            .collect();
+        preview.replayed = Some(Draft { marks, kind: actual.kind });
+        Ok(preview)
     }
 }
 struct DisplayRef {
     receipt: sr::CaptureReceipt,
     map: sr::PixelMap,
     texture: TextureHandle,
+    origin: Option<PathBuf>,
 }
 #[derive(Default)]
 struct Mark {
@@ -102,7 +126,28 @@ impl Draft {
         sr::fit(self.kind, &pairs).map_err(|e| e.to_string())
     }
 }
-type PreviewResult = Result<Preview, String>;
+enum ReferenceJob {
+    Preview(Preview),
+    Saved,
+}
+type PreviewResult = Result<ReferenceJob, String>;
+
+struct PreparedCapsule {
+    origin: PathBuf,
+    receipt: sr::CaptureReceipt,
+    capsule: ReferenceStudyCapsule,
+}
+// Called after explicit destination selection, on the same bounded worker as
+// captures. The current original must still match the admitted receipt; fresh
+// output contains the frozen exact study facts, not a later replacement image.
+fn save_capsule(path: PathBuf, prepared: PreparedCapsule) -> Result<ReferenceJob, String> {
+    if !prepared.receipt.matches_original(&prepared.origin).map_err(|e| e.to_string())? {
+        return Err(tr("The original reference changed; reopen it before saving a study.").into());
+    }
+    let bytes = prepared.capsule.to_bytes().map_err(|e| e.to_string())?;
+    crate::files::write_reference_study_capsule(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(ReferenceJob::Saved)
+}
 #[derive(Default)]
 pub(crate) struct ReferencePanel {
     displayed: Option<DisplayRef>,
@@ -115,6 +160,11 @@ pub(crate) struct ReferencePanel {
 }
 impl ReferencePanel {
     fn start(&mut self, path: PathBuf) {
+        self.start_job("original reference", move || {
+            Preview::open(&path).map(ReferenceJob::Preview).map_err(|e| e.to_string())
+        });
+    }
+    fn start_job(&mut self, label: &str, task: impl FnOnce() -> PreviewResult + Send + 'static) {
         if self.pending.is_some() {
             return;
         }
@@ -123,10 +173,9 @@ impl ReferencePanel {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        match std::thread::Builder::new().name("original reference".into()).spawn(move || {
+        match std::thread::Builder::new().name(label.into()).spawn(move || {
             let _permit = CapturePermit;
-            let result = Preview::open(&path).map_err(|e| e.to_string());
-            let _ = tx.send(result);
+            let _ = tx.send(task());
         }) {
             Ok(_) => {
                 self.pending = Some(rx);
@@ -139,21 +188,25 @@ impl ReferencePanel {
         }
     }
     fn accept(&mut self, ctx: &egui::Context, preview: Preview) {
-        let Preview { receipt, map, rgba } = preview;
+        let Preview { receipt, map, rgba, origin, replayed } = preview;
         let d = map.dimensions();
         let image = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &rgba);
         let texture = ctx.load_texture("scientific original reference", image, TextureOptions::LINEAR);
-        self.displayed = Some(DisplayRef { receipt, map, texture });
-        self.draft = Draft::default();
+        self.displayed = Some(DisplayRef { receipt, map, texture, origin });
+        self.draft = replayed.unwrap_or_default();
         self.construction = construction::Construction::default();
         self.message = None;
     }
     fn poll(&mut self, ctx: &egui::Context) {
         let ready = self.pending.as_ref().map(Receiver::try_recv);
         match ready {
-            Some(Ok(Ok(preview))) => {
+            Some(Ok(Ok(ReferenceJob::Preview(preview)))) => {
                 self.pending = None;
                 self.accept(ctx, preview);
+            }
+            Some(Ok(Ok(ReferenceJob::Saved))) => {
+                self.pending = None;
+                self.message = Some(tr("Study Capsule saved as a new independent file.").into());
             }
             Some(Ok(Err(error))) => {
                 self.pending = None;
@@ -180,6 +233,27 @@ impl ReferencePanel {
             self.preview_at = None;
         }
     }
+    fn prepare_capsule(&self) -> Result<PreparedCapsule, String> {
+        let display = self.displayed.as_ref().ok_or_else(|| tr("Open an original reference first.").to_owned())?;
+        let origin =
+            display.origin.clone().ok_or_else(|| tr("The original reference path is unavailable.").to_owned())?;
+        let points = self
+            .draft
+            .marks
+            .iter()
+            .map(|mark| {
+                Ok(StudyLandmark {
+                    normalized: mark.unit.ok_or_else(|| tr("Source point unavailable").to_owned())?,
+                    target: mark.target().ok_or_else(|| {
+                        tr("Enter every target X and Y, or clear the landmarks for a receipt-only capsule.").to_owned()
+                    })?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let capsule =
+            ReferenceStudyCapsule::new(display.receipt, self.draft.kind, &points).map_err(|e| e.to_string())?;
+        Ok(PreparedCapsule { origin, receipt: display.receipt, capsule })
+    }
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
         ui.heading(tr("Original reference study"));
@@ -202,11 +276,48 @@ impl ReferencePanel {
             {
                 self.clear();
             }
+            let ready = self.pending.is_none();
+            if ui
+                .add_enabled(
+                    ready && self.displayed.as_ref().is_some_and(|d| d.origin.is_some()),
+                    egui::Button::new(tr("Save new Study Capsule…")),
+                )
+                .clicked()
+            {
+                match self.prepare_capsule() {
+                    Ok(prepared) => {
+                        if let Some(path) = crate::files::dialog()
+                            .set_title(tr("Save new reference Study Capsule"))
+                            .add_filter(tr("Reference Study Capsule JSON"), &["json"])
+                            .set_file_name("reference.menrva-study.json")
+                            .save_file()
+                        {
+                            self.start_job("save reference study", move || save_capsule(path, prepared));
+                        }
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            if ui.add_enabled(ready, egui::Button::new(tr("Open Study Capsule…"))).clicked()
+                && let Some(capsule_path) = crate::files::dialog()
+                    .set_title(tr("Open reference Study Capsule"))
+                    .add_filter(tr("Reference Study Capsule JSON"), &["json"])
+                    .pick_file()
+                && let Some(original) = crate::files::dialog()
+                    .set_title(tr("Choose the exact original for replay"))
+                    .add_filter(tr("PNG or JPEG"), &["png", "jpg", "jpeg"])
+                    .pick_file()
+            {
+                self.start_job("replay reference study", move || {
+                    Preview::reopen(&capsule_path, &original).map(ReferenceJob::Preview)
+                });
+            }
         });
+        ui.small(tr("A Study Capsule records source fingerprints and optional complete registration only. No image, source path or raw metadata is included. Replay requires choosing the exact original again; the current study remains on refusal."));
         if self.pending.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(tr("Reading a bounded original…"));
+                ui.label(tr("Working on a bounded reference study…"));
             });
             if self.displayed.is_some() {
                 ui.label(tr("The previous reference remains until the new source is accepted."));
@@ -473,6 +584,67 @@ mod tests {
         assert!((q.x - 23.).abs() < 1e-8 && (q.y - 1.).abs() < 1e-8);
         draft.marks[0].target_x = "NaN".to_owned();
         assert!(draft.registration(preview.map).is_err());
+    }
+    #[test]
+    fn native_reference_capsule_save_and_exact_replay_refuse_changed_source_and_existing_target() {
+        use std::fs;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("menrva-reference-capsule-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let original = dir.join("private-oil-swatch.png");
+        let image = |red| {
+            let picture = image::RgbImage::from_pixel(11, 7, image::Rgb([red, 42, 99]));
+            let mut bytes = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(picture.as_raw(), 11, 7, image::ColorType::Rgb8.into())
+                .unwrap();
+            bytes
+        };
+        let source = image(16);
+        fs::write(&original, &source).unwrap();
+        let ctx = egui::Context::default();
+        let mut panel = ReferencePanel::default();
+        panel.accept(&ctx, Preview::open(&original).unwrap());
+        let map = panel.displayed.as_ref().unwrap().map;
+        for at in [p(0., 0.), p(1., 0.), p(0., 1.)] {
+            assert!(panel.draft.add(at, map));
+        }
+        assert!(panel.prepare_capsule().is_err(), "incomplete registration");
+        panel.draft.kind = sr::TransformKind::Affine;
+        for mark in &mut panel.draft.marks {
+            let at = mark.source(map).unwrap();
+            mark.target_x = (2. * at.x + 3.).to_string();
+            mark.target_y = (2. * at.y - 4.).to_string();
+        }
+        let dest = dir.join("study.json");
+        let partial = dir.join("study.json.part");
+        fs::write(&partial, b"foreign part").unwrap();
+        assert!(matches!(save_capsule(dest.clone(), panel.prepare_capsule().unwrap()).unwrap(), ReferenceJob::Saved));
+        let saved = fs::read(&dest).unwrap();
+        let text = std::str::from_utf8(&saved).unwrap();
+        assert!(!text.contains("private-oil-swatch"));
+        assert!(!text.contains(dir.to_string_lossy().as_ref()));
+        assert_eq!(fs::read(&partial).unwrap(), b"foreign part");
+        assert_eq!(fs::read(&original).unwrap(), source);
+        let replay = Preview::reopen(&dest, &original).unwrap();
+        panel.accept(&ctx, replay);
+        let fit = panel.draft.registration(panel.displayed.as_ref().unwrap().map).unwrap();
+        assert!(fit.rms() < 1e-8 && fit.point_count() == 3);
+        assert!(save_capsule(dest.clone(), panel.prepare_capsule().unwrap()).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), saved);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no owned staging remains");
+        fs::write(&original, image(17)).unwrap();
+        let stale = dir.join("stale.json");
+        assert!(save_capsule(stale.clone(), panel.prepare_capsule().unwrap()).is_err());
+        assert!(!stale.exists());
+        assert!(Preview::reopen(&dest, &original).is_err());
+        assert_eq!(panel.draft.marks.len(), 3, "refusal does not install a replacement");
+        assert_eq!(fs::read(&dest).unwrap(), saved);
+        fs::write(&original, &source).unwrap();
+        assert!(matches!(save_capsule(stale.clone(), panel.prepare_capsule().unwrap()).unwrap(), ReferenceJob::Saved));
+        assert_eq!(fs::read(&stale).unwrap(), saved, "portable result after exact relink");
+        assert_eq!(fs::read(&partial).unwrap(), b"foreign part");
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn native_preview_click_maps_real_original_and_replacement_clears() {

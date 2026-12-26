@@ -1505,6 +1505,24 @@ impl StagedExport {
     }
 }
 
+/// Explicit reference-study output, not ordinary artwork or a project backup.
+/// The first capsule format is intentionally create-only: even a file chosen
+/// in the save dialog is not overwritten. Reuse native staging and exclusive
+/// publication, preserving every unrelated destination and .part file.
+pub(crate) fn write_reference_study_capsule(picked:PathBuf,bytes:&[u8])->std::io::Result<()> {
+    use std::io::Write;
+    if bytes.len() as u64>menrva_core::scientific_reference::capsule::MAX_STUDY_CAPSULE_BYTES{
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"reference study capsule exceeds its limit"));
+    }
+    let path=with_extension(picked,"json");
+    let staged=StagedExport::single(ExportTarget{path,replace:None})?;
+    let mut out=std::fs::OpenOptions::new().write(true).create_new(true).open(staged.single_path()?)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    drop(out);
+    staged.publish()
+}
+
 /// Publish a newly chosen name with a platform-exclusive rename whenever the
 /// filesystem supports it. Both operations request no-clobber publication
 /// of a complete staged file, never a user-space check-then-rename or copy.
