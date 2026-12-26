@@ -81,6 +81,12 @@ impl WetSettings {
         };
         mapped.valid().then_some(mapped)
     }
+    /// Only for the later, qualified native age-preserving flow route.
+    /// Catalog leveling is now consumed; the artist's existing drag is
+    /// retained independently. No catalogue hint owns a cure parameter.
+    pub fn with_oil_study_aged_flow(self,id:u16)->Option<Self>{
+        self.with_oil_study(id,false)
+    }
     fn valid(self)->bool {
         self.stroke_load<=t::BRUSH_CAP/2&&
         [self.binder_share,self.mobility,self.viscosity,self.drag,self.leveling,self.pickup,self.deposit].iter().all(|&n|n<=t::ONE)
@@ -99,6 +105,24 @@ impl WetSettings {
 #[cfg(test)]
 mod catalogue_material_tests{
     use super::*;
+    #[test]
+    fn oil_catalogue_age_flow_variant_exactly_preserves_independent_drag_and_curative_identity(){
+        let base=WetSettings{material:WetPigment::DeepBlue,bristle:WetBristle::Fan,
+            continuous_contact:true,binder_share:333,mobility:711,drag:299,..WetSettings::default()};
+        for id in 1..=100{
+            let safe=base.with_oil_study(id,true).unwrap();
+            let live=base.with_oil_study_aged_flow(id).unwrap();
+            let stock=base.with_oil_study(id,false).unwrap();
+            assert_eq!(live,stock);
+            assert_eq!(live.drag,base.drag);
+            assert_eq!((safe.drag,safe.leveling),(0,0));
+            assert_eq!((live.material,live.bristle,live.continuous_contact,live.binder_share,live.mobility),
+                (base.material,base.bristle,base.continuous_contact,base.binder_share,base.mobility));
+        }
+        assert_eq!(base.with_oil_study_aged_flow(11).unwrap().leveling,983);
+        assert_eq!(base.with_oil_study_aged_flow(71).unwrap().leveling,82);
+        assert!(base.with_oil_study_aged_flow(0).is_none());
+    }
     #[test]
     fn oil_catalogue_all_100_unique_explicit_wet_drafts_and_age_subset(){
         let base=WetSettings{material:WetPigment::DeepBlue,bristle:WetBristle::Fan,

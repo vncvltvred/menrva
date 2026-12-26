@@ -1631,6 +1631,7 @@ impl State {
     fn opened_history_read(&mut self) {
         if let Some(reading) = self.history_reading.take() {
             self.opened_history = reading.take();
+            if self.opened_history.is_none()&&self.pending_stores.iter().any(|(_,bytes)|crate::layer_store::is_material_header(bytes)){self.material_recovery.reject_history();}
         }
     }
 
@@ -1652,17 +1653,28 @@ impl State {
     }
 
     pub(crate) fn restore_opened_history(&mut self, hashes: &HashMap<LayerId, u64>) -> bool {
+        let named_history=self.history_reading.is_some();
+        let pending_material=self.pending_stores.iter().any(|(_,bytes)|crate::layer_store::is_material_header(bytes));
         let opened = match self.history_reading.take() {
             Some(reading) => reading.take(),
             None => self.opened_history.take(),
         };
-        let Some(history) = opened else { return false };
+        let Some(history) = opened else {
+            // A real saved history was named but failed to open alongside an
+            // actual pending material file; do not confuse this with an
+            // ordinary new document or a save that names no history.
+            if named_history&&pending_material{self.material_recovery.reject_history();}
+            return false
+        };
+        let material_history=history.contains_oil()||pending_material;
         if history.contains_oil() && !history.oil_profiles_valid(&self.doc) {
             log::warn!("oil history incompatible with document encoding; retain ordinary saved pixels");
+            self.material_recovery.reject_history();
             return false;
         }
         if history.hashes.iter().any(|(id, hash)| hashes.get(id) != Some(hash)) {
             log::warn!("undo history does not match the saved layers");
+            if material_history{self.material_recovery.reject_history();}
             return false;
         }
         let size = (self.doc.width(), self.doc.height());
@@ -1679,13 +1691,18 @@ impl State {
                 v.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND)));
         if has_bound&&history.layers.iter().any(|(id,_,_)|self.doc.pixel_layer_ids().any(|p|p==*id)){
             log::warn!("Bound history contains a parked current visible layer; retain independent saved state");
+            self.material_recovery.reject_history();
             return false;
         }
         let (undo, redo) = (history.undo.len(), history.redo.len());
-        if !planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size){return false;}
+        if !planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size){
+            self.material_recovery.reject_history();
+            return false;
+        }
         if !typed_material_timeline(&history,size)||crop.as_ref().is_some_and(|c|
             !typed_material_timeline(&c.canvas,(c.document.width(),c.document.height()))){
             log::warn!("Bound material history failed exact typed owner/raw timeline; retain current independent .store");
+            self.material_recovery.reject_history();
             return false;
         }
         let crop = crop.filter(|c| match c.redo_after {
@@ -1700,6 +1717,7 @@ impl State {
         let restored = RestoredSteps { canvas: id, undo: numbers(&history.undo), redo: numbers(&history.redo) };
         if let Err(e) = canvas.restore_history(gpu, history) {
             log::warn!("opening undo history: {e}");
+            if material_history{self.material_recovery.reject_history();}
             return false;
         }
         canvas.hold_steps(waiting.iter().map(|w| (w.made, w.undo)));

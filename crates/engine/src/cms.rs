@@ -517,6 +517,90 @@ impl IccProfile {
         Some(IccProfile { name, space, pcs, to_pcs, from_pcs, audit, bytes: Arc::new(bytes.to_vec()) })
     }
 
+
+    /// Narrow, strict admission for an embedded RGB matrix/TRC editing
+    /// profile. Unlike the old imported-profile API, malformed/unsupported
+    /// tags cannot silently select another path. Not full ICC conformance.
+    pub fn parse_embedded_matrix_rgb(bytes:&[u8])->Option<Self>{
+        if bytes.len()<132||bytes.len()>1024*1024{return None}
+        let b=Bytes(bytes);
+        if b.u32(0)? as usize!=bytes.len()||!matches!(b.u8(8)?,2|4)
+            ||!matches!(&b.sig(12)?,b"mntr"|b"scnr"|b"spac")
+            ||&b.sig(16)?!=b"RGB "||&b.sig(20)?!=b"XYZ "||&b.sig(36)?!=b"acsp"
+            ||b.u32(64)?>3{return None}
+        let white=[b.s15(68)?,b.s15(72)?,b.s15(76)?];
+        if white.into_iter().zip(D50).any(|(a,z)|(a-z).abs()>0.001){return None}
+        let count=b.u32(128)? as usize;
+        if count==0||count>200{return None}
+        let end=132usize.checked_add(count.checked_mul(12)?)?;
+        if end>bytes.len(){return None}
+        let mut directory=std::collections::HashMap::new();
+        let mut ranges:Vec<std::ops::Range<usize>>=Vec::new();
+        for i in 0..count{
+            let at=132+12*i;let sig=b.sig(at)?;
+            if matches!(&sig,b"A2B0"|b"A2B1"|b"A2B2"|b"B2A0"|b"B2A1"|b"B2A2"
+                |b"D2B0"|b"D2B1"|b"D2B2"|b"D2B3"|b"B2D0"|b"B2D1"|b"B2D2"|b"B2D3"){return None}
+            let offset=b.u32(at+4)? as usize;let size=b.u32(at+8)? as usize;
+            let stop=offset.checked_add(size)?;
+            if offset<end||offset%4!=0||size<8||stop>bytes.len()||directory.contains_key(&sig){return None}
+            let range=offset..stop;
+            // The ICC format permits exact shared tag data (e.g. three
+            // identical TRCs); partial overlaps are refused.
+            if ranges.iter().any(|r|r!=&range&&r.start<range.end&&range.start<r.end){return None}
+            ranges.push(range.clone());directory.insert(sig,&bytes[range]);
+        }
+        for sig in [b"rXYZ",b"gXYZ",b"bXYZ",b"wtpt"]{
+            let v=*directory.get(sig)?;
+            if v.len()!=20||&v[..8]!=b"XYZ \0\0\0\0"{return None}
+        }
+        for sig in [b"rTRC",b"gTRC",b"bTRC"]{
+            let v=*directory.get(sig)?;
+            let c=Bytes(v);
+            if v.get(4..8)?!=[0;4]{return None}
+            let used=match &c.sig(0)?{
+                b"curv"=>{
+                    let n=c.u32(8)? as usize;if n>65536{return None}
+                    12+n.checked_mul(2)?
+                }
+                b"para"=>{
+                    if c.u16(10)?!=0{return None}
+                    12+4*match c.u16(8)?{0=>1,1=>3,2=>4,3=>5,4=>7,_=>return None}
+                }
+                _=>return None
+            };
+            if used>v.len()||v.len()>used.next_multiple_of(4)||v[used..].iter().any(|&x|x!=0){return None}
+            let curve=read_curve(&c,0)?;
+            match &curve{
+                Curve::Identity=>{},
+                Curve::Gamma(g) if *g>0.0=>{},
+                Curve::Table(t) if t.windows(2).all(|a|a[0]<=a[1])=>{},
+                Curve::Parametric(kind,p)=>{
+                    let [g,a,b,c,d,e,f]=*p;
+                    if g<=0.0||(*kind!=0&&a<=0.0){return None}
+                    if *kind>=3{
+                        if c<0.0||!(0.0..=1.0).contains(&d)||a*d+b<0.0{return None}
+                        let left=c*d+if *kind==4{f}else{0.0};
+                        let right=(a*d+b).powf(g)+if *kind==4{e}else{0.0};
+                        if !right.is_finite()||right+0.0001<left||(right-left).abs()>0.002{return None}
+                    }
+                }
+                _=>return None
+            }
+            let lo=curve.eval(0.0);let hi=curve.eval(1.0);
+            if !lo.is_finite()||!hi.is_finite()||lo.abs()>0.005||(hi-1.0).abs()>0.005{return None}
+        }
+        // The legacy parser can fall back or truncate. At this point all
+        // required color-bearing tag ranges are exact; enforce actual route.
+        let desc=*directory.get(b"desc")?;
+        let local_name=text(&Bytes(desc),0,desc.len())?;
+        let p=Self::parse(bytes)?;let cap=p.capability();
+        let white=p.to_xyz(&[1.0,1.0,1.0]);
+        if p.name!=local_name||white.into_iter().zip(D50).any(|(a,z)|!a.is_finite()||(a-z).abs()>0.02){return None}
+        if p.name.trim().is_empty()||p.name.chars().count()>256||p.name.chars().any(char::is_control)
+            ||cap.device!=Space::Rgb||cap.to_pcs!=IccPath::MatrixTrc
+            ||cap.from_pcs!=IccPath::MatrixInverse||!p.can_receive(){return None}
+        Some(p)
+    }
     /// Exact parser capability receipt. No raw LUT re-reading or color
     /// conversion on demand; legacy CMS behavior remains unchanged.
     pub fn capability(&self)->IccCapability{

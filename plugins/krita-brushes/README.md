@@ -37,6 +37,18 @@ How Krita's format is laid out, and what its tool does, was read from Krita's so
 keeps the pictures and carries out the arranging; `src/references.rs` is the panel, `src/krf.rs` the
 format.
 
+## Standalone animated GIMP tips
+
+This plugin also offers a separate **GIMP image pipe (Krita-style)** engine.
+The bounded first importer accepts complete uniform one-dimensional .gih files
+with 2–255 v2 GBR cells, exact shared spacing, and incremental, random or
+pressure-driven tip selection. It retains the original source bytes, applies
+the existing Krita pixel-brush studio, and adds an animated brush alongside
+the ordinary ProCraft static cell imports. With the plugin off, that added row
+uses its original first cell as a static fallback. The optional rgba cells
+stamp their own source colors. It is not GIMP's full paint engine and does not
+infer brush dynamics, mixed dimensions, missing cells, or other formats.
+
 ## What it draws
 
 - Tips: auto tips (circle or rectangle; default, soft-by-curve or Gaussian edge; ratio, fades,

@@ -145,7 +145,25 @@ impl CanvasSession {
 
 /// Other apps' brush files, by the endings of their names: Photoshop's, GIMP's brushes, pipes and
 /// generated brushes, Krita's presets and bundles, Clip Studio's sub tools.
-pub const OTHER_BRUSH_EXTENSIONS: [&str; 8] = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg"];
+pub const OTHER_BRUSH_EXTENSIONS: [&str; 9] = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "myb"];
+
+fn mypaint_file(name:&str)->bool{
+    name.rsplit_once('.').is_some_and(|(_,e)|e.eq_ignore_ascii_case("myb"))
+}
+const MYPAINT_FILE_MAX:usize=8*1024*1024;
+fn mypaint_content(bytes:&[u8])->bool{
+    bytes.len()<=MYPAINT_FILE_MAX&&bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).trim_ascii_start().starts_with(b"{")
+}
+const MYPAINT_PLUGIN_NOTE:&str=crate::message!("MyPaint brushes require Krita tools in Actions › Plugins; no built-in MyPaint brush was made.");
+
+/// A named MyPaint JSON resource is deliberately plugin-only. Do not
+/// reinterpret an arbitrary JSON file, a binary file renamed as .myb, or
+/// missing engine data as a ProCraft brush. The actual engine parses JSON.
+fn pending_mypaint(bytes:&[u8],name:String,file_name:String,file:BrushFileBytes)->Option<ReadBrushes>{
+    if !mypaint_content(bytes){return None;}
+    Some(ReadBrushes::Set{name,brushes:Vec::new(),file:Some((file_name,file)),
+        note:Some(crate::tr(MYPAINT_PLUGIN_NOTE).to_owned()),missed:None})
+}
 
 /// Whether `bytes` are a zip holding brushes (a brush's archive, or a set's list), whatever the
 /// file is called: a brush or set file sent on as a plain zip.
@@ -213,7 +231,8 @@ fn read_pack(
     let mut loose: Vec<(usize, &str, Vec<Brush>)> = Vec::new();
     for (i, &file) in files.iter().enumerate() {
         reading.part(i, files.len());
-        let fits = zip.size(file).is_some_and(|size| size <= most_packed());
+        let fits=zip.size(file).is_some_and(|size|size<=most_packed()
+            &&(!mypaint_file(file)||size<=MYPAINT_FILE_MAX));
         let bytes = if fits { zip.read(file) } else { None };
         let read = bytes.and_then(|bytes| read_packed(bytes, file, path, reading));
         if reading.cancelled() {
@@ -265,6 +284,14 @@ fn read_packed(
     let name = file_in(file);
     let (stem, ending) = name.rsplit_once('.').unwrap_or((name, ""));
     let stem = stem.trim();
+    if mypaint_file(name){
+        if !mypaint_content(&bytes){return None;}
+        let from=match path{
+            Some(path)=>BrushFileBytes::Packed{zip:path.to_owned(),file:file.to_owned()},
+            None=>BrushFileBytes::Memory(bytes.clone().into()),
+        };
+        return pending_mypaint(&bytes,stem.to_owned(),name.to_owned(),from);
+    }
     if !OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ending)) {
         let zip = procraft_engine::zip::ZipReader::new(&bytes)?;
         return read_archive(&zip, ending, stem, reading).or_else(|| {
@@ -383,6 +410,11 @@ fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<Re
     let other = name
         .rsplit_once('.')
         .is_some_and(|(_, ext)| OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext)));
+    if mypaint_file(&name){
+        if !mypaint_content(bytes){return Err(None);}
+        let file=BrushFileBytes::Memory(bytes.into());
+        return pending_mypaint(bytes,stem,name,file).ok_or(None);
+    }
     // a library, by its name or by what the zip holds
     let library = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(brushlibrary::EXTENSION))
         || procraft_engine::zip::ZipReader::new(bytes).is_some_and(|zip| brushlibrary::is_library(zip.names()));
@@ -585,7 +617,8 @@ impl BrushEngines {
                     }));
                 } else {
                     // no engine on reads it: what the app's own reading left out, said once
-                    let title = note.as_ref().map(|_| crate::tr(IBIS_NOTE_TITLE).to_owned());
+                    let title = note.as_ref().filter(|_|!mypaint_file(&file_name))
+                        .map(|_|crate::tr(IBIS_NOTE_TITLE).to_owned());
                     if let Some(said) = and_missed(note, missed) {
                         reading.told(Some((title, said)));
                     }
@@ -593,7 +626,8 @@ impl BrushEngines {
                 ReadBrushes::Set { name, brushes, file: None, note: None, missed: None }
             }
             (ReadBrushes::Set { name, brushes, file, note, missed }, _) if note.is_some() || missed.is_some() => {
-                let title = note.as_ref().map(|_| crate::tr(IBIS_NOTE_TITLE).to_owned());
+                let title=note.as_ref().filter(|_|!file.as_ref().is_some_and(|(name,_)|mypaint_file(name)))
+                    .map(|_|crate::tr(IBIS_NOTE_TITLE).to_owned());
                 if let Some(said) = and_missed(note, missed) {
                     reading.told(Some((title, said)));
                 }
@@ -947,6 +981,7 @@ pub fn read_brushes_from(
     }
     // another app's, or one of ours from before (its text): read whole; what a plugin's brush
     // engine makes of it is read from the file again as it is handed over, so it isn't held twice
+    if mypaint_file(&name)&&std::fs::metadata(path).ok()?.len()>MYPAINT_FILE_MAX as u64{return None;}
     let bytes = std::fs::read(path).ok()?;
     let read = match read_any_brushes_saying(&bytes, file_name) {
         Ok(read) => read,

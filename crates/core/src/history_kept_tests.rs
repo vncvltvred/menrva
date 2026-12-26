@@ -1157,6 +1157,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     prepare_canvas(&s,[0.8,0.2,0.1]);
     let layer=procraft_engine::document::LayerId(current(&s));
     let before=actual(&s);let old_brush=s.current_brush();let old_color=s.color();
+    assert!(!s.has_private_oil_material_for_export());
     let opening_steps=steps(&s);
     assert!(s.set_bound_wet_material_settings(settings,Some(a.clone()),None));
     assert_eq!(actual(&s),before,"preparing a mode cannot install a store or paint");
@@ -1170,6 +1171,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     let r_a=paint(&s,first_path.0,first_path.1,100.,true);
     let first=actual(&s);
     exact_bound(&first,&a,1);
+    assert!(s.has_private_oil_material_for_export(),"actual native bound owner requires compatible-export disclosure");
     assert!(r_a.full_spectral);assert_eq!(r_a.palette,Some(a.id()));
     conserved(extent,None,&first,r_a);
     assert!((82..96).all(|y|(82..96).all(|x|first.visible[(y*96+x)*4+3]==0)),"prediction must not deposit");
@@ -1225,6 +1227,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     assert!(s.save_if_idle(text(&dir)).unwrap());
     let bytes=std::fs::read(crate::layer_store::store_path(&dir,layer)).unwrap();
     let saved=crate::layer_store::decode(&bytes,(96,96)).expect("valid actual bound PCSTORE/3");
+    assert!(crate::saved_artwork_has_oil_store(&dir.to_string_lossy()),"actual native bound save requires Gallery export disclosure");
     assert_eq!(saved.kind,procraft_gpu::STORE_OIL_BOUND);
     assert_eq!(saved.bound_owner,Some(layer));
     assert_eq!(Some(saved.planes),second.raw.clone());
@@ -1436,6 +1439,10 @@ fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     stroke(&s,(25.,40.),(59.,40.),100.);
     let a=actual(&s);assert_ne!(a.0,initial.0);
     let raw_a=a.1.as_ref().expect("actual new material stroke");
+    let status=s.material_custody_status();
+    assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::VirtualWet);
+    assert!(status.revision.is_none()&&!status.current_material_refused);
+    assert!(s.take_material_recovery_notice().is_none());
     let stock_a=planes::validate_full(extent,raw_a).unwrap();
     let receipt=s.wet_material_receipt().unwrap();
     assert!(receipt.deposited>0&&stock_a.mobile[0]>0);
@@ -1882,6 +1889,10 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     };
     commit(&s,5,&a);let first=actual(&s);
     commit(&s,8,&b);let second=actual(&s);
+    let status=s.material_custody_status();
+    assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::BoundSpectral);
+    assert_eq!(status.revision,Some(2));
+    assert!(s.take_material_recovery_notice().is_none());
     assert_ne!(first,second);
     assert!(s.undo().is_some());assert_eq!(actual(&s),first);
     assert!(s.redo().is_some());assert_eq!(actual(&s),second);
@@ -1908,7 +1919,15 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     let (index_path,original,piece)=crate::project::history_file::corrupt_material_history_current_pixels_for_test(&dir,id,&bad);
     let recovered=opened(&dir,&gpu);
     assert_eq!(actual(&recovered),second,"coherent foreign visible history cannot replace current PNG or independent store");
-    assert!(recovered.undo().is_none());drop(recovered);
+    assert!(recovered.undo().is_none());
+    let status=recovered.material_custody_status();
+    assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::BoundSpectral);
+    assert_eq!(status.revision,Some(2));
+    assert!(status.history_refused&&!status.current_material_refused);
+    assert_eq!(recovered.take_material_recovery_notice(),Some(crate::material_status::MaterialRecoveryNotice{unavailable_layers:0,history_refused:true}));
+    assert!(recovered.take_material_recovery_notice().is_none());
+    assert_eq!(recovered.material_custody_status(),status);
+    drop(recovered);
     std::fs::write(index_path,original).unwrap();std::fs::remove_file(piece).unwrap();
     let indices=history_files(&dir,"index");assert_eq!(indices.len(),1);
     let index=indices.iter().next().unwrap();
@@ -1922,8 +1941,34 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     let recovered=opened(&dir,&gpu);
     assert_eq!(actual(&recovered),second,"valid independent current PCSTORE survives corrupt history");
     assert!(recovered.undo().is_none(),"corrupt metadata history cannot partially attach");
+    let status=recovered.material_custody_status();
+    assert!(status.history_refused);
+    assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::BoundSpectral);
+    assert!(recovered.take_material_recovery_notice().unwrap().history_refused);
+    drop(recovered);
+    // Now also refuse the genuine current material file, while preserving
+    // the independently owned visible artwork. Mobile notice is separate
+    // from the existing desktop warning, and the status persists after read.
+    let mut bad_store=raw.clone();bad_store[56]^=1;
+    std::fs::write(&path,bad_store).unwrap();
+    let visible_only=opened(&dir,&gpu);
+    {
+        let mut guard=visible_only.shared.lock();let st=&mut *guard;
+        let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        assert_eq!(c.read_layer(g,id).unwrap(),second.0);
+        assert!(c.store(id).is_none());
+    }
+    let status=visible_only.material_custody_status();
+    assert_eq!(status.kind,crate::material_status::MaterialOwnerKind::Ordinary);
+    assert!(status.current_material_refused&&status.history_refused);
+    assert_eq!(status.unavailable_layers,1);
+    assert_eq!(visible_only.take_material_recovery_notice(),Some(crate::material_status::MaterialRecoveryNotice{unavailable_layers:1,history_refused:true}));
+    assert!(visible_only.take_material_recovery_notice().is_none());
+    assert_eq!(visible_only.material_custody_status(),status);
+    assert!(visible_only.take_wet_material_notice().is_some(),"mobile typed notice never consumes legacy desktop warning");
     assert_eq!(gpu.errors(),0);
-    drop(recovered);std::fs::remove_dir_all(dir).unwrap();
+    drop(visible_only);std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2005,6 +2050,11 @@ fn actual_bound_age_metadata_only_native_history_exact_revision_and_store(){
     crate::project::history_file::corrupt_bound_history_undo_revision_for_test(&dir,2,1);
     let recovered=crate::history_size_tests::opened(&dir,&gpu);
     assert_eq!(actual(&recovered),third,"independent current exact age state survives invalid older owner revision");
+    let custody=recovered.material_custody_status();
+    assert_eq!(custody.kind,crate::material_status::MaterialOwnerKind::BoundAged);
+    assert_eq!(custody.revision,Some(3));assert!(custody.history_refused);
+    assert_eq!(custody.unavailable_layers,0);
+    assert!(recovered.take_material_recovery_notice().unwrap().history_refused);
     assert!(recovered.undo().is_none(),"typed historical receipt rejects whole invalid timeline");
     assert_eq!(gpu.errors(),0);
     drop(recovered);std::fs::remove_dir_all(dir).unwrap();

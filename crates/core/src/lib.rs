@@ -134,6 +134,21 @@ mod layer;
 mod layer_bundle;
 mod layer_ops;
 mod layer_store;
+pub mod live_oil;
+pub mod material_status;
+pub mod oil_curing;
+pub mod oil_curing_cohorts;
+mod oil_native_path;
+pub mod oil_render;
+pub mod oil_studio;
+pub mod oil_transport;
+pub mod oil_transport_planes;
+pub mod optical_study;
+pub mod paper_tooth;
+pub mod pigment_mixture;
+pub mod spectral_palette;
+pub mod wet_material;
+pub use layer_store::saved_artwork_has_oil_store;
 mod layers;
 mod layout;
 #[cfg(test)]
@@ -143,7 +158,6 @@ mod limited_gpu_tests;
 mod liquify;
 mod liquify_steps;
 mod list_slider;
-pub mod live_oil;
 mod log_notes;
 mod lost;
 #[cfg(test)]
@@ -159,13 +173,6 @@ mod modes_open_tests;
 pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
-pub mod oil_curing;
-pub mod oil_curing_cohorts;
-mod oil_native_path;
-pub mod oil_render;
-pub mod oil_studio;
-pub mod oil_transport;
-pub mod oil_transport_planes;
 #[cfg(test)]
 mod open_cost_tests;
 mod open_marks;
@@ -173,25 +180,20 @@ mod open_marks;
 mod open_memory_tests;
 #[cfg(test)]
 mod open_twice_tests;
-pub mod optical_study;
 mod pacing;
 mod palettes;
-pub mod paper_tooth;
 #[cfg(test)]
 mod pen_pressure_tests;
 mod perceptual_palette;
 mod pick;
 mod pickers;
-pub mod pigment_mixture;
 #[cfg(test)]
 mod psd_fit_tests;
 pub mod scientific_analysis;
 mod scroll;
-pub mod spectral_palette;
 #[cfg(test)]
 mod vector_cut_speed_tests;
 pub mod viewing_conditions;
-pub mod wet_material;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 mod app_api;
@@ -286,6 +288,7 @@ mod stroke_sound;
 mod studio;
 mod studio_desk;
 mod surround;
+pub mod tagged_png;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -354,6 +357,11 @@ pub use animation::{
     export_fps_at, export_fps_fraction, export_fps_label, frame_rate,
 };
 pub use app_log::{build_commit, process_line, write_log_to_share};
+/// Exact compile-time release identity also used by the plugin API.
+/// This requires no project, preferences, GPU, or user files.
+pub fn application_version() -> &'static str {
+    crate::plugin_v2::APP_VERSION
+}
 pub use auto_bars::{BarsStep, auto_bars_step, bars_cover_canvas};
 pub use bars::{BarHang, BarLayout, BarPlace, BarSides, EdgeCollapse, HangSide, LayoutBar, WindowEdge, bar_layout_key};
 pub use behind::Behind;
@@ -1063,6 +1071,7 @@ pub(crate) struct State {
     wet_settings: Option<wet_material::WetSettings>,
     wet_pending: Option<wet_material::Pending>,
     wet_notice: Option<(String, bool)>,
+    material_recovery: material_status::Recovery,
     wet_receipt: Option<wet_material::WetReceipt>,
     wet_preparation: Option<wet_material::Preparation>,
     wet_info_cache: Option<wet_material::InfoCache>,
@@ -2117,6 +2126,7 @@ impl State {
                 _ => {
                     log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since");
                     if layer_store::is_material_header(&bytes) {
+                        self.material_recovery.layer_refused(id);
                         self.wet_notice=Some(("A retained Wet Material store did not match its exact source; visible artwork was preserved, material editing is unavailable.".into(),true));
                     }
                 }
@@ -3967,6 +3977,7 @@ impl CanvasSession {
             wet_settings: None,
             wet_pending: None,
             wet_notice: None,
+            material_recovery: Default::default(),
             wet_receipt: None,
             wet_renderer: None,
             wet_preparation: None,

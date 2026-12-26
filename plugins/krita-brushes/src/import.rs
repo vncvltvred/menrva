@@ -25,6 +25,18 @@ fn preset_text(kpp: &[u8]) -> Option<String> {
 /// app takes; empty for none.
 pub fn import(name: &str, bytes: &[u8]) -> Vec<u8> {
     let mut made = Record::new();
+    // Explicit standalone admission must not route a renamed file into
+    // bundle/PNG parsing or MyPaint's historical default-on-wrong-version
+    // behavior. This source-only guard leaves existing bundle/KPP semantics
+    // untouched.
+    if name.rsplit_once('.').is_some_and(|(_,e)|e.eq_ignore_ascii_case("myb")){
+        if standalone_myb(bytes){
+            let file=name.rsplit(['/', '\\']).next().unwrap_or(name);
+            let stem=file.rsplit_once('.').map_or(file,|(s,_)|s);
+            add_mypaint(&mut made,if stem.is_empty(){"MyPaint"}else{stem},bytes,None);
+        }
+        return made.bytes();
+    }
     if let Some(zip) = Zip::read(bytes) {
         let names: Vec<String> = zip.names().map(str::to_owned).collect();
         // the bundle's pictures, by their file names, each unpacked once
@@ -57,6 +69,191 @@ pub fn import(name: &str, bytes: &[u8]) -> Vec<u8> {
         add_mypaint(&mut made, if stem.is_empty() { "MyPaint" } else { stem }, bytes, None);
     }
     made.bytes()
+}
+
+
+// A direct image pipe is not a Krita brush preset or a whole GIMP paint
+// engine. Use the existing proven Krita-style pixel path and exact original
+// GIH file. Bounded first implementation: complete v2 GBR cells, one
+// explicit dimension, no sampling down, no invented missing cells.
+const PIPE_BYTES:usize=8*1024*1024;
+const PIPE_PIXELS:usize=1024*1024;
+const PIPE_FILE:&str="source.gih";
+struct DirectPipe{
+    first_name:String,
+    pipe_name:String,
+    count:u32,
+    spacing:u32,
+    depth:u32,
+    selection:crate::gimp::Selection,
+}
+fn direct_pipe(bytes:&[u8])->Option<DirectPipe>{
+    use crate::gimp::Selection;
+    if bytes.is_empty()||bytes.len()>PIPE_BYTES{return None;}
+    let first=bytes.iter().position(|&b|b==b'\n')?;
+    let name=bytes.get(..first)?;let rest=bytes.get(first+1..)?;
+    let second=rest.iter().position(|&b|b==b'\n')?;
+    let head=rest.get(..second)?;let cells=rest.get(second+1..)?;
+    if name.len()>512||head.len()>4096{return None;}
+    let pipe_name=std::str::from_utf8(name).ok()?.trim().to_owned();
+    if pipe_name.is_empty()||pipe_name.chars().count()>128{return None;}
+    let mut words=std::str::from_utf8(head).ok()?.split_whitespace();
+    let count=words.next()?.parse::<u32>().ok()?;
+    if !(2..=255).contains(&count){return None;}
+    let mut dim=None;
+    let mut rank=None;
+    let mut actual_count=None;
+    let mut step=None;
+    let mut selection=None;
+    let mut legacy=None;
+    for word in words {
+        let (key,value)=word.split_once(':')?;
+        let number=||value.parse::<u32>().ok();
+        match key {
+            "dim" if dim.is_none()=>dim=Some(number()?),
+            "rank0" if rank.is_none()=>rank=Some(number()?),
+            "ncells" if actual_count.is_none()=>actual_count=Some(number()?),
+            "step" if step.is_none()=>step=Some(number()?),
+            "sel0" if selection.is_none()=>selection=Some(match value{
+                "incremental"=>Selection::Incremental,
+                "random"=>Selection::Random,
+                "pressure"=>Selection::Pressure,
+                _=>return None,
+            }),
+            // Official sample uses this historical alias for incremental;
+            // current drawing code defaults to incremental in its absence.
+            // Do not silently map a different unsupported alias to that.
+            "selection" if legacy.is_none()&&value=="incremental"=>legacy=Some(Selection::Incremental),
+            // Optional GIMP export layout metadata, not paint dynamics.
+            "rows"|"cols"|"cellwidth"|"cellheight"=>{let _=number()?;},
+            "placement"=>{},
+            _=>return None,
+        }
+    }
+    if dim!=Some(1)||rank!=Some(count)||actual_count.is_some_and(|n|n!=count){return None;}
+    if legacy.is_some()&&selection.is_some()&&legacy!=selection{return None;}
+    let selection=selection.or(legacy)?;
+    let mut cells=cells;
+    let mut shape=None;
+    let mut first_name=None;
+    let mut pixels=0usize;
+    for _ in 0..count{
+        let word=|n:usize|Some(u32::from_be_bytes(*cells.get(n..)?.first_chunk::<4>()?));
+        let header=word(0)?as usize;
+        let (version,w,h,depth)=(word(4)?,word(8)?,word(12)?,word(16)?);
+        let spacing=word(24)?;
+        if version!=2||cells.get(20..24)?!=b"GIMP"||!(28..=4096).contains(&header)
+            ||!(1..=1024).contains(&w)||!(1..=1024).contains(&h)||!matches!(depth,1|4)
+            ||!(1..=1000).contains(&spacing)||step.is_some_and(|s|s!=spacing){
+            return None;
+        }
+        let one=(w as usize).checked_mul(h as usize)?;
+        pixels=pixels.checked_add(one)?;
+        if pixels>PIPE_PIXELS{return None;}
+        let size=one.checked_mul(depth as usize)?;
+        let used=header.checked_add(size)?;
+        let title=cells.get(28..header)?;
+        let title=String::from_utf8_lossy(title.split(|&b|b==0).next().unwrap_or_default()).trim().to_owned();
+        if first_name.is_none(){
+            let name=if title.is_empty(){format!("{pipe_name} 1")}else{title};
+            if name.chars().count()>240{return None;}
+            first_name=Some(name);
+        }
+        let now=(w,h,depth,spacing);
+        if shape.is_some_and(|s|s!=now){return None;}
+        shape=Some(now);
+        cells=cells.get(used..)?;
+    }
+    if !cells.is_empty(){return None;}
+    let(_,_,depth,spacing)=shape?;
+    Some(DirectPipe{first_name:first_name?,pipe_name,count,spacing,depth,selection})
+}
+
+/// Return only a real admitted exact image-pipe source, never an arbitrary
+/// unnamed plugin brush on failure. The ProCraft host keeps the original
+/// static cells and copies the matching first cell as the animated fallback.
+pub fn import_gimp_pipe(bytes:&[u8])->Vec<u8>{
+    let mut out=Record::new();
+    let Some(meta)=direct_pipe(bytes)else{
+        // i18n: literal fallback; the host's ordinary static reader remains.
+        out.field(2,b"Animated pipe not admitted: requires a complete one-dimensional incremental, random or pressure GIH with 2-255 uniform v2 cells and bounded images. Individual tips may still import.");
+        return out.bytes();
+    };
+    let escape=|s:&str|s.replace('&',"&amp;").replace('"',"&quot;").replace('<',"&lt;").replace('>',"&gt;");
+    let name=escape(&meta.pipe_name);
+    let spacing=meta.spacing as f32/100.0;
+    let application=u8::from(meta.depth==4);
+    // Explicit ordinary pixel defaults, not invented GIMP dynamics. Grey
+    // paints in current color; RGBA stamps keep their actual source color.
+    let xml=format!(r#"<Preset name="{name} (Animated pipe)" paintopid="paintbrush"><param name="brush_definition" type="string"><![CDATA[<Brush type="gbr_brush" filename="{PIPE_FILE}" scale="1" BrushVersion="2" spacing="{spacing}" useAutoSpacing="0" brushApplication="{application}"/>]]></param><param name="PaintOpAction">1</param><param name="CompositeOp">normal</param><param name="PressureSize">false</param><param name="OpacityUseCurve">false</param><param name="FlowUseCurve">false</param></Preset>"#);
+    let mut resource=Record::new();
+    resource.field(1,PIPE_FILE.as_bytes()).field(2,bytes);
+    let mut data=Record::new();
+    data.field(1,xml.as_bytes()).field(2,&resource.bytes());
+    let data=data.bytes();
+    if load_gimp_pipe(&data,false).is_none(){return out.bytes();}
+    let mut brush=Record::new();
+    brush.field(1,meta.first_name.as_bytes()).field(2,&data);
+    out.field(1,&brush.bytes());
+    // i18n: literal explanation of the distinct engine/fallback.
+    out.field(2,b"Added an animated pipe using the Krita-style pixel engine. Individual cells remain separate brushes; with the plugin off the animated brush uses its first static tip. No GIMP paint-engine dynamics are inferred.");
+    out.bytes()
+}
+
+/// Re-admit the exact original direct pipe every time it is loaded, including
+/// after library/share/reopen and the existing brush Studio's XML edits.
+/// Field 3 may contain the Studio's original settings for Reset; none of the
+/// original GIH bytes are reconstructed, replaced or inferred from XML.
+pub fn load_gimp_pipe(data:&[u8],light:bool)->Option<Brush>{
+    let mut settings=None;let mut source=None;let mut original=false;let mut used=0usize;
+    for (id,value) in fields(data) {
+        used=used.checked_add(Record::size(value.len()))?;
+        match id {
+            1 if settings.is_none()=>settings=Some(Preset::read(std::str::from_utf8(value).ok()?)?),
+            2 if source.is_none()=>{
+                let mut fields=fields(value);
+                let (1,name)=fields.next()? else{return None};
+                let (2,bytes)=fields.next()? else{return None};
+                if name!=PIPE_FILE.as_bytes()||fields.next().is_some()
+                    ||Record::size(name.len())+Record::size(bytes.len())!=value.len(){return None;}
+                source=Some(direct_pipe(bytes)?);
+            }
+            3 if !original=>{let _=Preset::read(std::str::from_utf8(value).ok()?)?;original=true;},
+            _=>return None,
+        }
+    }
+    if used!=data.len(){return None;}
+    let preset=settings?;let source=source?;
+    if preset.paintop!="paintbrush"||!preset.resources.is_empty()||preset.element("brush_definition")?.attribute("filename")!=Some(PIPE_FILE){
+        return None;
+    }
+    let b=load(data,light)?;
+    match &b.tip.tips{
+        crate::brush::Tips::Images{count,pipe:Some(p)}
+            if *count==source.count&&p.ranks==[source.count]&&p.selections==[source.selection]=>Some(b),
+        _=>None,
+    }
+}
+
+/// MyPaint v3 JSON with at least one actual supported numeric setting.
+/// The existing engine can historically default on another document's JSON;
+/// that is never a valid source admission for explicitly named .myb.
+fn standalone_myb(bytes:&[u8])->bool{
+    use crate::json::Value;
+    if bytes.len()>8*1024*1024{return false;}
+    let Ok(text)=std::str::from_utf8(bytes)else{return false};
+    let Some(json)=crate::json::parse(text.trim_start_matches('\u{feff}'))else{return false};
+    if !matches!(json.get("version"),Some(Value::Number(v))if *v==3.0){return false;}
+    let Some(Value::Object(settings))=json.get("settings")else{return false};
+    let mut known=0;
+    for (name,setting) in settings{
+        if !crate::mypaint::SETTINGS.iter().any(|(n,_)|*n==name.as_str()){continue;}
+        let Some(Value::Number(base))=setting.get("base_value")else{return false};
+        if !base.is_finite()||!(*base as f32).is_finite()
+            ||!matches!(setting.get("inputs"),Some(Value::Object(_))){return false;}
+        known+=1;
+    }
+    known>0
 }
 
 /// A brush made of a MyPaint brush file (`json`) called `name` (as Krita names it: the file's name
@@ -930,6 +1127,73 @@ mod tests {
         let mut data = Record::new();
         data.field(1, xml.as_bytes()).field(2, &file.bytes());
         load(&data.bytes(), false).unwrap()
+    }
+
+
+    /// Direct standalone source, not a hidden KPP preset supplied as GIH.
+    fn direct_fixture(selection:&str)->Vec<u8>{
+        let mut file=format!("Triad\n3 ncells:3 dim:1 rank0:3 sel0:{selection} step:50\n").into_bytes();
+        for (name,rgba) in [("A",[17,1,2,255]),("B",[73,2,3,255]),("C",[199,3,4,255])]{
+            for word in [29+name.len()as u32,2,2,2,4]{file.extend(word.to_be_bytes());}
+            file.extend(b"GIMP");file.extend(50u32.to_be_bytes());
+            file.extend(name.as_bytes());file.push(0);
+            file.extend(rgba.repeat(4));
+        }
+        file
+    }
+    fn actual_direct_data(file:&[u8])->Vec<u8>{
+        let encoded=import_gimp_pipe(file);
+        let (1,brush)=fields(&encoded).next().unwrap()else{panic!("missing real pipe")};
+        let (2,data)=fields(brush).nth(1).unwrap()else{panic!("missing data")};
+        let (_,resource)=fields(data).find(|(f,_)|*f==2).unwrap();
+        assert_eq!(fields(resource).nth(1).unwrap(),(2,file));
+        data.to_vec()
+    }
+    #[test]
+    fn standalone_gih_actual_source_modes_and_reopen(){
+        use crate::gimp::Selection;
+        let line=(0..100).map(|i|Sample{x:10.+i as f32,y:12.,pressure:1.,ms:i as f64*4.,..Sample::default()}).collect::<Vec<_>>();
+        for (kind,selection) in [("incremental",Selection::Incremental),("random",Selection::Random),("pressure",Selection::Pressure)]{
+            let f=direct_fixture(kind);let data=actual_direct_data(&f);
+            let b=load_gimp_pipe(&data,false).unwrap();
+            assert_eq!(b.tip.kind,Kind::Stamp);
+            assert_eq!(b.tip.spacing,0.5);
+            assert_eq!(b.tip.masks.iter().map(|m|m.pixels[0]).collect::<Vec<_>>(),[17,73,199]);
+            let p=match &b.tip.tips{crate::brush::Tips::Images{pipe:Some(p),..}=>p,_=>panic!("static")};
+            assert_eq!(p.ranks,[3]);assert_eq!(p.selections,[selection]);
+            let light=load_gimp_pipe(&data,true).unwrap();
+            assert_eq!(light.tip.masks.len(),3);
+            assert_eq!(light.tip.spacing,b.tip.spacing);
+            let laid=cells_laid(b,&line);
+            // Existing cells_laid packs the first two color bytes.
+            let laid=laid.into_iter().map(|v|v&255).collect::<Vec<_>>();
+            assert!(!laid.is_empty());
+            match selection{
+                Selection::Incremental=>assert!(laid.windows(6).any(|w|w==[17,73,199,17,73,199]),"{laid:?}"),
+                Selection::Random=>assert_eq!(laid.into_iter().collect::<std::collections::BTreeSet<_>>(),[17,73,199].into_iter().collect()),
+                Selection::Pressure=>assert!(laid.iter().all(|&v|v==199)),
+                _=>unreachable!(),
+            }
+        }
+    }
+    #[test]
+    fn standalone_gih_invalid_source_keeps_no_animated_brush(){
+        let good=direct_fixture("incremental");
+        let no=|bytes:&[u8]|assert!(fields(&import_gimp_pipe(bytes)).all(|(id,_)|id!=1));
+        let mut bad=good.clone();bad.pop();no(&bad);
+        let mut bad=good.clone();bad.push(0);no(&bad);
+        no(&direct_fixture("angular"));no(&direct_fixture("unsupported"));
+        let pos=good.windows(b"rank0:3".len()).position(|v|v==b"rank0:3").unwrap();
+        let mut bad=good.clone();bad[pos+6]=b'2';no(&bad);
+        let pos=good.windows(b"GIMP".len()).position(|v|v==b"GIMP").unwrap();
+        let mut bad=good.clone();bad[pos+3]=b'X';no(&bad);
+        // Exact original source must survive independently of a plausible XML.
+        let mut data=actual_direct_data(&good);data.pop();
+        assert!(load_gimp_pipe(&data,false).is_none());
+        let legacy=good.windows(b"sel0".len()).position(|v|v==b"sel0").unwrap();
+        let mut alias=good.clone();alias.splice(legacy..legacy+4,b"selection".iter().copied());
+        assert!(direct_pipe(&alias).is_some());
+        assert!(load_gimp_pipe(&actual_direct_data(&alias),false).is_some());
     }
 
     /// The cells a stroke of `brush` along `samples` lays, by the numbers they had in the pipe.

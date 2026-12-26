@@ -622,11 +622,43 @@ pub fn picture_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {
 
 /// What a model to paint on can be: an OBJ, a USD (packaged or not), or a zip holding one with
 /// its files.
-const MODEL_EXTENSIONS: [&str; 6] = ["obj", "usdz", "usdc", "usda", "usd", "zip"];
+const MODEL_EXTENSIONS: [&str; 5] = ["obj", "usdz", "usdc", "usda", "usd"];
 
-/// Whether `path` is a model's file (or a zip holding one), by its name.
-pub fn is_model_file(path: &Path) -> bool {
-    MODEL_EXTENSIONS.contains(&extension_of(path).as_str())
+/// The actual model format, including the model named in a ZIP's bounded
+/// central directory. A brush/palette/whole artwork ZIP is not a model
+/// source merely because its extension is .zip.
+fn model_extension(path:&Path)->Option<String>{
+    let ext=extension_of(path);
+    if ext=="zip"{
+        if let procraft_core::ZipKind::Model{name}=procraft_core::zip_file_kind(path.to_string_lossy().into_owned()){
+            let inner=extension_of(Path::new(&name));
+            return MODEL_EXTENSIONS.contains(&inner.as_str()).then_some(inner);
+        }
+        return None;
+    }
+    MODEL_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ImportSource {
+    Model{pictures:bool,libraries:bool},
+    MaterialLibrary,
+    Picture,
+    Artwork,
+}
+
+/// The existing model owner accepts external pictures except for USDZ,
+/// whose images are packed, and accepts external material libraries only
+/// for OBJ. Ordinary pictures also stand independently as artworks.
+pub(crate) fn import_source(path:&Path)->ImportSource{
+    if let Some(ext)=model_extension(path){
+        return ImportSource::Model{pictures:ext!="usdz",libraries:ext=="obj"};
+    }
+    match extension_of(path).as_str(){
+        "mtl"=>ImportSource::MaterialLibrary,
+        "png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp"|"tif"|"tiff"=>ImportSource::Picture,
+        _=>ImportSource::Artwork,
+    }
 }
 
 fn extension_of(path: &Path) -> String {
@@ -636,9 +668,11 @@ fn extension_of(path: &Path) -> String {
 /// What a palette's file can be: Swatches, Adobe Swatch Exchange and Photoshop's colour swatches.
 const PALETTE_EXTENSIONS: [&str; 3] = ["swatches", "ase", "aco"];
 
-/// Whether `path` is a palette's file, by its name.
+/// Whether `path` is a palette's file, by its recognized extension or actual ZIP contents.
 pub fn is_palette_file(path: &Path) -> bool {
-    PALETTE_EXTENSIONS.contains(&extension_of(path).as_str())
+    let extension=extension_of(path);
+    PALETTE_EXTENSIONS.contains(&extension.as_str())
+        ||(extension=="zip"&&procraft_core::zip_file_kind(path.to_string_lossy().into_owned())==procraft_core::ZipKind::Swatches)
 }
 
 /// The files the gallery's Import brings in, as the user picks them: an artwork or a model (as
@@ -682,12 +716,33 @@ pub fn pick_artwork_files(more: &[&str]) -> Option<Vec<PathBuf>> {
 /// PSD, a PDF, a picture as a one-layer artwork, or a model to paint on with the other files
 /// beside it.
 pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Option<PathBuf>)> {
-    // a model among them takes the rest as the files picked with it
-    if let Some(model) = paths.iter().find(|p| is_model_file(p)) {
-        return open_model(model, &paths)
-            .map(|s| (s, None))
-            .map_err(|e| tell_later(tr("Can't open the model"), &e))
+    // A planned model job contains exactly one root and explicit
+    // compatible companions. This worker also refuses a malformed caller
+    // instead of opening only its first file or swallowing another artwork.
+    let sources:Vec<_>=paths.iter().map(|p|import_source(p)).collect();
+    if let Some((i,ImportSource::Model{pictures,libraries}))=sources.iter().copied().enumerate()
+        .find(|(_,k)|matches!(k,ImportSource::Model{..})){
+        if sources.iter().copied().enumerate().any(|(j,k)|{
+            let compatible=match k{
+                ImportSource::Picture=>pictures,
+                ImportSource::MaterialLibrary=>libraries,
+                _=>false,
+            };
+            j!=i&&!compatible
+        }){
+            tell_later(tr("Can't open the model"),tr("Select exactly one model with only its compatible companion files."));
+            return None;
+        }
+        return open_model(paths.get(i)?,&paths)
+            .map(|s|(s,None))
+            .map_err(|e|tell_later(tr("Can't open the model"),&e))
             .ok();
+    }
+    if paths.len()!=1||sources.first()==Some(&ImportSource::MaterialLibrary){
+        if !paths.is_empty(){
+            tell_later(tr("Can't open the file"),tr("An artwork import job must have one artwork; a material library requires its OBJ model."));
+        }
+        return None;
     }
     let path = paths.into_iter().next()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -700,7 +755,7 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     let opened = match extension.as_str() {
         "psd" | "psb" => open_psd(&path, &name),
         "pdf" => open_pdf(&path, &name),
-        "png" => read_png(&path).map(|image| CanvasSession::from_image(image, name)),
+        "png" => procraft_core::tagged_png::open(&path,&name),
         "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => procraft_core::open_upright(&path)
             .map(|picture| {
                 let rgba = picture.to_rgba8();
@@ -711,7 +766,10 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
         _ => CanvasSession::open_package(path.to_string_lossy().into_owned()).map_err(|e| e.to_string()),
     };
     // a package brings its time-lapse too
-    let package = matches!(extension.as_str(), "procraft" | "procreate").then_some(path);
+    // A ZIP which reached and successfully opened the layered-package
+    // decoder is also its original time-lapse source. Raw model ZIPs and
+    // whole model artworks already returned through their own routes.
+    let package = matches!(extension.as_str(), "procraft" | "procreate" | "zip").then_some(path);
     opened.map(|s| (s, package)).map_err(|e| tell_later(tr("Can't open the file"), &e)).ok()
 }
 
@@ -777,11 +835,19 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
 fn open_model(path: &Path, picked: &[PathBuf]) -> Result<Arc<CanvasSession>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let files = picked
-        .iter()
-        .filter(|p| p.as_path() != path)
-        .filter_map(|p| std::fs::read(p).ok().map(|bytes| ModelFile { name: file_name(p), bytes }))
-        .collect();
+    let mut names=std::collections::HashSet::new();
+    let files=picked.iter().filter(|p|p.as_path()!=path).map(|p|{
+        let name=file_name(p);
+        // The shared model resolver compares companion base names ignoring
+        // case. Distinct chosen files with the same name must not silently
+        // choose the first one. Read every explicitly selected input or fail.
+        if name.is_empty()||!names.insert(name.to_lowercase()){
+            return Err(tr("Two selected model companion files have the same name, or a file has no name.").to_owned());
+        }
+        let bytes=std::fs::read(p).map_err(|e|
+            procraft_core::trf("Can't read companion file {0}: {1}",&[("0",&name),("1",&e)]))?;
+        Ok(ModelFile{name,bytes})
+    }).collect::<Result<Vec<_>,String>>()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
     let name = name.unwrap_or_else(|| tr("Untitled Artwork").to_owned());
     let session = CanvasSession::open_model(bytes, file_name(path), files, name, 0).map_err(|e| e.to_string())?;
@@ -932,6 +998,7 @@ pub fn about() {
 /// was): written on a thread of its own (a large one takes seconds), the interface told when it
 /// is ([`Interface::saved_as`]).
 pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
+    if session.has_private_oil_material_for_export()&&!confirm_compatible_material_copy(){return;}
     let path = match ui.path.clone().filter(|_| !ask) {
         Some(p) => p,
         None => {
@@ -1067,6 +1134,25 @@ fn message() -> MessageDialog {
     message
 }
 
+/// Explicit user intent for raster files selected with external model
+/// sources. Standard portable buttons; the text explains both alternatives.
+/// The calling picker is synchronous already, and no import runs before
+/// this decision. Other layered artworks are always separate jobs.
+pub(crate) fn choose_import_pictures(several:bool)->Option<bool>{
+    use rfd::{MessageButtons,MessageDialogResult};
+    let words=if several{
+        tr("Several selected models can use external pictures. Import these pictures as separate artworks, without attaching them to a model? Yes: import separately. No or Cancel: stop this artwork/model import and select one model with its companions.")
+    }else{
+        tr("A selected model can use the selected picture files. Use these pictures only as model companion textures? Yes: attach them to the model. No: open each picture as its own artwork. Cancel: stop this artwork/model import. Layered artwork and PDF files always stay separate.")
+    };
+    match message().set_title(tr("Import model companions")).set_level(MessageLevel::Info)
+        .set_description(words).set_buttons(MessageButtons::YesNoCancel).show(){
+        MessageDialogResult::Yes=>Some(!several),
+        MessageDialogResult::No if !several=>Some(false),
+        _=>None,
+    }
+}
+
 pub fn export(
     session: &Arc<CanvasSession>,
     format: Format,
@@ -1077,6 +1163,8 @@ pub fn export(
     if card.busy() {
         return;
     }
+    if compatible_layers(format)&&session.has_private_oil_material_for_export()
+        &&!confirm_compatible_material_copy(){return;}
     // each layer (or a model's texture set) a PNG file, in a folder the user picks
     if matches!(format, Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures) {
         let title = if format == Format::ModelTextures {
@@ -1258,6 +1346,21 @@ fn free_names(dir: &Path, names: Vec<String>, extension: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn compatible_layers(format:Format)->bool{matches!(format,Format::Procraft|Format::Package)}
+
+/// True only for an ordinary compatible layer package with actual retained
+/// private oil source headers in its selected closed Gallery artwork(s).
+pub(crate) fn gallery_package_needs_material_notice(list:&[procraft_core::GalleryArtwork],format:Format)->bool{
+    compatible_layers(format)&&list.iter().any(|a|procraft_core::saved_artwork_has_oil_store(&a.dir))
+}
+
+fn confirm_compatible_material_copy()->bool{
+    use rfd::{MessageButtons,MessageDialogResult};
+    message().set_title(tr("Export compatible layer copy")).set_level(MessageLevel::Warning)
+        .set_description(tr("This compatible layered package keeps the visible layer pixels but not native oil relief, Wet Material, spectral pigment or curing records, or undo history. Your original Gallery files are not changed. Continue exporting this pixel-layer copy?"))
+        .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
+}
+
 /// Artworks from the gallery written as `format`: one where the user picks, several into a folder
 /// the user picks, each named by its name (a number after it when two share one). Each is opened
 /// on a GPU device of its own, never shown. `card` shows them made, an artwork at a time;
@@ -1271,6 +1374,7 @@ pub fn share_artworks(
     if card.busy() {
         return;
     }
+    if gallery_package_needs_material_notice(list,format)&&!confirm_compatible_material_copy(){return;}
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
     let targets: Vec<(procraft_core::GalleryArtwork, PathBuf)> = if let [one] = list {
@@ -1552,6 +1656,39 @@ mod tests {
             .collect();
         assert_eq!(named, ["Cat 2.png", "cat 3.png", "Dog.png", "Dog 2.png"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_import_role_uses_actual_directory_names_and_explicit_companion_reads_fail_closed(){
+        let dir=folder("import-role-zip-companions");
+        let zip=|name:&str,entries:&[&str]|{
+            let path=dir.join(name);
+            let mut writer=procraft_engine::zip::ZipWriter::new();
+            for entry in entries{writer.add(entry,b"x");}
+            std::fs::write(&path,writer.finish()).unwrap();
+            path
+        };
+        let model_zip=zip("actual-model.zip",&["mesh/mesh.obj","mesh/mesh.mtl"]);
+        assert_eq!(import_source(&model_zip),ImportSource::Model{pictures:true,libraries:true});
+        let whole=zip("model-artwork.zip",&["artwork.json","model.obj"]);
+        assert_eq!(procraft_core::zip_file_kind(whole.to_string_lossy().into_owned()),procraft_core::ZipKind::ModelArtwork);
+        assert_eq!(import_source(&whole),ImportSource::Artwork,"whole native model artwork is never a raw mesh");
+        let ordinary=zip("ordinary-art.zip",&["Document.archive","random.obj"]);
+        assert_eq!(import_source(&ordinary),ImportSource::Artwork);
+        let swatches=zip("palette.zip",&["Swatches.json"]);
+        assert!(is_palette_file(&swatches));
+        assert_eq!(import_source(&dir.join("packed.usdz")),ImportSource::Model{pictures:false,libraries:false});
+
+        let model=dir.join("model.obj");
+        std::fs::write(&model,b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
+        let absent=dir.join("missing.mtl");
+        assert!(open_model(&model,&[model.clone(),absent]).is_err(),"explicit missing companion must not silently vanish");
+        let d1=dir.join("one");let d2=dir.join("two");
+        std::fs::create_dir_all(&d1).unwrap();std::fs::create_dir_all(&d2).unwrap();
+        let a=d1.join("Texture.PNG");let b=d2.join("texture.png");
+        std::fs::write(&a,b"a").unwrap();std::fs::write(&b,b"b").unwrap();
+        assert!(open_model(&model,&[model.clone(),a,b]).is_err(),"case-insensitive basename collision must refuse");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so

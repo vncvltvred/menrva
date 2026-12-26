@@ -7504,8 +7504,52 @@ mod tests {
         assert!(w.session.undo().is_some());
         w.frame();
         assert_eq!(w.session.bound_wet_material_info().unwrap().clock, info.clock);
+        // The now-qualified age-flow mapping is a separate artist action.
+        // Choosing a catalogue entry changes a draft, not the retained owner.
+        let baseline = w.session.wet_material_settings().unwrap();
+        let expected = baseline.with_oil_study_aged_flow(2).unwrap();
+        let pre = w.session.edits();
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.click(w.text_at(tr("Wet Material")).unwrap());
+        w.frame();
+        w.click(w.text_at(tr("Oil Studio material studies")).unwrap());
+        for _ in 0..5 {
+            w.frame();
+        }
+        w.click(w.text_at("OIL-001 · Panel Seal").unwrap());
+        w.frame();
+        w.click(w.text_at("OIL-002 · Umber Map").unwrap());
+        w.frame();
+        w.click(w.text_at(tr("Use material study as draft")).unwrap());
+        w.frame();
+        assert_eq!(w.session.wet_material_settings(), Some(baseline));
+        assert_eq!(w.session.edits(), pre);
+        w.click(w.text_at(tr("Oil Studio material studies")).unwrap());
+        for _ in 0..5 {
+            w.frame();
+        }
+        w.click(w.text_at(tr("Activate / apply draft")).unwrap());
+        w.frame();
+        assert_eq!(w.session.wet_material_settings(), Some(expected));
+        assert!(expected.leveling > 0);
+        assert_eq!(w.session.bound_wet_material_info().unwrap().palette.id(), palette.id());
+        assert_eq!(w.session.edits(), pre);
+        w.click(w.text_at(tr("Close")).unwrap());
+        w.frame();
+        let c = w.paper().center();
+        w.pen_stroke(c - vec2(9., 0.), c + vec2(9., 0.), 6);
+        for _ in 0..3 {
+            w.frame();
+        }
+        assert!(w.session.wet_material_receipt().is_some_and(|r| r.full_spectral && r.deposited > 0));
+        assert_eq!(w.session.bound_wet_material_info().unwrap().palette.id(), palette.id());
         assert_eq!(w.gpu.errors(), 0);
-        eprintln!("SPECTRAL CHRONOLOGY UI EXECUTED: actual preparation, explicit mode, pen, time, undo");
+        eprintln!(
+            "SPECTRAL CHRONOLOGY UI EXECUTED: actual preparation, explicit mode, pen, time, undo and age-flow catalogue draft"
+        );
     }
 
     #[test]

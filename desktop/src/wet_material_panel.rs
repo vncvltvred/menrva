@@ -40,13 +40,15 @@ impl WetMaterialPanel {
                     }
                 });
             let chronological=self.bound&&self.chronological;
-            if let Some(mapped)=self.draft.with_oil_study(self.study_id,chronological){
+            let mapped=if chronological{self.draft.with_oil_study_aged_flow(self.study_id)}
+                else{self.draft.with_oil_study(self.study_id,false)};
+            if let Some(mapped)=mapped{
                 ui.label(format!("{} {} · {} {} · {} {}",
                     tr("Load"),mapped.stroke_load,tr("Deposit"),mapped.deposit,tr("Pickup"),mapped.pickup));
                 ui.label(format!("{} {} · {} {}",
                     tr("Viscosity"),mapped.viscosity,tr("Leveling"),mapped.leveling));
                 if chronological{
-                    ui.small(tr("For this age-tracked route, untracked drag and leveling remain zero."));
+                    ui.small(tr("This native age-preserving flow route also applies the mapped leveling control. Existing directional drag remains separately editable."));
                 }
                 ui.small(tr("Adhesion, setting mobility and transmission hints are not applied. The selected pigment, binder, bristle and optical sources are preserved."));
                 if ui.button(tr("Use material study as draft")).clicked(){

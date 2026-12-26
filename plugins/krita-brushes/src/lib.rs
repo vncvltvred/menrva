@@ -89,7 +89,7 @@ pub extern "C" fn craft_brush_out() -> i32 {
 /// A brush file (a record of its name and bytes): the brushes made of it, as a record; its
 /// length.
 #[unsafe(no_mangle)]
-pub extern "C" fn craft_brush_import(_engine: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_import(engine: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let (mut name, mut bytes) = (String::new(), &[][..]);
@@ -102,7 +102,11 @@ pub extern "C" fn craft_brush_import(_engine: i32, len: i32) -> i32 {
         }
         // (what the last answer held let go first: a bundle's brushes take hundreds of megabytes)
         s.output = Vec::new();
-        s.output = import::import(&name, bytes);
+        s.output = match engine {
+            0 => import::import(&name, bytes),
+            1 => import::import_gimp_pipe(bytes),
+            _ => Vec::new(),
+        };
         s.output.len() as i32
     })
 }
@@ -111,7 +115,7 @@ pub extern "C" fn craft_brush_import(_engine: i32, len: i32) -> i32 {
 /// kept, and how it looks (nothing if the app holds that); its length, or -1 if it isn't one this
 /// engine draws.
 #[unsafe(no_mangle)]
-pub extern "C" fn craft_brush_load(_engine: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_load(engine: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let (mut id, mut data, mut look_held) = (None, &[][..], false);
@@ -123,7 +127,11 @@ pub extern "C" fn craft_brush_load(_engine: i32, len: i32) -> i32 {
                 _ => {}
             }
         }
-        let Some(brush) = import::load(data, look_held) else { return -1 };
+        let Some(brush) = (match engine {
+            0 => import::load(data, look_held),
+            1 => import::load_gimp_pipe(data, look_held),
+            _ => None,
+        }) else { return -1 };
         let look = if look_held { Vec::new() } else { brush.look() };
         if let Some(id) = id {
             s.brushes.retain(|(i, _)| *i != id);

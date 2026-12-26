@@ -934,6 +934,21 @@ pub(crate) fn join_made(brushes: &mut Vec<Brush>, made: Vec<MadeBrush>) {
 fn join_made_shown(brushes: &mut Vec<Brush>, made: Vec<MadeBrush>, shown: impl Fn(&str) -> &str) {
     let mut joined = vec![false; brushes.len()];
     for m in made {
+        // The separately admitted standalone pipe's output names its actual
+        // first ordinary imported tip. Keep ALL original static tips; append
+        // a copy of that exact fallback, not an arbitrary round brush. If
+        // this owner did not furnish the matching source, fail closed for
+        // the animated extra rather than silently inventing its fallback.
+        if m.engine == "io.github.artcraftandroid.krita-brushes.gimp_pipe" {
+            if let Some(mut pipe)=brushes.iter().find(|b|b.name.trim()==m.name.trim()).cloned(){
+                pipe.name=format!("{} (Animated pipe)",pipe.name);
+                pipe.engine=Some(OutsideBrush {engine:m.engine,data:m.data.into()});
+                pipe.thumbnail=m.thumbnail.map(Into::into);
+                brushes.push(pipe);
+                joined.push(true);
+            }
+            continue;
+        }
         let engine = Some(OutsideBrush { engine: m.engine, data: m.data.into() });
         let name = m.name.trim();
         let at = brushes
@@ -3605,6 +3620,83 @@ pub(crate) mod tests {
         assert!(stamp_of(&dab, [1.0; 3], 4, Build::Over, 0.0).is_none());
     }
 
+
+    /// Exercise actual native host + installed WASM dab path and studio,
+    /// independent of a physical GPU. No fake MadeBrush in the positive.
+    #[test]
+    fn native_gih_animated_pipe_actual_wasm_library_studio_and_static_fallback(){
+        let dir=std::env::temp_dir().join(format!("procraft-gih-pipe-{}",std::process::id()));
+        let(plugins,hooks,_,_,_)=krita_on(&dir);
+        let key="io.github.artcraftandroid.krita-brushes.gimp_pipe";
+        assert!(hooks.engine(key).is_some(),"repack the changed plugin first");
+        let s=CanvasSession::new(200,120);
+        let mut file=b"Triad\n3 ncells:3 dim:1 rank0:3 sel0:incremental step:50\n".to_vec();
+        for (name,rgb) in [("A",[255,0,0,255]),("B",[0,255,0,255]),("C",[0,0,255,255])]{
+            for n in [29+name.len()as u32,2,8,8,4]{file.extend(n.to_be_bytes());}
+            file.extend(b"GIMP");file.extend(50u32.to_be_bytes());
+            file.extend(name.as_bytes());file.push(0);file.extend(rgb.repeat(64));
+        }
+        let read=crate::read_brushes(file.clone(),Some("Triad.gih".into())).unwrap();
+        let off=s.add_brushes_read(read,0).unwrap();
+        let original=s.shared.lock().library[off as usize].brushes.clone();
+        assert_eq!(original.iter().map(|b|b.name.as_str()).collect::<Vec<_>>(),["A","B","C"]);
+        assert!(original.iter().all(|b|b.engine.is_none()));
+        s.use_plugins(Arc::clone(&plugins));
+        let read=crate::read_brushes(file.clone(),Some("Triad.gih".into())).unwrap();
+        s.make_engine_brushes(Arc::clone(&read),None);
+        let set=s.add_brushes_read(read,0).unwrap();
+        let painted=s.shared.lock().library[set as usize].brushes.clone();
+        assert_eq!(painted.len(),4);
+        assert_eq!(painted[..3],original);
+        let animated=&painted[3];
+        assert_eq!(animated.name,"A (Animated pipe)");
+        assert_eq!(animated.engine.as_ref().unwrap().engine,key);
+        assert_eq!(animated.shape,original[0].shape);
+        assert_eq!(animated.spacing,original[0].spacing);
+        let(look,id)=look_of(&hooks,animated,true).unwrap();
+        assert_eq!(look.tips.layers.len(),3);
+        assert_eq!(look.tips.kind,TipKind::Picture);
+        let start=Starting{colour:[0.;3],secondary:[1.;3],diameter:8.,start_diameter:8.,
+            opacity:1.,tool:0,pointer:1,seed:887,turn:0.,seen_at:None,under_at:None};
+        let (mut first,_)=begin_stroke(&hooks,animated,look,id,start,None,(200,120)).unwrap();
+        let samples=(0..170).map(|i|Sample::at(Vec2::new(10.+i as f32,60.),1.,i as f64*4.)).collect::<Vec<_>>();
+        let mut stamps=first.add(&samples);stamps.extend(first.finish());
+        let tips=stamps.iter().map(|s|s.tip).collect::<Vec<_>>();
+        assert!(tips.windows(6).any(|w|w==[0,1,2,0,1,2]),"{tips:?}");
+        let exported=s.brush_as_file(set,3).unwrap();
+        let second=s.import_brushes(exported).unwrap();
+        assert_eq!(s.shared.lock().library[second as usize].brushes[0].engine,animated.engine);
+        // Importing the exported row placed another set on top. Find its
+        // exact engine again and open the real plugin's editable Studio.
+        assert!(s.select_brush(second,0));
+        let studio=s.brush_studio_action().expect("actual pipe studio");
+        assert!(plugins.run_action(studio,Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
+        let panel=plugins.panel().unwrap();
+        assert_eq!(panel.title,"Triad (Animated pipe)");
+        let scale=panel.rows.iter().position(|r|matches!(r,crate::PanelRow::Slider{label,..} if label=="Scale")).unwrap();
+        let _=s.take_brushes_changed();
+        assert!(plugins.panel_touched(scale as u32,150.,Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(s.take_brushes_changed());
+        let edited=s.shared.lock().library[second as usize].brushes[0].clone();
+        let edited_data=edited.engine.as_ref().unwrap().data.as_ref();
+        assert_ne!(edited.engine,animated.engine);
+        let (_,resource)=fields(edited_data).find(|(id,_)|*id==2).unwrap();
+        assert_eq!(fields(resource).find(|(id,_)|*id==2).unwrap().1,file.as_slice());
+        assert!(look_of(&hooks,&edited,true).is_some(),"edited studio data still draws the original source");
+        // Truncated original may have static tips from permissive old reader,
+        // but must never create an additional animated source even while on.
+        let mut bad=file;bad.pop();
+        assert!(make_brushes(&hooks,"bad.gih",&bad).is_empty());
+        assert!(hooks.engine(key).is_some());
+        let plugin=plugins.plugins().into_iter().find(|p|p.name=="Krita tools").unwrap().id;
+        assert!(plugins.set_on(plugin,false));
+        assert!(s.brush_studio_action().is_none());
+        assert!(look_of(&hooks,animated,true).is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn made_brushes_join_those_read_by_their_names() {
         let mut brushes = vec![Brush { name: "Pencil".into(), ..Brush::round_pen() }];
@@ -4291,6 +4383,75 @@ pub(crate) mod tests {
         }
         let (plugin, _, index, key) = hooks.engines_reading(Some("bundle")).into_iter().next().unwrap();
         (plugins, hooks, plugin, index, key)
+    }
+
+
+    #[test]
+    fn native_myb_standalone_named_disk_and_pack_actual_wasm_engine(){
+        use crate::brush_files::ReadBrushes;
+        let dir=std::env::temp_dir().join(format!("procraft-standalone-myb-{}",std::process::id()));
+        let(plugins,hooks,_,_,key)=krita_on(&dir);
+        let bytes=br#"{"version":3,"settings":{"radius_logarithmic":{"base_value":1.6,"inputs":{}},"hardness":{"base_value":0.9,"inputs":{}},"opaque_multiply":{"base_value":1.0,"inputs":{}},"dabs_per_actual_radius":{"base_value":4.0,"inputs":{}}}}"#;
+        let session=CanvasSession::new(200,120);
+        let original=session.brush_library().len();
+        // Explicitly no unqualified ordinary-Brush or unrelated JSON import.
+        assert!(crate::brush_files::read_any_brushes(bytes,Some("Study.json".into())).is_none());
+        assert!(crate::brush_files::read_any_brushes(b"\x89PNG",Some("Study.myb".into())).is_none());
+        let off=crate::read_brushes(bytes.to_vec(),Some("Ink_test.MYB".into())).unwrap();
+        assert!(session.add_brushes_read(off,0).is_none());
+        assert_eq!(session.brush_library().len(),original);
+        session.use_plugins(Arc::clone(&plugins));
+        let load=|file:Arc<crate::BrushesRead>|{
+            session.make_engine_brushes(Arc::clone(&file),None);
+            let set=session.add_brushes_read(file,0).unwrap();
+            let brushes=session.shared.lock().library[set as usize].brushes.clone();
+            assert_eq!(brushes.len(),1);
+            assert_eq!(brushes[0].engine.as_ref().unwrap().engine,key);
+            let (look,id)=look_of(&hooks,&brushes[0],true).unwrap();
+            let start=Starting{colour:[0.2,0.3,0.4],secondary:[1.;3],diameter:12.,start_diameter:12.,
+                opacity:1.,tool:0,pointer:1,seed:19,turn:0.,seen_at:None,under_at:None};
+            let (mut first,_)=begin_stroke(&hooks,&brushes[0],look,id,start,None,(200,120)).unwrap();
+            let samples=(0..80).map(|i|Sample::at(Vec2::new(20.+i as f32,60.),1.,i as f64*4.)).collect::<Vec<_>>();
+            let mut stamps=first.add(&samples);stamps.extend(first.finish());
+            assert!(stamps.iter().any(|d|d.alpha>0.&&d.radius>0.));
+            assert!(session.select_brush(set,0));
+            assert!(session.brush_studio_action().is_some());
+            brushes[0].clone()
+        };
+        let row=load(crate::read_brushes(bytes.to_vec(),Some("Ink_test.MYB".into())).unwrap());
+        assert_eq!(row.name,"Ink test");
+        assert_eq!(fields(&row.engine.unwrap().data).find(|(id,_)|*id==4).unwrap().1,bytes);
+        // Real path used by desktop/mobile file pickers: read from actual file.
+        let file=dir.join("Ink_test.myb");
+        std::fs::write(&file,bytes).unwrap();
+        let reading=crate::BrushFileReading::new();
+        let read=crate::read_brushes_from(&file,Some("Ink_test.myb".into()),&reading).unwrap();
+        match &read{
+            ReadBrushes::Set{brushes,file:Some((name,_)),..}=>{
+                assert!(brushes.is_empty());assert_eq!(name,"Ink_test.myb");
+            }
+            _=>panic!("not routed to plugin"),
+        }
+        let ready=session.brush_engines().make_following(read,&reading);
+        let set=session.add_read_brushes(ready,0).unwrap();
+        assert_eq!(session.shared.lock().library[set as usize].brushes[0].engine.as_ref().unwrap().engine,key);
+        // A plain ZIP of an individual's exported .myb brush, not pretending
+        // it is a Krita .bundle. Its existing bounded pack importer must
+        // actually hand this named child to the same engine.
+        let mut zip=procraft_engine::zip::ZipWriter::new();zip.add("brushes/Ink_test.myb",bytes);
+        let packed=zip.finish();
+        assert!(crate::is_brush_zip(packed.clone()));
+        let packed_brush=load(crate::read_brushes(packed,Some("one.zip".into())).unwrap());
+        assert_eq!(packed_brush.name,"Ink test");
+        assert_eq!(fields(&packed_brush.engine.unwrap().data).find(|(id,_)|*id==4).unwrap().1,bytes);
+        let bad=crate::read_brushes(b"{broken".to_vec(),Some("broken.myb".into())).unwrap();
+        session.make_engine_brushes(Arc::clone(&bad),None);
+        assert!(session.add_brushes_read(bad,0).is_none());
+        assert!(hooks.engine(&key).is_some());
+        for invalid in [b"{}".as_slice(),br#"{"version":2,"settings":{}}"#.as_slice(),br#"{"version":3,"settings":{"invented":{"base_value":1,"inputs":{}}}}"#.as_slice()]{
+            assert!(make_brushes(&hooks,"not-a-brush.myb",invalid).is_empty());
+        }
+        let _=std::fs::remove_dir_all(dir);
     }
 
     fn megabytes(bytes: usize) -> f64 {

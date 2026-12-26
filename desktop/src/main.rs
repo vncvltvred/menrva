@@ -143,7 +143,21 @@ struct Importing {
     since: Instant,
     stage: ImportStage,
     folder: Option<String>,
-    rest: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+    rest: std::collections::VecDeque<ImportJob>,
+}
+
+/// Each selected import retains its own destination, not the active
+/// queue head's stack. A job has either one artwork or one explicitly
+/// selected model with compatible companion files.
+#[derive(Debug,PartialEq,Eq)]
+struct ImportJob {
+    paths:Vec<std::path::PathBuf>,
+    folder:Option<String>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ImportQuestion {
+    Pictures{several:bool},
+    UnassignedLibraries,
 }
 
 /// An artwork coming in: read, then (a package's) its time-lapse taken into its new folder, both
@@ -166,30 +180,86 @@ impl ImportStage {
 }
 
 impl Importing {
-    /// The first of `artworks` (each its files) read on its own thread, into `folder`; none left,
-    /// none.
-    fn next(
-        mut artworks: std::collections::VecDeque<Vec<std::path::PathBuf>>,
-        folder: Option<String>,
-    ) -> Option<Importing> {
-        let paths = artworks.pop_front()?;
-        let reading = std::thread::spawn(move || files::open_artwork_files(paths));
-        Some(Importing { since: Instant::now(), stage: ImportStage::Reading(reading), folder, rest: artworks })
+    /// Pop the exact queued job and its own original destination before
+    /// reading. The next artwork does not inherit the previous stack.
+    fn next(mut artworks:std::collections::VecDeque<ImportJob>)->Option<Importing>{
+        let ImportJob{paths,folder}=artworks.pop_front()?;
+        let reading=std::thread::spawn(move||files::open_artwork_files(paths));
+        Some(Importing{since:Instant::now(),stage:ImportStage::Reading(reading),folder,rest:artworks})
     }
 
-    /// The files `paths`, picked together, brought in into `folder` after any already coming in: a
-    /// model takes the files picked with it; else each is an artwork of its own, the one before kept
-    /// (closed) as the next comes in.
-    fn add(importing: &mut Option<Importing>, paths: Vec<std::path::PathBuf>, folder: Option<String>) {
-        let artworks: std::collections::VecDeque<Vec<std::path::PathBuf>> =
-            if paths.iter().any(|p| files::is_model_file(p)) {
-                [paths].into()
-            } else {
-                paths.into_iter().map(|p| vec![p]).collect()
+    /// Plan the entire selected batch before enqueuing any part. An MTL
+    /// is not an artwork; without exactly one compatible selected OBJ
+    /// owner, a user must select one model with its material files.
+    /// Pictures are both valid standalone art and possible companions.
+    /// Never infer their purpose based on selection order or extension.
+    fn plan(paths:&[std::path::PathBuf],roles:&[files::ImportSource],folder:Option<String>,attach_pictures:Option<bool>)
+        ->Result<std::collections::VecDeque<ImportJob>,ImportQuestion>
+    {
+        debug_assert_eq!(paths.len(),roles.len());
+        use files::ImportSource as Kind;
+        let owners=|libraries:bool|{
+            roles.iter().enumerate().filter_map(|(i,role)|match role{
+                Kind::Model{pictures,libraries:mtl}=>(if libraries{*mtl}else{*pictures}).then_some(i),
+                _=>None,
+            }).collect::<Vec<_>>()
+        };
+        let library_target=if roles.contains(&Kind::MaterialLibrary){
+            let candidates=owners(true);
+            if candidates.len()!=1{return Err(ImportQuestion::UnassignedLibraries);}
+            candidates.first().copied()
+        }else{None};
+        let picture_target=if roles.contains(&Kind::Picture){
+            let candidates=owners(false);
+            if candidates.is_empty(){None}
+            else if attach_pictures==Some(false){None}
+            else if candidates.len()==1&&attach_pictures==Some(true){candidates.first().copied()}
+            else{return Err(ImportQuestion::Pictures{several:candidates.len()>1});}
+        }else{None};
+        let mut jobs=std::collections::VecDeque::new();
+        // One linear pass for selected companions; do not rescan a batch
+        // of thousands of separate pictures for every artwork.
+        let mut companions=std::collections::HashMap::<usize,Vec<std::path::PathBuf>>::new();
+        for (path,kind) in paths.iter().zip(roles){
+            let target=match kind{
+                Kind::MaterialLibrary=>library_target,
+                Kind::Picture=>picture_target,
+                _=>None,
             };
-        match importing {
-            Some(importing) => importing.rest.extend(artworks),
-            None => *importing = Importing::next(artworks, folder),
+            if let Some(i)=target{companions.entry(i).or_default().push(path.clone());}
+        }
+        for (i,(path,kind)) in paths.iter().zip(roles).enumerate(){
+            if *kind==Kind::MaterialLibrary||(*kind==Kind::Picture&&picture_target.is_some()){continue;}
+            let mut group=vec![path.clone()];
+            if let Some(extra)=companions.remove(&i){group.extend(extra);}
+            jobs.push_back(ImportJob{paths:group,folder:folder.clone()});
+        }
+        Ok(jobs)
+    }
+
+    /// Explicitly resolve ambiguous picture intent before adding model
+    /// jobs. Already queued jobs are untouched by any cancel or refusal.
+    fn add(importing:&mut Option<Importing>,paths:Vec<std::path::PathBuf>,folder:Option<String>){
+        let roles:Vec<_>=paths.iter().map(|p|files::import_source(p)).collect();
+        let first=Self::plan(&paths,&roles,folder.clone(),None);
+        let planned=match first{
+            Err(ImportQuestion::Pictures{several})=>{
+                let Some(attach)=files::choose_import_pictures(several)else{return;};
+                Self::plan(&paths,&roles,folder,Some(attach))
+            }
+            other=>other,
+        };
+        let artworks=match planned{
+            Ok(jobs)=>jobs,
+            Err(ImportQuestion::UnassignedLibraries)=>{
+                files::say(tr("Material library files require exactly one selected OBJ model (or a ZIP containing an OBJ). Select one model and its material files at a time. No artwork/model files from this selection were queued."));
+                return;
+            }
+            Err(ImportQuestion::Pictures{..})=>return,
+        };
+        match importing{
+            Some(i)=>i.rest.extend(artworks),
+            None=>*importing=Importing::next(artworks),
         }
     }
 }
@@ -400,7 +470,32 @@ fn getting_ready_note(ctx: &egui::Context) {
     look::text(&painter, note.center(), egui::Align2::CENTER_CENTER, words, 15.0, look::Weight::Regular, ink);
 }
 
+/// Packaging diagnostics run before any writable application directory,
+/// logger, window/event loop or GPU is opened. Exit status works for
+/// Windows GUI subsystems that have no normal stdout.
+fn package_check(mut args:impl Iterator<Item=std::ffi::OsString>)->Option<bool>{
+    if args.next().as_deref()!=Some(std::ffi::OsStr::new("--verify-release")){return None}
+    let expected=args.next();
+    let desktop=std::ffi::OsStr::new(env!("PROCRAFT_VERSION"));
+    Some(expected.as_deref()==Some(desktop)&&args.next().is_none()
+        &&procraft_core::application_version()==env!("PROCRAFT_VERSION"))
+}
+#[cfg(test)]
+#[test]
+fn desktop_package_check_admits_exact_compiled_identity_only(){
+    let run=|v:&[&str]|package_check(v.iter().map(|s|std::ffi::OsString::from(*s)));
+    let version=env!("PROCRAFT_VERSION");
+    assert_eq!(run(&["--verify-release",version]),Some(true));
+    assert_eq!(run(&["--verify-release","not-the-built-version"]),Some(false));
+    assert_eq!(run(&["--verify-release"]),Some(false));
+    assert_eq!(run(&["--verify-release",version,"extra"]),Some(false));
+    assert_eq!(run(&["artwork.procraft"]),None);
+    assert_eq!(run(&[]),None);
+}
 fn main() {
+    if let Some(ok)=package_check(std::env::args_os().skip(1)){
+        std::process::exit(if ok{0}else{78});
+    }
     // the language picked in Advanced settings, else the system's, before anything shows words
     locale::configure(prefs::kept_language().as_deref());
     // the log, to the app folder's file too, and a crash's message into it
@@ -1838,7 +1933,7 @@ impl App {
         let (session, dir) = match read {
             Ok(read) => {
                 let Some((session, package)) = read else {
-                    self.importing = Importing::next(rest, folder);
+                    self.importing = Importing::next(rest);
                     return;
                 };
                 if self.session.is_some() && !self.leave_artwork(Some(questions::Then::Import)) {
@@ -1872,7 +1967,7 @@ impl App {
         if model {
             self.ui.started_new();
         }
-        self.importing = Importing::next(rest, folder);
+        self.importing = Importing::next(rest);
     }
 
     /// An artwork dragged out of the window: written as Drag and Drop export's file format says, on
@@ -1882,7 +1977,15 @@ impl App {
         if self.dragging_out.is_some() {
             return;
         }
-        let (format, artwork) = (self.ui.drag_format(), artwork.clone());
+        let format=self.ui.drag_format();
+        // A modal during a held native drag would lose its pointer gesture.
+        // Do not silently make a lossy package: direct material users to
+        // the same explicit Share approval. Ordinary legacy drag remains.
+        if files::gallery_package_needs_material_notice(std::slice::from_ref(artwork),format){
+            files::say(tr("This artwork has native material store data. Use Share to confirm exporting a compatible pixel-layer copy; the Gallery files are unchanged."));
+            return;
+        }
+        let artwork=artwork.clone();
         let dir = artwork.dir.clone();
         self.dragging_out = Some((dir, std::thread::spawn(move || files::drag_file(&artwork, format))));
         self.drag_written();
@@ -2174,7 +2277,7 @@ impl App {
             Action::Open => {
                 if let Some(paths) = files::pick_artwork_files(&[]) {
                     let folder = self.artwork_folder();
-                    Importing::add(&mut self.importing, paths, folder);
+                    self.import(paths,folder);
                 }
                 None
             }
@@ -2262,8 +2365,103 @@ mod tests {
         let names = |paths: &Vec<std::path::PathBuf>| {
             paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(rest.iter().map(names).collect::<Vec<_>>(), ["b.png", "c.png", "cat.obj cat.mtl"]);
+        assert_eq!(rest.iter().map(|job|names(&job.paths)).collect::<Vec<_>>(), ["b.png", "c.png", "cat.obj cat.mtl"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_gallery_imports_keep_each_actual_stack_destination(){
+        use super::{files,Importing,ImportStage};
+        use std::path::Path;
+        let dir=std::env::temp_dir().join(format!("procraft-import-stacks-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
+        let root=dir.join("gallery");
+        let store=procraft_core::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let seed=|name:&str|{
+            let path=store.new_folder(None);
+            let doc=format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(Path::new(&path).join("artwork.json"),doc).unwrap();
+            path
+        };
+        let a=store.stack(vec![seed("A1"),seed("A2")]);
+        let b=store.stack(vec![seed("B1"),seed("B2")]);
+        assert_ne!(a,b);
+        let picture=|n:u32|{
+            let path=dir.join(format!("actual-{n}.png"));
+            image::RgbaImage::from_pixel(n,2,image::Rgba([9,8,7,255])).save(&path).unwrap();
+            path
+        };
+        let mut importing=None;
+        Importing::add(&mut importing,vec![picture(4),picture(5)],Some(a.clone()));
+        Importing::add(&mut importing,vec![picture(6),picture(7)],Some(b.clone()));
+        Importing::add(&mut importing,vec![picture(8)],None);
+        let expected=[(4,Some(a.clone())),(5,Some(a.clone())),(6,Some(b.clone())),(7,Some(b.clone())),(8,None)];
+        for (width,wanted) in expected{
+            let Importing{stage,folder,rest,..}=importing.take().unwrap();
+            assert_eq!(folder,wanted,"destination belongs to this exact queued import");
+            let ImportStage::Reading(reading)=stage else{panic!("queued real file must be decoded");};
+            let (session,_)=reading.join().unwrap().expect("actual local PNG read");
+            assert_eq!((session.info().width,session.info().height),(width,2));
+            // Same destination allocation and real initial save as the UI's
+            // imported/new-artwork route. No mock destination labels.
+            let target=store.new_folder(folder.clone());
+            let parent=folder.as_deref().map(Path::new).unwrap_or(root.as_path());
+            assert_eq!(Path::new(&target).parent(),Some(parent));
+            files::keep_new_artwork(&session,&target).unwrap().join().unwrap();
+            assert!(store.list(folder).iter().any(|e|matches!(e,
+                procraft_core::GalleryEntry::Artwork{artwork} if artwork.dir==target&&artwork.width==width)));
+            importing=Importing::next(rest);
+        }
+        assert!(importing.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_gallery_model_companions_require_explicit_choice_without_losing_artworks(){
+        use super::{files,Importing,ImportQuestion};
+        use std::path::PathBuf;
+        let dir=std::env::temp_dir().join(format!("procraft-mixed-import-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
+        let picture=dir.join("texture.png");
+        image::RgbaImage::from_pixel(6,4,image::Rgba([30,120,50,255])).save(&picture).unwrap();
+        let model=dir.join("mesh.obj");
+        std::fs::write(&model,b"mtllib mesh.mtl\nusemtl body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
+        let mtl=dir.join("mesh.mtl");
+        std::fs::write(&mtl,b"newmtl body\nKd 1 1 1\nmap_Kd texture.png\n").unwrap();
+        // Paths of layered formats are planner-only examples: their actual
+        // decoder tests are separate. They can never become model textures.
+        let pdf=dir.join("book.pdf");let psd=dir.join("layers.psd");
+        let input=vec![pdf.clone(),picture.clone(),model.clone(),mtl.clone(),psd.clone()];
+        let classify=|files:&[PathBuf]|files.iter().map(|p|super::files::import_source(p)).collect::<Vec<_>>();
+        let roles=classify(&input);
+        let destination=Some("requested-stack".to_owned());
+        assert_eq!(Importing::plan(&input,&roles,destination.clone(),None).unwrap_err(),
+            ImportQuestion::Pictures{several:false});
+        let attached=Importing::plan(&input,&roles,destination.clone(),Some(true)).unwrap();
+        let paths=|jobs:&std::collections::VecDeque<super::ImportJob>|
+            jobs.iter().map(|j|j.paths.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&attached),[vec![pdf.clone()],vec![model.clone(),picture.clone(),mtl.clone()],vec![psd.clone()]]);
+        assert!(attached.iter().all(|j|j.folder==destination));
+        let separate=Importing::plan(&input,&roles,destination.clone(),Some(false)).unwrap();
+        assert_eq!(paths(&separate),[vec![pdf],vec![picture.clone()],vec![model.clone(),mtl.clone()],vec![psd]]);
+        // Real selected model plus material and texture file enters the
+        // actual model decoder; the separated image likewise enters the
+        // ordinary artwork decoder, independently.
+        let job=attached.get(1).unwrap();
+        let (model_session,_)=files::open_artwork_files(job.paths.clone()).expect("actual selected OBJ and companions");
+        assert_eq!(model_session.model_info().unwrap().triangles,1);
+        let (image,_)=files::open_artwork_files(vec![picture.clone()]).expect("actual independent image");
+        assert!(image.model_info().is_none());assert_eq!((image.info().width,image.info().height),(6,4));
+        let multiple=vec![model.clone(),dir.join("other.obj"),picture.clone()];
+        let roles=classify(&multiple);
+        assert_eq!(Importing::plan(&multiple,&roles,None,None).unwrap_err(),ImportQuestion::Pictures{several:true});
+        assert_eq!(Importing::plan(&multiple,&roles,None,Some(true)).unwrap_err(),ImportQuestion::Pictures{several:true});
+        assert_eq!(paths(&Importing::plan(&multiple,&roles,None,Some(false)).unwrap()),
+            multiple.iter().cloned().map(|p|vec![p]).collect::<Vec<_>>());
+        let ambiguous=vec![model,dir.join("other.obj"),mtl];
+        let roles=classify(&ambiguous);
+        assert_eq!(Importing::plan(&ambiguous,&roles,None,None).unwrap_err(),ImportQuestion::UnassignedLibraries);
+        drop(model_session);drop(image);std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The title marks an artwork with changes no save has yet, and is looked at again a second

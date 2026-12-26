@@ -1,7 +1,7 @@
 {
   "id": "io.github.artcraftandroid.krita-brushes",
   "name": "Krita tools",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "minAppVersion": "0.0.8",
   "api": 1,
   "apps": {
@@ -27,6 +27,12 @@
         "bundle",
         "myb"
       ],
+      "studio": "studio"
+    },
+    {
+      "key": "gimp_pipe",
+      "label": "GIMP image pipe (Krita-style)",
+      "accepts": ["gih"],
       "studio": "studio"
     }
   ],

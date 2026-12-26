@@ -238,6 +238,31 @@ impl crate::State {
     }
 }
 
+impl crate::CanvasSession {
+    /// Read-only export disclosure. Compatible layered packages carry
+    /// layer pixels and time-lapse, not native private paint stores or
+    /// history. This intentionally also notices retained oil in history,
+    /// a crop, or pending opening rather than waiting for a GPU repaint.
+    pub fn has_private_oil_material_for_export(&self)->bool{
+        self.shared.lock().retains_oil_material()
+    }
+}
+
+/// A cheap conservative notice for a closed Gallery artwork. Only the
+/// existing 16-byte private store header is needed; never parse or open
+/// the large palette, raw planes, or user's history to show a warning.
+/// This is NOT a validation/admission of a material receipt.
+pub fn saved_artwork_has_oil_store(dir:&str)->bool{
+    use std::io::Read;
+    let Ok(entries)=std::fs::read_dir(std::path::Path::new(dir).join("layers"))else{return false;};
+    entries.flatten().any(|entry|{
+        if !entry.file_type().is_ok_and(|t|t.is_file())||entry.path().extension().is_none_or(|x|x!="store"){return false;}
+        let Ok(mut file)=std::fs::File::open(entry.path())else{return false;};
+        let mut header=[0;16];
+        file.read_exact(&mut header).is_ok()&&is_oil_header(&header)
+    })
+}
+
 /// Where layer `id`'s store is kept in the artwork's folder `dir`.
 pub(crate) fn store_path(dir: &std::path::Path, id: LayerId) -> std::path::PathBuf {
     dir.join("layers").join(format!("{}.store", id.0))
@@ -248,6 +273,31 @@ mod tests {
     use super::*;
     use crate::CanvasSession;
     use procraft_engine::view::View;
+
+    #[test]
+    fn compatible_export_disclosure_only_reads_current_oil_store_headers(){
+        let root=std::env::temp_dir().join(format!("procraft-oil-export-notice-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        let layers=root.join("layers");std::fs::create_dir_all(&layers).unwrap();
+        let path=root.to_string_lossy();
+        let header=|kind:u32|{
+            let mut b=MAGIC.to_vec();b.extend_from_slice(&VERSION.to_le_bytes());b.extend_from_slice(&kind.to_le_bytes());b
+        };
+        std::fs::write(layers.join("unrelated.store"),header(procraft_gpu::STORE_LIT)).unwrap();
+        std::fs::write(layers.join("truncated.store"),MAGIC).unwrap();
+        std::fs::write(layers.join("not-a-store.png"),header(procraft_gpu::STORE_OIL_MATERIAL)).unwrap();
+        assert!(!saved_artwork_has_oil_store(&path));
+        for kind in [procraft_gpu::STORE_OIL_RELIEF,procraft_gpu::STORE_OIL_MATERIAL,procraft_gpu::STORE_OIL_BOUND]{
+            // Header-only fixture proves conservative warning eligibility;
+            // it is deliberately NOT a valid restorable artistic store.
+            let oil=layers.join("oil.store");std::fs::write(&oil,header(kind)).unwrap();
+            assert!(saved_artwork_has_oil_store(&path));
+            std::fs::remove_file(oil).unwrap();
+            assert!(!saved_artwork_has_oil_store(&path));
+        }
+        assert!(!CanvasSession::new(16,16).has_private_oil_material_for_export());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A session `side` pixels a side shown on a GPU, as the app shows one.
     fn shown(s: &CanvasSession, gpu: &procraft_gpu::Gpu, side: u32) {
