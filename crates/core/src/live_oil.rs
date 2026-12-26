@@ -97,7 +97,10 @@ impl State {
         if u64::from(self.doc.width())*u64::from(self.doc.height())>2048*2048 {
             return Some("Live Oil Relief is limited to 4,194,304 canvas pixels (2048 × 2048 equivalent).");
         }
-        if self.pad_strokes.is_some() || self.scene_shown() || self.plugin_artwork.is_some()
+        if self.scene.is_some(){
+            return Some("Oil material stores are not yet supported on model texture sets.");
+        }
+        if self.pad_strokes.is_some() || self.plugin_artwork.is_some()
             || self.adjusting || self.pencil || self.transform.is_some() {
             return Some("Close the editor, transform or adjustment before using Live Oil Relief.");
         }

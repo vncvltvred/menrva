@@ -155,7 +155,8 @@ impl State {
         if self.tool!=ToolKind::Paint{return Some("Choose Paint for Wet Material.")}
         if !crate::layer_store::oil_encoding(&self.doc){return Some("Wet Material requires built-in sRGB.")}
         if self.doc.width()>1024||self.doc.height()>1024{return Some("Wet Material is currently bounded to 1024 pixels on either axis.")}
-        if self.pad_strokes.is_some()||self.scene_shown()||self.plugin_artwork.is_some()
+        if self.scene.is_some(){return Some("Oil material stores are not yet supported on model texture sets.");}
+        if self.pad_strokes.is_some()||self.plugin_artwork.is_some()
             ||self.adjusting||self.pencil||self.transform.is_some()||self.shape.is_some()||self.filling.is_some(){
             return Some("Close the editor, transform, selection or adjustment.")
         }

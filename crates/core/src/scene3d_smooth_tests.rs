@@ -152,6 +152,58 @@ fn differs(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, u8)> {
 /// as it comes, a smudge (which changes what is under it) and an eraser; on a model whose faces
 /// share texels too, and painting through it.
 #[test]
+fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint(){
+    use crate::{live_oil::OilReliefPreset,wet_material::{WetSettings,CureSettings},oil_curing::Environment};
+    let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL OIL ADMISSION NATIVE")};
+    let shown=Shown::new(&gpu,CUBE,64,(400,300));
+    let s=&shown.s;
+    let id=procraft_engine::document::LayerId(s.add_layer());
+    assert_ne!(id.0,0);
+    let guard="Oil material stores are not yet supported on model texture sets.";
+    let actual=||{
+        let mut st=s.shared.lock();let st=&mut *st;
+        let canvas=st.canvas.as_mut().unwrap();canvas.render(&gpu,&mut st.doc,None);
+        assert!(canvas.stores().iter().all(|(_,v)|!procraft_gpu::is_oil_kind(v.kind)));
+        (canvas.read_layer(&gpu,id).unwrap(),canvas.steps_made())
+    };
+    let before=actual();
+    assert!(before.0.iter().all(|&v|v==0),"real newly added blank model layer");
+    for flat in [false,true]{
+        s.set_model_flat(flat);shown.frame();
+        assert_eq!(s.model_flat(),flat);
+        assert!(!s.set_live_oil_preset(Some(OilReliefPreset::Body)));
+        assert_eq!(s.take_live_oil_notice(),Some((guard.into(),true)));
+        assert!(s.live_oil_preset().is_none());
+        let wet=WetSettings::default();
+        assert!(!s.set_wet_material_settings(Some(wet)));
+        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert!(!s.set_bound_wet_material_settings(wet,None,None));
+        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        let aged=WetSettings{drag:0,leveling:0,pickup:0,..wet};
+        assert!(!s.set_bound_wet_material_settings(aged,None,Some(CureSettings::default())));
+        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert!(!s.apply_wet_setting_target(12345));
+        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert!(!s.advance_bound_wet_material(Environment::default(),1));
+        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert!(s.wet_material_settings().is_none());
+        assert!(s.wet_prepared_palette().is_none());
+        assert_eq!(actual(),before,"refusal must not edit actual raw texture or history");
+    }
+    // Actual ordinary UV paint remains admitted, not a blanket model refusal.
+    assert!(s.model_flat());s.set_color(0.9,0.2,0.1);s.set_brush_size(0.20);
+    s.stroke_begin(PointerKind::Stylus,vec![sample(200.,150.,100.)]);
+    s.stroke_add(vec![sample(204.,150.,108.)]);
+    s.stroke_end(vec![sample(208.,150.,116.)]);
+    let painted=actual();
+    assert_ne!(painted.0,before.0);
+    assert!(painted.0.chunks_exact(4).any(|p|p[3]>0));
+    assert!(painted.1>before.1);
+    assert_eq!(gpu.errors(),0);
+    eprintln!("MODEL OIL ADMISSION NATIVE EXECUTED: real shown and flat model refusal, ordinary UV paint intact");
+}
+
+#[test]
 fn a_stroke_carried_where_it_changed_lands_as_one_carried_whole() {
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     for (name, model) in [("two parts", TWO_PARTS), ("cube", CUBE)] {
