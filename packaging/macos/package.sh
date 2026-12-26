@@ -73,6 +73,9 @@ for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
 done
 
 # ---- signing -------------------------------------------------------------------------------------
+# Report the actual completed package, not the requested signing mode.
+# The ad hoc signature belongs to the app; its containing DMG is unsigned.
+signing_mode=app-ad-hoc
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
   # the hardened runtime and a timestamp, as notarization wants; its one entitlement lets plugins'
   # code be compiled as it runs (without it they run on the interpreter)
@@ -113,6 +116,7 @@ done
 mv "$STAGE/ProCraft.app" "$APP"
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$DMG"
+  signing_mode=developer-id
 fi
 
 # ---- notarization --------------------------------------------------------------------------------
@@ -124,8 +128,23 @@ if [ -n "${APPLE_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+  signing_mode=developer-id-notarized
 fi
 
+# Verify the final image signature, including after stapling if requested.
+# Report nothing as completed if any signing, validation or packaging step failed.
+if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
+  codesign --verify --strict --verbose=2 "$DMG"
+fi
+[ -s "$DMG" ] || { echo "error: missing or empty final DMG" >&2; exit 1; }
 echo "wrote $DMG"
-echo "==> done"
 ls -l "$DIST"
+case "$signing_mode" in
+  app-ad-hoc) receipt="macOS package complete: verified ad hoc app signature; DMG unsigned, not notarized." ;;
+  developer-id) receipt="macOS package complete: verified Developer ID app and DMG signatures; not notarized." ;;
+  developer-id-notarized) receipt="macOS package complete: verified Developer ID app and DMG signatures; notarization ticket stapled and validated, Gatekeeper assessment passed." ;;
+esac
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$receipt" >>"$GITHUB_STEP_SUMMARY"; fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then printf 'signing_mode=%s\n' "$signing_mode" >>"$GITHUB_OUTPUT"; fi
+printf '%s\n' "$receipt"
+echo "==> done"

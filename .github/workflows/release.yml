@@ -94,6 +94,7 @@ jobs:
       - name: Check release and packaging contracts
         run: |
           bash packaging/release-test.sh
+          bash packaging/macos/signing-test.sh
           python3 packaging/android-release-verify.py --self-test
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
@@ -430,6 +431,7 @@ jobs:
     if: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
     outputs:
       artifact_id: ${{ steps.upload_macos.outputs.artifact-id }}
+      signing_mode: ${{ steps.package_macos.outputs.signing_mode }}
     continue-on-error: true
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
     runs-on: macos-15-intel
@@ -462,6 +464,7 @@ jobs:
         run: bash packaging/macos/signing.sh --setup
 
       - name: Package for macOS
+        id: package_macos
         env:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           BUILD: ${{ needs.resolve-release.outputs.build }}
@@ -700,6 +703,7 @@ jobs:
       LINUX_ARM_STATUS: ${{ needs.linux-aarch64.result }}
       MAC_STATUS: ${{ needs.macos.result }}
       MAC_ARTIFACT: ${{ needs.macos.outputs.artifact_id }}
+      MAC_SIGNING_MODE: ${{ needs.macos.outputs.signing_mode }}
       IPAD_STATUS: ${{ needs.ipados.result }}
       IPAD_ARTIFACT: ${{ needs.ipados.outputs.artifact_id }}
       REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
@@ -719,6 +723,12 @@ jobs:
             echo "- macOS: $MAC_STATUS"
             if [ -n "$MAC_ARTIFACT" ]; then
               echo "  - Universal DMG uploaded (artifact ID $MAC_ARTIFACT)."
+              case "$MAC_SIGNING_MODE" in
+                app-ad-hoc) echo "  - Verified ad hoc app signature; DMG unsigned, not notarized." ;;
+                developer-id) echo "  - Verified Developer ID app and DMG signatures; not notarized." ;;
+                developer-id-notarized) echo "  - Verified Developer ID signatures; notarization ticket stapled and validated, Gatekeeper assessment passed." ;;
+                *) echo "  - No recognized completed package signing receipt; signing/notarization not inferred." ;;
+              esac
             else
               echo "  - No universal DMG upload receipt."
               if [ "$REPOSITORY_PRIVATE" = true ]; then

@@ -19,7 +19,7 @@ summary() { [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "$1" >>"$GITHUB_STEP_SUMMA
 case "${1:-}" in
 --setup)
   if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
-    summary "macOS: no Developer ID secrets: signed ad hoc, not notarized"
+    summary "macOS signing setup: no Developer ID certificate; ad hoc app signing planned, notarization not requested. Packaging pending."
     exit 0
   fi
   : "${APPLE_CERTIFICATE_PASSWORD:?set APPLE_CERTIFICATE_PASSWORD with APPLE_CERTIFICATE_P12}"
@@ -49,9 +49,9 @@ case "${1:-}" in
       echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
       echo "APPLE_API_ISSUER_ID=$APPLE_API_ISSUER"
     } >>"$GITHUB_ENV"
-    summary "macOS: signed with a Developer ID and notarized"
+    summary "macOS signing setup: Developer ID and notary credentials configured. Signing and notarization pending packaging."
   else
-    summary "macOS: signed with a Developer ID, not notarized (no API key)"
+    summary "macOS signing setup: Developer ID configured; notarization not requested (no API key). Signing pending packaging."
   fi
   ;;
 --cleanup)
