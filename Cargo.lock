@@ -2827,6 +2827,129 @@ dependencies = [
 ]
 
 [[package]]
+name = "menrva-bindgen"
+version = "0.0.1"
+dependencies = [
+ "uniffi",
+]
+
+[[package]]
+name = "menrva-core"
+version = "0.0.1"
+dependencies = [
+ "android_logger",
+ "cosmic-text",
+ "craft-plugin-host",
+ "dhat",
+ "image",
+ "jni-sys 0.3.1",
+ "libc",
+ "log",
+ "menrva-engine",
+ "menrva-gpu",
+ "miniz_oxide 0.8.9",
+ "ndk",
+ "objc2 0.6.5",
+ "parking_lot",
+ "png",
+ "pollster",
+ "qrcode",
+ "quote",
+ "raw-window-handle",
+ "roxmltree",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "swash",
+ "syn 2.0.119",
+ "thiserror 2.0.21",
+ "tiny-skia 0.12.0",
+ "unicode-segmentation",
+ "uniffi",
+ "wat",
+]
+
+[[package]]
+name = "menrva-desktop"
+version = "0.0.1"
+dependencies = [
+ "arboard",
+ "block2 0.6.2",
+ "chrono",
+ "clipboard-win",
+ "drag",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "env_logger",
+ "image",
+ "libc",
+ "libloading",
+ "log",
+ "menrva-core",
+ "menrva-engine",
+ "menrva-gpu",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-text",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "png",
+ "resvg",
+ "rfd",
+ "rustix 1.1.5",
+ "swash",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wgpu",
+ "windows 0.62.2",
+ "winit",
+ "winresource",
+ "wry",
+ "x11rb",
+]
+
+[[package]]
+name = "menrva-engine"
+version = "0.0.1"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "menrva-gpu"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "log",
+ "menrva-engine",
+ "pollster",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "menrva-web-view"
+version = "0.0.1"
+dependencies = [
+ "gtk",
+ "libloading",
+ "wry",
+ "x11-dl",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3943,129 +4066,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "menrva-bindgen"
-version = "0.0.1"
-dependencies = [
- "uniffi",
-]
-
-[[package]]
-name = "menrva-core"
-version = "0.0.1"
-dependencies = [
- "android_logger",
- "cosmic-text",
- "craft-plugin-host",
- "dhat",
- "image",
- "jni-sys 0.3.1",
- "libc",
- "log",
- "miniz_oxide 0.8.9",
- "ndk",
- "objc2 0.6.5",
- "parking_lot",
- "png",
- "pollster",
- "menrva-engine",
- "menrva-gpu",
- "qrcode",
- "quote",
- "raw-window-handle",
- "roxmltree",
- "rustix 1.1.5",
- "serde",
- "serde_json",
- "sha2",
- "swash",
- "syn 2.0.119",
- "thiserror 2.0.21",
- "tiny-skia 0.12.0",
- "unicode-segmentation",
- "uniffi",
- "wat",
-]
-
-[[package]]
-name = "menrva-desktop"
-version = "0.0.1"
-dependencies = [
- "arboard",
- "block2 0.6.2",
- "chrono",
- "clipboard-win",
- "drag",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "env_logger",
- "image",
- "libc",
- "libloading",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-text",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "png",
- "menrva-core",
- "menrva-engine",
- "menrva-gpu",
- "resvg",
- "rfd",
- "rustix 1.1.5",
- "swash",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wgpu",
- "windows 0.62.2",
- "winit",
- "winresource",
- "wry",
- "x11rb",
-]
-
-[[package]]
-name = "menrva-engine"
-version = "0.0.1"
-dependencies = [
- "miniz_oxide 0.8.9",
- "qrcode",
- "rqrr",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "menrva-gpu"
-version = "0.0.1"
-dependencies = [
- "bytemuck",
- "log",
- "pollster",
- "menrva-engine",
- "thiserror 2.0.21",
- "wgpu",
-]
-
-[[package]]
-name = "menrva-web-view"
-version = "0.0.1"
-dependencies = [
- "gtk",
- "libloading",
- "wry",
- "x11-dl",
 ]
 
 [[package]]

@@ -93,6 +93,56 @@ fn a_psd_comes_in_a_layer_at_a_time_as_the_files_the_artwork_opens_and_is_only_r
 }
 
 #[test]
+fn psd_import_retains_editable_uniform_multiply_and_unknown_blend_pixels_after_reopen() {
+    let root = folder("psd-editable-blend-import");
+    let (w, h) = (4, 4);
+    // The writer takes straight RGBA. Reopened native bytes must be premultiplied.
+    let base = [17, 35, 63, 255].repeat(16);
+    let mut source_dot = vec![0; 16 * 4];
+    source_dot[..4].copy_from_slice(&[128, 64, 32, 128]);
+    let mut dot = source_dot.clone();
+    dot[..4].copy_from_slice(&[64, 32, 16, 128]);
+    let layers = [
+        layer("Soft source", PsdKind::Pixels { rgba: &source_dot, mask: None }),
+        PsdLayer { blend: BlendMode::Multiply, ..layer("Solid Multiply", PsdKind::Pixels { rgba: &base, mask: None }) },
+    ];
+    let mut bytes = psd(w, h, 72.0, &[], &layers, &base, None);
+    // Change one genuine layer record's blend key to an unsupported literal.
+    let keys: Vec<_> = bytes.windows(8).enumerate()
+        .filter_map(|(i, s)| (s == b"8BIMnorm").then_some(i)).collect();
+    assert_eq!(keys.len(), 1);
+    bytes[keys[0] + 4..keys[0] + 8].copy_from_slice(b"uNkn");
+    let art = menrva_engine::psd::open(bytes.as_slice()).unwrap();
+    let [bottom, top] = art.document.layers() else { panic!("two native paint layers") };
+    assert_eq!(art.blend_approximations(), [
+        menrva_engine::psd::BlendApproximation { layer: top.id, source_key: *b"uNkn" },
+    ]);
+    let (bottom_id, top_id) = (bottom.id, top.id);
+    assert_eq!(art.pixels(bottom_id).unwrap(), base);
+    assert_eq!(art.pixels(top_id).unwrap(), dot);
+
+    let path = root.join("source.psd");
+    fs::write(&path, &bytes).unwrap();
+    let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+    let dir = store.new_folder(None);
+    assert_eq!(import_psd(path.to_string_lossy().into_owned(), dir.clone(), "Editable".to_owned()), PsdOutcome::Imported);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(listed(&store), ["Editable"]);
+    let session = CanvasSession::open(dir.clone()).unwrap();
+    let state = session.shared.lock();
+    assert!(!state.doc.background_visible);
+    let [bottom, top] = state.doc.layers() else { panic!("reopened editable layers missing") };
+    assert_eq!((bottom.id, bottom.name.as_str(), bottom.blend), (bottom_id, "Solid Multiply", BlendMode::Multiply));
+    assert_eq!((top.id, top.name.as_str(), top.blend), (top_id, "Soft source", BlendMode::Normal));
+    let pixels = |id| state.pending_pixels.iter().find(|(i, _)| *i == id).unwrap().1.clone().pixels(w, h).unwrap();
+    assert_eq!(pixels(bottom_id), base);
+    assert_eq!(pixels(top_id), dot);
+    drop(state);
+    drop(session);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothing() {
     // 1001 layers: past the most a canvas of any size holds (1000) on any device; such a file is
     // turned away whole (neither the layers up to the cap nor the rest merged come in)

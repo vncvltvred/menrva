@@ -5,8 +5,13 @@
 //!
 //! What comes in is each layer's own pixels: effects, vector masks (beyond the mask the file
 //! renders from one), adjustments and fill opacity are left out, and so is a layer with no pixels
-//! on the canvas. A bottom layer of one opaque colour over the whole canvas becomes the canvas's
-//! background colour; otherwise the background is hidden. A file with no layers to bring, or whose
+//! on the canvas. A bottom layer of one opaque colour over the whole canvas with the exact Normal
+//! blend key becomes the canvas's background colour; other blend modes stay editable. Unsupported
+//! paint blend keys are approximated as Normal, with their exact keys and layer IDs reported by
+//! [`PsdArtwork::blend_approximations`], not silently treated as an ordinary Normal source.
+//! Representable group blend modes and opacity stay editable too; unsupported group isolation,
+//! pass-through opacity and clipping are reported by [`PsdArtwork::composition_approximations`].
+//! A file with no layers to bring, or whose
 //! layers can't be read, comes in as one layer of its flattened picture.
 //!
 //! A file is never read whole ([`Source`]): its layers' records first, then each layer's pixels as
@@ -36,7 +41,7 @@ use crate::profile::Profile;
 #[derive(Debug, PartialEq, Eq)]
 pub enum PsdError {
     NotAPsd,
-    /// A kind of picture not read here (bitmap, indexed, Lab, 32 bits a channel...).
+    /// A colour mode or sample depth not admitted by this parser.
     Unsupported(&'static str),
     Damaged(&'static str),
     /// Larger than a canvas can be on this device: its sides, or a layer's memory beyond what the
@@ -235,6 +240,43 @@ pub struct PsdArtwork<'s, S: Source + ?Sized> {
     flat: Option<Vec<u8>>,
     /// The layers' records couldn't be read: the flattened picture came in instead.
     pub salvaged: bool,
+    blend_approximations: Vec<BlendApproximation>,
+    composition_approximations: Vec<CompositionApproximation>,
+}
+
+/// One imported editable paint/text layer whose source blend key cannot be represented.
+/// Its pixels, name and layer identity survive; only its blending is approximated as Normal.
+/// The source key is reported on import, not claimed to round-trip through the native format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendApproximation {
+    pub layer: LayerId,
+    pub source_key: [u8; 4],
+}
+
+/// Explicit non-destructive approximations of imported group composition or clipping.
+/// These are import diagnostics, not new native blend modes or round-trip metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositionApproximation {
+    UnknownGroupBlend { layer: LayerId, source_key: [u8; 4] },
+    /// Menrva's Normal full-opacity groups pass through their backdrop.
+    FullOpacityNormalIsolation { layer: LayerId },
+    /// Menrva composites a partial-opacity group in isolation, even if its source passes through.
+    PartialOpacityPassThrough { layer: LayerId, opacity: u8 },
+    GroupClippingDropped { layer: LayerId },
+    /// A clipped paint layer had no representable paint base (e.g. a group).
+    PaintClippingDropped { layer: LayerId },
+    /// The embedded divider blend signature/key couldn't be read; the header key was used.
+    MalformedDividerBlend { layer: LayerId },
+}
+
+impl CompositionApproximation {
+    pub fn layer(self) -> LayerId {
+        match self {
+            Self::UnknownGroupBlend { layer, .. } | Self::FullOpacityNormalIsolation { layer }
+            | Self::PartialOpacityPassThrough { layer, .. } | Self::GroupClippingDropped { layer }
+            | Self::PaintClippingDropped { layer } | Self::MalformedDividerBlend { layer } => layer,
+        }
+    }
 }
 
 /// Where a layer's pixels come from.
@@ -249,6 +291,18 @@ enum Pixels {
 }
 
 impl<S: Source + ?Sized> PsdArtwork<'_, S> {
+    /// Paint (including editable text) blend modes that were approximated as Normal.
+    /// Group composition and other PSD limitations remain separate.
+    pub fn blend_approximations(&self) -> &[BlendApproximation] {
+        &self.blend_approximations
+    }
+
+    /// Unsupported group semantics or clipping dropped by native admission.
+    /// The group, children and paint pixels remain editable; no layer is flattened for these.
+    pub fn composition_approximations(&self) -> &[CompositionApproximation] {
+        &self.composition_approximations
+    }
+
     /// The layers that have pixels of their own to read, bottom first (the others start clear).
     pub fn layers_with_pixels(&self) -> Vec<LayerId> {
         self.sources.iter().map(|(id, _)| *id).collect()
@@ -314,10 +368,14 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
             layers: vec![paint_layer(id, "Layer 1".to_owned(), None)],
             pixels: vec![(id, Pixels::Flat)],
             top: Some(id),
+            blend_approximations: Vec::new(),
+            composition_approximations: Vec::new(),
         };
         flat = Some(premultiplied(&picture));
     }
-    let Plan { layers, pixels, top } = made;
+    let Plan { layers, pixels, top, blend_approximations, mut composition_approximations } = made;
+    let clipped_paint: Vec<_> = layers.iter()
+        .filter(|l| l.kind == LayerKind::Paint && l.clipped).map(|l| l.id).collect();
     let mut document = Document::from_layers(w, h, layers, top.unwrap_or(LayerId(1)));
     // white and hidden unless the bottom layer was all one colour
     document.background = background.map_or([1.0; 3], |c| c.map(|v| f32::from(v) / 255.0));
@@ -337,9 +395,28 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
     }
     // a layer the document gained (when only groups came) starts clear
     let document = document.repaired();
+    // The renderer allocates two full-sized textures at every depth down to the deepest
+    // isolated group. Keep this newly admitted resource bounded by the same layer budget.
+    // Previously all imported groups passed through, so they incurred no isolation scratch.
+    let isolated_levels = document.layers().iter()
+        .filter(|l| l.kind == LayerKind::Group && !l.passes_through())
+        .map(|l| document.depth(l.id) + 1).max().unwrap_or(0);
+    if isolated_levels != 0 {
+        let paint_cap = cap.saturating_sub(isolated_levels.saturating_mul(2));
+        if document.pixel_layer_ids().count() > paint_cap {
+            return Err(PsdError::TooManyLayers(paint_cap));
+        }
+    }
+    for id in clipped_paint {
+        if document.layer(id).is_some_and(|l| !l.clipped) {
+            composition_approximations.push(CompositionApproximation::PaintClippingDropped { layer: id });
+        }
+    }
     let sources: Vec<(LayerId, Pixels)> = pixels.into_iter().filter(|(id, _)| document.layer(*id).is_some()).collect();
     let salvaged = psd.records_damaged;
-    Ok(PsdArtwork { psd, document, sources, flat, salvaged })
+    let blend_approximations = blend_approximations.into_iter().filter(|a| document.layer(a.layer).is_some()).collect();
+    composition_approximations.retain(|a| document.layer(a.layer()).is_some());
+    Ok(PsdArtwork { psd, document, sources, flat, salvaged, blend_approximations, composition_approximations })
 }
 
 /// Reads a PSD or PSB in memory whole: its document and every layer's pixels.
@@ -483,6 +560,9 @@ struct Record {
     name: String,
     /// A group's marker: 1 open, 2 closed, 3 the end of one (below its layers).
     section: Option<u32>,
+    /// The optional group's effective blend key from its section divider (8BIM + key).
+    section_blend: Option<[u8; 4]>,
+    section_blend_invalid: bool,
     /// What is locked: bit 0 transparency, bit 1 pixels, bit 2 position; past 6 all of it.
     protection: u32,
     /// A text layer's text, if it can be edited as text.
@@ -670,6 +750,8 @@ fn layer_info<S: Source + ?Sized>(mut c: Cursor<'_, S>, f: &Format) -> Result<Ve
             mask: None,
             name: String::new(),
             section: None,
+            section_blend: None,
+            section_blend_invalid: false,
             protection: 0,
             text: None,
         };
@@ -726,8 +808,21 @@ fn read_extra<S: Source + ?Sized>(mut x: Cursor<'_, S>, f: &Format, record: &mut
                     record.name = unicode;
                 }
             }
-            // a group's marker, or (a group in a group, as some write it) a nested one's
-            b"lsct" | b"lsdk" => record.section = b.data.u32(),
+            // A group's marker, optionally followed by 8BIM and its blend key. Prefer the
+            // effective divider key over the record header when actually present and valid.
+            // Four-byte dividers (including our writer's) retain the header as a fallback.
+            // Some nested folders use lsdk: accept the same guarded signature/key layout.
+            b"lsct" | b"lsdk" => {
+                record.section = b.data.u32();
+                record.section_blend = None;
+                record.section_blend_invalid = false;
+                if matches!(record.section, Some(1 | 2)) && b.data.remaining() != 0 {
+                    if b.data.remaining() >= 8 && b.data.array::<4>() == Some(*b"8BIM") {
+                        record.section_blend = b.data.array::<4>();
+                    }
+                    record.section_blend_invalid = record.section_blend.is_none();
+                }
+            }
             b"lspf" => record.protection = b.data.u32().unwrap_or(0),
             b"TySh" if b.data.remaining() <= MOST_TEXT => {
                 record.text = b.data.bytes(b.data.remaining()).and_then(|data| text::layer_text(&data));
@@ -827,10 +922,13 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
         Some(out)
     }
 
-    /// The colour of a layer that shows as one opaque colour over the whole canvas: a background.
+    /// The colour of an exactly Normal layer that shows as one opaque colour over the whole
+    /// canvas: a background. An unsupported key that would display as Normal is not equivalent:
+    /// the editable layer and the import approximation diagnostic must both survive.
     fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
         let f = &self.format;
-        let shown_as_is = !r.hidden && r.opacity == 255 && r.text.is_none() && r.section.is_none_or(|s| s == 0);
+        let shown_as_is = r.blend == *b"norm" && !r.hidden && r.opacity == 255
+            && r.text.is_none() && r.section.is_none_or(|s| s == 0);
         let unmasked = r.mask().is_none_or(|m| m.hidden);
         let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
         let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
@@ -1321,12 +1419,16 @@ struct Plan {
     layers: Vec<Layer>,
     pixels: Vec<(LayerId, Pixels)>,
     top: Option<LayerId>,
+    blend_approximations: Vec<BlendApproximation>,
+    composition_approximations: Vec<CompositionApproximation>,
 }
 
 /// The document's layers from the records; the bottom one left out if it is the `background`.
 fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
     let mut layers = Vec::new();
     let mut pixels = Vec::new();
+    let mut blend_approximations = Vec::new();
+    let mut composition_approximations = Vec::new();
     let mut next = 1u64;
     let mut new_id = || {
         next += 1;
@@ -1343,15 +1445,42 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
                 open.push(new_id());
                 continue;
             }
-            // a group keeps its name, whether it is open, hidden or locked; not its blend mode,
-            // opacity or clipping
+            // Preserve representable group blend and opacity, not by moving either to its
+            // children. The existing compositor isolates non-Normal or partial-opacity groups.
             Some(1 | 2) => {
                 let id = open.pop().unwrap_or_else(&mut new_id);
+                let key = r.section_blend.unwrap_or(r.blend);
+                if r.section_blend_invalid {
+                    composition_approximations.push(CompositionApproximation::MalformedDividerBlend { layer: id });
+                }
+                let blend = if key == *b"pass" {
+                    if r.opacity != 255 {
+                        composition_approximations.push(CompositionApproximation::PartialOpacityPassThrough {
+                            layer: id, opacity: r.opacity,
+                        });
+                    }
+                    BlendMode::Normal
+                } else if let Some(mode) = blend_mode(&key) {
+                    if mode == BlendMode::Normal && r.opacity == 255 {
+                        composition_approximations.push(CompositionApproximation::FullOpacityNormalIsolation { layer: id });
+                    }
+                    mode
+                } else {
+                    composition_approximations.push(CompositionApproximation::UnknownGroupBlend { layer: id, source_key: key });
+                    BlendMode::Normal
+                };
+                // The native clipping model admits only paint onto paint. A clipped group
+                // remains an editable group, not a flattened or falsely clipped raster.
+                if r.clipped {
+                    composition_approximations.push(CompositionApproximation::GroupClippingDropped { layer: id });
+                }
                 layers.push(Layer {
                     kind: LayerKind::Group,
                     visible: !r.hidden,
                     locked: r.locked(),
                     collapsed: r.section == Some(2),
+                    blend,
+                    opacity: f32::from(r.opacity) / 255.0,
                     ..paint_layer(id, name, open.last().copied())
                 });
                 continue;
@@ -1368,10 +1497,14 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
             continue;
         }
         let id = new_id();
+        let blend = blend_mode(&r.blend).unwrap_or_else(|| {
+            blend_approximations.push(BlendApproximation { layer: id, source_key: r.blend });
+            BlendMode::Normal
+        });
         layers.push(Layer {
             visible: !r.hidden,
             opacity: f32::from(r.opacity) / 255.0,
-            blend: blend_mode(&r.blend),
+            blend,
             clipped: r.clipped,
             locked: r.locked(),
             alpha_lock: r.alpha_locked(),
@@ -1394,12 +1527,14 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
             pixels.push((mid, Pixels::Mask(i)));
         }
     }
-    Plan { layers, pixels, top }
+    Plan { layers, pixels, top, blend_approximations, composition_approximations }
 }
 
-/// A blend mode from its key (pass-through groups, dissolve and anything unknown: normal).
-fn blend_mode(key: &[u8; 4]) -> BlendMode {
-    match key {
+/// A supported paint blend mode from its literal PSD key. Dissolve, pass-through on paint,
+/// and unknown bytes need an explicit import approximation, not a Normal source identity.
+fn blend_mode(key: &[u8; 4]) -> Option<BlendMode> {
+    Some(match key {
+        b"norm" => BlendMode::Normal,
         b"mul " => BlendMode::Multiply,
         b"dark" => BlendMode::Darken,
         b"idiv" => BlendMode::ColorBurn,
@@ -1425,8 +1560,8 @@ fn blend_mode(key: &[u8; 4]) -> BlendMode {
         b"sat " => BlendMode::Saturation,
         b"colr" => BlendMode::Color,
         b"lum " => BlendMode::Luminosity,
-        _ => BlendMode::Normal,
-    }
+        _ => return None,
+    })
 }
 
 /// How much a cursor reads ahead at once.

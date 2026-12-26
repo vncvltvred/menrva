@@ -941,9 +941,9 @@ fn open_psd(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
             Err(menrva_core::trf("It has more layers than a canvas its size holds ({0}).", &[("0", &most)]))
         }
         PsdOutcome::TooLarge => Err(tr("Its canvas is larger than this computer can hold.").into()),
-        PsdOutcome::Unsupported => {
-            Err(tr("This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel).").into())
-        }
+        // The parser admits bitmap, indexed, Lab and 32-bit samples. Use
+        // the established translated mobile refusal for the kinds it cannot read.
+        PsdOutcome::Unsupported => Err(tr("This kind of PSD can't be opened.").into()),
         PsdOutcome::Unreadable => Err(tr("It isn't a PSD, or it's damaged.").into()),
     };
     // the opened artwork holds its layers' files by now
@@ -2172,6 +2172,87 @@ mod tests {
         std::fs::write(&a,b"a").unwrap();std::fs::write(&b,b"b").unwrap();
         assert!(open_model(&model,&[model.clone(),a,b]).is_err(),"case-insensitive basename collision must refuse");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn actual_desktop_psd_refusal_does_not_claim_supported_modes_are_unsupported(){
+        use menrva_engine::psd::{self,PsdError};
+        // Independent minimal PSD/PSB header, zero image resources and layer
+        // section, genuine uncompressed planar merged picture, 2x1. No
+        // writer that assumes RGB can accidentally validate the wrong header.
+        fn raw(big:bool,mode:u16,depth:u16,channels:u16,table:&[u8],planes:&[u8])->Vec<u8>{
+            let mut out=b"8BPS".to_vec();
+            out.extend_from_slice(&(if big{2u16}else{1}).to_be_bytes());
+            out.extend_from_slice(&[0;6]);
+            out.extend_from_slice(&channels.to_be_bytes());
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&2u32.to_be_bytes());
+            out.extend_from_slice(&depth.to_be_bytes());
+            out.extend_from_slice(&mode.to_be_bytes());
+            out.extend_from_slice(&(table.len()as u32).to_be_bytes());
+            out.extend_from_slice(table);
+            out.extend_from_slice(&0u32.to_be_bytes()); // image resources
+            if big{out.extend_from_slice(&0u64.to_be_bytes());}
+            else{out.extend_from_slice(&0u32.to_be_bytes());}
+            out.extend_from_slice(&0u16.to_be_bytes()); // raw compression
+            out.extend_from_slice(planes);
+            out
+        }
+        let root=folder("psd-actual-supported-refusal");
+        let mut table=vec![0;768];
+        (table[5],table[256+5],table[512+5])=(10,20,30);
+        (table[9],table[256+9],table[512+9])=(80,90,100);
+        let f32s=[1.0f32,0.0,0.0,1.0,0.0,0.0].into_iter()
+            .flat_map(f32::to_be_bytes).collect::<Vec<_>>();
+        let gallery=menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        for big in [false,true]{
+            let cases:[(&str,Vec<u8>,[u8;8]);5]=[
+                ("bitmap",raw(big,0,1,1,&[],&[0b1000_0000]),[0,0,0,255,255,255,255,255]),
+                ("grey",raw(big,1,8,1,&[],&[19,197]),[19,19,19,255,197,197,197,255]),
+                ("indexed",raw(big,2,8,1,&table,&[5,9]),[10,20,30,255,80,90,100,255]),
+                ("lab",raw(big,9,8,3,&[],&[0,255,128,128,128,128]),[0,0,0,255,255,255,255,255]),
+                ("rgb-f32",raw(big,3,32,3,&[],&f32s),[255,0,0,255,0,255,0,255]),
+            ];
+            let ext=if big{"psb"}else{"psd"};
+            for (name,bytes,expected) in cases{
+                let path=root.join(format!("{name}.{ext}"));
+                std::fs::write(&path,&bytes).unwrap();
+                let parsed=psd::read(&bytes).expect("supported real planar sample");
+                assert_eq!(parsed.pixels.len(),1);
+                assert_eq!(parsed.pixels[0].1,expected);
+                let (session,package)=open_artwork_files(vec![path.clone()])
+                    .expect("actual desktop import accepts its supported modes");
+                assert!(package.is_none(),"opened PSD is an independent editable native artwork");
+                assert_eq!((session.info().width,session.info().height),(2,1));
+                assert!(session.layers().iter().any(|l|l.name=="Layer 1"));
+                drop(session);
+                assert_eq!(std::fs::read(&path).unwrap(),bytes);
+            }
+            for (name,bytes,reason) in [
+                ("multichannel",raw(big,7,8,3,&[],&[1,2,3,4,5,6]),"colour mode"),
+                ("bad-depth",raw(big,3,4,3,&[],&[1,2,3]),"bit depth"),
+            ]{
+                let path=root.join(format!("{name}.{ext}"));
+                std::fs::write(&path,&bytes).unwrap();
+                assert_eq!(psd::read(&bytes).err(),Some(PsdError::Unsupported(reason)));
+                let message=open_psd(&path,name).err().expect("actual desktop refusal");
+                // This is the exact reason forwarded through open_artwork_files'
+                // existing error dialog, shared with Android and iOS.
+                assert_eq!(message,tr("This kind of PSD can't be opened."));
+                let target=gallery.new_folder(None);
+                assert_eq!(import_psd(path.to_string_lossy().into_owned(),target.clone(),name.into()),PsdOutcome::Unsupported);
+                assert!(!Path::new(&target).join("artwork.json").exists());
+                assert!(!Path::new(&target).join("layers").exists());
+                assert!(gallery.list(None).is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(),bytes);
+            }
+        }
+        let damaged=root.join("damaged.psd");
+        std::fs::write(&damaged,b"not a PSD").unwrap();
+        assert_eq!(open_psd(&damaged,"damaged").err().unwrap(),tr("It isn't a PSD, or it's damaged."));
+        assert_eq!(std::fs::read(damaged).unwrap(),b"not a PSD");
+        drop(gallery);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

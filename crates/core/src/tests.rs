@@ -18083,6 +18083,54 @@ fn a_layered_psd_comes_in_as_an_artwork() {
 }
 
 #[test]
+fn psd_imported_group_opacity_and_blend_render_on_native_reopen_without_flattening() {
+    use menrva_engine::document::BlendMode;
+    use menrva_engine::formats::{PsdKind,PsdLayer,psd};
+    let gpu=headless_gpu().expect("native GPU required for imported group compositing");
+    let root=std::env::temp_dir().join(format!("menrva-psd-group-composite-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (w,h)=(32,32);
+    let mut red=[255,0,0,255].repeat((w*h) as usize);
+    red[..4].copy_from_slice(&[0,0,255,255]); // retain an actual paint base, not background promotion
+    let grey=[128,128,128,255].repeat((w*h) as usize);
+    let half=128.0/255.0;
+    for (n,(group_mode,opacity,child_mode,expected)) in [
+        (BlendMode::Normal,1.0,BlendMode::Multiply,[128,0,0,255]), // writer emits true pass-through
+        (BlendMode::Multiply,half,BlendMode::Normal,[191,0,0,255]), // isolated group multiplies once
+        (BlendMode::Normal,half,BlendMode::Multiply,[191,64,64,255]), // isolated group fades once
+    ].into_iter().enumerate() {
+        let layers=[
+            PsdLayer{name:"Folder",kind:PsdKind::GroupStart{open:true},opacity,visible:true,blend:group_mode,clipped:false},
+            PsdLayer{name:"Child",kind:PsdKind::Pixels{rgba:&grey,mask:None},opacity:1.0,visible:true,blend:child_mode,clipped:false},
+            PsdLayer{name:"",kind:PsdKind::GroupEnd,opacity:1.0,visible:true,blend:BlendMode::Normal,clipped:false},
+            PsdLayer{name:"Base",kind:PsdKind::Pixels{rgba:&red,mask:None},opacity:1.0,visible:true,blend:BlendMode::Normal,clipped:false},
+        ];
+        let bytes=psd(w,h,72.0,&[],&layers,&red,None);
+        let read=menrva_engine::psd::open(bytes.as_slice()).unwrap();
+        assert!(read.composition_approximations().is_empty());
+        let path=root.join(format!("{n}.psd"));
+        let art=root.join(format!("art-{n}"));
+        std::fs::write(&path,&bytes).unwrap();
+        assert_eq!(crate::project::import_psd(path.to_string_lossy().into_owned(),
+            art.to_string_lossy().into_owned(),format!("Group {n}")),crate::project::PsdOutcome::Imported);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let s=opened_shown(&art.to_string_lossy(),w,true,&gpu);
+        let info=s.layers();
+        assert_eq!(info.len(),3,"editable group and two paint layers");
+        let group=info.iter().find(|l|l.name=="Folder").unwrap();
+        let child=info.iter().find(|l|l.name=="Child").unwrap();
+        assert_eq!(group.kind,crate::layers::LayerType::Group);
+        assert_eq!((group.blend,group.opacity),(group_mode.id(),opacity));
+        assert_eq!((child.blend,child.opacity,child.parent),(child_mode.id(),1.0,Some(group.id)));
+        let actual=pixel(&s,16,16);
+        assert!(actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=2),"{n}: {actual:?} vs {expected:?}");
+        drop(s);
+    }
+    let _=std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_layer_shown_alone_hides_the_others_until_solo_ends() {
     let Some(s) = session(100, 100) else { return };
     s.set_brush_size(0.4);

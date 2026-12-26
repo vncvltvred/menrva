@@ -4512,7 +4512,7 @@ pub enum PsdOutcome {
     },
     /// A canvas larger than this device holds (its sides, or a layer's memory).
     TooLarge,
-    /// A kind of PSD not read here (bitmap, indexed, Lab, 32 bits a channel).
+    /// A colour mode or sample depth not admitted by the PSD parser.
     Unsupported,
     /// Not a PSD, or damaged.
     Unreadable,
@@ -4613,6 +4613,25 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
     match write_psd_artwork(&art, Path::new(&dir), name) {
         Ok(()) => {
             importing.done();
+            let approximations = art.blend_approximations();
+            if !approximations.is_empty() {
+                log::warn!(
+                    "PSD import: {} editable paint layer blend mode(s) approximated as Normal; source keys are not round-tripped",
+                    approximations.len()
+                );
+                // Bound the diagnostic even for a file with many layers. Log raw key bytes and
+                // native IDs, not the imported file's layer names, paths or artwork contents.
+                for a in approximations.iter().take(8) {
+                    log::warn!("PSD import: layer {:?}, unsupported blend key {:02x?}", a.layer, a.source_key);
+                }
+            }
+            let approximations = art.composition_approximations();
+            if !approximations.is_empty() {
+                log::warn!("PSD import: {} group composition or clipping approximation(s); layers remain editable", approximations.len());
+                for a in approximations.iter().take(8) {
+                    log::warn!("PSD import composition approximation: {a:?}");
+                }
+            }
             PsdOutcome::Imported
         }
         Err(e) => {

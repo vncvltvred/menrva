@@ -37,7 +37,10 @@ fn safe_path(s:&str)->bool{
 }
 fn layer_path(s:&str)->bool{safe_path(s)&&s.starts_with("data/")&&s.ends_with(".png")}
 fn name(s:&str)->Result<String>{
-    if s.trim().is_empty()||s.chars().count()>256||s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){
+    // Keep our existing control-character restrictions and also reject the
+    // two remaining non-XML-1.0 scalar values representable in a Rust str.
+    if s.trim().is_empty()||s.chars().count()>256||s.chars().any(|c|
+        (c.is_control()&&!matches!(c,'\n'|'\r'|'\t'))||matches!(c,'\u{fffe}'|'\u{ffff}')){
         return Err(unsupported());
     }
     Ok(s.to_owned())
@@ -103,11 +106,15 @@ fn read_tree(n:Node<'_, '_>,depth:usize,l:&mut Limits)->Result<Entry>{
         _=>Err(unsupported()),
     }
 }
-fn parse_stack(bytes:&[u8])->Result<Stack>{
-    // Bound input and total attribute/markup count before an XML parser
-    // builds namespace/attribute tables. No DTD or resource resolver.
+// Conservative raw-byte budgets, before the XML parser can allocate
+// namespace/attribute tables. The same limits apply to our own output.
+fn xml_budget(bytes:&[u8])->Result<()>{
     if bytes.len()>MAX_XML||bytes.iter().filter(|&&b|b==b'=').count()>2048
         ||bytes.iter().filter(|&&b|b==b'<').count()>1024{return Err(limit());}
+    Ok(())
+}
+fn parse_stack(bytes:&[u8])->Result<Stack>{
+    xml_budget(bytes)?;
     let text=std::str::from_utf8(bytes).map_err(|_|invalid())?;
     let xml=roxmltree::Document::parse_with_options(text,roxmltree::ParsingOptions{
         allow_dtd:false,nodes_limit:1024,..Default::default()
@@ -379,6 +386,9 @@ fn xml_name(s:&str)->String{
     for c in s.chars(){
         match c{'&'=>out.push_str("&amp;"),'<'=>out.push_str("&lt;"),'>'=>out.push_str("&gt;"),
             '"'=>out.push_str("&quot;"),'\''=>out.push_str("&apos;"),
+            // Attribute data is not an attribute delimiter. Preserve the
+            // name exactly, but don't consume the reader's raw '=' budget.
+            '='=>out.push_str("&#61;"),
             '\n'=>out.push_str("&#10;"),'\r'=>out.push_str("&#13;"),'\t'=>out.push_str("&#9;"),
             _=>out.push(c)}
     }
@@ -456,7 +466,8 @@ fn export_stack(doc:&Document)->Result<(String,Vec<RenderLayer>)>{
         sources.push(RenderLayer{path,id:None});
     }
     xml.push_str("</stack>\n</image>\n");
-    if xml.len()>MAX_XML||full as u64*sources.len()as u64>MAX_TOTAL{return Err(limit());}
+    xml_budget(xml.as_bytes())?;
+    if full as u64*sources.len()as u64>MAX_TOTAL{return Err(limit());}
     Ok((xml,sources))
 }
 fn mobile(s:String)->MobileError{file_error(crate::message!("writing OpenRaster"),s)}
@@ -567,6 +578,103 @@ mod tests{
         std::fs::create_dir_all(&p).unwrap();p
     }
     fn at(p:&[u8],x:usize,y:usize)->[u8;4]{p[(y*8+x)*4..(y*8+x+1)*4].try_into().unwrap()}
+
+    #[test]
+    fn openraster_name_escape_and_raw_xml_budgets_are_symmetric(){
+        let original="Study == <&> \"' \t\n\r é 雪 🦋";
+        assert_eq!(name(original).unwrap(),original);
+        let escaped=xml_name(original);
+        assert!(escaped.contains("&#61;&#61;"));
+        assert!(!escaped.contains('='));
+        let xml=format!("<image version=\"0.0.6\" w=\"1\" h=\"1\"><stack><layer name=\"{escaped}\" src=\"data/x.png\"/></stack></image>");
+        let parsed=parse_stack(xml.as_bytes()).unwrap();
+        let [Entry::Paint{props,..}]=parsed.entries.as_slice() else{panic!("one paint layer")};
+        assert_eq!(props.name,original);
+        for bad in ["a\0b","a\u{000b}b","a\u{0085}b","a\u{fffe}b","a\u{ffff}b"]{
+            assert!(name(bad).is_err());
+        }
+        assert!(xml_budget(&vec![b'=';2048]).is_ok());
+        assert!(xml_budget(&vec![b'=';2049]).is_err());
+        assert!(xml_budget(&vec![b'<';1024]).is_ok());
+        assert!(xml_budget(&vec![b'<';1025]).is_err());
+        assert!(xml_budget(&vec![b' ';MAX_XML]).is_ok());
+        assert!(xml_budget(&vec![b' ';MAX_XML+1]).is_err());
+        // Genuine attribute delimiters remain bounded before parser allocation.
+        let flood=(0..2049).map(|i|format!(" a{i}=\"x\"")).collect::<String>();
+        let oversized=format!("<image {flood} w=\"1\" h=\"1\"><stack><layer src=\"data/x.png\"/></stack></image>");
+        assert!(oversized.len()<MAX_XML);
+        assert!(parse_stack(oversized.as_bytes()).is_err());
+        // Escaping may expand valid metadata past MAX_XML. Refuse rather than
+        // publish output which we cannot subsequently import or truncate names.
+        let mut doc=Document::new(1,1);doc.background_visible=false;doc.dpi=144.0;
+        for n in 0..MAX_NODES{
+            let id=if n==0{doc.current()}else{doc.add_layer()};
+            assert!(doc.rename(id,&"=".repeat(256)));
+        }
+        assert!(export_stack(&doc).is_err());
+    }
+
+    #[test]
+    fn actual_openraster_self_export_preserves_equals_names_and_refuses_invalid_xml(){
+        use crate::history_size_tests::{gpu,show,text};
+        let gpu=gpu().expect("actual native GPU required for OpenRaster name roundtrip");
+        let dir=root("openraster-equals-native");
+        let mut doc=Document::new(8,8);doc.background_visible=false;doc.dpi=144.0;
+        let mut expected=Vec::new();let mut source_pixels=Vec::new();let mut composite=vec![0;8*8*4];
+        // Each name is <=256 characters, yet together the literal equals
+        // in names alone would exceed the reader's untouched 2048-byte guard.
+        for i in 0..12u8{
+            let id=if i==0{doc.current()}else{doc.add_layer()};
+            let label=format!("Study {i:02} {} <&> \"' \t\n\r é 雪 🦋","=".repeat(200));
+            assert!(doc.rename(id,&label));
+            let colour=[i*17,255-i*11,60,255];
+            let at=usize::from(i)*4;
+            let mut pixels=vec![0;8*8*4];pixels[at..at+4].copy_from_slice(&colour);
+            composite[at..at+4].copy_from_slice(&colour);
+            expected.push((label,pixels.clone()));source_pixels.push((id,pixels));
+        }
+        assert!(expected.iter().map(|(name,_)|name.matches('=').count()).sum::<usize>()>2048);
+        let s=CanvasSession::with_document(doc,"Equals name study".to_owned(),source_pixels);
+        show(&s,&gpu);
+        let snapshot=|session:&CanvasSession|{
+            let mut guard=session.shared.lock();let state=&mut *guard;
+            let(c,g)=(state.canvas.as_mut().unwrap(),state.gpu.as_ref().unwrap());
+            c.render(g,&mut state.doc,None);
+            let layers=state.doc.layers().iter().map(|l|(l.name.clone(),c.read_layer(g,l.id).unwrap())).collect::<Vec<_>>();
+            let chosen=state.doc.layer(state.doc.current()).unwrap().name.clone();
+            (layers,c.read_composite(g).unwrap(),chosen,state.doc.dpi)
+        };
+        let before=(expected,composite,format!("Study 11 {} <&> \"' \t\n\r é 雪 🦋","=".repeat(200)),144.0);
+        assert_eq!(snapshot(&s),before);
+        let target=dir.join("roundtrip.ora");let edits=s.edits();
+        // The public native export and import owners, not a replacement codec.
+        s.export_openraster(text(&target)).unwrap();
+        assert_eq!(s.edits(),edits);assert_eq!(snapshot(&s),before);
+        let (zip,stack)=archive(&target).unwrap();
+        let xml=zip.read("stack.xml").unwrap();
+        assert_eq!(std::str::from_utf8(&xml).unwrap().matches("&#61;").count(),2400);
+        assert!(xml.iter().filter(|&&b|b==b'=').count()<=2048);
+        assert_eq!(stack.entries.len(),12);
+        assert_eq!(decode_png(&zip.read(MERGED).unwrap()).unwrap().rgba,before.1);
+        drop(zip);
+        let reopened=super::open(&target,"reopened equals name").unwrap();
+        show(&reopened,&gpu);assert_eq!(snapshot(&reopened),before);drop(reopened);
+        // Native names are not all representable by XML 1.0. Reject before
+        // writing, leaving existing destinations and the source intact.
+        let original=std::fs::read(&target).unwrap();
+        let id=s.shared.lock().doc.current().0;
+        for bad in ["a\0b","a\u{000b}b","a\u{fffe}b","a\u{ffff}b"]{
+            assert!(s.rename_layer(id,bad.to_owned()));
+            let missing=dir.join("refused.ora");let edits=s.edits();
+            assert!(s.export_openraster(text(&missing)).is_err());assert!(!missing.exists());
+            assert!(s.export_openraster(text(&target)).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(),original);assert_eq!(s.edits(),edits);
+            assert!(s.layers().iter().any(|layer|layer.name==bad));
+        }
+        assert_eq!(gpu.errors(),0);
+        drop(s);std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("OPENRASTER EQUALS NAMES NATIVE EXECUTED: 12 exact layers and pixels, selected layer/DPI, unchanged output on invalid XML names");
+    }
 
     #[test]
     fn actual_openraster_native_offset_isolated_group_layer_roundtrip(){
