@@ -659,7 +659,13 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let wait = state.shared.plugins.upgrade().map_or(wait, |p| wait.mul_f64(p.timer_scale()));
             let wait = wait.max(LEAST_TIMER);
             let every = (method == "timers.every").then_some(wait);
-            Ok(json!({ "timer": state.shared.set_timer(wait, every) }))
+            let generation = if state.shared.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
+                let current = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?.folders().generation();
+                let captured = state.folder_generation.unwrap_or(current);
+                if captured != current { return Err(ApiError::refused("the folder selection changed")); }
+                Some(captured)
+            } else { None };
+            Ok(json!({ "timer": state.shared.set_timer_for(wait, every, generation) }))
         }
         "timers.cancel" => Ok(json!({ "cancelled": state.shared.cancel_timer(whole(&args, "timer")?) })),
         "http.request" => http_request(state, &args),
@@ -1417,8 +1423,12 @@ fn not_counted(state: &mut HostState, call: impl FnOnce(&HostState) -> Answer) -
 fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::FolderCall<'_>) -> Answer) -> Answer {
     let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
     let store = state.shared.store.as_deref().ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
+    let folders = plugins.folders();
+    let generation = state.folder_generation.unwrap_or_else(|| folders.generation());
+    if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
     let grants = plugins.folder_grants(&state.shared.id);
-    let access = plugins.folder_access().map(crate::folders::HostAccess);
+    if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
+    let access = plugins.folder_access().map(|access| crate::folders::HostAccess(access, folders, generation));
     let scratch = store.join(&state.shared.id).join(crate::plugin_file::PASSING);
     let data = data_folder(store, &state.shared.id);
     let at = craft_plugin_host::folders::FolderCall {

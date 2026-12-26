@@ -2080,9 +2080,125 @@ pub(crate) fn chosen_paths(dir: &Path, id: &str, key: &str) -> (PathBuf, PathBuf
 /// Where the folder picked for `key`, a `folder` control of plugin `id` kept in `dir`, is kept (as
 /// the app's folder access reads it), the name it was picked by, and what was written to it and read
 /// from it (interface 22). They go with the plugin.
-pub(crate) fn chosen_folder_paths(dir: &Path, id: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {
+fn legacy_folder_paths(dir: &Path, id: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {
     let folder = dir.join(id).join(CHOSEN);
     (folder.join(format!("{key}.folder")), folder.join(format!("{key}.name")), folder.join(format!("{key}.noted.json")))
+}
+
+/// One authoritative card selection. The location, visible label and receipt namespace are
+/// published together; None is an explicit revocation, never absence/fallback to a legacy file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChosenFolder {
+    pub(crate) location: String,
+    pub(crate) label: String,
+    /// None is a migrated legacy receipt; a new selection uses a fresh namespace.
+    generation: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FolderChoice {
+    version: u32,
+    choice: Option<ChosenFolder>,
+}
+
+pub(crate) fn folder_choice_path(dir: &Path, id: &str, key: &str) -> PathBuf {
+    dir.join(id).join(CHOSEN).join(format!("{key}.folder-choice.json"))
+}
+
+impl ChosenFolder {
+    pub(crate) fn records(&self, dir: &Path, id: &str, key: &str) -> PathBuf {
+        match &self.generation {
+            Some(generation) => dir.join(id).join(CHOSEN).join(format!("{key}.noted-{generation}.json")),
+            None => legacy_folder_paths(dir, id, key).2,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        !self.location.trim().is_empty() && !self.location.contains('\0')
+            && !self.label.trim().is_empty() && !self.label.chars().any(char::is_control)
+            && self.generation.as_deref().is_none_or(crate::gallery::is_fresh_name)
+    }
+}
+
+/// A read error or malformed committed selection must never fall back to a stale location.
+pub(crate) fn read_folder_choice(dir: &Path, id: &str, key: &str) -> std::io::Result<Option<ChosenFolder>> {
+    use std::io::{Error, ErrorKind};
+    let path = folder_choice_path(dir, id, key);
+    let read = |p: &Path| -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_file() && m.len() <= 1024 * 1024 => {
+                read_capped(p, 1024 * 1024).map(Some)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "cannot read chosen folder"))
+            }
+            Ok(_) => Err(Error::new(ErrorKind::InvalidData, "chosen folder is not a bounded regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(bytes) = read(&path)? {
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if value.get("choice").is_none() { return Err(Error::new(ErrorKind::InvalidData, "missing folder choice")); }
+        let saved: FolderChoice = serde_json::from_value(value).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if saved.version != 1 || saved.choice.as_ref().is_some_and(|choice| !choice.valid()) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid chosen folder"));
+        }
+        return Ok(saved.choice);
+    }
+    // Upgrade compatibility: until the first successful selection/clear, the old location and
+    // name remain the authority; its exact legacy receipt is reused on same-folder selection.
+    let (location, name, _) = legacy_folder_paths(dir, id, key);
+    let Some(bytes) = read(&location)? else { return Ok(None) };
+    let location = String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?.trim().to_owned();
+    if location.is_empty() { return Ok(None); }
+    let label = match read(&name)? {
+        Some(bytes) => String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?.trim().to_owned(),
+        None => "Folder".to_owned(),
+    };
+    let choice = ChosenFolder { location, label: if label.is_empty() { "Folder".into() } else { label }, generation: None };
+    if !choice.valid() { return Err(Error::new(ErrorKind::InvalidData, "invalid legacy chosen folder")); }
+    Ok(Some(choice))
+}
+
+pub(crate) fn choose_folder(dir: &Path, id: &str, key: &str, location: String, label: String) -> std::io::Result<ChosenFolder> {
+    let previous = read_folder_choice(dir, id, key)?;
+    if let Some(previous) = previous.filter(|old| old.location == location) {
+        return Ok(ChosenFolder { location, label, ..previous });
+    }
+    for _ in 0..32 {
+        let choice = ChosenFolder { location: location.clone(), label: label.clone(), generation: Some(crate::gallery::fresh_name()) };
+        match std::fs::symlink_metadata(choice.records(dir, id, key)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(choice),
+            Err(e) => return Err(e),
+            Ok(_) => continue,
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "folder receipt namespace exhausted"))
+}
+
+/// Atomically persist one explicit choice/tombstone. Never first remove the previous location,
+/// label or note. A failed write leaves their last committed owner exactly as it was.
+pub(crate) fn write_folder_choice(dir: &Path, id: &str, key: &str, choice: Option<ChosenFolder>) -> bool {
+    let path = folder_choice_path(dir, id, key);
+    if choice.as_ref().is_some_and(|c| !c.valid()) { return false; }
+    let allowed = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m.file_type().is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !allowed || !path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) { return false; }
+    let Ok(bytes) = serde_json::to_vec(&FolderChoice { version: 1, choice }) else { return false };
+    crate::project::write_atomically(&path, |tmp| {
+        crate::storage::write(tmp, &bytes)
+            .and_then(|()| std::fs::OpenOptions::new().write(true).open(tmp)?.sync_all())
+            .map_err(|e| crate::project::file_error(crate::message!("saving"), crate::storage::noted(e)))
+    }).is_ok()
+}
+
+/// Legacy loc/name paths, plus the current private receipt namespace (or the legacy path when
+/// there is no selection). Actual granting validates read_folder_choice, never this fallback.
+pub(crate) fn chosen_folder_paths(dir: &Path, id: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (location, label, legacy) = legacy_folder_paths(dir, id, key);
+    let receipt = read_folder_choice(dir, id, key).ok().flatten().map_or(legacy, |choice| choice.records(dir, id, key));
+    (location, label, receipt)
 }
 
 /// What plugin `id`, kept in `dir`, keeps of its own, if anything holds up.

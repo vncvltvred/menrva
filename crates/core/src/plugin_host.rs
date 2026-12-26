@@ -239,6 +239,7 @@ struct Timer {
     id: u64,
     due: Instant,
     every: Option<Duration>,
+    folder_generation: Option<u64>,
 }
 
 #[derive(Default)]
@@ -555,14 +556,25 @@ impl HostShared {
         if self.events() & event.bit() == 0 {
             return;
         }
-        self.post_as(Some(event), event.message(fields));
+        let mut message = event.message(fields);
+        if self.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
+            if let Some(plugins) = self.plugins.upgrade() {
+                message["_menrva_card_epoch"] = json!(plugins.folders().generation());
+            }
+        }
+        self.post_as(Some(event), message);
     }
 
     /// A timer, due in `after` and then every `every` (none: once): its number.
+    #[cfg(test)]
     pub(crate) fn set_timer(&self, after: Duration, every: Option<Duration>) -> u64 {
+        self.set_timer_for(after, every, None)
+    }
+
+    pub(crate) fn set_timer_for(&self, after: Duration, every: Option<Duration>, folder_generation: Option<u64>) -> u64 {
         let id = self.number();
         let mut queue = locked(&self.queue);
-        queue.timers.push(Timer { id, due: Instant::now() + after, every });
+        queue.timers.push(Timer { id, due: Instant::now() + after, every, folder_generation });
         self.ready.notify_all();
         id
     }
@@ -599,12 +611,18 @@ impl HostShared {
             // a timer due goes first
             if let Some(at) = queue.timers.iter().position(|t| t.due <= now) {
                 let timer = queue.timers.remove(at);
+                if timer.folder_generation.is_some_and(|old|
+                    self.plugins.upgrade().is_none_or(|p| p.folders().generation() != old)) {
+                    continue;
+                }
                 if let Some(every) = timer.every {
                     queue.timers.push(Timer { due: now + every, ..timer });
                 }
                 // (on it from here, under the queue's lock: never idle between)
                 self.busy.store(true, Ordering::Release);
-                return Some(json!({ "type": "timer", "timer": timer.id }).to_string());
+                let mut message = json!({ "type": "timer", "timer": timer.id });
+                if let Some(generation) = timer.folder_generation { message["_menrva_card_epoch"] = json!(generation); }
+                return Some(message.to_string());
             }
             if let Some((_, text)) = queue.waiting.pop_front() {
                 self.busy.store(true, Ordering::Release);
@@ -643,6 +661,8 @@ pub(crate) struct HostState {
     step: RefCell<Option<OwnedPluginStep>>,
     /// The artwork this message reached first: it reaches no other.
     artwork: RefCell<Option<Weak<CanvasSession>>>,
+    /// This message's chosen folder generation, never silently redirected mid-message.
+    pub(crate) folder_generation: Option<u64>,
     /// How long this message waited for a stroke being drawn to end: not counted against its time.
     waited: Duration,
     /// What its last utility made (`craft_plugin_host::utilities`), until it reads it.
@@ -660,6 +680,7 @@ impl HostState {
     pub(crate) fn begin_message(&mut self) {
         self.waited = Duration::ZERO;
         *self.artwork.get_mut() = None;
+        self.folder_generation = self.shared.plugins.upgrade().map(|p| p.folders().generation());
     }
 
     /// The artwork open, unless this message reached another before it was left: every artwork's
@@ -975,6 +996,7 @@ impl Running {
                 reply: Vec::new(),
                 step: RefCell::default(),
                 artwork: RefCell::default(),
+                folder_generation: None,
                 waited: Duration::ZERO,
                 answer: Vec::new(),
             },
@@ -993,6 +1015,7 @@ impl Running {
         let start: TypedFunc<(), i32> =
             instance.get_typed_func(&mut store, &names.export(START)).map_err(|_| Stop::Damaged)?;
         let mut running = Running { store, calls };
+        running.store.data_mut().begin_message();
         let mut left = START_FUEL;
         let started = long_call(&mut running.store, &start, (), &mut left, Instant::now() + MOST_MESSAGE_TIME);
         running.store.data_mut().end_step();
@@ -1008,6 +1031,13 @@ impl Running {
         let mut left = MESSAGE_FUEL;
         let until = Instant::now() + MOST_MESSAGE_TIME;
         self.store.data_mut().begin_message();
+        if self.store.data().shared.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
+            if let Ok(message) = serde_json::from_str::<Value>(text) {
+                if let Some(generation) = message.get("_menrva_card_epoch").and_then(Value::as_u64) {
+                    self.store.data_mut().folder_generation = Some(generation);
+                }
+            }
+        }
         let answer = (|| {
             let at = long_call(&mut self.store, &self.calls.alloc, len, &mut left, until)?;
             let at = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
@@ -1112,6 +1142,7 @@ pub(crate) mod tests {
             reply: Vec::new(),
             step: RefCell::default(),
             artwork: RefCell::default(),
+            folder_generation: None,
             waited: Duration::ZERO,
             answer: Vec::new(),
         }

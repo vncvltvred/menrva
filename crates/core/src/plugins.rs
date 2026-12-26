@@ -756,9 +756,21 @@ fn read_chosen(store: &std::path::Path, plugin: &mut PluginInfo) {
         }
         // a folder: where it is, and its name (interface 22)
         if let PluginControl::Folder { control } = control {
-            let (at, name, _) = plugin_file::chosen_folder_paths(store, &id, &control.key);
-            control.location = text(&at);
-            control.chosen = control.location.as_ref().map(|_| text(&name).unwrap_or_else(|| "Folder".to_owned()));
+            match plugin_file::read_folder_choice(store, &id, &control.key) {
+                Ok(Some(choice)) => {
+                    control.location = Some(choice.location);
+                    control.chosen = Some(choice.label);
+                }
+                Ok(None) => {
+                    control.location = None;
+                    control.chosen = None;
+                }
+                Err(e) => {
+                    log::warn!("folder choice for {} couldn't be read: {e}", control.key);
+                    control.location = None;
+                    control.chosen = None;
+                }
+            }
         }
     }
 }
@@ -1452,7 +1464,16 @@ impl Plugins {
         let plugin = list.files.iter().find(|p| p.id == id && p.on && p.problem.is_none())?;
         let PluginControl::Folder { control } = plugin.controls.get(at as usize)? else { return None };
         let location = control.location.clone()?;
-        let records = self.store.as_deref().map(|store| plugin_file::chosen_folder_paths(store, id, &control.key).2);
+        let records = match self.store.as_deref() {
+            Some(store) => {
+                let choice = plugin_file::read_folder_choice(store, id, &control.key).ok().flatten()?;
+                if choice.location != location || control.chosen.as_deref() != Some(choice.label.as_str()) {
+                    return None;
+                }
+                Some(choice.records(store, id, &control.key))
+            }
+            None => None,
+        };
         Some(crate::folders::Target { key: control.key.clone(), location, records })
     }
 
@@ -3136,18 +3157,19 @@ impl Plugins {
         let Some((plugin, at)) = list.control_mut(&key) else { return false };
         let id = plugin.id.clone();
         if let Some(PluginControl::Folder { control }) = plugin.controls.get_mut(at) {
-            if let Some(store) = self.store.as_deref() {
-                let (location, name, records) = plugin_file::chosen_folder_paths(store, &id, &key);
-                for path in [location, name, records] {
-                    let _ = std::fs::remove_file(path);
-                }
+            let Some(store) = self.store.as_deref() else {
+                return false;
+            };
+            if !plugin_file::write_folder_choice(store, &id, &key, None) {
+                log::warn!("a folder for {key} couldn't be durably cleared");
+                return false;
             }
             control.chosen = None;
             control.location = None;
+            self.folders.chosen_again();
             self.hooks.control(&id, at, 0.0);
             let told = PluginControl::Folder { control: control.clone() };
             self.tell_card_setting(&id, &told);
-            self.folders.chosen_again();
             return true;
         }
         let Some(PluginControl::File { control }) = plugin.controls.get_mut(at) else { return false };
@@ -3184,30 +3206,24 @@ impl Plugins {
         let Some((plugin, at)) = list.control_mut(&key) else { return false };
         let id = plugin.id.clone();
         let Some(PluginControl::Folder { control }) = plugin.controls.get_mut(at) else { return false };
-        let (kept_at, named, records) = plugin_file::chosen_folder_paths(store, &id, &key);
-        let write = |path: &std::path::Path, text: &str| {
-            crate::project::write_atomically(path, |tmp| {
-                crate::storage::write(tmp, text).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
-            })
-            .is_ok()
+        let choice = match plugin_file::choose_folder(store, &id, &key, location.clone(), name.clone()) {
+            Ok(choice) => choice,
+            Err(e) => {
+                log::warn!("a folder for {key} couldn't be selected: {e}");
+                return false;
+            }
         };
-        let kept = kept_at.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
-            && write(&kept_at, &location)
-            && write(&named, &name);
-        if !kept {
+        if !plugin_file::write_folder_choice(store, &id, &key, Some(choice)) {
             log::warn!("a folder for {key} couldn't be kept");
             return false;
         }
-        if control.location.as_deref() != Some(location.as_str()) {
-            let _ = std::fs::remove_file(records);
-        }
         control.chosen = Some(name);
         control.location = Some(location);
+        self.folders.chosen_again();
         self.hooks.control(&id, at, 1.0);
         // a version 2 plugin's card: the plugin told
         let told = PluginControl::Folder { control: control.clone() };
         self.tell_card_setting(&id, &told);
-        self.folders.chosen_again();
         true
     }
 

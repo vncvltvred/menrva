@@ -490,6 +490,9 @@ impl Plugin for StorageFolder {
         // another folder (or none): its own told afresh
         if key == FOLDER {
             self.told = false;
+            for waiting in self.waiting.drain(..) {
+                for timer in waiting.settle.into_iter().chain(waiting.others) { let _ = timers::cancel(timer); }
+            }
         }
         self.settings.insert(key.to_owned(), value);
         self.subscribe();

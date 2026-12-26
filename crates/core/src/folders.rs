@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use craft_plugin_host::documents::Naming;
@@ -41,6 +42,7 @@ use crate::plugins::Plugins;
 
 /// The extension of the packages written there: the app's own, as Share names them.
 pub(crate) const PACKAGE_EXTENSION: &str = "procraft";
+pub(crate) const STORAGE_FOLDER_PLUGIN_ID: &str = "io.github.artcraftandroid.storage-folder";
 /// The extensions of the packages brought in from there: the app's own, and the layered package
 /// the app also reads.
 pub(crate) const BROUGHT_EXTENSIONS: [&str; 2] = [PACKAGE_EXTENSION, menrva_engine::native::EXTENSION];
@@ -481,6 +483,7 @@ enum Work {
 struct Job {
     work: Work,
     due: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -542,6 +545,8 @@ pub(crate) struct Folders {
     ready: Condvar,
     /// Held through each piece of work on a folder, one at a time.
     working: Mutex<()>,
+    /// Successful card selection/clear invalidates pending work and stale provider admission.
+    generation: AtomicU64,
     told: Mutex<Told>,
     /// The gallery's folder, as it was last shown (or, before that, as an artwork saved there
     /// says), for version 2 plugins reaching the artworks.
@@ -572,6 +577,7 @@ impl Folders {
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
             working: Mutex::new(()),
+            generation: AtomicU64::new(0),
             told: Mutex::new(Told::default()),
             gallery: Mutex::new(None),
             brought: Mutex::new(FolderBroughtIn::default()),
@@ -657,8 +663,13 @@ impl Folders {
 
     /// Another folder was picked, or one cleared: its own is told afresh.
     pub(crate) fn chosen_again(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        locked(&self.queue).jobs.clear();
+        self.ready.notify_all();
         self.reached();
     }
+
+    pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
     /// `result` of the access, any failure noted: an unreachable folder told once, any other logged.
     fn noted<T>(&self, result: Result<T, FolderError>) -> Option<T> {
@@ -699,6 +710,7 @@ impl Folders {
     /// artworks in once its saves stop for a while. With none on the hook, nothing: not even a
     /// plugin asked (which folder is asked when the work is done, on a thread of its own).
     pub(crate) fn artwork_saved(self: &Arc<Self>, session: Weak<CanvasSession>, dir: &Path) {
+        let generation = self.generation();
         // (for a version 1 plugin on the hook: version 2's do their own work)
         if !self.hooks.has(Hook::ArtworkSaved) {
             return;
@@ -706,7 +718,8 @@ impl Folders {
         let timing = *locked(&self.timing);
         let now = Instant::now();
         let mut queue = locked(&self.queue);
-        let waiting = queue.jobs.iter_mut().find(|j| matches!(&j.work, Work::Artwork { dir: d, .. } if d == dir));
+        if self.generation() != generation { return; }
+        let waiting = queue.jobs.iter_mut().find(|j| j.generation == generation && matches!(&j.work, Work::Artwork { dir: d, .. } if d == dir));
         match waiting {
             Some(job) => {
                 if let Work::Artwork { session: s, first, .. } = &mut job.work {
@@ -717,6 +730,7 @@ impl Folders {
             None => queue.jobs.push(Job {
                 work: Work::Artwork { dir: dir.to_path_buf(), session, first: now, tries: 0 },
                 due: now + timing.settle,
+                generation,
             }),
         }
         self.wake(queue);
@@ -741,6 +755,7 @@ impl Folders {
     /// The time-lapse video at `path`, of the artwork named `name`, was exported: copied to the
     /// folder a plugin puts them in, if one does. False if none does.
     pub(crate) fn video_exported(self: &Arc<Self>, path: &Path, name: &str) -> bool {
+        let generation = self.generation();
         // (for a version 1 plugin on the hook: version 2's do their own work)
         if !self.hooks.has(Hook::VideoExported) {
             return false;
@@ -748,7 +763,8 @@ impl Folders {
         let Some(target) = self.target(Hook::VideoExported) else { return false };
         let mut queue = locked(&self.queue);
         let work = Work::Video { path: path.to_path_buf(), name: name.to_owned(), target };
-        queue.jobs.push(Job { work, due: Instant::now() });
+        if self.generation() != generation { return false; }
+        queue.jobs.push(Job { work, due: Instant::now(), generation });
         self.wake(queue);
         true
     }
@@ -810,32 +826,38 @@ impl Folders {
 
     /// Does `job`; one to wait for again, if it has to.
     fn run(&self, job: Job) -> Option<Job> {
+        let generation = job.generation;
+        if self.generation() != generation { return None; }
         #[cfg(test)]
         self.panic_if_asked();
         match job.work {
             Work::Artwork { dir, session, first, tries } => {
                 let target = self.target(Hook::ArtworkSaved)?;
-                let outcome = self.keep_artwork(&target, &dir, session.upgrade());
+                let outcome = self.keep_artwork(&target, &dir, session.upgrade(), generation);
                 (outcome == Outcome::NotNow && tries < MOST_TRIES).then(|| Job {
                     work: Work::Artwork { dir, session, first, tries: tries + 1 },
                     due: Instant::now() + locked(&self.timing).again,
+                    generation,
                 })
             }
             Work::Video { path, name, target } => {
-                self.keep_video(&target, &path, &name);
+                self.keep_video(&target, &path, &name, generation);
                 None
             }
         }
     }
 
     /// The artwork in `dir` (open as `session`, if it still is) written to `target` as a package.
-    fn keep_artwork(&self, target: &Target, dir: &Path, session: Option<Arc<CanvasSession>>) -> Outcome {
+    fn keep_artwork(&self, target: &Target, dir: &Path, session: Option<Arc<CanvasSession>>, generation: u64) -> Outcome {
+        if self.generation() != generation { return Outcome::Failed; }
         let Some((access, work)) = self.ways() else { return Outcome::Failed };
         // what it is as saved, before the package is made: one saved again meanwhile counts as
         // changed here, so it is never taken for the package's
         let Some(key) = ArtworkKey::of(dir) else { return Outcome::Done };
         let _working = locked(&self.working);
+        if self.generation() != generation { return Outcome::Failed; }
         let Some(listing) = self.list(&*access, target) else { return Outcome::Failed };
+        if self.generation() != generation { return Outcome::Failed; }
         let Some(read) = Records::read_checked(target) else {
             log::warn!("invalid storage folder receipt; no artwork written");
             return Outcome::Failed;
@@ -843,9 +865,10 @@ impl Folders {
         let mut records = read.clone();
         let id = folder_name(dir);
         let base = crate::project::export_file_name(artwork_name(dir), true);
+        if self.generation() != generation { return Outcome::Failed; }
         let (file, named) = match Self::file_for(&mut records, &listing, &id, &base, key) {
             Plan::Nothing => {
-                if records != read && !records.write(target) { return Outcome::Failed; }
+                if self.generation() != generation || (records != read && !records.write(target)) { return Outcome::Failed; }
                 return Outcome::Done;
             }
             Plan::Write(file) => (file, base.clone()),
@@ -856,7 +879,7 @@ impl Folders {
                         r.stamp = Some(Stamp::of(&entry));
                         records.files.insert(entry.name.clone(), r);
                     }
-                    if !records.write(target) { return Outcome::Failed; }
+                    if self.generation() != generation || !records.write(target) { return Outcome::Failed; }
                     (entry.name, base.clone())
                 }
                 Err(FolderError::Unreachable { reason }) => {
@@ -888,6 +911,10 @@ impl Folders {
             }
         }
         let fingerprint = craft_plugin_host::digest::file_sha256(&staged).ok();
+        if self.generation() != generation {
+            let _ = std::fs::remove_file(&staged);
+            return Outcome::Failed;
+        }
         let written = access.write_whole(target.location.clone(), file.clone(), staged.to_string_lossy().into_owned());
         let _ = std::fs::remove_file(&staged);
         let Some(entry) = self.noted(written) else { return Outcome::Failed };
@@ -901,7 +928,7 @@ impl Folders {
             video: false,
         };
         records.files.insert(entry.name, record);
-        if records.write(target) { Outcome::Done } else { Outcome::Failed }
+        if self.generation() == generation && records.write(target) { Outcome::Done } else { Outcome::Failed }
     }
 
     /// What a save of the artwork `id` (now `key`, named `base` as a file) does in a folder
@@ -963,7 +990,8 @@ impl Folders {
 
     /// The video at `path`, of the artwork named `name`, put in `target`: over the one put there
     /// before under that name if it is as the app put it, else under a name of its own.
-    fn keep_video(&self, target: &Target, path: &Path, name: &str) {
+    fn keep_video(&self, target: &Target, path: &Path, name: &str, generation: u64) {
+        if self.generation() != generation { return; }
         let Some((access, _)) = self.ways() else { return };
         let _working = locked(&self.working);
         let Some(listing) = self.list(&*access, target) else { return };
@@ -981,11 +1009,12 @@ impl Folders {
         } else {
             records.fresh_name(&listing, &base, " ", &ext)
         };
+        if self.generation() != generation { return; }
         let written = access.write_whole(target.location.clone(), file, path.to_string_lossy().into_owned());
         if let Some(entry) = self.noted(written) {
             let record = Record { stamp: Some(Stamp::of(&entry)), video: true, ..Record::default() };
             records.files.insert(entry.name, record);
-            records.write(target);
+            if self.generation() == generation { records.write(target); }
         }
     }
 
@@ -993,12 +1022,13 @@ impl Folders {
     /// from that changed since the app last wrote or read them, or that it never had, come in (see
     /// the module's words). A long call.
     pub(crate) fn gallery_opened(&self, store: &ArtworkStore) -> FolderBroughtIn {
+        let generation = self.generation();
         let mut brought = FolderBroughtIn::default();
         if self.hooks.has(Hook::GalleryOpened)
             && let Some(target) = self.target(Hook::GalleryOpened)
             && let Some((access, work)) = self.ways()
         {
-            brought = self.bring_in(&*access, &work, &target, store);
+            brought = self.bring_in(&*access, &work, &target, store, generation);
         }
         brought.notice = self.take_notice();
         brought
@@ -1010,9 +1040,11 @@ impl Folders {
         work: &Path,
         target: &Target,
         store: &ArtworkStore,
+        generation: u64,
     ) -> FolderBroughtIn {
         let mut brought = FolderBroughtIn::default();
         let _working = locked(&self.working);
+        if self.generation() != generation { return brought; }
         let Some(listing) = self.list(access, target) else { return brought };
         let Some(read) = Records::read_checked(target) else {
             log::warn!("invalid storage folder receipt; no document imported");
@@ -1028,7 +1060,7 @@ impl Folders {
             })
             .collect();
         follow_renames(&mut records, &listing, &packages, |entry| {
-            if entry.size > craft_plugin_host::folders::MOST_FINGERPRINT {
+            if self.generation() != generation || entry.size > craft_plugin_host::folders::MOST_FINGERPRINT {
                 return None;
             }
             let stage = craft_plugin_host::folders::passing(work).ok()?;
@@ -1037,14 +1069,16 @@ impl Folders {
                 return None;
             }
             let (size, hash) = craft_plugin_host::digest::file_sha256(stage.path()).ok()?;
+            if self.generation() != generation { return None; }
             let listed = access.list(target.location.clone()).ok()?;
             let mut matching = listed.iter().filter(|e| e.name == entry.name);
             (size == entry.size && matching.next() == Some(entry) && matching.next().is_none()).then_some(hash)
         });
         // Commit any proven renames before another external operation; a failed receipt write
         // must not be followed by another destructive plan based on uncommitted state.
-        if records != read && !records.write(target) { return brought; }
+        if self.generation() != generation || (records != read && !records.write(target)) { return brought; }
         for entry in packages {
+            if self.generation() != generation { break; }
             if records.unchanged(entry) {
                 continue;
             }
@@ -1076,6 +1110,10 @@ impl Folders {
             }
             let sha256 = craft_plugin_host::digest::file_sha256(&staged).ok()
                 .filter(|(size, _)| *size == entry.size).map(|(_, hash)| hash);
+            if self.generation() != generation {
+                let _ = std::fs::remove_file(&staged);
+                break;
+            }
             // looked at only now the package is read: that can take a while (a folder kept on another
             // machine), and the artwork may have been opened or changed meanwhile
             let unchanged = local.as_deref().is_some_and(as_it_was);
@@ -1107,7 +1145,7 @@ impl Folders {
             match made {
                 Ok(record) => {
                     records.files.insert(entry.name.clone(), record);
-                    if !records.write(target) { break; }
+                    if self.generation() != generation || !records.write(target) { break; }
                 }
                 Err(e) => log::warn!("bringing {} in from a plugin's folder: {e}", entry.name),
             }
@@ -1168,7 +1206,7 @@ fn work_on(me: &Weak<Folders>) {
         let again = guarded(run);
         let mut queue = locked(&folders.queue);
         queue.running = false;
-        if let Some(again) = again {
+        if let Some(again) = again.filter(|j| j.generation == folders.generation()) {
             // saved again meanwhile: that one waits instead, as soon as this would have
             let newer = queue.jobs.iter_mut().find(|j| match (&j.work, &again.work) {
                 (Work::Artwork { dir: a, .. }, Work::Artwork { dir: b, .. }) => a == b,
@@ -1405,7 +1443,14 @@ pub(crate) fn import_package(source: &Path, dir: &Path, naming: Naming<'_>) -> R
 
 /// The app's way into folders as the shared host reaches it, for version 2 plugins' `files.*` with a
 /// `folder`.
-pub(crate) struct HostAccess(pub(crate) Arc<dyn FolderAccess>);
+pub(crate) struct HostAccess(pub(crate) Arc<dyn FolderAccess>, pub(crate) Arc<Folders>, pub(crate) u64);
+
+impl HostAccess {
+    fn current(&self) -> Result<(), craft_plugin_host::folders::FolderError> {
+        if self.1.generation() == self.2 { Ok(()) }
+        else { Err(craft_plugin_host::folders::FolderError::Failed("folder selection changed".into())) }
+    }
+}
 
 fn host_error(e: FolderError) -> craft_plugin_host::folders::FolderError {
     match e {
@@ -1423,6 +1468,7 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         &self,
         location: &str,
     ) -> Result<Vec<craft_plugin_host::folders::FolderEntry>, craft_plugin_host::folders::FolderError> {
+        self.current()?;
         self.0.list(location.to_owned()).map(|l| l.into_iter().map(host_entry).collect()).map_err(host_error)
     }
 
@@ -1432,11 +1478,13 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         name: &str,
         from: &Path,
     ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
+        self.current()?;
         let from = from.to_string_lossy().into_owned();
         self.0.write_whole(location.to_owned(), name.to_owned(), from).map(host_entry).map_err(host_error)
     }
 
     fn read_whole(&self, location: &str, name: &str, to: &Path) -> Result<(), craft_plugin_host::folders::FolderError> {
+        self.current()?;
         let to = to.to_string_lossy().into_owned();
         self.0.read_whole(location.to_owned(), name.to_owned(), to).map_err(host_error)
     }
@@ -1447,6 +1495,7 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         from: &str,
         to: &str,
     ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
+        self.current()?;
         self.0.rename(location.to_owned(), from.to_owned(), to.to_owned()).map(host_entry).map_err(host_error)
     }
 }

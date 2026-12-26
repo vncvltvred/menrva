@@ -647,8 +647,9 @@ impl Plugins {
                     // too), gone when another folder is chosen
                     match self.store.as_deref() {
                         Some(store) => {
-                            let notes = crate::plugin_file::chosen_folder_paths(store, id, &control.key).2;
-                            grants.insert_noted(short, grant, notes);
+                            let Ok(Some(choice)) = crate::plugin_file::read_folder_choice(store, id, &control.key) else { continue };
+                            if choice.location != grant.location || choice.label != grant.label { continue; }
+                            grants.insert_noted(short, grant, choice.records(store, id, &control.key));
                         }
                         None => grants.insert(short, grant),
                     }

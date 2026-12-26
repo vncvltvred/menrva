@@ -1162,6 +1162,100 @@ fn with_the_plugin_off_nothing_goes_to_a_folder_or_comes_from_one() {
     });
 }
 
+/// Durable card choice is one publication. Failed clear or reselection cannot change the last
+/// committed location/display label or its receipts; a successful tombstone wins over old files.
+#[test]
+fn folder_card_selection_and_clear_are_atomic_across_restart_and_old_receipt_namespace() {
+    on_both(|_| {
+        let app = App::new("atomic-folder-choice", &["keep_artworks"]);
+        let dir = app.artwork("Mine", [8, 9, 10, 255]);
+        app.saved(&dir);
+        let plugins_dir = app.root.join("plugins");
+        let key = format!("{ID}.folder");
+        let location = app.folder.to_string_lossy().into_owned();
+        let prior = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+        let receipt = std::fs::read(&prior).unwrap();
+        let state = crate::plugin_file::folder_choice_path(&plugins_dir, ID, &key);
+        let first = std::fs::read(&state).unwrap();
+        let (legacy, label_path, _) = crate::plugin_file::chosen_folder_paths(&plugins_dir, ID, &key);
+        // Simulate older installation files the modern committed choice explicitly supersedes.
+        std::fs::write(&legacy, &location).unwrap();
+        std::fs::write(&label_path, "Stale legacy label").unwrap();
+        let other = app.root.join("Other");
+        std::fs::create_dir(&other).unwrap();
+        let new_location = other.to_string_lossy().into_owned();
+        let old_generation = app.folders().generation();
+        let disk = crate::storage::FullDisk::at(state.parent().unwrap(), 0);
+        assert!(!app.plugins.clear_file(key.clone()));
+        assert!(!app.plugins.set_folder(key.clone(), new_location.clone(), "Other label".into()));
+        drop(disk);
+        assert_eq!(app.folders().generation(), old_generation);
+        assert_eq!(std::fs::read(&state).unwrap(), first);
+        assert_eq!(std::fs::read(&prior).unwrap(), receipt);
+        assert_eq!(app.plugins.folder_grants(ID).get("folder").unwrap().location, location);
+        let reload = Plugins::with_store(plugins_dir.to_string_lossy().into_owned());
+        let grant = reload.folder_grants(ID);
+        assert_eq!(grant.get("folder").unwrap().location, location);
+        assert_eq!(grant.get("folder").unwrap().label, "Synced");
+        assert_eq!(grant.notes_path("folder"), Some(prior.clone()));
+        drop(reload);
+
+        // Capture a real guarded native provider capability before revocation. Admission after
+        // successful clear cannot write via this old generation, even if the folder still exists.
+        let access: Arc<dyn FolderAccess> = app.access.clone();
+        let stale = HostAccess(access, app.folders(), old_generation);
+        let source = app.root.join("stale.procraft");
+        std::fs::write(&source, package_bytes("Stale", [1, 1, 1, 255])).unwrap();
+        assert!(app.plugins.clear_file(key.clone()));
+        assert_ne!(app.folders().generation(), old_generation);
+        assert!(app.plugins.folder_grants(ID).get("folder").is_none());
+        assert!(craft_plugin_host::folders::FolderAccess::write_whole(&stale, &location, "Stale.procraft", &source).is_err());
+        assert!(!app.folder.join("Stale.procraft").exists());
+        assert_eq!(std::fs::read(&prior).unwrap(), receipt);
+        assert!(legacy.is_file(), "legacy location may survive; its tombstone is authoritative");
+        let reload = Plugins::with_store(plugins_dir.to_string_lossy().into_owned());
+        assert!(reload.folder_grants(ID).get("folder").is_none(), "must not resurrect the legacy destination");
+        drop(reload);
+
+        assert!(app.plugins.set_folder(key.clone(), new_location.clone(), "Other label".into()));
+        let next = app.plugins.folder_grants(ID);
+        assert_eq!(next.get("folder").unwrap().location, new_location);
+        assert_eq!(next.get("folder").unwrap().label, "Other label");
+        let fresh = next.notes_path("folder").unwrap();
+        assert_ne!(fresh, prior);
+        assert!(!fresh.exists());
+        assert_eq!(std::fs::read(&prior).unwrap(), receipt);
+        // Choosing the same location under a different label preserves its generation namespace.
+        assert!(app.plugins.set_folder(key, new_location, "Updated label".into()));
+        assert_eq!(app.plugins.folder_grants(ID).notes_path("folder"), Some(fresh));
+    });
+}
+
+/// A version 2 message admitted before a successful clear cannot resolve a newer folder midway
+/// through its multi-call plan, and an already queued legacy job cannot run under the new owner.
+#[test]
+fn storage_folder_pending_message_and_job_refuse_newly_selected_destination() {
+    EDITION.set(Edition::V2);
+    let app = App::new("stale-folder-message", &["keep_artworks"]);
+    let old = app.folders().generation();
+    let host = app.plugins.hooks().v2_host(ID).unwrap();
+    let mut state = crate::plugin_host::tests::state_of(host);
+    state.begin_message();
+    let key = format!("{ID}.folder");
+    assert!(app.plugins.clear_file(key.clone()));
+    assert!(app.plugins.set_folder(key, app.folder.to_string_lossy().into_owned(), "Again".into()));
+    assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).map_err(|e| e.code), Err("refused"));
+    assert_eq!(crate::plugin_api::call(&mut state, "timers.after", json!({ "ms": 10 })).map_err(|e| e.code), Err("refused"));
+    let dir = app.artwork("Stale job", [1, 2, 3, 255]);
+    let job = Job { work: Work::Artwork { dir, session: Weak::new(), first: Instant::now(), tries: 0 },
+        due: Instant::now(), generation: old };
+    assert!(app.folders().run(job).is_none());
+    assert_eq!(app.cpu.made.load(Ordering::Relaxed), 0);
+    assert_eq!(app.access.writes.load(Ordering::Relaxed), 0);
+    state.begin_message();
+    assert!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).is_ok());
+}
+
 #[test]
 fn each_feature_names_the_folder_only_while_it_is_on_and_one_is_picked() {
     let app = App::new("features", &[]);
