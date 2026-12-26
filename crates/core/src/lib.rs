@@ -148,6 +148,7 @@ pub mod paper_tooth;
 pub mod pigment_mixture;
 pub mod spectral_palette;
 pub mod wet_material;
+pub mod wet_optics;
 pub use layer_store::saved_artwork_has_oil_store;
 mod layers;
 mod layout;

@@ -397,7 +397,7 @@ fn encode(c:f64)->f64{
     let c=c.clamp(0.,1.);
     if c<=0.0031308{12.92*c}else{1.055*c.powf(1./2.4)-0.055}
 }
-fn solve(p:&Palette,key:[u16;CHANNELS])->Result<Projected,Error>{
+fn intrinsic_film_key(p:&Palette,key:[u16;CHANNELS])->Result<mix::FilmResult,Error>{
     let total:u32=key.into_iter().map(u32::from).sum();
     let thickness=f64::from(total)/VOLUME_QUANTA_PER_DEPTH*p.depth_scale;
     let mut k=[0.;mix::N];let mut s=[0.;mix::N];
@@ -423,7 +423,17 @@ fn solve(p:&Palette,key:[u16;CHANNELS])->Result<Projected,Error>{
     // A black backing isolates intrinsic diffuse reflection; transmission
     // retained separately. A physical colored backing cannot be simulated
     // by generic alpha blend on arbitrary underlying RGB pixels.
-    let film=mix::film(&c,thickness,&[0.;mix::N]).map_err(|_|Error::Optical)?;
+    mix::film(&c,thickness,&[0.;mix::N]).map_err(|_|Error::Optical)
+}
+/// Detached model uses exactly the same intrinsic finite slab and
+/// conserved-stock/depth semantics as native diffuse projection.
+pub(crate) fn intrinsic_film(p:&Palette,stock:[u32;CHANNELS])->Result<mix::FilmResult,Error>{
+    intrinsic_film_key(p,checked_stock(stock)?)
+}
+
+fn solve(p:&Palette,key:[u16;CHANNELS])->Result<Projected,Error>{
+    let film=intrinsic_film_key(p,key)?;
+    let thickness=film.thickness;
     let (reflect,transmitted)=p.weights.integrate_pair(&film)?;
     let reflected=mix::d65_display_reference(reflect).map_err(|_|Error::Optical)?;
     let raw=reflected.linear_srgb;

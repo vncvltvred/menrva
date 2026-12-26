@@ -43,3 +43,45 @@ Read: [ISO/CIE 11664-3](https://www.cie.co.at/publications/colorimetry-part-3-ci
 The test set uses four nonzero bins of *fictional* three-component numerical matching functions (clearly synthetic test only), not a standard observer. Reference scalar SPD weights all unity, first three function rows coordinate unit vectors, fourth all ones. Sample A R=.5, B changes the first three bins to .75 and fourth to .25. Under reference weights A=B=(50,50,50), white=(100,100,100); B differs spectrally (max .25 and RMS 1/18). Alternate SPD doubles the fourth relative weight: A stays 50 in each channel and B becomes 125/3≈41.66667. Alternate observer with only fourth x coefficient doubled instead with reference SPD: white=(150,100,100), A=(75,50,50), B=(62.5,50,50), x-only difference -12.5. Rescaling SPD by 7 preserves responses. Black, ideal diffuser, flat neutral scaling and same-spectrum zero difference are separate gates. All generic outputs explicitly omit CIE Lab/ΔE00 even if the label claims a standard observer. A future real official-CIE numerical fixture requires the independently sourced exact original tables, not fabricated test metadata.
 
 Native tests exercise real temp-file imports through actual buttons, malformed replacement refusing while preserving exact prior admitted receipt/report, valid replacement clearing report and recalculating, independent condition changes, explicit source clear, and actual nested UI route. No actual measured paint or commercial physical sample is claimed from those original mathematical test files. No write to or implicit use of an artist's real canvas; optional explicit copy of the report with source receipts.
+
+## Spectral CAM16 appearance (separate calculation)
+
+The Spectral Pair Lab can also calculate CAM16 for the admitted pair, only
+when that calculation uses the exact hash-verified CIE 1931 2° observer.
+The existing CIE 1964 10° and generic function comparisons remain separate.
+Each reference or alternate SPD uses its actual sampled XYZ and normalized
+diffuser white (Y=100), not D65 substituted by name. Relative SPD is not
+absolute adapting luminance; choose LA, Yb, surround and optional full
+illuminant discount as explicit hypothetical viewing conditions. No RGB
+reinterpretation, physical relighting, or display color is generated.
+The existing display-referred D65 Appearance Lab is unchanged.
+
+Each compatible condition reports J, C, h, Q, M, s for A and B plus signed
+within-condition differences. Hue difference is undefined if either hue is
+undefined. This is not a universal appearance difference or cross-white
+Lab distance. A numerical condition outside the supported CAM16 domain
+does not invalidate its independent spectral colorimetry. Changing an
+appearance condition clears only that appearance result, while a successful
+source replacement clears both reports; a refused import preserves them.
+Copy a source/condition receipt explicitly, without touching the canvas.
+
+Model references: [CIE 248:2022 CIECAM16](https://www.cie.co.at/publications/cie-2016-colour-appearance-model-colour-management-systems-ciecam16)
+uses the CIE 1931 standard observer; [Li et al. 2017 CAM16/CAT16/UCS](https://doi.org/10.1002/col.22131).
+The model correlates are conditional numerical quantities, not an observer's
+measured response, a temporal adaptation model, or calibrated lamp/display output.
+
+Additional default tests reject generic observer data (including a claimed
+standard name) and the 1964 observer identity. The exact official-file
+positive fixtures are kept explicit, not silently skipped by an optional
+lookup inside a normal test. They need external original CIE CSV files;
+their known hashes and provenance are already documented above. Set
+MENRVA_TEST_CIE1931_CSV and MENRVA_TEST_D65_CSV to the exact files and
+run the named ignored core test
+spectral_appearance_verified_cie1931_d65_and_alternate_spd and native desktop
+test munsell_native_spectral_appearance_verified_white_and_independent_viewing_conditions
+with the test runner's --ignored argument. A separately selected
+spectral_appearance_verified_cie1964_still_refuses fixture requires
+MENRVA_TEST_CIE1964_CSV. Missing explicit input fails that selected test;
+the app and patch do not bundle or acquire those datasets. The numerical
+oracle uses authored ramp reflectances and an authored alternate SPD with
+the real standard observer, not measured paint or a real lamp.

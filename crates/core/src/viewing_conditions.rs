@@ -1,7 +1,8 @@
 //! Forward CAM16 for hypothetical related-color viewing conditions.
 //! Li et al. (2017), doi:10.1002/col.22131; CIE 248:2022.
-//! Inputs are decoded sRGB D65, not measured physical reflectance or a
-//! calibrated display. Results are perceptual model correlates, not new RGB.
+//! The display entry uses decoded sRGB D65. The spectral owner may supply
+//! verified CIE 1931 sampled XYZ and its own reference white. Neither
+//! calibrates a display. Results are model correlates, not new RGB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surround {
     Average,
@@ -75,6 +76,17 @@ fn srgb_xyz(rgb: u32) -> Triple {
 pub fn appearance(rgb: u32, conditions: ViewingConditions) -> Option<Appearance> {
     forward(srgb_xyz(rgb), srgb_xyz(0xFFFFFF), conditions)
 }
+
+/// Crate-internal entry for the spectral owner after its exact observer,
+/// scope, common-grid integration and matched diffuser-white checks.
+/// Never reinterpret RGB under a different white. The public spectral API
+/// accepts typed admitted inputs instead of arbitrary tristimulus triples.
+pub(crate) fn appearance_sampled_cie1931(
+    sample: [f64; 3], white: [f64; 3], conditions: ViewingConditions,
+) -> Option<Appearance> {
+    forward(sample, white, conditions)
+}
+
 fn forward(sample: Triple, white: Triple, p: ViewingConditions) -> Option<Appearance> {
     let [wx, wy, wz] = white;
     if !p.valid()

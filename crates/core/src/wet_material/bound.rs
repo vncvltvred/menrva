@@ -10,6 +10,8 @@ use menrva_engine::{document::Document,material_binding::{BlobKind,BlobRef,Mater
 use menrva_gpu::{Canvas,Gpu,STORE_OIL_BOUND};
 use std::{collections::HashSet,sync::Arc};
 
+mod optical_study;
+
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct CureSettings {
     pub formulation:Formulation,

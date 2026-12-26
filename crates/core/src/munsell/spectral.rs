@@ -10,6 +10,7 @@ use std::{fs::File,io::Read,path::Path};
 use sha2::{Digest,Sha256};
 use super::measurement::{Method,Origin,Triple,xyz_lab};
 use super::delta_e00;
+use crate::viewing_conditions::{Appearance, ViewingConditions, appearance_sampled_cie1931};
 
 pub const FIRST_NM:u16=380;
 pub const LAST_NM:u16=780;
@@ -294,6 +295,74 @@ pub fn compare_pair(a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Ob
         rms_reflectance_delta:(sum_sq/N as f64).sqrt(),cie})
 }
 
+/// An independent appearance calculation on the exact sampled XYZ/white of
+/// two admitted passive samples under a hash-verified CIE 1931 2° observer.
+/// Other observers retain their existing numerical colorimetry only.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SpectralAppearanceError {
+    Observer,
+    Conditions,
+    Pair(Error),
+    Domain,
+}
+impl SpectralAppearanceError {
+    pub fn message(self)->&'static str {
+        match self{
+            Self::Observer=>"CAM16 requires the exact hash-verified original CIE 1931 2° observer. CIE 1964 10° and user matching functions are not admitted.",
+            Self::Conditions=>"CAM16 needs valid explicitly chosen LA, Yb and surround conditions.",
+            Self::Pair(e)=>e.message(),
+            Self::Domain=>"CAM16 is unavailable for these sampled XYZ and reference white in its supported numerical domain. The spectral colorimetry remains separate.",
+        }
+    }
+}
+fn require_cie1931(verified:Option<Official>)->Result<(),SpectralAppearanceError>{
+    if verified==Some(Official::Cie1931){Ok(())}else{Err(SpectralAppearanceError::Observer)}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct SpectralAppearancePair {
+    pub white:Triple,
+    pub a_xyz:Triple,
+    pub b_xyz:Triple,
+    pub a:Appearance,
+    pub b:Appearance,
+    pub conditions:ViewingConditions,
+}
+impl SpectralAppearancePair{
+    pub fn description(self)->String{
+        let xyz=|v:Triple|format!("{:.9}, {:.9}, {:.9}",v[0],v[1],v[2]);
+        let correlate=|v:Appearance|{
+            let h=v.h.map_or_else(||"undefined".to_owned(),|h|format!("{h:.6}°"));
+            format!("J {:.6}; C {:.6}; h {}; Q {:.6}; M {:.6}; s {:.6}",v.j,v.c,h,v.q,v.m,v.s)
+        };
+        let h=match (self.a.h,self.b.h){
+            (Some(a),Some(b))=>format!("{:+.6}°",(b-a+180.0).rem_euclid(360.0)-180.0),
+            _=>"undefined".to_owned(),
+        };
+        format!("CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {:+.6}; ΔC {:+.6}; shortest h angle {}; ΔQ {:+.6}; ΔM {:+.6}; Δs {:+.6}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference.",
+            xyz(self.white),self.conditions.adapting_luminance,self.conditions.background_luminance,
+            self.conditions.surround,self.conditions.discount_illuminant,xyz(self.a_xyz),correlate(self.a),
+            xyz(self.b_xyz),correlate(self.b),self.b.j-self.a.j,self.b.c-self.a.c,h,
+            self.b.q-self.a.q,self.b.m-self.a.m,self.b.s-self.a.s)
+    }
+}
+
+/// Reuse the admitted spectral-pair integration and its actual normalized
+/// diffuser white. Do not accept the public numerical PairResult as an
+/// input: it can be edited or originate from a non-1931 observer. The
+/// immutable typed tables prove the matching observer/protocol here.
+pub fn compare_appearance(
+    a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Observer,
+    conditions:ViewingConditions,
+)->Result<SpectralAppearancePair,SpectralAppearanceError>{
+    require_cie1931(observer.verified_cie())?;
+    if !conditions.valid(){return Err(SpectralAppearanceError::Conditions)}
+    let pair=compare_pair(a,b,light,observer).map_err(SpectralAppearanceError::Pair)?;
+    let a=appearance_sampled_cie1931(pair.a,pair.white,conditions).ok_or(SpectralAppearanceError::Domain)?;
+    let b=appearance_sampled_cie1931(pair.b,pair.white,conditions).ok_or(SpectralAppearanceError::Domain)?;
+    Ok(SpectralAppearancePair{white:pair.white,a_xyz:pair.a,b_xyz:pair.b,a,b,conditions})
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -321,6 +390,94 @@ mod tests{
         Observer::from_csv("Three-channel synthetic fixture",&functions(f)).unwrap()
     }
     fn lamp(v:[f64;N])->Illuminant{Illuminant::from_csv("Synthetic relative weights",&scalar("wavelength_nm,relative_spd",v)).unwrap()}
+    #[test]
+    fn spectral_appearance_unverified_functions_and_1964_gate_refuse() {
+        assert_eq!(require_cie1931(Some(Official::Cie1964)),Err(SpectralAppearanceError::Observer));
+        assert_eq!(require_cie1931(None),Err(SpectralAppearanceError::Observer));
+        assert_eq!(require_cie1931(Some(Official::Cie1931)),Ok(()));
+        let f=Observer::from_csv("CIE 1931 2° claimed name only",&functions(*toy().values())).unwrap();
+        let a=rho([0.5;N]);let light=lamp([1.0;N]);
+        assert_eq!(compare_appearance(&a,&a,&light,&f,ViewingConditions::default()),Err(SpectralAppearanceError::Observer));
+        // Original generic numerical comparison remains available and unchanged.
+        let numeric=compare_pair(&a,&a,&light,&f).unwrap();
+        assert_eq!(numeric.response_l2,0.0);
+        assert!(numeric.cie.is_none());
+    }
+
+    fn external_fixture(var:&str)->Vec<u8>{
+        let path=std::env::var_os(var).unwrap_or_else(||panic!("Set {var} to the exact original official locally supplied CIE CSV"));
+        read_file(Path::new(&path)).expect("bounded official fixture")
+    }
+
+    fn close_receipt(got:&[f64],want:&[f64]){
+        assert_eq!(got.len(),want.len());
+        for (&g,&w) in got.iter().zip(want){assert!((g-w).abs()<1e-8,"{g} vs {w}")}
+    }
+
+    fn correlates(a:Appearance)->[f64;6]{[a.j,a.c,a.h.expect("defined hue"),a.q,a.m,a.s]}
+
+    // No distributed copy or manufactured observer receipt: this positive
+    // test explicitly requires the exact official bytes already recognized
+    // by the ordinary importer. An explicit gate, never a silent success.
+    #[test]
+    #[ignore = "Requires exact external CIE 1931 and D65 CSV inputs; see spectral-pair documentation"]
+    fn spectral_appearance_verified_cie1931_d65_and_alternate_spd(){
+        let observer=Observer::from_csv("CIE 1931 official fixture",&external_fixture("MENRVA_TEST_CIE1931_CSV")).unwrap();
+        let d65=Illuminant::from_csv("D65 official fixture",&external_fixture("MENRVA_TEST_D65_CSV")).unwrap();
+        assert_eq!(observer.verified_cie(),Some(Official::Cie1931));
+        assert_eq!(d65.receipt().official(),Some(Official::D65));
+        let a=rho(std::array::from_fn(|i|0.15+0.6*(i as f64)/(N-1)as f64));
+        let b=rho(std::array::from_fn(|i|0.7-0.5*(i as f64)/(N-1)as f64));
+        let alt_values=std::array::from_fn(|i|1.0+3.0*(i as f64)/(N-1)as f64);
+        let alt=lamp(alt_values);
+        let p=ViewingConditions::default();
+        let first=compare_appearance(&a,&b,&d65,&observer,p).unwrap();
+        let second=compare_appearance(&a,&b,&alt,&observer,p).unwrap();
+        let numeric=compare_pair(&a,&b,&d65,&observer).unwrap();
+        assert_eq!((first.white,first.a_xyz,first.b_xyz),(numeric.white,numeric.a,numeric.b));
+        let numeric=compare_pair(&a,&b,&alt,&observer).unwrap();
+        assert_eq!((second.white,second.a_xyz,second.b_xyz),(numeric.white,numeric.a,numeric.b));
+        // Independent double-precision CIE integration and CAM16 (published
+        // example vectors checked first); original synthetic ramp reflectances.
+        close_receipt(&first.white,&[95.042966940215,100.0,108.880054702975]);
+        close_receipt(&first.a_xyz,&[40.882041951627,41.516756212653,28.679895380308]);
+        close_receipt(&first.b_xyz,&[44.342079432655,47.902703156123,65.926132313031]);
+        close_receipt(&correlates(first.a),&[62.232482644342,17.102310806251,74.214180280258,171.219419493517,15.553111801720,30.139228895365]);
+        close_receipt(&correlates(first.b),&[66.772548984215,18.699295379917,243.205527850303,177.354999180752,17.005434818254,30.965076209761]);
+        close_receipt(&second.white,&[103.692947014232,100.0,66.159334202468]);
+        close_receipt(&second.a_xyz,&[47.328992253555,42.869687699149,17.554285837717]);
+        close_receipt(&second.b_xyz,&[46.105854408779,46.775260250709,39.952879185606]);
+        close_receipt(&correlates(second.a),&[63.382570499328,19.299303240614,69.011686153504,172.888683533367,17.551091451738,31.861688025115]);
+        close_receipt(&correlates(second.b),&[65.852479302855,17.466664742723,240.084608981832,176.225076813176,15.884461031279,30.022882565086]);
+        let scaled=compare_appearance(&a,&b,&lamp(alt_values.map(|v|v*7.0)),&observer,p).unwrap();
+        close_receipt(&scaled.white,&second.white);
+        close_receipt(&correlates(scaled.a),&correlates(second.a));close_receipt(&correlates(scaled.b),&correlates(second.b));
+        assert_eq!(first,compare_appearance(&a,&b,&d65,&observer,p).unwrap());
+        let endpoint=compare_appearance(&rho([0.0;N]),&rho([1.0;N]),&alt,&observer,
+            ViewingConditions{discount_illuminant:true,..p}).unwrap();
+        assert_eq!(endpoint.a,Appearance{j:0.0,c:0.0,h:None,q:0.0,m:0.0,s:0.0});
+        close_receipt(&[endpoint.b.j],&[100.0]);
+        assert_eq!(compare_appearance(&a,&b,&d65,&observer,ViewingConditions{adapting_luminance:0.0,..p}),Err(SpectralAppearanceError::Conditions));
+        let mut narrow=[0.0;N];narrow[N-1]=1.0;
+        let red=lamp(narrow);
+        // Zero white Z at this exact last band: sampled XYZ still reports
+        // numeric values, but not a valid related-color CAM16 domain.
+        assert_eq!(compare_pair(&a,&b,&red,&observer).unwrap().white[2],0.0);
+        assert_eq!(compare_appearance(&a,&b,&red,&observer,p),Err(SpectralAppearanceError::Domain));
+        let other=Reflectance::from_csv("Declared scope",&scalar("wavelength_nm,reflectance_fraction",[0.5;N]),method(),Origin::Declared,true).unwrap();
+        assert_eq!(compare_appearance(&a,&other,&alt,&observer,p),Err(SpectralAppearanceError::Pair(Error::Origin)));
+    }
+
+    #[test]
+    #[ignore = "Requires exact external CIE 1964 CSV; see spectral-pair documentation"]
+    fn spectral_appearance_verified_cie1964_still_refuses(){
+        let observer=Observer::from_csv("CIE 1964 official fixture",&external_fixture("MENRVA_TEST_CIE1964_CSV")).unwrap();
+        assert_eq!(observer.verified_cie(),Some(Official::Cie1964));
+        let a=rho([0.5;N]);let light=lamp([1.0;N]);
+        assert!(compare_pair(&a,&a,&light,&observer).unwrap().cie.is_some());
+        assert_eq!(compare_appearance(&a,&a,&light,&observer,ViewingConditions::default()),Err(SpectralAppearanceError::Observer));
+    }
+
     #[test]
     fn spectral_pair_original_nullspace_pair_real_alternate_weights_diff_and_scale() {
         let mut rb=[0.5;N];rb[0]=0.75;rb[1]=0.75;rb[2]=0.75;rb[3]=0.25;

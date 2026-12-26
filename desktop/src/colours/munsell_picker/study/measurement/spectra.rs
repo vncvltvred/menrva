@@ -8,8 +8,10 @@ use egui::{Color32,ComboBox,Pos2,Rect,Sense,Stroke,TextEdit,Ui,pos2,vec2};
 #[cfg(test)] use egui::RawInput;
 use menrva_core::munsell::{
     measurement::{Backing,Geometry,Method,Origin,Uv},
-    spectral::{Error,Illuminant,Observer,Official,PairResult,Reflectance,N,compare_pair,read_file},
+    spectral::{Error,Illuminant,Observer,Official,PairResult,Reflectance,SpectralAppearanceError,
+        SpectralAppearancePair,N,compare_pair,compare_appearance,read_file},
 };
+use menrva_core::viewing_conditions::{Surround,ViewingConditions};
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Slot {
     #[default] A,B,ReferenceLight,AlternateLight,ReferenceObserver,AlternateObserver,
@@ -49,16 +51,25 @@ struct Results{
     light:Option<Result<PairResult,Error>>,
     observer:Option<Result<PairResult,Error>>,
 }
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct AppearanceResults{
+    conditions:ViewingConditions,
+    reference:Result<SpectralAppearancePair,SpectralAppearanceError>,
+    light:Option<Result<SpectralAppearancePair,SpectralAppearanceError>>,
+    observer:Option<Result<SpectralAppearancePair,SpectralAppearanceError>>,
+}
 #[derive(Default)]
 pub(super) struct SpectralState{
     active:Slot,drafts:[Draft;6],samples:[Option<Reflectance>;2],
     lights:[Option<Illuminant>;2],observers:[Option<Observer>;2],
     notice:[Option<String>;6],report:Option<Results>,
+    appearance_conditions:ViewingConditions,appearance_report:Option<AppearanceResults>,
     #[cfg(test)] hits:Hits,
 }
 #[cfg(test)]
 #[derive(Default)]
-struct Hits{slots:[Option<Rect>;6],import:Option<Rect>,calculate:Option<Rect>,clear:Option<Rect>}
+struct Hits{slots:[Option<Rect>;6],import:Option<Rect>,calculate:Option<Rect>,clear:Option<Rect>,
+    appearance_calculate:Option<Rect>,appearance_surround:[Option<Rect>;3]}
 
 fn field(ui:&mut Ui,label:&str,text:&mut String,bound:usize)->egui::Response{
     ui.label(label);
@@ -92,6 +103,7 @@ impl SpectralState{
             }
         }
         self.report=None;
+        self.appearance_report=None;
         Ok(())
     }
     fn clear(&mut self,slot:Slot){
@@ -101,7 +113,7 @@ impl SpectralState{
             Slot::ReferenceLight|Slot::AlternateLight=>self.lights[i-2]=None,
             Slot::ReferenceObserver|Slot::AlternateObserver=>self.observers[i-4]=None,
         }
-        self.notice[i]=None;self.drafts[i]=Draft::default();self.report=None;
+        self.notice[i]=None;self.drafts[i]=Draft::default();self.report=None;self.appearance_report=None;
     }
     fn source(&self,slot:Slot)->Option<String>{
         let i=slot.index();
@@ -126,6 +138,67 @@ impl SpectralState{
             light:self.lights[1].as_ref().map(|alt|compare_pair(a,b,alt,o)),
             observer:self.observers[1].as_ref().map(|alt|compare_pair(a,b,l,alt)),
         })
+    }
+    fn calculate_appearance(&self)->Option<AppearanceResults>{
+        let (a,b,l,o)=(self.samples[0].as_ref()?,self.samples[1].as_ref()?,self.lights[0].as_ref()?,self.observers[0].as_ref()?);
+        let conditions=self.appearance_conditions;
+        Some(AppearanceResults{
+            conditions,
+            reference:compare_appearance(a,b,l,o,conditions),
+            light:self.lights[1].as_ref().map(|alt|compare_appearance(a,b,alt,o,conditions)),
+            observer:self.observers[1].as_ref().map(|alt|compare_appearance(a,b,l,alt,conditions)),
+        })
+    }
+    fn appearance_receipt(&self,report:AppearanceResults)->String{
+        let p=report.conditions;
+        let mut s=format!("Spectral CAM16 — verified CIE 1931 2° only; actual sampled XYZ/white; hypothetical related-color model\nLA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\n",
+            p.adapting_luminance,p.background_luminance,p.surround,p.discount_illuminant);
+        for slot in Slot::ALL{
+            if let Some(r)=self.source(slot){s.push_str(&format!("\n{}\n{}\n",slot.label(),r));}
+        }
+        let text=|r:Result<SpectralAppearancePair,SpectralAppearanceError>|match r{Ok(v)=>v.description(),Err(e)=>e.message().to_owned()};
+        s.push_str(&format!("\nReference: {}\n",text(report.reference)));
+        if let Some(r)=report.light{s.push_str(&format!("\nAlternate SPD only: {}\n",text(r)));}
+        if let Some(r)=report.observer{s.push_str(&format!("\nAlternate observer only: {}\n",text(r)));}
+        s
+    }
+    fn appearance_controls(&mut self,ui:&mut Ui,ready:bool){
+        ui.separator();
+        ui.strong("Spectral CAM16 appearance");
+        ui.label("Use the actual sampled XYZ and normalized illuminant white, only with the exact verified CIE 1931 2° observer. CIE 1964 10° and generic functions keep their separate numerical results, not CAM16. No RGB relighting, screen calibration or individual vision prediction.");
+        ui.label("Viewing conditions are declared hypotheses. A relative SPD supplies no adapting luminance in cd/m².");
+        let prior=self.appearance_conditions;
+        ui.horizontal_wrapped(|ui|{
+            ui.label("LA (cd/m²)");
+            ui.add(egui::DragValue::new(&mut self.appearance_conditions.adapting_luminance).range(1.0..=1000.0).speed(0.5));
+            ui.label("Yb (white Y=100)");
+            ui.add(egui::DragValue::new(&mut self.appearance_conditions.background_luminance).range(1.0..=100.0).speed(0.25));
+        });
+        ui.horizontal_wrapped(|ui|{
+            for (i,(surround,name)) in [(Surround::Average,"Average"),(Surround::Dim,"Dim"),(Surround::Dark,"Dark")].into_iter().enumerate(){
+                let r=ui.selectable_value(&mut self.appearance_conditions.surround,surround,name);
+                #[cfg(test)]{self.hits.appearance_surround[i]=Some(r.rect);}
+                #[cfg(not(test))]let _=(i,r);
+            }
+        });
+        ui.checkbox(&mut self.appearance_conditions.discount_illuminant,"Full illuminant discount (D=1)");
+        if self.appearance_conditions!=prior{self.appearance_report=None;}
+        let calculate=ui.add_enabled(ready,egui::Button::new("Calculate spectral appearance"));
+        #[cfg(test)]{self.hits.appearance_calculate=Some(calculate.rect);}
+        if calculate.clicked(){self.appearance_report=self.calculate_appearance();}
+        if let Some(report)=self.appearance_report{
+            let result=|ui:&mut Ui,title:&str,r:Result<SpectralAppearancePair,SpectralAppearanceError>|{
+                ui.strong(title);
+                match r{Ok(v)=>{ui.label(v.description());},Err(e)=>{ui.label(e.message());}}
+            };
+            result(ui,"Reference spectral appearance",report.reference);
+            if let Some(r)=report.light{result(ui,"Alternate SPD, same reference observer",r);}
+            if let Some(r)=report.observer{result(ui,"Alternate observer, same reference SPD",r);}
+            ui.label("Each valid pair shares its own actual white and viewing hypothesis. No cross-white Lab distance or universal match threshold is inferred.");
+            if ui.button("Copy spectral appearance receipt").clicked(){
+                ui.ctx().copy_text(self.appearance_receipt(report));
+            }
+        }
     }
     pub(super) fn show(&mut self,ui:&mut Ui){
         #[cfg(test)]{self.hits=Hits::default();}
@@ -221,6 +294,7 @@ impl SpectralState{
                 ui.ctx().copy_text(s);
             }
         }
+        self.appearance_controls(ui,ready);
     }
     fn plots(&self,ui:&mut Ui){
         if self.samples.iter().any(Option::is_some){
@@ -296,7 +370,7 @@ mod tests{
         ];
         let ctx=Context::default();let mut s=SpectralState::default();
         let frame=|s:&mut SpectralState,events:Vec<Event>|{
-            let mut o=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(540.0,1900.0))),events,..Default::default()},|ui|s.show(ui));o.textures_delta.clear();
+            let mut o=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(540.0,3600.0))),events,..Default::default()},|ui|s.show(ui));o.textures_delta.clear();
         };
         let click=|s:&mut SpectralState,p:Pos2|{frame(s,pointer(p,true));frame(s,pointer(p,false));frame(s,vec![]);};
         frame(&mut s,vec![]);frame(&mut s,vec![]);
@@ -317,6 +391,13 @@ mod tests{
         let before=s.report.unwrap();let r=before.reference.unwrap();assert_eq!(r.response_l2,0.0);assert!(r.cie.is_none());
         let r2=before.light.unwrap().unwrap();assert!((r2.b[0]-125.0/3.0).abs()<1e-12);
         let r3=before.observer.unwrap().unwrap();assert_eq!(r3.delta,[-12.5,0.0,0.0]);
+        let p=s.hits.appearance_calculate.unwrap().center();click(&mut s,p);
+        let appearance_before=s.appearance_report.unwrap();
+        assert_eq!(appearance_before.reference,Err(SpectralAppearanceError::Observer));
+        assert_eq!(appearance_before.light,Some(Err(SpectralAppearanceError::Observer)));
+        assert_eq!(appearance_before.observer,Some(Err(SpectralAppearanceError::Observer)));
+        assert_eq!(s.report,Some(before));
+        assert!(s.appearance_receipt(appearance_before).contains("exact hash-verified original CIE 1931"));
         let p=s.hits.slots[3].unwrap().center();click(&mut s,p);
         let held=s.lights[1].clone();
         let invalid=dir.join("invalid.csv");std::fs::write(&invalid,"wavelength_nm,relative_spd\n380,NaN\n").unwrap();
@@ -325,16 +406,76 @@ mod tests{
         let p=s.hits.import.unwrap().center();click(&mut s,p);
         assert_eq!(s.lights[1],held);
         assert_eq!(s.report,Some(before));
+        assert_eq!(s.appearance_report,Some(appearance_before));
+        let p=s.hits.appearance_surround[1].unwrap().center();click(&mut s,p);
+        assert_eq!(s.appearance_conditions.surround,Surround::Dim);
+        assert!(s.appearance_report.is_none());
+        assert_eq!(s.report,Some(before));
+        let p=s.hits.appearance_calculate.unwrap().center();click(&mut s,p);
+        assert!(s.appearance_report.is_some());
         // The actual valid replacement invalidates the previous report,
         // and only the alternate SPD changes.
         let valid=dir.join("valid-replace.csv");std::fs::write(&valid,&files[2]).unwrap();
         s.drafts[3].path=valid.to_string_lossy().into_owned();frame(&mut s,vec![]);
         let p=s.hits.import.unwrap().center();click(&mut s,p);
-        assert!(s.report.is_none()&&s.samples.iter().all(Option::is_some)&&s.observers.iter().all(Option::is_some));
+        assert!(s.report.is_none()&&s.appearance_report.is_none()&&s.samples.iter().all(Option::is_some)&&s.observers.iter().all(Option::is_some));
         let p=s.hits.calculate.unwrap().center();click(&mut s,p);
         assert_eq!(s.report.unwrap().light.unwrap().unwrap().response_l2,0.0);
         let p=s.hits.clear.unwrap().center();click(&mut s,p);
-        assert!(s.lights[1].is_none()&&s.report.is_none());
+        assert!(s.lights[1].is_none()&&s.report.is_none()&&s.appearance_report.is_none());
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "Requires exact local CIE 1931 and D65 files; see spectral-pair documentation"]
+    fn munsell_native_spectral_appearance_verified_white_and_independent_viewing_conditions(){
+        struct Scratch(PathBuf);
+        impl Drop for Scratch{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=Scratch(std::env::temp_dir().join(format!("menrva-appearance-native-{}-{tick}",std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let file=|name:&str,contents:String|{
+            let path=dir.0.join(name);
+            std::fs::write(&path,contents).unwrap();
+            path
+        };
+        let a=file("a.csv",csv_scalar("wavelength_nm,reflectance_fraction",std::array::from_fn(|i|0.15+0.6*(i as f64)/(N-1)as f64)));
+        let b=file("b.csv",csv_scalar("wavelength_nm,reflectance_fraction",std::array::from_fn(|i|0.7-0.5*(i as f64)/(N-1)as f64)));
+        let alt=file("alt.csv",csv_scalar("wavelength_nm,relative_spd",std::array::from_fn(|i|1.0+3.0*(i as f64)/(N-1)as f64)));
+        let observer=PathBuf::from(std::env::var_os("MENRVA_TEST_CIE1931_CSV").expect("exact original CIE 1931 CSV"));
+        let light=PathBuf::from(std::env::var_os("MENRVA_TEST_D65_CSV").expect("exact original D65 CSV"));
+        let mut s=SpectralState::default();
+        for (slot,path) in [(Slot::A,a),(Slot::B,b),(Slot::ReferenceLight,light),(Slot::AlternateLight,alt),(Slot::ReferenceObserver,observer)]{
+            s.drafts[slot.index()]=Draft{path:path.to_string_lossy().into_owned(),selected_path:Some(path),
+                name:slot.label().into(),geometry:Geometry::FortyFive0,backing:Backing::Opaque,uv:Uv::Controlled,
+                setup:"Original synthetic numerical protocol".into(),confirmed:true,origin:Origin::Synthetic,..Default::default()};
+            s.import(slot).unwrap();
+        }
+        assert_eq!(s.observers[0].as_ref().unwrap().verified_cie(),Some(Official::Cie1931));
+        assert_eq!(s.lights[0].as_ref().unwrap().receipt().official(),Some(Official::D65));
+        let ctx=Context::default();
+        let frame=|s:&mut SpectralState,events:Vec<Event>|{
+            let mut o=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(550.0,3800.0))),events,..Default::default()},|ui|s.show(ui));o.textures_delta.clear();
+        };
+        let click=|s:&mut SpectralState,p:Pos2|{frame(s,pointer(p,true));frame(s,pointer(p,false));frame(s,vec![]);};
+        frame(&mut s,vec![]);frame(&mut s,vec![]);
+        let p=s.hits.calculate.unwrap().center();click(&mut s,p);
+        let numeric=s.report.unwrap();
+        let p=s.hits.appearance_calculate.unwrap().center();click(&mut s,p);
+        let report=s.appearance_report.unwrap();let first=report.reference.unwrap();let second=report.light.unwrap().unwrap();
+        assert_eq!(first.white,numeric.reference.unwrap().white);
+        assert_eq!(second.white,numeric.light.unwrap().unwrap().white);
+        assert_ne!(first.white,second.white);
+        assert!((first.a.j-62.232482644342).abs()<1e-8);
+        assert!((second.a.j-63.382570499328).abs()<1e-8);
+        let receipt=s.appearance_receipt(report);
+        assert!(receipt.contains(Official::Cie1931.sha256())&&receipt.contains(Official::D65.sha256()));
+        let p=s.hits.appearance_surround[1].unwrap().center();click(&mut s,p);
+        assert!(s.appearance_report.is_none());assert_eq!(s.report,Some(numeric));
+        let p=s.hits.appearance_calculate.unwrap().center();click(&mut s,p);
+        let dim=s.appearance_report.unwrap();
+        assert_eq!(dim.conditions.surround,Surround::Dim);
+        assert_ne!(dim.reference.unwrap().a.j,first.a.j);
+        assert_eq!(s.report,Some(numeric));
     }
 }

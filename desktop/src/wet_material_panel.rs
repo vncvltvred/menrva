@@ -6,16 +6,19 @@ use menrva_core::{CanvasSession,tr,wet_material::{CureSettings,WetBristle,WetPig
     oil_curing::{self as chemistry,Medium,OilFamily},spectral_palette::Palette};
 use crate::oil_curing_panel::{BoundaryExchangeDraft,SettingProposal};
 
+mod strata_study;
+
 pub(crate) struct WetMaterialPanel {
     draft:WetSettings, notice:Option<(String,bool)>,
     bound:bool, chronological:bool, cure:CureSettings, initialized:bool,
     temperature:f64, humidity:f64, oxygen:f64, boundary:BoundaryExchangeDraft, ticks:u32,
     study_id:u16,
+    strata: strata_study::Panel,
 }
 impl Default for WetMaterialPanel {
     fn default()->Self{Self{draft:WetSettings::default(),notice:None,bound:false,
         chronological:false,cure:CureSettings::default(),initialized:false,temperature:20.,humidity:0.5,oxygen:1.,
-        boundary:BoundaryExchangeDraft::default(),ticks:8,study_id:1}}
+        boundary:BoundaryExchangeDraft::default(),ticks:8,study_id:1,strata:Default::default()}}
 }
 impl WetMaterialPanel {
     fn oil_study(&mut self,ui:&mut Ui){
@@ -80,6 +83,7 @@ impl WetMaterialPanel {
         ui.heading(tr("Wet Material"));
         ui.label(tr("Paint on a blank built-in sRGB layer with explicit finite pigment and binder stock. Separate native owners provide illustrative three-band or 81-band spectral projection. Contact and mobile/fixed quantities are retained."));
         ui.small(tr("Bounded first native edition: up to 1024 × 1024 pixels, compact strokes with a maximum 48-pixel nominal brush diameter, committed on pen lift. No selection or symmetry. Existing RGB layers are never retroactively reclassified."));
+        self.strata.show(ui,session);
         if let Some(active)=session.wet_material_settings() {
             ui.strong(format!("{} · {} / {}",tr("Active"),slot_label(active.material,active_palette.as_deref()),active.bristle.label()));
             ui.label(if active.continuous_contact{tr("Continuous contact active")}else{tr("Cached contact active")});
