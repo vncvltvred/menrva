@@ -82,7 +82,10 @@ struct RulePrep {
     // its finish (how strongly a lightness map shows, the sharpness threshold and its soft share)
     // and the mip level its grain is read at
     finish: vec4<f32>,
-    // the size of the level an unfiltered grain of its own is read at
+    // the size of the level an unfiltered grain of its own is read at,
+    // then the complete bleed amount and effective pressure. These last two
+    // previously-unused lanes retain the stamp's exact source values for the
+    // opted-in transfer. Existing legacy precomputation remains unchanged.
     grain2: vec4<f32>,
 }
 
@@ -145,7 +148,7 @@ fn rule_prep(k: u32, listed: u32) -> RulePrep {
     if (su.grain >= 0 && su.grain_sharp == 1u && su.grain_side > 256.0) {
         grain_level = vec2<f32>(textureDimensions(grains, i32(round(g_lod))));
     }
-    o.grain2 = vec4<f32>(grain_level, 0.0, 0.0);
+    o.grain2 = vec4<f32>(grain_level, more.y, more.x);
     // (as `round_cover` in blend.wgsl, from the radius alone)
     let inner = min(su.hardness, 0.999) * r;
     let outer = r + 0.5;
@@ -256,7 +259,13 @@ fn rule_paint_batched(i: u32, d: vec2<f32>, q: vec2<f32>, within: f32, grain_tur
         a = a * g * g * g;
     }
     if ((bits & 8u) != 0u) {
-        a = clamp(bleed.x * a - bleed.y, 0.0, 1.0);
+        if (su.preserve_pressure_bleed == 1u) {
+            let source = rule_preps[i].grain2.zw;
+            a = pressure_safe_bleed(a, source.x, source.y,
+                su.preserve_pressure_bleed, su.pressure_bleed_base);
+        } else {
+            a = clamp(bleed.x * a - bleed.y, 0.0, 1.0);
+        }
     }
     if (su.shape < 0) {
         let small = rule_preps[i].round2.w;

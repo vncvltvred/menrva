@@ -14931,6 +14931,90 @@ fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
 }
 
 #[test]
+fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_undo(){
+    use procraft_engine::{document::LayerId,brushfile};
+    let Some(s)=session(320,320) else{return eprintln!("skipped: issue64 actual pen GPU unavailable");};
+    let (set,index)=library_brush(&s,|b| b.name=="Round Pen"&&b.round_tip()
+        &&b.grain.image.is_none()&&b.grain.source.is_none()
+        &&b.engine.is_none()&&b.secondary.is_none()).expect("stock actual grainless Round Pen");
+    assert!(s.select_brush(set,index));
+    let brush=s.shared.lock().brush(ToolKind::Paint).clone();
+    assert_eq!(brush.setting("tilt_bleed"),0.0,"ordinary pressure-only repro");
+    s.set_brush_size(brush.slider_at(20.0).expect("ordinary stock size range"));
+    s.set_brush_opacity(1.0);s.set_color(0.0,0.0,0.0);
+    let draw=|x:f32,y:f32,dx:f32,n:u32,p:f32,time:f64|{
+        let points:Vec<_>=(0..n).map(|i|{
+            let t=i as f32/(n-1) as f32;
+            PenSample{pressure:p,..sample(x+dx*t,y,time+8.0*f64::from(i))}
+        }).collect();
+        s.stroke_begin(PointerKind::Stylus,points[..1].to_vec());
+        for point in &points[1..]{s.stroke_add(vec![*point]);}
+        s.stroke_end(vec![]);
+    };
+    let experiment=|amount:f32,protect:bool|{
+        s.studio_begin();
+        s.set_studio_setting("pressure_bleed".into(),amount);
+        s.set_studio_setting("pressure_bleed_preserve".into(),if protect{1.0}else{0.0});
+        s.studio_end(true);
+        let id=LayerId(s.add_layer());assert_ne!(id.0,0);
+        // Reporter specified sample counts and pressures, not x/y or sample times.
+        // Original declared test fixture: eight grainless taps (3 samples),
+        // eight short 11-sample dabs at 0.1..0.94 pressure, long stroke control,
+        // and independent constant-full-pressure 3-sample tap on its own row.
+        let mut at=0.0;
+        for i in 0..8{
+            let p=0.1+0.84*i as f32/7.0;
+            let x=25.0+38.0*i as f32;
+            draw(x,32.0,0.0,3,p,at);at+=300.0;
+            draw(x-5.0,112.0,10.0,11,p,at);at+=300.0;
+        }
+        draw(24.0,196.0,272.0,41,0.5,at);at+=500.0;
+        draw(160.0,276.0,0.0,3,1.0,at);
+        let rgba=s.shared.lock().layer_pixels(id).expect("actual committed native paint");
+        let total=|lo:usize,hi:usize|rgba[(lo*320*4)..(hi*320*4)].chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
+        let sums=[total(0,72),total(72,152),total(152,236)];
+        let full=rgba[(236*320*4)..].to_vec();
+        assert!(sums.iter().all(|&n|n>0)&&full.chunks_exact(4).any(|p|p[3]>0));
+        assert!(s.delete_layer(id.0),"leave one ordinary active layer");
+        (sums,full)
+    };
+    let reference=experiment(0.0,false);
+    let legacy=experiment(0.1,false);
+    let gentle=experiment(0.1,true);
+    let middle=experiment(0.5,true);
+    let strong=experiment(1.0,true);
+    assert!(legacy.0[0]<reference.0[0]&&gentle.0[0]>legacy.0[0],
+        "actual reporter-shaped small-bleed tap loss and better protected tap: {:?} {:?} {:?}",reference.0,legacy.0,gentle.0);
+    for (a,b) in [(&reference,&gentle),(&gentle,&middle),(&middle,&strong)] {
+        assert!(a.0.iter().zip(b.0).all(|(&before,after)|before>=after),
+            "more protected bleed must not add paint: {:?} {:?}",a.0,b.0);
+    }
+    for run in [&gentle,&middle,&strong]{assert_eq!(run.1,reference.1,"full-pressure tap exactly unchanged");}
+    eprintln!("ISSUE64 actual native tap/dab/long darkness {:?} legacy .1 {:?} protected .1 {:?} .5 {:?} 1 {:?}",reference.0,legacy.0,gentle.0,middle.0,strong.0);
+    // The actual brush setting is persisted through native library and portable
+    // brush file, not only in the live shader. Studio Cancel preserves the kept mode.
+    let kept=s.saved_brush_library();
+    let reopened=CanvasSession::new(64,64);
+    assert!(reopened.load_brush_library(kept));
+    assert!(reopened.select_brush(set,index));
+    reopened.studio_begin();
+    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]),vec![1.0]);
+    reopened.set_studio_setting("pressure_bleed_preserve".into(),0.0);
+    reopened.studio_end(false);reopened.studio_begin();
+    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]),vec![1.0]);
+    reopened.studio_end(false);
+    let file=brushfile::read(&s.brush_as_file(set,index).unwrap()).unwrap();
+    assert!(file.settings.iter().any(|(k,v)|k=="pressure_bleed_preserve"&&*v==1.0));
+    let id=LayerId(s.add_layer());
+    let empty=s.shared.lock().layer_pixels(id).unwrap();
+    draw(160.0,160.0,0.0,3,0.7,0.0);
+    assert_ne!(s.shared.lock().layer_pixels(id).unwrap(),empty);
+    assert!(s.undo().is_some());
+    assert_eq!(s.shared.lock().layer_pixels(id).unwrap(),empty);
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+}
+
+#[test]
 fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation(){
     use crate::stroke_lab::{Scenario,Error};
     let Some(s)=session(128,128) else{return eprintln!("stroke lab actual GPU witness skipped");};

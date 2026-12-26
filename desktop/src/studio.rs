@@ -511,6 +511,7 @@ const PAGES: &[Page] = &[
                     slider("pressure_flow", procraft_core::message!("Opacity")),
                     shown("pressure_opacity", procraft_core::message!("Flow"), Shown::Both),
                     slider("pressure_bleed", procraft_core::message!("Bleed")),
+                    toggle("pressure_bleed_preserve", procraft_core::message!("Protect full pressure")),
                 ],
             },
             Section {
@@ -1588,7 +1589,11 @@ impl Studio {
                 if enabled {
                     crate::transform::switch(ui, at, on, key);
                     let hit = Rect::from_min_size(at, vec2(63.0, 28.0));
-                    if ui.interact(hit, ui.scope_id().with(("toggle", key)), Sense::click()).clicked() {
+                    let response=ui.interact(hit, ui.scope_id().with(("toggle", key)), Sense::click());
+                    let response=if *key=="pressure_bleed_preserve" {
+                        response.on_hover_text(tr(procraft_core::message!("Off keeps Reference bleed. On retains full-pressure coverage and soft rims in ordinary native Paint/Erase, including wet paint. Does not change Smudge, plugin brushes or separate material transport.")))
+                    } else {response};
+                    if response.clicked() {
                         self.set(session, key, if on { 0.0 } else { 1.0 });
                     }
                 } else {
@@ -3121,6 +3126,59 @@ mod tests {
         open.studio.close(&open.session,false);
         assert!(open.session.saved_brush_library()==before,"Cancel or preview changed the exact post-open saved brush owner");
         assert_eq!(gpu.errors(),0);
+    }
+
+    #[test]
+    fn issue_64_native_stylus_studio_toggle_explicit_keep_cancel() {
+        let session=CanvasSession::new(64,64);
+        let plain=session.brush_library().into_iter().flat_map(|s|s.brushes)
+            .find(|b|b.name=="Round Pen").expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        let mut open=Open{ctx:egui::Context::default(),look:Look::default(),
+            prefs:crate::prefs::Prefs::default(),studio:Studio::default(),session,time:0.0};
+        crate::look::install_fonts(&open.ctx);
+        let stylus=PAGES.iter().position(|p|p.name=="Stylus").unwrap();
+        let key=||vec!["pressure_bleed_preserve".to_owned()];
+        let hit=|open:&mut Open|{
+            open.studio.tab=stylus;
+            open.frame(Vec::new());
+            let shapes=open.frame(Vec::new());
+            fn find(shape:&egui::Shape,clip:Rect)->Option<Pos2>{
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text()==tr("Protect full pressure")=>{
+                        let center=t.pos+t.galley.size()/2.0;
+                        clip.contains(center).then_some(center)
+                    }
+                    egui::Shape::Vec(all)=>all.iter().find_map(|s|find(s,clip)),
+                    _=>None
+                }
+            }
+            let label=shapes.iter().find_map(|s|find(&s.shape,s.clip_rect))
+                .expect("actual visible Stylus pressure toggle");
+            // Wide Studio uses its exact named settings column; the switch
+            // occupies its rightmost 63 points, beside the drawn label.
+            pos2(330.0+SETTINGS_WIDTH-20.0-6.0-31.5,label.y)
+        };
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.session.studio_settings(key()),vec![0.0]);
+        let before=open.session.saved_brush_library();
+        let at=hit(&mut open);open.click(at);
+        assert_eq!(open.session.studio_settings(key()),vec![1.0],"actual pointer changes the owner");
+        open.studio.close(&open.session,false);
+        assert_eq!(open.session.saved_brush_library(),before);
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.session.studio_settings(key()),vec![0.0]);
+        let at=hit(&mut open);open.click(at);
+        assert_eq!(open.session.studio_settings(key()),vec![1.0]);
+        open.studio.close(&open.session,true);
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.session.studio_settings(key()),vec![1.0],"explicit Keep owns the selected mode");
+        let at=hit(&mut open);open.click(at);
+        assert_eq!(open.session.studio_settings(key()),vec![0.0]);
+        open.studio.close(&open.session,false);
+        open.studio.begin(&open.ctx,&open.session,None);
+        assert_eq!(open.session.studio_settings(key()),vec![1.0],"Cancel does not drop the committed mode");
+        open.studio.close(&open.session,false);
     }
 
     #[test]

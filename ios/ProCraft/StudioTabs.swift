@@ -193,6 +193,7 @@ private let stylusTab = StudioTab(name: message("Apple Pencil"), icon: PcIcons.s
     section(tr("Pressure"), [
         .pressureCurve, slider("pressure_size", tr("Size"), .both), slider("pressure_flow", tr("Opacity")),
         slider("pressure_opacity", tr("Flow"), .both), slider("pressure_bleed", tr("Bleed")),
+        toggle("pressure_bleed_preserve", tr("Protect full pressure")),
     ]),
     section(tr("Tilt"), [
         .tiltAngle, slider("tilt_opacity", tr("Opacity")), slider("tilt_gradation", tr("Gradation")),

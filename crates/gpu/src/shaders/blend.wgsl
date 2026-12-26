@@ -16,6 +16,29 @@ fn pressed_in(grain: f32, press: f32) -> f32 {
     return smoothstep(level - PRESS_SOFT, level + PRESS_SOFT, grain);
 }
 
+// The optional protected pressure bleed for native paint. A stamp's total
+// amount = pressure share + tilt share. Its effective press is their weighted
+// pressure with the lean counting as fully pressed (StrokeBuilder::finish_stamp).
+// Therefore total*(1-press) is exactly the pressure-only deficit. Keep the
+// existing tilt-only transfer, then gently lower partially covered areas as
+// pressure falls; do not eat opaque cores or increase coverage. At full
+// effective pressure the pressure-only transfer is identity. The historical
+// reference formula stays available and is the default, including every old brush.
+fn pressure_safe_bleed(a: f32, amount: f32, press: f32, preserve: u32, base: f32) -> f32 {
+    let b = 8.0 * amount;
+    var result = a;
+    if (preserve == 1u) {
+        let lean = clamp(amount - base, 0.0, 1.0);
+        let t = 8.0 * lean;
+        let tilted = clamp((1.0 + t) * a - t / sqrt(max(t, 1e-4)), 0.0, 1.0);
+        let d = 8.0 * clamp(amount * (1.0 - press), 0.0, base);
+        result = clamp(tilted - tilted * (1.0 - tilted) * (d / (1.0 + d)), 0.0, 1.0);
+    } else {
+        result = clamp((1.0 + b) * a - b / sqrt(max(b * press, 1e-4)), 0.0, 1.0);
+    }
+    return result;
+}
+
 // Wet edges: paint showing `c` (0..1) pools to 1 - |sin(x) / x| at x = 4.5c, which rises to full
 // where it shows about 0.7 (a rim where it thins out) and settles back to about 0.78 where it is
 // full; faint paint fades. This is that over `c`, the scale the paint's coverage takes. For thin

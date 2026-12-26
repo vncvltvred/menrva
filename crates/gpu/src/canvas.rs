@@ -545,6 +545,12 @@ pub struct StrokeStyle {
     /// One grain tile on the canvas, pixels.
     pub grain_scale: f32,
     pub grain_depth: f32,
+    /// Explicit alternate native paint/erase pressure-bleed curve. Default is
+    /// the original reference curve. The pressure share is kept separately
+    /// from the stamp's aggregate pressure+lean so the existing tilt-only
+    /// contrast is not silently disabled.
+    pub preserve_pressure_bleed: bool,
+    pub pressure_bleed_base: f32,
     pub rendering: Rendering,
     /// Smudge: the brush's smudge pull, 0..1. At each stamp the brush keeps this to the power
     /// 1/8 of the colour it carries (times its pressure curve), and picks up the rest.
@@ -715,6 +721,8 @@ impl StrokeStyle {
             grain_mode: GrainMode::Texturized,
             grain_scale: 256.0,
             grain_depth: 0.0,
+            preserve_pressure_bleed: false,
+            pressure_bleed_base: 0.0,
             rendering: Rendering::BuildUp,
             pull: NEW_SMUDGE_PULL,
             wet_edges: 0.0,
@@ -769,6 +777,13 @@ impl StrokeStyle {
         // a smudge lays down what it picked up, so its blur goes by its own setting, water or not;
         // painting, only wet paint has anything to blur
         let blurs = wet || tool == StrokeTool::Smudge;
+        let preserve_pressure_bleed = brush.engine.is_none() && tool != StrokeTool::Smudge
+            && brush.setting("pressure_bleed_preserve")>=0.5;
+        // The exact pressure-only share produced by StrokeBuilder's Extras.
+        // It is not a guess at the pressure/lean of an individual stamp.
+        let pressure_bleed_base = if preserve_pressure_bleed {
+            brush.setting("pressure_bleed").clamp(0.0,1.0).powf(2.2)
+        } else { 0.0 };
         StrokeStyle {
             tool,
             color,
@@ -782,6 +797,8 @@ impl StrokeStyle {
             grain_mode: if brush.grain_each_stamp() { GrainMode::Moving } else { brush.grain.mode },
             grain_scale: brush.grain_tile().max(1.0),
             grain_depth: brush.grain.depth.clamp(0.0, 1.0),
+            preserve_pressure_bleed,
+            pressure_bleed_base,
             rendering: brush.rendering,
             pull: brush.setting("smudge_pull").clamp(0.0, 1.0),
             wet_edges: brush.setting("wet_edges").clamp(0.0, 1.0),
@@ -2425,7 +2442,9 @@ struct StampUniform {
     /// How near its transfer a pixel is left by the stamps a stroke laid towards it passes over
     /// (see [`rule_near`]), and room for more.
     rule_near: f32,
-    room: [u32; 3],
+    preserve_pressure_bleed: u32,
+    pressure_bleed_base: f32,
+    room: u32,
 }
 
 /// How near its transfer a stroke laid towards it leaves a pixel under stamps all in its own colour
@@ -3433,7 +3452,8 @@ fn smudge_uniform(s: &StampInstance, style: &StrokeStyle, bbox: IRect, (width, h
         run: [0; 4],
         grain_mirrored: u32::from(moving && s.look[1] < 0.0),
         dither: 0,
-        room: [0; 2],
+        preserve_pressure_bleed: u32::from(style.preserve_pressure_bleed),
+        pressure_bleed_base: style.pressure_bleed_base,
         // (the canvas's, as it is laid)
         paper: [0.0, 1.0, 0.0, 0.0],
     }
@@ -3575,7 +3595,8 @@ struct SmudgeUniform {
     /// stamps it is (see [`dither_key`]); and room for more.
     grain_mirrored: u32,
     dither: u32,
-    room: [u32; 2],
+    preserve_pressure_bleed: u32,
+    pressure_bleed_base: f32,
     /// The paper wet paint takes, as a stroke's uniform has it ([`LayerUniform::paper`]): set as
     /// the stamp is laid (see `Canvas::paper_look`).
     paper: [f32; 4],
@@ -16341,7 +16362,9 @@ impl Canvas {
             tip_kind: style.tip_kind as u32,
             secondary: [style.secondary[0], style.secondary[1], style.secondary[2], 1.0],
             rule_near: rule_near(style, self.passes_near),
-            room: [0; 3],
+            preserve_pressure_bleed: u32::from(style.preserve_pressure_bleed),
+            pressure_bleed_base: style.pressure_bleed_base,
+            room: 0,
         }
     }
 
@@ -25910,6 +25933,125 @@ mod tests {
         assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
         assert_eq!(gpu.errors(),0);
         eprintln!("actual idle full-source texture cache released {bytes} bytes before exact reacquisition");
+    }
+
+    #[test]
+    fn issue_64_pressure_safe_bleed_actual_shader_endpoints_monotonic_and_reference_tilt() {
+        let Ok(gpu)=Gpu::headless() else{return eprintln!("skipped: pressure bleed expression needs GPU");};
+        if !gpu.computes(){return eprintln!("skipped: pressure bleed expression needs compute");}
+        let levels=[0.0,0.004,0.1,0.25,0.5,0.9,1.0_f32];
+        let strengths=[0.0,0.1_f32.powf(2.2),0.5_f32.powf(2.2),1.0];
+        let pressures=[0.0,0.1,0.3,0.5,0.94,1.0];
+        let mut inputs=Vec::new();
+        for a in levels{for b in strengths{for p in pressures{inputs.push([a,b,p,b]);}}}
+        let got=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&inputs);
+        let reference=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)",&inputs);
+        for (&[a,b,p,_],(&v,&old)) in inputs.iter().zip(got.iter().zip(&reference)){
+            let d=8.0*b*(1.0-p);
+            let expected=a-a*(1.0-a)*d/(1.0+d);
+            assert!((v-expected).abs()<=2e-6,"actual protected {a} {b} {p}: {v} vs {expected}");
+            assert!(v>=0.0&&v<=a+2e-6&&v+2e-6>=a/9.0);
+            if b==0.0||p==1.0||a==0.0||a==1.0{assert!((v-a).abs()<1e-6);}
+            let legacy_b=8.0*b;
+            let want=((1.0+legacy_b)*a-legacy_b/(legacy_b*p).max(1e-4).sqrt()).clamp(0.0,1.0);
+            assert!((old-want).abs()<=3e-6,"historical transfer unchanged");
+        }
+        for by_a in got.chunks_exact(strengths.len()*pressures.len()){
+            for by_b in by_a.chunks_exact(pressures.len()){
+                assert!(by_b.windows(2).all(|w|w[0]<=w[1]+2e-6),"more actual pressure must not remove coverage");
+            }
+            for p in 0..pressures.len(){
+                assert!(by_a[p..].iter().step_by(pressures.len()).collect::<Vec<_>>().windows(2)
+                    .all(|w|*w[0]+2e-6>=*w[1]),"more pressure bleed must not add coverage");
+            }
+        }
+        // A pure tilt share at effective full pressure is still the reference
+        // contrast. Combined actual pressure+lean uses the exact pressure deficit
+        // and the same independently obtained tilt-only result.
+        let pure:Vec<_>=levels.into_iter().map(|a|[a,0.45,1.0,0.0]).collect();
+        let combined:Vec<_>=levels.into_iter().map(|a|[a,0.70,(0.25*0.4+0.45)/0.70,0.25]).collect();
+        let tilt=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)",&pure);
+        let kept=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&pure);
+        let mixed=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&combined);
+        for ((a,b),c) in tilt.iter().zip(&kept).zip(&mixed){
+            assert!((a-b).abs()<2e-6);
+            let d=8.0*0.25*0.6;
+            assert!((c-(a-a*(1.0-a)*d/(1.0+d))).abs()<3e-6);
+        }
+        assert_eq!(gpu.errors(),0);
+    }
+
+    #[test]
+    fn issue_64_protected_bleed_actual_shaped_batched_and_scalar_rule() {
+        let Ok(gpu)=Gpu::headless() else{return eprintln!("skipped: protected rule comparison needs GPU");};
+        if !gpu.computes(){return eprintln!("skipped: protected rule comparison needs compute");}
+        // The live policy still excludes CPU batching. Construct two isolated
+        // native pipelines on this exact device so the otherwise unexercised
+        // WGSL branch cannot silently pass through the scalar fallback.
+        let make=|batched:bool|{
+            let mut abilities=Abilities::of(&gpu);
+            abilities.rule_out=crate::RuleOut::Buffer;
+            abilities.rule_batched=batched;
+            let pipelines=Arc::new(Pipelines::new(&gpu.device,abilities,None,None));
+            let compute=pipelines.compute.as_ref().expect("actual native rule compute");
+            assert_eq!(compute.stamp_rule_batched.is_some(),batched,
+                "test must execute the requested native pipeline, not fall back");
+            Gpu{canvas_pipelines:Arc::new(std::sync::OnceLock::from(pipelines)),..gpu.clone()}
+        };
+        let scalar=make(false);
+        let batched=make(true);
+        let draw=|device:&Gpu,rendering:Rendering,protected:bool,bleed:f32,press:f32,lean:f32|{
+            let mut brush=Brush::round_pen();
+            brush.shape.image=Some(procraft_engine::textures::shape::SOFT_ROUND);
+            brush.rendering=rendering;
+            brush.set_setting("pressure_bleed",bleed);
+            brush.set_setting("pressure_bleed_preserve",if protected{1.0}else{0.0});
+            let style=StrokeStyle::for_brush(&brush,StrokeTool::Paint,[0.0;3],1.0,false);
+            assert!(style.shape.is_some());
+            assert!(!style.in_place());
+            let mut doc=procraft_engine::document::Document::new(48,48);
+            let mut canvas=Canvas::new(device,&doc).unwrap();
+            let base=bleed.powf(2.2);let amount=base+lean;
+            let effective=if amount>0.0{(base*press+lean)/amount}else{1.0};
+            let stamp=Stamp{grain_bleed:amount,grain_press:effective,transfer:0.8,
+                ..Stamp::round(procraft_engine::geom::Vec2::new(24.5,24.5),17.0,0.6)};
+            canvas.begin_stroke(doc.current(),style);
+            canvas.add_stamps(&[stamp]);
+            canvas.end_stroke();canvas.render(device,&mut doc,None);
+            assert!(canvas.rule_listed()>0,"actual rule compute must have listed native stamps");
+            assert!(canvas.rule_passed().0>0,"actual rule compute must have processed pixels");
+            canvas.read_layer(device,doc.current()).unwrap()
+        };
+        let total=|v:&[u8]|v.chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
+        for rendering in [Rendering::Gradual,Rendering::Capped]{
+            let cases=[(false,0.0,1.0,0.0),(true,1.0,1.0,0.0),
+                (true,1.0,0.25,0.0),(false,0.1,1.0,0.0),
+                (false,0.0,1.0,0.45),(true,0.0,1.0,0.45),
+                (true,0.5,0.4,0.45)];
+            let mut all=Vec::new();
+            for (protected,bleed,press,lean) in cases{
+                let a=draw(&scalar,rendering,protected,bleed,press,lean);
+                let b=draw(&batched,rendering,protected,bleed,press,lean);
+                // All paths read actual shape mips and execute genuine rule
+                // coverage. The existing shader may differ by one byte on
+                // a driver that interpolates precomputed floats differently;
+                // this is tightly bounded, not a relaxed appearance comparison.
+                assert!(a.iter().zip(&b).all(|(&x,&y)|x.abs_diff(y)<=1),
+                    "actual scalar/batched coverage differs: {rendering:?} {protected} {bleed} {press} {lean}");
+                all.push((a,b));
+            }
+            for which in [0,1]{
+                let at=|k:usize|if which==0{&all[k].0}else{&all[k].1};
+                assert!(total(at(0))>0);
+                assert_eq!(at(0),at(1),"full pressure must be exact in each real pipeline");
+                assert!(total(at(2))>0&&total(at(2))<total(at(0)));
+                assert_ne!(at(3),at(0),"reference .1 remains the previous contrast");
+                assert_eq!(at(4),at(5),"pure tilt remains the previous contrast");
+                assert_ne!(at(6),at(5),"actual additional pressure deficit must affect coverage");
+            }
+            eprintln!("ISSUE64 actual shaped {rendering:?} scalar/batched alpha sums {:?}",all.iter().map(|(a,b)|(total(a),total(b))).collect::<Vec<_>>());
+        }
+        assert_eq!(gpu.errors(),0);
     }
 
     #[test]

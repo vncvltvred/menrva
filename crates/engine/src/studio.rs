@@ -339,6 +339,12 @@ impl Brush {
             "jitter_opacity" => self.shape.opacity_jitter = unit,
             "pressure_size" => self.pressure_size = both,
             "pressure_opacity" => self.pressure_opacity = both,
+            // A native alternative to the reference bleed transfer. Absent/off
+            // remains the exact historical extra map, including on exported brushes.
+            "pressure_bleed_preserve" => {
+                if on { self.extra.insert(key.to_owned(), 1.0); }
+                else { self.extra.remove(key); }
+            }
             "tilt_angle" => self.tilt.angle = unit * PI / 2.0,
             "tilt_opacity" => self.tilt.opacity = unit,
             "tilt_size" => self.tilt.size = unit,
@@ -377,6 +383,9 @@ impl Brush {
     /// brush's fields and those kept with it.
     pub fn changes_from(&self, shipped: &Brush) -> Vec<(String, f32)> {
         let mut keys: Vec<&str> = DRAWN.to_vec();
+        // Absence means Reference; compare this control even when a protected
+        // source brush is the base and the edited brush switched it off.
+        keys.push("pressure_bleed_preserve");
         keys.extend(self.extra.keys().map(String::as_str));
         keys.sort_unstable();
         keys.dedup();

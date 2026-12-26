@@ -40,6 +40,9 @@ struct StampUniform {
     // `rule_laid` in stamp_rule.wgsl): 0 where the stroke's shapes or grain give its stamps colours
     // of their own, below -1 to pass over none
     rule_near: f32,
+    // Occupies previously reserved uniform words; layout size is unchanged.
+    preserve_pressure_bleed: u32,
+    pressure_bleed_base: f32,
 }
 
 @group(0) @binding(0) var<uniform> su: StampUniform;
@@ -376,8 +379,13 @@ fn stamp_paint_within(i: StampOut, inside_selection: f32) -> vec4<f32> {
     // the pressure's bleed, a contrast on the shape and its grain: none of the faint parts, all
     // of the strong ones, and more of both the harder the pen presses
     if (i.grain_bleed > 0.0) {
-        let b = 8.0 * i.grain_bleed;
-        a = clamp((1.0 + b) * a - b / sqrt(max(b * i.grain_press, 1e-4)), 0.0, 1.0);
+        if (su.preserve_pressure_bleed == 1u) {
+            a = pressure_safe_bleed(a, i.grain_bleed, i.grain_press,
+                su.preserve_pressure_bleed, su.pressure_bleed_base);
+        } else {
+            let b = 8.0 * i.grain_bleed;
+            a = clamp((1.0 + b) * a - b / sqrt(max(b * i.grain_press, 1e-4)), 0.0, 1.0);
+        }
     }
     // the round tip's rim takes a pixel as covered to its middle: a tip under a pixel across
     // covers only its area of one (a shape's quad reaches past it, which thins it as far)

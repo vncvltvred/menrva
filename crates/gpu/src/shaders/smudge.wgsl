@@ -153,7 +153,9 @@ struct SmudgeStamp {
     grain_mirrored: u32,
     // what the stamp rounds its paint to 8 bits by (see `deposit`)
     dither: u32,
-    room: vec2<u32>,
+    // Previously reserved words; the uniform's byte size and later offsets stay exact.
+    preserve_pressure_bleed: u32,
+    pressure_bleed_base: f32,
     // the paper wet paint takes, as a stroke's is (composite.wgsl's `lu.paper`): how strongly its
     // hollows take the paint away (0: none), how many canvas pixels a pixel of its tile covers, (its
     // depth under the art, not read here) and its tooth
@@ -716,9 +718,16 @@ fn wet_weight(d: Dab, p: vec2<f32>, t: vec2<f32>) -> f32 {
     if (st.grain >= 0 && st.grain_once <= 0.5) {
         through = grain_combine(through, grain_plain(d, p), d.grain_depth, st.grain_blend);
     }
-    let b = 8.0 * d.grain_bleed;
-    let bled = (1.0 + b) * through - b / sqrt(max(b * d.grain_press, 1e-4));
-    return clamp(bled, 0.0, 1.0) * d.alpha;
+    var coverage = 0.0;
+    if (st.preserve_pressure_bleed == 1u) {
+        coverage = pressure_safe_bleed(through, d.grain_bleed, d.grain_press,
+            st.preserve_pressure_bleed, st.pressure_bleed_base);
+    } else {
+        let b = 8.0 * d.grain_bleed;
+        let bled = (1.0 + b) * through - b / sqrt(max(b * d.grain_press, 1e-4));
+        coverage = clamp(bled, 0.0, 1.0);
+    }
+    return coverage * d.alpha;
 }
 
 // What a stamp lays at a canvas pixel: the pixel as it leaves it (dithered, before it is rounded to 8

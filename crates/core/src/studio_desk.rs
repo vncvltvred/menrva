@@ -211,7 +211,8 @@ mod tests {
         let s = CanvasSession::new(256, 256);
         s.shared.studio_waits.store(waits, Ordering::Relaxed);
         let opened = s.studio_begin();
-        let keys = || vec!["flow".to_owned(), "spacing".to_owned()];
+        let keys = || vec!["flow".to_owned(), "spacing".to_owned(),
+            "pressure_bleed_preserve".to_owned()];
         let before = s.studio_settings(keys());
         let taken = Arc::new(std::sync::Barrier::new(2));
         let holder = {
@@ -238,6 +239,9 @@ mod tests {
             timed("set_studio_setting", &mut || s.set_studio_setting("flow".into(), value));
             timed("studio_settings", &mut || assert!((flow() - value).abs() < 1e-3, "{}", flow()));
         }
+        let wanted=if before[2]>=0.5{0.0}else{1.0};
+        timed("set pressure protection", &mut || s.set_studio_setting("pressure_bleed_preserve".into(),wanted));
+        timed("read pressure protection", &mut || assert_eq!(s.studio_settings(keys())[2],wanted));
         let curve = vec![0.0, 0.0, 0.5, 0.8, 1.0, 1.0];
         timed("set_studio_curve", &mut || s.set_studio_curve(curve.clone()));
         timed("studio_curve", &mut || assert_eq!(s.studio_curve(), curve));
@@ -267,6 +271,7 @@ mod tests {
         let after = s.studio_settings(keys());
         assert!((after[0] - 0.5).abs() < 1e-3, "{after:?}");
         assert_eq!(after[1], before[1], "what wasn't set stays");
+        assert_eq!(after[2],wanted,"held-canvas edit reached the actual brush");
         // cancelled, the brush goes back to how it opened, whatever was set while the canvas was held
         s.studio_end(false);
         assert_eq!(s.studio_begin(), opened);

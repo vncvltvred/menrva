@@ -292,6 +292,7 @@ val STUDIO_TABS: List<StudioTab> by lazy {
             StudioSection(tr("Pressure"), listOf(
                 StudioControl.PressureCurve, slider("pressure_size", tr("Size"), Shown.BOTH), slider("pressure_flow", tr("Opacity")),
                 slider("pressure_opacity", tr("Flow"), Shown.BOTH), slider("pressure_bleed", tr("Bleed")),
+                toggle("pressure_bleed_preserve", tr("Protect full pressure")),
             )),
             StudioSection(tr("Tilt"), listOf(
                 StudioControl.TiltAngle, slider("tilt_opacity", tr("Opacity")), slider("tilt_gradation", tr("Gradation")),
