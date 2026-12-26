@@ -1,3 +1,4 @@
+import Darwin
 import ImageIO
 import PDFKit
 import SwiftUI
@@ -1148,6 +1149,65 @@ final class GalleryModel {
         return folder.appendingPathComponent(name)
     }
 
+    /// A separate exclusively created folder for each group PDF, keeping its
+    /// user-visible name. In particular, repeated Study.pdf shares must not
+    /// point to or overwrite the same URL.
+    static func groupPdfDestination(named name: String, in exports: URL, nextID: () -> UUID = UUID.init) throws -> URL {
+        for _ in 0 ..< 32 {
+            let folder = exports.appendingPathComponent("group-pdf-" + nextID().uuidString, isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                return folder.appendingPathComponent(name)
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                continue
+            }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+
+    /// A completed group book is owned by its actual regular-file identity,
+    /// not merely its URL. A cancel after that file changed must not unlink it.
+    struct GroupPdfOwned: Sendable {
+        private struct Stamp: Equatable, Sendable {
+            let device: UInt64
+            let inode: UInt64
+            let size: UInt64
+            let modified: Date
+        }
+
+        let url: URL
+        private let expected: Stamp
+
+        private static func stamp(_ url: URL) -> Stamp? {
+            guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  a[.type] as? FileAttributeType == .typeRegular,
+                  let dev = a[.systemNumber] as? NSNumber,
+                  let ino = a[.systemFileNumber] as? NSNumber, ino.uint64Value != 0,
+                  let size = a[.size] as? NSNumber,
+                  let modified = a[.modificationDate] as? Date else { return nil }
+            return Stamp(device: dev.uint64Value, inode: ino.uint64Value, size: size.uint64Value, modified: modified)
+        }
+
+        init?(_ url: URL) {
+            guard let stamp = Self.stamp(url) else { return nil }
+            self.url = url
+            self.expected = stamp
+        }
+
+        func stillOwned() -> Bool { Self.stamp(url) == expected }
+
+        func abandon() {
+            if stillOwned(), url.path.withCString({ Darwin.unlink($0) }) == 0 {
+                url.deletingLastPathComponent().path.withCString { _ = Darwin.rmdir($0) }
+            }
+        }
+    }
+
+    /// Only an empty directory can be removed from a failed group reservation.
+    private static func removeEmptyGroupDirectory(_ folder: URL) {
+        _ = folder.path.withCString { Darwin.rmdir($0) }
+    }
+
     /// The artwork as a file for a drag out of the gallery, made when the other app asks for it.
     func fileForDrag(_ a: GalleryArtwork, format: String, done: @escaping (URL?) -> Void) {
         let name = exportFileName(name: a.name, package: false) + Self.fileExtension(format)
@@ -1210,11 +1270,21 @@ final class GalleryModel {
             var files: [URL] = []
             var missed = 0
             if format == "PDF", list.count >= 2 {
-                let url = dir.appendingPathComponent(exportFileName(name: group, package: false) + suffix)
-                if onBigStack({ self?.book(list, to: url, quality: quality, run: run) }) == true {
-                    files.append(url)
+                let name = exportFileName(name: group, package: false) + suffix
+                var receipt: GroupPdfOwned?
+                if let url = try? Self.groupPdfDestination(named: name, in: dir) {
+                    if onBigStack({ self?.book(list, to: url, quality: quality, run: run) }) == true,
+                       let owned = GroupPdfOwned(url) {
+                        files.append(url)
+                        receipt = owned
+                    } else {
+                        Self.removeEmptyGroupDirectory(url.deletingLastPathComponent())
+                    }
                 }
-                DispatchQueue.main.async { self?.exported(files, from: from, run: run, missed: 0, of: list.count) }
+                let groupOwner = receipt
+                DispatchQueue.main.async {
+                    self?.exported(files, from: from, run: run, missed: 0, of: list.count, groupedPdf: groupOwner)
+                }
                 return
             }
             for (i, a) in list.enumerated() {
@@ -1242,11 +1312,15 @@ final class GalleryModel {
         }
     }
 
-    private func exported(_ files: [URL], from: CGRect?, run: Int, missed: Int, of count: Int) {
+    private func exported(_ files: [URL], from: CGRect?, run: Int, missed: Int, of count: Int, groupedPdf: GroupPdfOwned? = nil) {
         if cancelled || run != shareRuns {
             // (the card went with the Cancel; what it made goes too)
-            for file in files {
-                try? FileManager.default.removeItem(at: file)
+            if let groupedPdf {
+                groupedPdf.abandon()
+            } else {
+                for file in files {
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
             if run == shareRuns {
                 exportShown = nil
@@ -1266,6 +1340,13 @@ final class GalleryModel {
         }
         exportShown = ProgressShown(progress: 1, done: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + doneShown) { [weak self] in
+            if let groupedPdf {
+                guard let self, run == self.shareRuns, !self.cancelled, groupedPdf.stillOwned() else {
+                    groupedPdf.abandon()
+                    if let self, run == self.shareRuns { self.exportShown = nil }
+                    return
+                }
+            }
             self?.exportShown = nil
             Sharing.share(files, from: from)
         }

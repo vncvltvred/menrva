@@ -4332,15 +4332,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun shareFromGallery(list: List<Artwork>, format: String, pdfQuality: Int = 100, group: String = GROUP_NAME): Pair<List<File>, String>? {
         galleryShared = 0
         val missed = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val groupOwner = java.util.concurrent.atomic.AtomicReference<hex.vncvltvred.menrva.gallery.GroupPdfOwned?>()
         val made = withCard(
             tr("The artwork couldn't be exported."),
             { galleryProgress(list.size) },
             what = tr("{0} of {1} from the gallery", format, list.size),
             stage = ::galleryStage,
-            discard = { (files, _) -> files.forEach { it.delete() } },
+            discard = { (files, _) ->
+                if (format == "PDF" && list.size >= 2) groupOwner.get()?.abandon()
+                else files.forEach { it.delete() }
+            },
         ) {
-            shareableFiles(list, format, pdfQuality, group, missed) { written -> galleryShared = written }
+            shareableFiles(list, format, pdfQuality, group, missed, onGroupPdf = { groupOwner.set(it) }) {
+                written -> galleryShared = written
+            }
                 .takeIf { it.first.isNotEmpty() }
+        }
+        if (made != null && format == "PDF" && list.size >= 2 && groupOwner.get()?.stillOwned() != true) {
+            message = tr("The artwork couldn't be exported.")
+            return null
         }
         // some written, some not: those left out said, not shared as if all were
         if (made != null && missed.isNotEmpty()) showNotice(galleryMissedNote(missed.size, list.size), warning = true)
@@ -4354,12 +4364,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * hears the name of each that couldn't be written. A cancelled export stops the one being
      * written.
      */
-    suspend fun shareableFiles(
+    private suspend fun shareableFiles(
         list: List<Artwork>,
         format: String,
         pdfQuality: Int = 100,
         group: String = GROUP_NAME,
         missed: MutableList<String>? = null,
+        onGroupPdf: (hex.vncvltvred.menrva.gallery.GroupPdfOwned) -> Unit = {},
         written: (Int) -> Unit = {},
     ): Pair<List<File>, String> = withContext(Dispatchers.IO) {
         val (extension, mime) = when (format) {
@@ -4372,7 +4383,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             else -> OWN_EXTENSION to "application/octet-stream"
         }
         val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-        if (format == "PDF" && list.size >= 2) return@withContext groupPdf(list, File(dir, "${hex.vncvltvred.menrva.core.exportFileName(group, false)}.$extension"), pdfQuality, missed, written) to mime
+        if (format == "PDF" && list.size >= 2) {
+            // The common native PdfBook now publishes create-only. A group share
+            // owns an exclusive per-request folder, not the common exported name.
+            val own = hex.vncvltvred.menrva.gallery.reserveGroupPdfDirectory(dir)
+                ?: return@withContext emptyList<File>() to mime
+            val out = File(own, "${hex.vncvltvred.menrva.core.exportFileName(group, false)}.$extension")
+            val files = groupPdf(list, out, pdfQuality, missed, written)
+            if (files.isEmpty()) {
+                own.delete() // only if empty, never recursive
+                return@withContext files to mime
+            }
+            val receipt = hex.vncvltvred.menrva.gallery.GroupPdfOwned.capture(out)
+                ?: return@withContext emptyList<File>() to mime
+            onGroupPdf(receipt)
+            return@withContext files to mime
+        }
         val used = mutableSetOf<String>()
         val files = mutableListOf<File>()
         for ((i, a) in list.withIndex()) {

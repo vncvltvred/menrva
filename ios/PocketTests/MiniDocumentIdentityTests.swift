@@ -5,6 +5,39 @@ import XCTest
 
 /// Hosted on the real Mini target: check its actual generated plist and registered types.
 final class MiniDocumentIdentityTests: XCTestCase {
+    func testGroupPDFShareDestinationKeepsSameNamedRequestsAndCollisionSeparate() throws {
+        let exports = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: exports) }
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: false)
+        let occupied = UUID(), firstID = UUID(), secondID = UUID()
+        let collision = exports.appendingPathComponent("group-pdf-" + occupied.uuidString)
+        try FileManager.default.createDirectory(at: collision, withIntermediateDirectories: false)
+        let sentinel = collision.appendingPathComponent("sentinel")
+        try Data([9,8,7]).write(to: sentinel)
+        var ids = [occupied, firstID].makeIterator()
+        let first = try GalleryModel.groupPdfDestination(named: "Study.pdf", in: exports) { ids.next()! }
+        let second = try GalleryModel.groupPdfDestination(named: "Study.pdf", in: exports) { secondID }
+        try Data([1,2,3]).write(to: first)
+        try Data([4,5,6]).write(to: second)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try Data(contentsOf: first), Data([1,2,3]))
+        XCTAssertEqual(try Data(contentsOf: second), Data([4,5,6]))
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data([9,8,7]))
+        XCTAssertThrowsError(try GalleryModel.groupPdfDestination(named: "Study.pdf", in: exports) { occupied })
+        // Late cancel owns the actual published file, not its reused name.
+        let old = try XCTUnwrap(GalleryModel.GroupPdfOwned(first))
+        let moved = first.deletingLastPathComponent().appendingPathComponent("moved.pdf")
+        try FileManager.default.moveItem(at: first, to: moved)
+        try Data([6,5,4]).write(to: first)
+        old.abandon()
+        XCTAssertEqual(try Data(contentsOf: first), Data([6,5,4]))
+        XCTAssertEqual(try Data(contentsOf: moved), Data([1,2,3]))
+        let other = try XCTUnwrap(GalleryModel.GroupPdfOwned(second))
+        other.abandon()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.deletingLastPathComponent().path))
+    }
+
     func testIndependentIdentityAndBothDocumentTypeNamespaces() throws {
         XCTAssertEqual(Bundle.main.bundleIdentifier, "hex.vncvltvred.menrva.mini")
         let info = try XCTUnwrap(Bundle.main.infoDictionary)
