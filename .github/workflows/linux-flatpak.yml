@@ -1,0 +1,75 @@
+name: Native Flatpak baseline qualification
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Menrva release tag containing Flatpak support
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  flatpak:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Admit pinned release payload
+        env:
+          TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          receipt="$(mktemp)"
+          GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
+          version="$(sed -n 's/^version=//p' "$receipt")"
+          test "$TAG" = "v$version"
+          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          mkdir -p input artifacts
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-$ARCH.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B packaging/linux/flatpak/prepare.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --out recipe
+          cp recipe/source-receipt.json artifacts/
+          printf 'MENRVA_FLATPAK_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Build and test private native bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream
+          flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install --noninteractive flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+          flatpak info --user --show-commit org.freedesktop.Platform//25.08 > artifacts/runtime-commit.txt
+          flatpak info --user --show-commit org.freedesktop.Sdk//25.08 > artifacts/sdk-commit.txt
+          id=hex.vncvltvred.menrva
+          appstreamcli validate --no-net "recipe/$id.metainfo.xml"
+          flatpak-builder --user --force-clean --repo=local-repo build-dir "recipe/$id.json"
+          flatpak build-bundle --arch="$ARCH" local-repo "artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak" "$id" master
+          flatpak --user install --noninteractive --bundle "artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak"
+          flatpak run "$id" --verify-release "$MENRVA_FLATPAK_VERSION"
+          flatpak info --user --show-permissions "$id" > artifacts/permissions.txt
+          flatpak run --command=sh "$id" -c 'set -e; ldd /app/bin/menrva; test -f /app/share/metainfo/hex.vncvltvred.menrva.metainfo.xml; test -f /app/share/applications/hex.vncvltvred.menrva.desktop; test ! -e /app/lib/menrva/libprocraft_web_view.so' > artifacts/linked-dependencies.txt
+          if grep -q 'not found' artifacts/linked-dependencies.txt; then exit 1; fi
+          flatpak --user uninstall --noninteractive "$id"
+          printf 'Baseline native bundle install, version and ELF dependency test passed. GUI, portal roundtrip, WebKit and helper features unqualified.\n' > artifacts/qualification.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-baseline-${{ matrix.arch }}
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error
