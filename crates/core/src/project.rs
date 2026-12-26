@@ -2529,21 +2529,28 @@ impl CanvasSession {
                     self.folder_left(Path::new(&dir));
                     return Leaving::Left;
                 }
-                Ok(()) => failed = None,
+                Ok(()) => {
+                    // The snapshot was written, but work changed since it
+                    // was captured. Try again within the bounded leave budget.
+                }
                 Err(e) => {
                     failed = Some(e.to_string());
                     break;
                 }
             }
         }
-        // (painted on through every round: what the last saved stands, the rest is the next save's)
-        let Some(reason) = failed else {
-            self.folder_left(Path::new(&dir));
-            return Leaving::Left;
-        };
+        // Every successful attempt may have written a stale snapshot. Until
+        // the revision receipt matches, leaving would lose newer work. The
+        // exhaustion path is a refusal too, not a successful document close.
         let saved = self.shared.edits_saved.load(std::sync::atomic::Ordering::Relaxed);
         let ever_saved = Path::new(&dir).join("artwork.json").is_file();
-        let (title, message) = crate::storage::leave_unsaved_said(&reason, ever_saved);
+        let (title, message) = if let Some(reason) = failed {
+            crate::storage::leave_unsaved_said(&reason, ever_saved)
+        } else {
+            log::warn!("artwork changed through all {LEAVE_SAVES} save-to-leave attempts; keeping it open");
+            let (_, message) = crate::storage::leave_unsaved_said("", ever_saved);
+            (crate::tr("The artwork changed while saving.").to_owned(), message)
+        };
         Arc::clone(&self).keep_saved_since(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN, saved);
         self.shared.nudge.nudge();
         Leaving::Stays { title, message }
@@ -2760,6 +2767,8 @@ impl CanvasSession {
             }
             round += 1;
         };
+        #[cfg(test)]
+        leave_save_tests::after_snapshot(self, dir, edits);
         write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
         saved.apart = apart;
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
@@ -5019,6 +5028,177 @@ mod signature_tests {
         left.sort();
         assert_eq!(left, ["photo.jpg", "signature.json"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod leave_save_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::PoisonError;
+    use std::time::{Duration, Instant};
+
+    // Test-only, per synchronous save thread. The real snapshot and its
+    // revision have already been captured and the state lock released, but
+    // the actual disk writer has not run. Do not substitute or forge receipts.
+    type SnapshotHook = Box<dyn FnMut(&CanvasSession, &Path, u64)>;
+    thread_local! {
+        static SNAPSHOT_HOOK: RefCell<Option<SnapshotHook>> = const { RefCell::new(None) };
+    }
+    pub(super) fn after_snapshot(session: &CanvasSession, dir: &Path, edits: u64) {
+        SNAPSHOT_HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook.as_mut() { hook(session, dir, edits); }
+        });
+    }
+    struct Hook;
+    impl Drop for Hook {
+        fn drop(&mut self) { SNAPSHOT_HOOK.with_borrow_mut(|hook| *hook = None); }
+    }
+    fn change_during(saves: usize) -> (Hook, Rc<Cell<usize>>) {
+        let calls = Rc::new(Cell::new(0usize));
+        let count = Rc::clone(&calls);
+        SNAPSHOT_HOOK.with_borrow_mut(|hook| {
+            assert!(hook.is_none());
+            *hook = Some(Box::new(move |session, _, captured| {
+                let n = count.get() + 1;
+                count.set(n);
+                if n <= saves {
+                    // A normal public artwork edit, not a synthetic atomic
+                    // revision change. The disk snapshot still has the old name.
+                    assert!(session.set_name(format!("during-save-{n}")));
+                    assert_ne!(session.edits(), captured);
+                }
+            }));
+        });
+        (Hook, calls)
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        dir: PathBuf,
+        session: Arc<CanvasSession>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("menrva-leave-revision-{}", crate::gallery::fresh_name()));
+            fs::create_dir(&root).unwrap();
+            let dir = root.join("artwork");
+            // An actual unshown image artwork, with layer bytes and a real
+            // disk document. No headless-GPU availability or timing skip.
+            let session = CanvasSession::from_image(crate::layers::ThumbnailImage {
+                width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64),
+            }, "before".into());
+            // Keep resumed autosave from racing the intermediate assertions.
+            // Explicit saves still run while the app is not shown.
+            session.set_shown(false);
+            session.save(dir.to_string_lossy().into_owned()).unwrap();
+            Self { root, dir, session }
+        }
+        fn text(&self) -> String { self.dir.to_string_lossy().into_owned() }
+        fn disk_name(&self) -> String {
+            let bytes = fs::read(self.dir.join("artwork.json")).unwrap();
+            let file: ArtworkFile = serde_json::from_slice(&bytes).unwrap();
+            file.name
+        }
+        fn layer(&self) -> Vec<u8> {
+            let id = self.session.shared.lock().doc.current();
+            fs::read(layer_path(&self.dir, id)).unwrap()
+        }
+        fn autosave_generation(&self) -> u64 {
+            self.session.shared.saving.lock().unwrap_or_else(PoisonError::into_inner).autosave
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.session.stop_autosave();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn save_to_leave_stable_revision_succeeds_once_and_changed_revision_retries() {
+        let f = Fixture::new();
+        let layer = f.layer();
+        let (hook, calls) = change_during(0);
+        assert_eq!(Arc::clone(&f.session).save_to_leave(f.text()), Leaving::Left);
+        drop(hook);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(f.session.edits_saved(), Some(f.session.edits()));
+        assert_eq!(f.disk_name(), "before");
+
+        assert!(f.session.set_name("retry-start".into()));
+        let (hook, calls) = change_during(1);
+        assert_eq!(Arc::clone(&f.session).save_to_leave(f.text()), Leaving::Left);
+        drop(hook);
+        assert_eq!(calls.get(), 2, "one stale write then one matching write");
+        assert_eq!(f.session.edits_saved(), Some(f.session.edits()));
+        assert_eq!(f.disk_name(), "during-save-1");
+        assert_eq!(f.layer(), layer, "name-only edits preserve actual layer bytes");
+    }
+
+    #[test]
+    fn save_to_leave_exhausted_stale_snapshots_stay_open_and_resume_autosave() {
+        let f = Fixture::new();
+        let layer = f.layer();
+        assert!(f.session.set_name("leaving-start".into()));
+        let generation = f.autosave_generation();
+        let (hook, calls) = change_during(LEAVE_SAVES);
+        let outcome = Arc::clone(&f.session).save_to_leave(f.text());
+        drop(hook);
+        assert_eq!(calls.get(), LEAVE_SAVES, "bounded attempts, not a busy loop");
+        let Leaving::Stays { title, message } = outcome else {
+            panic!("a stale third snapshot must never authorize leaving");
+        };
+        assert_eq!(title, crate::tr("The artwork changed while saving."));
+        assert_eq!(message, crate::tr("Leaving without saving loses the changes made since it was last saved."));
+        assert_ne!(f.session.edits_saved(), Some(f.session.edits()));
+        assert_eq!(f.disk_name(), format!("during-save-{}", LEAVE_SAVES-1));
+        assert_eq!(f.session.name(), format!("during-save-{LEAVE_SAVES}"));
+        assert_eq!(f.layer(), layer);
+        // Stop-on-leave then restart-on-refusal. The latest name is still
+        // unsaved because the fixture is hidden, not because the worker was lost.
+        assert_eq!(f.autosave_generation(), generation.wrapping_add(2));
+
+        // Resume normal saving of the newest real revision. No new edit or
+        // artificial save receipt is required; the retry was kept scheduled.
+        f.session.set_shown(true);
+        f.session.shared.nudge.nudge();
+        let until = Instant::now() + Duration::from_secs(10);
+        while f.session.edits_saved() != Some(f.session.edits()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        f.session.stop_autosave();
+        assert_eq!(f.session.edits_saved(), Some(f.session.edits()), "resumed autosave persisted newest revision");
+        assert_eq!(f.disk_name(), format!("during-save-{LEAVE_SAVES}"));
+        assert_eq!(f.layer(), layer);
+        assert_eq!(Arc::clone(&f.session).save_to_leave(f.text()), Leaving::Left);
+    }
+
+    #[test]
+    fn save_to_leave_real_storage_refusal_keeps_old_document_and_unsaved_revision() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Fixture::new();
+        let before = fs::read(f.dir.join("artwork.json")).unwrap();
+        let layer = f.layer();
+        let disk = crate::storage::FullDisk::at(&f.root,0);
+        assert!(f.session.set_name("still in memory".into()));
+        let result = Arc::clone(&f.session).save_to_leave(f.text());
+        f.session.stop_autosave();
+        let Leaving::Stays { title, message } = result else { panic!("disk full must keep the artwork open"); };
+        assert_eq!(title, crate::tr("Not enough storage"));
+        assert_eq!(message, format!("{} {}", crate::tr("Free some space to keep saving."),
+            crate::tr("Leaving without saving loses the changes made since it was last saved.")));
+        assert!(disk.refused()>0);
+        assert_eq!(f.session.name(), "still in memory");
+        assert_ne!(f.session.edits_saved(), Some(f.session.edits()));
+        assert_eq!(fs::read(f.dir.join("artwork.json")).unwrap(), before);
+        assert_eq!(f.layer(), layer);
+        drop(disk);
+        crate::storage::simulated::fresh();
+        assert_eq!(Arc::clone(&f.session).save_to_leave(f.text()), Leaving::Left);
+        assert_eq!(f.disk_name(), "still in memory");
     }
 }
 
