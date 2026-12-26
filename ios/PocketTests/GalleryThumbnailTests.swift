@@ -103,6 +103,42 @@ final class GalleryThumbnailTests: XCTestCase {
         return rgba
     }
 
+    func testSharedStackCoverNativeImageRejectsLateEqualTimestampLead() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let red = root.appendingPathComponent("red")
+        let blue = root.appendingPathComponent("blue")
+        try writeThumbnail(in: red, red: true)
+        try writeThumbnail(in: blue, red: false)
+        let a = key(red.path, time: 1_000_000)
+        let b = key(blue.path, time: 1_000_000)
+        var owner = GalleryThumbnailState<UIImage>()
+        let pendingA = owner.begin(a)
+        let decodedRed = await readGalleryThumbnail(a)
+        let redImage = try XCTUnwrap(decodedRed)
+        XCTAssertGreaterThan(try pixel(redImage)[0], 200)
+        let pendingB = owner.begin(b)
+        // This is the actual shared state used by ThumbnailLoader. Until
+        // B is accepted, it never supplies A's pixels to any B card.
+        XCTAssertNil(owner.displayed(for: b))
+        let decodedBlue = await readGalleryThumbnail(b)
+        let blueImage = try XCTUnwrap(decodedBlue)
+        XCTAssertTrue(owner.finish(pendingB, picture: blueImage, cancelled: false))
+        XCTAssertFalse(owner.finish(pendingA, picture: redImage, cancelled: false))
+        let shared = try XCTUnwrap(owner.displayed(for: b))
+        XCTAssertTrue(shared === blueImage)
+        let p = try pixel(shared)
+        XCTAssertGreaterThan(p[2], 200)
+        XCTAssertLessThan(p[0], 20)
+        // A stack's three pure renderers consume this one reference. No
+        // path-name/cache-time inference, and no stale A generation.
+        XCTAssertNil(owner.displayed(for: a))
+        let retryA = owner.begin(a)
+        XCTAssertFalse(owner.finish(pendingA, picture: redImage, cancelled: false))
+        XCTAssertTrue(owner.finish(retryA, picture: redImage, cancelled: false))
+        XCTAssertTrue(owner.displayed(for: a) === redImage)
+    }
+
     func testNativePNGLoadsFromCapturedArtworkRootWithEqualFileTimes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

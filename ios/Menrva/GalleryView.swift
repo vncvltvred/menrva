@@ -1384,20 +1384,35 @@ private struct CellPlace: ViewModifier {
     }
 }
 
-/// An artwork's picture in the middle of its thumbnail box, as large as fits its square, with a
-/// soft shadow under it.
-private struct Thumbnail: View {
-    let artwork: GalleryArtwork
-    let cell: CellSize
-    let version: Int
-    var chosen: Bool?
-    /// Blue, as what a dragged artwork would be stacked with.
-    var wash = false
+/// One visible artwork or stack cover owns one native thumbnail read. The child views
+/// only render that exact accepted UIImage; they cannot begin independent decodes.
+private struct ThumbnailLoader<Content: View>: View {
+    let key: GalleryThumbnailKey
+    @ViewBuilder let content: (UIImage?) -> Content
     @State private var thumbnail = GalleryThumbnailState<UIImage>()
 
     var body: some View {
-        let key = GalleryThumbnailKey(artworkDir: artwork.dir, modifiedMs: artwork.modifiedMs, savedVersion: version)
-        let picture = thumbnail.displayed(for: key)
+        content(thumbnail.displayed(for: key))
+            .task(id: key) {
+                guard !Task.isCancelled else { return }
+                let request = thumbnail.begin(key)
+                let picture = await readGalleryThumbnail(key)
+                thumbnail.finish(request, picture: picture, cancelled: Task.isCancelled)
+            }
+    }
+}
+
+/// An artwork's picture in the middle of its thumbnail box, as large as fits its square, with a
+/// soft shadow under it. A pure card; all cards of a stack share the parent's decoded picture.
+private struct ThumbnailCard: View {
+    let artwork: GalleryArtwork
+    let cell: CellSize
+    let picture: UIImage?
+    var chosen: Bool?
+    /// Blue, as what a dragged artwork would be stacked with.
+    var wash = false
+
+    var body: some View {
         let ratio = artwork.shownRatio
         let side = cell.side
         let size = ratio <= 1 ? CGSize(width: side * ratio, height: side) : CGSize(width: side, height: side / ratio)
@@ -1437,12 +1452,6 @@ private struct Thumbnail: View {
                 .blur(radius: 2)
                 .offset(y: thumbShadowDrop)
         )
-        .task(id: key) {
-            guard !Task.isCancelled else { return }
-            let request = thumbnail.begin(key)
-            let picture = await readGalleryThumbnail(key)
-            thumbnail.finish(request, picture: picture, cancelled: Task.isCancelled)
-        }
     }
 }
 
@@ -1459,7 +1468,9 @@ private struct ArtworkCell: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Thumbnail(artwork: artwork, cell: cell, version: version, chosen: chosen, wash: wash)
+            ThumbnailLoader(key: GalleryThumbnailKey(artworkDir: artwork.dir, modifiedMs: artwork.modifiedMs, savedVersion: version)) { picture in
+                ThumbnailCard(artwork: artwork, cell: cell, picture: picture, chosen: chosen, wash: wash)
+            }
                 .background {
                     GeometryReader { place in
                         Color.clear
@@ -1518,15 +1529,18 @@ private struct StackCell: View {
     var body: some View {
         VStack(spacing: 0) {
             if let top = artworks.first {
-                measuredBox(ZStack {
-                    // the top artwork drawn again on two cards under it, a little turned (none for one)
-                    if artworks.count > 1 {
-                        ForEach([5.0, -4.0], id: \.self) { turn in
-                            Thumbnail(artwork: top, cell: cell, version: version)
-                                .rotationEffect(.degrees(turn))
+                measuredBox(ThumbnailLoader(key: GalleryThumbnailKey(artworkDir: top.dir, modifiedMs: top.modifiedMs, savedVersion: version)) { picture in
+                    ZStack {
+                        // All three cards use the same accepted UIImage, including while
+                        // the equal-timestamp lead changes after a drop or reorder.
+                        if artworks.count > 1 {
+                            ForEach([5.0, -4.0], id: \.self) { turn in
+                                ThumbnailCard(artwork: top, cell: cell, picture: picture)
+                                    .rotationEffect(.degrees(turn))
+                            }
                         }
+                        ThumbnailCard(artwork: top, cell: cell, picture: picture, chosen: chosen, wash: wash)
                     }
-                    Thumbnail(artwork: top, cell: cell, version: version, chosen: chosen, wash: wash)
                 }
                 .frame(width: cell.width, height: cell.thumb))
                 .padding(.top, cell.top)
