@@ -6439,11 +6439,71 @@ impl Canvas {
                 write_brush_image(gpu, if shapes { &self.shapes } else { &self.grains }, layer, &pixels);
             }
         }
-        let grains = self.full_grains.put_due(gpu);
-        let shapes = self.full_shapes.put_due(gpu);
-        // the stroke's bind made again with them
+        if !self.full_grains.due.is_empty() || !self.full_shapes.due.is_empty() {
+            // A full source is selected by id, not by its permanently bound view. More than
+            // three different sources can have actual strokes waiting in this same render.
+            let (shapes, grains) = self.full_sources_in_use();
+            let grains = self.full_grains.put_due(gpu, &grains);
+            let shapes = self.full_shapes.put_due(gpu, &shapes);
+            if grains || shapes {
+                self.invalidate_full_source_bind();
+            }
+        }
+    }
+
+    /// Full-resolution source ids owned by a stroke or actual queued work. In particular the
+    /// first ended stroke needn't be the one that is open now, and a dual's second can own a
+    /// different source. This is deliberately taken before the render takes/moves the ops.
+    fn full_sources_in_use(&self) -> (HashSet<u64>, HashSet<u64>) {
+        let (mut shapes, mut grains) = (HashSet::new(), HashSet::new());
+        let mut keep = |style: &StrokeStyle| {
+            shapes.extend(style.full_shape);
+            grains.extend(style.full_grain);
+        };
+        for stroke in self.active.iter().chain(self.ops.iter().filter_map(|op| match op {
+            Op::Commit(stroke) => Some(stroke.as_ref()),
+            _ => None,
+        })) {
+            keep(&stroke.style);
+            if let Some(second) = &stroke.second {
+                keep(&second.style);
+            }
+        }
+        if let Some(second) = &self.queued_second {
+            keep(&second.style);
+        }
+        if let Some((style, _, _)) = self.smudge.as_ref().and_then(|s| s.apart.as_ref()) {
+            keep(style);
+        }
+        for op in &self.ops {
+            match op {
+                Op::Stamps { style, .. } | Op::SaveInPlaceTip { style, .. } | Op::LayHeld { style, .. } => keep(style),
+                Op::ClearSecond(second, _) => keep(&second.style),
+                _ => {}
+            }
+        }
+        (shapes, grains)
+    }
+
+    /// A cached stroke bind can independently own the last full grain's view. When residency
+    /// changes, release that reference too, even when the next stroke has no full grain.
+    /// The existing lazy bind accessor re-creates it only when ordinary rendering needs it.
+    fn invalidate_full_source_bind(&mut self) {
+        self.bound_full_grain = None;
+        drop(self.stroke_bind.take());
+    }
+
+    /// After submission, the recorded passes own their own references. Keep old source ids
+    /// only for work still on the canvas and return to the ordinary three-source LRU otherwise.
+    fn trim_full_source_lru(&mut self) {
+        if self.full_grains.held.len() <= FULL_GRAINS_HELD && self.full_shapes.held.len() <= FULL_GRAINS_HELD {
+            return;
+        }
+        let (shapes, grains) = self.full_sources_in_use();
+        let grains = self.full_grains.prune(&grains);
+        let shapes = self.full_shapes.prune(&shapes);
         if grains || shapes {
-            self.bound_full_grain = None;
+            self.invalidate_full_source_bind();
         }
     }
 
@@ -6636,7 +6696,7 @@ impl Canvas {
     }
 
     /// How many shape and grain images at their own size (brush files' own, and big pictures) it
-    /// holds on the GPU now: the last few used of each, never more.
+    /// holds on the GPU now: the last few used of each, plus any older ids actual work still needs.
     pub fn full_images_held(&self) -> (usize, usize) {
         (self.full_shapes.held.len(), self.full_grains.held.len())
     }
@@ -6660,11 +6720,8 @@ impl Canvas {
         if self.full_shapes.held.is_empty()&&self.full_grains.held.is_empty(){return;}
         self.full_shapes.let_go();
         self.full_grains.let_go();
-        self.bound_full_grain = None;
-        // A BindGroup owns its texture views. Do not leave the last full grain
-        // alive through this independent handle after the cache is dropped.
         // No device creation/submission on the app's memory-warning thread.
-        drop(self.stroke_bind.take());
+        self.invalidate_full_source_bind();
     }
 
     /// [`Canvas::use_full_shape`] for an image given with its smaller levels (see [`grey_levels`]),
@@ -13486,6 +13543,7 @@ impl Canvas {
         }
         self.wait_if_paced(gpu, paced, at, true);
         self.renders = self.renders.wrapping_add(1);
+        self.trim_full_source_lru();
         self.park_extra(gpu, doc);
         self.pack_history(gpu);
         // the work held back, in a submission after this one's (a stroke being laid again goes on in
@@ -19544,6 +19602,10 @@ impl Canvas {
     /// made with, its brush images, the undo history's pixels and what any edit under way keeps.
     pub fn textures(&self) -> Vec<wgpu::Texture> {
         let mut all: Vec<&wgpu::Texture> = vec![&self.stroke, &self.composite, &self.shapes, &self.grains, &self.table];
+        // The full source arrays own actual textures, not just borrowed view metadata. Include
+        // each in the same deduplicated logical inventory (all allocated layers/mips).
+        all.extend(self.full_shapes.held.iter().map(|slot| slot.1.texture()));
+        all.extend(self.full_grains.held.iter().map(|slot| slot.1.texture()));
         all.extend(self.layers.values().map(|l| &l.texture));
         all.extend(self.tip_backup.as_ref());
         all.extend(self.second_tip_backup.as_ref());
@@ -22176,7 +22238,8 @@ struct ClipGroup<'a> {
 /// How many images of the user's own each of the shape and grain arrays holds at once.
 const SOURCE_SLOTS: usize = 8;
 
-/// How many brush files' grains stay on the GPU at their own size.
+/// How many recent full sources of each kind stay on the GPU at their own size, besides older
+/// sources still needed by actual queued work.
 const FULL_GRAINS_HELD: usize = 3;
 
 /// The most shape images a stroke's own set holds (see [`Canvas::use_tip_set`]).
@@ -22205,9 +22268,9 @@ impl TipKind {
     }
 }
 
-/// Brush files' grains or shapes at their own size, each an array with its mip levels, the image in its first
-/// layer: only the last few used, so that their memory doesn't grow with the brushes. Those given
-/// since the last render wait for it to put them on the GPU (see [`Canvas::use_sources`]).
+/// Brush files' grains or shapes at their own size, each an array with its mip levels: only the
+/// last few used and older ids owned by current work, so idle memory doesn't grow with the brush
+/// library. Those given since the last render wait for it to put them on the GPU.
 #[derive(Default)]
 struct FullGrains {
     /// Each image's id, its view, when it was last used and what it takes on the GPU (bytes).
@@ -22295,9 +22358,23 @@ impl FullGrains {
         true
     }
 
-    /// Puts the images due on the GPU, the longest unused let go past [`FULL_GRAINS_HELD`];
-    /// whether there were any.
-    fn put_due(&mut self, gpu: &Gpu) -> bool {
+    /// Retain the ordinary last three sources (including a recently registered source not yet
+    /// begun) and older ids actually owned by live work. Extra references vanish as soon as
+    /// their work is submitted. Recency is tracked by registration, including reuses in `due`.
+    fn prune(&mut self, live: &HashSet<u64>) -> bool {
+        if self.held.len() <= FULL_GRAINS_HELD {
+            return false;
+        }
+        let before = self.held.len();
+        self.held.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.2));
+        let newest = self.held[FULL_GRAINS_HELD - 1].2;
+        self.held.retain(|slot| slot.2 >= newest || live.contains(&slot.0));
+        self.held.len() != before
+    }
+
+    /// Puts the images due on the GPU, letting go of old idle sources but never of live source
+    /// ids before their queued commands can record the original texture views.
+    fn put_due(&mut self, gpu: &Gpu, live: &HashSet<u64>) -> bool {
         let due = std::mem::take(&mut self.due);
         let any = !due.is_empty();
         for (due, clock) in due {
@@ -22306,12 +22383,8 @@ impl FullGrains {
                 None => put_set(gpu, due.side, &due.images, due.channels),
             };
             let Some((view, bytes)) = made else { continue };
-            if self.held.len() >= FULL_GRAINS_HELD
-                && let Some(oldest) = self.held.iter().enumerate().min_by_key(|(_, slot)| slot.2).map(|(i, _)| i)
-            {
-                self.held.swap_remove(oldest);
-            }
             self.held.push((due.id, view, clock, bytes));
+            self.prune(live);
         }
         any
     }
@@ -25933,6 +26006,207 @@ mod tests {
         assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
         assert_eq!(gpu.errors(),0);
         eprintln!("actual idle full-source texture cache released {bytes} bytes before exact reacquisition");
+    }
+
+    #[test]
+    fn full_native_source_inventory_counts_actual_mips_and_padded_layers_once() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: full source inventory requires actual GPU") };
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.render_finished(&gpu, &mut doc);
+        let before = canvas.texture_bytes();
+        let old = canvas.textures();
+        let side = 64;
+        let grey = vec![123; (side * side) as usize];
+        let levels = grey_levels(&grey, side).unwrap();
+        let rgba = [90, 120, 190, 211].repeat((side * side) as usize);
+        let mut style = StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0);
+        canvas.use_full_shape(&gpu, &mut style, 501, side, &grey);
+        canvas.use_tip_set(&gpu, &mut style, 502, side, &[&rgba, &rgba, &rgba], TipKind::Picture);
+        canvas.use_full_grain_levels(&gpu, &mut style, 503, side, &levels);
+        assert_eq!(canvas.texture_bytes(), before, "CPU-due source bytes aren't resident textures");
+        canvas.put_images_due(&gpu);
+        assert_eq!(canvas.full_images_held(), (2, 1));
+        let all = canvas.textures();
+        let added: Vec<_> = all.iter().filter(|t| !old.contains(t)).cloned().collect();
+        assert_eq!(added.len(), 3);
+        let expected = levels_bytes(side) as u64
+            * (2 * u64::from(gpu.array_layers_least())
+                + 4 * u64::from(gpu.array_layers(3).max(gpu.array_layers_least())));
+        assert_eq!(textures_bytes(&added), expected);
+        assert_eq!(canvas.full_image_bytes(), expected);
+        assert_eq!(canvas.texture_bytes() - before, expected);
+        for full in canvas.full_shapes.held.iter().chain(&canvas.full_grains.held) {
+            assert_eq!(all.iter().filter(|t| *t == full.1.texture()).count(), 1);
+        }
+        // Release the inventory handles before checking the owning cache.
+        drop(added);
+        drop(all);
+        let sent = crate::work_sent_here();
+        canvas.let_go_of_full_images();
+        assert_eq!(crate::work_sent_here(), sent);
+        assert_eq!(canvas.texture_bytes(), before);
+        assert_eq!(canvas.full_image_bytes(), 0);
+        assert!(canvas.stroke_bind.get().is_none());
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("FULL SOURCE INVENTORY EXECUTED exact {expected} logical texture bytes");
+    }
+
+    #[test]
+    fn full_native_queued_sources_keep_original_views_and_exact_undo() {
+        use menrva_engine::geom::Vec2;
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: full source queue requires actual GPU") };
+        const STEPS: usize = 6;
+        let run = |queued: bool, inspect_before_recording: bool| {
+            let mut doc = Document::new(288, 64);
+            let id = doc.current();
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.render_finished(&gpu, &mut doc);
+            let style = |canvas: &mut Canvas, k: usize| {
+                let mut style = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.7], 1.0);
+                let shape: Vec<u8> = (0..64 * 64).map(|x| if (x / 64 + x % 64 + k * 5) % 19 < 11 {
+                    (34 + k * 24) as u8
+                } else {
+                    (100 + k * 20) as u8
+                }).collect();
+                let grain: Vec<u8> = (0..64 * 64).map(|x| if (x / 64 + k * 7) % 23 < 9 {
+                    (75 + k * 22) as u8
+                } else {
+                    (130 + k * 18) as u8
+                }).collect();
+                canvas.use_full_shape(&gpu, &mut style, 1000 + k as u64, 64, &shape);
+                canvas.use_full_grain(&gpu, &mut style, 2000 + k as u64, 64, &grain);
+                // Exercise both per-stamp and layer-commit grain lookups.
+                style.grain_mode = if k % 2 == 0 { GrainMode::Moving } else { GrainMode::Texturized };
+                style.grain_scale = 36.0;
+                style.grain_depth = 1.0;
+                style
+            };
+            // First source already held; the remaining distinct registrations are simultaneously due.
+            let _ = style(&mut canvas, 0);
+            canvas.put_images_due(&gpu);
+            for k in 0..STEPS {
+                let s = style(&mut canvas, k);
+                let at = Vec2::new(24.0 + k as f32 * 48.0, 32.0);
+                canvas.begin_stroke(id, s);
+                canvas.add_stamps(&[Stamp { grain_offset: at, ..Stamp::round(at, 16.0, 1.0) }]);
+                // Leave the last one open during the pre-recording ownership check.
+                if !queued || k + 1 != STEPS {
+                    canvas.end_stroke();
+                }
+                if !queued {
+                    canvas.render_finished(&gpu, &mut doc);
+                }
+            }
+            if queued {
+                assert_eq!(canvas.full_images_held(), (1, 1));
+                assert_eq!((canvas.full_shapes.due.len(), canvas.full_grains.due.len()), (STEPS - 1, STEPS - 1));
+                if inspect_before_recording {
+                    canvas.put_images_due(&gpu);
+                    assert_eq!(canvas.full_images_held(), (STEPS, STEPS));
+                    let bytes = canvas.full_image_bytes();
+                    assert!(bytes > 0);
+                    canvas.let_go_of_full_images();
+                    assert_eq!(canvas.full_image_bytes(), bytes, "open and ended queued strokes are genuine owners");
+                    for k in 0..STEPS {
+                        assert!(canvas.full_shapes.view(1000 + k as u64).is_some());
+                        assert!(canvas.full_grains.view(2000 + k as u64).is_some());
+                    }
+                    canvas.end_stroke();
+                    canvas.let_go_of_full_images();
+                    assert_eq!(canvas.full_image_bytes(), bytes, "ended but unrecorded strokes retain all sources");
+                } else {
+                    // Ordinary render_piece upload/lookup path with no test pre-upload.
+                    canvas.end_stroke();
+                }
+                canvas.set_stamps_at_once(1);
+                canvas.render_finished(&gpu, &mut doc);
+            }
+            assert_eq!(canvas.full_images_held(), (FULL_GRAINS_HELD, FULL_GRAINS_HELD));
+            assert_eq!(canvas.undo_steps(), STEPS);
+            let whole = canvas.read_layer(&gpu, id).unwrap();
+            for k in 0..STEPS {
+                let mut covered = false;
+                for y in 16..48 {
+                    for x in (8 + k * 48)..(40 + k * 48) {
+                        covered |= whole[(y * 288 + x) * 4 + 3] > 0;
+                    }
+                }
+                assert!(covered, "source {k} made no paint");
+            }
+            let mut history = vec![whole.clone()];
+            for _ in 0..STEPS {
+                canvas.undo();
+                canvas.render_finished(&gpu, &mut doc);
+                history.push(canvas.read_layer(&gpu, id).unwrap());
+            }
+            assert!(history.last().unwrap().iter().all(|&v| v == 0));
+            for pixels in history.iter().rev().skip(1) {
+                canvas.redo();
+                canvas.render_finished(&gpu, &mut doc);
+                assert_eq!(canvas.read_layer(&gpu, id).unwrap(), *pixels);
+            }
+            assert_eq!(canvas.read_layer(&gpu, id).unwrap(), whole);
+            assert_eq!(gpu.errors(), 0);
+            history
+        };
+        let serial = run(false, false);
+        assert_eq!(run(true, true), serial, "inspected queued source views and every undo/redo");
+        assert_eq!(run(true, false), serial, "ordinary deferred source uploads and every undo/redo");
+        eprintln!("FULL SOURCE QUEUE EXECUTED exact six differently textured strokes and native history");
+    }
+
+    #[test]
+    fn full_native_queued_dual_sources_also_protect_the_second_owner() {
+        use menrva_engine::geom::Vec2;
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: full source dual queue requires actual GPU") };
+        let run = |queued: bool| {
+            let mut doc = Document::new(192, 64);
+            let id = doc.current();
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.render_finished(&gpu, &mut doc);
+            let style = |canvas: &mut Canvas, key: usize| {
+                let mut s = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
+                let pixels: Vec<u8> = (0..64 * 64).map(|i| if (i / 64 + key * 3) % 13 < 7 {
+                    50 + key as u8 * 24
+                } else {
+                    170 + key as u8 * 13
+                }).collect();
+                canvas.use_full_shape(&gpu, &mut s, 3000 + key as u64, 64, &pixels);
+                canvas.use_full_grain(&gpu, &mut s, 4000 + key as u64, 64, &pixels);
+                s.grain_mode = GrainMode::Moving;
+                s.grain_depth = 0.8;
+                s.grain_scale = 36.0;
+                s
+            };
+            for k in 0..3 {
+                let first = style(&mut canvas, 2 * k);
+                let second = style(&mut canvas, 2 * k + 1);
+                canvas.begin_dual_stroke(id, first, SecondStroke {
+                    style: second, mode: 0, threshold: -1.0, classic: false
+                });
+                canvas.add_second_stamps(&[Stamp::round(Vec2::new(32.0 + k as f32 * 64.0, 35.0), 10.0, 0.8)]);
+                canvas.add_stamps(&[Stamp::round(Vec2::new(32.0 + k as f32 * 64.0, 29.0), 10.0, 0.8)]);
+                canvas.end_stroke();
+                if !queued {
+                    canvas.render_finished(&gpu, &mut doc);
+                }
+            }
+            if queued {
+                let (shapes, grains) = canvas.full_sources_in_use();
+                assert_eq!(shapes.len(), 6);
+                assert_eq!(grains.len(), 6);
+                canvas.render_finished(&gpu, &mut doc);
+            }
+            assert_eq!(canvas.full_images_held(), (FULL_GRAINS_HELD, FULL_GRAINS_HELD));
+            assert_eq!(canvas.undo_steps(), 3);
+            let layer = canvas.read_layer(&gpu, id).unwrap();
+            assert!(layer.chunks_exact(4).any(|p| p[3] > 0), "dual brush made no paint");
+            assert_eq!(gpu.errors(), 0);
+            layer
+        };
+        assert_eq!(run(true), run(false), "both parts of queued dual brushes use their original full sources");
+        eprintln!("FULL SOURCE DUAL QUEUE EXECUTED exact three two-source dual strokes");
     }
 
     #[test]
