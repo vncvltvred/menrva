@@ -4,6 +4,17 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private func materialRecoveryWords(_ notice: MaterialRecoveryNotice) -> String {
+    var words: [String] = []
+    if notice.unavailableLayers > 0 {
+        words.append(tr("Saved material data could not be restored. The saved visible artwork is separate; editable material is unavailable. Keep a backup before resaving."))
+    }
+    if notice.historyRefused {
+        words.append(tr("Material undo history was not restored. Check the current material status in Canvas Info."))
+    }
+    return words.joined(separator: "\n\n")
+}
+
 /// Which panel hangs from the top bar.
 enum Panel {
     case none, layers, color, brushes, actions, adjustments
@@ -140,6 +151,10 @@ final class CanvasModel {
     var sliderPanel: SliderPanel?
     private(set) var notice: Notice?
     @ObservationIgnored private var notices = 0
+    /// Separate retained restore warning; the ordinary band is one line only.
+    private(set) var materialRecoveryMessage: String?
+
+    func dismissMaterialRecovery() { materialRecoveryMessage = nil }
 
     /// Window pixels to a point, as the canvas's view has it.
     var pixels: CGFloat = 2
@@ -497,6 +512,9 @@ final class CanvasModel {
                 try? await Task.sleep(for: .milliseconds(32))
             }
             self?.refreshFlags()
+            if let model = self, let recovery = model.session.takeMaterialRecoveryNotice() {
+                model.materialRecoveryMessage = materialRecoveryWords(recovery)
+            }
         }
         // brushes or palettes of theirs that couldn't be read, the app's own in their place
         let unread = [session.takeBrushesUnread(), Self.paletteStore.takeUnread()].compactMap { $0 }
@@ -3052,7 +3070,8 @@ final class CanvasModel {
                 // opened again from its folder after the graphics stopped (counted)
                 let reopened = session.reopenedAfterLoss()
                 let failure = session.takeFailure()
-                guard reason != nil || failure != nil || reopened > 0 else { return }
+                let material = session.takeMaterialRecoveryNotice().map(materialRecoveryWords)
+                guard reason != nil || failure != nil || material != nil || reopened > 0 else { return }
                 DispatchQueue.main.async {
                     if let self, reopened != self.reopenedSeen {
                         self.reopenedAgain(reopened)
@@ -3064,6 +3083,7 @@ final class CanvasModel {
                         self?.showNotice(failure, warning: true)
                         PluginsModel.shared.read()
                     }
+                    if let material { self?.materialRecoveryMessage = material }
                 }
             }
         }

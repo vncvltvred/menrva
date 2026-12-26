@@ -13,7 +13,7 @@ internal const val PENDING_BRUSH_FOLDER = "pending-brushes"
 internal val PLUGIN_FILE_ENDINGS = listOf(".craft-plugin", ".procraft-plugin", ".tooncraft-plugin", ".procraftplugin")
 
 /** The endings of other apps' brush files: Photoshop's, GIMP's, Krita's and Clip Studio's. */
-internal val OTHER_BRUSH_FILE_EXTENSIONS = listOf("abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg")
+internal val OTHER_BRUSH_FILE_EXTENSIONS = listOf("abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "myb")
 
 /**
  * The file another app's brushes from a file called [name] wait in for a canvas to open: [stamp]

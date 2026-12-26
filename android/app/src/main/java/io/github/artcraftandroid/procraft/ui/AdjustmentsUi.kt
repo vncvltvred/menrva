@@ -562,6 +562,11 @@ fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (vm.gradientIndex < 0) tr("Document gradient") else if (editing != null) tr("Gradient Map") else tr("Gradient Library"), color = MenuText, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 14.dp))
             if (editing != null) {
+                vm.gradients.getOrNull(editing)?.let { current ->
+                    val samples = remember(current) { nativeGradientSamples(current.coreInfo()) }
+                    GradientInterpolationSelector(current.interpolation, vm::setGradientInterpolation,
+                        ink = MenuText, previewAvailable = current.interpolation == 0u || samples != null)
+                }
                 Box(Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape).background(GradientDone).tap { vm.endGradientEdit() }, contentAlignment = Alignment.Center) {
                     Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(36.dp))
                 }
@@ -588,6 +593,7 @@ private fun GradientCards(vm: CanvasViewModel) {
     ) {
         vm.gradients.forEachIndexed { i, g ->
             val chosen = vm.gradientIndex == i
+            val samples = remember(g) { nativeGradientSamples(g.coreInfo()) }
             Column(
                 Modifier.padding(bottom = 5.5.dp).size(108.dp, if (chosen) 69.dp else 65.dp).clip(RoundedCornerShape(9.dp)).background(GradientCard)
                     .pointerInput(i, chosen) {
@@ -610,16 +616,20 @@ private fun GradientCards(vm: CanvasViewModel) {
                 }
                 Spacer(Modifier.weight(1f))
                 Text(g.name, color = if (chosen) Color.White else GradientName, fontSize = 12.sp, maxLines = 1, modifier = Modifier.padding(start = 11.dp, bottom = 10.dp))
-                Box(Modifier.fillMaxWidth().height(13.dp).background(gradientBrush(g)))
+                Box(Modifier.fillMaxWidth().height(13.dp).background(gradientBrush(g, samples)))
             }
         }
     }
 }
 
 /** A gradient's colours left to right, over [from]..[to] of the width (0..1). */
-private fun gradientBrush(g: GradientPreset, from: Float = 0f, to: Float = 1f): Brush {
-    val stops = g.stops.sortedBy { it.first }.map { (p, c) -> (from + p * (to - from)) to Color(c) }
-    return if (stops.size >= 2) Brush.horizontalGradient(*stops.toTypedArray()) else androidx.compose.ui.graphics.SolidColor(stops.firstOrNull()?.second ?: Color.Black)
+private fun gradientBrush(g: GradientPreset, samples: List<UInt>?, from: Float = 0f, to: Float = 1f): Brush {
+    val stops = if (g.interpolation == 0u) {
+        g.stops.sortedBy { it.first }.map { (p, c) -> (from + p * (to - from)) to Color(c) }
+    } else sampledGradientStops(samples, g.interpolation, from, to)
+    return if (stops.size >= 2) Brush.horizontalGradient(*stops.toTypedArray())
+        else androidx.compose.ui.graphics.SolidColor(stops.firstOrNull()?.second
+            ?: if (g.interpolation == 0u) Color.Black else Color.Transparent)
 }
 
 private val StopSize = 42.dp
@@ -634,6 +644,7 @@ internal val PopupShadowRoom = 56.dp
 @Composable
 private fun GradientEditor(vm: CanvasViewModel, index: Int) {
     val g = vm.gradients.getOrNull(index) ?: return
+    val samples = remember(g) { nativeGradientSamples(g.coreInfo()) }
     val stops by rememberUpdatedState(g.stops)
     val density = androidx.compose.ui.platform.LocalDensity.current
     var colouring by androidx.compose.runtime.remember(index) { androidx.compose.runtime.mutableStateOf<Int?>(null) }
@@ -665,7 +676,7 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
                         barAt = it.positionInWindow()
                     },
                 )
-                .drawBehind { drawRect(gradientBrush(g, r / size.width, 1f - r / size.width)) }
+                .drawBehind { drawRect(gradientBrush(g, samples, r / size.width, 1f - r / size.width)) }
                 .pointerInput(index) {
                     detectTapGestures(
                         onTap = { at ->
@@ -694,7 +705,8 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
                 val ring = 2.dp.toPx()
                 for ((p, c) in stops) {
                     val centre = Offset(xOf(p), size.height / 2f)
-                    val fill = Color(c)
+                    val fill = if (g.interpolation == 0u) Color(c)
+                        else gradientEncodedColor((c and 0xFFFFFFL).toUInt(), g.interpolation)
                     // the ring stands out from what it rings: white round a dark colour, black round a light one
                     val light = 0.299f * fill.red + 0.587f * fill.green + 0.114f * fill.blue > 0.45f
                     drawCircle(if (light) Color.Black else Color.White, r, centre)
@@ -760,7 +772,12 @@ private val GradientCard get() = if (Pc.light) Color(0xFFEEEEEE) else Color(0xFF
 private val GradientName get() = if (Pc.light) Color(0xFF5D5D5D) else Color(0xFFC1C1C1)
 
 /** A gradient to map by: its name and colour stops (position, 0xAARRGGBB), in any order. */
-data class GradientPreset(val name: String, val stops: List<Pair<Float, Long>>)
+data class GradientPreset(val name: String, val stops: List<Pair<Float, Long>>, val interpolation: UInt = 0u) {
+    fun coreInfo(): io.github.artcraftandroid.procraft.core.GradientInfo =
+        io.github.artcraftandroid.procraft.core.GradientInfo(name, stops.map {
+            io.github.artcraftandroid.procraft.core.GradientStop(it.first, (it.second and 0xFFFFFFL).toUInt())
+        }, interpolation)
+}
 
 private val MenuButton get() = if (Pc.light) Color(0xFFFFFFFF) else Color(0xFF3B3B3B)
 private val MenuButtonText get() = if (Pc.light) Color(0xFF414141) else Color(0xFFD8D8D8)

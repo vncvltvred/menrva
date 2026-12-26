@@ -19,10 +19,49 @@ private let gradientSpace = "gradientPanel"
 /// How long a stop or card stays pressed to be held, seconds.
 private let holdWait = 0.4
 
-/// A gradient's colours left to right, over `from`..`to` of the width (0..1).
-private func gradientFill(_ g: GradientInfo, from: CGFloat = 0, to: CGFloat = 1) -> LinearGradient {
-    let stops = g.stops.sorted { $0.position < $1.position }.map { stop in
-        Gradient.Stop(color: Color(argb: 0xFF00_0000 | stop.rgb), location: from + CGFloat(stop.position) * (to - from))
+private func interpolationLabel(_ mode: UInt32) -> String {
+    switch mode {
+    case 0: tr("Encoded RGB")
+    case 1: tr("Linear light")
+    case 2: tr("OKLab (sRGB)")
+    case 3: tr("OKLab (Display P3)")
+    default: tr("Unknown interpolation")
+    }
+}
+
+private func gradientEncodedColor(_ rgb: UInt32, _ mode: UInt32) -> Color {
+    if mode != 3 { return Color(argb: 0xFF00_0000 | rgb) }
+    return Color(.displayP3, red: Double((rgb >> 16) & 255) / 255,
+                 green: Double((rgb >> 8) & 255) / 255,
+                 blue: Double(rgb & 255) / 255, opacity: 1)
+}
+
+private struct PreviewKey: Hashable {
+    struct Stop: Hashable { let position: UInt32; let rgb: UInt32 }
+    let mode: UInt32
+    let stops: [Stop]
+    init(_ g: GradientInfo) {
+        mode = g.interpolation
+        stops = g.stops.map { Stop(position: $0.position.bitPattern, rgb: $0.rgb) }
+    }
+}
+
+/// Legacy uses its original native color strip. Nonlegacy samples are the
+/// exact shared Rust row, rendered in their declared encoded color space.
+/// SwiftUI only interpolates the DISPLAY strip between the dense samples.
+private func gradientFill(_ g: GradientInfo, _ row: [UInt32]?, from: CGFloat = 0, to: CGFloat = 1) -> LinearGradient {
+    let stops: [Gradient.Stop]
+    if g.interpolation == 0 {
+        stops = g.stops.sorted { $0.position < $1.position }.map { stop in
+            Gradient.Stop(color: Color(argb: 0xFF00_0000 | stop.rgb), location: from + CGFloat(stop.position) * (to - from))
+        }
+    } else if let row, row.count == 257 {
+        stops = row.enumerated().map { i, rgb in
+            Gradient.Stop(color: gradientEncodedColor(rgb, g.interpolation), location: from + CGFloat(i) / 256 * (to - from))
+        }
+    } else {
+        // Refused preview must not be replaced by the old encoded gradient.
+        stops = [Gradient.Stop(color: .clear, location: 0), Gradient.Stop(color: .clear, location: 1)]
     }
     return LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
 }
@@ -33,6 +72,7 @@ private func gradientFill(_ g: GradientInfo, from: CGFloat = 0, to: CGFloat = 1)
 final class GradientMapTool {
     @ObservationIgnored private unowned let model: CanvasModel
     @ObservationIgnored private let library: Gradients
+    @ObservationIgnored private var previewCache: [PreviewKey: [UInt32]] = [:]
 
     private(set) var gradients: [GradientInfo]
     /// The gradient being edited, by its place in `gradients`.
@@ -111,6 +151,23 @@ final class GradientMapTool {
         changeEdited { library.rename(index: $0, name: name) }
     }
 
+    /// Change the real native library entry, then remap it through the same
+    /// adjustment owner. Never switch an unmatched document gradient.
+    func setInterpolation(_ mode: UInt32) {
+        guard mode <= 3 else { return }
+        changeEdited { library.setInterpolation(index: $0, interpolation: mode) }
+    }
+
+    func preview(_ gradient: GradientInfo) -> [UInt32]? {
+        guard gradient.interpolation != 0, gradient.stops.count <= 4096 else { return nil }
+        let key = PreviewKey(gradient)
+        if let row = previewCache[key] { return row }
+        guard let row = gradientPreviewRow(gradient: gradient), row.count == 257 else { return nil }
+        if previewCache.count >= 32 { previewCache.removeAll(keepingCapacity: true) }
+        previewCache[key] = row
+        return row
+    }
+
     func addStop(_ position: Float) {
         changeEdited { _ = library.addStop(index: $0, position: position) }
     }
@@ -157,6 +214,30 @@ struct GradientMapPanel: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if editing != nil {
+                    if let editing, tool.gradients.indices.contains(editing) {
+                        let g = tool.gradients[editing]
+                        Menu {
+                            ForEach([UInt32(0), 1, 2, 3], id: \.self) { mode in
+                                Button {
+                                    tool.setInterpolation(mode)
+                                } label: {
+                                    if g.interpolation == mode {
+                                        Label(interpolationLabel(mode), systemImage: "checkmark")
+                                    } else {
+                                        Text(verbatim: interpolationLabel(mode))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(verbatim: g.interpolation != 0 && tool.preview(g) == nil
+                                 ? tr("Preview unavailable") : interpolationLabel(g.interpolation))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(ToolbarInk.menuText)
+                                .lineLimit(1)
+                                .padding(.trailing, 12)
+                        }
+                        .accessibilityLabel(tr("Gradient interpolation"))
+                    }
                     PcIconView(PcIcons.doneTick, size: 36, color: .white)
                         .frame(width: 40, height: 40)
                         .background(Circle().fill(doneFill))
@@ -212,7 +293,7 @@ private struct GradientCards: View {
                 .padding(.leading, 11)
                 .padding(.bottom, 10)
             Rectangle()
-                .fill(gradientFill(g))
+                .fill(gradientFill(g, tool.preview(g)))
                 .frame(height: 13)
         }
         .frame(width: 108, height: chosen ? 69 : 65)
@@ -363,7 +444,7 @@ private struct GradientEditor: View {
     private func bar(_ width: CGFloat, origin: CGPoint) -> some View {
         let stops = gradient.stops
         return UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12, style: .circular)
-            .fill(gradientFill(gradient, from: r / width, to: 1 - r / width))
+            .fill(gradientFill(gradient, tool.preview(gradient), from: r / width, to: 1 - r / width))
             .overlay {
                 Canvas { context, size in
                     for stop in stops {
@@ -383,7 +464,7 @@ private struct GradientEditor: View {
                         let inner = r - 2
                         context.fill(
                             Path(ellipseIn: CGRect(x: x - inner, y: y - inner, width: inner * 2, height: inner * 2)),
-                            with: .color(Color(argb: 0xFF00_0000 | rgb))
+                            with: .color(gradientEncodedColor(rgb, gradient.interpolation))
                         )
                     }
                 }

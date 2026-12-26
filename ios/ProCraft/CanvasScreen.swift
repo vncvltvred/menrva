@@ -15,6 +15,13 @@ struct CanvasScreen: View {
         Binding(get: { model.insertAsk == ask }, set: { if !$0 { model.insertAsk = nil } })
     }
 
+    private var materialRecoveryContent: AlertContent? {
+        guard model.leaveUnsaved == nil, model.scene.warnings.isEmpty, model.question == nil,
+              model.blocked == nil, let words = model.materialRecoveryMessage else { return nil }
+        return AlertContent(title: tr("Material recovery"), message: words,
+                            action: tr("OK"), destructive: false, alone: true)
+    }
+
     private func sharePdf(_ quality: UInt8) {
         if let kind = model.pdfAsking {
             model.share(kind, quality: quality)
@@ -389,6 +396,13 @@ struct CanvasScreen: View {
                     ),
                     onCancel: { model.scene.warnings = [] },
                     onAction: { model.scene.warnings = [] }
+                )
+                // The typed material warning survives ordinary one-line notices
+                // and is shown independently of existing restore/save alerts.
+                AlertView(
+                    content: materialRecoveryContent,
+                    onCancel: { model.dismissMaterialRecovery() },
+                    onAction: { model.dismissMaterialRecovery() }
                 )
                 // the time-lapse in full or cut to 30 seconds (a tap outside: neither)
                 AlertView(

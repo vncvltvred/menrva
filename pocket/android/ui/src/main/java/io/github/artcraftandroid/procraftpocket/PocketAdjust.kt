@@ -80,6 +80,10 @@ import io.github.artcraftandroid.procraft.core.LiquifyKind
 import io.github.artcraftandroid.procraft.core.NoiseKind
 import io.github.artcraftandroid.procraft.core.PerspectiveKind
 import io.github.artcraftandroid.procraft.ui.PcIcons
+import io.github.artcraftandroid.procraft.ui.GradientInterpolationSelector
+import io.github.artcraftandroid.procraft.ui.gradientEncodedColor
+import io.github.artcraftandroid.procraft.ui.nativeGradientSamples
+import io.github.artcraftandroid.procraft.ui.sampledGradientStops
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -1187,7 +1191,19 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         Text(if (chosen < 0) tr("Document gradient") else if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
-        Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
+        if (editing && chosen in list.indices) {
+            val current = list[chosen]
+            val samples = remember(current) { nativeGradientSamples(current) }
+            GradientInterpolationSelector(current.interpolation, { code ->
+                // Only an actually selected library gradient, never the unmatched document sentinel.
+                vm.gradients.setInterpolation(chosen.toUInt(), code)
+                remap()
+            }, Modifier.offset(AdjustSize.LibraryTitleX - 4.dp, AdjustSize.LibrarySubtitleBaseline - 18.dp),
+                ink = LocalPocketColors.current.accent,
+                previewAvailable = current.interpolation == 0u || samples != null)
+        } else {
+            Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
+        }
         if (!editing) {
             Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
                 Box(
@@ -1294,6 +1310,7 @@ private fun GradientEditor(vm: PocketViewModel, index: Int, g: GradientInfo, a: 
     val density = LocalDensity.current
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     var name by remember(index) { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(g.name)) }
+    val samples = remember(g) { nativeGradientSamples(g) }
     val now by rememberUpdatedState(g)
     val changedNow by rememberUpdatedState(changed)
     val colour by rememberUpdatedState(onColour)
@@ -1378,11 +1395,11 @@ private fun GradientEditor(vm: PocketViewModel, index: Int, g: GradientInfo, a: 
             },
         ) {
             // the gradient runs from the end stops' middles, flat in their colours beyond them
-            drawRect(gradientBrush(g, s.StopEnd.toPx(), size.width - s.StopEnd.toPx()))
+            drawRect(gradientBrush(g, s.StopEnd.toPx(), size.width - s.StopEnd.toPx(), samples))
             for ((i, st) in g.stops.withIndex()) {
                 val r = stopDiameter(i == pressed).toPx() / 2f
                 val at = Offset(stopCentre(st.position, width).toPx(), size.height / 2f)
-                drawCircle(Color(0xFF000000L or st.rgb.toLong()), r - s.StopRing.toPx() / 2f, at)
+                drawCircle(gradientEncodedColor(st.rgb, g.interpolation), r - s.StopRing.toPx() / 2f, at)
                 drawCircle(stopRing(st.rgb.toInt()), r - s.StopRing.toPx() / 2f, at, style = Stroke(s.StopRing.toPx()))
             }
         }
@@ -1465,15 +1482,18 @@ private fun GradientCard(g: GradientInfo, s: Size, band: Dp, a: AdjustColors, mo
             .pointerInput(Unit) { detectTapGestures(onLongPress = { at.at?.let(hold) }) { tap() } },
     ) {
         Text(g.name, Modifier.align(Alignment.CenterStart).padding(start = AdjustSize.GradientNameX, bottom = band), color = a.gradientName, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(band).background(gradientBrush(g)))
+        val samples = remember(g) { nativeGradientSamples(g) }
+        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(band).background(gradientBrush(g, samples = samples)))
     }
 }
 
 /** A gradient as a brush from [startX] to [endX] (its left end to its right at first), flat in the end stops' colours beyond its outermost stops. */
-fun gradientBrush(g: GradientInfo, startX: Float = 0f, endX: Float = Float.POSITIVE_INFINITY): Brush {
-    val stops = gradientColourStops(g).map { it.first to Color(0xFF000000L or it.second.toLong()) }
+fun gradientBrush(g: GradientInfo, startX: Float = 0f, endX: Float = Float.POSITIVE_INFINITY, samples: List<UInt>? = null): Brush {
+    val stops = if (g.interpolation == 0u) gradientColourStops(g).map { it.first to Color(0xFF000000L or it.second.toLong()) }
+        else sampledGradientStops(samples, g.interpolation, 0f, 1f)
     return when (stops.size) {
-        0 -> Brush.horizontalGradient(listOf(Color.Black, Color.White), startX, endX)
+        0 -> if (g.interpolation == 0u) Brush.horizontalGradient(listOf(Color.Black, Color.White), startX, endX)
+            else androidx.compose.ui.graphics.SolidColor(Color.Transparent)
         1 -> Brush.horizontalGradient(listOf(stops[0].second, stops[0].second), startX, endX)
         else -> Brush.horizontalGradient(*stops.toTypedArray(), startX = startX, endX = endX)
     }

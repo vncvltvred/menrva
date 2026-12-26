@@ -133,7 +133,7 @@ targets:
             UTTypeDescription: Brushes
             UTTypeConformsTo: [public.data, public.content]
             UTTypeTagSpecification:
-              public.filename-extension: [brush, brushset, brushlibrary, abr, gbr, gih, vbr, kpp, sut, sutg]
+              public.filename-extension: [brush, brushset, brushlibrary, abr, gbr, gih, vbr, kpp, sut, sutg, myb]
           - UTTypeIdentifier: io.github.artcraftandroid.procraft.palette
             UTTypeDescription: Palette
             UTTypeConformsTo: [public.data, public.content]

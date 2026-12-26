@@ -104,6 +104,24 @@ class PhoneSurfacesReachTest {
         assertEquals(411f - 220f - 12f - 12f, short.value, 0.01f)
     }
 
+    @Test
+    fun materialRecoveryRetainsReadableIndependentAlertAndOrdinaryNotice() {
+        val root = source("AppRoot.kt")
+        val viewModel = File("src/main/java/io/github/artcraftandroid/procraft/canvas/CanvasViewModel.kt").readText()
+        val alert = root.substringAfter("internal fun MaterialRecoveryAlert(").substringBefore("\n}\n")
+        assertTrue(root.contains("MaterialRecoveryAlert(vm)"))
+        assertTrue(alert.contains("if (waiting) null else vm.materialRecoveryMessage"))
+        assertTrue(alert.contains("message = { it }"))
+        assertTrue(alert.contains("onAction = { vm.dismissMaterialRecovery() }"))
+        assertTrue(alert.contains("alone = true"))
+        val watch = viewModel.substringAfter("private val failureWatch =").substringBefore("private var reopenedSeen")
+        assertTrue(watch.contains("failure?.let { showNotice(it, warning = true) }"))
+        assertTrue(watch.contains("material?.let { materialRecoveryMessage = it }"))
+        assertFalse(watch.contains("listOfNotNull(failure, material)"))
+        assertTrue(viewModel.contains("materialRecoveryMessage = null\n        session = s"))
+        assertTrue(source("CanvasInfoUi.kt").contains("materialCustodyRows(session.materialCustodyStatus())"))
+    }
+
     /** The pages and popovers that only stood as tall as a tablet now scroll in what the screen leaves them. */
     @Test
     fun thePagesShorterThanTheyAreScroll() {

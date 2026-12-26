@@ -2358,7 +2358,13 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (session === s) {
                 delay(SAVE_FAILURE_POLL_MS)
-                if (session === s) failuresToTell(s.takeSaveFailure(), s.takeFailure(), saveFailures).forEach(::tellSaving)
+                if (session === s) {
+                    val failures = failuresToTell(s.takeSaveFailure(), s.takeFailure(), saveFailures)
+                    val material = s.takeMaterialRecoveryNotice()?.let { io.github.artcraftandroid.procraft.ui.materialRecoveryWords(it) }
+                    // A real material restore warning cannot hide a simultaneous save/GPU failure.
+                    if (material != null) tellSaving((failures + material).joinToString("\n\n"))
+                    else failures.forEach(::tellSaving)
+                }
             }
         }
     }

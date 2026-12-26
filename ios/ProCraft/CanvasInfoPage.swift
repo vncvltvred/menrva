@@ -95,6 +95,25 @@ struct LicencesPage: View {
     }
 }
 
+private func materialCustodyRows(_ status: MaterialCustodyStatus) -> [(String, String)] {
+    let label: String
+    switch status.kind {
+    case .waiting: label = tr("Waiting for canvas")
+    case .ordinary: label = tr("No admitted material")
+    case .relief: label = tr("Stored relief")
+    case .virtualWet: label = tr("Stored virtual wet material")
+    case .boundSpectral: label = tr("Stored spectral palette")
+    case .boundAged: label = tr("Stored spectral age model")
+    case .invalidBinding: label = tr("Invalid material binding")
+    }
+    var rows = [(tr("Selected layer material"), label)]
+    if let revision = status.revision { rows.append((tr("Material revision"), "\(revision)")) }
+    if status.currentMaterialRefused { rows.append((tr("Saved material for layer"), tr("Not restored"))) }
+    if status.unavailableLayers > 0 { rows.append((tr("Unrestored material layers"), "\(status.unavailableLayers)")) }
+    if status.historyRefused { rows.append((tr("Material history"), tr("Not restored"))) }
+    return rows
+}
+
 /// Rows of a name and its value in a rounded card, a line between.
 private struct Rows: View {
     let rows: [(String, String)]
@@ -397,6 +416,7 @@ struct CanvasInfoPage: View {
                 Rows(rows: assisted + [
                     (tr("Clipping layers"), "\(l.clipping)"), (tr("Layer masks"), "\(l.masks)"), (tr("Layer groups"), "\(l.groups)"),
                 ])
+                Rows(rows: materialCustodyRows(session.materialCustodyStatus()))
             }
         case 3:
             let current = session.profile()

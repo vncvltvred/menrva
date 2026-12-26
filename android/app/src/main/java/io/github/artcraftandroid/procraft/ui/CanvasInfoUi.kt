@@ -263,6 +263,8 @@ fun CanvasInfo(vm: CanvasViewModel) {
                     Spacer(Modifier.height(21.dp))
                     // a model has no drawing guide to assist with
                     Rows((if (vm.modelOpen) emptyList() else listOf(tr("Assisted layers") to "${l.assisted}")) + listOf(tr("Clipping layers") to "${l.clipping}", tr("Layer masks") to "${l.masks}", tr("Layer groups") to "${l.groups}"))
+                    Spacer(Modifier.height(21.dp))
+                    Rows(materialCustodyRows(session.materialCustodyStatus()))
                 }
                 3 -> {
                     Rows(listOf(tr("Current color profile") to session.profile()), tall = 44)

@@ -17,7 +17,7 @@ private let copyShare: Float = 0.6
 private let creepTo: Float = 0.95
 private let creepStep: Float = 0.03
 private let modelExtensions = ["obj", "usdz", "usdc", "usda", "usd"]
-private let otherBrushExtensions = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg"]
+private let otherBrushExtensions = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "myb"]
 
 private let srgbName = "sRGB IEC61966-2.1"
 private let p3Name = "Display P3"

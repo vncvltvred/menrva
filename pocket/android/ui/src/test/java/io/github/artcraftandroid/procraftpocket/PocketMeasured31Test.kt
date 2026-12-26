@@ -52,7 +52,9 @@ class PocketMeasured31Test {
         val g = GradientInfo("Gradient", listOf(GradientStop(1f, 0xFFFFFFu), GradientStop(0.5f, 0x818185u)), 0u)
         assertEquals(listOf(0.5f to 0x818185, 1f to 0xFFFFFF), gradientColourStops(g))
         // drawn from the end stops' middles, so each stop sits on its own colour
-        assertTrue(File("$dir/PocketAdjust.kt").readText().contains("gradientBrush(g, s.StopEnd.toPx(), size.width - s.StopEnd.toPx())"))
+        val source = File("$dir/PocketAdjust.kt").readText()
+        assertTrue(source.contains("gradientBrush(g, s.StopEnd.toPx(), size.width - s.StopEnd.toPx(), samples)"))
+        assertTrue(source.contains("val samples = remember(g) { nativeGradientSamples(g) }"))
     }
 
     @Test

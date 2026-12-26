@@ -26,6 +26,7 @@ import io.github.artcraftandroid.procraft.gallery.CanvasPreset
 import io.github.artcraftandroid.procraft.core.BackgroundInfo
 import io.github.artcraftandroid.procraft.core.BlendModeInfo
 import io.github.artcraftandroid.procraft.ui.GradientPreset
+import io.github.artcraftandroid.procraft.ui.materialRecoveryWords
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.RecentBrush
@@ -1014,7 +1015,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // opened again from its folder after the graphics stopped: its layers read again
         val reopened = s.reopenedAfterLoss()
         if (reopened != reopenedSeen) withContext(Dispatchers.Main) { if (session === s) reopenedAgain(reopened) }
-        s.takeFailure()?.let { withContext(Dispatchers.Main) { showNotice(it, warning = true) } }
+        val failure = s.takeFailure()
+        val material = s.takeMaterialRecoveryNotice()?.let(::materialRecoveryWords)
+        if (failure != null || material != null) withContext(Dispatchers.Main) {
+            if (session === s) {
+                failure?.let { showNotice(it, warning = true) }
+                material?.let { materialRecoveryMessage = it }
+            }
+        }
         session === s && s.editsSaved() != s.edits()
     }
 
@@ -1760,7 +1768,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private fun readGradients(): List<GradientPreset> = gradientLibrary.list().map { g ->
-        GradientPreset(g.name, g.stops.map { it.position to (0xFF000000 or it.rgb.toLong()) })
+        GradientPreset(g.name, g.stops.map { it.position to (0xFF000000 or it.rgb.toLong()) }, g.interpolation)
     }
     /** The gradient being edited, by its place in [gradients]. */
     var gradientEditing by mutableStateOf<Int?>(null)
@@ -4990,6 +4998,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             timeLapseRecorded = it.count > 0
         }
         s.useColourHistory(colourHistory)
+        materialRecoveryMessage = null
         session = s
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
@@ -5066,7 +5075,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // with: Undo and Redo show what there is to step once it is there
         viewModelScope.launch {
             val made = { runCatching { s.canvasMade() }.getOrDefault(false) }
-            if (awaitMade(CANVAS_POLL_MS, CANVAS_DRAWN_LIMIT_MS, { session === s }, made)) refreshFlags()
+            if (awaitMade(CANVAS_POLL_MS, CANVAS_DRAWN_LIMIT_MS, { session === s }, made) && session === s) {
+                refreshFlags()
+                // Recoveries arrive when the actual canvas is made, even if
+                // the saved document is idle and the failure watch rests.
+                s.takeMaterialRecoveryNotice()?.let { materialRecoveryMessage = materialRecoveryWords(it) }
+            }
         }
     }
 
@@ -9551,6 +9565,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var notice by mutableStateOf<Notice?>(null)
         private set
 
+    /** A retained, readable material warning, independent of the one-line usual notice. */
+    var materialRecoveryMessage by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissMaterialRecovery() { materialRecoveryMessage = null }
+
     private var notices = 0L
 
     /**
@@ -9868,6 +9888,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun renameGradient(name: String) = changeEdited { gradientLibrary.rename(it, name) }
+
+    /** Use the actual native library's interpolation setter, then remap the edited gradient. */
+    fun setGradientInterpolation(mode: UInt) {
+        if (mode <= 3u) changeEdited { gradientLibrary.setInterpolation(it, mode) }
+    }
 
     /** A stop at [position] (0..1), coloured as the gradient was there; returns its index. */
     fun addGradientStop(position: Float): Int {

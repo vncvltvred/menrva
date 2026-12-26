@@ -378,6 +378,10 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
                         if (i > 0) Spacer(Modifier.height(InfoSize.GroupGap))
                         InfoRows(k, group)
                     }
+                    if (page == InfoPage.Layers) {
+                        Spacer(Modifier.height(InfoSize.GroupGap))
+                        InfoRows(k, io.github.artcraftandroid.procraft.ui.materialCustodyRows(session.materialCustodyStatus()))
+                    }
                 }
             }
         }

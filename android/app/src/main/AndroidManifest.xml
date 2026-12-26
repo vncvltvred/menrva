@@ -111,6 +111,9 @@
                 <data android:pathSuffix=".kpp" />
                 <data android:pathPattern=".*\\.kpp" />
                 <data android:pathPattern=".*\\..*\\.kpp" />
+                <data android:pathSuffix=".myb" />
+                <data android:pathPattern=".*\\.myb" />
+                <data android:pathPattern=".*\\..*\\.myb" />
                 <data android:pathSuffix=".gbr" />
                 <data android:pathPattern=".*\\.gbr" />
                 <data android:pathPattern=".*\\..*\\.gbr" />
@@ -183,6 +186,9 @@
                 <data android:pathSuffix=".kpp" />
                 <data android:pathPattern=".*\\.kpp" />
                 <data android:pathPattern=".*\\..*\\.kpp" />
+                <data android:pathSuffix=".myb" />
+                <data android:pathPattern=".*\\.myb" />
+                <data android:pathPattern=".*\\..*\\.myb" />
                 <data android:pathSuffix=".gbr" />
                 <data android:pathPattern=".*\\.gbr" />
                 <data android:pathPattern=".*\\..*\\.gbr" />

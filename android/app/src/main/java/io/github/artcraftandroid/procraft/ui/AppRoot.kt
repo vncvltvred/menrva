@@ -643,6 +643,7 @@ private fun OverTheCanvas(vm: CanvasViewModel, keptClear: Clearance, menuLayer: 
         BlockedDialog(vm)
         ModelWarningsAlert(vm)
         ImportTroubleAlert(vm)
+        MaterialRecoveryAlert(vm)
         SharedLayerAlert(vm)
         PluginOfferAlert(vm)
         LeaveUnsavedAlert(vm)
@@ -855,6 +856,23 @@ internal fun ImportTroubleAlert(vm: CanvasViewModel) {
         action = tr("OK"),
         onCancel = { vm.importTrouble = null },
         onAction = { vm.importTrouble = null },
+        destructive = false,
+        alone = true,
+    )
+}
+
+/** The material restore receipt is not a transient one-line ordinary notice. */
+@Composable
+internal fun MaterialRecoveryAlert(vm: CanvasViewModel) {
+    val waiting = vm.leaveUnsaved != null || vm.modelWarnings.isNotEmpty() ||
+        vm.importTrouble != null || vm.deletingShared != null || vm.blocked != null
+    Alert(
+        if (waiting) null else vm.materialRecoveryMessage,
+        title = { tr("Material recovery") },
+        message = { it },
+        action = tr("OK"),
+        onCancel = { vm.dismissMaterialRecovery() },
+        onAction = { vm.dismissMaterialRecovery() },
         destructive = false,
         alone = true,
     )
