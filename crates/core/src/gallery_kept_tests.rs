@@ -400,6 +400,93 @@ fn the_gallery_and_the_widget_reading_at_once_keep_the_order_the_person_gave() {
     let _ = fs::remove_dir_all(&root);
 }
 
+// An outside process may move a stack and create an unrelated stack at exactly its old path.
+#[cfg(unix)]
+#[test]
+fn stale_order_inventory_cannot_write_into_a_replacement_stack() {
+    let root = root("order-replacement-identity");
+    let store = open(&root);
+    let a = artwork(&store, "A", None);
+    let b = artwork(&store, "B", None);
+    let c = artwork(&store, "C", None);
+    let stack = PathBuf::from(store.stack(vec![a, b, c]));
+    let stale = stack.join("order.txt");
+    // Force a genuine pending reconciliation, so failure to write is meaningful.
+    fs::write(&stale, "stale-name\n").unwrap();
+    let old_bytes = fs::read(&stale).unwrap();
+    let aside = root.with_extension("order-held");
+    let _ = fs::remove_dir_all(&aside);
+    let replacing = stack.clone();
+    let moved = aside.clone();
+    let foreign_order = b"D\nB\nA\n";
+    crate::gallery::listing_hook::after_inventory(&stack, move || {
+        fs::rename(&replacing, &moved).unwrap();
+        fs::create_dir(&replacing).unwrap();
+        fs::write(replacing.join("stack.json"), "{\"name\":\"Replacement\"}").unwrap();
+        for n in ["D", "B", "A"] { fs::create_dir(replacing.join(n)).unwrap(); }
+        fs::write(replacing.join("order.txt"), foreign_order).unwrap();
+    }, || { store.list(Some(stack.to_string_lossy().into_owned())); });
+    assert_eq!(fs::read(aside.join("order.txt")).unwrap(), old_bytes);
+    assert_eq!(fs::read(stack.join("order.txt")).unwrap(), foreign_order);
+    assert!(stack.join("D").is_dir() && !stack.join("C").exists());
+    assert_eq!(fs::read_dir(&aside).unwrap().filter_map(Result::ok)
+        .filter(|e| e.file_type().unwrap().is_dir()).count(), 3);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&aside);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_order_cleanup_stays_with_the_original_directory() {
+    let root = root("order-stage-identity");
+    let store = open(&root);
+    let (a, b) = (artwork(&store, "A", None), artwork(&store, "B", None));
+    let stack = PathBuf::from(store.stack(vec![a, b]));
+    fs::write(stack.join("order.txt"), "old-missing\n").unwrap();
+    let aside = root.with_extension("order-stage-held");
+    let _ = fs::remove_dir_all(&aside);
+    let target = stack.clone();
+    let moved = aside.clone();
+    crate::gallery::listing_hook::after_order_stage(&stack, move || {
+        fs::rename(&target, &moved).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("stack.json"), "{\"name\":\"Foreign\"}").unwrap();
+        fs::write(target.join("order.txt"), "foreign\n").unwrap();
+        fs::write(target.join("foreign.bin"), b"keep").unwrap();
+    }, || { store.list(Some(stack.to_string_lossy().into_owned())); });
+    assert_eq!(fs::read_to_string(aside.join("order.txt")).unwrap(), "old-missing\n");
+    assert_eq!(fs::read_to_string(stack.join("order.txt")).unwrap(), "foreign\n");
+    assert_eq!(fs::read(stack.join("foreign.bin")).unwrap(), b"keep");
+    assert!(fs::read_dir(&aside).unwrap().filter_map(Result::ok)
+        .all(|e| !e.file_name().to_string_lossy().starts_with(".order-")));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&aside);
+}
+
+#[test]
+fn interrupted_order_inventory_and_newer_manual_order_are_not_overwritten() {
+    let root = root("order-interrupted-identity");
+    let store = open(&root);
+    let (a, b, c) = (artwork(&store, "A", None), artwork(&store, "B", None), artwork(&store, "C", None));
+    let name = |p: &str| Path::new(p).file_name().unwrap().to_string_lossy().into_owned();
+    let initial = format!("{}\n{}\nold-missing\n", name(&a), name(&b));
+    fs::write(root.join("order.txt"), &initial).unwrap();
+    crate::gallery::listing_hook::with_missing(&root, Path::new(&b).file_name().unwrap(), || {
+        store.list(None);
+        store.move_entry(a.clone(), 0, None);
+        assert!(store.stack(vec![a.clone(), c.clone()]).is_empty());
+    });
+    assert_eq!(fs::read_to_string(root.join("order.txt")).unwrap(), initial);
+    assert!(Path::new(&a).is_dir() && Path::new(&b).is_dir() && Path::new(&c).is_dir());
+    let newer = format!("{}\n{}\n{}\n", name(&c), name(&b), name(&a));
+    let path = root.join("order.txt");
+    let expected = newer.clone();
+    crate::gallery::listing_hook::after_inventory(&root, move || fs::write(path, newer).unwrap(), || { store.list(None); });
+    assert_eq!(fs::read_to_string(root.join("order.txt")).unwrap(), expected);
+    assert_eq!(shown(&store, None), ["C", "B", "A"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Every file under `dir` with its bytes, by its path there: to tell a folder was left as it was.
 fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(at: &Path, from: &Path, out: &mut Vec<(String, Vec<u8>)>) {

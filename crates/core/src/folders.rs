@@ -1274,9 +1274,10 @@ pub(crate) fn open_dir_named(id: &str) -> Option<PathBuf> {
 /// done, if a session has `old` (see [`unless_in_use`]).
 pub(crate) fn put_over(store: &ArtworkStore, old: &Path, new: &Path) -> Option<()> {
     unless_in_use(old, || {
-        store.put_in_place_of(old, new);
+        if !store.put_in_place_of(old, new) { return None; }
         let _ = std::fs::remove_dir_all(old);
-    })
+        Some(())
+    }).flatten()
 }
 
 /// The package at `source` brought into the gallery `store` as a new artwork in `into` (the

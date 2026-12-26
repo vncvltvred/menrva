@@ -897,6 +897,9 @@ pub(crate) mod listing_hook {
 
     thread_local! {
         static MISSING: RefCell<Option<(PathBuf, OsString)>> = const { RefCell::new(None) };
+        static AFTER_INVENTORY: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = RefCell::new(None);
+        #[cfg(unix)]
+        static AFTER_ORDER_STAGE: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = RefCell::new(None);
     }
 
     /// Exercise the production partial-enumeration path without depending on chmod/root or timing.
@@ -908,6 +911,40 @@ pub(crate) mod listing_hook {
         let old = MISSING.with(|s| s.replace(Some((at.to_path_buf(), name.to_os_string()))));
         let _clear = Clear(old);
         run()
+    }
+
+    pub(crate) fn after_inventory<T>(at: &Path, change: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { AFTER_INVENTORY.with(|s| { s.borrow_mut().take(); }); } }
+        AFTER_INVENTORY.with(|s| *s.borrow_mut() = Some((at.to_path_buf(), Box::new(change))));
+        let _reset = Reset;
+        run()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn after_order_stage<T>(at: &Path, change: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { AFTER_ORDER_STAGE.with(|s| { s.borrow_mut().take(); }); } }
+        AFTER_ORDER_STAGE.with(|s| *s.borrow_mut() = Some((at.to_path_buf(), Box::new(change))));
+        let _reset = Reset;
+        run()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn staged(at: &Path) {
+        let change = AFTER_ORDER_STAGE.with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.as_ref().is_some_and(|(folder, _)| folder == at) { slot.take().map(|(_, f)| f) } else { None }
+        });
+        if let Some(change) = change { change(); }
+    }
+
+    pub(super) fn inventoried(at: &Path) {
+        let change = AFTER_INVENTORY.with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.as_ref().is_some_and(|(folder, _)| folder == at) { slot.take().map(|(_, f)| f) } else { None }
+        });
+        if let Some(change) = change { change(); }
     }
 
     pub(super) fn skip(at: &Path, name: &OsStr) -> bool {
@@ -939,8 +976,17 @@ fn listing_controls(dir: &Path) -> Option<(bool, bool)> {
 fn listing_saved_order(at: &Path) -> Option<Vec<String>> {
     match listing_control(&at.join(ORDER_FILE))? {
         false => Some(Vec::new()),
-        true => fs::read_to_string(at.join(ORDER_FILE))
-            .ok().map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect()),
+        true => {
+            use std::io::Read as _;
+            const LIMIT: u64 = 16 * 1024 * 1024;
+            let file = fs::File::open(at.join(ORDER_FILE)).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > LIMIT { return None; }
+            let mut text = String::new();
+            file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+            if text.len() as u64 > LIMIT { return None; }
+            Some(text.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
+        }
     }
 }
 
@@ -1722,16 +1768,266 @@ fn mend_artwork(dir: &Path) -> bool {
     fs::rename(&left, &file).is_ok() && read_artwork(dir).is_some()
 }
 
-/// Keeps the order of what is in `at`, whole or not at all: each write beside the file under a name
-/// of its own, so two opened Gallery stores can't cut each other's short or take the order away;
-/// one that fails leaves it as it was. Observational readers never write the order.
-fn write_order(at: &Path, order: &[String]) {
-    let text: String = order.iter().map(|n| format!("{n}\n")).collect();
-    let kept = crate::project::write_atomically(&at.join(ORDER_FILE), |p| {
-        crate::storage::write(p, &text).map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
-    });
-    if let Err(e) = kept {
-        log::warn!("{e}");
+// A maintained ordering is a transaction of its admitted directory, not its reusable name.
+// Unix publication is relative to the retained fd. Windows holds directories with delete-sharing
+// disabled and refuses unsupported/reparse identities; no unguarded fallback for another platform.
+struct OrderDirectory {
+    pin: DuplicateDir,
+    #[cfg(windows)]
+    _no_delete: fs::File,
+}
+
+impl OrderDirectory {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let no_delete = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE (not DELETE),
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+            fs::File::options().access_mode(1).share_mode(3).custom_flags(0x0220_0000).open(path)?
+        };
+        let pin = DuplicateDir::capture(path)?;
+        #[cfg(windows)]
+        if same_file::Handle::from_file(no_delete.try_clone()?)? != pin.key {
+            return Err(duplicate_error("ordering folder changed during admission"));
+        }
+        Ok(Self { pin, #[cfg(windows)] _no_delete: no_delete })
+    }
+
+    fn verify(&self) -> std::io::Result<()> { self.pin.verify() }
+
+    fn regular(&self, name: &str) -> std::io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            Ok(fs::File::from(openat(&self.pin._file, name, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            self.verify()?;
+            fs::File::options().read(true).custom_flags(0x0020_0000).open(self.pin.path.join(name))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("ordering folder identity unavailable"))
+    }
+
+    // On Unix advisory lock is on the root directory inode itself, never a replaced order file.
+    // Windows uses a persistent, empty root-local lock file with a non-delete-shared open handle.
+    // Nonblocking: an active/unsupported lock leaves the order unchanged and a later list retries.
+    fn lock(&self) -> std::io::Result<fs::File> {
+        #[cfg(unix)]
+        let file = self.pin._file.try_clone()?;
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            self.verify()?;
+            let file = fs::File::options().read(true).write(true).create(true).truncate(false)
+                .share_mode(3).custom_flags(0x0020_0000).open(self.pin.path.join(".gallery-order.lock"))?;
+            if !file.metadata()?.is_file() || file.metadata()?.len() != 0 { return Err(duplicate_error("order lock is not an empty regular file")); }
+            DuplicateStamp::from(file.metadata()?)?;
+            file
+        };
+        #[cfg(any(unix, windows))]
+        {
+            file.try_lock().map_err(|_| duplicate_error("gallery order is busy or unavailable"))?;
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("ordering lock unavailable"))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct OrderFile {
+    stamp: DuplicateStamp,
+    bytes: Vec<u8>,
+    #[cfg(windows)]
+    identity: same_file::Handle,
+}
+
+fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
+    use std::io::Read as _;
+    let mut file = match dir.regular(ORDER_FILE) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let stamp = DuplicateStamp::from(file.metadata()?)?;
+    const MAX_ORDER: u64 = 16 * 1024 * 1024;
+    if stamp.directory || stamp.size > MAX_ORDER {
+        return Err(duplicate_error("order is not a bounded regular file"));
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_ORDER + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.size || DuplicateStamp::from(file.metadata()?)? != stamp
+        || std::str::from_utf8(&bytes).is_err() {
+        return Err(duplicate_error("order changed while being read"));
+    }
+    Ok(Some(OrderFile {
+        stamp, bytes,
+        #[cfg(windows)]
+        identity: same_file::Handle::from_file(file)?,
+    }))
+}
+
+// Exact member names, with cheap stable Unix device/inode evidence and conservative Windows
+// creation/attribute evidence; the publication directory itself is retained by actual handle.
+#[derive(PartialEq, Eq)]
+struct OrderMember {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: (u64, u32),
+}
+
+fn order_members(listed: &ListingFolders) -> std::io::Result<std::collections::BTreeMap<String, OrderMember>> {
+    if !listed.complete { return Err(duplicate_error("incomplete order inventory")); }
+    let mut members = std::collections::BTreeMap::new();
+    for path in &listed.dirs {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() { return Err(duplicate_error("order member changed")); }
+        #[cfg(unix)]
+        let member = {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.ino() == 0 { return Err(duplicate_error("order member identity unavailable")); }
+            OrderMember { identity: (meta.dev(), meta.ino()) }
+        };
+        #[cfg(windows)]
+        let member = {
+            use std::os::windows::fs::MetadataExt as _;
+            if meta.file_attributes() & 0x400 != 0 { return Err(duplicate_error("order member is a reparse point")); }
+            OrderMember { identity: (meta.creation_time(), meta.file_attributes()) }
+        };
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("order member identity unavailable"));
+        #[cfg(any(unix, windows))]
+        {
+            let name = name_of(path);
+            if name.trim().is_empty() || name.contains(['\n', '\r']) || members.insert(name, member).is_some() {
+                return Err(duplicate_error("ambiguous order membership"));
+            }
+        }
+    }
+    Ok(members)
+}
+
+struct OrderAdmission {
+    root: OrderDirectory,
+    child: Option<OrderDirectory>,
+    saved: Option<OrderFile>,
+    before: std::collections::BTreeMap<String, OrderMember>,
+}
+
+impl OrderAdmission {
+    fn begin(root: &Path, at: &Path) -> std::io::Result<Self> {
+        let root = OrderDirectory::capture(root)?;
+        let child = if at == root.pin.path { None } else { Some(OrderDirectory::capture(at)?) };
+        let mut admitted = Self { root, child, saved: None, before: Default::default() };
+        admitted.verify()?;
+        admitted.saved = captured_order(admitted.dir())?;
+        Ok(admitted)
+    }
+
+    fn dir(&self) -> &OrderDirectory { self.child.as_ref().unwrap_or(&self.root) }
+    fn verify(&self) -> std::io::Result<()> {
+        self.root.verify()?;
+        self.dir().verify()
+    }
+    fn inventory(&mut self, listed: &ListingFolders) -> std::io::Result<()> {
+        self.verify()?;
+        self.before = order_members(listed)?;
+        self.verify()
+    }
+    fn saved_names(&self) -> Vec<String> {
+        self.saved.as_ref().and_then(|f| std::str::from_utf8(&f.bytes).ok())
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    fn still_matches(&self, names: &[String], pending_old: Option<&str>) -> std::io::Result<()> {
+        self.verify()?;
+        if captured_order(self.dir())? != self.saved {
+            return Err(duplicate_error("order was changed by another writer"));
+        }
+        let actual = order_members(&listing_folders(&self.dir().pin.path))?;
+        let expected: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).chain(pending_old).collect();
+        if expected.len() != names.len() + pending_old.is_some() as usize
+            || actual.len() != expected.len()
+            || !actual.keys().all(|n| expected.contains(n.as_str()))
+            || actual.iter().any(|(n, member)| self.before.get(n).is_some_and(|old| old != member))
+        {
+            return Err(duplicate_error("order inventory changed or was incomplete"));
+        }
+        self.verify()
+    }
+
+    fn commit(&self, names: &[String], pending_old: Option<&str>) -> std::io::Result<()> {
+        let lock = self.root.lock()?;
+        // The Unix duplicate fd shares the root's open description: explicitly unlock before
+        // its retained original fd drops. No nested cross-process lock in the read/projection.
+        struct Unlock(fs::File);
+        impl Drop for Unlock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+        let _locked = Unlock(lock);
+        self.still_matches(names, pending_old)?;
+        let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+        if text.len() > 16 * 1024 * 1024 { return Err(duplicate_error("order exceeds its admission limit")); }
+        if self.saved.as_ref().is_some_and(|s| s.bytes == text.as_bytes()) { return Ok(()); }
+        let dir = self.dir();
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+            let temp = format!(".order-{}.tmp", fresh_name());
+            let fd = openat(&dir.pin._file, temp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR)?;
+            let file = fs::File::from(fd);
+            let write = crate::storage::write_opened(&dir.pin.path.join(&temp), &file, text.as_bytes());
+            #[cfg(test)]
+            listing_hook::staged(&dir.pin.path);
+            // Check the actual opened reservation against the same directory-relative name.
+            let owned = || -> std::io::Result<bool> {
+                Ok(DuplicateStamp::from(file.metadata()?)? == DuplicateStamp::from(dir.regular(&temp)?.metadata()?)?)
+            };
+            let result = write.and_then(|()| self.still_matches(names, pending_old)).and_then(|()| {
+                if !owned()? { return Err(duplicate_error("staged order changed")); }
+                renameat(&dir.pin._file, temp.as_str(), &dir.pin._file, ORDER_FILE).map_err(std::io::Error::from)
+            });
+            if result.is_err() && owned().unwrap_or(false) {
+                let _ = unlinkat(&dir.pin._file, temp.as_str(), AtFlags::empty());
+            }
+            result.map_err(crate::storage::noted)
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let temp = dir.pin.path.join(format!(".order-{}.tmp", fresh_name()));
+            let mut file = crate::storage::create_new(&temp)?;
+            let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_new(&temp));
+            let owned = file.owned_path(&temp)?;
+            let result = written.and_then(|()| self.still_matches(names, pending_old)).and_then(|()| {
+                owned.verify()?;
+                fs::rename(&temp, dir.pin.path.join(ORDER_FILE))
+            });
+            if result.is_err() { let _ = owned.remove(); }
+            result.map_err(crate::storage::noted)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("order publication unavailable"))
+    }
+}
+
+struct OrderSnapshot {
+    admission: OrderAdmission,
+    names: Vec<String>,
+}
+
+impl OrderSnapshot {
+    fn commit(&self, names: &[String], pending_old: Option<&str>) -> bool {
+        match self.admission.commit(names, pending_old) {
+            Ok(()) => true,
+            Err(e) => { log::warn!("keeping gallery order refused: {e}"); false }
+        }
     }
 }
 
@@ -1959,9 +2255,14 @@ impl ArtworkStore {
         if !self.owns_listing(at) {
             return (Vec::new(), false);
         }
+        let mut admission = allow_maintenance.then(|| OrderAdmission::begin(&self.root, at).ok()).flatten();
         let mut listed = listing_folders(at);
+        if admission.as_mut().is_some_and(|a| a.inventory(&listed).is_err()) { admission = None; }
+        #[cfg(test)]
+        listing_hook::inventoried(at);
         let top = at == self.root;
         let mut complete = listed.complete && listing_saved_order(at).is_some();
+        if allow_maintenance && admission.as_ref().is_none_or(|a| a.verify().is_err()) { complete = false; }
         if allow_maintenance && complete {
             complete = listing_inputs_complete(at, &listed, top);
         }
@@ -1969,6 +2270,7 @@ impl ArtworkStore {
         let mut read = Vec::new();
         let mut pruned = std::collections::HashSet::new();
         for dir in &listed.dirs {
+            let maintain = maintain && admission.as_ref().is_some_and(|a| a.verify().is_ok());
             let Some((artwork_file, stack_file)) = listing_controls(dir) else {
                 complete = false;
                 continue;
@@ -2009,15 +2311,29 @@ impl ArtworkStore {
             }
         }
         listed.dirs.retain(|dir| !pruned.contains(dir));
-        let order = Self::order_with(at, &listed.dirs, &read, maintain && complete);
+        let saved = admission.as_ref().map(OrderAdmission::saved_names)
+            .or_else(|| listing_saved_order(at)).unwrap_or_default();
+        let order = Self::order_with(&listed.dirs, &read, &saved);
+        if maintain && complete && let Some(admission) = admission {
+            let result = if order != saved { admission.commit(&order, None) } else { admission.still_matches(&order, None) };
+            if let Err(e) = result {
+                complete = false;
+                log::warn!("keeping gallery order refused: {e}");
+            }
+        }
         (ordered_entries(read, &order), complete)
     }
 
-    /// Every folder in `at` in order, those that can't be read this moment (being written) too.
-    fn order(&self, at: &Path) -> Vec<String> {
-        if !self.owns_listing(at) { return Vec::new(); }
+    /// Full, admitted order for an explicit mutation. An interrupted scan is not an empty gallery.
+    fn order(&self, at: &Path) -> Option<OrderSnapshot> {
+        let _keeping = keeping();
+        if !self.owns_listing(at) { return None; }
+        let mut admission = OrderAdmission::begin(&self.root, at).ok()?;
         let listed = listing_folders(at);
-        let complete = listed.complete && listed.dirs.iter().all(|d| listing_controls(d).is_some());
+        admission.inventory(&listed).ok()?;
+        #[cfg(test)]
+        listing_hook::inventoried(at);
+        if !listed.dirs.iter().all(|d| listing_controls(d).is_some()) { return None; }
         let read: Vec<GalleryEntry> = listed.dirs.iter().filter_map(|d| {
             if listing_controls(d).is_some_and(|(artwork, _)| artwork) {
                 read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })
@@ -2025,13 +2341,13 @@ impl ArtworkStore {
                 None
             }
         }).collect();
-        Self::order_with(at, &listed.dirs, &read, complete)
+        let names = Self::order_with(&listed.dirs, &read, &admission.saved_names());
+        admission.still_matches(&names, None).ok()?;
+        Some(OrderSnapshot { admission, names })
     }
 
-    /// Project order in memory; only an explicitly maintained complete local listing writes it.
-    fn order_with(at: &Path, dirs: &[PathBuf], read: &[GalleryEntry], maintain: bool) -> Vec<String> {
-        let _keeping = maintain.then(keeping);
-        let saved = listing_saved_order(at);
+    /// The read-side projection does not have an order-file mutation path.
+    fn order_with(dirs: &[PathBuf], read: &[GalleryEntry], saved: &[String]) -> Vec<String> {
         // A directory path lookup replaces the repeated linear search of
         // every readable artwork. First match remains authoritative.
         let mut by_path = std::collections::HashMap::with_capacity(read.len());
@@ -2054,29 +2370,30 @@ impl ArtworkStore {
                 (name_of(d), when)
             })
             .collect();
-        let order = arrange(&present, saved.as_deref().unwrap_or(&[]));
-        if maintain && saved.as_ref().is_some_and(|saved| saved != &order) {
-            write_order(at, &order);
-        }
-        order
+        arrange(&present, saved)
     }
 
     /// The artwork folder `new` takes the place of `old` in their folder's order (the two side by
     /// side, `old` about to go): an artwork brought up to date from a plugin's folder stays where it
     /// was in the gallery.
-    pub(crate) fn put_in_place_of(&self, old: &Path, new: &Path) {
+    pub(crate) fn put_in_place_of(&self, old: &Path, new: &Path) -> bool {
+        let _keeping = keeping();
         let at = self.parent_of(old);
+        if new.parent() != Some(at.as_path()) { return false; }
         let (old, new) = (name_of(old), name_of(new));
-        let order: Vec<String> =
-            self.order(&at).into_iter().filter(|n| *n != new).map(|n| if n == old { new.clone() } else { n }).collect();
-        write_order(&at, &order);
+        let Some(before) = self.order(&at) else { return false; };
+        if !before.names.contains(&old) || !before.names.contains(&new) || old == new { return false; }
+        let order: Vec<String> = before.names.iter().filter(|n| **n != new)
+            .map(|n| if *n == old { new.clone() } else { n.clone() }).collect();
+        before.commit(&order, Some(&old))
     }
 
     /// A new stack in `at` holding `artworks` (moved into it), where `place` was: by default the
     /// first of them, and they keep the gallery's order; with `place`, in the order given.
     fn make_stack(&self, artworks: &[PathBuf], place: Option<&Path>) -> PathBuf {
         let _keeping = keeping();
-        let before = self.order(&self.root);
+        let Some(snapshot) = self.order(&self.root) else { return PathBuf::new(); };
+        let before = &snapshot.names;
         let names: Vec<String> = artworks.iter().map(|a| name_of(a)).collect();
         let inside: Vec<String> = if place.is_some() {
             names.clone()
@@ -2088,18 +2405,20 @@ impl ArtworkStore {
         let dir = self.root.join(fresh_name());
         // named first: artworks moved into a folder without its name file would be out of sight
         // (the storage full: no stack, the artworks left where they are)
-        if fs::create_dir_all(&dir).is_err() || !write_stack_name(&dir, STACK) {
-            let _ = fs::remove_dir_all(&dir);
-            return dir;
-        }
+        if snapshot.admission.verify().is_err() || fs::create_dir(&dir).is_err() { return PathBuf::new(); }
+        if !write_stack_name(&dir, STACK) { let _ = fs::remove_dir(&dir); return PathBuf::new(); }
+        let Some(child) = self.order(&dir) else { return dir; };
+        let mut taken = Vec::new();
         for a in artworks {
-            let _ = fs::rename(a, dir.join(name_of(a)));
+            if snapshot.admission.verify().is_err() || child.admission.verify().is_err() { break; }
+            if fs::rename(a, dir.join(name_of(a))).is_ok() { taken.push(name_of(a)); }
         }
-        write_order(&dir, &inside);
-        let mut rest: Vec<String> = before.iter().filter(|n| !names.contains(n)).cloned().collect();
+        let inside: Vec<String> = inside.into_iter().filter(|n| taken.contains(n)).collect();
+        child.commit(&inside, None);
+        let mut rest: Vec<String> = before.iter().filter(|n| !taken.contains(n)).cloned().collect();
         rest.push(name_of(&dir));
-        let to = before.iter().take(at).filter(|n| !names.contains(n)).count();
-        write_order(&self.root, &moved(&rest, &name_of(&dir), to as i64));
+        let to = before.iter().take(at).filter(|n| !taken.contains(n)).count();
+        snapshot.commit(&moved(&rest, &name_of(&dir), to as i64), None);
         dir
     }
 }
@@ -2173,10 +2492,11 @@ impl ArtworkStore{
             // the old document, history or archive. If storage differs,
             // rename fails and only the new stage is discarded.
             fs::rename(&stage.0,&dest)?;
-            let order:Vec<String>=self.order(dest_parent).into_iter()
-                .filter(|n|*n!=name_of(&dest)).collect();
-            let place=order.iter().position(|n|*n==name_of(dir)).map_or(0,|i|i+1);
-            write_order(dest_parent,&moved(&order,&name_of(&dest),place as i64));
+            if let Some(snapshot)=self.order(dest_parent) {
+                let order:Vec<String>=snapshot.names.iter().filter(|n|**n!=name_of(&dest)).cloned().collect();
+                let place=order.iter().position(|n|*n==name_of(dir)).map_or(0,|i|i+1);
+                snapshot.commit(&moved(&order,&name_of(&dest),place as i64), None);
+            }
             dest
         };
         Ok(dest.to_string_lossy().into_owned())
@@ -2450,9 +2770,11 @@ impl ArtworkStore {
             return String::new();
         }
         let at = plan.parent();
-        let order: Vec<String> = self.order(at).into_iter().filter(|n| *n != name_of(&copy)).collect();
-        let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
-        write_order(at, &moved(&order, &name_of(&copy), place as i64));
+        if let Some(snapshot) = self.order(at) {
+            let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&copy)).cloned().collect();
+            let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
+            snapshot.commit(&moved(&order, &name_of(&copy), place as i64), None);
+        }
         copy.to_string_lossy().into_owned()
     }
 
@@ -2463,10 +2785,12 @@ impl ArtworkStore {
         let _keeping = keeping();
         let dir = PathBuf::from(dir);
         let into = into.map_or_else(|| self.parent_of(&dir), PathBuf::from);
+        let Some(snapshot) = self.order(&into) else { return; };
+        if snapshot.admission.verify().is_err() { return; }
         if dir.parent() != Some(into.as_path()) && fs::rename(&dir, into.join(name_of(&dir))).is_err() {
             return;
         }
-        write_order(&into, &moved(&self.order(&into), &name_of(&dir), to));
+        snapshot.commit(&moved(&snapshot.names, &name_of(&dir), to), None);
     }
 
     /// The artwork in `dir` (from the gallery) dropped onto `onto`: an artwork makes a stack with
@@ -2478,13 +2802,12 @@ impl ArtworkStore {
             self.make_stack(&[dir, onto.clone()], Some(&onto));
             return;
         }
-        let inside = self.order(&onto);
+        let Some(snapshot) = self.order(&onto) else { return; };
+        if snapshot.admission.verify().is_err() { return; }
         if fs::rename(&dir, onto.join(name_of(&dir))).is_err() {
             return;
         }
-        let mut order = vec![name_of(&dir)];
-        order.extend(inside);
-        write_order(&onto, &order);
+        snapshot.commit(&moved(&snapshot.names, &name_of(&dir), 0), None);
     }
 
     /// The artwork in `dir` named `name`.
@@ -2524,38 +2847,50 @@ impl ArtworkStore {
     /// new stack, as `stack` makes. Returns its folder.
     pub fn stack_picked(&self, dirs: Vec<String>) -> String {
         let _keeping = keeping();
-        let order = self.order(&self.root);
+        let Some(root_snapshot) = self.order(&self.root) else { return String::new(); };
+        let order = &root_snapshot.names;
         let wanted: Vec<String> =
             dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
         let picked: Vec<PathBuf> = order.iter().filter(|n| wanted.contains(n)).map(|n| self.root.join(n)).collect();
         let Some(into) = picked.iter().find(|p| p.join(STACK_FILE).is_file()).cloned() else {
             return self.make_stack(&picked, None).to_string_lossy().into_owned();
         };
+        let Some(into_snapshot) = self.order(&into) else { return String::new(); };
+        // Refuse an interrupted source inventory before starting any moves.
+        let mut source_orders = std::collections::HashMap::new();
+        for p in &picked {
+            if *p != into && p.join(STACK_FILE).is_file() {
+                let Some(snapshot) = self.order(p) else { return String::new(); };
+                source_orders.insert(p.clone(), snapshot);
+            }
+        }
         // each moved whole or left where it is (a folder of that name there already, or a move
         // that failed): nothing is lost either way
         let take_in = |from: &Path| {
             let to = into.join(name_of(from));
-            !to.exists() && fs::rename(from, &to).is_ok()
+            root_snapshot.admission.verify().is_ok() && into_snapshot.admission.verify().is_ok()
+                && !to.exists() && fs::rename(from, &to).is_ok()
         };
         let mut inside: Vec<String> = Vec::new();
         for p in &picked {
             if *p == into {
-                inside.extend(self.order(p));
-            } else if p.join(STACK_FILE).is_file() {
-                inside.extend(self.order(p).into_iter().filter(|name| take_in(&p.join(name))));
+                inside.extend(into_snapshot.names.iter().cloned());
+            } else if let Some(source) = source_orders.remove(p) {
+                inside.extend(source.names.iter().filter(|name| source.admission.verify().is_ok() && take_in(&p.join(name))).cloned());
+                drop(source);
                 // Emptied by this explicit move: prune only a verified empty owned stack.
                 self.prune_empty_stack(p);
             } else if take_in(p) {
                 inside.push(name_of(p));
             }
         }
-        write_order(&into, &inside);
+        into_snapshot.commit(&inside, None);
         // where the first picked was, the others out of the gallery's order
         let gone = |n: &String| picked.iter().any(|p| name_of(p) == *n && *p != into && !p.exists());
         let at = picked.first().and_then(|f| order.iter().position(|n| *n == name_of(f))).unwrap_or(0);
         let to = order.iter().take(at).filter(|n| !picked.iter().any(|p| name_of(p) == **n)).count();
         let rest: Vec<String> = order.iter().filter(|n| !gone(n)).cloned().collect();
-        write_order(&self.root, &moved(&rest, &name_of(&into), to as i64));
+        root_snapshot.commit(&moved(&rest, &name_of(&into), to as i64), None);
         into.to_string_lossy().into_owned()
     }
 
@@ -2614,8 +2949,9 @@ impl ArtworkStore {
                 && fs::rename(a, destination).is_ok()
         }).count();
         // first in the gallery
-        let order: Vec<String> = std::iter::once(name_of(&stack)).chain(self.order(&self.root)).collect();
-        write_order(&self.root, &order);
+        if let Some(snapshot) = self.order(&self.root) {
+            snapshot.commit(&moved(&snapshot.names, &name_of(&stack), 0), None);
+        }
         moved as u32
     }
 

@@ -325,6 +325,21 @@ pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     })
 }
 
+/// Write through an already exclusively opened directory-relative file; the path only
+/// identifies the simulated disk for tests, never resolves a publication destination.
+#[cfg(unix)]
+pub(crate) fn write_opened(path_hint: &Path, file: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    simulated::stall(path_hint);
+    let mut writer = File {
+        file: file.try_clone().map_err(noted)?,
+        #[cfg(test)]
+        disk: simulated::disk_for(path_hint),
+    };
+    writer.write_all(bytes)?;
+    writer.sync_new(path_hint)
+}
+
 /// A regular file's identity and state, recorded from the successfully opened
 /// file itself, not inferred from a generated filename. When there is no longer
 /// a matching file at this name, do not publish or delete it.
