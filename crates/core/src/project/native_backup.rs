@@ -127,6 +127,66 @@ pub(super) fn ordinary_document(doc:&Document)->bool{
         &&doc.clone().repaired()==*doc
 }
 
+/// Backup-only independent zlib boundary proof. The ordinary save verifier
+/// intentionally checks exact decoded pixels and physical PNG EOF, not this
+/// second full inflate. png 0.18 permits discarded IDAT bytes and missing
+/// Adler after all rows; the backup's small (1024²) admission makes a second
+/// bounded verification practical. No compressed copies or new dependency.
+fn exact_layer_zlib(bytes:&[u8],w:u32,h:u32)->Result<()>{
+    use miniz_oxide::{inflate::stream::{InflateState,inflate},DataFormat,MZFlush,MZStatus};
+    if w==0||h==0||w>1024||h>1024||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){
+        return Err(invalid("saved layer zlib bounds or signature"));
+    }
+    let expected=(w as usize*4+1)*h as usize;
+    // One extra byte discriminates excess decoded rows/output. Dropped
+    // before the ordinary native RGBA decode; at most 4,195,329 bytes.
+    let mut output=vec![0;expected+1];
+    let mut state=InflateState::new_boxed(DataFormat::Zlib);
+    let(mut at,mut written,mut ended,mut seen)=(8usize,0usize,false,false);
+    let bad=||invalid("saved layer zlib stream length or checksum");
+    for _ in 0..65_536{
+        let head=bytes.get(at..at.checked_add(8).ok_or_else(bad)?).ok_or_else(bad)?;
+        let len=u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let start=at+8;
+        let end=start.checked_add(len).ok_or_else(bad)?;
+        let next=end.checked_add(4).ok_or_else(bad)?;
+        let mut input=bytes.get(start..end).ok_or_else(bad)?;
+        if next>bytes.len(){return Err(bad());}
+        at=next;
+        if &head[4..8]==b"IDAT"{
+            seen=true;
+            while !input.is_empty(){
+                if ended{return Err(bad());}
+                let result=inflate(&mut state,input,&mut output[written..],MZFlush::None);
+                written=written.checked_add(result.bytes_written).ok_or_else(bad)?;
+                if written>expected||result.bytes_consumed>input.len(){return Err(bad());}
+                input=&input[result.bytes_consumed..];
+                match result.status{
+                    Ok(MZStatus::StreamEnd)=>{ended=true;if !input.is_empty(){return Err(bad());}},
+                    Ok(MZStatus::Ok) if result.bytes_consumed!=0||result.bytes_written!=0=>{},
+                    _=>return Err(bad()),
+                }
+            }
+        }else if &head[4..8]==b"IEND"{
+            if !seen||len!=0||at!=bytes.len(){return Err(bad());}
+            // If the last IDAT was consumed with dictionary output pending,
+            // finish must actually reach the complete Adler-checked end.
+            while !ended{
+                let result=inflate(&mut state,&[],&mut output[written..],MZFlush::Finish);
+                written=written.checked_add(result.bytes_written).ok_or_else(bad)?;
+                if written>expected||result.bytes_consumed!=0{return Err(bad());}
+                match result.status{
+                    Ok(MZStatus::StreamEnd)=>ended=true,
+                    Ok(MZStatus::Ok) if result.bytes_written!=0=>{},
+                    _=>return Err(bad()),
+                }
+            }
+            return if written==expected{Ok(())}else{Err(bad())};
+        }
+    }
+    Err(bad())
+}
+
 /// Native trimmed ordinary PNG: the saved extent can be smaller than the
 /// canvas only for exact trailing transparent zeros. Decode the *entire*
 /// stored PNG; do not use the ordinary recovery decoder that can stop on
@@ -135,24 +195,84 @@ fn strict_layer_png(bytes:&[u8],w:u32,h:u32)->Result<Vec<u8>>{
     if !bytes.ends_with(&[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82]){
         return Err(invalid("incomplete saved layer PNG"));
     }
-    let mut reader=png::Decoder::new(std::io::Cursor::new(bytes)).read_info().map_err(|e|invalid(e.to_string()))?;
+    let mut input=std::io::Cursor::new(bytes);
+    let mut options=png::DecodeOptions::default();
+    options.set_skip_ancillary_crc_failures(false);
+    // The independent bounded inflate below checks Adler and exact zlib
+    // consumption; retain the native decoder for RGBA/filter interpretation.
+    let mut reader=png::Decoder::new_with_options(&mut input,options).read_info().map_err(|e|invalid(e.to_string()))?;
     let info=reader.info();let(pw,ph)=(info.width,info.height);
     if pw==0||ph==0||pw>w||ph>h||info.interlaced||info.animation_control.is_some()
         ||reader.output_color_type()!=(png::ColorType::Rgba,png::BitDepth::Eight){
         return Err(invalid("unsupported saved layer PNG extent or format"));
     }
+    exact_layer_zlib(bytes,pw,ph)?;
     let n=pw as usize*ph as usize*4;
     if reader.output_buffer_size()!=Some(n){return Err(invalid("saved layer PNG size"));}
     let mut exact=vec![0;n];
     let frame=reader.next_frame(&mut exact).map_err(|e|invalid(e.to_string()))?;
     if frame.buffer_size()!=n{return Err(invalid("short saved layer PNG"));}
     reader.finish().map_err(|e|invalid(e.to_string()))?;
+    drop(reader);
+    if input.position()!=bytes.len() as u64{return Err(invalid("trailing saved layer PNG bytes"));}
     let mut whole=vec![0;w as usize*h as usize*4];
     let stride=w as usize*4;let row=pw as usize*4;
     for (to,from) in whole.chunks_exact_mut(stride).zip(exact.chunks_exact(row)){
         to.get_mut(..row).ok_or_else(||invalid("saved layer row"))?.copy_from_slice(from);
     }
     Ok(whole)
+}
+
+#[cfg(test)]
+mod strict_png_tests{
+    use super::*;
+    #[test]
+    fn native_backup_rejects_exact_zlib_end_corruption_with_recomputed_png_crc(){
+        let rgba=[17,32,75,255,0,0,0,0];
+        let good=crate::project::png_of(2,1,&rgba).unwrap();
+        assert_eq!(strict_layer_png(&good,2,1).unwrap(),rgba);
+        // Writer's actual final nonempty IDAT, CRC+length rebuilt for all
+        // negative specimens. Thus physical IEND and PNG chunk CRC alone
+        // cannot discriminate those damaged compressed streams.
+        let mut at=8usize;let mut last=None;
+        while at<good.len(){
+            let len=u32::from_be_bytes(good[at..at+4].try_into().unwrap())as usize;
+            let next=at+12+len;
+            if &good[at+4..at+8]==b"IDAT"&&len>0{last=Some((at,len));}
+            at=next;
+        }
+        let (at,len)=last.unwrap();assert!(len>=4);
+        let original=&good[at+8..at+8+len];
+        let changed=|body:&[u8]|{
+            let mut out=good[..at].to_vec();
+            out.extend_from_slice(&(body.len()as u32).to_be_bytes());
+            let from=out.len();
+            out.extend_from_slice(b"IDAT");out.extend_from_slice(body);
+            let crc=procraft_engine::zip::crc32(&out[from..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&good[at+12+len..]);out
+        };
+        let mut flipped=original.to_vec();*flipped.last_mut().unwrap()^=1;
+        let mut excess=original.to_vec();excess.push(0);
+        for wrong in [changed(&flipped),changed(&original[..len-1]),changed(&excess)]{
+            assert!(exact_layer_zlib(&wrong,2,1).is_err());
+            assert!(strict_layer_png(&wrong,2,1).is_err());
+        }
+        // Large enough to exercise dictionary output/stream chunk boundaries.
+        let big:Vec<u8>=(0..257*269*4usize).map(|i|(i.wrapping_mul(31)^i.rotate_left(5)) as u8).collect();
+        let bytes=crate::project::png_of(257,269,&big).unwrap();
+        assert_eq!(strict_layer_png(&bytes,257,269).unwrap(),big);
+    }
+
+    #[test]
+    fn native_backup_refuses_duplicate_iend_after_a_complete_layer(){
+        let rgba=[17,32,75,255,0,0,0,0];
+        let mut bytes=crate::project::png_of(2,1,&rgba).unwrap();
+        assert_eq!(strict_layer_png(&bytes,2,1).unwrap(),rgba);
+        let tail=bytes[bytes.len()-12..].to_vec();
+        bytes.extend_from_slice(&tail);
+        assert!(strict_layer_png(&bytes,2,1).is_err());
+    }
 }
 
 struct Plan{
