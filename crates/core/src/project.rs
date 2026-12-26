@@ -718,6 +718,7 @@ impl crate::State {
     pub(crate) fn idle(&self) -> bool {
         self.settled()
             && self.stroke.is_none()
+            && self.wet_pending.is_none()
             && self.held_pen.is_empty()
             && self.plugin_artwork.as_ref().is_none_or(|a| !a.down)
             && self.shape.is_none()
@@ -765,6 +766,10 @@ impl crate::State {
             },
             (Some(_), _) => return Ok(None),
         };
+        if self.canvas.as_ref().is_some_and(|canvas|aside.iter().any(|id|
+            canvas.store(*id).is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_MATERIAL))){
+            return Err(file_error(crate::message!("saving a layer's store"),"Finish the held material-layer edit before saving."));
+        }
         // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
         // away (and before the canvas's changed layers are taken: stopped here after, they were
         // forgotten, and the next save that got through left their files as they were)
@@ -918,6 +923,10 @@ impl crate::State {
                     store.planes.iter().map(|p| canvas.start_reading_layer(gpu, *p)).collect();
                 match reads {
                     Ok(reads) => stores.push((id, store.kind, reads)),
+                    Err(e) if store.kind==procraft_gpu::STORE_OIL_MATERIAL => {
+                        canvas.mark_changed(changed_ids);
+                        return Err(file_error(crate::message!("reading a layer's store"),e));
+                    }
                     Err(e) => log::error!("layer {id:?}'s store: {e}"),
                 }
             }
@@ -1923,7 +1932,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for (id, kind, reads) in stores {
             let layer_hash =
                 layers.iter().find(|(l, ..)| *l == id).map(|(_, h, _)| *h).or(saved.layers.get(&id).copied());
-            let Some(layer_hash) = layer_hash else { continue };
+            let Some(layer_hash) = layer_hash else {
+                if kind==procraft_gpu::STORE_OIL_MATERIAL {
+                    return Err(file_error(crate::message!("saving a layer's store"),"missing material owner pixel receipt"));
+                }
+                continue
+            };
             let planes = reads
                 .into_iter()
                 .map(|r| r.pixels().map_err(|e| file_error(crate::message!("reading a layer's store"), e)))

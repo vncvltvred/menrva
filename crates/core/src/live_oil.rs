@@ -115,7 +115,7 @@ impl State {
         if canvas.store(layer).is_some_and(|s|s.kind!=procraft_gpu::STORE_OIL_RELIEF) {
             return Some("This layer has another material store. Choose a different ordinary layer.");
         }
-        if canvas.stores().iter().any(|(id,s)|*id!=layer && s.kind==procraft_gpu::STORE_OIL_RELIEF) {
+        if canvas.stores().iter().any(|(id,s)|*id!=layer && procraft_gpu::is_oil_kind(s.kind)) {
             return Some("Only one live relief layer is supported. Select that layer to continue.");
         }
         None
@@ -141,6 +141,7 @@ impl CanvasSession {
             }
             st.finish_stroke();
             st.settle_but_beside();
+            st.wet_settings=None;
             st.live_oil=Some(preset);
             let kind=if preset.bristle_parameters().is_some() {
                 "Reduced-order deformable bristles, with pressure, lean, direction and elastic lag selecting a bounded contact mask."

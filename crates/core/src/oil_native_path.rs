@@ -1,0 +1,231 @@
+//! One bounded, pixel-sized material stroke, against a captured native owner.
+//! The caller supplies settled, real native dabs and an explicitly funded load.
+//! A stroke is an all-or-nothing edit: no material source is inferred from RGB.
+use crate::{oil_transport::{self as t, BrushLoad, Cell, Film, Rates, Report},
+    oil_transport_planes::{self as planes, Dab, Extent, Rect, Region, Tip},
+    oil_render::{self, Renderer}};
+
+const MAX_DABS: usize = 512;
+const MAX_CONTACT_CELLS: usize = 1_048_576;
+#[derive(Clone,Copy)]
+pub(crate) struct ContactDab<'a> { pub dab:Dab, pub tip:Tip<'a> }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct Bounds { pub changed:Rect, pub captured:Rect }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Error { Bounds, Budget, Transport, Projection, Custody, Capture }
+
+fn rect(extent:Extent,x0:u32,y0:u32,x1:u32,y1:u32)->Result<Rect,Error> {
+    let w=x1.checked_sub(x0).ok_or(Error::Bounds)?;
+    let h=y1.checked_sub(y0).ok_or(Error::Bounds)?;
+    Rect::new(extent,x0,y0,w,h).map_err(|_|Error::Bounds)
+}
+fn edges(r:Rect)->[u32;4] { let (x,y,w,h)=r.xywh();[x,y,x+w,y+h] }
+fn grow(extent:Extent,r:Rect,n:u32)->Result<Rect,Error> {
+    let (w,h)=extent.size();
+    let [x,y,x1,y1]=edges(r);
+    rect(extent,x.saturating_sub(n),y.saturating_sub(n),x1.saturating_add(n).min(w),y1.saturating_add(n).min(h))
+}
+/// Preview and commit both use this exact native pixel footprint. Refuse an
+/// oversized stroke atomically; never rescale or crop the material at a guessed
+/// internal ROI boundary. Two cells of halo cover render normal evaluation.
+pub(crate) fn bounds(extent:Extent,dabs:&[ContactDab<'_>])->Result<Option<Bounds>,Error>{
+    if dabs.len()>MAX_DABS {return Err(Error::Budget)}
+    let mut area=0usize; let mut union:Option<[u32;4]>=None;
+    for d in dabs {
+        let Some(roi)=planes::dab_roi(extent,d.dab).map_err(|_|Error::Bounds)? else {continue};
+        area=area.checked_add(roi.pixels()).ok_or(Error::Budget)?;
+        if area>MAX_CONTACT_CELLS{return Err(Error::Budget)}
+        let [x,y,x1,y1]=edges(roi);
+        union=Some(match union {None=>[x,y,x1,y1],Some([a,b,c,e])=>[a.min(x),b.min(y),c.max(x1),e.max(y1)]});
+    }
+    let Some([x,y,x1,y1])=union else{return Ok(None)};
+    let changed=rect(extent,x,y,x1,y1)?;
+    Ok(Some(Bounds{changed,captured:grow(extent,changed,2)?}))
+}
+
+pub(crate) struct MaterialEdit {
+    pub raw:Region,
+    pub visible:Vec<u8>,
+    pub load_after:BrushLoad,
+    pub report:Report,
+    pub work:oil_render::Work,
+}
+/// Reconstruct ONLY the captured exact raw planes. Each accepted dab has a
+/// compact synchronous transport pulse with explicitly bounded mobility,
+/// finite brush stock, and actual shape/opacity. Output includes its unchanged
+/// adjacent data cells and refreshed relief halo to commit as one native step.
+pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
+    mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer)->Result<Option<MaterialEdit>,Error>{
+    if bounds(extent,dabs)?!=Some(expected)||capture.rect()!=expected.captured{return Err(Error::Capture)}
+    let (bx,by,bw,bh)=capture.rect().xywh();
+    let source=capture.film().map_err(|_|Error::Capture)?;
+    let conserved=source.totals(&brush);
+    let mut cells=source.cells().to_vec();
+    let mut previous:Option<[f32;2]>=None;
+    let mut aggregate=Report::default();
+    for item in dabs {
+        let Some(roi)=planes::dab_roi(extent,item.dab).map_err(|_|Error::Bounds)? else {continue};
+        let (x,y,w,h)=roi.xywh();
+        let offset=|cx:u32,cy:u32|((cy-by)*bw+(cx-bx)) as usize;
+        let mut patch=Vec::with_capacity(roi.pixels());
+        for cy in y..y+h { for cx in x..x+w { patch.push(cells[offset(cx,cy)]); } }
+        let mut field=Film::from_cells(w as usize,h as usize,patch).map_err(|_|Error::Transport)?;
+        let tangent=previous.map_or([0.,0.],|p|[item.dab.center[0]-p[0],item.dab.center[1]-p[1]]);
+        previous=Some(item.dab.center);
+        let motion=planes::directional_motion(tangent,t::ONE).map_err(|_|Error::Transport)?;
+        let allowed=vec![true;roi.pixels()]; // native owner explicitly refuses even partial selections
+        let contact=planes::raster_contact(extent,roi,item.dab,item.tip,&allowed,motion).map_err(|_|Error::Transport)?;
+        let report=field.step(&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
+        aggregate.moved+=report.moved;
+        aggregate.flux_edges+=report.flux_edges;
+        aggregate.picked+=report.picked;
+        aggregate.deposited+=report.deposited;
+        aggregate.fixed+=report.fixed;
+        for cy in y..y+h { for cx in x..x+w {
+            cells[offset(cx,cy)]=field.cells()[((cy-y)*w+cx-x) as usize];
+        } }
+    }
+    let updated=Film::from_cells(bw as usize,bh as usize,cells).map_err(|_|Error::Transport)?;
+    if updated.totals(&brush)!=conserved{return Err(Error::Custody)}
+    if updated==source{return Ok(None)}
+    let (cx,cy,cw,ch)=expected.changed.xywh();
+    let (w,h)=extent.size();
+    let at=|x:usize,y:usize|->Option<Cell>{
+        let (x,y)=(x as u32,y as u32);
+        if x<bx||y<by||x>=bx+bw||y>=by+bh{return None;}
+        updated.cell((x-bx) as usize,(y-by) as usize)
+    };
+    let rendered=renderer.region([w as usize,h as usize],
+        oil_render::Rect{x:cx as usize,y:cy as usize,w:cw as usize,h:ch as usize},at).map_err(|_|Error::Projection)?;
+    let r=rendered.rect;
+    let region_rect=Rect::new(extent,r.x as u32,r.y as u32,r.w as u32,r.h as u32).map_err(|_|Error::Bounds)?;
+    let mut data=Vec::with_capacity(region_rect.pixels());
+    for y in r.y..r.y+r.h { for x in r.x..r.x+r.w { data.push(at(x,y).ok_or(Error::Capture)?); }}
+    let field=Film::from_cells(r.w,r.h,data).map_err(|_|Error::Transport)?;
+    let raw=Region::of_film(region_rect,&field).map_err(|_|Error::Transport)?;
+    Ok(Some(MaterialEdit{raw,visible:rendered.rgba,load_after:brush,report:aggregate,work:rendered.work}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oil_transport::Stock;
+    #[test]
+    fn actual_path_custody_and_bounded_halo(){
+        let extent=Extent::new(64,64).unwrap();
+        let mask=[255;64*64];let tip=Tip::new(64,&mask).unwrap();
+        let dabs:Vec<_>=(0..10).map(|n|ContactDab{dab:Dab{center:[22.+n as f32,28.],radius:6.,roundness:1.,angle:0.,alpha:0.8,opacity:1.,flip:[false;2]},tip}).collect();
+        let b=bounds(extent,&dabs).unwrap().unwrap();
+        let (x,y,w,h)=b.captured.xywh();assert!(x<22&&y<28);
+        let empty=Region::of_film(b.captured,&Film::empty(w as usize,h as usize).unwrap()).unwrap();
+        let brush=BrushLoad::new(100_000,Stock::new([50_000,0,0,0,50_000]).unwrap()).unwrap();
+        let rates=Rates{deposit:t::ONE/2,drag:t::ONE/4,pickup:t::ONE/8,leveling:t::ONE/6,..Rates::default()};
+        let edit=stroke(extent,b,empty.clone(),&dabs,brush,rates,&mut Renderer::default()).unwrap().unwrap();
+        assert_eq!(edit.raw.custody().with_brush(edit.load_after),empty.custody().with_brush(brush));
+        assert!(edit.report.deposited>0&&edit.report.picked>0&&edit.report.moved>0);
+        assert!(edit.visible.chunks_exact(4).any(|p|p[3]>0));
+        assert_eq!(edit.visible.len(),edit.raw.rect().plane_bytes());
+        assert!(edit.work.output_pixels>0);
+    }
+    #[test]
+    fn oversized_path_refuses_no_partial_deposit(){
+        let extent=Extent::new(1024,1024).unwrap();
+        let mask=[255;4];let tip=Tip::new(2,&mask).unwrap();
+        let dabs=[ContactDab{dab:Dab{center:[10.,20.],radius:6.,roundness:1.,angle:0.,alpha:1.,opacity:1.,flip:[false;2]},tip},
+            ContactDab{dab:Dab{center:[900.,20.],radius:6.,roundness:1.,angle:0.,alpha:1.,opacity:1.,flip:[false;2]},tip}];
+        assert_eq!(bounds(extent,&dabs),Err(Error::Bounds));
+    }
+}
+
+pub(crate) struct FullSetting {
+    pub planes:planes::RawPlanes,
+    pub visible:Vec<u8>,
+    pub fixed:u64,
+}
+fn tiles(extent:Extent)->impl Iterator<Item=Rect> {
+    let(w,h)=extent.size();
+    (0..h).step_by(256).flat_map(move |y|(0..w).step_by(256).map(move |x|
+        Rect::new(extent,x,y,(w-x).min(256),(h-y).min(256)).expect("bounded tile")))
+}
+fn patch_rows(full_width:u32,dst:&mut [u8],r:Rect,bytes:&[u8]){
+    let(x,y,w,h)=r.xywh();let n=w as usize*4;
+    for i in 0..h as usize{
+        let to=((y as usize+i)*full_width as usize+x as usize)*4;
+        dst[to..to+n].copy_from_slice(&bytes[i*n..(i+1)*n]);
+    }
+}
+/// Apply an explicit model-derived absolute network target to the actual
+/// mobile/fixed carrier, never interpret a display color as material. Setting
+/// is monotone, idempotent at the same target and conserves every channel.
+/// This is a proposed setting event, not a stored chemical time history.
+pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut Renderer)->Result<Option<FullSetting>,Error>{
+    let before=planes::validate_full(extent,raw).map_err(|_|Error::Capture)?;
+    let(w,h)=extent.size();
+    let mut new=planes::empty_full(extent);
+    let mut cells=vec![Cell::default();extent.pixels()];
+    let mut fixed=0u64;
+    for r in tiles(extent) {
+        let(x,y,rw,rh)=r.xywh();
+        let region=planes::extract(extent,r,raw).map_err(|_|Error::Capture)?;
+        let f=region.film().map_err(|_|Error::Capture)?;
+        let mut out=Vec::with_capacity(r.pixels());
+        for c in f.cells(){
+            let mut mobile=c.mobile().units();let mut old_fixed=c.fixed().units();
+            for (m,f) in mobile.iter_mut().zip(&mut old_fixed){
+                let goal=(u64::from(*m+*f)*u64::from(target_q16)/65535) as u32;
+                let add=goal.saturating_sub(*f).min(*m);
+                *m-=add;*f+=add;fixed+=u64::from(add);
+            }
+            out.push(Cell::new(t::Stock::new(mobile).map_err(|_|Error::Transport)?,t::Stock::new(old_fixed).map_err(|_|Error::Transport)?).map_err(|_|Error::Transport)?);
+        }
+        for cy in 0..rh as usize{
+            let dst=(y as usize+cy)*w as usize+x as usize;
+            let src=cy*rw as usize;
+            cells[dst..dst+rw as usize].copy_from_slice(&out[src..src+rw as usize]);
+        }
+        let f=Film::from_cells(rw as usize,rh as usize,out).map_err(|_|Error::Transport)?;
+        let region=Region::of_film(r,&f).map_err(|_|Error::Transport)?;
+        for (dst,src) in new.iter_mut().zip(region.planes()){patch_rows(w,dst,r,src);}
+    }
+    if fixed==0 {return Ok(None)}
+    let after=planes::validate_full(extent,&new).map_err(|_|Error::Custody)?;
+    for i in 0..t::CHANNELS {
+        if before.mobile[i]+before.fixed[i]!=after.mobile[i]+after.fixed[i]||after.fixed[i]<before.fixed[i]{return Err(Error::Custody)}
+    }
+    let mut visible=vec![0;extent.plane_bytes()];
+    for r in tiles(extent){
+        let(x,y,rw,rh)=r.xywh();
+        let rendered=renderer.region([w as usize,h as usize],oil_render::Rect{x:x as usize,y:y as usize,w:rw as usize,h:rh as usize},
+            |x,y|cells.get(y*w as usize+x).copied()).map_err(|_|Error::Projection)?;
+        // Halo may be 258 wide. Copy directly into the checked full rectangle.
+        let rr=rendered.rect;let stride=rr.w*4;
+        for row in 0..rr.h{
+            let dst=((rr.y+row)*w as usize+rr.x)*4;
+            visible[dst..dst+stride].copy_from_slice(&rendered.rgba[row*stride..(row+1)*stride]);
+        }
+    }
+    Ok(Some(FullSetting{planes:new,visible,fixed}))
+}
+
+#[cfg(test)]
+mod setting_tests{
+    use super::*;
+    #[test]
+    fn actual_absolute_setting_is_conserved_idempotent_and_changes_render(){
+        let extent=Extent::new(20,20).unwrap();let r=Rect::new(extent,0,0,20,20).unwrap();
+        let c=Cell::new(t::Stock::new([1000,0,33,0,700]).unwrap(),t::Stock::EMPTY).unwrap();
+        let field=Film::from_cells(20,20,vec![c;400]).unwrap();
+        let source=Region::of_film(r,&field).unwrap();
+        let mut renderer=Renderer::default();
+        let edit=setting(extent,source.planes(),32768,&mut renderer).unwrap().unwrap();
+        assert_eq!(edit.fixed,866u64*400);
+        assert_eq!(edit.visible.len(),extent.plane_bytes());
+        let stock=planes::validate_full(extent,&edit.planes).unwrap();
+        for i in 0..t::CHANNELS{assert_eq!(stock.fixed[i]+stock.mobile[i],source.custody().mobile[i]);}
+        assert!(setting(extent,&edit.planes,32768,&mut renderer).unwrap().is_none());
+        assert!(setting(extent,&edit.planes,100,&mut renderer).unwrap().is_none());
+        let fully=setting(extent,&edit.planes,65535,&mut renderer).unwrap().unwrap();
+        assert!(planes::validate_full(extent,&fully.planes).unwrap().mobile.iter().all(|&n|n==0));
+        assert_ne!(fully.visible,edit.visible);
+    }
+}

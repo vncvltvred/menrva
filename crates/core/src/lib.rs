@@ -160,7 +160,11 @@ pub mod munsell;
 mod named_layouts;
 mod odd_strokes;
 pub mod oil_curing;
+mod oil_native_path;
+pub mod oil_render;
 pub mod oil_studio;
+pub mod oil_transport;
+pub mod oil_transport_planes;
 #[cfg(test)]
 mod open_cost_tests;
 mod open_marks;
@@ -185,6 +189,7 @@ mod scroll;
 #[cfg(test)]
 mod vector_cut_speed_tests;
 pub mod viewing_conditions;
+pub mod wet_material;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 mod app_api;
@@ -1053,6 +1058,11 @@ pub(crate) struct State {
     stroke: Option<Box<StrokeBuilder>>,
     live_oil: Option<live_oil::OilReliefPreset>,
     live_oil_notice: Option<(String, bool)>,
+    wet_settings: Option<wet_material::WetSettings>,
+    wet_pending: Option<wet_material::Pending>,
+    wet_notice: Option<(String, bool)>,
+    wet_receipt: Option<wet_material::WetReceipt>,
+    wet_renderer: Option<oil_render::Renderer>,
     /// The open stroke's second, a dual brush's (drawn along the same input).
     second: Option<Box<StrokeBuilder>>,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -1620,6 +1630,7 @@ impl State {
 
     /// Finishes an open stroke.
     fn finish_stroke(&mut self) {
+        self.wet_cancel_pending();
         // a stroke filling what it encloses fills it
         if self.end_fill(&[]) {
             return;
@@ -2089,10 +2100,15 @@ impl State {
         for (id, bytes) in stores {
             let opened = layer_store::decode(&bytes, size)
                 .filter(|o| hashes.get(&id) == Some(&o.layer_hash))
-                .filter(|o| o.kind != procraft_gpu::STORE_OIL_RELIEF || oil_encoding);
+                .filter(|o| !procraft_gpu::is_oil_kind(o.kind) || oil_encoding);
             match opened {
                 Some(o) if canvas.put_store(gpu, id, o.kind, &o.planes) => {}
-                _ => log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since"),
+                _ => {
+                    log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since");
+                    if layer_store::is_material_header(&bytes) {
+                        self.wet_notice=Some(("A retained Wet Material store did not match its exact source; visible artwork was preserved, material editing is unavailable.".into(),true));
+                    }
+                }
             }
         }
     }
@@ -3937,6 +3953,11 @@ impl CanvasSession {
             stroke: None,
             live_oil: None,
             live_oil_notice: None,
+            wet_settings: None,
+            wet_pending: None,
+            wet_notice: None,
+            wet_receipt: None,
+            wet_renderer: None,
             second: None,
             gpu: None,
             canvas: None,
@@ -4400,6 +4421,11 @@ impl CanvasSession {
         // pressed as plugins say, before anything takes them
         let mut samples = samples;
         st.press(Some(pointer), &mut samples);
+        if st.wet_settings.is_some() {
+            st.wet_begin(pointer, &samples);
+            self.shared.frame(st);
+            return;
+        }
         let live_oil = st.live_oil;
         if live_oil.is_some() {
             let refusal = if pointer == PointerKind::StylusEraser {
@@ -4831,6 +4857,11 @@ impl Shared {
         let mut samples = samples;
         st.press(None, &mut samples);
         st.airbrush = None;
+        if st.wet_settings.is_some() {
+            st.wet_end(&samples);
+            self.frame(st);
+            return false;
+        }
         if st.live_oil.is_some() && st.stroke.is_none() {
             return false;
         }
@@ -4931,6 +4962,10 @@ impl Shared {
         self.stroke_lag.lock().taken(samples.len());
         let mut samples = samples;
         st.press(None, &mut samples);
+        if st.wet_settings.is_some() {
+            st.wet_add(&samples);
+            return;
+        }
         if st.live_oil.is_some() && st.stroke.is_none() {
             return;
         }
@@ -4994,6 +5029,9 @@ impl Shared {
     /// Where the input is predicted to go next, the canvas held (see
     /// [`CanvasSession::stroke_predict`]).
     fn predict_samples(&self, st: &mut State, samples: Vec<PenSample>) {
+        if st.wet_settings.is_some() {
+            return;
+        }
         if st.stroke_waits() {
             return;
         }
@@ -5042,6 +5080,12 @@ impl CanvasSession {
         self.shared.forget_painted_turn();
         self.shared.stroke_open.store(false, std::sync::atomic::Ordering::Release);
         self.shared.drop_queued_input();
+        if st.wet_settings.is_some() {
+            st.wet_cancel_pending();
+            st.pad_touching = false;
+            self.shared.frame(st);
+            return;
+        }
         if st.hold_cancel() {
             return;
         }
@@ -5894,7 +5938,9 @@ impl CanvasSession {
             tool: st.tool,
             size: sliders.size,
             opacity: sliders.opacity,
-            brush_diameter: if st.live_oil.is_some() {
+            brush_diameter: if st.wet_settings.is_some() {
+                live_oil::diameter(sliders.size, st.brush_scale()).min(48.)
+            } else if st.live_oil.is_some() {
                 live_oil::diameter(sliders.size, st.brush_scale())
             } else {
                 st.brush(st.tool).diameter(sliders.size) * st.brush_scale()

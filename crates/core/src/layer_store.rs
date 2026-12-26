@@ -10,11 +10,14 @@
 //! (a save cut short between the two) is no store, and the layer's paint has dried as it shows.
 
 use procraft_engine::document::LayerId;
+use sha2::{Digest,Sha256};
 
 use crate::MobileError;
 
 const MAGIC: &[u8; 8] = b"PCSTORE\0";
 pub(crate) const VERSION: u32 = 1;
+const MATERIAL_VERSION:u32=2;
+const MATERIAL_MAX_FILE:usize=64*1024*1024;
 
 /// A store read from its file: its kind, the hash of the layer's pixels it goes with, and its
 /// planes' pixels.
@@ -33,19 +36,27 @@ pub(crate) fn encode(
     layer_hash: u64,
     planes: &[Vec<u8>],
 ) -> Result<Vec<u8>, MobileError> {
+    let material=kind==procraft_gpu::STORE_OIL_MATERIAL;
+    if material && material_extent(width,height).is_none_or(|pixels|!procraft_gpu::valid_oil_material_planes(planes,pixels)){
+        return Err(crate::project::file_error(crate::message!("saving a layer's store"),"invalid material plane payload"));
+    }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    for v in [VERSION, kind, width, height] {
+    for v in [if material{MATERIAL_VERSION}else{VERSION}, kind, width, height] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&layer_hash.to_le_bytes());
     out.extend_from_slice(&u32::try_from(planes.len()).unwrap_or(u32::MAX).to_le_bytes());
     for plane in planes {
+        if material {out.extend_from_slice(&Sha256::digest(plane));}
         let png = crate::project::png_of(width, height, plane)?;
         let len = u32::try_from(png.len())
             .map_err(|e| crate::project::file_error(crate::message!("saving a layer's store"), e))?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&png);
+    }
+    if material && out.len()>MATERIAL_MAX_FILE {
+        return Err(crate::project::file_error(crate::message!("saving a layer's store"),"material store exceeds file bound"));
     }
     Ok(out)
 }
@@ -60,9 +71,11 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         Some(u32::from_le_bytes(*w))
     };
     let (version, kind, w, h) = (word()?, word()?, word()?, word()?);
-    if version != VERSION || (w, h) != (width, height) {
+    let material=kind==procraft_gpu::STORE_OIL_MATERIAL;
+    if version != (if material{MATERIAL_VERSION}else{VERSION}) || (w, h) != (width, height) {
         return None;
     }
+    if material && (material_extent(w,h).is_none()||bytes.len()>MATERIAL_MAX_FILE) {return None;}
     let count = procraft_gpu::LayerStore::planes_of(kind);
     let (hash, rest) = at.split_first_chunk::<8>()?;
     at = rest;
@@ -77,12 +90,23 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
     }
     let mut planes = Vec::with_capacity(count);
     for _ in 0..count {
+        let digest=if material {
+            let (digest,rest)=at.split_first_chunk::<32>()?;
+            at=rest;Some(digest)
+        }else{None};
         let (len, rest) = at.split_first_chunk::<4>()?;
         let len = u32::from_le_bytes(*len) as usize;
         let png = rest.get(..len)?;
         at = rest.get(len..)?;
-        planes.push(crate::project::png_pixels(png, width, height).ok()?);
+        let pixels=if let Some(digest)=digest {
+            let pixels=material_png(png,width,height)?;
+            let actual:[u8;32]=Sha256::digest(&pixels).into();
+            if &actual!=digest{return None;}
+            pixels
+        }else{crate::project::png_pixels(png, width, height).ok()?};
+        planes.push(pixels);
     }
+    if material && (!at.is_empty()||!procraft_gpu::valid_oil_material_planes(&planes,material_extent(w,h)?)) {return None;}
     if kind == procraft_gpu::STORE_OIL_RELIEF {
         if !at.is_empty() || u64::from(width)*u64::from(height)>2048*2048
             || planes.get(1).is_none_or(|p| p.chunks_exact(4).any(|q| {
@@ -93,13 +117,38 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
     Some(OpenedStore { kind, layer_hash, planes })
 }
 
+fn material_extent(w:u32,h:u32)->Option<usize>{
+    (w>0&&h>0&&w<=1024&&h<=1024).then(||w as usize*h as usize)
+}
+
+/// Fully decode exact opaque data. Unlike a damaged ordinary illustration,
+/// material cannot fill unknown rows with zero: that would discard pigment.
+fn material_png(bytes:&[u8],w:u32,h:u32)->Option<Vec<u8>> {
+    let size=material_extent(w,h)?.checked_mul(4)?;
+    if !bytes.ends_with(&[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82]){return None;}
+    let mut reader=png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?;
+    let info=reader.info();
+    if (info.width,info.height)!=(w,h)||info.interlaced||info.animation_control.is_some()
+        ||reader.output_color_type()!=(png::ColorType::Rgba,png::BitDepth::Eight)
+        ||reader.output_buffer_size()!=Some(size){return None;}
+    let mut pixels=vec![0;size];
+    let frame=reader.next_frame(&mut pixels).ok()?;
+    if frame.buffer_size()!=size{return None;}
+    reader.finish().ok()?;
+    Some(pixels)
+}
+
 pub(crate) fn oil_encoding(doc: &procraft_engine::document::Document) -> bool {
     doc.profile == procraft_engine::profile::Profile::Srgb && doc.icc.is_none()
+}
+pub(crate) fn is_material_header(bytes:&[u8])->bool{
+    bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
+        .and_then(|p|<[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes)==Some(procraft_gpu::STORE_OIL_MATERIAL)
 }
 /// Cheap conservative header check before a pending store is decoded.
 pub(crate) fn is_oil_header(bytes:&[u8])->bool {
     bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
-        .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes)==Some(procraft_gpu::STORE_OIL_RELIEF)
+        .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(procraft_gpu::is_oil_kind)
 }
 impl crate::State {
     /// Oil's encoding requirement belongs to every durable carrier, including material

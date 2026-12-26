@@ -708,8 +708,9 @@ impl CanvasSession {
         let (diameter, outline, fill, (shape_key, shape_own), (stamp_key, stamp_own)) = {
             let st = self.shared.try_lock()?;
             let zoom = st.view.map_or(1.0, |v| v.zoom());
-            if st.live_oil.is_some() {
-                let diameter=crate::live_oil::diameter(st.shown_sliders().size,st.brush_scale())*zoom;
+            if st.live_oil.is_some()||st.wet_settings.is_some() {
+                let nominal=crate::live_oil::diameter(st.shown_sliders().size,st.brush_scale());
+                let diameter=if st.wet_settings.is_some(){nominal.min(48.)*zoom}else{nominal*zoom};
                 let key=0x5043_4F49_4C4F_5554_u64;
                 let shape=(key!=have_shape).then(||vec![(0..=48).flat_map(|i|{
                     let a=i as f32*std::f32::consts::TAU/48.0; [0.5*a.cos(),0.449*a.sin()]

@@ -77,6 +77,7 @@ const STEPS_MOST: usize = 1024;
 
 /// An index some of whose steps give back what their documents and pixels leave out.
 const VERSION: u32 = 3;
+const MATERIAL_VERSION:u32=4;
 /// One with no such step, as every version since 0.0.9 opens it.
 const PLAIN_VERSION: u32 = 2;
 const OLD_VERSION: u32 = 1;
@@ -323,6 +324,13 @@ impl ProjectHistory {
     pub(crate) fn contains_oil(&self) -> bool {
         history_contains_oil(&self.canvas) || self.crop.as_ref().is_some_and(CropHistory::contains_oil)
     }
+    /// Only a document state actually coexisting with an oil store must
+    /// be built-in sRGB. An older ordinary P3 edit, or one reachable before
+    /// replaying the sRGB assignment, is not an incompatible material.
+    pub(crate) fn oil_profiles_valid(&self,doc:&Document)->bool {
+        history_oil_profiles_valid(&self.canvas,doc)
+            &&self.crop.as_ref().is_none_or(|c|history_oil_profiles_valid(&c.canvas,&c.document))
+    }
     pub(crate) fn steps_made(&self) -> u64 {
         self.canvas.steps_made
     }
@@ -393,11 +401,33 @@ pub(crate) struct RestoredSteps {
     redo: HashSet<u64>,
 }
 
+/// Independently walk both inverse stacks as the actual stores/document
+/// would be swapped on each step. An ordinary historical profile is valid
+/// when there is no oil owner in that historical document.
+fn history_oil_profiles_valid(history:&HistoryKept,doc:&Document)->bool {
+    let original:HashMap<LayerId,u32>=history.stores.iter().map(|(id,s)|(*id,s.kind)).collect();
+    let valid=|d:&Document,m:&HashMap<LayerId,u32>|
+        crate::layer_store::oil_encoding(d)||!m.iter().any(|(id,k)|procraft_gpu::is_oil_kind(*k)&&d.layer(*id).is_some());
+    if !valid(doc,&original){return false;}
+    for steps in [&history.undo,&history.redo] {
+        let mut state=original.clone();
+        let mut document=doc;
+        for (_,step) in steps.iter().rev() {
+            if let Some(d)=step.doc.as_deref(){document=d;}
+            for (id,store) in &step.stores{
+                match store{Some(store)=>{state.insert(*id,store.kind);},None=>{state.remove(id);}}
+            }
+            if !valid(document,&state){return false;}
+        }
+    }
+    true
+}
+
 /// Includes inactive stores held on either side of an undoable edit.
 fn history_contains_oil(h: &HistoryKept) -> bool {
-    h.stores.iter().any(|(_, s)| s.kind == procraft_gpu::STORE_OIL_RELIEF)
+    h.stores.iter().any(|(_, s)| procraft_gpu::is_oil_kind(s.kind))
         || h.undo.iter().chain(&h.redo).any(|(_, step)| {
-            step.stores.iter().any(|(_, s)| s.as_ref().is_some_and(|s| s.kind == procraft_gpu::STORE_OIL_RELIEF))
+            step.stores.iter().any(|(_, s)| s.as_ref().is_some_and(|s| procraft_gpu::is_oil_kind(s.kind)))
         })
 }
 
@@ -494,7 +524,7 @@ pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFil
     let index = fs::read(at.join(index_name(save)))
         .ok()
         .and_then(|bytes| decode::<Index>(INDEX, &bytes).map(|(index, _)| index))
-        .filter(|index| index.version == VERSION || index.version == PLAIN_VERSION);
+        .filter(|index| matches!(index.version,VERSION|PLAIN_VERSION|MATERIAL_VERSION));
     let Some(index) = index else {
         log::warn!("opening without undo history: its index is missing or damaged");
         return None;
@@ -1459,8 +1489,7 @@ impl State {
             None => self.opened_history.take(),
         };
         let Some(history) = opened else { return false };
-        if history.contains_oil() && (!crate::layer_store::oil_encoding(&self.doc)
-            || history.documents().any(|d|!crate::layer_store::oil_encoding(d))) {
+        if history.contains_oil() && !history.oil_profiles_valid(&self.doc) {
             log::warn!("oil history incompatible with document encoding; retain ordinary saved pixels");
             return false;
         }
@@ -1474,7 +1503,7 @@ impl State {
         let pictures: Vec<u64> = history.documents().flat_map(|d| d.board.iter().map(|p| p.file)).collect();
         let ProjectHistory { canvas: mut history, crop, waiting, unlisted, .. } = Arc::unwrap_or_clone(history);
         let (undo, redo) = (history.undo.len(), history.redo.len());
-        planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size);
+        if !planes_from_stores(&mut history, &self.doc, &self.pending_stores, hashes, size){return false;}
         let crop = crop.filter(|c| match c.redo_after {
             None => history.undo.len() == undo,
             Some(_) => history.redo.len() == redo,
@@ -1657,12 +1686,25 @@ fn planes_from_stores(
     files: &[(LayerId, Vec<u8>)],
     hashes: &HashMap<LayerId, u64>,
     size: (u32, u32),
-) {
+) -> bool {
+    // An independently valid current material owner cannot be discarded just
+    // because a history receipt is missing or corrupted.
+    for (id,bytes) in files {
+        if crate::layer_store::is_material_header(bytes) {
+            let valid=crate::layer_store::decode(bytes,size).is_some_and(|o|hashes.get(id)==Some(&o.layer_hash));
+            if valid&&!history.stores.iter().any(|(layer,s)|layer==id&&s.kind==procraft_gpu::STORE_OIL_MATERIAL){
+                log::warn!("Current material store has no matching history owner; preserve current material without history");
+                return false;
+            }
+        }
+    }
     let here: HashSet<LayerId> = history.layers.iter().map(|(id, ..)| *id).collect();
     let mut dried = Vec::new();
     let mut lost = Vec::new();
     for (id, store) in &history.stores {
-        if doc.layer(*id).is_none() || store.planes.iter().all(|plane| here.contains(plane)) {
+        let material=store.kind==procraft_gpu::STORE_OIL_MATERIAL;
+        let present=store.planes.iter().filter(|plane|here.contains(plane)).count();
+        if doc.layer(*id).is_none() || (!material&&present==store.planes.len()) {
             continue;
         }
         let file = files.iter().find(|(layer, _)| layer == id);
@@ -1670,6 +1712,22 @@ fn planes_from_stores(
             .and_then(|(_, bytes)| crate::layer_store::decode(bytes, size))
             .filter(|o| hashes.get(id) == Some(&o.layer_hash))
             .filter(|o| o.kind == store.kind && o.planes.len() == store.planes.len());
+        if material {
+            // Current raw state comes from the exact versioned .store file or
+            // from a complete history group that must agree with it. Never
+            // splice a partial group into a second copy of those IDs.
+            let exact=opened.as_ref().is_some_and(|o| {
+                present==0 || (present==store.planes.len() &&
+                    store.planes.iter().zip(&o.planes).all(|(id,want)|
+                        history.layers.iter().find(|(p,..)|p==id).is_some_and(|(_,_,packed)|
+                            packed.unpack(want.len()).as_deref()==Some(want.as_slice()))))
+            });
+            if !exact {
+                log::warn!("Material history does not agree with the complete current owner; preserve independent current store");
+                return false;
+            }
+            if present==store.planes.len(){continue;}
+        }
         match opened {
             Some(o) => {
                 let planes = store.planes.iter().zip(&o.planes);
@@ -1686,6 +1744,7 @@ fn planes_from_stores(
         log::warn!("{} layers' stores don't hold up: {gone} undo steps left out", dried.len());
         history.stores.retain(|(id, _)| !dried.contains(id));
     }
+    true
 }
 
 /// What a history's files are written from besides itself.
@@ -1885,7 +1944,8 @@ impl Written {
         };
         // (the versions before open an index of theirs: only where no step kept needs what they
         // don't read)
-        let version = if carries { VERSION } else { PLAIN_VERSION };
+        let material=!now.canvas.material_planes.is_empty()||now.crop.as_ref().is_some_and(|c|!c.canvas.material_planes.is_empty());
+        let version = if material {MATERIAL_VERSION} else if carries { VERSION } else { PLAIN_VERSION };
         let plugins = beside.doc.layers().iter().filter_map(|l| Some((l.id, l.plugin.as_ref()?)));
         let data = plugins
             .filter(|_| now.gives.listed)
@@ -2044,7 +2104,7 @@ impl Made {
         }
         let now_there = |id: LayerId| {
             let whole = || whole.get(&id).map(|p| Cow::Borrowed(p.as_slice()));
-            if drawn(id) { None } else { layer(id).or_else(whole) }
+            if drawn(id)||now.material_planes.contains(&id) { None } else { layer(id).or_else(whole) }
         };
         for stack in [&now.undo, &now.redo] {
             let mut there = Followed { layers: HashMap::new(), start: Some(&now_there), stride: size.0 as usize * 4 };
@@ -2345,7 +2405,7 @@ mod tests {
 
     fn history(undo: Vec<StepNow>, redo: Vec<StepNow>, layers: &[(u64, u64)]) -> HistoryNow {
         let layers = layers.iter().map(|&(id, key)| (LayerId(id), key)).collect();
-        HistoryNow { steps_made: 9, next_plane: 0, undo, redo, layers, stores: Vec::new() }
+        HistoryNow { material_planes:Vec::new(),steps_made: 9, next_plane: 0, undo, redo, layers, stores: Vec::new() }
     }
 
     /// The steps nearest to now win, whole ones with the layers they need, in both directions alike;

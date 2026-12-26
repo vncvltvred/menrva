@@ -758,6 +758,8 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     let Some(gpu)=gpu() else {eprintln!("SKIPPED OIL CARRIER");return};
     let dir=folder("oil-live-carrier");
     let s=new_canvas(&gpu,64,48);
+    assert!(s.set_new_profile("Display P3".into()));
+    assert!(s.change_profile("sRGB IEC61966-2.1".into()));
     let layer=LayerId(current(&s));
     let state=|session:&CanvasSession| {
         let mut guard=session.shared.lock();let st=&mut *guard;
@@ -831,6 +833,12 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     assert_eq!(state(&o),first);
     assert!(o.redo().is_some());
     assert_eq!(state(&o),last);
+    assert!(o.undo().is_some());assert!(o.undo().is_some());
+    assert_eq!(state(&o),blank);
+    assert!(o.undo().is_some(),"ordinary older profile must still be retained");
+    assert_eq!(o.profile(),"Display P3");
+    assert!(o.redo().is_some());assert_eq!(o.profile(),"sRGB IEC61966-2.1");
+    assert!(o.redo().is_some());assert!(o.redo().is_some());assert_eq!(state(&o),last);
     assert_eq!(gpu.errors(),0);
     eprintln!("LIVE OIL CARRIER EXECUTED: actual checkpoint, durable undo/redo and scalar/profile refusal");
     drop(o);
@@ -955,4 +963,97 @@ fn actual_live_bristle_pen_footprints_and_prediction() {
     assert_ne!(round,flat);assert_ne!(flat,fan);assert_ne!(round,fan);assert_ne!(flat,leaned);
     assert_eq!(gpu.errors(),0);
     eprintln!("LIVE BRISTLE NATIVE PEN EXECUTED: real material footprints for three layouts, pressure, lean, prediction and undo");
+}
+
+#[test]
+fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
+    use crate::{PenSample,PointerKind,wet_material::{WetSettings,WetPigment},oil_transport_planes as planes,oil_curing};
+    let Some(gpu)=gpu()else{eprintln!("SKIPPED WET MATERIAL NATIVE");return};
+    let dir=folder("wet-material-native");
+    let s=new_canvas(&gpu,96,96);
+    s.set_brush_size(0.19);s.set_brush_opacity(0.8);
+    let layer=procraft_engine::document::LayerId(current(&s));
+    let extent=planes::Extent::new(96,96).unwrap();
+    let actual=|s:&CanvasSession|{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,layer).unwrap();
+        let data=c.store(layer).map(|store|{
+            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
+        });
+        (visible,data)
+    };
+    let initial=actual(&s);let old_brush=s.current_brush();
+    let stroke=|session:&CanvasSession,from:(f32,f32),to:(f32,f32),time:f64|{
+        let sample=|f:f32,t:f64|PenSample{x:from.0+(to.0-from.0)*f,y:from.1+(to.1-from.1)*f,time_ms:t,
+            pressure:0.85,tilt:0.4,orientation:0.6,roll:0.0};
+        session.stroke_begin(PointerKind::Stylus,vec![sample(0.,time)]);
+        session.stroke_predict(vec![PenSample{x:90.,y:90.,..sample(0.5,time+10.)}]);
+        session.stroke_add((1..12).map(|i|sample(i as f32/12.,time+f64::from(i)*4.)).collect());
+        session.stroke_end(vec![sample(1.,time+48.)]);
+    };
+    assert!(s.set_wet_material_settings(Some(WetSettings::default())));
+    assert_eq!(s.current_brush(),old_brush);
+    let start=PenSample{x:25.,y:35.,pressure:0.9,tilt:0.,orientation:0.,roll:0.,time_ms:1.};
+    s.stroke_begin(PointerKind::Stylus,vec![start]);
+    assert!(!s.save_if_idle(text(&dir)).unwrap(),"pending actual wet pen is not idle");
+    s.stroke_cancel();
+    assert_eq!(actual(&s),initial,"cancelled touch is not a material operation");
+    s.stroke_begin(PointerKind::Stylus,vec![start]);
+    s.stroke_add(vec![PenSample{x:1.0e10,time_ms:2.,..start}]);
+    s.stroke_end(vec![PenSample{time_ms:3.,..start}]);
+    assert_eq!(actual(&s),initial,"unbounded finite input refuses the entire stroke");
+    stroke(&s,(25.,40.),(59.,40.),100.);
+    let a=actual(&s);assert_ne!(a.0,initial.0);
+    let raw_a=a.1.as_ref().expect("actual new material stroke");
+    let stock_a=planes::validate_full(extent,raw_a).unwrap();
+    let receipt=s.wet_material_receipt().unwrap();
+    assert!(receipt.deposited>0&&stock_a.mobile[0]>0);
+    for i in 0..5 { assert_eq!(stock_a.mobile[i]+stock_a.fixed[i]+u64::from(receipt.returned_stock[i]),u64::from(receipt.source[i]));}
+    assert!((82..96).all(|y|(82..96).all(|x|a.0[(y*96+x)*4+3]==0)),"prediction deposited nothing");
+    assert!(s.set_wet_material_settings(Some(WetSettings{material:WetPigment::DeepBlue,..WetSettings::default()})));
+    stroke(&s,(40.,24.),(40.,60.),200.);
+    let b=actual(&s);assert_ne!(b,a);
+    let stock_b=planes::validate_full(extent,b.1.as_ref().unwrap()).unwrap();
+    let r=s.wet_material_receipt().unwrap();assert!(r.deposited>0&&r.picked>0&&stock_b.mobile[1]>0);
+    for i in 0..5{assert_eq!(stock_b.mobile[i]+stock_b.fixed[i]+u64::from(r.returned_stock[i]),
+        stock_a.mobile[i]+stock_a.fixed[i]+u64::from(r.source[i]));}
+    assert!(s.undo().is_some());assert_eq!(actual(&s),a);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),b);
+    let mut sample=oil_curing::Film::new(oil_curing::Formulation::default(),1.0,0.8,0.5).unwrap();
+    sample.advance(oil_curing::Environment::default(),576).unwrap();
+    let target=(sample.summary().average_network*65535.).floor()as u16;assert!(target>0);
+    assert!(s.apply_wet_setting_target(target));
+    let set=actual(&s);let stock_set=planes::validate_full(extent,set.1.as_ref().unwrap()).unwrap();
+    for i in 0..5{assert_eq!(stock_set.mobile[i]+stock_set.fixed[i],stock_b.mobile[i]+stock_b.fixed[i]);}
+    assert!(stock_set.fixed.iter().sum::<u64>()>0);
+    assert!(s.apply_wet_setting_target(target));assert_eq!(actual(&s),set);
+    // Repeat is idempotent: exactly one undo returns to the un-set state.
+    assert!(s.undo().is_some());assert_eq!(actual(&s),b);
+    assert!(s.redo().is_some());assert_eq!(actual(&s),set);
+    assert!(!s.change_profile("Display P3".into()));
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let bytes=std::fs::read(crate::layer_store::store_path(&dir,layer)).unwrap();
+    let decoded=crate::layer_store::decode(&bytes,(96,96)).expect("strict v2 material PNG");
+    assert_eq!(Some(decoded.planes),set.1);
+    let mut corrupted=bytes.clone();corrupted[36]^=1;
+    assert!(crate::layer_store::decode(&corrupted,(96,96)).is_none());
+    let mut trailing=bytes.clone();trailing.push(0);
+    assert!(crate::layer_store::decode(&trailing,(96,96)).is_none());
+    drop(s);
+    let o=opened(&dir,&gpu);
+    assert_eq!(actual(&o),set);assert!(o.wet_material_settings().is_none());
+    assert!(o.undo().is_some());assert_eq!(actual(&o),b);
+    assert!(o.redo().is_some());assert_eq!(actual(&o),set);
+    assert!(o.apply_wet_setting_target(u16::MAX));
+    let fully=actual(&o);
+    assert!(planes::validate_full(extent,fully.1.as_ref().unwrap()).unwrap().mobile.iter().all(|&n|n==0));
+    assert!(o.set_wet_material_settings(Some(WetSettings{stroke_load:0,..WetSettings::default()})));
+    stroke(&o,(25.,40.),(59.,40.),300.);
+    assert_eq!(actual(&o),fully,"fixed film cannot be lifted by an empty brush");
+    assert_eq!(gpu.errors(),0);
+    eprintln!("WET MATERIAL NATIVE EXECUTED: actual pen, five-channel stock custody, model-derived setting, exact undo/redo and reopened v2 field");
+    drop(o);std::fs::remove_dir_all(&dir).unwrap();
 }

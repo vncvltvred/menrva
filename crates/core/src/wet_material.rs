@@ -1,0 +1,281 @@
+//! Native, bounded Wet Material paint owner. Uses exact virtual pigment slots,
+//! never derives an identity from the selected RGB brush. The whole stroke is
+//! staged against the actual GPU owner and becomes one undoable edit at lift.
+use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, live_oil::{self,OilReliefPreset},
+    oil_transport::{self as t,BrushLoad,Film,Rates,Stock},oil_transport_planes as planes,
+    oil_native_path as path,oil_render::Renderer};
+use procraft_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
+use procraft_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WetPigment { WarmEarth, DeepBlue, LakeRed, PaleLight }
+impl WetPigment {
+    pub const ALL:[Self;4]=[Self::WarmEarth,Self::DeepBlue,Self::LakeRed,Self::PaleLight];
+    pub fn label(self)->&'static str{match self{
+        Self::WarmEarth=>"Virtual warm earth",Self::DeepBlue=>"Virtual deep blue",
+        Self::LakeRed=>"Virtual lake red",Self::PaleLight=>"Virtual pale light",
+    }}
+    fn slot(self)->usize{match self{Self::WarmEarth=>0,Self::DeepBlue=>1,Self::LakeRed=>2,Self::PaleLight=>3}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum WetBristle { Round,Flat,Fan }
+impl WetBristle {
+    pub const ALL:[Self;3]=[Self::Round,Self::Flat,Self::Fan];
+    pub fn label(self)->&'static str{match self{Self::Round=>"Round",Self::Flat=>"Flat",Self::Fan=>"Fan"}}
+    fn preset(self)->OilReliefPreset{match self{Self::Round=>OilReliefPreset::BristleRound,Self::Flat=>OilReliefPreset::BristleFlat,Self::Fan=>OilReliefPreset::BristleFan}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct WetSettings {
+    pub material:WetPigment,
+    pub bristle:WetBristle,
+    /// Finite amount introduced when one stroke begins; zero picks/smears only.
+    /// Returned paint leaves the brush on lift, not a persistent hidden supply.
+    pub stroke_load:u32,
+    pub binder_share:u16,
+    pub mobility:u16,
+    pub viscosity:u16,
+    pub drag:u16,
+    pub leveling:u16,
+    pub pickup:u16,
+    pub deposit:u16,
+}
+impl Default for WetSettings {
+    fn default()->Self{Self{material:WetPigment::WarmEarth,bristle:WetBristle::Flat,
+        stroke_load:350_000,binder_share:360,mobility:t::ONE,viscosity:150,
+        drag:350,leveling:120,pickup:200,deposit:300}}
+}
+impl WetSettings {
+    fn valid(self)->bool {
+        self.stroke_load<=t::BRUSH_CAP/2&&
+        [self.binder_share,self.mobility,self.viscosity,self.drag,self.leveling,self.pickup,self.deposit].iter().all(|&n|n<=t::ONE)
+    }
+    fn rates(self)->Rates {
+        Rates{mobility:self.mobility,viscosity:self.viscosity,drag:self.drag,
+            leveling:self.leveling,pickup:self.pickup,deposit:self.deposit,setting:0}
+    }
+    fn brush(self)->Result<BrushLoad,t::Error>{
+        let binder=(u64::from(self.stroke_load)*u64::from(self.binder_share)/u64::from(t::ONE))as u32;
+        let mut stock=[0;t::CHANNELS];
+        stock[self.material.slot()]=self.stroke_load-binder;stock[t::BINDER]=binder;
+        BrushLoad::new((self.stroke_load*2).max(t::CELL_CAP),Stock::new(stock)?)
+    }
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct WetReceipt {
+    pub introduced:u32,pub returned:u32,pub moved:u64,pub picked:u64,pub deposited:u64,
+    pub fixed:u64,pub pixels:u32,pub source:[u32;t::CHANNELS],pub returned_stock:[u32;t::CHANNELS],
+}
+pub(crate) struct Pending {
+    settings:WetSettings,layer:LayerId,canvas:u64,version:u64,
+    pointer:Pointer,diameter:f32,opacity:f32,scale:f32,rotation:f32,turns:u8,input:InputSettings,
+    samples:Vec<Sample>,refused:bool,view:Option<procraft_engine::view::View>,travel:f32,
+}
+fn native_rect(r:planes::Rect)->IRect{
+    let (x,y,w,h)=r.xywh();IRect::new(x as i32,y as i32,(x+w) as i32,(y+h) as i32)
+}
+fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:planes::Rect)->Result<planes::Region,String>{
+    let raw=if let Some(s)=canvas.store(layer){
+        if s.kind!=STORE_OIL_MATERIAL||s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
+        // Queue all compact ROI readbacks before waiting for their bytes.
+        let reads=s.planes.iter().map(|id|canvas.start_reading_layer_part(gpu,*id,native_rect(r)))
+            .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let data=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let data:planes::RawPlanes=data.try_into().map_err(|_|"Incomplete material capture.".to_owned())?;
+        planes::Region::new(r,data).map_err(|e|format!("Material source refused: {e:?}"))?
+    }else{
+        let (_,_,w,h)=r.xywh();
+        let blank=Film::empty(w as usize,h as usize).map_err(|e|format!("Blank field: {e:?}"))?;
+        planes::Region::of_film(r,&blank).map_err(|e|format!("Blank region: {e:?}"))?
+    };
+    Ok(raw)
+}
+
+impl State {
+    pub(crate) fn wet_reason(&self)->Option<&'static str>{
+        if self.tool!=ToolKind::Paint{return Some("Choose Paint for Wet Material.")}
+        if !crate::layer_store::oil_encoding(&self.doc){return Some("Wet Material requires built-in sRGB.")}
+        if self.doc.width()>1024||self.doc.height()>1024{return Some("Wet Material is currently bounded to 1024 pixels on either axis.")}
+        if self.pad_strokes.is_some()||self.scene_shown()||self.plugin_artwork.is_some()
+            ||self.adjusting||self.pencil||self.transform.is_some()||self.shape.is_some()||self.filling.is_some(){
+            return Some("Close the editor, transform, selection or adjustment.")
+        }
+        if !self.doc.stroke_guide().copies(Vec2::ZERO).is_empty(){return Some("Wet Material does not yet admit symmetry.")}
+        let layer=self.doc.current();
+        if self.doc.is_assisted(layer)||self.force_assist{return Some("Wet Material does not yet admit drawing assist.")}
+        if self.doc.is_locked(layer)||self.doc.unseen(layer).is_some()
+            ||self.doc.layer(layer).is_none_or(|l|l.kind!=procraft_engine::document::LayerKind::Paint||l.drawn_from_data()||l.alpha_lock)
+        {return Some("Choose an unlocked visible ordinary paint layer without alpha lock.")}
+        let Some(canvas)=self.canvas.as_ref().filter(|_|self.gpu.is_some())else{return Some("Wait until your canvas is ready.")};
+        if canvas.has_selection(){return Some("Clear the selection; partial material authority is not yet admitted.")}
+        if canvas.store(layer).is_some_and(|s|s.kind!=STORE_OIL_MATERIAL)
+            ||canvas.stores().iter().any(|(id,s)|*id!=layer&&is_oil_kind(s.kind)){
+            return Some("Another oil store is present. Continue its material layer or explicitly flatten before choosing Wet Material.")
+        }
+        None
+    }
+    fn wet_error(&mut self,s:impl Into<String>){self.wet_notice=Some((s.into(),true));}
+    pub(crate) fn wet_cancel_pending(&mut self){
+        if self.wet_pending.take().is_some(){ self.wet_error("Uncommitted Wet Material stroke cancelled; no material was changed."); }
+    }
+    pub(crate) fn wet_begin(&mut self,pointer:PointerKind,samples:&[PenSample]){
+        self.wet_cancel_pending();
+        let Some(settings)=self.wet_settings else{return};
+        if pointer==PointerKind::StylusEraser{self.wet_error("Exit Wet Material before erasing or flattening.");return}
+        if let Some(why)=self.wet_reason(){self.wet_error(why);return}
+        self.flush();
+        let Some(canvas)=self.canvas.as_ref()else{return};
+        let layer=self.doc.current();
+        if canvas.store(layer).is_none(){
+            let blank=self.gpu.as_ref().and_then(|g|canvas.read_layer(g,layer).ok()).is_some_and(|p|p.iter().all(|&v|v==0));
+            if !blank{self.wet_error("Choose a genuinely blank ordinary layer for new Wet Material.");return;}
+        }
+        let sliders=self.sliders(ToolKind::Paint);
+        let scale=self.brush_scale();
+        // The projected bristle bank expands nominal radius 2.5x. A 48 px
+        // nominal tip is therefore the largest admitted 120 px ROI footprint.
+        let diameter=live_oil::diameter(sliders.size,scale).clamp(2.,48.);
+        self.wet_pending=Some(Pending{settings,layer,canvas:canvas.id(),version:canvas.layer_version(layer),
+            pointer:pointer.into(),diameter,opacity:sliders.opacity.clamp(0.,1.),scale,
+            rotation:self.view.map_or(0.,|v|v.rotation()),turns:self.doc.made_turns,
+            input:self.input.clone(),samples:Vec::new(),refused:false,view:self.view,travel:0.});
+        self.wet_add(samples);
+    }
+    pub(crate) fn wet_add(&mut self,samples:&[PenSample]){
+        let Some(pending)=&mut self.wet_pending else{return};
+        if pending.refused{return;}
+        if pending.view!=self.view||pending.samples.len().saturating_add(samples.len())>2048{
+            pending.refused=true;return;
+        }
+        let clean:Vec<_>=samples.iter().copied().map(PenSample::sane).collect();
+        let points=self.to_canvas(&clean);
+        let Some(pending)=&mut self.wet_pending else{return};
+        if points.len()!=samples.len()||points.iter().any(|p|!p.is_finite()){
+            pending.refused=true;return;
+        }
+        let (w,h)=(self.doc.width() as f32,self.doc.height() as f32);
+        let mut last=pending.samples.last().map(|p|p.pos);
+        for point in &points{
+            let pos=point.pos;
+            if pos.x< -256.||pos.y< -256.||pos.x>w+256.||pos.y>h+256.{
+                pending.refused=true;return;
+            }
+            if let Some(old)=last{pending.travel+=old.distance(pos);}
+            if !pending.travel.is_finite()||pending.travel>4096.{pending.refused=true;return;}
+            last=Some(pos);
+        }
+        pending.samples.extend(points);
+    }
+    pub(crate) fn wet_end(&mut self,samples:&[PenSample]){
+        self.wet_add(samples);
+        let Some(pending)=self.wet_pending.take()else{return};
+        match self.wet_commit(pending){
+            Ok(Some(receipt))=>{
+                self.wet_receipt=Some(receipt);
+                self.wet_notice=Some((format!("Wet Material: {} deposited, {} moved, {} picked up; {} brush units returned.",receipt.deposited,receipt.moved,receipt.picked,receipt.returned),false));
+            }
+            Ok(None)=>{},
+            Err(why)=>self.wet_error(why),
+        }
+    }
+    fn wet_commit(&mut self,p:Pending)->Result<Option<WetReceipt>,String>{
+        if p.refused{return Err("The bounded Wet Material stroke was refused; no partial material was committed.".into())}
+        if p.samples.is_empty(){return Ok(None)}
+        if self.wet_settings!=Some(p.settings)||self.doc.current()!=p.layer{return Err("Wet Material stroke target changed.".into())}
+        if let Some(why)=self.wet_reason(){return Err(why.into())}
+        self.flush();
+        let extent=planes::Extent::new(self.doc.width(),self.doc.height()).map_err(|e|format!("{e:?}"))?;
+        let preset=p.settings.bristle.preset();
+        let (_,bank)=preset.contact_bank().ok_or_else(||"No admitted bristle bank.".to_owned())?;
+        let parameters=preset.bristle_parameters().ok_or_else(||"No admitted bristle parameters.".to_owned())?;
+        let model=procraft_engine::oil_bristle::BrushContact::new(parameters).map_err(|e|format!("{e:?}"))?;
+        let mut builder=StrokeBuilder::with_seed(live_oil::brush(preset),p.diameter,p.pointer,17)
+            .scaled(p.scale).with_input(p.input).on_view_turned(p.rotation).on_canvas_made_turned(p.turns).with_oil_bristle(model);
+        for sample in &p.samples{
+            builder.add(std::slice::from_ref(sample));
+            if builder.stamp_count()>512{return Err("Material stroke exceeds settled dab budget.".into());}
+        }
+        let stamps=builder.finish();
+        if stamps.len()>512{return Err("Material stroke exceeds settled dab budget.".into());}
+        let mut dabs=Vec::with_capacity(stamps.len());
+        for s in &stamps{
+            if s.alpha<=0.0{continue}
+            let tip=bank.images.get(s.tip as usize).ok_or_else(||"Invalid admitted bristle mask index.".to_owned())?;
+            dabs.push(path::ContactDab{dab:planes::Dab{center:[s.center.x,s.center.y],radius:s.radius,
+                roundness:s.roundness,angle:s.angle,alpha:s.alpha,opacity:p.opacity,flip:s.flip},
+                tip:planes::Tip::new(64,tip).map_err(|e|format!("{e:?}"))?});
+        }
+        let Some(bounds)=path::bounds(extent,&dabs).map_err(|_|"Stroke exceeds the bounded material footprint or work budget; shorten the stroke or reduce the brush size.".to_owned())?else{return Ok(None)};
+        let canvas=self.canvas.as_mut().ok_or_else(||"Canvas no longer exists.".to_owned())?;
+        let gpu=self.gpu.as_ref().ok_or_else(||"GPU no longer exists.".to_owned())?;
+        if canvas.id()!=p.canvas||canvas.layer_version(p.layer)!=p.version{return Err("Material owner changed since pen down; nothing committed.".into())}
+        let captured=capture(canvas,gpu,p.layer,bounds.captured)?;
+        let brush=p.settings.brush().map_err(|e|format!("{e:?}"))?;
+        let renderer=self.wet_renderer.get_or_insert_with(Renderer::default);
+        let Some(edit)=path::stroke(extent,bounds,captured,&dabs,brush,p.settings.rates(),renderer)
+            .map_err(|e|format!("Wet Material transaction refused: {e:?}"))?else{return Ok(None)};
+        let changed=canvas.commit_oil_material_region(gpu,&self.doc,p.layer,p.canvas,p.version,native_rect(edit.raw.rect()),&edit.visible,edit.raw.planes())
+            .map_err(|e|e.to_string())?;
+        if !changed{return Ok(None)}
+        self.revision+=1;self.info.strokes=self.info.strokes.saturating_add(1);
+        Ok(Some(WetReceipt{introduced:brush.stock().volume(),returned:edit.load_after.stock().volume(),
+            moved:edit.report.moved,picked:edit.report.picked,deposited:edit.report.deposited,fixed:edit.report.fixed,
+            pixels:edit.work.output_pixels,source:brush.stock().units(),returned_stock:edit.load_after.stock().units()}))
+    }
+}
+
+impl CanvasSession {
+    pub fn wet_material_settings(&self)->Option<WetSettings>{self.shared.lock().wet_settings}
+    pub fn wet_material_receipt(&self)->Option<WetReceipt>{self.shared.lock().wet_receipt}
+    pub fn take_wet_material_notice(&self)->Option<(String,bool)>{self.shared.lock().wet_notice.take()}
+    pub fn set_wet_material_settings(&self,settings:Option<WetSettings>)->bool {
+        let mut guard=self.shared.lock();let st=&mut *guard;
+        if let Some(s)=settings{
+            if !s.valid(){st.wet_error("Invalid wet material settings.");self.shared.frame(st);return false}
+            if let Some(why)=st.wet_reason(){st.wet_error(why);self.shared.frame(st);return false}
+            st.finish_stroke();st.settle_but_beside();st.flush();
+            // Only explicit activation switches mode. Material on a document
+            // remains even after the session mode exits.
+            st.live_oil=None;st.wet_settings=Some(s);
+            st.wet_notice=Some(("Wet Material enabled: actual finite virtual stock and deformable tip. Bounded strokes commit on pen lift.".into(),false));
+        }else{
+            st.wet_cancel_pending();st.wet_settings=None;
+            st.wet_notice=Some(("Wet Material disabled. Existing material stays until an ordinary edit flattens it.".into(),false));
+        }
+        self.shared.frame(st);true
+    }
+}
+
+impl CanvasSession {
+    /// Apply a separately selected model-sample absolute fixed fraction to the
+    /// actual material layer. No clock, previous curing history or physical
+    /// conversion is implied. One committed history step; no paint is minted.
+    pub fn apply_wet_setting_target(&self,target:u16)->bool {
+        let mut guard=self.shared.lock();let st=&mut *guard;
+        if st.wet_pending.is_some(){st.wet_error("Lift the pen before applying a material setting target.");self.shared.frame(st);return false}
+        if let Some(why)=st.wet_reason(){st.wet_error(why);self.shared.frame(st);return false}
+        st.finish_stroke();st.settle_but_beside();st.flush();
+        let result=(||->Result<Option<WetReceipt>,String>{
+            let extent=planes::Extent::new(st.doc.width(),st.doc.height()).map_err(|e|format!("{e:?}"))?;
+            let layer=st.doc.current();
+            let canvas=st.canvas.as_mut().ok_or_else(||"No canvas.".to_owned())?;
+            let gpu=st.gpu.as_ref().ok_or_else(||"No GPU.".to_owned())?;
+            let ids=canvas.store(layer).filter(|s|s.kind==STORE_OIL_MATERIAL).map(|s|s.planes.clone())
+                .ok_or_else(||"Select an actual Wet Material layer first.".to_owned())?;
+            let owner=canvas.id();let version=canvas.layer_version(layer);
+            let reads=ids.iter().map(|id|canvas.start_reading_layer(gpu,*id)).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            let raw=reads.into_iter().map(|read|read.pixels()).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            let renderer=st.wet_renderer.get_or_insert_with(Renderer::default);
+            let Some(edit)=path::setting(extent,&raw,target,renderer).map_err(|e|format!("Material setting: {e:?}"))?else{return Ok(None)};
+            let (w,h)=extent.size();
+            if !canvas.commit_oil_material_region(gpu,&st.doc,layer,owner,version,IRect::from_size(w,h),&edit.visible,&edit.planes).map_err(|e|e.to_string())?{return Ok(None)}
+            st.revision+=1;
+            Ok(Some(WetReceipt{fixed:edit.fixed,pixels:w*h,..WetReceipt::default()}))
+        })();
+        let changed=match result{
+            Ok(Some(receipt))=>{st.wet_notice=Some((format!("Set {} existing mobile material units to fixed. Exact stock conserved.",receipt.fixed),false));st.wet_receipt=Some(receipt);true}
+            Ok(None)=>{st.wet_notice=Some(("Material already meets this absolute setting target; no new undo step.".into(),false));true}
+            Err(why)=>{st.wet_error(why);false}
+        };
+        self.shared.frame(st);changed
+    }
+}
