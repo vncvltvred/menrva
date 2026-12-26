@@ -6,6 +6,8 @@ use std::fmt;
 
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
+/// Independent reversible structure/viscosity history study.
+pub mod thixotropy;
 /// Detached finite-source capillary uptake comparison.
 pub mod uptake;
 

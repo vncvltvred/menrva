@@ -9,6 +9,8 @@ mod sag;
 use sag::SagPanel;
 mod uptake;
 use uptake::UptakePanel;
+mod thixotropy;
+use thixotropy::RheologyPanel;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 enum Page {
@@ -19,9 +21,11 @@ enum Page {
     Rewet,
     Sag,
     Uptake,
+    Thixotropy,
 }
 impl Page {
-    const ALL: [Self; 6] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag, Self::Uptake];
+    const ALL: [Self; 7] =
+        [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag, Self::Uptake, Self::Thixotropy];
     fn name(self) -> &'static str {
         match self {
             Self::Hiding => tr("Hiding & coverage"),
@@ -30,6 +34,7 @@ impl Page {
             Self::Rewet => tr("Rewet & lock"),
             Self::Sag => tr("Oil sag · incline"),
             Self::Uptake => tr("Ground uptake"),
+            Self::Thixotropy => tr("Thixotropy"),
         }
     }
 }
@@ -47,6 +52,7 @@ pub(crate) struct FilmPanel {
     lift: f64,
     sag: SagPanel,
     uptake: UptakePanel,
+    thixotropy: RheologyPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -66,6 +72,7 @@ impl Default for FilmPanel {
             lift: 0.55,
             sag: SagPanel::default(),
             uptake: UptakePanel::default(),
+            thixotropy: RheologyPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
@@ -100,6 +107,7 @@ impl FilmPanel {
             Page::Rewet => self.rewet(ui),
             Page::Sag => self.sag.show(ui),
             Page::Uptake => self.uptake.show(ui),
+            Page::Thixotropy => self.thixotropy.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -343,12 +351,15 @@ mod tests {
         };
         let before = panel.film;
         let uptake_before = panel.uptake.evidence();
+        let rheology_before = panel.thixotropy.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
         let hiding = lab::hiding_study(panel.film).unwrap();
         assert_ne!(hiding.dark_full, hiding.dark_covered);
-        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Uptake, Page::Hiding] {
+        for target in
+            [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Uptake, Page::Thixotropy, Page::Hiding]
+        {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: p,
@@ -366,6 +377,11 @@ mod tests {
                 panel.uptake.evidence(),
                 uptake_before,
                 "navigation does not advance or reset the virtual uptake trials"
+            );
+            assert_eq!(
+                panel.thixotropy.evidence(),
+                rheology_before,
+                "navigation does not shear or age the virtual rheology sample"
             );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();

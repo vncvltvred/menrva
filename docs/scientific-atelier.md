@@ -105,6 +105,10 @@ porous-ground trials using constant-coefficient capillary transport and
 explicit retained liquid versus original fixed surface stock. It is a
 virtual prepared-ground thought experiment, not a physical calibration,
 real pigment migration or a live paint setting.
+The [Thixotropy study](thixotropy-study.md) isolates reversible shear-driven
+structure breakdown and rest recovery from irreversible curing. An explicit
+manual hold or separate matched up/down staircase produces bounded virtual
+viscosity and stress-history receipts. No brush or chemical state changes.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual
