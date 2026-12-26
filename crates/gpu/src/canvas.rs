@@ -3689,6 +3689,70 @@ fn deposit_runs(boxes: &[(usize, IRect)]) -> Vec<(usize, usize, IRect)> {
     runs
 }
 
+/// Conservative square held by the original wet stamp; same arithmetic for dry
+/// deposit, wet group windows, and individual pass entries.
+fn wet_stamp_box(s:&StampInstance,full:IRect)->IRect {
+    let center=procraft_engine::geom::Vec2::new(s.center[0],s.center[1]);
+    let bbox=IRect::around(center,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);
+    if s.radius<=0.0{IRect::EMPTY}else{bbox}
+}
+
+struct WetGroupPlan {
+    count:usize,
+    reach:IRect,
+    boxes:[IRect;WET_PASS_MOST],
+    #[cfg(test)]
+    evaluated:usize,
+}
+
+/// The identical binary-search window cutoff as smudge::longest(0, min(64,n)),
+/// but each candidate stamp's geometry is built once, in original stamp order.
+/// An oversized first stamp still forms a one-stamp group for the existing
+/// tiled fallback. No pass width, plot resolution, arithmetic or shader changes.
+fn wet_group_plan(stamps:&[PacedStamp],full:IRect,mut fits:impl FnMut(IRect)->bool)->WetGroupPlan{
+    debug_assert!(!stamps.is_empty());
+    let limit=stamps.len().min(WET_PASS_MOST).max(1);
+    let mut prefix=[IRect::EMPTY;WET_PASS_MOST+1];
+    let mut boxes=[IRect::EMPTY;WET_PASS_MOST];
+    let mut evaluated=0;
+    let mut reach=|n:usize|{
+        while evaluated<n{
+            let s=&stamps[evaluated].0;
+            boxes[evaluated]=wet_stamp_box(s,full);
+            prefix[evaluated+1]=prefix[evaluated].union(smudge::plot_reach(s,1,None,full)).union(boxes[evaluated]);
+            evaluated+=1;
+        }
+        prefix[n]
+    };
+    let(mut good,mut bad)=(1,limit+1);
+    while good+1<bad{
+        let mid=good+(bad-good)/2;
+        if fits(reach(mid)){good=mid;}else{bad=mid;}
+    }
+    let selected=reach(good);
+    WetGroupPlan{count:good,reach:selected,boxes,#[cfg(test)] evaluated}
+}
+
+/// The usual native stroke has only one symmetry copy. Borrow that input
+/// directly rather than allocating/sorting a second list and copying each stamp.
+/// Multi-copy rendering retains the exact old stable ascending-copy ordering.
+fn wet_copy_groups(frame:&[PacedStamp])->Vec<(usize,std::borrow::Cow<'_,[PacedStamp]>)>{
+    use std::borrow::Cow;
+    let Some(first)=frame.first() else{return Vec::new()};
+    let copy=first.2.copy;
+    if frame.iter().all(|s|s.2.copy==copy){return vec![(copy,Cow::Borrowed(frame))];}
+    let paced:Vec<Paced>=frame.iter().map(|s|s.2).collect();
+    let mut copies:Vec<(usize,Cow<'_,[PacedStamp]>)>=Vec::new();
+    for k in by_copy(&paced){
+        let Some(stamp)=frame.get(k) else{continue};
+        match copies.last_mut(){
+            Some((copy,list)) if *copy==stamp.2.copy=>list.to_mut().push(*stamp),
+            _=>copies.push((stamp.2.copy,Cow::Owned(vec![*stamp]))),
+        }
+    }
+    copies
+}
+
 /// A wet deposit can only write inside its rotated stamp quad. Keep the original
 /// window and pass boundaries, and use this smaller rectangle for the dispatch.
 fn wet_deposit_bounds(stamp: &SmudgeUniform, bounds: IRect) -> IRect {
@@ -5322,7 +5386,7 @@ pub struct Canvas {
     paced_longest: std::time::Duration,
     /// A paced canvas's piece sent and not yet waited for, and when it was sent; and whether each
     /// is waited for at once instead (as before: for tests comparing the two).
-    paced_in_flight: Option<(wgpu::SubmissionIndex, std::time::Instant)>,
+    paced_in_flight: Option<(crate::PacedSubmission, std::time::Instant)>,
     /// A paced piece is waited for holding the GPU even on OpenGL, as it was (see
     /// [`Canvas::pace_holding_the_gpu`]).
     paced_holding: bool,
@@ -9196,25 +9260,28 @@ impl Canvas {
         std::mem::take(&mut self.paced_longest)
     }
 
-    /// A paced canvas's piece of work sent as `index` at `sent` (see [`Canvas::pace`]): the piece
-    /// before it is waited for, this one left to the GPU while the next is made ready (`last`: the
-    /// render's last, waited for at once, and so all before it). On OpenGL it is waited for by looks
-    /// [`PACED_LOOK`] apart, the context free between them (see [`crate::poll_by_looks`]): a wait
-    /// there holds the context, 50 ms at a time, and the window's frame drawn beside it, which takes
-    /// the context a dozen times, stood behind a wet dual brush's pieces for over half a second, the
-    /// canvas it drew held as long.
-    fn wait_if_paced(&mut self, gpu: &Gpu, index: wgpu::SubmissionIndex, sent: std::time::Instant, last: bool) {
-        if !self.paced {
-            return;
-        }
-        let before = self.paced_in_flight.replace((index, sent));
+    /// Waits for the previous piece (or the final piece immediately) using actual
+    /// completion callbacks, with the context free between looks. The OpenGL
+    /// held-GPU comparison remains available for its explicit test control.
+    fn wait_if_paced(
+        &mut self,
+        gpu: &Gpu,
+        piece: Option<crate::PacedSubmission>,
+        sent: std::time::Instant,
+        last: bool,
+    ) {
+        let Some(piece) = piece else { return };
+        let before = self.paced_in_flight.replace((piece, sent));
         let waited = if last || self.paced_each { self.paced_in_flight.take() } else { before };
-        let Some((index, sent)) = waited else { return };
-        let polled = if gpu.is_gl() && !self.paced_holding {
-            crate::poll_by_looks(&gpu.device, index, PACED_WAIT_MOST, PACED_LOOK)
+        let Some((piece, sent)) = waited else { return };
+        let polled = if gpu.is_gl() && self.paced_holding {
+            let wait = wgpu::PollType::Wait {
+                submission_index: Some(piece.index.clone()),
+                timeout: Some(PACED_WAIT_MOST),
+            };
+            crate::poll(&gpu.device, wait).map(|_| ())
         } else {
-            let wait = wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(PACED_WAIT_MOST) };
-            crate::poll(&gpu.device, wait)
+            gpu.wait_paced_submission(&piece, PACED_WAIT_MOST, PACED_LOOK)
         };
         if let Err(e) = polled {
             log::warn!("waiting for a paced piece of work: {e}");
@@ -13314,6 +13381,7 @@ impl Canvas {
         self.passes_sent(gpu, &mut encoder, None);
         let sending = std::time::Instant::now();
         let sent = gpu.queue.submit([encoder.finish()]);
+        let paced = self.paced.then(|| gpu.paced_submission(sent));
         let passes = crate::work_said::passes_begun().wrapping_sub(passes_before);
         self.counting.render_sent(started, sending, passes);
         self.sent_whole();
@@ -13377,7 +13445,7 @@ impl Canvas {
         {
             self.relay_sent = Some((tracked, std::time::Instant::now(), relay_laid));
         }
-        self.wait_if_paced(gpu, sent, at, true);
+        self.wait_if_paced(gpu, paced, at, true);
         self.renders = self.renders.wrapping_add(1);
         self.park_extra(gpu, doc);
         self.pack_history(gpu);
@@ -14008,12 +14076,7 @@ impl Canvas {
         // what its stamps change: the layer, unless laid apart (put together after), and what the
         // stroke keeps when it keeps any
         let changes = (laid_apart == 0, modulated == 1 || laid_apart == 1);
-        let bbox_of = |s: &StampInstance| {
-            let center = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
-            let bbox = IRect::around(center, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
-                .intersect(full);
-            if s.radius <= 0.0 { IRect::EMPTY } else { bbox }
-        };
+        let bbox_of=|s:&StampInstance|wet_stamp_box(s,full);
         let mut changed = IRect::EMPTY;
         // Wet paint laid apart reads the saved layer and the stroke's own coverage and mixed
         // colour. During a redraw, several batches can share the synthesis of the displayed layer.
@@ -14114,12 +14177,6 @@ impl Canvas {
             self.lay_pieces(gpu, encoder, params, &pieces, (&brush, second.as_ref()));
             return;
         }
-        // what a pass of `group` reads and writes
-        let pass_reach = |group: &[(StampInstance, [f32; 8], Paced)]| {
-            group
-                .iter()
-                .fold(IRect::EMPTY, |r, (s, ..)| r.union(smudge::plot_reach(s, 1, None, full)).union(bbox_of(s)))
-        };
         let mut from = 0;
         while let Some(head) = stamps.get(from) {
             // a display frame's stamps, each of a symmetry's copies' (the stroke's own first) laid
@@ -14128,29 +14185,19 @@ impl Canvas {
             let frame = stamps.iter().skip(from).take_while(|s| wet_pass(s.2.time_ms, style.preview) == key).count();
             let frame = stamps.get(from..from + frame.max(1)).unwrap_or_default();
             from += frame.len().max(1);
-            let paced: Vec<Paced> = frame.iter().map(|s| s.2).collect();
-            if let Some(smudge) = self.smudge.as_mut() {
-                smudge.carries_for(&paced);
+            if let Some(smudge)=self.smudge.as_mut()
+                && let Some(most)=frame.iter().map(|s|s.2).max_by_key(|p|p.copy){
+                smudge.carries_for(std::slice::from_ref(&most));
             }
-            let mut copies: Vec<(usize, Vec<PacedStamp>)> = Vec::new();
-            for k in by_copy(&paced) {
-                let Some(stamp) = frame.get(k) else { continue };
-                match copies.last_mut() {
-                    Some((copy, list)) if *copy == stamp.2.copy => list.push(*stamp),
-                    _ => copies.push((stamp.2.copy, vec![*stamp])),
-                }
-            }
+            let copies=wet_copy_groups(frame);
             let mut laid = vec![0usize; copies.len()];
             while laid.iter().zip(&copies).any(|(done, (_, list))| *done < list.len()) {
                 for ((copy, list), done) in copies.iter().zip(laid.iter_mut()) {
                     let Some(rest) = list.get(*done..).filter(|rest| !rest.is_empty()) else { continue };
                     // at most the most a pass takes, and a pass whose stamps reach further than a
                     // window holds laid as several
-                    let count = rest.len().min(WET_PASS_MOST);
-                    let count = smudge::longest(0, u32::try_from(count).unwrap_or(1), |_, n| {
-                        self.fits_window(pass_reach(rest.get(..n as usize).unwrap_or_default()))
-                    }) as usize;
-                    let group = rest.get(..count.max(1)).unwrap_or_default();
+                    let plan=wet_group_plan(rest,full,|reach|self.fits_window(reach));
+                    let group = rest.get(..plan.count).unwrap_or_default();
                     *done += group.len().max(1);
                     let n = group.len();
                     if !fits && passes.data.len() as u64 / WET_PASS_SLOT >= self.wet_capacity {
@@ -14204,7 +14251,7 @@ impl Canvas {
                             (mixture, final_mixture(mixture, pull, grade, (k, n), first), 1.0)
                         };
                         let [r, g, b] = stamp_paint(s, style);
-                        let bbox = bbox_of(s);
+                        let bbox = plan.boxes[k];
                         let mut uniform = SmudgeUniform {
                             dither: dither_key(carry.stamps),
                             ..wet(s, bbox, u32::try_from(k).unwrap_or(0))
@@ -14226,7 +14273,7 @@ impl Canvas {
                         uniforms: vec![plots],
                         dispatches: vec![(smudge::Pipe::WetPlots, 0, [plot.div_ceil(8), plot.div_ceil(8)])],
                         listed,
-                        reach: pass_reach(group),
+                        reach: plan.reach,
                         writes: IRect::EMPTY,
                         work: changes.0,
                         kept: changes.1,
@@ -16851,6 +16898,7 @@ impl Canvas {
         let at = std::time::Instant::now();
         crate::slow_model::piece(&gpu.device, self.piece_now);
         let sent = self.send_now(gpu, encoder, uniforms);
+        let paced = self.paced.then(|| gpu.paced_submission(sent.clone()));
         self.second_stamps_next = 0;
         self.note_piece();
         *smudge = UniformData::default();
@@ -16860,7 +16908,7 @@ impl Canvas {
         self.counting.said.submissions = self.counting.said.submissions.saturating_add(1);
         // (taken to the render's end where no most is set: for tests, as before there was one)
         if self.rule_lists_at_once == u64::MAX {
-            self.wait_if_paced(gpu, sent, at, false);
+            self.wait_if_paced(gpu, paced, at, false);
             return;
         }
         let taken = self.rule_lists.taken.saturating_add(self.fragments.rule_taken);
@@ -16876,7 +16924,7 @@ impl Canvas {
             let _ = crate::poll(&gpu.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
             self.lists_waits = self.lists_waits.wrapping_add(1);
         }
-        self.wait_if_paced(gpu, sent, at, false);
+        self.wait_if_paced(gpu, paced, at, false);
     }
 
     /// Goes on remaking the caches for a while (parts of whole items, each part's layers brought
@@ -24911,6 +24959,53 @@ mod tests {
             );
         }
         assert_eq!(old.errors(), 0);
+    }
+
+    #[test]
+    fn wet_native_planner_preserves_old_cut_bounds_and_stable_symmetry_order(){
+        use std::cell::Cell;
+        let full=IRect::from_size(1000,1100);
+        let stamps:Vec<PacedStamp>=(0..144).map(|i|{
+            let mut s:StampInstance=bytemuck::Zeroable::zeroed();
+            s.center=[(i*17%1060)as f32-30.0,(i*53%1180)as f32-40.0];
+            s.radius=if i%11==0{0.0}else{(i%37+4)as f32};
+            s.roundness=if i%3==0{0.5}else{1.0};s.angle=i as f32*0.15;
+            (s,[0.;8],Paced{time_ms:i as f64,distance:i as f32,copy:0})
+        }).collect();
+        let mut old_total=0usize;
+        let mut now_total=0usize;
+        for limit in [0u64,500,8000,125000,u64::MAX]{
+            let fits=|r:IRect|r.area()<=limit;
+            let mut from=0;
+            while from<stamps.len(){
+                let rest=&stamps[from..];
+                let old_calls=Cell::new(0usize);
+                let prior=|n:usize|rest[..n].iter().fold(IRect::EMPTY,|r,(s,..)|{
+                    old_calls.set(old_calls.get()+1);
+                    let c=procraft_engine::geom::Vec2::new(s.center[0],s.center[1]);let old_box=IRect::around(c,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);let old_box=if s.radius<=0.0{IRect::EMPTY}else{old_box};r.union(smudge::plot_reach(s,1,None,full)).union(old_box)
+                });
+                let old=smudge::longest(0,rest.len().min(WET_PASS_MOST)as u32,|_,n|fits(prior(n as usize)))as usize;
+                let expected=prior(old);
+                let got=wet_group_plan(rest,full,fits);
+                assert_eq!((got.count,got.reach),(old,expected));
+                for i in 0..old{assert_eq!(got.boxes[i],wet_stamp_box(&rest[i].0,full));}
+                assert!(got.evaluated<=old_calls.get());
+                old_total+=old_calls.get();now_total+=got.evaluated;
+                from+=old;
+            }
+        }
+        assert!(now_total<old_total,"{now_total} geometry evaluations vs {old_total}");
+        eprintln!("wet group reach evaluations: old {old_total}, now {now_total}");
+        let one=wet_copy_groups(&stamps);
+        assert_eq!(one.len(),1);
+        assert!(matches!(&one[0].1,std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(one[0].1.as_ptr(),stamps.as_ptr()));
+        let mut mixed=stamps;
+        for(i,s)in mixed.iter_mut().enumerate(){s.2.copy=(i*5+2)%4;}
+        let expected=by_copy(&mixed.iter().map(|s|s.2).collect::<Vec<_>>());
+        let got=wet_copy_groups(&mixed);
+        let order:Vec<_>=got.iter().flat_map(|(copy,list)|list.iter().map(move|s|(*copy,s.2.time_ms as usize))).collect();
+        assert_eq!(order,expected.into_iter().map(|i|(mixed[i].2.copy,i)).collect::<Vec<_>>());
     }
 
     /// A pass's stamps are cut into runs that each reach little further together than one by one:

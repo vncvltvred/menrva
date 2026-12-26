@@ -9,8 +9,8 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::Location;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -136,6 +136,249 @@ const MOST_IN_FLIGHT: usize = 32;
 /// is let fall further behind (a long piece of work, or a hung driver) rather than hold the app.
 const IN_FLIGHT_WAIT_MOST: Duration = Duration::from_secs(2);
 
+// Optional per-thread timings for separating driver/queue work from CPU
+// rendering and canvas lock holds. No clock, allocation, TLS access or log
+// when disabled. Different stages deliberately include nested calls:
+// throttle wall includes throttle polls/sleeps, and seen-idle wall includes
+// whatever its implementation actually invokes; their totals are not additive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlightProbeKind {
+    NativeSubmit,
+    PublishBook,
+    MarkerRegister,
+    ThrottleWall,
+    ThrottlePoll,
+    SeenIdleWall,
+    GeneralWait,
+    GeneralPoll,
+    CompletionRegister,
+    PacedWall,
+    PacedPoll,
+}
+
+#[derive(Debug)]
+struct FlightProbeRow {
+    kind: FlightProbeKind,
+    guarded: bool,
+    calls: u64,
+    total_us: u64,
+    max_us: u64,
+    long: u64,
+    max_at: &'static Location<'static>,
+}
+struct FlightProbeBook {
+    thread: String,
+    rows: Vec<FlightProbeRow>,
+}
+
+impl FlightProbeBook {
+    fn record(&mut self, kind: FlightProbeKind, guarded: bool, elapsed: Duration, at: &'static Location<'static>) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        if let Some(row) = self.rows.iter_mut().find(|row| row.kind == kind && row.guarded == guarded) {
+            row.calls = row.calls.saturating_add(1);
+            row.total_us = row.total_us.saturating_add(us);
+            row.long = row.long.saturating_add(u64::from(us >= 5000));
+            if us > row.max_us {
+                row.max_us = us;
+                row.max_at = at;
+            }
+        } else {
+            // At most 2 rows per finite stage, regardless of thread life.
+            self.rows.push(FlightProbeRow {
+                kind, guarded, calls: 1, total_us: us, max_us: us,
+                long: u64::from(us >= 5000), max_at: at,
+            });
+        }
+    }
+}
+
+impl Drop for FlightProbeBook {
+    fn drop(&mut self) {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let mut message = String::new();
+        for row in &self.rows {
+            let _ = writeln!(
+                message,
+                "FLIGHT TRACE {} guarded={} {:?}: calls={} total_ms={:.3} max_ms={:.3} jobs_ge_5ms={} max_at={}:{}",
+                self.thread, row.guarded, row.kind, row.calls,
+                row.total_us as f64 / 1000.0, row.max_us as f64 / 1000.0,
+                row.long, row.max_at.file(), row.max_at.line()
+            );
+        }
+        let _ = std::io::stderr().lock().write_all(message.as_bytes());
+    }
+}
+
+thread_local! {
+    static FLIGHT_PROBE_BOOK: std::cell::RefCell<Option<FlightProbeBook>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct FlightProbeSpan {
+    began: Option<Instant>,
+    kind: FlightProbeKind,
+    guarded: bool,
+    at: &'static Location<'static>,
+}
+
+#[track_caller]
+pub(crate) fn flight_probe(kind: FlightProbeKind) -> FlightProbeSpan {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some());
+    FlightProbeSpan {
+        began: enabled.then(Instant::now),
+        kind,
+        guarded: enabled && waits_none(),
+        at: Location::caller(),
+    }
+}
+
+impl Drop for FlightProbeSpan {
+    fn drop(&mut self) {
+        let Some(began) = self.began else { return };
+        let elapsed = began.elapsed();
+        // Capture a printable thread identity while the thread is active;
+        // TLS Drop prints it without calling thread::current at shutdown.
+        let _ = FLIGHT_PROBE_BOOK.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let book = slot.get_or_insert_with(|| {
+                let thread = std::thread::current();
+                FlightProbeBook {
+                    thread: format!("{} {:?}", thread.name().unwrap_or("unnamed"), thread.id()),
+                    rows: Vec::new(),
+                }
+            });
+            book.record(self.kind, self.guarded, elapsed, self.at);
+        });
+    }
+}
+
+/// Sparse cumulative completion markers. The published counter stays exact even
+/// after a timeout or a no-wait burst exceeds the marker budget. A marker can
+/// prove a later prefix than the one requested (by at most three submissions
+/// in the ordinary, non-overflowing case); only the requested prefix is
+/// retired. Avoid a native callback and pending-writes flush on every submit.
+const FLIGHT_MARK_EVERY: u128 = 4;
+const FLIGHT_MARKS: usize = 2 * MOST_IN_FLIGHT;
+const FLIGHT_LOOK: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Default)]
+struct MarkSignal {
+    observed: OnceLock<Instant>,
+    abandoned: AtomicBool,
+}
+
+/// Owns one native callback slot until the closure is invoked or dropped.
+/// Neither callback nor drop touches the book's mutex. A dropped callback
+/// is not evidence of completion, including a closure lost in a failing poll.
+struct FlightCallback {
+    signal: Arc<MarkSignal>,
+    live: Arc<AtomicUsize>,
+}
+
+impl FlightCallback {
+    fn complete(self) {
+        let _ = self.signal.observed.set(Instant::now());
+    }
+}
+
+impl Drop for FlightCallback {
+    fn drop(&mut self) {
+        if self.signal.observed.get().is_none() {
+            self.signal.abandoned.store(true, Ordering::Release);
+        }
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+struct FlightMark {
+    through: u128,
+    due: Option<Instant>,
+    signal: Arc<MarkSignal>,
+}
+
+/// Tickets count wrapper submissions *published after their native submit
+/// returned*. They are not wgpu's opaque submission indices. Every native
+/// submit in a published prefix happened before its callback is registered,
+/// even if another sender returns or registers first. A callback can cover
+/// extra native work, never less than this prefix. No lock spans a native
+/// submit, callback registration, poll or sleep.
+#[derive(Debug, Default)]
+struct Flight {
+    published: u128,
+    proved: u128,
+    retired: u128,
+    due: Option<Instant>,
+    marks: VecDeque<FlightMark>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Flight {
+    fn len(&self) -> usize {
+        usize::try_from(self.published - self.retired).unwrap_or(usize::MAX)
+    }
+
+    fn collect(&mut self, now: Instant) {
+        for mark in &self.marks {
+            if mark.signal.observed.get().is_some_and(|at| *at <= now)
+                && mark.due.is_none_or(|due| due <= now)
+            {
+                self.proved = self.proved.max(mark.through);
+            }
+        }
+        // A later acknowledged prefix proves every earlier submission.
+        // live separately bounds closures which have not yet run/dropped.
+        let proved = self.proved;
+        self.marks.retain(|mark| {
+            mark.through > proved && !mark.signal.abandoned.load(Ordering::Acquire)
+        });
+    }
+
+    fn retire(&mut self, through: u128) -> bool {
+        if through > self.proved {
+            return false;
+        }
+        self.retired = self.retired.max(through);
+        true
+    }
+
+    fn publish(&mut self, due: Option<Instant>, now: Instant) -> Option<FlightCallback> {
+        self.published += 1;
+        // A concurrently returning sender may have received its modelled
+        // end before an already published sender. The prefix needs both.
+        self.due = self.due.max(due);
+        self.collect(now);
+        self.reserve(false)
+    }
+
+    fn reserve(&mut self, force: bool) -> Option<FlightCallback> {
+        let newest = self.marks.back().map_or(self.proved, |mark| mark.through);
+        if self.published <= newest
+            || (!force && self.published - newest < FLIGHT_MARK_EVERY)
+            || self.marks.len() >= FLIGHT_MARKS
+            || self.live.load(Ordering::Acquire) >= FLIGHT_MARKS
+        {
+            return None;
+        }
+        let signal = Arc::new(MarkSignal::default());
+        self.live.fetch_add(1, Ordering::AcqRel);
+        self.marks.push_back(FlightMark { through: self.published, due: self.due, signal: signal.clone() });
+        Some(FlightCallback { signal, live: self.live.clone() })
+    }
+
+    fn covers(&self, through: u128) -> bool {
+        self.marks.back().is_some_and(|mark| mark.through >= through)
+    }
+
+    fn due_for(&self, through: u128) -> Option<Instant> {
+        // If the bounded book is full with older markers, wait on the last
+        // one first. Once it is actually proved, another marker can recover
+        // the later unmarked prefix without inventing a completed index.
+        self.marks.iter().find(|mark| mark.through >= through).or_else(|| self.marks.back()).and_then(|mark| mark.due)
+    }
+}
+
 /// How far the submissions reached into [`MOST_IN_FLIGHT`], and what they waited past it, since last
 /// asked (see [`crate::Gpu::take_flight_notes`]).
 #[derive(Debug, Default)]
@@ -155,14 +398,25 @@ impl FlightNotes {
     }
 }
 
+/// Exact previously published prefix, borrowed from this queue *before* its
+/// existing idle poll or explicit wait. A new submit after the capture is
+/// not included, even if the actual observation sees its completion too.
+pub(crate) struct FlightPrefix<'a> {
+    owner: &'a Arc<Mutex<Flight>>,
+    through: u128,
+    due: Option<Instant>,
+}
+
 /// A device's queue (see the module's notes): wgpu's, each submission and write counted, and the
 /// GPU kept within [`MOST_IN_FLIGHT`] submissions of what is sent.
 #[derive(Clone, Debug)]
 pub struct Queue {
     queue: wgpu::Queue,
     device: wgpu::Device,
-    /// The submissions sent and not yet known to be done, oldest first.
-    in_flight: Arc<Mutex<VecDeque<wgpu::SubmissionIndex>>>,
+    /// Exact published/unretired counts and bounded cumulative completion receipts.
+    in_flight: Arc<Mutex<Flight>>,
+    /// Shared native device loss flag; a known-lost device cannot add proof.
+    lost: Arc<AtomicBool>,
     /// How many were, at most, and the submissions that waited for them, for measurements.
     notes: Arc<FlightNotes>,
     /// The last steps sent, for the log of the device lost.
@@ -172,8 +426,8 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub(crate) fn new(queue: wgpu::Queue, device: wgpu::Device, steps: Steps) -> Queue {
-        Queue { queue, device, in_flight: Arc::default(), notes: Arc::default(), steps, refuses: Arc::default() }
+    pub(crate) fn new(queue: wgpu::Queue, device: wgpu::Device, steps: Steps, lost: Arc<AtomicBool>) -> Queue {
+        Queue { queue, device, in_flight: Arc::default(), lost, notes: Arc::default(), steps, refuses: Arc::default() }
     }
 
     /// Leaves what is sent from now on undone (`on`), see [`crate::Gpu::refuse_work`].
@@ -203,19 +457,24 @@ impl Queue {
         sent_here();
         crate::work_here::count(|w| w.submissions = w.submissions.wrapping_add(1));
         self.steps.add("submit", Location::caller());
-        let index = if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
-            drop(command_buffers.into_iter().collect::<Vec<_>>());
-            self.queue.submit([])
-        } else {
-            self.queue.submit(command_buffers)
+        let index = {
+            let _probe = flight_probe(FlightProbeKind::NativeSubmit);
+            if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(command_buffers.into_iter().collect::<Vec<_>>());
+                self.queue.submit([])
+            } else {
+                self.queue.submit(command_buffers)
+            }
         };
-        crate::slow_model::submitted(&self.device, &index);
-        let in_flight = {
+        let due = crate::slow_model::submitted(&self.device, &index);
+        let (in_flight, callback) = {
+            let _probe = flight_probe(FlightProbeKind::PublishBook);
             let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-            in_flight.push_back(index.clone());
-            in_flight.len()
+            let callback = in_flight.publish(due, Instant::now());
+            (in_flight.len(), callback)
         };
         self.notes.most.fetch_max(in_flight, Ordering::Relaxed);
+        self.register(callback);
         if !waits_none()
             && let Some(waited) = self.wait_past(MOST_IN_FLIGHT)
         {
@@ -252,7 +511,7 @@ impl Queue {
     /// [`crate::Canvas::render_share`]), and none is begun before [`Queue::catch_up`].
     pub fn nearly_full(&self) -> bool {
         let in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).len();
-        in_flight + MOST_IN_FLIGHT / 4 >= MOST_IN_FLIGHT
+        in_flight >= MOST_IN_FLIGHT - MOST_IN_FLIGHT / 4
     }
 
     /// Whether a quarter of [`MOST_IN_FLIGHT`] submissions or more could still be at work: a frame
@@ -262,34 +521,129 @@ impl Queue {
         self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).len() >= MOST_IN_FLIGHT / 4
     }
 
-    /// The GPU was seen idle: all that was sent is known to be done, so that what is sent next is
-    /// counted from none ([`Queue::nearly_full`]) and waits for none of its own. Only a wait past
-    /// [`MOST_IN_FLIGHT`] looked at what was done otherwise: a frame that sent more than half as
-    /// many then waited for its own first ones.
-    pub fn seen_idle(&self) {
-        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    /// Capture before the existing native observation, never afterwards.
+    pub(crate) fn before_completion(&self) -> Option<FlightPrefix<'_>> {
+        if self.lost.load(Ordering::Acquire) { return None; }
+        let flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(FlightPrefix { owner: &self.in_flight, through: flight.published, due: flight.due })
     }
 
-    /// Past `most` submissions not known to be done, waits for all but the newest half of
-    /// [`MOST_IN_FLIGHT`] of them (the GPU finishes them in order), and says how long that took;
-    /// none: no more than `most`, nothing waited for.
+    /// Only the caller's actual successful QueueEmpty/WaitSucceeded result
+    /// proves the prefix captured *before* that observation. An ordinary
+    /// Poll, failed/timeout wait, foreign owner, or still-modelled work does
+    /// not. This is queue backlog evidence, not an image/readback receipt.
+    pub(crate) fn observed_completion(&self, prefix: Option<FlightPrefix<'_>>, status: wgpu::PollStatus) {
+        let Some(prefix) = prefix else { return };
+        let now = Instant::now();
+        if self.lost.load(Ordering::Acquire)
+            || !Arc::ptr_eq(prefix.owner, &self.in_flight)
+            || !matches!(status, wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+            || prefix.due.is_some_and(|due| due > now)
+        {
+            return;
+        }
+        let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lost.load(Ordering::Acquire) || prefix.through > flight.published { return; }
+        flight.proved = flight.proved.max(prefix.through);
+        flight.collect(now);
+    }
+
+    /// Reconcile only evidence already received. In particular this path
+    /// is called with the canvas held after Gpu::idle's native Poll, so it
+    /// must not run a second Poll or register/flush a native callback.
+    /// A stale earlier idle observation cannot retire a newer prefix.
+    pub fn seen_idle(&self) {
+        let _probe = flight_probe(FlightProbeKind::SeenIdleWall);
+        if self.lost.load(Ordering::Acquire) { return; }
+        let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lost.load(Ordering::Acquire) { return; }
+        flight.collect(Instant::now());
+        let through = flight.proved;
+        flight.retire(through);
+    }
+
+    /// Register only after the reservation mutex is released. All native
+    /// submissions in this prefix have already returned from submit.
+    fn register(&self, callback: Option<FlightCallback>) {
+        if !self.lost.load(Ordering::Acquire) && let Some(callback) = callback {
+            // MarkSignal::abandoned also covers a registration that unwinds
+            // before storing the closure. A later valid prefix can recover.
+            let _probe = flight_probe(FlightProbeKind::MarkerRegister);
+            let _ = crate::caught(|| self.queue.on_submitted_work_done(move || callback.complete()));
+        }
+    }
+
+    /// Preserve the half-queue admission threshold, but retire only a
+    /// callback-proven prefix. A timeout deliberately leaves its count in
+    /// the book. Never use PollType::Wait on a raw submission index here:
+    /// concurrent maintain can see an empty queue with its older fence.
     #[track_caller]
     fn wait_past(&self, most: usize) -> Option<Duration> {
-        let wait_for = {
-            let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-            if in_flight.len() > most {
-                let older = in_flight.len() - MOST_IN_FLIGHT / 2;
-                in_flight.drain(..older).next_back()
-            } else {
-                None
-            }
-        };
-        let older = wait_for?;
+        self.wait_past_for(most, IN_FLIGHT_WAIT_MOST)
+    }
+
+    #[track_caller]
+    fn wait_past_for(&self, most: usize, budget: Duration) -> Option<Duration> {
+        if self.lost.load(Ordering::Acquire) { return None; }
+        let target = {
+            let flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+            (flight.len() > most).then_some(flight.published.saturating_sub((MOST_IN_FLIGHT / 2) as u128))
+        }?;
+        let _probe = flight_probe(FlightProbeKind::ThrottleWall);
         let began = Instant::now();
-        // (one that runs out of time, or a device lost, is said by the poll if at all)
-        let wait = wgpu::PollType::Wait { submission_index: Some(older), timeout: Some(IN_FLIGHT_WAIT_MOST) };
-        let _ = crate::poll(&self.device, wait);
-        Some(began.elapsed())
+        let deadline = began + budget;
+        let mut kept = crate::KeptOut::none();
+        loop {
+            let now = Instant::now();
+            if self.lost.load(Ordering::Acquire) { break; }
+            let (callback, due) = {
+                let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                if self.lost.load(Ordering::Acquire) { break; }
+                flight.collect(now.min(deadline));
+                if flight.retire(target) || now >= deadline {
+                    break;
+                }
+                let callback = if flight.covers(target) { None } else { flight.reserve(true) };
+                (callback, flight.due_for(target))
+            };
+            self.register(callback);
+            // Only the optional simulated device timing sleeps here. Use
+            // exactly the captured cumulative due and the one wall deadline.
+            crate::slow_model::wait_receipt(due, deadline);
+            if Instant::now() >= deadline {
+                break;
+            }
+            let observed = {
+                let _probe = flight_probe(FlightProbeKind::ThrottlePoll);
+                crate::caught(|| self.device.poll(wgpu::PollType::Poll))
+            };
+            if !kept.still_waiting(&observed) && crate::told(observed).is_err() {
+                break;
+            }
+            // A completed callback should not cost even one extra timer tick.
+            {
+                let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                if !self.lost.load(Ordering::Acquire) {
+                    flight.collect(Instant::now().min(deadline));
+                    if flight.retire(target) { break; }
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(FLIGHT_LOOK.min(left));
+        }
+        {
+            let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.lost.load(Ordering::Acquire) {
+                flight.collect(Instant::now().min(deadline));
+                flight.retire(target);
+            }
+        }
+        let waited = began.elapsed();
+        crate::WAITED_HERE.with(|total| total.set(total.get().saturating_add(waited)));
+        Some(waited)
     }
 
     /// [`wgpu::Queue::write_buffer`], counted.
@@ -451,18 +805,16 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // whether `index` is done, looked at without waiting
-        let done = |index: &wgpu::SubmissionIndex| {
-            let now = wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: Some(Duration::ZERO) };
-            crate::poll(&gpu.device, now).is_ok()
-        };
+        // Independent real completion callbacks, not another racy index Wait.
+        let done = |receipt: &crate::Sent| gpu.finished(receipt);
         gpu.wait().unwrap();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         for _ in 0..copies {
             encoder.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
             encoder.copy_texture_to_texture(b.as_image_copy(), a.as_image_copy(), size);
         }
-        let long = gpu.queue.submit([encoder.finish()]);
+        gpu.queue.submit([encoder.finish()]);
+        let long = gpu.sent();
         let started = Instant::now();
         // the burst: each looked at as it is sent, how many sent the GPU hasn't finished (it
         // finishes them in order)
@@ -471,7 +823,8 @@ mod tests {
         for k in 0..4 * MOST_IN_FLIGHT {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             encoder.clear_buffer(&small, 0, None);
-            sent.push(gpu.queue.submit([encoder.finish()]));
+            gpu.queue.submit([encoder.finish()]);
+            sent.push(gpu.sent());
             while sent.get(first_left).is_some_and(done) {
                 first_left += 1;
             }
@@ -498,6 +851,278 @@ mod tests {
         if !behind_at_first || most < MOST_IN_FLIGHT / 2 {
             eprintln!("the GPU kept up with the burst: nothing waited");
         }
+    }
+
+
+
+    #[test]
+    fn flight_trace_rows_keep_guarded_and_free_samples_distinct() {
+        use super::{FlightProbeBook, FlightProbeKind};
+        let mut book = FlightProbeBook { thread: "trace fixture".to_owned(), rows: Vec::new() };
+        let at = std::panic::Location::caller();
+        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(7), at);
+        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(2), at);
+        book.record(FlightProbeKind::MarkerRegister, false, Duration::from_millis(3), at);
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(4), at);
+        assert_eq!(book.rows.len(), 3);
+        let guarded = book.rows.iter().find(|r| r.kind == FlightProbeKind::MarkerRegister && r.guarded).unwrap();
+        assert_eq!((guarded.calls, guarded.total_us, guarded.max_us, guarded.long), (2, 9000, 7000, 1));
+        let free = book.rows.iter().find(|r| r.kind == FlightProbeKind::MarkerRegister && !r.guarded).unwrap();
+        assert_eq!((free.calls, free.total_us, free.max_us, free.long), (1, 3000, 3000, 0));
+    }
+
+    /// A pending/dropped marker never proves the prefix, and model time
+    /// still gates an actual callback. Even a stalled queue's unlimited
+    /// no-wait sends retain the exact count in a bounded book/closure owner.
+    #[test]
+    fn flight_prefix_book_does_not_retire_timeout_and_bounds_unacknowledged_markers() {
+        use super::{FLIGHT_MARKS, Flight};
+        let now = Instant::now();
+        let due = now + Duration::from_secs(100);
+        let mut book = Flight::default();
+        let mut callbacks = Vec::new();
+        for _ in 0..4096 {
+            if let Some(callback) = book.publish(Some(due), now) {
+                callbacks.push(callback);
+            }
+        }
+        assert_eq!(book.len(), 4096);
+        assert_eq!(book.marks.len(), FLIGHT_MARKS);
+        assert_eq!(book.live.load(std::sync::atomic::Ordering::Acquire), FLIGHT_MARKS);
+        assert!(book.reserve(true).is_none());
+        assert!(!book.retire(1));
+        assert_eq!(book.retired, 0);
+
+        // Dropped callback isn't a success. Completing every other older
+        // callback is still not enough before the captured model deadline.
+        drop(callbacks.pop().unwrap()); // drops one, while another earlier one remains
+        for callback in callbacks {
+            callback.complete();
+        }
+        book.collect(Instant::now());
+        assert_eq!(book.proved, 0);
+        assert_eq!(book.live.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(!book.retire(1));
+
+        book.collect(due);
+        assert!(book.proved > 0 && book.proved < book.published);
+        let prior = book.proved;
+        assert!(!book.retire(4096));
+        let callback = book.reserve(true).unwrap();
+        assert_eq!(book.marks.back().unwrap().through, 4096);
+        callback.complete();
+        book.collect(due);
+        assert_eq!(book.proved, 4096);
+        assert!(book.retire(4080));
+        assert_eq!(book.len(), 16);
+        assert!(book.retire(prior));
+        assert_eq!(book.len(), 16, "a late older waiter cannot move retirement backward");
+        assert_eq!(book.live.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Callback delivery can interleave across native poll threads. A
+        // later cumulative proof is sufficient, but the earlier live closure
+        // still consumes its bounded native slot until it runs or drops.
+        let mut race = Flight::default();
+        let mut callbacks = (0..8).filter_map(|_| race.publish(None, Instant::now())).collect::<Vec<_>>();
+        callbacks.pop().unwrap().complete();
+        race.collect(Instant::now());
+        assert!(race.retire(8));
+        assert_eq!(race.live.load(std::sync::atomic::Ordering::Acquire), 1);
+        drop(callbacks);
+        assert_eq!(race.live.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// Multiple real submitters race actual safe polls and catch-up/idle
+    /// observations on the same device. Proof is independently mapped
+    /// bytes for each worker after all sends, not just tracker arithmetic.
+    #[test]
+    fn native_flight_callback_backpressure_concurrent_submit_and_poll_preserves_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        let gpu = crate::Gpu::headless().expect("actual native GPU required");
+        gpu.wait().unwrap();
+        gpu.queue.seen_idle();
+        let base= gpu.queue.in_flight.lock().unwrap().published;
+        const THREADS: usize = 3;
+        const ROUNDS: u32 = 160;
+        let ready = Barrier::new(THREADS + 1);
+        let done = AtomicUsize::new(0);
+        let reads = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for lane in 0..THREADS {
+                let gpu = gpu.clone();
+                let ready = &ready;
+                let done = &done;
+                workers.push(scope.spawn(move || {
+                    let source = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("flight source"),
+                        size: u64::from(ROUNDS) * 4,
+                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("flight result"),
+                        size: u64::from(ROUNDS) * 4,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    ready.wait();
+                    for step in 0..ROUNDS {
+                        let offset = u64::from(step) * 4;
+                        let bytes = ((lane as u32 + 1) * 10000 + step).to_le_bytes();
+                        gpu.queue.write_buffer(&source, offset, &bytes);
+                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                        encoder.copy_buffer_to_buffer(&source, offset, &read, offset, 4);
+                        gpu.queue.submit([encoder.finish()]);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                    read
+                }));
+            }
+            ready.wait();
+            // The same old race: concurrent submit and device maintenance.
+            // This is an actual device poll, not a simulated completion.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while done.load(Ordering::Acquire) < THREADS && Instant::now() < deadline {
+                gpu.queue.catch_up();
+                if gpu.idle() {
+                    gpu.queue.seen_idle();
+                }
+                std::thread::yield_now();
+            }
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(done.load(Ordering::Acquire), THREADS);
+        let book = gpu.queue.in_flight.lock().unwrap();
+        assert_eq!(book.published-base, THREADS as u128 * u128::from(ROUNDS));
+        assert!(book.retired <= book.proved && book.proved <= book.published);
+        assert!(book.marks.len() <= super::FLIGHT_MARKS);
+        assert!(book.live.load(Ordering::Acquire) <= super::FLIGHT_MARKS);
+        drop(book);
+
+        // No concurrent sender remains. Map actual buffers after the normal
+        // device wait; complete every wrapper marker separately through idle.
+        for read in &reads {
+            read.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        }
+        gpu.wait().unwrap();
+        gpu.queue.seen_idle();
+        assert!(!gpu.queue.nearly_full() && !gpu.queue.filling());
+        for (lane, read) in reads.iter().enumerate() {
+            let raw = read.slice(..).get_mapped_range().unwrap();
+            let values = raw.as_chunks::<4>().0.iter().map(|v| u32::from_le_bytes(*v)).collect::<Vec<_>>();
+            assert_eq!(values, (0..ROUNDS).map(|step| (lane as u32 + 1) * 10000 + step).collect::<Vec<_>>());
+            drop(raw);
+            read.unmap();
+        }
+        assert_eq!(gpu.errors(), 0);
+        assert!(!gpu.is_lost());
+        let book = gpu.queue.in_flight.lock().unwrap();
+        assert_eq!(book.retired, book.published);
+    }
+
+
+    /// Use actual native QueueEmpty observations with explicit earlier
+    /// snapshots. A stale or foreign observation cannot acknowledge a new
+    /// unmarked wrapper ticket simply because its current queue is empty.
+    #[test]
+    fn native_idle_prefix_observation_does_not_retire_newer_or_foreign_native_work() {
+        let gpu = crate::Gpu::headless().expect("actual native GPU required");
+        let foreign = crate::Gpu::headless().expect("second native GPU required");
+        for owner in [&gpu, &foreign] {
+            owner.wait().unwrap();
+            owner.queue.seen_idle();
+        }
+        let _guard = super::waits_for_none();
+        // Capture after an actual wrapper submission, before a real poll.
+        gpu.queue.submit([]);
+        let captured = gpu.queue.before_completion().unwrap();
+        let earlier = captured.through;
+        let empty = |g: &crate::Gpu| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = g.device.poll(wgpu::PollType::Poll).unwrap();
+                if matches!(status, wgpu::PollStatus::QueueEmpty) { break status; }
+                assert!(Instant::now() < deadline, "actual native queue did not become idle");
+                std::thread::yield_now();
+            }
+        };
+        let observed = empty(&gpu);
+        // A second native submit returned after the actual observation.
+        // Its ticket is present, but lacks an independent admitted proof.
+        gpu.queue.submit([]);
+        let latest = gpu.queue.in_flight.lock().unwrap().published;
+        assert_eq!(latest, earlier + 1);
+        gpu.queue.observed_completion(Some(captured), observed);
+        gpu.queue.seen_idle();
+        assert_eq!(gpu.queue.in_flight.lock().unwrap().retired, earlier);
+
+        // Genuine empty result on a different native queue, but the
+        // snapshot belongs to gpu: it is not an admissible foreign proof.
+        gpu.queue.submit([]);
+        let wrong = gpu.queue.before_completion().unwrap();
+        foreign.queue.submit([]);
+        let before = foreign.queue.in_flight.lock().unwrap().retired;
+        let actual = empty(&foreign);
+        foreign.queue.observed_completion(Some(wrong), actual);
+        foreign.queue.seen_idle();
+        assert_eq!(foreign.queue.in_flight.lock().unwrap().retired, before);
+        assert!(foreign.idle());
+        foreign.queue.seen_idle();
+        assert_eq!(foreign.queue.in_flight.lock().unwrap().len(), 0);
+        gpu.wait().unwrap();
+        gpu.queue.seen_idle();
+        assert_eq!(gpu.queue.in_flight.lock().unwrap().len(), 0);
+        assert_eq!(gpu.errors(), 0);
+        assert_eq!(foreign.errors(), 0);
+    }
+
+    /// The actual slow-model owner delays a native callback-proven prefix.
+    /// A budget shorter than that due date must not pretend the GPU has
+    /// caught up, nor silently lose its wait telemetry. The later real
+    /// callback/due recovers the exact half-queue count.
+    #[test]
+    fn native_flight_callback_timeout_keeps_prefix_and_model_wait_telemetry() {
+        let gpu = crate::Gpu::headless().expect("actual native GPU required");
+        gpu.wait().unwrap();
+        gpu.queue.seen_idle();
+        let retired = gpu.queue.in_flight.lock().unwrap().retired;
+        assert!(gpu.idle()); // observation from before the following sends
+        crate::model_slow(&gpu.device, Some(crate::SlowModel {
+            in_place_rate: 1.0, dry_rate: 1.0, render_ms: 0.0,
+            pass_rate: f64::INFINITY, queue_ms: None,
+        }));
+        crate::model_work(&gpu.device, 1500.0);
+        {
+            let _hold = super::waits_for_none();
+            for _ in 0..MOST_IN_FLIGHT + 1 {
+                gpu.queue.submit([]);
+            }
+        }
+        let due = gpu.queue.in_flight.lock().unwrap().due.unwrap();
+        assert!(due.saturating_duration_since(Instant::now()) > Duration::from_millis(100),
+            "test must actually begin while the model is still busy");
+        // Deliberately use the earlier idle observation after publishing
+        // new native work. A stale idle observation is not completion.
+        gpu.queue.seen_idle();
+        assert_eq!(gpu.queue.in_flight.lock().unwrap().retired, retired);
+        assert!(gpu.queue.nearly_full());
+        let prior = crate::work_here();
+        let waited = crate::gpu_waited_here();
+        let duration = gpu.queue.wait_past_for(MOST_IN_FLIGHT, Duration::from_millis(20)).unwrap();
+        let after = crate::work_here().since(prior);
+        assert!(duration >= Duration::from_millis(15));
+        assert!(after.waits > 0 && after.waited_ms > 0.0);
+        assert!(crate::gpu_waited_here().saturating_sub(waited) >= duration);
+        assert_eq!(gpu.queue.in_flight.lock().unwrap().retired, retired);
+        assert!(gpu.queue.nearly_full(), "timeout must not make the unproved prefix disappear");
+        gpu.queue.wait_past_for(MOST_IN_FLIGHT, Duration::from_secs(5)).unwrap();
+        assert_eq!(gpu.queue.in_flight.lock().unwrap().len(), MOST_IN_FLIGHT / 2);
+        crate::model_slow(&gpu.device, None);
+        gpu.wait().unwrap();
+        gpu.queue.seen_idle();
+        assert!(!gpu.queue.filling());
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// A queue caught up (as a read does before it takes the canvas) has room for half of

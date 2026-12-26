@@ -162,6 +162,7 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 #[track_caller]
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let waits = matches!(how, wgpu::PollType::Wait { .. });
+    let _probe = sent::flight_probe(if waits { sent::FlightProbeKind::GeneralWait } else { sent::FlightProbeKind::GeneralPoll });
     let began = std::time::Instant::now();
     if waits {
         slow_model::wait(device, &how);
@@ -741,6 +742,15 @@ fn rule_as_before() -> bool {
 #[derive(Clone, Debug)]
 pub struct Sent(Arc<SentDone>, Option<std::time::Instant>);
 
+/// Private paced-piece receipt, captured immediately after the actual submit.
+#[derive(Debug)]
+pub(crate) struct PacedSubmission {
+    device: wgpu::Device,
+    index: wgpu::SubmissionIndex,
+    completion: Sent,
+    registration_error: Option<GpuError>,
+}
+
 /// Whether work sent is done, and when that was seen (as the device was polled, by whoever did).
 #[derive(Debug, Default)]
 struct SentDone {
@@ -857,7 +867,12 @@ impl Gpu {
         if self.is_lost() {
             return Err(GpuError::Lost);
         }
-        poll(&self.device, wgpu::PollType::wait_indefinitely()).map(|_| ())
+        // Existing explicit wait, not a new throttle operation. Capture
+        // before calling it, and only acknowledge a successful result.
+        let prefix = self.queue.before_completion();
+        let status = poll(&self.device, wgpu::PollType::wait_indefinitely())?;
+        self.queue.observed_completion(prefix, status);
+        Ok(())
     }
 
     /// A device for offscreen work (tests, exports), from the first instance that makes one. With
@@ -1137,7 +1152,7 @@ impl Gpu {
         device.set_device_lost_callback(move |reason, message| {
             let now = std::time::Instant::now();
             let _ = when.set(now);
-            flag.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Release);
             log::error!("GPU lost ({reason:?}): {message}");
             // what was sent last, and where from: the step the driver lost it at, or one just before
             log::error!("the last steps sent to the GPU, oldest first: {}", steps_said.said(now));
@@ -1145,7 +1160,7 @@ impl Gpu {
         let gpu = Gpu {
             instance,
             adapter,
-            queue: Queue::new(queue, device.clone(), steps),
+            queue: Queue::new(queue, device.clone(), steps, lost.clone()),
             device,
             errors,
             lost,
@@ -1225,7 +1240,7 @@ impl Gpu {
 
     /// Whether the device has been lost: nothing it held can be read back.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.lost.load(Ordering::Acquire)
     }
 
     /// The work sent last (just now, by the caller), to be looked at for whether it is done (see
@@ -1234,11 +1249,89 @@ impl Gpu {
     pub fn sent(&self) -> Sent {
         let done = Arc::new(SentDone::default());
         let told = Arc::clone(&done);
-        self.queue.on_submitted_work_done(move || {
-            let _ = told.at.set(std::time::Instant::now());
-            told.done.store(true, Ordering::Release);
-        });
+        {
+            let _probe = sent::flight_probe(sent::FlightProbeKind::CompletionRegister);
+            self.queue.on_submitted_work_done(move || {
+                let _ = told.at.set(std::time::Instant::now());
+                told.done.store(true, Ordering::Release);
+            });
+        }
         Sent(done, slow_model::due(&self.device))
+    }
+
+    /// Captures actual completion of the just-submitted piece. Concurrent intervening
+    /// work may conservatively be included; completion cannot precede this piece.
+    pub(crate) fn paced_submission(&self, index: wgpu::SubmissionIndex) -> PacedSubmission {
+        let (mut completion, registration_error) = match caught(|| self.sent()) {
+            Ok(sent) => (sent, None),
+            Err(panic) => (Sent(Arc::new(SentDone::default()), None), told(Err(panic)).err()),
+        };
+        completion.1 = slow_model::due_for(&self.device, &index);
+        PacedSubmission { device: self.device.clone(), index, completion, registration_error }
+    }
+
+    /// Wait for actual callback completion, without a raw index Wait poll.
+    #[track_caller]
+    pub(crate) fn wait_paced_submission(
+        &self,
+        piece: &PacedSubmission,
+        most: std::time::Duration,
+        look: std::time::Duration,
+    ) -> Result<(), GpuError> {
+        let _probe = sent::flight_probe(sent::FlightProbeKind::PacedWall);
+        let began = std::time::Instant::now();
+        let deadline = began + most;
+        let result = (|| {
+            if piece.device != self.device {
+                return Err(GpuError::Failed("paced submission belongs to another device".to_owned()));
+            }
+            if self.is_lost() {
+                return Err(GpuError::Lost);
+            }
+            if let Some(error) = &piece.registration_error {
+                return Err(match error {
+                    GpuError::Lost => GpuError::Lost,
+                    GpuError::Failed(why) => GpuError::Failed(why.clone()),
+                    other => GpuError::Failed(other.to_string()),
+                });
+            }
+            // Only the optional slow-device model sleeps here; preserve the
+            // captured actual piece deadline and existing wait telemetry.
+            slow_model::wait_receipt(piece.completion.1, deadline);
+            let mut kept = KeptOut::none();
+            loop {
+                if self.is_lost() {
+                    return Err(GpuError::Lost);
+                }
+                if piece.completion.seen_done().is_some_and(|at| at <= deadline) {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(GpuError::Failed("the GPU took too long".to_owned()));
+                }
+                // Empty queue is not proof that this piece's callback was delivered.
+                let observed = {
+                    let _probe = sent::flight_probe(sent::FlightProbeKind::PacedPoll);
+                    caught(|| self.device.poll(wgpu::PollType::Poll))
+                };
+                if !kept.still_waiting(&observed) {
+                    told(observed)?;
+                }
+                if self.is_lost() {
+                    return Err(GpuError::Lost);
+                }
+                if piece.completion.seen_done().is_some_and(|at| at <= deadline) {
+                    return Ok(());
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(GpuError::Failed("the GPU took too long".to_owned()));
+                }
+                std::thread::sleep(look.min(left));
+            }
+        })();
+        WAITED_HERE.with(|waited| waited.set(waited.get().saturating_add(began.elapsed())));
+        result
     }
 
     /// Whether the work `sent` is done, looked at by a poll that waits for nothing: wgpu's wait of
@@ -1263,9 +1356,17 @@ impl Gpu {
     /// the work sent, as another thread sends more, can find the newest not yet tracked, and wgpu
     /// then panics in its poll (on the render thread, which stopped the renderer).
     pub fn idle(&self) -> bool {
-        self.is_lost()
-            || (!slow_model::busy(&self.device)
-                && matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty)))
+        if self.is_lost() { return true; }
+        let prefix = self.queue.before_completion();
+        if slow_model::busy(&self.device) { return false; }
+        // PollType::Poll's actual QueueEmpty status is safe for the already
+        // published prefix; it cannot justify a later concurrent submission.
+        if let Ok(status @ wgpu::PollStatus::QueueEmpty) = poll(&self.device, wgpu::PollType::Poll) {
+            self.queue.observed_completion(prefix, status);
+            true
+        } else {
+            false
+        }
     }
 
     /// Of the submissions since last asked: the most in flight as one was sent (itself among them,
@@ -1583,6 +1684,123 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_paced_submission_callbacks_preserve_marker_bytes_while_other_thread_submits() {
+        use std::time::Duration;
+        let gpu = super::Gpu::headless().expect("native GPU required");
+        let other = gpu.clone();
+        let saw = std::sync::atomic::AtomicUsize::new(0);
+        let (kick, rounds) = std::sync::mpsc::channel::<()>();
+        let (done_round, completed_rounds) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let saw = &saw;
+            let producer = scope.spawn(move || {
+                let buffer = other.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("concurrent marker"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                for _ in 0..128 {
+                    rounds.recv_timeout(Duration::from_secs(10)).unwrap();
+                    for _ in 0..2 {
+                    let mut encoder = other.device.create_command_encoder(&Default::default());
+                    encoder.clear_buffer(&buffer, 0, None);
+                    // Actual internal queue maintenance, without unrelated app throttle Wait.
+                    std::ops::Deref::deref(&other.queue).submit([encoder.finish()]);
+                    other.device.poll(wgpu::PollType::Poll).unwrap();
+                    saw.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::yield_now();
+                    }
+                    done_round.send(()).unwrap();
+                }
+            });
+            let _no_throttle = super::sent::waits_for_none();
+            for n in 0..128u32 {
+                let source = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("paced marker source"),
+                    size: 4,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let target = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("paced marker result"),
+                    size: 4,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let bytes = n.wrapping_mul(0x9e3779b9).to_le_bytes();
+                gpu.queue.write_buffer(&source, 0, &bytes);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&source, 0, &target, 0, 4);
+                let index = gpu.queue.submit([encoder.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                target.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+                let piece = gpu.paced_submission(index);
+                kick.send(()).unwrap();
+                gpu.wait_paced_submission(&piece, Duration::from_secs(5), Duration::from_millis(1)).unwrap();
+                completed_rounds.recv_timeout(Duration::from_secs(5)).unwrap();
+                rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+                let view = target.slice(..).get_mapped_range().unwrap();
+                assert_eq!(&*view, &bytes);
+                drop(view);
+                target.unmap();
+                assert!(piece.completion.seen_done().is_some());
+            }
+            producer.join().unwrap();
+        });
+        assert_eq!(saw.load(std::sync::atomic::Ordering::Relaxed), 256);
+        assert_eq!(gpu.errors(), 0);
+        assert!(!gpu.is_lost());
+    }
+
+    #[test]
+    fn native_paced_submission_refuses_foreign_missing_and_lost_receipts_and_keeps_model_time() {
+        use std::time::Duration;
+        let gpu = super::Gpu::headless().expect("native GPU required");
+        let foreign = super::Gpu::headless().expect("second native GPU device required");
+        let most = Duration::from_secs(5);
+        let look = Duration::from_millis(1);
+        let piece = gpu.paced_submission(gpu.queue.submit([]));
+        assert!(matches!(foreign.wait_paced_submission(&piece, most, look), Err(super::GpuError::Failed(_))));
+        gpu.wait_paced_submission(&piece, most, look).unwrap();
+        let absent = super::PacedSubmission {
+            device: gpu.device.clone(),
+            index: piece.index.clone(),
+            completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
+            registration_error: None,
+        };
+        let failed = super::PacedSubmission {
+            device: gpu.device.clone(),
+            index: piece.index.clone(),
+            completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
+            registration_error: Some(super::GpuError::Lost),
+        };
+        assert!(matches!(gpu.wait_paced_submission(&failed, most, look), Err(super::GpuError::Lost)));
+        // Empty native queue cannot substitute for a missing callback.
+        assert!(matches!(gpu.wait_paced_submission(&absent, Duration::from_millis(10), look),
+            Err(super::GpuError::Failed(_))));
+        super::model_slow(&gpu.device, Some(super::SlowModel {
+            in_place_rate: 1.0, dry_rate: 1.0, render_ms: 0.0,
+            pass_rate: f64::INFINITY, queue_ms: None,
+        }));
+        super::model_work(&gpu.device, 500.0);
+        let modeled = gpu.paced_submission(gpu.queue.submit([]));
+        assert!(matches!(gpu.wait_paced_submission(&modeled, Duration::ZERO, look),
+            Err(super::GpuError::Failed(_))));
+        let before = super::gpu_waited_here();
+        let remaining = modeled.completion.1.unwrap().saturating_duration_since(std::time::Instant::now());
+        gpu.wait_paced_submission(&modeled, most, look).unwrap();
+        assert!(super::gpu_waited_here().saturating_sub(before) + Duration::from_millis(2) >= remaining);
+        super::model_slow(&gpu.device, None);
+        gpu.device.destroy();
+        let _ = super::poll(&gpu.device, wgpu::PollType::Poll);
+        assert!(gpu.is_lost());
+        assert!(matches!(gpu.wait_paced_submission(&piece, most, look), Err(super::GpuError::Lost)));
+    }
+
     /// A wait on a GPU that never finishes (a hung driver: every slice runs out of time) gives up
     /// after its most, saying why, rather than wait for good (an export's card stayed up, its
     /// Cancel doing nothing); within a slice of the most. One that finishes after a few slices is

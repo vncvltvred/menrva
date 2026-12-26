@@ -181,9 +181,10 @@ pub(crate) fn piece(device: &wgpu::Device, (in_place, dry): (u64, u64)) {
 
 /// Work was just sent (as `index`): the device is at it once what was sent before is done; and (an
 /// OpenGL ES driver's queue full) the sender waits while it would be more than so far behind.
-pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) {
-    let Some(m) = of(device) else { return };
-    let block = {
+/// Returns the exact modelled end recorded for this submission, not a later lookup.
+pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) -> Option<Instant> {
+    let m = of(device)?;
+    let (end, block) = {
         let mut m = lock(&m);
         let now = Instant::now();
         let ms = std::mem::take(&mut m.pending_ms);
@@ -199,11 +200,12 @@ pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) {
                 m.ends.pop_front();
             }
         }
-        m.model.queue_ms.and_then(|q| before.checked_sub(Duration::from_secs_f64(q.max(0.0) / 1000.0)))
+        (m.busy_until, m.model.queue_ms.and_then(|q| before.checked_sub(Duration::from_secs_f64(q.max(0.0) / 1000.0))))
     };
     if let Some(until) = block {
         sleep_until(until);
     }
+    Some(end)
 }
 
 /// The modelled device's renders that show the canvas take `whiles` (ms) beside their stamps, one
@@ -235,6 +237,16 @@ pub(crate) fn due(device: &wgpu::Device) -> Option<Instant> {
     of(device).map(|m| lock(&m).busy_until)
 }
 
+/// Modelled end of the actual submitted piece, not subsequent work.
+pub(crate) fn due_for(device: &wgpu::Device, index: &wgpu::SubmissionIndex) -> Option<Instant> {
+    let model = of(device)?;
+    let m = lock(&model);
+    match number(index) {
+        Some(n) => m.ends.iter().find(|(k, _)| *k == n).map(|(_, end)| *end),
+        None => Some(m.busy_until),
+    }
+}
+
 /// Whether the modelled device is still at work sent so far.
 pub(crate) fn busy(device: &wgpu::Device) -> bool {
     due(device).is_some_and(|at| at > Instant::now())
@@ -261,6 +273,18 @@ pub(crate) fn wait(device: &wgpu::Device, how: &wgpu::PollType) {
             _ => end,
         }
     };
+    record_wait(until, from);
+}
+
+/// Callback-prefix waits have the captured maximum model end, not an
+/// opaque submission index which could be evicted from the model's ring.
+/// Preserve the same model-only wait telemetry and one absolute deadline.
+#[track_caller]
+pub(crate) fn wait_receipt(due: Option<Instant>, deadline: Instant) {
+    record_wait(due.map(|at| at.min(deadline)), std::panic::Location::caller());
+}
+
+fn record_wait(until: Option<Instant>, from: &'static std::panic::Location<'static>) {
     if let Some(at) = until {
         let left = at.saturating_duration_since(Instant::now());
         if !left.is_zero() {
