@@ -651,18 +651,75 @@ impl Saved {
     }
 }
 
+const PIXELS_HASH_PRIME:u64=0x0000_0100_0000_01B3;
+const PIXELS_HASH_START:u64=0xCBF2_9CE4_8422_2325;
+
 /// A quick hash of pixels, to tell a changed layer from one saved already.
+/// This is an existing saved/history/material identity; the word and tail
+/// arithmetic and order must never change.
 pub(crate) fn pixels_hash(rgba: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01B3;
     let (words, rest) = rgba.as_chunks::<8>();
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut h = PIXELS_HASH_START;
     for w in words {
-        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(PRIME).rotate_left(29);
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(PIXELS_HASH_PRIME).rotate_left(29);
     }
     for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+        h = (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME);
     }
     h
+}
+
+/// The identical hash over a concatenation of row slices and implicit
+/// transparent zeros. A row boundary is not a hash-word boundary: odd
+/// widths leave four bytes for the next row. Only the final partial word
+/// uses the legacy byte-by-byte tail rule (no rotation).
+struct PixelsHashStream {
+    h:u64,
+    tail:[u8;8],
+    used:usize,
+}
+impl PixelsHashStream {
+    fn new()->Self{Self{h:PIXELS_HASH_START,tail:[0;8],used:0}}
+    #[inline]
+    fn word(&mut self,w:u64){
+        self.h=(self.h^w).wrapping_mul(PIXELS_HASH_PRIME).rotate_left(29);
+    }
+    fn add(&mut self,mut bytes:&[u8]){
+        if self.used!=0{
+            let take=(8-self.used).min(bytes.len());
+            self.tail[self.used..self.used+take].copy_from_slice(&bytes[..take]);
+            self.used+=take;
+            bytes=&bytes[take..];
+            if self.used<8{return;}
+            self.word(u64::from_le_bytes(self.tail));
+            self.used=0;
+        }
+        let(words,rest)=bytes.as_chunks::<8>();
+        // Same unrolled-by-compiler fast word loop as pixels_hash.
+        for w in words{self.word(u64::from_le_bytes(*w));}
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.used=rest.len();
+    }
+    fn zeros(&mut self,mut bytes:usize){
+        if self.used!=0{
+            let take=(8-self.used).min(bytes);
+            self.tail[self.used..self.used+take].fill(0);
+            self.used+=take;
+            bytes-=take;
+            if self.used<8{return;}
+            self.word(u64::from_le_bytes(self.tail));
+            self.used=0;
+        }
+        // Omitted transparent pixels still participate in the existing
+        // checksum. No expanded padded RGBA buffer is allocated or read.
+        for _ in 0..bytes/8{self.word(0);}
+        self.used=bytes%8;
+        self.tail[..self.used].fill(0);
+    }
+    fn finish(self)->u64{
+        self.tail[..self.used].iter().fold(self.h,|h,&b|
+            (h^u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
+    }
 }
 
 impl crate::State {
@@ -1807,8 +1864,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let written = (|| {
         // only those not already there as they are, encoded and written side by side, each
         // layer's PNG made in memory before it is written, and each read back and checked
-        // against its pixels' hash before the save puts any in place (with what reading it back
-        // holds: the layer's pixels twice over)
+        // against its pixels' hash before the save puts any in place. The readback hashes
+        // rows directly (no canvas-sized expanded RGBA allocation). Retain the previous
+        // conservative parallel budget: packed input and encoder buffers may still be large.
         let each = w as usize * h as usize * 4 * 2;
         let results = procraft_engine::par::side_by_side_within(&layers, each, |(id, hash, rgba)| {
             stage_beside(&layer_path(dir, *id), |p| write_layer_checked(p, w, h, rgba, *hash))
@@ -3720,12 +3778,154 @@ pub(crate) fn write_layer_checked(
     write_layer_file(path, width, height, rgba)?;
     #[cfg(test)]
     damaged_writes::after_writing(path);
-    let file = fs::File::open(path).map_err(|e| file_error(crate::message!("checking a layer"), e))?;
-    let back = decode_png_into(BufReader::new(file), width, height, true)?;
-    if pixels_hash(&back) != hash {
-        return Err(file_error(crate::message!("saving a layer"), crate::tr("its file didn't read back as written")));
+    verify_written_layer(path,width,height,hash)
+}
+
+/// Verify the actual new staged PNG, not merely that the encoder returned
+/// success. The decoder used for *opening old artworks* deliberately
+/// recovers good rows of damaged files; that is not suitable for accepting
+/// a new save. For our non-interlaced trimmed PNG read all physical rows,
+/// validate the stream's end, and hash the exact omitted zero margins as
+/// they would be expanded. At most the decoder's row/stream buffers and
+/// an eight-byte hash tail are additional, never four bytes per canvas
+/// pixel. Old PNG pixels, byte encoding, and saved hashes are unchanged.
+fn written_layer_hash(path:&Path,width:u32,height:u32)->Result<u64,MobileError>{
+    use std::io::{BufRead,Read,Seek,SeekFrom};
+    let io_error=|e:std::io::Error|file_error(crate::message!("checking a layer"), e);
+    let malformed=||file_error(crate::message!("saving a layer"),crate::tr("its file didn't read back as written"));
+    let stride=usize::try_from(width).ok().and_then(|w|w.checked_mul(4)).filter(|&n|n>0).ok_or_else(malformed)?;
+    let rows=usize::try_from(height).ok().filter(|&n|n>0).ok_or_else(malformed)?;
+    let _canvas_len=stride.checked_mul(rows).ok_or_else(malformed)?;
+    let mut file=BufReader::new(fs::File::open(path).map_err(io_error)?);
+    // Exact complete terminal marker, also checked by the strict native
+    // backup decoder. A missing/corrupt end is a failed *new* write,
+    // even when every visible decoded row happened to match.
+    const IEND:[u8;12]=[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82];
+    file.seek(SeekFrom::End(-12)).map_err(io_error)?;
+    let mut tail=[0;12];file.read_exact(&mut tail).map_err(io_error)?;
+    if tail!=IEND{return Err(malformed());}
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let png_error=|e:png::DecodingError|file_error(crate::message!("checking a layer"),e);
+    let mut reader=png::Decoder::new(&mut file).read_info().map_err(png_error)?;
+    let info=reader.info();
+    let(w,h)=(info.width,info.height);
+    if w==0||h==0||w>width||h>height||info.interlaced||info.animation_control.is_some()
+        ||reader.output_color_type()!=(png::ColorType::Rgba,png::BitDepth::Eight){
+        return Err(malformed());
+    }
+    let stored_stride=usize::try_from(w).ok().and_then(|w|w.checked_mul(4)).ok_or_else(malformed)?;
+    let stored_rows=usize::try_from(h).map_err(|_|malformed())?;
+    let stored_len=stored_stride.checked_mul(stored_rows).ok_or_else(malformed)?;
+    if reader.output_buffer_size()!=Some(stored_len){return Err(malformed());}
+    let mut hash=PixelsHashStream::new();
+    for _ in 0..stored_rows{
+        let row=reader.next_row().map_err(png_error)?.ok_or_else(malformed)?;
+        let data=row.data();
+        if data.len()!=stored_stride{return Err(malformed());}
+        hash.add(data);
+        hash.zeros(stride-stored_stride);
+    }
+    // Complete stream validation, not lenient row recovery.
+    reader.finish().map_err(png_error)?;
+    // png finishes at its first completed IEND. The physical input must
+    // end at that same marker, not merely have a second IEND as a suffix.
+    drop(reader);
+    if !file.fill_buf().map_err(io_error)?.is_empty(){return Err(malformed());}
+    hash.zeros((rows-stored_rows)*stride);
+    Ok(hash.finish())
+}
+
+fn verify_written_layer(path:&Path,width:u32,height:u32,expected:u64)->Result<(),MobileError>{
+    if written_layer_hash(path,width,height)?!=expected{
+        return Err(file_error(crate::message!("saving a layer"),crate::tr("its file didn't read back as written")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod written_layer_stream_tests{
+    use super::*;
+
+    #[test]
+    fn streamed_saved_layer_hash_preserves_every_old_word_boundary_and_zero_tail(){
+        // Include non-zero partial words, zero runs over resuming partial
+        // words, empty slices, and an odd final tail. Check all divisions,
+        // not just the even-width layer rows.
+        for left in 0..21{
+            for clear in 0..33{
+                for right in 0..25{
+                    let a:Vec<u8>=(0..left).map(|i|(i*37+13)as u8).collect();
+                    let b:Vec<u8>=(0..right).map(|i|(i*83+17)as u8).collect();
+                    let mut all=a.clone();all.resize(left+clear,0);all.extend_from_slice(&b);
+                    for chunk in 1..=9{
+                        let mut h=PixelsHashStream::new();
+                        for bytes in a.chunks(chunk){h.add(bytes);}
+                        h.add(&[]);h.zeros(clear);h.zeros(0);
+                        for bytes in b.chunks(chunk){h.add(bytes);}
+                        assert_eq!(h.finish(),pixels_hash(&all),"left {left}, clear {clear}, right {right}, chunk {chunk}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_new_save_readback_matches_full_expanded_legacy_pixels_on_real_png(){
+        let dir=std::env::temp_dir().join(format!("procraft-stream-layer-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("layer.png");
+        for(w,h)in [(1u32,1u32),(2,9),(3,11),(17,6),(31,13),(2049,257)]{
+            for kind in 0..3{
+                let mut rgba=vec![0u8;w as usize*h as usize*4];
+                if kind==1{
+                    let i=((h/2)as usize*w as usize+(w/2)as usize)*4;
+                    // Transparent pixels with stored non-zero channels are
+                    // real bytes too, not implicitly discarded.
+                    rgba[i..i+4].copy_from_slice(&[17,31,9,0]);
+                    rgba[..4].copy_from_slice(&[21,7,3,255]);
+                }else if kind==2{
+                    for(i,b)in rgba.iter_mut().enumerate(){*b=(i.wrapping_mul(31)^i.rotate_left(5))as u8;}
+                }
+                write_layer_file(&path,w,h,&rgba).unwrap();
+                let old=decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap();
+                assert_eq!(old,rgba,"{w}x{h} kind {kind}");
+                assert_eq!(written_layer_hash(&path,w,h).unwrap(),pixels_hash(&old),"{w}x{h} kind {kind}");
+                assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_ok());
+                assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)^1).is_err());
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streamed_new_save_refuses_missing_end_and_valid_wrong_layer_without_changing_old_recovery(){
+        let dir=std::env::temp_dir().join(format!("procraft-stream-layer-bad-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("layer.png");
+        let(w,h)=(9u32,17u32);let rgba=vec![0u8;(w*h*4)as usize];
+        write_layer_checked(&path,w,h,&rgba,pixels_hash(&rgba)).unwrap();
+        let good=fs::read(&path).unwrap();
+        // Actual writer elides all but 1x1; even with complete clear pixels
+        // the physical PNG terminal integrity must not be silently omitted.
+        let mut broken=good.clone();broken.truncate(broken.len()-12);
+        fs::write(&path,broken).unwrap();
+        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
+        let mut duplicate=good.clone();duplicate.extend_from_slice(&good[good.len()-12..]);
+        fs::write(&path,&duplicate).unwrap();
+        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
+        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap(),rgba);
+        fs::write(&path,&good).unwrap();
+        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_ok());
+        let mut wrong=rgba.clone();wrong[0]=1;
+        write_layer_file(&path,w,h,&wrong).unwrap();
+        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
+        // A perfectly valid larger PNG is not a valid newly written
+        // layer of the expected extent. Old-document recovery still crops.
+        write_png(&path,w+1,h,&vec![0;(w as usize+1)*h as usize*4],&[]).unwrap();
+        assert!(written_layer_hash(&path,w,h).is_err());
+        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap(),rgba);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Tests have the storage write layer files wrong, as a failing disk would: in one folder only, so
