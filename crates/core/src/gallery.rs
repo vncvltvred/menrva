@@ -1731,11 +1731,97 @@ fn recovery_owned(root: &Path, dir: &Path) -> bool {
     at != root
 }
 
+// Recovery inventories are observations, never mutation permission from a partial iterator.
+// Retain directory evidence from both traversals, rather than inferring a loss from a missing row.
+#[derive(PartialEq, Eq)]
+struct RecoveryInventory {
+    at: PathBuf,
+    identity: DuplicateStamp,
+    children: Vec<(PathBuf, DuplicateStamp)>,
+}
+
+impl RecoveryInventory {
+    fn capture(at: &Path) -> std::io::Result<Self> {
+        let identity = DuplicateStamp::read(at)?;
+        if !identity.directory { return Err(duplicate_error("recovery parent changed")); }
+        let listed = listing_folders(at);
+        if !listed.complete { return Err(duplicate_error("recovery inventory interrupted")); }
+        let mut children = listed.dirs.into_iter().map(|dir| {
+            let stamp = DuplicateStamp::read(&dir)?;
+            if !stamp.directory { return Err(duplicate_error("recovery child changed")); }
+            Ok((dir, stamp))
+        }).collect::<std::io::Result<Vec<_>>>()?;
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        if DuplicateStamp::read(at)? != identity {
+            return Err(duplicate_error("recovery inventory changed"));
+        }
+        Ok(Self { at: at.to_path_buf(), identity, children })
+    }
+
+    fn verify(&self) -> bool { Self::capture(&self.at).is_ok_and(|actual| actual == *self) }
+}
+
+struct RecoveryTarget {
+    owned: DuplicateDir,
+    ancestors: Vec<DuplicateDir>,
+}
+
+impl RecoveryTarget {
+    fn capture(root: &Path, dir: &Path) -> std::io::Result<Self> {
+        if !recovery_owned(root, dir) { return Err(duplicate_error("recovery child is not owned")); }
+        let owned = DuplicateDir::capture(dir)?;
+        let mut ancestors = Vec::new();
+        let mut parent = dir.parent();
+        while let Some(at) = parent {
+            if at == root { break; }
+            ancestors.push(DuplicateDir::capture(at)?);
+            parent = at.parent();
+        }
+        if parent != Some(root) { return Err(duplicate_error("recovery parent changed")); }
+        let target = Self { owned, ancestors };
+        if !target.verify(root) { return Err(duplicate_error("recovery identity changed")); }
+        Ok(target)
+    }
+
+    fn path(&self) -> &Path { &self.owned.path }
+    fn verify(&self, root: &Path) -> bool {
+        self.owned.verify().is_ok() && self.ancestors.iter().all(|p| p.verify().is_ok())
+            && recovery_owned(root, self.path())
+    }
+}
+
+/// Eligible evidence, read without promoting a save, renaming a file or inventing a stack name.
+/// Unknown entries or a failed read of a candidate inventory never authorize recovery.
+fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
+    if !listing_repair_possible(dir) { return Err(duplicate_error("incomplete repair inventory")); }
+    if read_artwork(dir).is_some() { return Ok(true); }
+    let mut possible = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| duplicate_error("ambiguous repair file"))?;
+        if name.starts_with("artwork.") && name.ends_with(".tmp") {
+            if !entry.file_type()?.is_file() { return Err(duplicate_error("foreign repair file")); }
+            possible |= crate::project::whole_document(&entry.path());
+        }
+    }
+    Ok(possible)
+}
+
+/// A valid direct artwork or a member of a real named direct stack is visible; an interrupted
+/// first save at such a location is repaired in place, as the ordinary Gallery list would do.
+fn recovery_visible_location(root: &Path, dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else { return false; };
+    parent == root || (parent.parent() == Some(root)
+        && listing_controls(parent) == Some((false, true)) && !being_made(parent))
+}
+
 /// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
 /// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
 /// `artwork.json.damaged`. True if it reads now.
 fn mend_artwork(dir: &Path) -> bool {
-    if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir) {
+    if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir)
+        || !listing_repair_possible(dir) {
         return false;
     }
     if read_artwork(dir).is_some() || (finish_first_save(dir) && read_artwork(dir).is_some()) {
@@ -1747,25 +1833,27 @@ fn mend_artwork(dir: &Path) -> bool {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .is_some_and(|j| j.get("document").is_some())
     };
-    let left: Option<PathBuf> = fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| {
-                    let name = name_of(p);
-                    name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
-                })
-                .max_by_key(|p| modified(p))
-        })
-        .ok()
-        .flatten();
+    let left: Option<PathBuf> = fs::read_dir(dir).and_then(|entries| {
+        entries.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()
+    }).ok().and_then(|entries| entries.into_iter().filter(|p| {
+        let name = name_of(p);
+        name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
+    }).max_by_key(|p| modified(p)));
     let Some(left) = left else { return false };
     let file = dir.join(ARTWORK_FILE);
-    if file.exists() {
-        let _ = fs::rename(&file, dir.join(format!("{ARTWORK_FILE}.damaged")));
+    let damaged = dir.join(format!("{ARTWORK_FILE}.damaged"));
+    let moved_aside = if file.exists() {
+        if !regular_duplicate_file(&file) || !duplicate_missing(&damaged)
+            || fs::rename(&file, &damaged).is_err() {
+            return false;
+        }
+        true
+    } else { false };
+    if !duplicate_missing(&file) || fs::rename(&left, &file).is_err() {
+        if moved_aside && duplicate_missing(&file) { let _ = fs::rename(&damaged, &file); }
+        return false;
     }
-    fs::rename(&left, &file).is_ok() && read_artwork(dir).is_some()
+    read_artwork(dir).is_some()
 }
 
 // A maintained ordering is a transaction of its admitted directory, not its reusable name.
@@ -2906,48 +2994,106 @@ impl ArtworkStore {
     /// Returns how many it found.
     pub fn recover_lost_artworks(&self) -> u32 {
         let _keeping = keeping();
-        let shown: Vec<PathBuf> = self
-            .list(None)
-            .iter()
-            .flat_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => vec![PathBuf::from(&artwork.dir)],
-                GalleryEntry::Stack { artworks, .. } => artworks.iter().map(|a| PathBuf::from(&a.dir)).collect(),
-            })
-            .collect();
-        // every folder down to three deep: one not shown that holds an artwork (mended if it can
-        // be) is lost; the others are looked into
-        let mut lost: Vec<PathBuf> = Vec::new();
+        let Ok(root) = DuplicateDir::capture(&self.root) else { return 0; };
+        let visible = || -> Option<std::collections::BTreeSet<PathBuf>> {
+            // Deliberately observational: no first-save promotion, marker repair, prune or order
+            // write while the inventory is still being discovered.
+            let (entries, complete) = self.entries(&self.root, false);
+            complete.then(|| entries.into_iter().flat_map(|e| match e {
+                GalleryEntry::Artwork { artwork } => vec![PathBuf::from(artwork.dir)],
+                GalleryEntry::Stack { artworks, .. } => artworks.into_iter().map(|a| PathBuf::from(a.dir)).collect(),
+            }).collect())
+        };
+        let Some(shown) = visible() else { return 0; };
+        let mut inventory = Vec::new();
+        let mut lost = Vec::<RecoveryTarget>::new();
+        let mut in_place = Vec::<RecoveryTarget>::new();
+        let mut unnamed_stacks = Vec::<RecoveryTarget>::new();
+        let mut repair_names = std::collections::HashSet::<PathBuf>::new();
         let mut look = vec![(self.root.clone(), 0)];
         while let Some((at, depth)) = look.pop() {
-            // (an artwork's kept version is no artwork of its own: see `previous.rs`)
-            for dir in folders(&at) {
-                // A complete child under an active/incomplete parent is NOT lost. Recheck the
-                // whole ancestry before mending, descending, and again before any move.
-                if !recovery_owned(&self.root, &dir) { continue; }
-                if !shown.contains(&dir) && mend_artwork(&dir) {
-                    lost.push(dir);
-                } else if depth < 2 {
-                    look.push((dir, depth + 1));
+            let Ok(scan) = RecoveryInventory::capture(&at) else { return 0; };
+            for (dir, _) in &scan.children {
+                // Kept versions, open canvases, active/uncertain import/copy journals and foreign
+                // marker ownership remain excluded, including their descendants.
+                if !recovery_owned(&self.root, dir) { continue; }
+                let candidate = if shown.contains(dir) { true } else {
+                    let Ok(candidate) = recovery_candidate(dir) else { return 0; };
+                    candidate
+                };
+                let visible_child_of_unnamed = dir.parent().is_some_and(|p| repair_names.contains(p));
+                if !shown.contains(dir) && candidate && !visible_child_of_unnamed {
+                    let Ok(target) = RecoveryTarget::capture(&self.root, dir) else { return 0; };
+                    let Ok(candidate_inventory) = RecoveryInventory::capture(dir) else { return 0; };
+                    inventory.push(candidate_inventory);
+                    if duplicate_missing(&dir.join(ARTWORK_FILE)) && recovery_visible_location(&self.root, dir) {
+                        in_place.push(target);
+                    } else {
+                        lost.push(target);
+                    }
+                    continue;
                 }
+                // Preserve ordinary missing-name repair rather than stealing children from a
+                // direct stack that would become visible as soon as its marker is restored.
+                if depth == 0 && listing_controls(dir) == Some((false, false)) && !candidate {
+                    let Ok(children) = RecoveryInventory::capture(dir) else { return 0; };
+                    if children.children.iter().any(|(d, _)| recovery_owned(&self.root, d)
+                        && listing_controls(d).is_some_and(|(artwork, _)| artwork)
+                        && read_artwork(d).is_some()) {
+                        let Ok(target) = RecoveryTarget::capture(&self.root, dir) else { return 0; };
+                        repair_names.insert(dir.clone());
+                        unnamed_stacks.push(target);
+                    }
+                    inventory.push(children);
+                }
+                if depth < 2 { look.push((dir.clone(), depth + 1)); }
             }
+            inventory.push(scan);
         }
-        if lost.is_empty() {
+        // Two completely observational membership projections and complete physical inventories
+        // must agree before *any* repair/move or Recovered stack creation. Changed directories and
+        // changed parent classification are not evidence that a visible artwork was lost.
+        if root.verify().is_err() || !inventory.iter().all(RecoveryInventory::verify)
+            || visible().as_ref() != Some(&shown) || root.verify().is_err()
+            || !lost.iter().chain(&in_place).chain(&unnamed_stacks).all(|c| c.verify(&self.root))
+        {
             return 0;
         }
-        let stack = self.root.join(fresh_name());
-        // named first: moved into a folder without its name file, they would be lost again
-        if fs::create_dir(&stack).is_err() {
-            return 0; // never erase or use a preexisting candidate
+        for target in unnamed_stacks {
+            if root.verify().is_ok() && target.verify(&self.root) {
+                let _ = stack_lost_its_name(target.path());
+            }
         }
+        for target in in_place {
+            if root.verify().is_ok() && target.verify(&self.root) {
+                let _ = mend_artwork(target.path());
+            }
+        }
+        if lost.is_empty() { return 0; }
+        let stack = self.root.join(fresh_name());
+        // named first: if storage refuses, do not mend or move a lost source.
+        if root.verify().is_err() || fs::create_dir(&stack).is_err() { return 0; }
+        let Ok(destination) = DuplicateDir::capture(&stack) else { return 0; };
         if !write_stack_name(&stack, RECOVERED) {
-            let _ = fs::remove_dir(&stack);
+            if destination.verify().is_ok() { let _ = fs::remove_dir(&stack); }
             return 0;
         }
         let moved = lost.iter().filter(|a| {
-            let destination = stack.join(name_of(a));
-            recovery_owned(&self.root, a) && read_artwork(a).is_some() && duplicate_missing(&destination)
-                && fs::rename(a, destination).is_ok()
+            let source = a.path();
+            let into = stack.join(name_of(source));
+            if root.verify().is_err() || destination.verify().is_err() || !a.verify(&self.root)
+                || (read_artwork(source).is_some() && recovery_visible_location(&self.root, source))
+                || !duplicate_missing(&into) {
+                return false;
+            }
+            mend_artwork(source) && root.verify().is_ok() && destination.verify().is_ok()
+                && a.verify(&self.root) && duplicate_missing(&into) && fs::rename(source, into).is_ok()
         }).count();
+        if moved == 0 {
+            // If still a verified, empty owned stack, the existing nonrecursive prune is safe.
+            if destination.verify().is_ok() { let _ = self.prune_empty_stack(&stack); }
+            return 0;
+        }
         // first in the gallery
         if let Some(snapshot) = self.order(&self.root) {
             snapshot.commit(&moved(&snapshot.names, &name_of(&stack), 0), None);

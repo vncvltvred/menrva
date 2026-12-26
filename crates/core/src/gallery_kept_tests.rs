@@ -999,6 +999,53 @@ fn what_cant_be_deleted_stays_whole_and_is_told_once() {
 
 /// Gallery Recovery runs while the actual duplicate has a completely copied first child, but
 /// the enclosing stack's held journal and absent name marker mean it is not a lost artwork.
+/// Both phases of Recovery must be complete before a genuinely hidden source or even a
+/// recoverable damaged file can move. The named direct stack's published member is never "lost".
+#[test]
+fn recovery_refuses_interrupted_visible_and_hidden_inventory_before_any_mutation() {
+    let root = root("recovery-interrupted-inventory");
+    let store = open(&root);
+    let a = artwork(&store, "A", None);
+    let b = artwork(&store, "B", None);
+    let stack = PathBuf::from(store.stack(vec![a, b.clone()]));
+    let keeper = PathBuf::from(artwork(&store, "Keeper", None));
+    let deep = keeper.join("hidden");
+    fs::create_dir(&deep).unwrap();
+    fs::write(deep.join("artwork.json"), br#"{"name":"Lost","document":{"width":64,"height":32}}"#).unwrap();
+    fs::write(deep.join("unknown-note"), b"retain").unwrap();
+    let another = PathBuf::from(artwork(&store, "Other", None)).join("unknown-parent");
+    fs::create_dir(&another).unwrap();
+    fs::create_dir(another.join("marker-child")).unwrap();
+    store.list(None);
+    let before = files_in(&root);
+    let b_name = Path::new(&b).file_name().unwrap();
+    crate::gallery::listing_hook::with_missing(&stack, b_name, || {
+        assert_eq!(store.recover_lost_artworks(), 0);
+    });
+    assert_eq!(files_in(&root), before);
+    assert!(stack.join(b_name).join("artwork.json").is_file());
+    assert!(deep.join("unknown-note").is_file());
+    crate::gallery::listing_hook::with_missing(&another, std::ffi::OsStr::new("marker-child"), || {
+        assert_eq!(store.recover_lost_artworks(), 0);
+    });
+    assert_eq!(files_in(&root), before);
+    crate::gallery::listing_hook::with_missing(&deep, std::ffi::OsStr::new("unknown-note"), || {
+        assert_eq!(store.recover_lost_artworks(), 0);
+    });
+    assert_eq!(files_in(&root), before);
+    assert_eq!(store.recover_lost_artworks(), 1);
+    assert!(stack.join(b_name).join("artwork.json").is_file());
+    let recovered = store.list(None).into_iter().find_map(|e| match e {
+        GalleryEntry::Stack { name, artworks, .. } if name == "Recovered Artworks" => Some(artworks),
+        _ => None,
+    }).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].name, "Lost");
+    assert_eq!(fs::read(Path::new(&recovered[0].dir).join("unknown-note")).unwrap(), b"retain");
+    assert_eq!(store.recover_lost_artworks(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Genuine unmarked data elsewhere still goes to the normal Recovered Artworks stack.
 #[test]
 fn active_stack_duplicate_children_are_never_taken_by_gallery_recovery() {
