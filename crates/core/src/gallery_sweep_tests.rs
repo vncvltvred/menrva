@@ -138,13 +138,12 @@ fn dir_link(to: &Path, link: &Path) -> bool {
 fn opening_the_gallery_takes_a_folder_left_a_week_and_leaves_one_left_six_days() {
     let root = root("week");
     let store = open(&root);
-    let stack = store.stack(vec![
-        PathBuf::from(store.new_folder(None)).to_string_lossy().into_owned(),
-        PathBuf::from(store.new_folder(None)).to_string_lossy().into_owned(),
-    ]);
-    // (the stack's two folders made artworks, so it stays a stack)
-    for e in fs::read_dir(&stack).unwrap().flatten().filter(|e| e.path().is_dir()) {
-        put(&e.path(), "artwork.json", doc("In the stack").as_bytes());
+    let stack = store.stack(Vec::new());
+    // Seed first-save folders directly in the test-owned stack. The production
+    // Stack operation no longer moves unpublished reservations.
+    for _ in 0..2 {
+        let dir = PathBuf::from(store.new_folder(Some(stack.clone())));
+        put(&dir, "artwork.json", doc("In the stack").as_bytes());
     }
     let now = SystemTime::now();
     let week = [left(&store, None), left(&store, Some(stack.clone()))];
@@ -410,10 +409,11 @@ fn a_folder_goes_alone_and_a_stack_without_its_name_is_never_looked_into() {
     let root = root("same-name");
     let store = open(&root);
     let now = SystemTime::now();
-    let stack = PathBuf::from(store.stack(vec![
-        PathBuf::from(store.new_folder(None)).to_string_lossy().into_owned(),
-        PathBuf::from(store.new_folder(None)).to_string_lossy().into_owned(),
-    ]));
+    let stack = PathBuf::from(store.stack(Vec::new()));
+    // These are intentionally unpublished fixture folders, not draggable art.
+    for _ in 0..2 {
+        let _ = store.new_folder(Some(stack.to_string_lossy().into_owned()));
+    }
     let orphan = left(&store, None);
     let name = orphan.file_name().unwrap().to_owned();
     // its namesake in the stack: an artwork, saved, its time-lapse beside it
