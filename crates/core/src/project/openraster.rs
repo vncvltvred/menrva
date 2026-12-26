@@ -74,7 +74,7 @@ enum Entry{
     Paint{props:Props,path:String,x:i32,y:i32},
     Group{props:Props,children:Vec<Entry>},
 }
-struct Stack{w:u32,h:u32,dpi:u32,title:Option<String>,entries:Vec<Entry>,paths:BTreeSet<String>}
+struct Stack{w:u32,h:u32,dpi:u32,legacy:bool,title:Option<String>,entries:Vec<Entry>,paths:BTreeSet<String>}
 struct Limits{nodes:usize,selected:usize,paths:BTreeSet<String>}
 fn read_tree(n:Node<'_, '_>,depth:usize,l:&mut Limits)->Result<Entry>{
     l.nodes+=1;
@@ -116,7 +116,7 @@ fn parse_stack(bytes:&[u8])->Result<Stack>{
     let root=xml.root_element();
     if root.tag_name().name()!="image"{return Err(invalid());}
     attributes(root,&["w","h","version","xres","yres","name"])?;
-    if !matches!(root.attribute("version"),Some("0.0.1"|"0.0.2"|"0.0.3"|"0.0.4"|"0.0.5"|"0.0.6")){
+    if !matches!(root.attribute("version"),None|Some("0.0.1"|"0.0.2"|"0.0.3"|"0.0.4"|"0.0.5"|"0.0.6")){
         return Err(unsupported());
     }
     let(w,h)=(number(root.attribute("w"))?,number(root.attribute("h"))?);
@@ -134,15 +134,52 @@ fn parse_stack(bytes:&[u8])->Result<Stack>{
     if stack.tag_name().name()!="stack"{return Err(invalid());}
     attributes(*stack,&[])?;
     let mut limits=Limits{nodes:0,selected:0,paths:BTreeSet::new()};
-    let entries=children(*stack)?.into_iter().map(|n|read_tree(n,1,&mut limits)).collect::<Result<Vec<_>>>()?;
+    let nested=children(*stack)?;
+    // A legacy versionless producer may omit a group's isolation mode
+    // even for pass-through groups. Only admit flat legacy raster stacks;
+    // the explicitly versioned group's existing rules remain unchanged.
+    let legacy=root.attribute("version").is_none();
+    if legacy&&nested.iter().any(|n|n.tag_name().name()=="stack"){
+        return Err(unsupported());
+    }
+    let entries=nested.into_iter().map(|n|read_tree(n,1,&mut limits)).collect::<Result<Vec<_>>>()?;
+    // Restrict versionless imports to the independently verified flat,
+    // zero-offset dialect; explicit modern ORA keeps its offset support.
+    if legacy&&entries.iter().any(|entry|!matches!(entry,Entry::Paint{x:0,y:0,..})){return Err(unsupported());}
     if limits.paths.is_empty()||full as u64*limits.paths.len() as u64>MAX_TOTAL{return Err(limit());}
     let title=root.attribute("name").map(name).transpose()?;
-    Ok(Stack{w,h,dpi,title,entries,paths:limits.paths})
+    Ok(Stack{w,h,dpi,legacy,title,entries,paths:limits.paths})
 }
 
 struct Image{w:u32,h:u32,rgba:Vec<u8>}
 #[derive(Default)]
-struct Tags{srgb:bool,icc:bool,gamma:bool,chrm:bool}
+struct Tags{srgb:bool,icc:bool,gamma:bool,chrm:bool,background:bool,exif:bool}
+// Admit only the observed legacy thumbnail-only Exif shape: a valid
+// TIFF header, an empty main image IFD, and a bounded optional thumbnail
+// IFD table. No EXIF orientation/profile/geometry is applied or inferred.
+// A nonempty primary IFD remains unsupported, including rotation tags.
+fn thumbnail_only_exif(data:&[u8])->bool{
+    let little=match data.get(..4){Some(b"II*\0")=>true,Some(b"MM\0*")=>false,_=>return false};
+    let u16_at=|i:usize|->Option<u16>{
+        let a:[u8;2]=data.get(i..i.checked_add(2)?)?.try_into().ok()?;
+        Some(if little{u16::from_le_bytes(a)}else{u16::from_be_bytes(a)})
+    };
+    let u32_at=|i:usize|->Option<u32>{
+        let a:[u8;4]=data.get(i..i.checked_add(4)?)?.try_into().ok()?;
+        Some(if little{u32::from_le_bytes(a)}else{u32::from_be_bytes(a)})
+    };
+    let Some(primary)=u32_at(4).map(|n|n as usize)else{return false};
+    if primary<8||u16_at(primary)!=Some(0){return false;}
+    let Some(next)=primary.checked_add(2).and_then(u32_at).map(|n|n as usize)else{return false};
+    if next==0{return true;}
+    if next<primary.saturating_add(6){return false;}
+    let Some(count)=u16_at(next).map(|n|n as usize)else{return false};
+    if count>256{return false;}
+    let Some(end)=next.checked_add(2).and_then(|v|v.checked_add(count*12))else{return false};
+    // Don't decode the thumbnail or traverse its metadata; only accept
+    // a complete table and no additional image IFD chain.
+    u32_at(end)==Some(0)
+}
 fn be32(b:&[u8])->Result<u32>{Ok(u32::from_be_bytes(b.try_into().map_err(|_|invalid())?))}
 fn png_tags(bytes:&[u8])->Result<Tags>{
     if bytes.len()>MAX_PNG||!bytes.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(invalid());}
@@ -164,7 +201,7 @@ fn png_tags(bytes:&[u8])->Result<Tags>{
             b"IHDR" if count==1&&n==13=>(),
             b"IDAT"=>{idat=true;},
             b"IEND" if n==0&&idat&&end+4==bytes.len()=>{
-                if tags.icc&&tags.srgb||((tags.gamma||tags.chrm)&&!(tags.srgb||tags.icc)){return Err(unsupported());}
+                if tags.icc&&tags.srgb||((tags.gamma||tags.chrm||tags.exif)&&!(tags.srgb||tags.icc)){return Err(unsupported());}
                 return Ok(tags);
             }
             b"sRGB" if !idat&&!tags.srgb&&n==1&&data.first().is_some_and(|v|*v<=3)=>tags.srgb=true,
@@ -181,6 +218,12 @@ fn png_tags(bytes:&[u8])->Result<Tags>{
                 if actual!=[31270,32900,64000,33000,30000,60000,15000,6000]{return Err(unsupported());}
                 tags.chrm=true;
             }
+            // bKGD is only a presentation suggestion, not stored layer
+            // pixels or alpha. Accept the exact RGB(A) eight-bit form.
+            b"bKGD" if !idat&&!tags.background&&n==6&&
+                bytes.get(24)==Some(&8)&&matches!(bytes.get(25),Some(2|6))&&
+                data.chunks_exact(2).all(|v|v.first()==Some(&0))=>tags.background=true,
+            b"eXIf" if !idat&&!tags.exif&&n<=1024*1024&&thumbnail_only_exif(data)=>tags.exif=true,
             // Non-pixel descriptive metadata is not an artwork/layer owner.
             // The stack carries DPI; text and timestamps are not rendered.
             b"pHYs"|b"tIME"|b"tEXt"|b"zTXt"|b"iTXt" if n<=1024*1024=>(),
@@ -282,7 +325,7 @@ fn archive(path:&Path)->Result<(ZipReader<'static>,Stack)>{
 }
 
 struct Import<'a>{
-    zip:&'a ZipReader<'static>,w:u32,h:u32,template:Layer,next:u64,
+    zip:&'a ZipReader<'static>,w:u32,h:u32,legacy:bool,template:Layer,next:u64,
     layers:Vec<Layer>,pixels:Vec<(LayerId,Vec<u8>)>,selected:Option<LayerId>,
 }
 impl Import<'_>{
@@ -299,6 +342,7 @@ impl Import<'_>{
             Entry::Paint{props,path,x,y}=>{
                 let layer=self.owner(props,LayerKind::Paint,parent);
                 let image=decode_png(&self.zip.read(path).ok_or_else(invalid)?)?;
+                if self.legacy&&(image.w!=self.w||image.h!=self.h){return Err(unsupported());}
                 self.pixels.push((layer.id,offset(image,self.w,self.h,*x,*y)?));
                 self.layers.push(layer);
             }
@@ -316,7 +360,7 @@ impl Import<'_>{
 pub fn open(path:&Path,file_name:&str)->Result<Arc<CanvasSession>>{
     let(zip,stack)=archive(path)?;
     let template=Document::new(stack.w,stack.h).layers().first().cloned().ok_or_else(invalid)?;
-    let mut into=Import{zip:&zip,w:stack.w,h:stack.h,template,next:1,
+    let mut into=Import{zip:&zip,w:stack.w,h:stack.h,legacy:stack.legacy,template,next:1,
         layers:Vec::new(),pixels:Vec::new(),selected:None};
     for entry in stack.entries.iter().rev(){into.entry(entry,None)?;}
     let selected=into.selected.or_else(||into.layers.iter().rev().find(|l|l.kind==LayerKind::Paint).map(|l|l.id)).ok_or_else(invalid)?;
@@ -592,6 +636,90 @@ mod tests{
         assert_eq!(gpu.errors(),0);
         drop(bg_session);drop(s);std::fs::remove_dir_all(root).unwrap();
         eprintln!("OPENRASTER NATIVE EXECUTED: real nested render, offset, hidden/locked layers, DPI, ordinary native project and ORA roundtrip, visible background, unsupported refusal");
+    }
+
+    #[test]
+    fn actual_openraster_gimp_304_full_canvas_preserves_pixels_and_refuses_inconsistent_offset(){
+        use crate::history_size_tests::{gpu,show,text};
+        let gpu=gpu().expect("actual native GPU required for independent GIMP witness");
+        let dir=root("openraster-gimp304");
+        let source=dir.join("gimp.ora");
+        let original=include_bytes!("../../tests/fixtures/openraster/gimp-3.0.4-full-canvas.ora");
+        std::fs::write(&source,original).unwrap();
+        let session=open(&source,"GIMP witness").unwrap();show(&session,&gpu);
+        {
+            let mut guard=session.shared.lock();let state=&mut *guard;
+            let(c,g)=(state.canvas.as_mut().unwrap(),state.gpu.as_ref().unwrap());
+            c.render(g,&mut state.doc,None);
+            assert_eq!((state.doc.width(),state.doc.height()),(16,12));
+            assert!(!state.doc.background_visible);
+            let layers=state.doc.layers();
+            assert_eq!(layers.iter().map(|l|l.name.as_str()).collect::<Vec<_>>(),["Rouge – étude","Blue test"]);
+            let red=c.read_layer(g,layers[0].id).unwrap();
+            let blue=c.read_layer(g,layers[1].id).unwrap();
+            let merged=c.read_composite(g).unwrap();
+            for y in 0..12{for x in 0..16{
+                let r=if (1..7).contains(&x)&&(1..7).contains(&y){[255,0,0,255]}else{[0;4]};
+                let b=if (8..12).contains(&x)&&(2..6).contains(&y){[0,0,255,255]}else{[0;4]};
+                let i=(y*16+x)*4;
+                assert_eq!(red[i..i+4],r);assert_eq!(blue[i..i+4],b);
+                assert_eq!(merged[i..i+4],if b[3]>0{b}else{r});
+            }}
+        }
+        let target=dir.join("roundtrip.ora");session.export_openraster(text(&target)).unwrap();
+        let (zip,_)=archive(&target).unwrap();
+        let checked=decode_png(&zip.read(MERGED).unwrap()).unwrap();
+        assert_eq!((checked.w,checked.h),(16,12));
+        assert_eq!(&checked.rgba[(11*16+15)*4..(11*16+16)*4],&[0;4]);
+        let bad=dir.join("inconsistent-offset.ora");
+        let original_bad=include_bytes!("../../tests/fixtures/openraster/gimp-3.0.4-offset-inconsistent.ora");
+        std::fs::write(&bad,original_bad).unwrap();
+        assert!(open(&bad,"inconsistent").is_err());
+        assert_eq!(std::fs::read(&source).unwrap(),original);
+        assert_eq!(std::fs::read(&bad).unwrap(),original_bad);
+        assert_eq!(gpu.errors(),0);
+        drop(session);std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("GIMP 3.0.4 OPENRASTER NATIVE EXECUTED: real exported layers, all pixel/alpha expectations, Unicode, no background fill, inconsistent offset refusal");
+    }
+
+    #[test]
+    fn openraster_legacy_metadata_admission_stays_bounded(){
+        assert!(parse_stack(br#"<image w="2" h="2"><stack><layer src="data/x.png"/></stack></image>"#).is_ok());
+        assert!(parse_stack(br#"<image version="9" w="2" h="2"><stack><layer src="data/x.png"/></stack></image>"#).is_err());
+        assert!(thumbnail_only_exif(b"II*\0\x08\0\0\0\0\0\0\0\0\0"));
+        // TIFF primary IFD with a real nonidentity orientation entry.
+        assert!(!thumbnail_only_exif(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"));
+        assert!(!thumbnail_only_exif(b"II*\0\xff\xff\xff\xff"));
+        assert!(!thumbnail_only_exif(b"II*\0\x08\0\0\0\0\0\xff\xff\xff\xff"));
+        let dir=root("openraster-gimp-metadata");
+        let path=dir.join("original.ora");
+        std::fs::write(&path,include_bytes!("../../tests/fixtures/openraster/gimp-3.0.4-full-canvas.ora")).unwrap();
+        let(zip,_)=archive(&path).unwrap();
+        let png=zip.read("data/000.png").unwrap();
+        let replace=|kind:&[u8;4],body:&[u8]|{
+            let mut i=8;
+            loop {
+                let n=be32(&png[i..i+4]).unwrap() as usize;
+                if &png[i+4..i+8]==kind {
+                    let mut chunk=Vec::new();
+                    chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                    chunk.extend_from_slice(kind);chunk.extend_from_slice(body);
+                    let crc=procraft_engine::zip::crc32(&chunk[4..]);
+                    chunk.extend_from_slice(&crc.to_be_bytes());
+                    let mut out=png[..i].to_vec();out.extend_from_slice(&chunk);out.extend_from_slice(&png[i+n+12..]);
+                    return out;
+                }
+                i+=n+12;
+            }
+        };
+        let valid=decode_png(&png).unwrap();
+        let changed=decode_png(&replace(b"bKGD",&[0,42,0,3,0,19])).unwrap();
+        assert_eq!(changed.rgba,valid.rgba);
+        assert!(decode_png(&replace(b"bKGD",&[1,0,0,0,0,0])).is_err());
+        assert!(decode_png(&replace(b"bKGD",&[0,0])).is_err());
+        assert!(decode_png(&replace(b"eXIf",b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0")).is_err());
+        assert!(decode_png(&replace(b"gAMA",&[0,0,0,1])).is_err());
+        drop(zip);std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
