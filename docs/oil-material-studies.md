@@ -24,7 +24,9 @@ linear sRGB before clipping, and gamut status. An out-of-gamut or unverified
 display result does not become a native paint color. An explicit in-gamut
 preview selection only changes the next sRGB brush color, including the
 existing RGB Live Oil brush; the current artwork and material history do not
-change. It does not assign a spectral material to the canvas.
+change. It does not assign a spectral material to the canvas. A separate explicit
+immutable palette preparation and native Wet Material mode can do that; see
+[Full-spectrum Wet Material and chronological oil](spectral-chronological-material.md).
 
 Numerical context: [Kubelka's two-flux theory](https://opg.optica.org/josa/abstract.cfm?uri=josa-38-5-448),
 [effective absorption/scattering determination](https://pubmed.ncbi.nlm.nih.gov/19531287/),
@@ -32,7 +34,8 @@ Numerical context: [Kubelka's two-flux theory](https://opg.optica.org/josa/abstr
 [oil-paint calibration limits](https://www.nature.com/articles/s40494-018-0181-6).
 Data: [CIE D65](https://doi.org/10.25039/CIE.DS.hjfjmt59) and
 [CIE 1931](https://doi.org/10.25039/CIE.DS.xvudnb9b), both separately licensed
-CC BY-SA 4.0. Original files were used for validation only.
+CC BY-SA 4.0. Original files are not bundled. In the native spectral material mode, the
+explicitly admitted source bytes are retained in the artwork and history.
 
 ## Oil Curing
 
@@ -63,5 +66,6 @@ Research: [Thomson, Oxygen Starvation in Paint and Other Films](https://www.nati
 Deformable Live Oil round, flat and fan contacts are documented separately in
 [live oil relief](live-oil-relief.md). They work through the real native paint
 path; exact spectral pigments and aged chemistry are not inferred from their
-existing RGB/relief storage. Wet-film material transport is a subsequent owner
-integration, not completed by the studies above.
+existing RGB/relief storage. Wet-film material transport and chronological material are separately owned
+native modes: see [Wet Material](wet-material.md) and [Full-spectrum Wet Material
+and chronological oil](spectral-chronological-material.md).

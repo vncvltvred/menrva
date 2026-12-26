@@ -32,8 +32,8 @@ pigment identities or fresh wet paint.
    rewet fixed material and repeating the same absolute target is a no-op.
 
 The setting action uses the selected sample's model network fraction, not a
-chemical history reconstructed from the painting. An actual chronology shared
-by independently aged wet material is a further model/owner. No wall-clock
+chemical history reconstructed from the painting. A separate explicitly selected [chronological material owner](spectral-chronological-material.md)
+retains actual modeled age cohorts; it does not reconstruct this older material's history. No wall-clock
 timer mutates a project merely by sitting open or reopening.
 
 ## Material and display
@@ -53,7 +53,8 @@ the same four authored K/S profiles used by Pigment Lab. Thickness, bounded
 directional relief and actual mobile fraction affect the display. The
 three-band proxy is not full 81-band CIE spectral projection, measured
 pigment, calibrated physical optics or solved three-dimensional fluid flow.
-It is separate from the exact 81-band reference calculation in Pigment Lab,
+It is separate from the exact 81-band reference calculation in Pigment Lab and
+the separately admitted [full-spectrum native material](spectral-chronological-material.md),
 which deliberately admits actual colorimetric source tables before making an
 sRGB preview. Raw stock is never modified to fit the display.
 

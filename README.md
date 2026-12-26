@@ -12,6 +12,30 @@
 ## Fork deviations
 Fork pretty much features a [Munsell Colour system](https://en.wikipedia.org/wiki/Munsell_color_system) and small changes based on Colour Theory and Perception. May get PR'ed. Separated from main repo incase I would like to add more features; don't want CI to bother them!
 
+### Scientific painting and colour (desktop fork)
+
+- [Munsell atlas and Colour Study](docs/munsell-colour-atlas.md): the real sparse
+  Munsell renotation lattice, colour comparison, gamut alternatives, exact
+  notation, contextual and appearance experiments, and study palettes.
+- [Scientific Atelier](docs/scientific-atelier.md): editable value/edge studies,
+  independent references, [optical experiments](docs/optical-studies.md),
+  [Paper / Tooth](docs/paper-tooth-studio.md), and model pigment/film studies.
+- [Oil Studio](docs/oil-studio.md): 100 editable native oil-inspired brushes;
+  [Live Oil Relief](docs/live-oil-relief.md): retained amount/relief and deformable
+  contacts in the native painting path.
+- [Wet Material](docs/wet-material.md): actual finite pigment/binder amounts,
+  wet contact transport and explicit sample setting, with exact save/undo.
+- [Full-spectrum material and chronological oil](docs/spectral-chronological-material.md):
+  optional 81-band immutable pigment palette, distinct depth-resolved age cohorts,
+  explicit chemistry time, aged pickup/redeposition, and 24-bundle continuous contact.
+
+The scientific studies are independent of artwork unless an explicit action
+commits a color, material, or other supported change. The live material owners
+are bounded experimental models, not laboratory-calibrated paint chemistry.
+They preserve exact retained state rather than silently converting ordinary RGB
+or unsupported legacy material. The linked documentation states the admitted
+canvas sizes, source requirements, physics approximations and platform limits.
+
 <p align="center">
   <a href="https://github.com/bearcraft-studios/procraft/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/bearcraft-studios/procraft"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>

@@ -1,0 +1,113 @@
+# Full-spectrum Wet Material and chronological oil
+
+ProCraft has separate native material owners. The original ordinary RGB paint
+and Live Oil Relief remain independent. Wet Material (increment 02) has a
+finite four-pigment/binder field, a three-band illustrative display proxy and
+the optional sample setting target. Full spectral material adds an immutable
+four-spectrum palette to a newly admitted material layer. Chronological
+material additionally keeps an explicit age book. Nothing guesses the
+identity, spectrum or age of existing RGB pixels or older material stores.
+
+## Prepare and paint
+
+1. Start with a genuinely blank ordinary paint layer in a built-in sRGB
+   canvas no larger than 1024 × 1024. Existing incompatible stores, selections,
+   symmetry, assisted drawing and transforms are refused.
+2. In **Scientific Atelier → Pigment Lab**, keep the four authored virtual
+   curves or separately import compatible K/S coefficient CSVs. Supply the
+   original CIE D65 and CIE 1931 2° CSVs. The original data files are checked
+   against the same exact source hashes as the reference study. All four slots
+   must have the same accepted protocol; specify the assumed depth-to-length
+   scale, then explicitly choose **Prepare immutable palette**.
+3. In **Wet Material**, select **Full spectral material**. Optionally select
+   **Track chronological curing** before activation. A bound layer keeps the
+   existing recipe and mode; reopening it does not require loading the
+   original files again. The selected four slots have the source names rather
+   than being inferred from the ordinary brush's RGB. Activation and draft
+   preparation alone do not paint or mint a material owner.
+4. Select the finite brush load, binder share, pigment slot and contact. The
+   optional continuous analytic contact uses 24 independently compliant
+   virtual fibre bundles with pressure, tilt and causal drag. It is distinct
+   from the cached contact bank. The native pressure/opacity is applied once.
+5. Paint using the native pen path. A bounded complete stroke commits at lift.
+   Actual mobile and fixed stock remains separate from display RGB. Existing
+   palette-only material retains the finite wet transport rules. An age-tracked
+   stroke can pick up different aged mobile lots and redeposit them on later
+   contact, carrying their original age. Earlier fixed paint cannot be moved.
+   Older paint left on the brush at lift is recorded as export, never quietly
+   treated as new supply.
+
+A bound palette is immutable for the life of the layer. Preparing another
+palette in Pigment Lab does not change the material. Ordinary RGB preview
+selection remains a separate action. Exact source CSV and reference table
+bytes are retained inside the native material project and history, not merely
+local file paths. If you share the project, those source bytes travel with it.
+The CIE files originate from [D65](https://doi.org/10.25039/CIE.DS.hjfjmt59)
+and [1931](https://doi.org/10.25039/CIE.DS.xvudnb9b), each CC BY-SA 4.0;
+no standards data is bundled with the app.
+
+## Chronological curing
+
+Each admitted new lot is born at the current explicit layer clock. Choose a
+virtual oil/medium, depth, initial oxygen and conditioning before introducing
+the brush load. A cohort retains its own eight-cell depth-resolved model of
+oxygen exposure, irreversible oxidative network formation and separate
+volatile loss. Choose explicit hypothetical temperature, humidity, boundary
+oxygen and exposure, then **Advance retained material time**. Ticks are fixed
+model subdivisions; the display uses model hours (eight ticks per hour).
+There is no wall-clock progression.
+
+The cohort clock and film parameters survive subsequent paint contacts. Actual
+mobile-to-fixed material transfer follows the modeled network fraction, with
+exact channel conservation; volatile loss can advance chemistry and affect
+workability without falsely converting material to fixed stock. A metadata-only
+clock step is a real undoable edit. The absolute sample setting target is
+unavailable in chronological mode.
+
+The bounded sparse ledger permits at most 64 cohorts, four different cohorts
+in any one cell, 65,536 nonempty cell/cohort fragments, and at most 4096 time
+ticks per action, with a tighter actual work cap. Age-paint strokes have a
+512-dab / 1,048,576 contact-cell budget. Untracked directional advection and
+leveling are deliberately disabled in chronological mode until they can
+transport every age lot exactly. Palette-only wet material still supports
+those operations. Exceeding a budget or failing a validation refuses the
+whole operation rather than thinning, replacing or discarding material.
+
+## Optical, scientific and performance limits
+
+Full-spectrum projection calculates all 81 bands from 380 through 780 nm
+with separate K and S. It mixes coefficients by the actual retained stocks,
+not display RGB; an exact composition cache avoids repeated solves without
+quantizing the quantities. There is a hard 8,192 unique composition budget in
+each native bounded region. The model emits display sRGB and one alpha value,
+so wavelength-selective transmission through arbitrary underlying RGB art
+cannot be exactly represented. Relief and sheen are illustrative display
+overlays, not measured material optics. Imported coefficient provenance is
+declared by the user; neither source hashes nor the solver measure real paint.
+
+This is a reduced virtual chemistry model, not a calibrated laboratory oil
+formulation, timing recommendation, physical geometry or continuum fluid
+solver. It does not simulate all hydrolysis, long-term oxidation, cracking,
+wrinkling, shrinkage, genuinely coupled oxygen competition between mixed
+formulations, or independent real fibre geometry. The 24 contacts are virtual
+bundle elements, not a deformable 3D brush mesh. See the scientific references
+in [Oil material studies](oil-material-studies.md).
+
+Both raw and visible fields, the immutable spectral source and the age book
+(if present) use one atomic transaction and a distinct kind-4 native store.
+PCSTORE/3 and conditional history version 5 bind exact bodies, owner, revision
+and raw plane bytes. A corrupt history can fall back to a separate valid current
+store; it cannot invent paint age or swap recipes. Ordinary edits that flatten
+material do not invent new spectral/chemical metadata. Crop currently flattens
+the new visible side while retaining the undoable prior exact material.
+
+A streaming canonical raw-plane verification replaces redundant copying,
+decoding and re-encoding. In an alternating release-mode numerical benchmark
+of exact same input, verification of a 1024² sparse scattered 65,536-fragment
+layer took 6.26 ms median versus 34.07 ms previously (full metadata decoding
+and verification 9.49 ms versus 38.28 ms; 18 samples each). It still compares
+every actual plane byte, with the same strict malformed-pixel error precedence.
+These are isolated cloud CPU measurements, not paint FPS or physical GPU
+qualification. Native texture commits retain private whole-layer staging for
+rollback. A bounded compact read witness skips duplicate precommit readback
+only when the original kind-3 owner/rectangle/version is exact.

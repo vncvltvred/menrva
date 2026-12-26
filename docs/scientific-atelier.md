@@ -1,9 +1,12 @@
 # Scientific Atelier
 
-Canvas Actions → View study → Scientific Atelier opens a read-only desktop study
-workspace. The original canvas, brush, layer stack, and undo history remain
-independent. The study works on bounded snapshots, not on a painting's native
-pixel grid at arbitrary scale.
+Canvas Actions → View study → Scientific Atelier opens the desktop scientific
+workspace. Its reference and comparison tabs remain read-only and independent
+of the original canvas, brush, layer stack and undo history. The study works on
+bounded snapshots, not on a painting's native pixel grid at arbitrary scale.
+The separate [Wet Material](wet-material.md) and [full-spectrum chronological
+material](spectral-chronological-material.md) controls explicitly admit native
+painting owners and can change the actual material only on a deliberate action.
 
 - **Scale:** inspect linear relative luminance at multiple coverage-weighted
   resolutions. Odd image dimensions preserve their contributing areas; missing
