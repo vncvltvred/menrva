@@ -32,7 +32,7 @@ mod notes;
 
 use procraft_plugin::files::{FolderFile, Place};
 use procraft_plugin::gallery::{self, Document, Placing};
-use procraft_plugin::serde_json::{Map, Value};
+use procraft_plugin::serde_json::{Map, Value, json};
 use procraft_plugin::{Error, LogLevel, Plugin, call, events, files, timers, ui};
 
 use notes::{Notes, Plan, Record, Stamp};
@@ -271,11 +271,12 @@ impl StorageFolder {
                 }
             },
         };
-        match procraft_plugin::document::export(Some(id), &Place::Folder(FOLDER.to_owned(), file)) {
-            Ok(written) => {
+        match export_fingerprinted(id, &Place::Folder(FOLDER.to_owned(), file)) {
+            Ok((written, sha256)) => {
                 log(LogLevel::Info, &format!("{} kept in the folder", written.name));
                 let record = Record {
                     stamp: Some(Stamp { size: written.size, modified: written.modified }),
+                    sha256,
                     artwork: Some(id.to_owned()),
                     // what it was as the plan was made, before it was written: saved again
                     // meanwhile, it counts as changed
@@ -351,7 +352,14 @@ impl StorageFolder {
         let read = self.notes();
         let mut notes = read.clone();
         let theirs: Vec<&FolderFile> = listing.iter().filter(|e| self.brings(&e.name)).collect();
-        notes.follow_renames(&listing, &theirs);
+        notes.follow_renames(&listing, &theirs, |entry| {
+            let proof = call("files.fingerprint", &json!({ "folder": FOLDER, "path": entry.name })).ok()?;
+            let hash = proof.get("sha256").and_then(Value::as_str)?;
+            (proof.get("name").and_then(Value::as_str) == Some(entry.name.as_str())
+                && proof.get("size").and_then(Value::as_u64) == Some(entry.size)
+                && proof.get("modified").and_then(Value::as_i64) == Some(entry.modified)
+                && notes::valid_sha256(hash)).then(|| hash.to_owned())
+        });
         for entry in theirs {
             if notes.unchanged(entry) {
                 continue;
@@ -364,19 +372,20 @@ impl StorageFolder {
             let from = Place::Folder(FOLDER.to_owned(), entry.name.clone());
             // changed on both sides: both kept, what came as a copy beside the gallery's
             let beside = |old: &Document| {
-                gallery::import(&from, Placing::Beside(&old.document), Some(COPY_NAMED))
-                    .map(|_| Record { stamp: Some(Stamp::of(entry)), ..record.clone() })
+                import_fingerprinted(entry, &from, Placing::Beside(&old.document), Some(COPY_NAMED))
+                    .map(|(_, sha256)| Record { stamp: Some(Stamp::of(entry)), sha256, ..record.clone() })
             };
             let made = match (local, unchanged) {
                 // newer there, the same here: it comes in over the gallery's copy, in its place;
                 // opened or changed as the file was read (a big one takes a while), both are kept
-                (Some(old), true) => match gallery::import(&from, Placing::Replace(&old.document), None) {
+                (Some(old), true) => match import_fingerprinted(entry, &from, Placing::Replace(&old.document), None) {
                     Err(e) if e.code == "busy" => beside(old),
-                    made => made.map(|new| brought_record(entry, &new)),
+                    made => made.map(|(new, sha256)| brought_record(entry, &new, sha256)),
                 },
                 (Some(old), false) => beside(old),
                 // one the gallery doesn't have
-                (None, _) => gallery::import(&from, Placing::New, None).map(|new| brought_record(entry, &new)),
+                (None, _) => import_fingerprinted(entry, &from, Placing::New, None)
+                    .map(|(new, sha256)| brought_record(entry, &new, sha256)),
             };
             match made {
                 Ok(record) => {
@@ -401,11 +410,45 @@ impl StorageFolder {
     }
 }
 
+// Optional host reply fields deliberately use the existing raw SDK capability: older hosts omit
+// them, and every unrelated bundled plugin retains its existing SDK/source receipt.
+fn export_fingerprinted(id: &str, to: &Place) -> procraft_plugin::Result<(procraft_plugin::document::Exported, Option<String>)> {
+    let reply = call("document.export", &json!({ "document": id, "format": "document", "to": to.to_json() }))?;
+    let sha256 = reply.get("sha256").and_then(Value::as_str).filter(|s| notes::valid_sha256(s)).map(str::to_owned);
+    let exported = procraft_plugin::serde_json::from_value(reply)
+        .map_err(|e| Error { code: "bad_reply".into(), message: e.to_string() })?;
+    Ok((exported, sha256))
+}
+
+fn import_fingerprinted(
+    entry: &FolderFile, from: &Place, placing: Placing<'_>, suffix: Option<&str>,
+) -> procraft_plugin::Result<(Document, Option<String>)> {
+    let mut args = from.to_json();
+    match placing {
+        Placing::New => {}
+        Placing::Beside(id) => args["beside"] = json!(id),
+        Placing::Replace(id) => args["replace"] = json!(id),
+    }
+    if let Some(suffix) = suffix {
+        args["suffix"] = json!(suffix);
+    }
+    let reply = call("gallery.import", &args)?;
+    let sha256 = if reply.get("source_size").and_then(Value::as_u64) == Some(entry.size) {
+        reply.get("source_sha256").and_then(Value::as_str).filter(|s| notes::valid_sha256(s)).map(str::to_owned)
+    } else {
+        None
+    };
+    let new = procraft_plugin::serde_json::from_value(reply)
+        .map_err(|e| Error { code: "bad_reply".into(), message: e.to_string() })?;
+    Ok((new, sha256))
+}
+
 /// What is noted of the folder's file `entry` once it came in as document `new`: the two the same
 /// as they are now.
-fn brought_record(entry: &FolderFile, new: &Document) -> Record {
+fn brought_record(entry: &FolderFile, new: &Document, sha256: Option<String>) -> Record {
     Record {
         stamp: Some(Stamp::of(entry)),
+        sha256,
         artwork: Some(new.document.clone()),
         revision: Some(new.revision.clone()),
         named: Some(new.file_name.clone()),

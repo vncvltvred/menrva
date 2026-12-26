@@ -594,7 +594,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             not_counted(state, |state| folder_call(state, method, &args))
         }
         "files.folders" | "files.note" | "files.set_note" => folder_call(state, method, &args),
-        "files.copy" => {
+        "files.copy" | "files.fingerprint" => {
             state.before_long_call();
             not_counted(state, |state| folder_call(state, method, &args))
         }

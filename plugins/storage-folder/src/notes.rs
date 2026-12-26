@@ -24,6 +24,8 @@ impl Stamp {
 pub struct Record {
     /// The file as it last wrote or read it.
     pub stamp: Option<Stamp>,
+    /// Exact staged content, if the host could attest it (never inferred from a stamp).
+    pub sha256: Option<String>,
     /// The document it is a copy of, by the app's id for it, and that document's revision when the
     /// two were the same: none for a file that is no document's now (it comes in again if it
     /// changes).
@@ -78,6 +80,7 @@ impl Notes {
             };
             let record = Record {
                 stamp,
+                sha256: text("sha256").filter(|s| valid_sha256(s)),
                 artwork: text("artwork"),
                 revision: text("revision").or_else(before),
                 named: text("named"),
@@ -99,6 +102,9 @@ impl Notes {
                 if let Some(s) = r.stamp {
                     entry.insert("size".into(), s.size.into());
                     entry.insert("modified_ms".into(), s.modified.into());
+                }
+                if let Some(hash) = &r.sha256 {
+                    entry.insert("sha256".into(), hash.clone().into());
                 }
                 if let Some(a) = &r.artwork {
                     entry.insert("artwork".into(), a.clone().into());
@@ -197,8 +203,12 @@ impl Notes {
     /// Files of a document's renamed in the folder as they were, by another device whose document
     /// was renamed (a sync app carries a rename across as one, its size and time kept), followed:
     /// the note of the file goes with it, and nothing comes in. Only where it can be told for sure:
-    /// a file noted gone, and one file it never had there just as that one was.
-    pub fn follow_renames(&mut self, listing: &[FolderFile], files: &[&FolderFile]) {
+    /// a uniquely missing note and newcomer with the same stamp AND exact staged content hash.
+    /// Missing legacy fingerprints, ambiguity, and unverifiable bytes are not renames.
+    pub fn follow_renames(
+        &mut self, listing: &[FolderFile], files: &[&FolderFile],
+        mut fingerprint: impl FnMut(&FolderFile) -> Option<String>,
+    ) {
         let gone: Vec<String> = self
             .files
             .iter()
@@ -212,12 +222,19 @@ impl Notes {
                 gone.iter().filter(|g| self.files.get(*g).is_some_and(|r| r.stamp == stamp)).cloned().collect();
             let newcomers = new.iter().filter(|e| Some(Stamp::of(e)) == stamp).count();
             if let ([was], 1) = (was.as_slice(), newcomers)
+                && let Some(expected) = self.files.get(was).and_then(|r| r.sha256.as_ref())
+                && self.files.values().filter(|r| r.sha256.as_ref() == Some(expected)).count() == 1
+                && fingerprint(entry).as_ref() == Some(expected)
                 && let Some(record) = self.files.remove(was)
             {
                 self.files.insert(entry.name.clone(), record);
             }
         }
     }
+}
+
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Whether `file` is named `base` with `ext`, or with a number after it (`sep` between).
@@ -241,6 +258,7 @@ mod tests {
     fn mine(name: &str, stamp: (u64, i64), revision: &str, named: &str) -> (String, Record) {
         let record = Record {
             stamp: Some(Stamp { size: stamp.0, modified: stamp.1 }),
+            sha256: None,
             artwork: Some("a1".into()),
             revision: Some(revision.into()),
             named: Some(named.into()),
@@ -299,15 +317,31 @@ mod tests {
     #[test]
     fn a_file_renamed_there_as_it_was_is_followed_only_when_it_is_sure() {
         let (old, _) = mine("Cat.procraft", (10, 5), "4", "Cat");
-        let start = || Notes { files: [mine(&old, (10, 5), "4", "Cat")].into_iter().collect() };
+        let hash = "a".repeat(64);
+        let start = || {
+            let mut item = mine(&old, (10, 5), "4", "Cat");
+            item.1.sha256 = Some(hash.clone());
+            Notes { files: [item].into_iter().collect() }
+        };
         let renamed = [file("Lion.procraft", 10, 5)];
         let mut n = start();
-        n.follow_renames(&renamed, &renamed.iter().collect::<Vec<_>>());
+        n.follow_renames(&renamed, &renamed.iter().collect::<Vec<_>>(), |_| Some(hash.clone()));
         assert!(n.files.contains_key("Lion.procraft") && !n.files.contains_key("Cat.procraft"));
+        // Same stamp alone, a legacy note or failed proof must never reassign.
+        for actual in [None, Some("b".repeat(64))] {
+            let mut n = start();
+            n.follow_renames(&renamed, &renamed.iter().collect::<Vec<_>>(), |_| actual.clone());
+            assert!(n.files.contains_key("Cat.procraft") && !n.files.contains_key("Lion.procraft"));
+        }
+        let mut legacy = start();
+        legacy.files.get_mut("Cat.procraft").unwrap().sha256 = None;
+        legacy.follow_renames(&renamed, &renamed.iter().collect::<Vec<_>>(), |_| panic!("no legacy proof to verify"));
+        assert!(legacy.files.contains_key("Cat.procraft"));
+        assert_eq!(Notes::read(&start().to_json()), start());
         // two just like it: no telling which
         let two = [file("Lion.procraft", 10, 5), file("Tiger.procraft", 10, 5)];
         let mut n = start();
-        n.follow_renames(&two, &two.iter().collect::<Vec<_>>());
+        n.follow_renames(&two, &two.iter().collect::<Vec<_>>(), |_| panic!("ambiguous stamp"));
         assert!(n.files.contains_key("Cat.procraft"));
     }
 }

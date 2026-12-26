@@ -24,6 +24,8 @@ serde_json = "1"
 log = "0.4"
 # entries of plugin files, inflated
 miniz_oxide = "0.8"
+# Streaming fingerprints of exact staged document bytes (already pinned in the app workspace).
+sha2 = "0.10.9"
 # The interpreter: no code is made at run time, which the iPad wouldn't allow. Portable dispatch: the
 # default's tail calls can overflow the stack on a long module, which ends the process.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }

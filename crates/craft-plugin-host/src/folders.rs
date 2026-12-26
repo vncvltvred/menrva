@@ -168,6 +168,10 @@ pub const MOST_GRANTS: usize = 16;
 /// The most bytes one `files.read` or `files.write` of a granted folder moves.
 pub const MOST_FILE: usize = 256 << 20;
 
+/// Limit the *extra* verification read for a potential rename (normal explicit import remains
+/// available for larger documents). No megabyte-scale plugin-memory transfer is needed.
+pub const MOST_FINGERPRINT: u64 = 1 << 30;
+
 /// A folder granted: where the picker said it is, and what to call it on the plugin's card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
@@ -561,6 +565,32 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
             std::fs::write(&file.0, &bytes).map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
             let written = access.write_whole(location, name, &file.0).map_err(|e| e.to_api())?;
             Ok(entry_json(&written))
+        }
+        "files.fingerprint" => {
+            let name = named(args, "path")?;
+            let exact = || -> Result<FolderEntry, ApiError> {
+                let listed = access.list(location).map_err(|e| e.to_api())?;
+                let mut matching = listed.into_iter().filter(|e| e.name == name);
+                let found = matching.next().ok_or_else(|| ApiError::not_found(format!("no file `{name}` there")))?;
+                if matching.next().is_some() {
+                    return Err(ApiError::refused("ambiguous folder listing"));
+                }
+                Ok(found)
+            };
+            let before = exact()?;
+            if before.size > MOST_FINGERPRINT {
+                return Err(ApiError::new("too_big", "file exceeds the rename verification limit"));
+            }
+            let staged = passing(at.scratch)?;
+            access.read_whole(location, name, staged.path()).map_err(|e| e.to_api())?;
+            if std::fs::metadata(staged.path()).map_err(|e| ApiError::refused(e.to_string()))?.len() != before.size {
+                return Err(ApiError::refused("the file's size changed during verification"));
+            }
+            let (size, sha256) = crate::digest::file_sha256(staged.path()).map_err(|e| ApiError::refused(e.to_string()))?;
+            if size != before.size || exact()? != before {
+                return Err(ApiError::refused("the file changed during verification"));
+            }
+            Ok(json!({ "name": before.name, "size": size, "modified": before.modified_ms, "sha256": sha256 }))
         }
         "files.rename" => {
             let (from, to) = (named(args, "path")?, named(args, "to")?);

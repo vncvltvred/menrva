@@ -190,6 +190,8 @@ pub(crate) fn revision_of(dir: &Path) -> Option<String> {
 struct Record {
     /// The file as the app last wrote or read it.
     stamp: Option<Stamp>,
+    /// Exact staged bytes last written or imported, when known (legacy notes have none).
+    sha256: Option<String>,
     /// The artwork it is a copy of, by its folder's name, and what that artwork was when the two
     /// were the same: none for a file that is no artwork's now (it comes in again if it changes).
     artwork: Option<String>,
@@ -234,6 +236,8 @@ impl Records {
             let changes = entry.get("artwork_changes").and_then(serde_json::Value::as_u64);
             let record = Record {
                 stamp: stamp("size", "modified_ms"),
+                sha256: entry.get("sha256").and_then(serde_json::Value::as_str)
+                    .filter(|s| craft_plugin_host::text::sha_digits(s)).map(str::to_owned),
                 artwork: entry.get("artwork").and_then(serde_json::Value::as_str).map(str::to_owned),
                 artwork_key: changes
                     .map(ArtworkKey::Changes)
@@ -259,6 +263,9 @@ impl Records {
                 if let Some(s) = r.stamp {
                     entry.insert("size".into(), s.size.into());
                     entry.insert("modified_ms".into(), s.modified.into());
+                }
+                if let Some(hash) = &r.sha256 {
+                    entry.insert("sha256".into(), hash.clone().into());
                 }
                 if let Some(a) = &r.artwork {
                     entry.insert("artwork".into(), a.clone().into());
@@ -825,12 +832,14 @@ impl Folders {
                 return if live { Outcome::NotNow } else { Outcome::Failed };
             }
         }
+        let fingerprint = craft_plugin_host::digest::file_sha256(&staged).ok();
         let written = access.write_whole(target.location.clone(), file.clone(), staged.to_string_lossy().into_owned());
         let _ = std::fs::remove_file(&staged);
         let Some(entry) = self.noted(written) else { return Outcome::Failed };
         log::info!("{} kept in the folder of {}", entry.name, target.key);
         let record = Record {
             stamp: Some(Stamp::of(&entry)),
+            sha256: fingerprint.filter(|(size, _)| *size == entry.size).map(|(_, hash)| hash),
             artwork: Some(id),
             artwork_key: Some(key),
             named: Some(named),
@@ -957,7 +966,20 @@ impl Folders {
                 !e.name.starts_with('.') && ext.is_some_and(|x| BROUGHT_EXTENSIONS.contains(&x.as_str()))
             })
             .collect();
-        follow_renames(&mut records, &listing, &packages);
+        follow_renames(&mut records, &listing, &packages, |entry| {
+            if entry.size > craft_plugin_host::folders::MOST_FINGERPRINT {
+                return None;
+            }
+            let stage = craft_plugin_host::folders::passing(work).ok()?;
+            access.read_whole(target.location.clone(), entry.name.clone(), stage.path().to_string_lossy().into_owned()).ok()?;
+            if std::fs::metadata(stage.path()).ok()?.len() != entry.size {
+                return None;
+            }
+            let (size, hash) = craft_plugin_host::digest::file_sha256(stage.path()).ok()?;
+            let listed = access.list(target.location.clone()).ok()?;
+            let mut matching = listed.iter().filter(|e| e.name == entry.name);
+            (size == entry.size && matching.next() == Some(entry) && matching.next().is_none()).then_some(hash)
+        });
         for entry in packages {
             if records.unchanged(entry) {
                 continue;
@@ -988,6 +1010,8 @@ impl Folders {
                     continue;
                 }
             }
+            let sha256 = craft_plugin_host::digest::file_sha256(&staged).ok()
+                .filter(|(size, _)| *size == entry.size).map(|(_, hash)| hash);
             // looked at only now the package is read: that can take a while (a folder kept on another
             // machine), and the artwork may have been opened or changed meanwhile
             let unchanged = local.as_deref().is_some_and(as_it_was);
@@ -999,20 +1023,20 @@ impl Folders {
                     let as_it_was = as_it_was(old.as_path());
                     if !as_it_was || put_over(store, old, &new).is_none() {
                         brought.copies += 1;
-                        return Record { stamp: Some(Stamp::of(entry)), ..record.clone() };
+                        return Record { stamp: Some(Stamp::of(entry)), sha256: sha256.clone(), ..record.clone() };
                     }
                     brought.updated += 1;
-                    brought_record(entry, &new)
+                    brought_record(entry, &new, sha256.clone())
                 }),
                 // changed on both sides: kept both, what came as a copy beside the gallery's
                 (Some(_), false) => bring_package(store, &staged, &into, Some(COPY_NAMED)).map(|_| {
                     brought.copies += 1;
-                    Record { stamp: Some(Stamp::of(entry)), ..record.clone() }
+                    Record { stamp: Some(Stamp::of(entry)), sha256: sha256.clone(), ..record.clone() }
                 }),
                 // one the gallery doesn't have
                 (None, _) => bring_package(store, &staged, &root, None).map(|new| {
                     brought.added += 1;
-                    brought_record(entry, &new)
+                    brought_record(entry, &new, sha256.clone())
                 }),
             };
             let _ = std::fs::remove_file(&staged);
@@ -1100,9 +1124,10 @@ fn work_on(me: &Weak<Folders>) {
 
 /// What the app knows of the folder's file `entry` once it came into the gallery as the artwork
 /// in `dir`: the two the same as they are now.
-fn brought_record(entry: &FolderEntry, dir: &Path) -> Record {
+fn brought_record(entry: &FolderEntry, dir: &Path, sha256: Option<String>) -> Record {
     Record {
         stamp: Some(Stamp::of(entry)),
+        sha256,
         artwork: Some(folder_name(dir)),
         artwork_key: ArtworkKey::of(dir),
         named: Some(crate::project::export_file_name(artwork_name(dir), true)),
@@ -1113,8 +1138,12 @@ fn brought_record(entry: &FolderEntry, dir: &Path) -> Record {
 /// Files of an artwork's renamed in the folder as they were, by another device whose artwork was
 /// renamed (a sync app carries a rename across as one, its size and time kept), followed: the
 /// app's note of the file goes with it, and nothing comes in. Only where it can be told for sure:
-/// a file the app noted gone, and one package it never had there just as that one was.
-fn follow_renames(records: &mut Records, listing: &[FolderEntry], packages: &[&FolderEntry]) {
+/// a uniquely missing note and newcomer with the same stamp AND exact staged content hash.
+/// Legacy notes, mismatching bytes, and unavailable verification never transfer ownership.
+fn follow_renames(
+    records: &mut Records, listing: &[FolderEntry], packages: &[&FolderEntry],
+    mut fingerprint: impl FnMut(&FolderEntry) -> Option<String>,
+) {
     let gone: Vec<String> = records
         .files
         .iter()
@@ -1128,6 +1157,9 @@ fn follow_renames(records: &mut Records, listing: &[FolderEntry], packages: &[&F
             gone.iter().filter(|g| records.files.get(*g).is_some_and(|r| r.stamp == stamp)).cloned().collect();
         let newcomers = new.iter().filter(|e| Some(Stamp::of(e)) == stamp).count();
         if let ([was], 1) = (was.as_slice(), newcomers)
+            && let Some(expected) = records.files.get(was).and_then(|r| r.sha256.as_ref())
+            && records.files.values().filter(|r| r.sha256.as_ref() == Some(expected)).count() == 1
+            && fingerprint(entry).as_ref() == Some(expected)
             && let Some(record) = records.files.remove(was)
         {
             log::info!("{was} renamed {} in a plugin's folder: followed", entry.name);

@@ -138,6 +138,32 @@ pub fn sha256(data: &[u8]) -> String {
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
+/// Byte count and SHA-256 of a locally staged regular file, without reading the entire file
+/// into memory. The returned count is the actual stream length, not a provider's claim.
+pub fn file_sha256(path: &std::path::Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Error, ErrorKind, Read};
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if n == 0 {
+            break;
+        }
+        size = size.checked_add(n as u64).ok_or_else(|| Error::new(ErrorKind::InvalidData, "file too large"))?;
+        hash.update(buffer.get(..n).ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid read length"))?);
+    }
+    Ok((size, format!("{:x}", hash.finalize())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

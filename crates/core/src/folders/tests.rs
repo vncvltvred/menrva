@@ -503,6 +503,7 @@ fn a_package_is_named_after_its_artwork_and_never_goes_over_a_file_the_app_didnt
     // its own, as written: written over once it changed here, else left as it is
     let mine = |stamp: (u64, i64), changes: u64, named: &str| Record {
         stamp: Some(Stamp { size: stamp.0, modified: stamp.1 }),
+        sha256: None,
         artwork: Some("a".to_owned()),
         artwork_key: Some(Changes(changes)),
         named: Some(named.to_owned()),
@@ -560,6 +561,7 @@ fn what_was_noted_reads_leniently_and_another_folder_starts_afresh() {
         "A.procraft".to_owned(),
         Record {
             stamp: Some(Stamp { size: 1, modified: 2 }),
+            sha256: Some("a".repeat(64)),
             artwork: Some("x".to_owned()),
             artwork_key: Some(ArtworkKey::Changes(3)),
             named: Some("A".to_owned()),
@@ -1428,6 +1430,55 @@ fn a_file_renamed_in_the_folder_by_another_device_is_followed_not_brought_in_aga
         app.save_over(&gallery[0].1, "Wyvern", [4, 4, 4, 255]);
         app.saved(&gallery[0].1);
         assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+    });
+}
+
+#[test]
+fn same_stamp_unrelated_folder_package_keeps_its_own_artwork_and_bytes() {
+    on_both(|_edition| {
+        let app = App::new("renamed-unrelated", &["keep_artworks", "bring_in"]);
+        // Two real, independently readable packages. Equalize only their ZIP comment length,
+        // not their actual document bytes: a deterministic collision in size/time metadata.
+        let mut old = package_bytes("Dragon", [2, 4, 6, 255]);
+        let mut unrelated = package_bytes("Wyvern", [7, 9, 11, 255]);
+        let size = old.len().max(unrelated.len());
+        for bytes in [&mut old, &mut unrelated] {
+            let end = bytes.len();
+            assert_eq!(&bytes[end - 22..end - 18], b"PK\x05\x06");
+            assert_eq!(&bytes[end - 2..], &[0, 0]);
+            bytes[end - 2..end].copy_from_slice(&u16::try_from(size - end).unwrap().to_le_bytes());
+            bytes.resize(size, 0);
+        }
+        assert_ne!(old, unrelated);
+        assert_eq!(package_says(&old), ("Dragon".into(), [2, 4, 6, 255]));
+        assert_eq!(package_says(&unrelated), ("Wyvern".into(), [7, 9, 11, 255]));
+        app.written_elsewhere("Dragon.procraft", &old);
+        let imported = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((imported.added, imported.updated, imported.copies), (1, 0, 0));
+        let original = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+        let from = app.folder.join("Dragon.procraft");
+        let to = app.folder.join("Wyvern.procraft");
+        let time = std::fs::metadata(&from).unwrap().modified().unwrap();
+        std::fs::remove_file(&from).unwrap();
+        std::fs::write(&to, &unrelated).unwrap();
+        std::fs::File::options().write(true).open(&to).unwrap().set_modified(time).unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), time);
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (1, 0, 0));
+        let gallery = app.gallery();
+        assert_eq!(gallery.len(), 2);
+        assert!(gallery.iter().any(|(n, d)| n == "Dragon" && d == &original));
+        let other = gallery.iter().find(|(n, _)| n == "Wyvern").unwrap().1.clone();
+        assert_ne!(original, other);
+        assert_eq!(artwork_colour(&original), [2, 4, 6, 255]);
+        assert_eq!(artwork_colour(&other), [7, 9, 11, 255]);
+        app.save_over(&original, "Dragon", [33, 44, 55, 255]);
+        app.saved(&original);
+        let files = app.folder_files();
+        assert_eq!(files.get("Wyvern.procraft"), Some(&unrelated), "never overwrite an unrelated file");
+        assert_eq!(package_says(files.get("Dragon_2.procraft").unwrap()), ("Dragon".into(), [33, 44, 55, 255]));
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        assert_eq!(artwork_colour(&other), [7, 9, 11, 255]);
     });
 }
 

@@ -714,7 +714,7 @@ fn a_plugin_writing_out_files_after_a_change_keeps_no_stroke_waiting_for_them() 
     let plugins = Plugins::new();
     s.use_plugins(Arc::clone(&plugins));
     let mut plugin = reaching(&plugins);
-    for method in ["files.copy", "files.zip", "files.unzip", "document.export", "gallery.import"] {
+    for method in ["files.copy", "files.fingerprint", "files.zip", "files.unzip", "document.export", "gallery.import"] {
         assert!(plugin.changing().is_some());
         assert_eq!(s.shared.lock().plugin_stepping, 1);
         // (refused here, with nothing to write: the step is over before it is tried)

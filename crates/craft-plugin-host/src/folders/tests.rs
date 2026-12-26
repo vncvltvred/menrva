@@ -44,6 +44,43 @@ fn grants_are_kept_with_the_plugin_each_folder_once() {
 }
 
 #[test]
+fn folder_fingerprint_refuses_short_reads_and_a_changed_listing() {
+    struct Changed {
+        short: bool,
+        read: std::sync::atomic::AtomicBool,
+    }
+    impl FolderAccess for Changed {
+        fn list(&self, _: &str) -> Result<Vec<FolderEntry>, FolderError> {
+            let modified_ms = if !self.short && self.read.load(std::sync::atomic::Ordering::SeqCst) { 2 } else { 1 };
+            Ok(vec![FolderEntry { name: "A.doc".into(), size: 4, modified_ms }])
+        }
+        fn read_whole(&self, _: &str, _: &str, to: &Path) -> Result<(), FolderError> {
+            self.read.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::write(to, if self.short { &b"ab"[..] } else { &b"abcd"[..] }).unwrap();
+            Ok(())
+        }
+        fn write_whole(&self, _: &str, _: &str, _: &Path) -> Result<FolderEntry, FolderError> {
+            panic!("fingerprints must not write the remote file")
+        }
+        fn rename(&self, _: &str, _: &str, _: &str) -> Result<FolderEntry, FolderError> {
+            panic!("fingerprints must not rename the remote file")
+        }
+    }
+    let store = dir("fingerprint-fault");
+    let scratch = store.join("scratch");
+    let mut grants = Grants::default();
+    let handle = grants.grant("provider", "Sync").unwrap();
+    for short in [true, false] {
+        let access = Changed { short, read: std::sync::atomic::AtomicBool::new(false) };
+        let at = FolderCall { grants: &grants, access: Some(&access), scratch: &scratch, data: None, storage: &Files };
+        let reply = call("files.fingerprint", &json!({ "folder": handle, "path": "A.doc" }), &at);
+        assert_eq!(reply.map_err(|e| e.code), Err("refused"));
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+#[test]
 fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own() {
     let (store, folder) = (dir("store"), dir("folder"));
     let mut grants = Grants::default();
@@ -69,6 +106,12 @@ fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own
     assert_eq!(std::fs::read(folder.join("Cat.art")).unwrap(), b"cat");
     let read = call("files.read", &on(json!({ "path": "Cat.art" })), &at).unwrap();
     assert_eq!(read["data"].as_str().and_then(crate::text::base64_decode), Some(b"cat".to_vec()));
+    let proof = call("files.fingerprint", &on(json!({ "path": "Cat.art" })), &at).unwrap();
+    assert_eq!(proof["sha256"], crate::digest::sha256(b"cat"));
+    assert_eq!(proof["size"], 3);
+    assert_eq!(proof["modified"], written["modified"]);
+    assert_eq!(call("files.fingerprint", &json!({ "folder": "f9", "path": "Cat.art" }), &at).map_err(|e| e.code), Err("not_found"));
+    assert_eq!(call("files.fingerprint", &on(json!({ "path": "../Cat.art" })), &at).map_err(|e| e.code), Err("bad_arguments"));
     let renamed = call("files.rename", &on(json!({ "path": "Cat.art", "to": "Dog.art" })), &at).unwrap();
     assert_eq!(renamed["name"], "Dog.art");
     let listed = call("files.list", &on(json!({})), &at).unwrap();

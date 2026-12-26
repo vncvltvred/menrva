@@ -162,6 +162,12 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             let to = args.get("to").filter(|t| !t.is_null()).map(|t| Place::of(t, at)).transpose()?;
             let file = passing(at.scratch)?;
             let exported = access.export(document, format, file.path()).map_err(|e| e.to_api())?;
+            // For a granted folder remember the exact bytes exported, before writing them.
+            let fingerprint = if matches!(&to, Some(Place::Folder { .. })) {
+                Some(crate::digest::file_sha256(file.path()).map_err(|e| ApiError::refused(e.to_string()))?)
+            } else {
+                None
+            };
             let mut answer = match to {
                 Some(to) => to.write_from(file.path(), at.storage)?,
                 None => {
@@ -175,6 +181,11 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             if let Some(fields) = answer.as_object_mut() {
                 fields.insert("revision".into(), json!(exported.revision));
                 fields.insert("extension".into(), json!(exported.extension));
+                if let Some((size, sha256)) = fingerprint
+                    && fields.get("size").and_then(Value::as_u64) == Some(size)
+                {
+                    fields.insert("sha256".into(), json!(sha256));
+                }
             }
             Ok(answer)
         }
@@ -191,6 +202,7 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                 (None, Some(suffix)) => Naming::Suffixed(suffix),
                 (None, None) => Naming::AsItCame,
             };
+            let mut fingerprint = None;
             let entry = match opt_text(args, "data")? {
                 Some(data) => {
                     let file = opt_text(args, "file")?.ok_or_else(|| ApiError::bad("`file` names what `data` is"))?;
@@ -214,13 +226,23 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     };
                     let before = held()?;
                     let (local, _passing) = from.local(at.scratch)?;
+                    if matches!(&from, Place::Folder { .. }) {
+                        fingerprint = Some(crate::digest::file_sha256(&local).map_err(|e| ApiError::refused(e.to_string()))?);
+                    }
                     if held()? != before {
                         return Err(DocumentError::Busy("it changed as the file was read".into()).to_api());
                     }
                     access.import(&local, &from.name(), placing, naming)
                 }
             };
-            Ok(entry.map_err(|e| e.to_api())?.to_json())
+            let mut answer = entry.map_err(|e| e.to_api())?.to_json();
+            if let Some((size, sha256)) = fingerprint
+                && let Some(fields) = answer.as_object_mut()
+            {
+                fields.insert("source_size".into(), json!(size));
+                fields.insert("source_sha256".into(), json!(sha256));
+            }
+            Ok(answer)
         }
         _ => Err(ApiError::unknown_method(method)),
     }

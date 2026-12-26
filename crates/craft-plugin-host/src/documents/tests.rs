@@ -237,6 +237,7 @@ fn a_document_is_written_into_a_granted_folder_or_its_own_or_handed_over() {
     assert_eq!(written["name"], "Cat.doc");
     assert_eq!((written["revision"].as_str(), written["extension"].as_str()), (Some("137"), Some("doc")));
     assert_eq!(written["size"], 12);
+    assert_eq!(written["sha256"], crate::digest::sha256(b"DOC:Cat:meow"));
     assert_eq!(std::fs::read(f.folder.join("Cat.doc")).unwrap(), b"DOC:Cat:meow");
     // into its own folder
     let args = json!({ "document": "a1", "to": { "path": "out/Cat.doc" } });
@@ -301,6 +302,8 @@ fn a_file_comes_in_as_a_new_document_beside_another_or_in_its_place() {
     let args = json!({ "folder": "f1", "path": "Cat.doc", "beside": "a1", "suffix": "from folder" });
     let copy = call("gallery.import", &args, Some(&app), &at).unwrap();
     assert_eq!(copy["name"], "Cat (from folder)");
+    assert_eq!(copy["source_size"], 12);
+    assert_eq!(copy["source_sha256"], crate::digest::sha256(b"DOC:Cat:purr"));
     // in another's place
     let args = json!({ "folder": "f1", "path": "Cat.doc", "replace": "a1" });
     call("gallery.import", &args, Some(&app), &at).unwrap();
