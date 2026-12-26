@@ -698,3 +698,172 @@ fn the_widgets_store_reads_the_gallery_and_takes_nothing_away() {
     assert_eq!(app.most_recent().map(|a| a.name).as_deref(), Some("Saved"));
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The exact Mini Recent Android route constructs a second store with for_reading. Its published
+/// winner must be selected without pruning Mini's empty stack, normalizing either order file,
+/// publishing an interrupted save or re-naming a lost stack. A normal opened-store most_recent
+/// (widget tap, iPad) is observational too.
+#[test]
+fn mini_recent_widget_observes_published_artwork_without_touching_any_gallery_bytes() {
+    let root = root("mini-recent-observation");
+    let phone = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+    let empty = PathBuf::from(phone.stack(Vec::new()));
+    phone.rename_stack(empty.to_string_lossy().into_owned(), "Retained ideas".into());
+    let old = PathBuf::from(phone.new_folder(None));
+    put(&old, "artwork.json", doc("Old").as_bytes());
+    let latest = PathBuf::from(phone.new_folder(None));
+    put(&latest, "artwork.json", doc("Published latest").as_bytes());
+    let group = PathBuf::from(phone.stack(vec![latest.to_string_lossy().into_owned()]));
+    let new = group.join(latest.file_name().unwrap());
+    let now = SystemTime::now();
+    age(&old, now - 2 * DAY);
+    age(&new, now - DAY);
+    let cut = PathBuf::from(phone.new_folder(None));
+    put(&cut, "artwork.3.tmp", doc("Unpublished first save").as_bytes());
+    let hidden = PathBuf::from(phone.new_folder(None));
+    put(&hidden, "artwork.json", doc("Lost name child").as_bytes());
+    let lost = PathBuf::from(phone.stack(vec![hidden.to_string_lossy().into_owned()]));
+    fs::remove_file(lost.join("stack.json")).unwrap();
+    // Stale order and deliberately missing empty order: observations must not fix either.
+    put(&root, "order.txt", format!("never-there\n{}\n", old.file_name().unwrap().to_string_lossy()).as_bytes());
+    put(&group, "order.txt", b"missing-child\n");
+    put(&lost, "order.txt", b"not-touched\n");
+    fs::remove_file(empty.join("order.txt")).unwrap();
+    let before = tree(&root);
+    let widget = ArtworkStore::for_reading(root.to_string_lossy().into_owned());
+    // This is the actual Android widget call (not a substitute list invocation). The old
+    // implementation removes the empty stack on this exact call, deterministically.
+    let first = widget.most_recent().expect("a published artwork");
+    assert!(empty.join("stack.json").is_file(), "the Recent widget deleted the Mini empty stack");
+    assert_eq!(tree(&root), before, "the Recent widget changed saved Gallery bytes");
+    assert_eq!(Path::new(&first.dir), new.as_path());
+    assert!(widget.list(None).iter().any(|e| matches!(e, GalleryEntry::Stack { dir, name, artworks }
+        if Path::new(dir) == empty.as_path() && name == "Retained ideas" && artworks.is_empty())));
+    for _ in 0..3 {
+        for store in [&widget, &phone] {
+            let recent = store.most_recent().expect("a published artwork");
+            assert_eq!(Path::new(&recent.dir), new.as_path());
+            assert_eq!(recent.name, "Published latest");
+        }
+        assert_eq!(tree(&root), before, "a Recent traversal changed Gallery bytes or names");
+    }
+    // The user actively opens the Mini Gallery: maintenance of a complete local list remains,
+    // including the recoverable first save and missing stack marker, but its empty stack stays.
+    let entries = phone.list(None);
+    assert!(entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.name == "Unpublished first save")));
+    assert!(cut.join("artwork.json").is_file());
+    assert!(lost.join("stack.json").is_file());
+    assert!(empty.join("stack.json").is_file());
+    assert_ne!(tree(&root), before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// An explicit Full list keeps its old empty-stack policy only for a real, complete, app-created
+/// stack containing the owned metadata alone. Neither extra files nor hidden folders are erased.
+#[test]
+fn full_explicit_pruning_keeps_unowned_extra_or_unreadable_stack_content() {
+    let root = root("full-safe-empty-prune");
+    let app = open(&root);
+    let old = PathBuf::from(app.stack(Vec::new()));
+    let unknown = PathBuf::from(app.stack(Vec::new()));
+    put(&unknown, "notes.txt", b"preserve these bytes");
+    let hidden = PathBuf::from(app.stack(Vec::new()));
+    put(&hidden, &format!(".{}.deleted/artwork.json", crate::gallery::fresh_name()), b"preserve hidden");
+    let malformed = PathBuf::from(app.stack(Vec::new()));
+    put(&malformed, "stack.json", b"invalid");
+    let foreign_named = root.join("someone else's folder");
+    put(&foreign_named, "stack.json", br#"{"name":"Foreign empty"}"#);
+    let forward = PathBuf::from(app.stack(Vec::new()));
+    put(&forward, "stack.json", br#"{"name":"Future","other":"keep"}"#);
+    let hold = [&unknown, &hidden, &malformed, &foreign_named, &forward];
+    let before: Vec<_> = hold.iter().map(|d| tree(d)).collect();
+
+    // Recency on an opened Full store must not trigger the Full empty-stack pruning policy.
+    assert!(app.most_recent().is_none());
+    assert!(old.is_dir());
+    app.list(None);
+    assert!(!old.exists(), "complete explicit Full listing no longer prunes a genuinely empty stack");
+    for (d, before) in hold.iter().zip(before) {
+        assert!(d.is_dir(), "uncertain stack was removed: {d:?}");
+        // Normalizing its own order is allowed only with a complete valid named stack; the
+        // unknown/pending content itself remains byte-identical.
+        let bytes = tree(d);
+        for entry in before.iter().filter(|(n, _)| n != "order.txt") {
+            assert!(bytes.contains(entry), "{d:?} lost {entry:?}");
+        }
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Inject a partial root (exactly the production dropped-entry branch) and a partial child scan,
+/// then verify that both are observational even when the caller owns an opened Full Gallery.
+#[test]
+fn partial_root_or_stack_enumeration_never_prunes_repairs_or_rewrites_order() {
+    use crate::gallery::listing_hook::with_missing;
+    let root = root("partial-observation");
+    let app = open(&root);
+    let empty = PathBuf::from(app.stack(Vec::new()));
+    let saved = PathBuf::from(app.new_folder(None));
+    put(&saved, "artwork.json", doc("Do not lose").as_bytes());
+    let stack = PathBuf::from(app.stack(vec![saved.to_string_lossy().into_owned()]));
+    let inside = stack.join(saved.file_name().unwrap());
+    let cut = PathBuf::from(app.new_folder(None));
+    put(&cut, "artwork.3.tmp", doc("Recover later").as_bytes());
+    put(&root, "order.txt", b"missing-root-name\n");
+    put(&stack, "order.txt", b"missing-stack-name\n");
+    let before = tree(&root);
+
+    with_missing(&root, stack.file_name().unwrap(), || {
+        app.list(None);
+    });
+    assert_eq!(tree(&root), before, "partial root listing mutated a different still-visible entry");
+    with_missing(&stack, inside.file_name().unwrap(), || {
+        app.list(Some(stack.to_string_lossy().into_owned()));
+        app.list(None);
+    });
+    assert_eq!(tree(&root), before, "partial stack listing was mistaken for empty");
+    assert!(empty.is_dir() && inside.join("artwork.json").is_file() && cut.join("artwork.3.tmp").is_file());
+
+    // Positive control: a genuinely complete explicit Full list repairs and prunes, keeping the
+    // real artwork and retaining the recorded presence of its stack.
+    let entries = app.list(None);
+    assert!(!empty.exists() && cut.join("artwork.json").is_file() && inside.join("artwork.json").is_file());
+    assert!(entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir, artworks, .. }
+        if Path::new(dir) == stack.as_path() && artworks.len() == 1 && artworks[0].name == "Do not lose")));
+    assert_ne!(tree(&root), before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A caller-supplied folder is not permission to recover/normalize arbitrary external files; nor
+/// may a symlink inside the actual Gallery become a stack or artwork entry.
+#[test]
+fn foreign_or_linked_listing_is_not_authority_to_read_or_repair_it() {
+    let root = root("foreign-list");
+    let foreign = root.join("..").join(format!("procraft-widget-foreign-{}", crate::gallery::fresh_name()));
+    put(&foreign, "stack.json", br#"{"name":"External"}"#);
+    put(&foreign, "artwork/artwork.3.tmp", doc("Not local").as_bytes());
+    put(&foreign, "order.txt", b"do not normalize\n");
+    let app = open(&root);
+    let empty = PathBuf::from(app.stack(Vec::new()));
+    let before = tree(&foreign);
+    let widget = ArtworkStore::for_reading(root.to_string_lossy().into_owned());
+    let absent = root.join("not-created");
+    let unavailable = ArtworkStore::for_reading(absent.to_string_lossy().into_owned());
+    assert!(unavailable.most_recent().is_none() && unavailable.list(None).is_empty() && !absent.exists());
+    for store in [&app, &widget] {
+        assert!(store.list(Some(foreign.to_string_lossy().into_owned())).is_empty());
+        assert!(store.list(Some(root.join("../").to_string_lossy().into_owned())).is_empty());
+    }
+    assert_eq!(tree(&foreign), before);
+    let link = root.join(crate::gallery::fresh_name());
+    if dir_link(&foreign, &link) {
+        let before_root = tree(&root);
+        assert!(app.list(Some(link.to_string_lossy().into_owned())).is_empty());
+        app.list(None);
+        assert_eq!(tree(&foreign), before);
+        assert_eq!(tree(&root), before_root, "linked/foreign entry permitted root maintenance");
+        assert!(empty.exists());
+    }
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&foreign).unwrap();
+}

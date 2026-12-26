@@ -83,9 +83,9 @@ pub(crate) fn artwork_made(dir: &Path) {
 }
 
 /// Held while the gallery's order or its folders are changed, or its order read to be kept, by any
-/// store in the app (the gallery's, and the home screen widget's reading it at the same moment):
-/// one never writes over what another just kept with an older copy, nor takes away a stack another
-/// is putting an artwork in. A thread holding it may take it again.
+/// opened Gallery store in the app: one never writes over what another just kept with an older
+/// copy, nor takes away a stack another is putting an artwork in. The widget only observes.
+/// A thread holding it may take it again.
 static KEEPING: parking_lot::ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
 
 fn keeping() -> parking_lot::ReentrantMutexGuard<'static, ()> {
@@ -848,6 +848,152 @@ fn folders(at: &Path) -> Vec<PathBuf> {
     )
 }
 
+/// A listing is not a maintenance authorization if enumeration skipped even one entry. Do not
+/// follow links here (including a link to another Gallery). Other mutation owners have their own
+/// folder discovery; this is the exact listing/ordering observation.
+struct ListingFolders {
+    dirs: Vec<PathBuf>,
+    complete: bool,
+}
+
+fn listing_folders(at: &Path) -> ListingFolders {
+    let mut listed = ListingFolders { dirs: Vec::new(), complete: true };
+    let Ok(entries) = fs::read_dir(at) else {
+        listed.complete = false;
+        return listed;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            listed.complete = false;
+            continue;
+        };
+        #[cfg(test)]
+        if listing_hook::skip(at, &entry.file_name()) {
+            listed.complete = false;
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            listed.complete = false;
+            continue;
+        };
+        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) || entry.file_name().to_str().is_none() {
+            listed.complete = false;
+            continue;
+        }
+        if kind.is_dir() && !is_deleted(&entry.path()) {
+            listed.dirs.push(entry.path());
+        }
+    }
+    listed
+}
+
+#[cfg(test)]
+pub(crate) mod listing_hook {
+    use std::cell::RefCell;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static MISSING: RefCell<Option<(PathBuf, OsString)>> = const { RefCell::new(None) };
+    }
+
+    /// Exercise the production partial-enumeration path without depending on chmod/root or timing.
+    pub(crate) fn with_missing<T>(at: &Path, name: &OsStr, run: impl FnOnce() -> T) -> T {
+        struct Clear(Option<(PathBuf, OsString)>);
+        impl Drop for Clear {
+            fn drop(&mut self) { MISSING.with(|s| *s.borrow_mut() = self.0.take()); }
+        }
+        let old = MISSING.with(|s| s.replace(Some((at.to_path_buf(), name.to_os_string()))));
+        let _clear = Clear(old);
+        run()
+    }
+
+    pub(super) fn skip(at: &Path, name: &OsStr) -> bool {
+        MISSING.with(|s| s.borrow().as_ref().is_some_and(|(folder, missing)| folder.as_path() == at && missing.as_os_str() == name))
+    }
+}
+
+/// A regular control file, or a genuinely missing one; None is unknown/foreign (e.g. a link).
+fn listing_control(file: &Path) -> Option<bool> {
+    match fs::symlink_metadata(file) {
+        Ok(m) if m.file_type().is_file() => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        _ => None,
+    }
+}
+
+fn listing_dir(at: &Path) -> bool {
+    fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn listing_controls(dir: &Path) -> Option<(bool, bool)> {
+    if !listing_dir(dir) {
+        return None;
+    }
+    Some((listing_control(&dir.join(ARTWORK_FILE))?, listing_control(&dir.join(STACK_FILE))?))
+}
+
+/// An unreadable, linked or otherwise unexpected order file is not permission to replace it.
+fn listing_saved_order(at: &Path) -> Option<Vec<String>> {
+    match listing_control(&at.join(ORDER_FILE))? {
+        false => Some(Vec::new()),
+        true => fs::read_to_string(at.join(ORDER_FILE))
+            .ok().map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect()),
+    }
+}
+
+/// A first-save repair reads the folder and its layers. Do not start it on a partially enumerated
+/// folder or by following a foreign layers directory. The actual saved-document parser is unchanged.
+fn listing_repair_possible(dir: &Path) -> bool {
+    let scan = listing_folders(dir);
+    if !listing_dir(dir) || !scan.complete {
+        return false;
+    }
+    let layers = dir.join("layers");
+    match fs::symlink_metadata(&layers) {
+        Ok(m) if m.file_type().is_dir() => listing_folders(&layers).complete,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    }
+}
+
+/// A malformed named stack may be projected with the fallback label, but not maintained.
+fn listing_stack_named(dir: &Path) -> bool {
+    listing_control(&dir.join(STACK_FILE)) == Some(true)
+        && fs::read(dir.join(STACK_FILE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|j| j.get("name").and_then(serde_json::Value::as_str).is_some())
+}
+
+/// Preflight only the containers/candidates explicit listing maintenance could change. Ordinary
+/// published artworks need not have their layer trees scanned. A partial root/stack makes that
+/// whole listing observational, before any pruning, recovery or order-file update starts.
+fn listing_inputs_complete(at: &Path, listed: &ListingFolders, top: bool) -> bool {
+    listed.complete && listing_saved_order(at).is_some() && listed.dirs.iter().all(|dir| {
+        let Some((artwork, stack)) = listing_controls(dir) else { return false };
+        if artwork {
+            return true;
+        }
+        if top && stack {
+            return listing_inputs_complete(dir, &listing_folders(dir), false);
+        }
+        if stack {
+            return true; // nested stacks are not listed/repaired as artworks
+        }
+        if !listing_repair_possible(dir) {
+            return false;
+        }
+        // A missing name file can be repaired on a complete direct container. If it does hold
+        // artworks, its subsequent child listing must also be complete before naming it.
+        if top {
+            let children = listing_folders(dir);
+            if children.dirs.iter().any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork)) {
+                return listing_inputs_complete(dir, &children, false);
+            }
+        }
+        true
+    })
+}
+
 /// A folder name no other has: 128 random bits written as a UUID.
 pub(crate) fn fresh_name() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -1070,8 +1216,8 @@ fn mend_artwork(dir: &Path) -> bool {
 }
 
 /// Keeps the order of what is in `at`, whole or not at all: each write beside the file under a name
-/// of its own, so two written at once (the gallery and the home screen's widget each reading it)
-/// can't cut each other's short or take the order away; one that fails leaves it as it was.
+/// of its own, so two opened Gallery stores can't cut each other's short or take the order away;
+/// one that fails leaves it as it was. Observational readers never write the order.
 fn write_order(at: &Path, order: &[String]) {
     let text: String = order.iter().map(|n| format!("{n}\n")).collect();
     let kept = crate::project::write_atomically(&at.join(ORDER_FILE), |p| {
@@ -1097,10 +1243,12 @@ fn write_stack_name(dir: &Path, name: &str) -> bool {
 /// show; not one being made (a copy of a stack, noted until it is whole).
 fn stack_lost_its_name(dir: &Path) -> bool {
     let _keeping = keeping();
-    !dir.join(STACK_FILE).exists()
-        && !dir.join(ARTWORK_FILE).exists()
+    let children = listing_folders(dir);
+    listing_controls(dir) == Some((false, false))
         && !being_made(dir)
-        && folders(dir).iter().any(|d| read_artwork(d).is_some())
+        && listing_inputs_complete(dir, &children, false)
+        && children.dirs.iter().any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork)
+            && read_artwork(d).is_some())
         && write_stack_name(dir, STACK)
 }
 
@@ -1146,6 +1294,8 @@ pub struct ArtworkStore {
     root: PathBuf,
     /// A stack emptied stays, as the phone app keeps it ("0 artworks"); otherwise it goes.
     keep_empty: bool,
+    /// Merely reading an already-open gallery must not run an opened store's list maintenance.
+    maintain_lists: bool,
 }
 
 /// The gallery's folder an artwork saved in `dir` is in: the folder it is in, or that folder's if
@@ -1159,7 +1309,7 @@ impl ArtworkStore {
     /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
     /// a gallery the app has open already).
     pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
-        ArtworkStore { root, keep_empty: false }
+        ArtworkStore { root, keep_empty: true, maintain_lists: false }
     }
 
     fn opened(root: String, keep_empty: bool) -> Arc<ArtworkStore> {
@@ -1180,7 +1330,7 @@ impl ArtworkStore {
                 log::warn!("removing what was deleted before: {e}");
             }
         }
-        ArtworkStore { root, keep_empty: false }
+        ArtworkStore { root, keep_empty: false, maintain_lists: true }
     }
 
     fn at(&self, folder: Option<String>) -> PathBuf {
@@ -1191,78 +1341,190 @@ impl ArtworkStore {
         dir.parent().map_or_else(|| self.root.clone(), Path::to_path_buf)
     }
 
-    fn read_stack(&self, dir: &Path) -> Option<GalleryEntry> {
-        let file = dir.join(STACK_FILE);
-        if !file.is_file() {
-            return None;
+    /// The exact Gallery root, or a real named direct stack. A stale/foreign/nested/link path is
+    /// not a listing of this store, and must never be normalized or repaired.
+    fn owns_listing(&self, at: &Path) -> bool {
+        if !listing_dir(&self.root) {
+            return false;
         }
-        let artworks: Vec<GalleryArtwork> = self
-            .entries(dir)
-            .into_iter()
-            .filter_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => Some(artwork),
-                GalleryEntry::Stack { .. } => None,
-            })
-            .collect();
-        if artworks.is_empty() && !self.keep_empty {
-            // an empty stack goes away; not one holding an artwork being made (its folder would come
-            // back without the stack's name file, hidden) or one that can't be read (recovery's)
-            let _keeping = keeping();
-            if folders(dir).is_empty() {
-                let _ = fs::remove_dir_all(dir);
+        if at == self.root {
+            return true;
+        }
+        use std::path::Component::Normal;
+        let direct = at.strip_prefix(&self.root).ok().is_some_and(|p| {
+            let mut parts = p.components();
+            matches!((parts.next(), parts.next()), (Some(Normal(_)), None))
+        });
+        direct && at.parent() == Some(self.root.as_path()) && !is_deleted(at)
+            && listing_controls(at).is_some_and(|(artwork, stack)| !artwork && stack)
+            && !being_made(at)
+    }
+
+    /// Full explicitly prunes an app-created, truly empty stack. Never infer that from an empty
+    /// *artwork* projection: even a hidden child, foreign file/link or enumeration error keeps it.
+    /// Remove only the two known stack metadata files, then the empty directory, not a subtree.
+    fn prune_empty_stack(&self, dir: &Path) -> bool {
+        use std::io::Write as _;
+        let _keeping = keeping();
+        if !self.owns_listing(dir) || dir == self.root || !is_fresh_name(&name_of(dir)) {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(dir) else { return false };
+        let mut files = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            #[cfg(test)]
+            if listing_hook::skip(dir, &name) { return false; }
+            let Some(name) = name.to_str() else { return false };
+            if !matches!(name, STACK_FILE | ORDER_FILE) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                return false;
             }
-            return None;
+            let path = entry.path();
+            // Stack metadata is small; never discard unusual/unknown large files or malformed names.
+            let cap = if name == STACK_FILE { 1024 * 1024 } else { 16 * 1024 * 1024 };
+            if !entry.metadata().is_ok_and(|m| m.len() <= cap) { return false; }
+            let Ok(bytes) = fs::read(&path) else { return false };
+            if name == STACK_FILE {
+                if !serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                    .is_some_and(|j| j.as_object().is_some_and(|o| o.len() == 1 && o.get("name").is_some_and(|n| n.is_string()))) {
+                    return false;
+                }
+            } else if std::str::from_utf8(&bytes).is_err() {
+                return false;
+            }
+            files.push((path, bytes));
+        }
+        if !files.iter().any(|(p, _)| p.file_name().is_some_and(|n| n == STACK_FILE)) {
+            return false;
+        }
+        // Keep the name marker until last. If an outside writer added something meanwhile and
+        // remove_dir refuses, keep/restore the exact removed metadata without overwriting anyone's
+        // replacement. This is not a recursive deletion, even in that race.
+        files.sort_by_key(|(p, _)| p.file_name().is_some_and(|n| n == STACK_FILE));
+        let mut removed = 0;
+        for (path, bytes) in &files {
+            if listing_control(path) != Some(true) || fs::read(path).ok().as_ref() != Some(bytes)
+                || fs::remove_file(path).is_err() {
+                break;
+            }
+            removed += 1;
+        }
+        if removed == files.len() && fs::remove_dir(dir).is_ok() {
+            return true;
+        }
+        if listing_dir(dir) {
+            for (path, bytes) in files.iter().take(removed) {
+                if listing_control(path) == Some(false) {
+                    if let Err(e) = crate::storage::create_new(path).and_then(|mut f| f.write_all(bytes)) {
+                        log::warn!("empty stack metadata could not be restored: {e}");
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// (Stack projection, complete direct child listing, name actually pruned).
+    fn read_stack(&self, dir: &Path, maintain: bool) -> (Option<GalleryEntry>, bool, bool) {
+        let file = dir.join(STACK_FILE);
+        if !self.owns_listing(dir) {
+            return (None, false, false);
+        }
+        let (entries, complete) = self.entries(dir, maintain);
+        let artworks: Vec<GalleryArtwork> = entries.into_iter().filter_map(|e| match e {
+            GalleryEntry::Artwork { artwork } => Some(artwork),
+            GalleryEntry::Stack { .. } => None,
+        }).collect();
+        if artworks.is_empty() && !self.keep_empty {
+            let removed = maintain && complete && self.prune_empty_stack(dir);
+            return (None, complete, removed);
         }
         let json: Option<serde_json::Value> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let name = json.as_ref().and_then(|j| j.get("name")).and_then(serde_json::Value::as_str).unwrap_or(STACK);
-        Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks })
+        (Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks }), complete, false)
     }
 
-    /// What is in `at` in its order; in the gallery, stacks too. What a run of the app that ended
-    /// left whole but hidden is shown again: an artwork whose first save was cut short once all of
-    /// it was written, and a stack whose name file went.
-    fn entries(&self, at: &Path) -> Vec<GalleryEntry> {
-        let dirs = folders(at);
+    /// Project real published entries. Only an explicit opened-store list with a complete owned
+    /// enumeration can normalize order or publish previously interrupted first saves/stacks.
+    /// Recent artwork and lists on the reading store have no filesystem mutation path.
+    fn entries(&self, at: &Path, allow_maintenance: bool) -> (Vec<GalleryEntry>, bool) {
+        if !self.owns_listing(at) {
+            return (Vec::new(), false);
+        }
+        let mut listed = listing_folders(at);
         let top = at == self.root;
-        let read: Vec<GalleryEntry> = dirs
-            .iter()
-            .filter_map(|d| {
-                if let Some(artwork) = read_artwork(d) {
-                    return Some(GalleryEntry::Artwork { artwork });
+        let mut complete = listed.complete && listing_saved_order(at).is_some();
+        if allow_maintenance && complete {
+            complete = listing_inputs_complete(at, &listed, top);
+        }
+        let maintain = allow_maintenance && complete && (top || listing_stack_named(at));
+        let mut read = Vec::new();
+        let mut pruned = std::collections::HashSet::new();
+        for dir in &listed.dirs {
+            let Some((artwork_file, stack_file)) = listing_controls(dir) else {
+                complete = false;
+                continue;
+            };
+            if artwork_file {
+                if let Some(artwork) = read_artwork(dir) {
+                    read.push(GalleryEntry::Artwork { artwork });
+                    continue;
                 }
-                if top && let Some(stack) = self.read_stack(d) {
-                    return Some(stack);
+            }
+            if stack_file {
+                if top && !artwork_file && !being_made(dir) {
+                    let (stack, child_complete, removed) = self.read_stack(dir, maintain);
+                    complete &= child_complete;
+                    read.extend(stack);
+                    if removed { pruned.insert(dir.clone()); }
                 }
-                // (a stack with nothing to show is all it is)
-                if d.join(STACK_FILE).is_file() {
-                    return None;
-                }
-                if finish_first_save(d)
-                    && let Some(artwork) = read_artwork(d)
-                {
-                    return Some(GalleryEntry::Artwork { artwork });
-                }
-                if top && stack_lost_its_name(d) { self.read_stack(d) } else { None }
-            })
-            .collect();
-        let order = Self::order_with(at, &dirs, &read);
-        ordered_entries(read, &order)
+                continue;
+            }
+            if !maintain || artwork_file {
+                continue;
+            }
+            if !listing_repair_possible(dir) {
+                complete = false;
+                continue;
+            }
+            if finish_first_save(dir)
+                && let Some(artwork) = read_artwork(dir)
+            {
+                read.push(GalleryEntry::Artwork { artwork });
+                continue;
+            }
+            if top && stack_lost_its_name(dir) {
+                let (stack, child_complete, removed) = self.read_stack(dir, true);
+                complete &= child_complete;
+                read.extend(stack);
+                if removed { pruned.insert(dir.clone()); }
+            }
+        }
+        listed.dirs.retain(|dir| !pruned.contains(dir));
+        let order = Self::order_with(at, &listed.dirs, &read, maintain && complete);
+        (ordered_entries(read, &order), complete)
     }
 
     /// Every folder in `at` in order, those that can't be read this moment (being written) too.
     fn order(&self, at: &Path) -> Vec<String> {
-        let dirs = folders(at);
-        let read: Vec<GalleryEntry> =
-            dirs.iter().filter_map(|d| read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })).collect();
-        Self::order_with(at, &dirs, &read)
+        if !self.owns_listing(at) { return Vec::new(); }
+        let listed = listing_folders(at);
+        let complete = listed.complete && listed.dirs.iter().all(|d| listing_controls(d).is_some());
+        let read: Vec<GalleryEntry> = listed.dirs.iter().filter_map(|d| {
+            if listing_controls(d).is_some_and(|(artwork, _)| artwork) {
+                read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })
+            } else {
+                None
+            }
+        }).collect();
+        Self::order_with(at, &listed.dirs, &read, complete)
     }
 
-    /// The order of the folders `dirs` in `at` (`read` those read), kept up to date on disk.
-    fn order_with(at: &Path, dirs: &[PathBuf], read: &[GalleryEntry]) -> Vec<String> {
-        let _keeping = keeping();
-        let saved: Vec<String> = fs::read_to_string(at.join(ORDER_FILE))
-            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
-            .unwrap_or_default();
+    /// Project order in memory; only an explicitly maintained complete local listing writes it.
+    fn order_with(at: &Path, dirs: &[PathBuf], read: &[GalleryEntry], maintain: bool) -> Vec<String> {
+        let _keeping = maintain.then(keeping);
+        let saved = listing_saved_order(at);
         // A directory path lookup replaces the repeated linear search of
         // every readable artwork. First match remains authoritative.
         let mut by_path = std::collections::HashMap::with_capacity(read.len());
@@ -1285,8 +1547,8 @@ impl ArtworkStore {
                 (name_of(d), when)
             })
             .collect();
-        let order = arrange(&present, &saved);
-        if order != saved {
+        let order = arrange(&present, saved.as_deref().unwrap_or(&[]));
+        if maintain && saved.as_ref().is_some_and(|saved| saved != &order) {
             write_order(at, &order);
         }
         order
@@ -1493,9 +1755,9 @@ impl ArtworkStore {
         Self::opened(root, true)
     }
 
-    /// The artworks kept in `root`, read as they are: nothing swept up, as [`ArtworkStore::open`]
-    /// does. For what reads the gallery while the app may have it open (the home screen's widget,
-    /// shown again after every save): a sweep each time would hold up the gallery while it ran.
+    /// The artworks kept in `root`, read as they are: no sweep, prune, recovery or order write in
+    /// a list. For what reads the gallery while the app may have it open (the home screen's widget,
+    /// shown again after every save).
     #[uniffi::constructor]
     pub fn for_reading(root: String) -> Arc<ArtworkStore> {
         Arc::new(Self::reading(PathBuf::from(root)))
@@ -1505,15 +1767,18 @@ impl ArtworkStore {
         self.root.to_string_lossy().into_owned()
     }
 
-    /// What is in `folder` (a stack's, or none for the gallery) in its order; empty stacks go
-    /// away (unless the store keeps them: `open_keeping_empty_stacks`).
+    /// What is in `folder` (a real direct stack's, or none for the gallery) in its order. An
+    /// explicitly opened Full Gallery may prune a verified empty local stack; a reading store
+    /// and an incomplete/foreign listing never maintain it.
     pub fn list(&self, folder: Option<String>) -> Vec<GalleryEntry> {
-        self.entries(&self.at(folder))
+        let _keeping = self.maintain_lists.then(keeping);
+        self.entries(&self.at(folder), self.maintain_lists).0
     }
 
-    /// The artwork changed last, in the gallery or a stack (each is saved when it is left).
+    /// The published artwork changed last, in the gallery or a stack. Always observational,
+    /// even on an opened Gallery store (the widget and the action that opens its artwork).
     pub fn most_recent(&self) -> Option<GalleryArtwork> {
-        self.list(None)
+        self.entries(&self.root, false).0
             .into_iter()
             .flat_map(|e| match e {
                 GalleryEntry::Artwork { artwork } => vec![artwork],
@@ -1755,10 +2020,8 @@ impl ArtworkStore {
                 inside.extend(self.order(p));
             } else if p.join(STACK_FILE).is_file() {
                 inside.extend(self.order(p).into_iter().filter(|name| take_in(&p.join(name))));
-                // emptied: no artwork's folder left in it
-                if folders(p).is_empty() {
-                    let _ = fs::remove_dir_all(p);
-                }
+                // Emptied by this explicit move: prune only a verified empty owned stack.
+                self.prune_empty_stack(p);
             } else if take_in(p) {
                 inside.push(name_of(p));
             }

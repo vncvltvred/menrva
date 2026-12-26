@@ -346,7 +346,7 @@ fn a_copy_ended_part_way_is_taken_away_and_one_ended_whole_is_kept() {
 }
 
 /// The gallery and the home screen's widget (each its own store) reading the gallery at once,
-/// each writing the order as new artworks come in, never take the order away nor cut it short:
+/// with only the opened Gallery writing the order as new artworks come in:
 /// the order the person gave stays.
 #[test]
 fn the_gallery_and_the_widget_reading_at_once_keep_the_order_the_person_gave() {
@@ -366,7 +366,7 @@ fn the_gallery_and_the_widget_reading_at_once_keep_the_order_the_person_gave() {
     std::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
-                let widget = open(&root);
+                let widget = ArtworkStore::for_reading(root.to_string_lossy().into_owned());
                 while !stop.load(Ordering::Relaxed) {
                     widget.list(None);
                     reads.fetch_add(1, Ordering::Relaxed);
