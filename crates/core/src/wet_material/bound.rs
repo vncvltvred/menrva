@@ -221,6 +221,9 @@ impl CanvasSession {
 }
 
 fn cohort_path_notice(e:path::cohort_path::Error)->String{
+    if matches!(e,path::cohort_path::Error::Book(age::Error::BinderCustody)){
+        return "This stroke cannot keep a surviving paint cohort binder-bearing using its actual local and pre-funded brush stock. No material, age or history changed.".into();
+    }
     if matches!(e,path::cohort_path::Error::Projection(oil_render::Error::Spectral(spectral::Error::WorkBudget))){
         return "More than 8192 exact spectra in the actual stroke projection. No material, age or history changed.".into();
     }

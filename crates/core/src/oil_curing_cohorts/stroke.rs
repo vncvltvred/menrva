@@ -8,6 +8,8 @@
 use super::*;
 use crate::oil_transport::{Motion, Rates, StockPortions, cumulative_quota_delta, pickup_partition, BRUSH_CAP, ONE};
 mod flow;
+#[cfg(test)]
+mod binder_tests;
 pub use flow::{CohortFlow,FlowPrepared,FlowPulse,FlowReceipt};
 use std::collections::BTreeMap;
 
@@ -187,8 +189,14 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow:bool) -> Re
     // Four optional per-face threshold evaluations, conservatively charged
     // only when flow and the new gate are enabled (zero preserves the old budget).
     let yield_work=if flow&&rates.yield_threshold!=0{32}else{0};
-    let per_cell=64 + (layer.cohorts.len() as u64+2)*12 + if flow{192+yield_work}else{0};
-    if (cells as u64).saturating_mul(per_cell)>MAX_STROKE_WORK {
+    // Aggregate binder admission is O(cohorts) per pulse (not per
+    // fragment); a local pickup may check each of its four real donors.
+    let binder_cell=if rates.pickup>0{80}else{0};
+    let binder_pulse=if rates.pickup>0||rates.deposit>0 {
+        (pulses.len()as u64).saturating_mul((layer.cohorts.len()as u64+2)*48)
+    }else{0};
+    let per_cell=64 + (layer.cohorts.len() as u64+2)*12 + binder_cell + if flow{192+yield_work}else{0};
+    if (cells as u64).saturating_mul(per_cell).saturating_add(binder_pulse)>MAX_STROKE_WORK {
         return Err(Error::Limit);
     }
     Ok(cells as u32)
@@ -254,13 +262,132 @@ impl<'a> Stage<'a> {
     }
 }
 
+/// A surviving cohort needs at least one binder unit in its aggregate
+/// film inventory. Individual fragments may legitimately be pigment-only.
+/// This is a representation/custody invariant, not a calibrated minimum
+/// binder concentration or an inferred chemical formulation.
+fn binderless(total:&Totals)->bool{
+    total[BINDER]==0&&total.iter().any(|&n|n!=0)
+}
+fn biggest_pigment(available:LotAmounts)->Option<usize>{
+    // Stable lower index on ties; affect only a genuinely positive pigment
+    // already in this same donor or allocated sample.
+    let mut best=None;
+    for i in 0..BINDER{
+        if available[i]>0&&best.is_none_or(|b:usize|available[i]>available[b]){
+            best=Some(i);
+        }
+    }
+    best
+}
+fn debit_totals(mut total:Totals,sample:LotAmounts)->Result<Totals,Error>{
+    for (a,b) in total.iter_mut().zip(sample){
+        *a=a.checked_sub(u64::from(b)).ok_or(Error::Custody)?;
+    }
+    Ok(total)
+}
+
+/// Exact projected COHORT totals after all admitted pre-dab deposits and
+/// the local pickups processed so far. Derive pre-dab inventory from the
+/// once-counted original film, actual fresh placement and already carried
+/// age-lots; cardinal flow conserves these totals. No full fragment scan
+/// per dab, new saved metadata, unrelated relocation or extra stock.
+struct BinderProjection{
+    totals:Vec<Totals>,
+}
+impl BinderProjection{
+    fn pre_dab(stage:&Stage<'_>,brush:&Brush,original:&[Custody])->Result<Self,Error>{
+        let mut totals=vec![[0;CHANNELS];brush.lots.len()];
+        for (i,c) in original.iter().enumerate(){
+            *totals.get_mut(i+1).ok_or(Error::Custody)?=c.total();
+        }
+        if let Some(id)=stage.fresh{
+            let total=totals.get_mut(id.raw()as usize).ok_or(Error::Custody)?;
+            for (a,b) in total.iter_mut().zip(stage.fresh_placed){
+                *a=a.checked_add(b).ok_or(Error::Custody)?;
+            }
+        }
+        // Slot zero is unused introduced supply, never an existing film lot.
+        for (total,lot) in totals.iter_mut().zip(&brush.lots).skip(1){
+            *total=debit_totals(*total,*lot)?;
+            if binderless(total){return Err(Error::Custody);}
+        }
+        Ok(Self{totals})
+    }
+
+    /// Every sample was debited from its PRE-dab brush lot already; copy
+    /// its exact volume into the projection, then (only if a new/surviving
+    /// film would otherwise contain no binder) replace one sampled pigment
+    /// with a binder from THE SAME lot's pre-dab unsent remainder.
+    /// Do this before StockPortions splits the sample across destinations.
+    fn plan(&mut self,targets:&[Option<CohortId>],samples:&mut[LotAmounts],
+        remaining:&mut[LotAmounts])->Result<(),Error>{
+        if targets.len()!=samples.len()||samples.len()!=remaining.len(){return Err(Error::Custody);}
+        let mut candidates=vec![None;self.totals.len()];
+        for (i,(&id,sample)) in targets.iter().zip(samples.iter()).enumerate(){
+            let Some(id)=id else{
+                if *sample!=[0;CHANNELS]{return Err(Error::Custody);}
+                continue;
+            };
+            let at=id.raw()as usize;
+            let total=self.totals.get_mut(at).ok_or(Error::Custody)?;
+            for (a,b) in total.iter_mut().zip(sample){
+                *a=a.checked_add(u64::from(*b)).ok_or(Error::Custody)?;
+            }
+            if remaining[i][BINDER]>0&&biggest_pigment(*sample).is_some()&&candidates[at].is_none(){
+                candidates[at]=Some(i);
+            }
+        }
+        for (i,total) in self.totals.iter_mut().enumerate().skip(1){
+            if !binderless(total){continue;}
+            let slot=candidates[i].ok_or(Error::BinderCustody)?;
+            let sample=&mut samples[slot];let rest=&mut remaining[slot];
+            let pigment=biggest_pigment(*sample).ok_or(Error::BinderCustody)?;
+            sample[pigment]-=1;sample[BINDER]=sample[BINDER].checked_add(1).ok_or(Error::Capacity)?;
+            rest[pigment]=rest[pigment].checked_add(1).ok_or(Error::Capacity)?;
+            rest[BINDER]=rest[BINDER].checked_sub(1).ok_or(Error::Custody)?;
+            total[pigment]=total[pigment].checked_sub(1).ok_or(Error::Custody)?;
+            total[BINDER]=1;
+        }
+        Ok(())
+    }
+
+    /// The cyclic quota's chosen local sample is exact unless it would
+    /// take the final cohort binder while some film remains. Then swap
+    /// ONE binder for one mobile pigment left in THIS donor. If impossible,
+    /// the entire staged stroke refuses; fixed pigment or another cell
+    /// cannot be used to make up the requested amount.
+    fn pick(&mut self,id:CohortId,donor:Amounts,mut sample:LotAmounts)->Result<Amounts,Error>{
+        let mut left=[0u32;CHANNELS];
+        for ((l,n),q) in left.iter_mut().zip(donor).zip(sample){
+            *l=u32::from(n).checked_sub(q).ok_or(Error::Custody)?;
+        }
+        let total=self.totals.get_mut(id.raw()as usize).ok_or(Error::Custody)?;
+        let mut after=debit_totals(*total,sample)?;
+        if binderless(&after){
+            if sample[BINDER]==0{return Err(Error::BinderCustody);}
+            let pigment=biggest_pigment(left).ok_or(Error::BinderCustody)?;
+            sample[BINDER]-=1;sample[pigment]=sample[pigment].checked_add(1).ok_or(Error::Capacity)?;
+            after=debit_totals(*total,sample)?;
+            if binderless(&after){return Err(Error::Custody);}
+        }
+        *total=after;
+        let mut out=[0;CHANNELS];
+        for (o,n) in out.iter_mut().zip(sample){*o=u16::try_from(n).map_err(|_|Error::Custody)?;}
+        Ok(out)
+    }
+    fn admitted(&self)->bool{
+        !self.totals.iter().skip(1).any(binderless)
+    }
+}
+
 /// One real contact pulse against its complete admitted footprint. Pickup
 /// wants and deposit headroom/weights come strictly from pre-dab cells;
 /// pickup capacity and deposit offers from pre-dab brush. A newly emptied
 /// cell does not lend extra deposit space; newly picked material stays in
 /// 'got' until every cell of this dab is processed.
 fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pulse<'_>,
-    rates:Rates, receipt:&mut Receipt)->Result<(),Error>
+    rates:Rates, receipt:&mut Receipt, original:&[Custody])->Result<(),Error>
 {
     let (x,y,w,_h)=p.rect.xywh();
     let canvas_w=stage.original.owner.extent().size().0;
@@ -310,23 +437,36 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
     // then take one canonical proportional channel sample from each lot.
     // The sample is still pre-dab brush stock, not newly picked material.
     // No u16 cell cap applies to this cross-cell sample itself.
+    let mut projection=BinderProjection::pre_dab(stage,brush,original)?;
     let mut lot_prefix=Vec::with_capacity(brush.lots.len()+1);
     lot_prefix.push(0u32);
-    let mut samples=Vec::with_capacity(brush.lots.len());
+    let mut sampled=Vec::with_capacity(brush.lots.len());
+    let mut targets=Vec::with_capacity(brush.lots.len());
     let(mut pref,mut prior)=(0u64,0u64);
-    for (lot,offer) in brush.lots.iter_mut().zip(offers){
+    for (i,(lot,offer)) in brush.lots.iter_mut().zip(offers).enumerate(){
         pref+=offer;
         let upto=share(u64::from(accepted),pref,offered);
         let take=(upto-prior)as u32;
         if u64::from(take)>offer{return Err(Error::Custody);}
-        let mut source=Stock::new(*lot)?;
-        if take>source.volume(){return Err(Error::Custody);}
-        samples.push(StockPortions::new(source.take(take)));
-        *lot=source.units();
+        let mut stock=Stock::new(*lot)?;
+        if take>stock.volume(){return Err(Error::Custody);}
+        sampled.push(stock.take(take).units());
+        *lot=stock.units();
+        // This is the accepted aggregate quota, not a speculative fresh
+        // cohort. Its eventual recipient parcels sum exactly to take.
+        let id=if take==0{None}else if i==0{Some(stage.fresh_id(source)?)}else{
+            let id=CohortId(i as u16);
+            if stage.after.cohort(id).is_none_or(|c|c.phase.retired_at.is_some()){return Err(Error::Custody);}
+            Some(id)
+        };
+        targets.push(id);
         lot_prefix.push(u32::try_from(upto).map_err(|_|Error::Custody)?);
         prior=upto;
     }
     if prior!=u64::from(accepted){return Err(Error::Custody);}
+    projection.plan(&targets,&mut sampled,&mut brush.lots)?;
+    let mut samples=sampled.into_iter().map(|a|Stock::new(a).map(StockPortions::new))
+        .collect::<Result<Vec<_>,_>>()?;
     let mut shares=vec![0u32;samples.len()];
     let mut got=vec![[0;CHANNELS];brush.lots.len()];
     // Same exact positive cohort eligibility shares a numerical period.
@@ -370,7 +510,7 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
                 let units=pickup_partition(&mut channel_periods,(part.cohort.raw(),source),source.map(u32::from),take)
                     .ok_or(Error::Custody)?;
                 if units.iter().any(|&n|n>CELL_CAP){return Err(Error::Custody);}
-                let amount=units.map(|n|n as u16); // every component <= original mobile u16
+                let amount=projection.pick(part.cohort,source,units)?;
                 for (old,q) in part.mobile.iter_mut().zip(amount){*old=old.checked_sub(q).ok_or(Error::Custody)?;}
                 let lot=got.get_mut(part.cohort.raw() as usize).ok_or(Error::Custody)?;
                 add_lot(lot,amount)?;
@@ -389,15 +529,10 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
                 // Every portion is below the unchanged recipient CELL_CAP.
                 if units.iter().any(|&q|q>CELL_CAP){return Err(Error::Custody);}
                 let amount=units.map(|q|q as u16);
-                let id=if i==0{
-                    let id=stage.fresh_id(source)?;
+                let id=targets[i].ok_or(Error::Custody)?;
+                if i==0{
                     for (v,q) in stage.fresh_placed.iter_mut().zip(amount){*v+=u64::from(q);}
-                    id
-                }else{
-                    let id=CohortId(i as u16);
-                    if stage.after.cohort(id).is_none_or(|c|c.phase.retired_at.is_some()){return Err(Error::Custody);}
-                    id
-                };
+                }
                 match parts.binary_search_by_key(&id,|f|f.cohort) {
                     Ok(at)=>combine(&mut parts.get_mut(at).ok_or(Error::Custody)?.mobile,amount)?,
                     Err(at)=>{
@@ -415,7 +550,8 @@ fn pulse(stage:&mut Stage<'_>,source:Option<&FreshSupply>,brush:&mut Brush,p:Pul
         if parts!=old {mark(&mut stage.dirty,c.cell%canvas_w,c.cell/canvas_w);}
         stage.changed.insert(c.cell,parts);
     }
-    if pick_assigned!=pick_budget||placed!=accepted||samples.iter().any(|s|s.remaining()!=0){return Err(Error::Custody);}
+    if pick_assigned!=pick_budget||placed!=accepted||samples.iter().any(|s|s.remaining()!=0)
+        ||!projection.admitted(){return Err(Error::Custody);}
     for (lot,picked) in brush.lots.iter_mut().zip(got){
         for (a,b) in lot.iter_mut().zip(picked){*a=a.checked_add(b).ok_or(Error::Capacity)?;}
     }
@@ -469,6 +605,9 @@ fn stage_inner(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:
     let mut receipt=Receipt{introduced,returned_fresh:[0;CHANNELS],returned_existing:[0;CHANNELS],
         deposited_fresh:[0;CHANNELS],picked:0,deposited:0,pulses:pulses.len() as u16,contact_cells,dirty:None};
     if pulses.is_empty()||(rates.pickup==0&&rates.deposit==0&&!active_flow){return Ok(None);}
+    // The same exact once-per-stroke original inventory serves the
+    // projected per-pulse guard and the independent final export checks.
+    let prior=cohort_sums(layer)?;
     let mut work=Stage::start(layer);
     let mut flux=FlowReceipt::default();
     for (i,&p) in pulses.iter().enumerate(){
@@ -476,14 +615,13 @@ fn stage_inner(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:
             let m=motions.and_then(|m|m.get(i)).copied().ok_or(Error::Custody)?;
             flow::advect(&mut work,&brush,p,m,rates,&mut flux)?;
         }
-        if rates.pickup>0||rates.deposit>0{pulse(&mut work,source,&mut brush,p,rates,&mut receipt)?;}
+        if rates.pickup>0||rates.deposit>0{pulse(&mut work,source,&mut brush,p,rates,&mut receipt,&prior)?;}
     }
     flux.finalize()?;
     receipt.deposited_fresh=work.fresh_placed;
     receipt.dirty=work.dirty;
     let fresh_id=work.fresh;
     let mut after=work.finish()?;
-    let prior=cohort_sums(layer)?;
     let sums=cohort_sums(&after)?;
     let mut returned=Vec::new();
     receipt.returned_fresh=*brush.lots.first().ok_or(Error::Custody)?;

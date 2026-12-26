@@ -53,6 +53,20 @@ age-lot/mobile-channel distribution. This avoids consistently preferring
 the last eligible cohort or binder during sparse pickup. Different actual
 eligibility/stock vectors remain independent. The shared numerical phase lives only in the
 current pulse; no age or paint passes between donors and no phase is persisted.
+A surviving chronological cohort must retain at least one aggregate binder
+unit; that is a digital custody invariant, not a physical minimum
+binder concentration. Individual fragments may be binder-free. The
+exchange keeps an exact per-cohort projected balance, including only
+already funded deposits from the pre-dab brush. A sparse pickup that
+would remove the final binder from otherwise surviving stock instead
+takes one mobile pigment unit left in that exact local donor, preserving
+the total pickup. If that donor cannot make the exchange, the whole stroke
+refuses rather than taking pigment from an unrelated cell or its fixed
+film. A deposited sample requiring binder may select it only from that
+same pre-funded lot's remainder before the cumulative split. Complete
+cohort withdrawal remains valid; existing binder elsewhere in the
+cohort or a genuinely pre-funded same-cohort deposit is respected.
+No newly picked material is redeposited in the same dab.
 
 Chronological model time retains the same chemistry substeps, global per-lot
 per-channel network targets, and prior fixed stock. Newly due fixed units

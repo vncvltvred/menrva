@@ -39,7 +39,7 @@ pub type Totals = [u64; CHANNELS];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Extent, Owner, UnknownHistory, Cell, Amount, Capacity, Limit, Clock,
-    Stale, Custody, Wire, Unsupported, Chemistry(curing::Error), Plane(planes::Error),
+    Stale, Custody, BinderCustody, Wire, Unsupported, Chemistry(curing::Error), Plane(planes::Error),
     Transport(transport::Error),
 }
 impl From<curing::Error> for Error { fn from(e: curing::Error) -> Self { Self::Chemistry(e) } }
