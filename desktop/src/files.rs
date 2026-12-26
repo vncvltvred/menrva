@@ -537,10 +537,9 @@ pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 /// a copy cut short (the disk full) leaves nothing (or what was there) rather than a file that
 /// looks made.
 pub fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
-    let part = PathBuf::from(format!("{}.part", to.to_string_lossy()));
-    std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+    let staged = StagedExport::single(ExportTarget::chosen(to.to_path_buf()))?;
+    std::fs::copy(from, staged.single_path()?)?;
+    staged.publish()
 }
 
 /// A new artwork as `preset` says: its size, DPI, background and colour profile.
@@ -1211,12 +1210,13 @@ pub fn export(
     else {
         return;
     };
-    let path = with_extension(path, format.extension());
+    let target = ExportTarget::picked(path, format.extension());
     let artwork = dir.map(str::to_owned);
     writing(session, card, "Can't export", move |session| {
-        // written beside it first, so a cancelled export leaves what was there as it was
-        let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
-        let at = part.to_string_lossy().into_owned();
+        // The core may make another temporary file beside its export. Give it an
+        // exclusively reserved directory, rather than an unowned destination suffix.
+        let staged = StagedExport::single(target).map_err(export_io_error)?;
+        let at = staged.single_path().map_err(export_io_error)?.to_string_lossy().into_owned();
         match format {
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at),
             Format::Procraft | Format::Package => {
@@ -1238,32 +1238,297 @@ pub fn export(
             Format::Svg => session.export_svg(at),
             Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures => Ok(()),
         }?;
-        Ok(vec![part])
+        Ok(staged)
     });
 }
 
-/// The PNGs `export` writes into the folder it is given, put into folder `dir`, a number after a name
-/// a file there has already: another artwork's "Layer 1.png" isn't written over (nor deleted, the
-/// export cancelled). Written in a folder of their own in it first, which goes; where they are.
+/// The PNGs are written into an exclusively owned folder and remain there until
+/// the entire export has completed and cancellation has been checked.
 fn pngs_into(
     dir: &Path,
     export: impl FnOnce(String) -> Result<Vec<String>, procraft_core::MobileError>,
-) -> Result<Vec<PathBuf>, procraft_core::MobileError> {
-    let part = dir.join(format!("procraft-{}.part", seed()));
-    let made = export(part.to_string_lossy().into_owned()).and_then(|files| {
-        let names = files.iter().map(|f| {
-            let name = Path::new(f).file_stem().map(|n| n.to_string_lossy().into_owned());
-            name.unwrap_or_default()
-        });
-        let mut placed = Vec::new();
-        for (from, to) in files.iter().zip(free_names(dir, names.collect(), "png")) {
-            std::fs::rename(from, &to).map_err(|e| procraft_core::MobileError::File { reason: e.to_string() })?;
-            placed.push(to);
+) -> Result<StagedExport, procraft_core::MobileError> {
+    let area = ExportStaging::reserve(dir).map_err(export_io_error)?;
+    let files = export(area.0.to_string_lossy().into_owned())?;
+    let mut sources = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for file in files {
+        let from = PathBuf::from(file);
+        if from.parent() != Some(area.0.as_path()) || !seen.insert(from.clone())
+            || !std::fs::symlink_metadata(&from).map_err(export_io_error)?.is_file()
+        {
+            return Err(export_io_error(std::io::Error::other("export returned a file outside its staging ownership")));
         }
-        Ok(placed)
-    });
-    let _ = std::fs::remove_dir_all(&part);
-    made
+        let name = from.file_stem().ok_or_else(|| export_io_error(std::io::Error::other("export returned an unnamed file")))?;
+        names.push(name.to_string_lossy().into_owned());
+        sources.push(from);
+    }
+    let files = sources.into_iter().zip(free_names(dir, names, "png"))
+        .map(|(from, path)| (from, ExportTarget { path, replace: None })).collect();
+    Ok(StagedExport { _area: area, files })
+}
+
+fn export_io_error(e: std::io::Error) -> procraft_core::MobileError {
+    procraft_core::MobileError::File { reason: e.to_string() }
+}
+
+/// The exact file the user picked can replace that existing file. Automatically
+/// chosen names (including an extension the dialog did not supply) have no such consent.
+struct ExportTarget {
+    path: PathBuf,
+    replace: Option<ExistingExportTarget>,
+}
+
+/// Evidence captured before starting work. Recheck immediately before replacing
+/// a chosen file: an unrelated replacement or edit since the dialog refuses.
+/// No-follow metadata deliberately excludes symlinks and non-regular files.
+#[derive(PartialEq, Eq)]
+struct ExistingExportTarget {
+    length: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64), // device, inode, change time and nanoseconds
+    #[cfg(windows)]
+    windows: (u32, u64, u64), // attributes, creation and write ticks
+}
+
+impl ExistingExportTarget {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("export destination is not a regular file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Ok(Self {
+            length: meta.len(), modified: meta.modified()?, created: meta.created().ok(),
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            windows: (meta.file_attributes(), meta.creation_time(), meta.last_write_time()),
+        })
+    }
+}
+
+impl ExportTarget {
+    fn chosen(path: PathBuf) -> Self {
+        let replace = ExistingExportTarget::read(&path).ok();
+        Self { path, replace }
+    }
+
+    fn picked(picked: PathBuf, extension: &str) -> Self {
+        let path = with_extension(picked.clone(), extension);
+        if path == picked { Self::chosen(path) } else { Self { path, replace: None } }
+    }
+}
+
+/// Successfully creating a new directory is the ownership boundary. Never
+/// reuse a candidate that already exists, and never clean up outside this area.
+/// The directory also contains the core's own adjacent temporary writes.
+struct ExportStaging(PathBuf, ExportDirectoryIdentity);
+
+/// The directory's identity (not modification times, which our writer changes).
+/// If an external actor substitutes the path, do not publish from or clean it up.
+#[derive(PartialEq, Eq)]
+struct ExportDirectoryIdentity {
+    #[cfg(unix)]
+    unix: (u64, u64),
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl ExportDirectoryIdentity {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_dir() { return Err(std::io::Error::other("export staging is not a directory")); }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino()),
+            #[cfg(not(unix))]
+            created: meta.created()?,
+        })
+    }
+}
+
+impl ExportStaging {
+    fn reserve(parent: &Path) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..128 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!(".procraft-export-{}-{}-{n}", std::process::id(), seed()));
+            match builder.create(&path) {
+                Ok(()) => {
+                    let owner = ExportDirectoryIdentity::read(&path)?;
+                    return Ok(Self(path, owner));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export staging namespace exhausted"))
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        if ExportDirectoryIdentity::read(&self.0).ok().as_ref() == Some(&self.1) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("export staging ownership changed"))
+        }
+    }
+}
+
+impl Drop for ExportStaging {
+    fn drop(&mut self) {
+        // Owned subtree only, including core .tmp files or unfinished PNGs.
+        // In particular no inference of ownership from `.part` suffixes.
+        if self.verify().is_err() {
+            log::warn!("leaving export staging alone: directory ownership changed or disappeared");
+            return;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("cleaning owned export staging: {e}");
+            }
+        }
+    }
+}
+
+struct StagedExport {
+    _area: ExportStaging,
+    files: Vec<(PathBuf, ExportTarget)>,
+}
+
+impl StagedExport {
+    fn single(target: ExportTarget) -> std::io::Result<Self> {
+        let name = target.path.file_name().ok_or_else(|| std::io::Error::other("unnamed export destination"))?;
+        let parent = target.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let area = ExportStaging::reserve(parent)?;
+        let from = area.0.join(name);
+        Ok(Self { _area: area, files: vec![(from, target)] })
+    }
+
+    fn single_path(&self) -> std::io::Result<&Path> {
+        self.files.first().map(|(from, _)| from.as_path()).ok_or_else(|| std::io::Error::other("empty staged export"))
+    }
+
+    fn publish(&self) -> std::io::Result<()> {
+        self._area.verify()?;
+        for (from, _) in &self.files {
+            if !std::fs::symlink_metadata(from)?.is_file() {
+                return Err(std::io::Error::other("staged export is not a regular file"));
+            }
+        }
+        for (from, target) in &self.files {
+            if let Some(expected) = &target.replace {
+                if ExistingExportTarget::read(&target.path).ok().as_ref() != Some(expected) {
+                    return Err(std::io::Error::other("selected export destination changed; choose it again"));
+                }
+                std::fs::rename(from, &target.path)?;
+            } else {
+                publish_new_export(from, &target.path).map_err(|e| std::io::Error::new(e.kind(),
+                    format!("cannot publish export without replacing an existing file: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Publish a newly chosen name with a platform-exclusive rename whenever the
+/// filesystem supports it. Both operations request no-clobber publication
+/// of a complete staged file, never a user-space check-then-rename or copy.
+fn publish_new_export(from: &Path, to: &Path) -> std::io::Result<()> {
+    finish_new_export(from, to, exclusive_export_rename(from, to))
+}
+
+fn finish_new_export(from: &Path, to: &Path, renamed: std::io::Result<bool>) -> std::io::Result<()> {
+    if renamed? {
+        return Ok(());
+    }
+    // Only an unavailable exclusive-rename primitive reaches this fallback.
+    // A filesystem with neither operation still fails safely, not via copy.
+    std::fs::hard_link(from, to)
+}
+
+/// Ok(true) means the file was renamed; Ok(false) means that the native
+/// exclusive operation/flag is unavailable. All ordinary I/O errors propagate.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exclusive_export_rename(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    // Linux RENAME_NOREPLACE; macOS RENAME_EXCL. The pinned rustix handles
+    // older libc symbols without downgrading nonempty flags to plain rename.
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(e) if e == Errno::NOSYS || e == Errno::NOTSUP || e == Errno::OPNOTSUPP
+            // Linux documents EINVAL for an unsupported flag on a filesystem.
+            // We always supply the known, single valid NOREPLACE flag.
+            || (cfg!(target_os = "linux") && e == Errno::INVAL) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // narrowly scoped call to the native file move API
+fn exclusive_export_rename(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_NOT_SUPPORTED};
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    fn wide_file_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let leaf = path.file_name().ok_or_else(|| std::io::Error::other("unnamed export file"))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // Rust's Windows canonicalize returns extended-length paths. Resolve
+        // only the parent: the destination leaf generally doesn't exist and
+        // resolving a pre-existing link leaf would be the wrong operation.
+        let full = std::fs::canonicalize(parent)?.join(leaf);
+        let mut wide: Vec<u16> = full.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in export path"));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+    let from = wide_file_path(from)?;
+    let to = wide_file_path(to)?;
+    // SAFETY: both UTF-16 buffers are NUL-terminated, contain no interior NUL,
+    // and remain live for the synchronous call. Zero deliberately excludes
+    // REPLACE_EXISTING, COPY_ALLOWED and delayed-operation flags.
+    match unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) } {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // windows-result represents Win32 failures as HRESULTs. Recover
+            // the original Win32 code, not the signed HRESULT-as-errno.
+            let hr = e.code().0 as u32;
+            if hr & 0xffff0000 == 0x80070000 {
+                let raw = hr & 0xffff;
+                if raw == ERROR_NOT_SUPPORTED.0 || raw == ERROR_CALL_NOT_IMPLEMENTED.0 {
+                    Ok(false)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(raw as i32))
+                }
+            } else {
+                Err(std::io::Error::other(e.to_string()))
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn exclusive_export_rename(_from: &Path, _to: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Writes the file plugin export `key` makes of the artwork's layers where the user picks, as
@@ -1282,25 +1547,24 @@ pub fn export_plugin(session: &Arc<CanvasSession>, key: &str, card: &mut crate::
     else {
         return;
     };
-    let path = with_extension(path, &extension);
+    let target = ExportTarget::picked(path, &extension);
     let key = key.to_owned();
     writing(session, card, "Can't export", move |session| {
-        // written beside it first, so a cancelled export leaves what was there as it was
-        let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
-        session.export_plugin(key, part.to_string_lossy().into_owned())?;
-        Ok(vec![part])
+        let staged = StagedExport::single(target).map_err(export_io_error)?;
+        session.export_plugin(key, staged.single_path().map_err(export_io_error)?.to_string_lossy().into_owned())?;
+        Ok(staged)
     });
 }
 
 /// Writes an export on a thread of its own (a large one takes seconds, the window drawing on
 /// meanwhile, as the tablet's does), `card` showing how far it has come; telling `failed` with the
-/// reason if it can't. `write` returns what it wrote: a file ending ".part" is put in place of the
-/// one it was written beside once made; cancelled, everything it wrote goes.
+/// reason if it can't. The writer returns owned staging with explicit destinations;
+/// cancellation drops the staging instead of guessing which destination files belong to the job.
 fn writing(
     session: &Arc<CanvasSession>,
     card: &mut crate::export_card::ExportCard,
     failed: &'static str,
-    write: impl FnOnce(&CanvasSession) -> Result<Vec<PathBuf>, procraft_core::MobileError> + Send + 'static,
+    write: impl FnOnce(&CanvasSession) -> Result<StagedExport, procraft_core::MobileError> + Send + 'static,
 ) {
     session.reset_export_progress();
     let following = Arc::clone(session);
@@ -1315,7 +1579,7 @@ fn writing(
                 let reason = format!("it stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
                 Err(procraft_core::MobileError::File { reason })
             });
-        let placed = written.map_err(|e| e.to_string()).and_then(|files| place_written(&files, exporting.cancelled()));
+        let placed = written.map_err(|e| e.to_string()).and_then(|stage| place_written(vec![stage], exporting.cancelled()));
         match placed {
             Ok(made) => exporting.ended(made),
             Err(e) => {
@@ -1328,21 +1592,14 @@ fn writing(
     });
 }
 
-/// What an export wrote, put where it goes: a file ending ".part" moved over the one it was
-/// written beside (others, as a folder's PNGs, are where they go already); `cancelled`, everything
-/// it wrote removed instead, so what was there stays as it was. Whether it was put in place.
-fn place_written(files: &[PathBuf], cancelled: bool) -> Result<bool, String> {
+/// Cancellation is checked before publication begins. Dropping a stage removes
+/// only its reserved directory, never a final path or an arbitrary suffix file.
+fn place_written(stages: Vec<StagedExport>, cancelled: bool) -> Result<bool, String> {
     if cancelled {
-        for f in files {
-            let _ = std::fs::remove_file(f);
-        }
         return Ok(false);
     }
-    for f in files {
-        let name = f.to_string_lossy();
-        if let Some(target) = name.strip_suffix(".part") {
-            std::fs::rename(f, target).map_err(|e| e.to_string())?;
-        }
+    for stage in &stages {
+        stage.publish().map_err(|e| e.to_string())?;
     }
     Ok(true)
 }
@@ -1439,7 +1696,7 @@ pub fn share_artworks(
     if format==Format::Ora&&!confirm_openraster_exchange(){return;}
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
-    let targets: Vec<(procraft_core::GalleryArtwork, PathBuf)> = if let [one] = list {
+    let targets: Vec<(procraft_core::GalleryArtwork, ExportTarget)> = if let [one] = list {
         let Some(path) = dialog()
             .set_title(procraft_core::trf("Share {0}", &[("0", &format.name())]))
             .add_filter(format.name(), &[extension])
@@ -1448,14 +1705,13 @@ pub fn share_artworks(
         else {
             return;
         };
-        vec![(one.clone(), with_extension(path, extension))]
+        vec![(one.clone(), ExportTarget::picked(path, extension))]
     } else {
         let Some(dir) = dialog().set_title(procraft_core::trf("Share as {0}", &[("0", &format.name())])).pick_folder()
         else {
             return;
         };
-        let names = list.iter().map(|a| file_name(&a.name)).collect();
-        list.iter().cloned().zip(free_names(&dir, names, extension)).collect()
+        gallery_share_targets(list, &dir, extension)
     };
     // written on a thread of their own (each opened on a device of its own takes seconds), the
     // window drawing on meanwhile; each beside where it goes until all are made
@@ -1469,39 +1725,59 @@ pub fn share_artworks(
     );
     let count = targets.len().max(1);
     write_meanwhile(false, move || {
-        let mut written = Vec::new();
-        for (i, (a, path)) in targets.into_iter().enumerate() {
-            if exporting.cancelled() {
-                break;
-            }
-            let part = PathBuf::from(format!("{}.part", path.to_string_lossy()));
-            if let Err(e) = write_artwork_open(&a, format, &part.to_string_lossy(), pdf_quality, &open) {
-                // those made before it are kept, as before (unless it was Cancel that stopped it)
-                let cancelled = exporting.cancelled();
-                if let Err(placed) = place_written(&written, cancelled) {
-                    log::warn!(
-                        "sharing from the gallery: what was made before {} couldn't be put in place: {placed}",
-                        a.name
-                    );
-                }
-                exporting.ended(false);
-                if !cancelled {
-                    tell_later(tr("Can't share"), &format!("{}: {e}", a.name));
-                }
-                return;
-            }
-            written.push(part);
-            let progress = (i + 1) as f32 / count as f32;
-            done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        }
-        match place_written(&written, exporting.cancelled()) {
+        let result = write_gallery_artworks(targets, format, pdf_quality, &open,
+            || exporting.cancelled(),
+            |completed| done.store((completed as f32 / count as f32).to_bits(), std::sync::atomic::Ordering::Relaxed));
+        match result {
             Ok(made) => exporting.ended(made),
             Err(e) => {
                 exporting.ended(false);
-                tell_later(tr("Can't share"), &e);
+                if !exporting.cancelled() { tell_later(tr("Can't share"), &e); }
             }
         }
     });
+}
+
+fn gallery_share_targets(list: &[procraft_core::GalleryArtwork], dir: &Path, extension: &str)
+    -> Vec<(procraft_core::GalleryArtwork, ExportTarget)>
+{
+    let names = list.iter().map(|a| export_file_name(a.name.clone(), false)).collect();
+    list.iter().cloned().zip(free_names(dir, names, extension))
+        .map(|(a, path)| (a, ExportTarget { path, replace: None })).collect()
+}
+
+/// The same saved-artwork worker is used by the Gallery share UI and native
+/// regression fixture. Keep earlier successes on a non-cancelled write error,
+/// as before; never publish any of them when Cancel stops the batch.
+fn write_gallery_artworks(
+    targets: Vec<(procraft_core::GalleryArtwork, ExportTarget)>,
+    format: Format,
+    pdf_quality: u8,
+    open: &OpenToExport,
+    cancelled: impl Fn() -> bool,
+    mut completed: impl FnMut(usize),
+) -> Result<bool, String> {
+    let mut written = Vec::new();
+    for (i, (a, target)) in targets.into_iter().enumerate() {
+        if cancelled() { break; }
+        let made = (|| -> Result<StagedExport, String> {
+            let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
+            write_artwork_open(&a, format, &staged.single_path().map_err(|e| e.to_string())?.to_string_lossy(), pdf_quality, open)?;
+            Ok(staged)
+        })();
+        match made {
+            Ok(staged) => written.push(staged),
+            Err(e) => {
+                let stopping = cancelled();
+                if let Err(placed) = place_written(written, stopping) {
+                    log::warn!("sharing from the gallery: what was made before {} couldn't be put in place: {placed}", a.name);
+                }
+                return if stopping { Ok(false) } else { Err(format!("{}: {e}", a.name)) };
+            }
+        }
+        completed(i + 1);
+    }
+    place_written(written, cancelled())
 }
 
 /// Artworks from the gallery as one PDF where the user picks (first named `group`): a page for
@@ -1529,7 +1805,7 @@ pub fn share_pdf(
     else {
         return;
     };
-    let path = with_extension(path, "pdf").to_string_lossy().into_owned();
+    let target = ExportTarget::picked(path, "pdf");
     let list = list.to_vec();
     // written on a thread of its own (each artwork opened on a device of its own takes seconds),
     // a page at a time beside where it goes until all are in
@@ -1544,7 +1820,9 @@ pub fn share_pdf(
     write_meanwhile(false, move || {
         let count = list.len() as f32;
         let written = (|| -> Result<bool, String> {
-            let book = procraft_core::PdfBook::create(path, quality).map_err(|e| e.to_string())?;
+            let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
+            let book = procraft_core::PdfBook::create(staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(), quality)
+                .map_err(|e| e.to_string())?;
             for (i, a) in list.iter().enumerate() {
                 // left unfinished, the book leaves nothing
                 if exporting.cancelled() {
@@ -1562,8 +1840,9 @@ pub fn share_pdf(
                 let progress = (i + 1) as f32 / count;
                 done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
             }
+            if exporting.cancelled() { return Ok(false); }
             book.finish().map_err(|e| e.to_string())?;
-            Ok(true)
+            place_written(vec![staged], exporting.cancelled())
         })();
         match written {
             Ok(made) => exporting.ended(made),
@@ -1580,7 +1859,10 @@ pub fn share_pdf(
 /// The gallery's artwork being written for a share, opened just for it, so the card's Cancel
 /// reaches it (it stopped only between artworks, the one being written going on to its end).
 #[derive(Clone, Default)]
-struct OpenToExport(Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>);
+struct OpenToExport(
+    Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>,
+    #[cfg(test)] Option<Arc<dyn Fn(&Self) + Send + Sync>>,
+);
 
 impl OpenToExport {
     /// The artwork being written now (none: it is closed); one opened after a Cancel stops at once.
@@ -1593,6 +1875,11 @@ impl OpenToExport {
             if open.1 {
                 s.cancel_export();
             }
+        }
+        #[cfg(test)]
+        {
+            drop(open);
+            if s.is_some() && let Some(hook) = &self.1 { hook(self); }
         }
     }
 
@@ -1997,10 +2284,15 @@ the run before's line
             names
         };
         let made = pngs_into(&dir, |into| Ok(write(into, &["Layer 1.png", "Layer 2.png"]))).unwrap();
+        assert!(!dir.join("Layer 1 2.png").exists() && !dir.join("Layer 2.png").exists());
+        assert_eq!(place_written(vec![made], true), Ok(false));
+        assert_eq!(there(), ["Layer 1.png"]);
+        let made = pngs_into(&dir, |into| Ok(write(into, &["Layer 1.png", "Layer 2.png"]))).unwrap();
+        assert_eq!(place_written(vec![made], false), Ok(true));
         assert_eq!(there(), ["Layer 1 2.png", "Layer 1.png", "Layer 2.png"]);
         assert_eq!(std::fs::read(dir.join("Layer 1.png")).unwrap(), b"the first artwork's");
-        assert_eq!(place_written(&made, true), Ok(false));
-        assert_eq!(there(), ["Layer 1.png"]);
+        std::fs::remove_file(dir.join("Layer 1 2.png")).unwrap();
+        std::fs::remove_file(dir.join("Layer 2.png")).unwrap();
         let failed = pngs_into(&dir, |into| {
             write(into, &["Layer 1.png"]);
             Err(procraft_core::MobileError::File { reason: "the disk is full".into() })
@@ -2093,29 +2385,260 @@ the run before's line
     }
 
     #[test]
-    fn a_made_export_replaces_the_file_it_was_written_beside() {
+    fn a_made_export_replaces_only_the_exact_existing_picker_target() {
         let dir = folder("made");
-        let (target, part) = (dir.join("art.psd"), dir.join("art.psd.part"));
+        let target = dir.join("art.psd");
+        let part = dir.join("art.psd.part");
         std::fs::write(&target, b"old").unwrap();
-        std::fs::write(&part, b"new").unwrap();
-        assert_eq!(place_written(std::slice::from_ref(&part), false), Ok(true));
+        std::fs::write(&part, b"unrelated").unwrap();
+        let made = StagedExport::single(ExportTarget::picked(target.clone(), "psd")).unwrap();
+        std::fs::write(made.single_path().unwrap(), b"new").unwrap();
+        assert_eq!(place_written(vec![made], false), Ok(true));
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert!(!part.exists());
+        assert_eq!(std::fs::read(&part).unwrap(), b"unrelated");
+        let staged = StagedExport::single(ExportTarget::picked(target.clone(), "psd")).unwrap();
+        std::fs::write(staged.single_path().unwrap(), b"would overwrite").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, b"different owner after picker").unwrap();
+        assert!(place_written(vec![staged], false).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"different owner after picker");
+        // With a missing extension, the dialog's exact path was different.
+        // Even an occupied target which appears after naming gets no overwrite consent.
+        let chosen = ExportTarget::picked(dir.join("new"), "psd");
+        let late = chosen.path.clone();
+        let staged = StagedExport::single(chosen).unwrap();
+        std::fs::write(staged.single_path().unwrap(), b"new").unwrap();
+        std::fs::write(&late, b"late unrelated").unwrap();
+        assert!(place_written(vec![staged], false).is_err());
+        assert_eq!(std::fs::read(&late).unwrap(), b"late unrelated");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_cancelled_export_leaves_what_was_there_as_it_was() {
         let dir = folder("cancelled");
-        let (target, part) = (dir.join("art.psd"), dir.join("art.psd.part"));
+        let target = dir.join("art.psd");
+        let part = dir.join("art.psd.part");
         std::fs::write(&target, b"old").unwrap();
-        std::fs::write(&part, b"new").unwrap();
-        // a folder's PNGs, written where they go: removed too
-        let png = dir.join("Layer 1.png");
-        std::fs::write(&png, b"png").unwrap();
-        assert_eq!(place_written(&[part.clone(), png.clone()], true), Ok(false));
+        std::fs::write(&part, b"someone else's unfinished file").unwrap();
+        let made = StagedExport::single(ExportTarget::picked(target.clone(), "psd")).unwrap();
+        let staging = made._area.0.clone();
+        std::fs::write(made.single_path().unwrap(), b"new").unwrap();
+        assert_eq!(place_written(vec![made], true), Ok(false));
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert!(!part.exists() && !png.exists());
+        assert_eq!(std::fs::read(&part).unwrap(), b"someone else's unfinished file");
+        assert!(!staging.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_staging_substitution_is_neither_published_nor_cleaned() {
+        let dir = folder("staging-substitution");
+        let final_path = dir.join("new.png");
+        let stage = StagedExport::single(ExportTarget::picked(final_path.clone(), "png")).unwrap();
+        std::fs::write(stage.single_path().unwrap(), b"ours").unwrap();
+        let owned = stage._area.0.clone();
+        let moved = dir.join("moved-original-owner");
+        std::fs::rename(&owned, &moved).unwrap();
+        std::fs::create_dir(&owned).unwrap();
+        std::fs::write(owned.join("new.png"), b"foreign directory").unwrap();
+        assert!(place_written(vec![stage], false).is_err());
+        assert!(!final_path.exists());
+        assert_eq!(std::fs::read(owned.join("new.png")).unwrap(), b"foreign directory");
+        assert_eq!(std::fs::read(moved.join("new.png")).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The native path must never replace an existing file or directory.
+    #[test]
+    fn exclusive_export_publication_refuses_occupied_names_and_publishes_whole_file() {
+        let dir = folder("exclusive-export-publish");
+        let source = dir.join("complete-encoded.png");
+        let occupied = dir.join("existing.png");
+        let occupied_directory = dir.join("directory.png");
+        let fresh = dir.join("fresh.png");
+        std::fs::write(&source, b"complete pixels").unwrap();
+        std::fs::write(&occupied, b"another application").unwrap();
+        std::fs::create_dir(&occupied_directory).unwrap();
+        let conflict = publish_new_export(&source, &occupied).unwrap_err();
+        assert_eq!(conflict.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"another application");
+        assert!(publish_new_export(&source, &occupied_directory).is_err());
+        assert!(occupied_directory.is_dir());
+        assert_eq!(std::fs::read(&source).unwrap(), b"complete pixels");
+        publish_new_export(&source, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"complete pixels");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_export_publication_preserves_an_occupied_dangling_link() {
+        let dir = folder("exclusive-export-link");
+        let source = dir.join("complete.png");
+        let target = dir.join("chosen.png");
+        let absent = dir.join("absent-referent.png");
+        std::fs::write(&source, b"ours").unwrap();
+        std::os::unix::fs::symlink(&absent, &target).unwrap();
+        assert!(publish_new_export(&source, &target).is_err());
+        assert_eq!(std::fs::read_link(&target).unwrap(), absent);
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exercise the two safe publisher branches independently: unavailability
+    /// can fall back to a hard link; an ordinary error must not try another op.
+    #[test]
+    fn exclusive_export_fallback_is_no_clobber_and_only_for_unavailability() {
+        let dir = folder("exclusive-export-fallback");
+        let source = dir.join("encoded.png");
+        let target = dir.join("occupied.png");
+        let fresh = dir.join("fresh.png");
+        std::fs::write(&source, b"ours").unwrap();
+        std::fs::write(&target, b"other bytes").unwrap();
+        assert!(finish_new_export(&source, &target, Ok(false)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"other bytes");
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused move");
+        let err = finish_new_export(&source, &fresh, Err(denied)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!fresh.exists());
+        let linked = finish_new_export(&source, &fresh, Ok(false));
+        if linked.is_ok() {
+            assert_eq!(std::fs::read(&fresh).unwrap(), b"ours");
+        } else {
+            assert!(!fresh.exists(), "unsupported hard link cannot leave a partial destination");
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Race two actual stage owners to the same absent final name. The only
+    /// success is complete and the loser cannot publish, replace or clean it.
+    #[test]
+    fn exclusive_export_concurrent_publication_has_one_intact_winner() {
+        let dir = folder("exclusive-export-races");
+        let red = vec![17u8; 16 * 1024];
+        let blue = vec![231u8; 16 * 1024];
+        for i in 0..16 {
+            let target = dir.join(format!("shared-{i}.png"));
+            let first = StagedExport::single(ExportTarget::picked(target.clone(), "png")).unwrap();
+            let second = StagedExport::single(ExportTarget::picked(target.clone(), "png")).unwrap();
+            std::fs::write(first.single_path().unwrap(), &red).unwrap();
+            std::fs::write(second.single_path().unwrap(), &blue).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (a, b) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| { barrier.wait(); first.publish() });
+                let b = scope.spawn(|| { barrier.wait(); second.publish() });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            let expected = match (a, b) {
+                (Ok(()), Err(e)) => { assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists); &red }
+                (Err(e), Ok(())) => { assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists); &blue }
+                pair => panic!("expected exactly one successful atomic publisher: {pair:?}"),
+            };
+            drop(first);
+            drop(second);
+            assert_eq!(&std::fs::read(&target).unwrap(), expected);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 16, "staging left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_export_windows_long_unicode_path_preserves_existing_name() {
+        use std::os::windows::ffi::OsStrExt;
+        let root = folder("exclusive-export-long-windows");
+        let parent = root.join("a".repeat(100)).join("b".repeat(100)).join("c".repeat(100));
+        assert!(parent.as_os_str().encode_wide().count() > 260);
+        std::fs::create_dir_all(&parent).unwrap();
+        let source = parent.join("草稿.png");
+        let destination = parent.join("微光🖌.png");
+        std::fs::write(&source, b"new pixels").unwrap();
+        std::fs::write(&destination, b"existing pixels").unwrap();
+        assert!(publish_new_export(&source, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing pixels");
+        let fresh = parent.join("新しい絵.png");
+        publish_new_export(&source, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new pixels");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Actual Gallery PNG import/saved owner and offscreen native encoder, exercising the
+    /// very same worker that the Share dialog dispatches. No fake exporter or timed sleeps.
+    #[test]
+    fn native_gallery_share_preserves_unrelated_part_and_cancels_after_first_artwork() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = folder("gallery-export-custody");
+        let store = procraft_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let originals = root.join("originals");
+        std::fs::create_dir(&originals).unwrap();
+        let colors = [("Cat", [255u8, 0, 0, 255]), ("Dog", [0u8, 0, 255, 255])];
+        let mut list = Vec::new();
+        for (name, rgba) in colors {
+            let file = originals.join(format!("{name}.png"));
+            image::RgbaImage::from_pixel(32, 32, image::Rgba(rgba)).save(&file).unwrap();
+            let (session, _) = open_artwork_files(vec![file]).expect("actual Gallery PNG import");
+            assert!(session.prepare_offscreen(), "actual native offscreen device required");
+            let folder = store.new_folder(None);
+            session.save(folder.clone()).unwrap();
+            drop(session);
+            let artwork = store.list(None).into_iter().find_map(|entry| match entry {
+                procraft_core::GalleryEntry::Artwork { artwork } if artwork.dir == folder => Some(artwork),
+                _ => None,
+            }).expect("real saved Gallery artwork");
+            assert_eq!(artwork.name, name);
+            list.push(artwork);
+        }
+        let inventory = |dir: &Path| {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file(), "staging leaked: {:?}", entry.path());
+                files.insert(entry.file_name(), std::fs::read(entry.path()).unwrap());
+            }
+            files
+        };
+        for cancel in [false, true] {
+            let dir = root.join(if cancel { "cancel" } else { "success" });
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("Cat.png"), b"original final name").unwrap();
+            std::fs::write(dir.join("Cat 2.png.part"), b"an unrelated application's partial file").unwrap();
+            let before = inventory(&dir);
+            let stopped = Arc::new(AtomicBool::new(false));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let mut open = OpenToExport::default();
+            // Fire on the real second CanvasSession after reset_export_progress, before encoding.
+            let (flag, count) = (Arc::clone(&stopped), Arc::clone(&opened));
+            open.1 = Some(Arc::new(move |opened| {
+                if count.fetch_add(1, Ordering::SeqCst) == 1 && cancel {
+                    flag.store(true, Ordering::SeqCst);
+                    opened.cancel();
+                }
+            }));
+            let mut completed = 0;
+            let result = write_gallery_artworks(gallery_share_targets(&list, &dir, "png"), Format::Png, 100,
+                &open, || stopped.load(Ordering::SeqCst), |n| completed = n);
+            assert_eq!(opened.load(Ordering::SeqCst), 2);
+            let after = inventory(&dir);
+            if cancel {
+                assert_eq!(result, Ok(false));
+                assert_eq!(completed, 1, "first encoded, second cancelled in its real writer");
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(result, Ok(true));
+                assert_eq!(completed, 2);
+                assert_eq!(after.len(), before.len() + 2);
+                for (name, data) in before { assert_eq!(after.get(&name), Some(&data)); }
+                for (name, rgba) in [("Cat 2.png", colors[0].1), ("Dog.png", colors[1].1)] {
+                    let png = image::open(dir.join(name)).unwrap().to_rgba8();
+                    assert_eq!(png.dimensions(), (32, 32));
+                    assert!(png.pixels().all(|p| p.0 == rgba));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

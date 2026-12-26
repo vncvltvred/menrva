@@ -36,6 +36,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }
+# The already-locked rustix weakly resolves renameatx_np(RENAME_EXCL) on macOS.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 # A tablet's pen on a Mac, which winit gives as the mouse: its pressure, tilt and eraser end from
 # the system's tablet events; files opened from the Finder (AppKit, through the bindings winit and
 # rfd already bring in)
@@ -137,6 +139,7 @@ windows = { version = "0.62", features = [
     "Win32_Globalization",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_Debug",
@@ -172,7 +175,7 @@ x11rb = { version = "0.13", features = ["xinput"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-rustix = { version = "1", default-features = false, features = ["std", "event"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs"] }
 # A plugin's web panel in WebKitGTK 4.1, through the app's own library (web-view/), loaded while
 # it runs and only where WebKitGTK is installed: never linked, so the app starts without it (the
 # panel then shows a card saying it needs a web view)
