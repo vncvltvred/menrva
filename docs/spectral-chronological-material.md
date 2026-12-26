@@ -12,7 +12,10 @@ identity, spectrum or age of existing RGB pixels or older material stores.
 
 1. Start with a genuinely blank ordinary paint layer in a built-in sRGB
    canvas no larger than 1024 × 1024. Existing incompatible stores, selections,
-   symmetry, assisted drawing and transforms are refused.
+   symmetry, assisted drawing and transforms are refused. New activation checks
+   the selected layer's actual uncomposited RGBA and retained off-canvas paint,
+   not its opacity or thumbnail. Refusal neither clears ordinary pixels nor
+   replaces the preceding session mode; finish open pen and layer edits first.
 2. In **Scientific Atelier → Pigment Lab**, keep the four authored virtual
    curves or separately import compatible K/S coefficient CSVs. Supply the
    original CIE D65 and CIE 1931 2° CSVs. The original data files are checked

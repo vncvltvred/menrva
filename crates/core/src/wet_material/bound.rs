@@ -158,7 +158,7 @@ impl CanvasSession {
                 return Err("Select an actual valid native paper before using its material contact.".into());
             }
             validate_aged_settings(settings,curing)?;
-            if let Some(why)=st.wet_common_reason(){return Err(why.into());}
+            st.wet_prepare_activation(&self.shared)?;
             let layer=st.doc.current();
             let canvas=st.canvas.as_ref().ok_or_else(||"No canvas.".to_owned())?;
             let prior=owner_binding(canvas,layer)?;
@@ -170,15 +170,7 @@ impl CanvasSession {
             }else{palette.ok_or_else(||"Choose a prepared full spectral palette on a genuinely blank layer.".to_owned())?};
             let p=Preparation{layer,palette:resolved,curing};
             if let Some(why)=st.wet_reason_for(Some(&p)){return Err(why.into());}
-            st.finish_stroke();st.settle_but_beside();st.flush();
-            if let Some(why)=st.wet_reason_for(Some(&p)){return Err(why.into());}
-            // No store on a nonblank visible layer can be created by selecting
-            // an option, and a previous unbound kind3 may never be relabeled.
-            let canvas=st.canvas.as_ref().ok_or_else(||"No canvas.".to_owned())?;
-            let gpu=st.gpu.as_ref().ok_or_else(||"No GPU.".to_owned())?;
-            if canvas.store(layer).is_none()&&canvas.read_layer(gpu,layer).map_err(|e|e.to_string())?.iter().any(|&v|v!=0){
-                return Err("Choose an actually blank ordinary paint layer for a new bound material.".into());
-            }
+            st.wet_require_actual_blank()?;
             Ok(p)
         })();
         let ok=match result{

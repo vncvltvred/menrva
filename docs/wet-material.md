@@ -27,8 +27,14 @@ pigment identities or fresh wet paint.
    material-specific measurements/model coefficients are not fitted or used.
    The charge and quantities are virtual integer units,
    not paint milliliters, measured viscosity, or named physical formulations.
-3. Choose **Activate / apply draft** and close the studio. The Wet badge on
-   Paint indicates the active mode. Paint with the native pen/finger input and
+3. Choose **Activate / apply draft** and close the studio after admission.
+   Both the three-band and full-spectral modes refuse a new owner unless the
+   selected ordinary layer's underlying RGBA bytes are all zero and it has no
+   retained off-canvas paint. Layer opacity and the visible composite cannot
+   make occupied paint eligible. Finish an open pen, layer settings drag, or
+   plugin edit first. Refusal keeps the previous mode and artwork unchanged;
+   it does not clear or convert an ordinary layer. A compatible existing
+   material owner can continue. The Wet badge on Paint indicates the active mode. Paint with the native pen/finger input and
    the size and opacity sliders. Current contact is capped at a 48-pixel
    nominal diameter; bounded complete strokes commit on lift. The source
    captures every admitted native dab at actual canvas resolution, using

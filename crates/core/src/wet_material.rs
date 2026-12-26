@@ -8,6 +8,8 @@ use menrva_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample}
 use menrva_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
 use menrva_engine::material_binding::MaterialBinding;
 mod bound;
+#[cfg(test)]
+mod activation_tests;
 pub use bound::{BoundWetInfo,CureSettings,WetCohortReceipt};
 pub(crate) use bound::{InfoCache,Preparation};
 use menrva_engine::oil_bristle_continuous::{self as continuous,Footprint};
@@ -350,6 +352,51 @@ impl State {
         None
     }
     pub(crate) fn wet_reason(&self)->Option<&'static str>{self.wet_reason_for(self.wet_preparation.as_ref())}
+
+    // Do not finish another tool's pen/metadata edit merely to refuse an
+    // activation. The shared lock orders completed input; lay only that
+    // already-ended work before checking the actual selected owner.
+    fn wet_prepare_activation(&mut self,shared:&crate::Shared)->Result<(),String>{
+        if self.wet_pending.is_some()||self.stroke.is_some()||self.stroke_waits()
+            ||self.held_pen_passes()||shared.stroke_open.load(std::sync::atomic::Ordering::Acquire){
+            return Err("Lift the pen before changing material settings.".into());
+        }
+        if self.pending_doc.is_some()||self.plugin_stepping!=0{
+            return Err("Finish the current layer settings or plugin edit before activating Wet Material.".into());
+        }
+        if let Some(why)=self.wet_common_reason(){return Err(why.into())}
+        self.flush();
+        if let Some(why)=self.wet_common_reason(){return Err(why.into())}
+        Ok(())
+    }
+
+    // A new owner can be admitted only where there are no actual ordinary
+    // pixels, even under zero layer opacity, and no retained off-canvas
+    // ordinary paint. This is an exact bounded read, never inferred from
+    // the composite, a thumbnail, an alpha bound, or a draft palette.
+    // A compatible retained material passes without re-reading its pixels.
+    fn wet_require_actual_blank(&self)->Result<(),String>{
+        let canvas=self.canvas.as_ref().ok_or_else(||"No canvas.".to_owned())?;
+        let gpu=self.gpu.as_ref().ok_or_else(||"No GPU.".to_owned())?;
+        if gpu.is_lost()||canvas.lays_over_frames(){
+            return Err("Wait until the actual paint layer is ready.".into());
+        }
+        let layer=self.doc.current();
+        if canvas.store(layer).is_some(){return Ok(())}
+        if self.doc.layer(layer).is_some_and(|l|l.outside.is_some()){
+            return Err("Choose a new blank ordinary paint layer; this layer retains off-canvas paint.".into());
+        }
+        let pixels=canvas.read_layer(gpu,layer)
+            .map_err(|e|format!("Cannot verify that the new Wet Material layer is blank: {e}"))?;
+        let expected=self.doc.width() as usize*self.doc.height() as usize*4;
+        if pixels.len()!=expected{
+            return Err("Cannot verify that the new Wet Material layer is blank.".into());
+        }
+        if pixels.iter().any(|&v|v!=0){
+            return Err("Choose a genuinely blank ordinary layer for new Wet Material.".into());
+        }
+        Ok(())
+    }
     fn wet_error(&mut self,s:impl Into<String>){self.wet_notice=Some((s.into(),true));}
     pub(crate) fn wet_cancel_pending(&mut self){
         if self.wet_pending.take().is_some(){ self.wet_error("Uncommitted Wet Material stroke cancelled; no material was changed."); }
@@ -374,10 +421,7 @@ impl State {
                 Ok(b)=>b,Err(e)=>{self.wet_error(e);return;}
             }
         }else{None};
-        if canvas.store(layer).is_none(){
-            let blank=self.gpu.as_ref().and_then(|g|canvas.read_layer(g,layer).ok()).is_some_and(|p|p.iter().all(|&v|v==0));
-            if !blank{self.wet_error("Choose a genuinely blank ordinary layer for new Wet Material.");return;}
-        }
+        if let Err(why)=self.wet_require_actual_blank(){self.wet_error(why);return;}
         let sliders=self.sliders(ToolKind::Paint);
         let scale=self.brush_scale();
         // The projected bristle bank expands nominal radius 2.5x. A 48 px
@@ -576,9 +620,10 @@ impl CanvasSession {
             if s.native_paper_contact&&!st.plugin_paper.as_ref().is_some_and(path::paper::PaperContact::valid){
                 st.wet_error("Select an actual valid native paper before using its material contact.");self.shared.frame(st);return false;
             }
+            if let Err(why)=st.wet_prepare_activation(&self.shared){st.wet_error(why);self.shared.frame(st);return false}
             if let Some(why)=st.wet_reason_for(None){st.wet_error(why);self.shared.frame(st);return false}
-            st.finish_stroke();st.settle_but_beside();st.flush();
-            // Only explicit activation switches mode. Material on a document
+            if let Err(why)=st.wet_require_actual_blank(){st.wet_error(why);self.shared.frame(st);return false}
+            // Only explicit, successfully admitted activation switches mode. Material on a document
             // remains even after the session mode exits.
             st.live_oil=None;st.wet_settings=Some(s);st.wet_preparation=None;
             st.wet_notice=Some(("Wet Material enabled: actual finite virtual stock and deformable tip. Bounded strokes commit on pen lift.".into(),false));

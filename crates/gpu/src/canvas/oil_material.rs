@@ -328,8 +328,13 @@ impl Canvas{
             }
             self.check_material_metadata_budget(next)?;
         }
-        if fresh && self.read_layer(gpu,layer)?.iter().any(|&v|v!=0){
-            return Err(fail("Oil material requires an actually blank layer"))
+        if fresh {
+            if doc.layer(layer).is_some_and(|l|l.outside.is_some()){
+                return Err(fail("Oil material requires a blank layer without retained off-canvas paint"));
+            }
+            if self.read_layer(gpu,layer)?.iter().any(|&v|v!=0){
+                return Err(fail("Oil material requires an actually blank layer"));
+            }
         }
         let ids=if let Some(s)=&existing{s.planes.clone()}else{self.oil_material_plane_ids()?};
         let all:Vec<_>=std::iter::once(layer).chain(ids.iter().copied()).collect();
