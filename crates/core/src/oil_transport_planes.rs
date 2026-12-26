@@ -164,10 +164,21 @@ fn empty_planes(pixels:usize)->RawPlanes {
 /// Complete import/checkpoint validation. Every texel is checked before a
 /// host publishes any exact material owner. No full decoded cell allocation.
 pub fn validate_full(extent:Extent,planes:&[Vec<u8>])->Result<Custody,Error> {
-    check_lengths(planes,extent.plane_bytes())?;
     let mut out=Custody::default();
-    for at in (0..extent.plane_bytes()).step_by(4) {out.add(decode_at(planes,at)?);}
+    for cell in full_cells(extent,planes)?{out.add(cell?);}
     Ok(out)
+}
+/// Stream actual decoded full-plane cells without copying any tile or
+/// constructing a dense Film. Lengths are admitted once and every returned
+/// cell still goes through the exact canonical byte/reserved/alpha/cap
+/// decoder. A complete preflight MUST consume this entire iterator before
+/// claiming valid/no change; a caller cannot mistake a prior item for a
+/// validation receipt for later cells.
+pub(crate) fn full_cells(extent:Extent,planes:&[Vec<u8>])
+    ->Result<impl Iterator<Item=Result<Cell,Error>> + '_,Error>
+{
+    check_lengths(planes,extent.plane_bytes())?;
+    Ok((0..extent.plane_bytes()).step_by(4).map(move |at|decode_at(planes,at)))
 }
 pub fn empty_full(extent:Extent)->RawPlanes {
     empty_planes(extent.pixels())

@@ -206,6 +206,14 @@ fn patch_rows(full_width:u32,dst:&mut [u8],r:Rect,bytes:&[u8]){
         dst[to..to+n].copy_from_slice(&bytes[i*n..(i+1)*n]);
     }
 }
+/// The exact separately selected sample target's integer gain for one
+/// admitted stock channel. Used by both preflight and actual publication;
+/// no rounded UI fraction or optical approximation can decide a no-op.
+pub(crate) fn setting_gain(mobile:u32,fixed:u32,target_q16:u16)->u32{
+    let goal=(u64::from(mobile)+u64::from(fixed))*u64::from(target_q16)/65535;
+    goal.saturating_sub(u64::from(fixed)).min(u64::from(mobile)) as u32
+}
+
 /// Apply an explicit model-derived absolute network target to the actual
 /// mobile/fixed carrier, never interpret a display color as material. Setting
 /// is monotone, idempotent at the same target and conserves every channel.
@@ -224,8 +232,7 @@ pub(crate) fn setting(extent:Extent,raw:&[Vec<u8>],target_q16:u16,renderer:&mut 
         for c in f.cells(){
             let mut mobile=c.mobile().units();let mut old_fixed=c.fixed().units();
             for (m,f) in mobile.iter_mut().zip(&mut old_fixed){
-                let goal=(u64::from(*m+*f)*u64::from(target_q16)/65535) as u32;
-                let add=goal.saturating_sub(*f).min(*m);
+                let add=setting_gain(*m,*f,target_q16);
                 *m-=add;*f+=add;fixed+=u64::from(add);
             }
             out.push(Cell::new(t::Stock::new(mobile).map_err(|_|Error::Transport)?,t::Stock::new(old_fixed).map_err(|_|Error::Transport)?).map_err(|_|Error::Transport)?);

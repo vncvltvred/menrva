@@ -319,6 +319,37 @@ pub(super) fn commit_stroke(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,
     }
 }
 
+/// Validate the COMPLETE actual owner and preflight the exact requested
+/// sample target. Combined optical stock is unchanged by setting. Retain at
+/// most the original global cap of distinct keys and remember an overflow
+/// without aborting the validation/gain scan. A later cell might require
+/// conversion (or be invalid), even when all previously seen cells were
+/// already fixed. An exact no-op has no optical projection at all.
+fn sample_setting_preflight(extent:planes::Extent,raw:&[Vec<u8>],target:u16)->Result<u64,String>{
+    let mut unique=HashSet::new();
+    let mut too_many=false;
+    let mut gain=0u64;
+    let cells=planes::full_cells(extent,raw).map_err(|e|format!("Bound setting material source refused: {e:?}"))?;
+    for cell in cells{
+        let c=cell.map_err(|e|format!("Bound setting material source refused: {e:?}"))?;
+        let mobile=c.mobile().units();let fixed=c.fixed().units();
+        let key=spectral::combined_stock(mobile,fixed).map_err(|e|format!("{e:?}"))?;
+        if !too_many&&!unique.contains(&key){
+            if unique.len()==spectral::MAX_UNIQUE_SPECTRA{too_many=true;}
+            else{unique.insert(key);}
+        }
+        for (m,f) in mobile.into_iter().zip(fixed){
+            gain=gain.checked_add(u64::from(path::setting_gain(m,f,target)))
+                .ok_or_else(||"Bound setting material quantity overflow.".to_owned())?;
+        }
+    }
+    if gain!=0&&too_many{return Err("More than 8192 exact spectra in the entire bound setting projection.".into());}
+    Ok(gain)
+}
+
+#[cfg(test)]
+mod sample_setting_tests;
+
 /// The explicit old sample-derived setting is allowed on an actual
 /// palette-only bound owner, never on an age-tracked book.
 pub(super) fn commit_sample_setting(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,layer:LayerId,
@@ -326,28 +357,20 @@ pub(super) fn commit_sample_setting(canvas:&mut Canvas,gpu:&Gpu,doc:&Document,la
     ->Result<Option<WetReceipt>,String>
 {
     if prior.cohorts().is_some(){return Err("Use explicit age-book time, not a sample setting, on age-tracked material.".into());}
+    prior.validate().map_err(|e|e.to_string())?;
     let raw=read_full(canvas,gpu,layer,prior)?;
-    // The old absolute network target changes no combined optical stock,
-    // so the full actual existing compositions bound this entire explicit
-    // projection. Never multiply the spectral cap with render tiling.
-    let mut unique=HashSet::new();
-    let (w,h)=extent.size();
-    for y in (0..h).step_by(256){for x in (0..w).step_by(256){
-        let r=planes::Rect::new(extent,x,y,(w-x).min(256),(h-y).min(256)).map_err(|e|format!("{e:?}"))?;
-        let part=planes::extract(extent,r,raw.planes()).map_err(|e|format!("{e:?}"))?;
-        let film=part.film().map_err(|e|format!("{e:?}"))?;
-        for c in film.cells(){
-            unique.insert(spectral::combined_stock(c.mobile().units(),c.fixed().units()).map_err(|e|format!("{e:?}"))?);
-            if unique.len()>spectral::MAX_UNIQUE_SPECTRA{
-                return Err("More than 8192 exact spectra in the entire bound setting projection.".into());
-            }
-        }
-    }}
+    // Binding and actual palette admission cannot be skipped for no-ops.
     let palette=Palette::decode(prior.palette().bytes().ok_or_else(||"Missing palette.".to_owned())?)
         .map_err(|e|format!("{e:?}"))?;
     if renderer.palette_id()!=Some(palette.id()){return Err("Bound palette renderer mismatch.".into());}
-    let Some(edit)=path::setting(extent,raw.planes(),target,renderer)
-        .map_err(|e|optical_path_notice("Material setting refused",e))?else{return Ok(None)};
+    let gain=sample_setting_preflight(extent,raw.planes(),target)?;
+    if gain==0{return Ok(None);}
+    // A genuinely changed owner still requires the original full-output
+    // optical budget, renderer, and exact native witnessed commit.
+    let edit=path::setting(extent,raw.planes(),target,renderer)
+        .map_err(|e|optical_path_notice("Material setting refused",e))?
+        .ok_or_else(||"Bound setting preflight and actual material gain disagree.".to_owned())?;
+    if edit.fixed!=gain{return Err("Bound setting preflight and actual material gain disagree.".into());}
     let (w,h)=extent.size();
     let next=make_binding(layer,&palette,Some(prior),None)?;
     let (cv,version)=(canvas.id(),canvas.layer_version(layer));
