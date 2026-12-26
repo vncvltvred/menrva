@@ -2,6 +2,8 @@
 
 use crate::geom::{Affine, Vec2};
 
+pub mod signed;
+
 /// Zoom limits (screen pixels per canvas pixel).
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
