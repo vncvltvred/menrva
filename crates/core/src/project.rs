@@ -25,6 +25,8 @@ use crate::{CanvasSession, MobileError};
 
 pub(crate) mod history_file;
 pub(crate) mod native_backup;
+#[cfg(target_os = "linux")]
+pub(crate) mod finder_prepare;
 pub mod openraster;
 use history_file::{Captured, HistoryAhead, HistoryFiles};
 

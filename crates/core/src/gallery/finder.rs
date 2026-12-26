@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+mod raster_source;
+pub(crate) use raster_source::{FinderRasterSource, FinderReadLease, FinderSourceError};
+
 const MAX_ROWS: usize = 50_000;
 const MAX_VISITS: usize = 100_000;
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
@@ -150,6 +153,26 @@ fn bounded_read(
     check_cancel(cancelled)?;
     let pinned = pin(parent, name)?;
     let before = stamp(&pinned)?;
+    read_pinned(parent, name, &pinned, before, cap, remaining, cancelled)
+}
+
+// Read a previously pinned inode. All path opens here are identity checks;
+// the byte stream is opened only through the pinned descriptor.
+fn read_pinned(
+    parent: &File,
+    name: &str,
+    pinned: &File,
+    before: Stamp,
+    cap: usize,
+    remaining: &mut usize,
+    cancelled: &impl Fn() -> bool,
+) -> ReadResult<(Vec<u8>, Evidence)> {
+    check_cancel(cancelled)?;
+    if stamp(pinned)? != before ||
+        stamp(&pin(parent, name).map_err(|_| ReadFailure::Refused)?)? != before
+    {
+        return Err(ReadFailure::Refused);
+    }
     let len = usize::try_from(before.len).map_err(|_| ReadFailure::Limit)?;
     if len > cap || len > *remaining {
         return Err(ReadFailure::Limit);
@@ -542,6 +565,12 @@ impl FinderIndex {
     /// run off the GUI thread; Layer/auxiliary-path validation and session
     /// adoption are OUT OF SCOPE, so don't pass a normal path to project open.
     pub fn validate(&self, selected: &FinderSelection) -> Result<ValidatedFinderManifest, FinderError> {
+        Ok(ValidatedFinderManifest { bytes: self.acquire_read_lease(selected)?.into_manifest() })
+    }
+
+    // Same targeted manifest/ancestry verification, retaining the exact
+    // descriptors for detached preparation; never expose an openable path.
+    pub(crate) fn acquire_read_lease(&self, selected: &FinderSelection) -> Result<FinderReadLease<'_>, FinderError> {
         if !Arc::ptr_eq(&self.token, &selected.owner) {
             return Err(FinderError::ForeignSelection);
         }
@@ -597,7 +626,7 @@ impl FinderIndex {
             return Err(FinderError::StaleSelection);
         }
         if cancelled() { return Err(FinderError::StaleSelection); }
-        Ok(ValidatedFinderManifest { bytes })
+        Ok(FinderReadLease::new(self, row, root, stack_dir, dir, bytes))
     }
 }
 

@@ -429,6 +429,8 @@ pub use gallery::finder::{
     FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderRow, FinderSelection, FinderSort,
     FinderWorker, ValidatedFinderManifest,
 };
+#[cfg(target_os = "linux")]
+pub use project::finder_prepare::{FinderPrepareError, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster};
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
     gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,

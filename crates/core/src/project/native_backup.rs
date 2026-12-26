@@ -202,7 +202,7 @@ pub(super) fn exact_png_zlib(bytes:&[u8],w:u32,h:u32,channels:usize,max_side:u32
 /// canvas only for exact trailing transparent zeros. Decode the *entire*
 /// stored PNG; do not use the ordinary recovery decoder that can stop on
 /// a damaged row and leave unknown pixels transparent.
-fn strict_layer_png(bytes:&[u8],w:u32,h:u32)->Result<Vec<u8>>{
+pub(super) fn strict_layer_png(bytes:&[u8],w:u32,h:u32)->Result<Vec<u8>>{
     if !bytes.ends_with(&[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82]){
         return Err(invalid("incomplete saved layer PNG"));
     }
