@@ -1,21 +1,35 @@
 //! First-party, session-local live relief mode. Separate from ordinary Brush library settings.
 //! All amounts are dimensionless artistic controls, not calibrated physics or pigment chemistry.
-use procraft_engine::{brush::{Brush,Taper},geom::Vec2};
+use procraft_engine::{brush::{Brush,Taper},geom::Vec2,oil_bristle::{Layout,Parameters,MaskBank}};
 use crate::{CanvasSession,State,ToolKind};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum OilReliefPreset { Low, Body, Ridge }
+pub enum OilReliefPreset { Low, Body, Ridge, BristleRound, BristleFlat, BristleFan }
 
 impl OilReliefPreset {
     pub fn short(self)->&'static str {
-        match self { Self::Low=>"OIL L", Self::Body=>"OIL B", Self::Ridge=>"OIL R" }
+        match self { Self::Low=>"OIL L", Self::Body=>"OIL B", Self::Ridge=>"OIL R", Self::BristleRound=>"BRISTLE R", Self::BristleFlat=>"BRISTLE F", Self::BristleFan=>"BRISTLE FAN" }
     }
     pub fn label(self)->&'static str {
-        match self { Self::Low=>"Low", Self::Body=>"Body", Self::Ridge=>"Ridge" }
+        match self { Self::Low=>"Low", Self::Body=>"Body", Self::Ridge=>"Ridge", Self::BristleRound=>"Round bristles", Self::BristleFlat=>"Flat bristles", Self::BristleFan=>"Fan bristles" }
     }
     /// Virtual amount per actual full-alpha dab and own paint share. No chemistry.
     pub(crate) fn amounts(self)->(f32,f32) {
-        match self { Self::Low=>(0.22,0.85),Self::Body=>(0.55,0.70),Self::Ridge=>(0.92,0.82) }
+        match self { Self::Low=>(0.22,0.85),Self::Body=>(0.55,0.70),Self::Ridge=>(0.92,0.82),Self::BristleRound=>(0.55,0.70),Self::BristleFlat=>(0.55,0.70),Self::BristleFan=>(0.55,0.70) }
+    }
+    pub(crate) fn bristle_parameters(self)->Option<Parameters> {
+        let layout = match self {
+            Self::BristleRound=>Layout::Round,Self::BristleFlat=>Layout::Flat,Self::BristleFan=>Layout::Fan,
+            _=>return None,
+        };
+        Some(Parameters { layout, ..Parameters::default() })
+    }
+    pub(crate) fn contact_bank(self)->Option<(u64,&'static MaskBank)> {
+        static BANKS:[std::sync::OnceLock<MaskBank>;3]=[const {std::sync::OnceLock::new()};3];
+        let p=self.bristle_parameters()?;
+        let index=match p.layout{Layout::Round=>0,Layout::Flat=>1,Layout::Fan=>2};
+        let bank=BANKS[index].get_or_init(||MaskBank::build(p).expect("authored bounded bristle parameters"));
+        Some((0x5043_4252_4953_4c00 + index as u64,bank))
     }
 }
 
@@ -41,7 +55,17 @@ fn base_brush()->&'static Brush {
     b
     })
 }
-pub(crate) fn brush()->Brush { base_brush().clone() }
+pub(crate) fn brush(preset:OilReliefPreset)->Brush {
+    let mut b=base_brush().clone();
+    if preset.bristle_parameters().is_some() {
+        // Contact geometry itself is pressure dependent. Do not also shrink
+        // its nominal footprint with an unrelated pressure-size curve.
+        b.pressure_size=0.0;
+        b.set_setting("input_style",2.0);
+        b.shape.follow=1.0;
+    }
+    b
+}
 
 /// One original 64-pixel mask. Uneven soft bristle bands intersect an elliptical footprint.
 /// This is an authored digital mark, not measured bristles or pigment simulation.
@@ -118,7 +142,10 @@ impl CanvasSession {
             st.finish_stroke();
             st.settle_but_beside();
             st.live_oil=Some(preset);
-            st.live_oil_notice=Some((format!("Live Oil / {}: separate pressure relief brush. Uses the size and opacity sliders; other brush presets are not active. One sRGB layer; no pigment chemistry. Exit via Brushes +.",preset.label()),false));
+            let kind=if preset.bristle_parameters().is_some() {
+                "Reduced-order deformable bristles, with pressure, lean, direction and elastic lag selecting a bounded contact mask."
+            } else { "Independent pressure relief brush with the original fixed mask." };
+            st.live_oil_notice=Some((format!("Live Oil / {}: {kind} Uses the size and opacity sliders. One sRGB layer; no calibrated pigment chemistry. Exit via Brushes +.",preset.label()),false));
         } else {
             if st.live_oil.is_none(){return true;}
             st.finish_stroke();

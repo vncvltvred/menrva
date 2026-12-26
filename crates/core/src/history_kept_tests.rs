@@ -908,3 +908,51 @@ fn first_party_live_oil_actual_pen_path_pressure_preset_and_explicit_exit() {
     assert_eq!(gpu.errors(),0);
     eprintln!("FIRST PARTY LIVE OIL PEN EXECUTED: actual user-path pressure, presets, prediction, refusal, exit and undo");
 }
+
+
+#[test]
+fn actual_live_bristle_pen_footprints_and_prediction() {
+    use crate::{PenSample,PointerKind,live_oil::OilReliefPreset};
+    let Some(gpu)=gpu() else {eprintln!("SKIPPED ACTUAL BRISTLE PEN");return;};
+    let s=new_canvas(&gpu,192,192);
+    s.set_brush_size(0.23);
+    s.set_brush_opacity(0.8);
+    s.set_color(0.56,0.18,0.09);
+    let layer=procraft_engine::document::LayerId(current(&s));
+    let original_brush=s.current_brush();
+    let actual=||{
+        let mut guard=s.shared.lock();let st=&mut *guard;
+        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        c.render(g,&mut st.doc,None);
+        let visible=c.read_layer(g,layer).unwrap();
+        let planes=c.store(layer).map(|o|o.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>());
+        (visible,planes)
+    };
+    let initial=actual();
+    let tap=|p:OilReliefPreset, pressure:f32, tilt:f32, orientation:f32, predict:bool|{
+        assert!(s.set_live_oil_preset(Some(p)));
+        assert_eq!(s.current_brush(),original_brush);
+        let sample=|x,y,time_ms|PenSample{x,y,pressure,tilt,orientation,roll:0.0,time_ms};
+        s.stroke_begin(PointerKind::Stylus,vec![sample(88.,88.,10.)]);
+        if predict{s.stroke_predict(vec![sample(170.,170.,12.)]);}
+        s.stroke_add(vec![sample(88.4,88.,15.)]);
+        s.stroke_end(vec![sample(88.8,88.,20.)]);
+        let (visible,planes)=actual();
+        let planes=planes.unwrap();
+        assert_ne!(visible,initial.0);
+        assert!(planes[1].chunks_exact(4).any(|p|p[0]>0),"actual material deposited");
+        assert!((145..192).all(|y|(145..192).all(|x|planes[1][(y*192+x)*4]==0)),"prediction must not deposit");
+        assert!(s.undo().is_some());
+        assert_eq!(actual(),initial,"undo restores both visible and material owner");
+        planes[1].clone()
+    };
+    let round=tap(OilReliefPreset::BristleRound,0.90,0.,0.7,false);
+    let light=tap(OilReliefPreset::BristleRound,0.20,0.,0.7,false);
+    let flat=tap(OilReliefPreset::BristleFlat,0.90,0.,0.7,false);
+    let fan=tap(OilReliefPreset::BristleFan,0.90,0.,0.7,false);
+    let leaned=tap(OilReliefPreset::BristleFlat,0.90,1.20,0.7,true);
+    assert!(round.iter().max()>light.iter().max(),"actual gentle pressure remains nonzero, strong pressure increases deposit");
+    assert_ne!(round,flat);assert_ne!(flat,fan);assert_ne!(round,fan);assert_ne!(flat,leaned);
+    assert_eq!(gpu.errors(),0);
+    eprintln!("LIVE BRISTLE NATIVE PEN EXECUTED: real material footprints for three layouts, pressure, lean, prediction and undo");
+}

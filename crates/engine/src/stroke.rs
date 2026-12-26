@@ -6,6 +6,7 @@ use crate::brush::{
     Brush, CLASSIC_TAPER_SPAN, FLOW_POWER, PressureCurve, Rendering, TAPER_TIME_MS, Taper, Tilt, run_out,
 };
 use crate::curve::Curve;
+use crate::oil_bristle::{self, BrushContact, MaskIndex, Pose};
 use crate::geom::{IRect, Vec2};
 use crate::input::{Pointer, Sample};
 use crate::shared_list::SharedList;
@@ -203,6 +204,7 @@ const SPACED_SQUARE: f32 = 262.0 / crate::brushfile::PIXELS_PER_SIZE;
 #[derive(Clone, Copy, Debug)]
 struct Placed {
     center: Vec2,
+    contact_tip: u32,
     /// How far the lateral and linear jitter threw it from the path, of a reach this far: the
     /// reach goes with the size, so a taper draws it back in.
     thrown: Vec2,
@@ -248,8 +250,9 @@ struct Placed {
 }
 
 /// Where the walk along the path stood as a piece of it began: enough to walk on again from there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct WalkState {
+    bristle: Option<Arc<NativeBristle>>,
     head: Option<PathPoint>,
     length: f32,
     carry: f32,
@@ -266,7 +269,7 @@ struct WalkState {
 
 /// A piece of the path as it was walked (see [`StrokeBuilder::walk_piece`]), when, and the walk
 /// as it stood before it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Walked {
     to: PathPoint,
     whole: Option<f32>,
@@ -1017,12 +1020,37 @@ impl OutsideEngine for Unseen {
 /// The most stamps an outside engine's stroke shows ahead of what it has laid.
 const MOST_AHEAD: usize = 4096;
 
+#[derive(Clone, Debug)]
+struct NativeBristle {
+    model: BrushContact,
+    origin_ms: Option<f64>,
+}
+
+impl NativeBristle {
+    fn mask(&mut self, mut pose: Pose) -> Option<MaskIndex> {
+        let start = *self.origin_ms.get_or_insert(pose.time_ms);
+        pose.time_ms -= start;
+        if let Some(last) = self.model.last() {
+            // Same-timestamp samples have no additional physical interval. Retain
+            // the last deformation rather than inventing elapsed time. Current
+            // alpha still reflects actual native pressure. An invalid reversal
+            // cannot advance the model.
+            if pose.time_ms <= last.pose.time_ms {
+                return (pose.time_ms == last.pose.time_ms && pose.pressure > 0.0)
+                    .then(|| last.mask_index()).flatten();
+            }
+        }
+        self.model.advance(pose).ok()?.mask_index()
+    }
+}
+
 /// Builds one stroke. Feed it samples in canvas pixels as they arrive ([`StrokeBuilder::add`]
 /// returns the stamps to draw now), then [`StrokeBuilder::finish`] for the final stamps, which
 /// include the end taper and the catch-up to where the pen lifted.
 #[derive(Clone, Debug)]
 pub struct StrokeBuilder {
     brush: Brush,
+    bristle: Option<Arc<NativeBristle>>,
     diameter: f32,
     pointer: Pointer,
     /// The pressure (smoothed) and where the path was at the last point all smoothing settled.
@@ -1667,6 +1695,7 @@ impl StrokeBuilder {
             roll_relative,
             roll_from: None,
             brush,
+            bristle: None,
             diameter,
             pointer,
             pressure: None,
@@ -1745,6 +1774,13 @@ impl StrokeBuilder {
             pressure_tapers: [0.0; 2],
         }
         .reading_extras()
+    }
+
+    /// Attach a reduced-order deformable contact to this particular stroke.
+    /// Ordinary brushes and plugin strokes never opt into this geometry.
+    pub fn with_oil_bristle(mut self, contact: BrushContact) -> Self {
+        self.bristle = Some(Arc::new(NativeBristle { model: contact, origin_ms: None }));
+        self
     }
 
     fn reading_extras(mut self) -> StrokeBuilder {
@@ -3386,6 +3422,7 @@ impl StrokeBuilder {
     /// Where the walk along the path stands.
     fn walk_state(&self) -> WalkState {
         WalkState {
+            bristle: self.bristle.clone(),
             head: self.head,
             length: self.length,
             carry: self.carry,
@@ -3408,7 +3445,9 @@ impl StrokeBuilder {
         let Some(first) = self.walked.iter().position(|w| w.before.stamps >= least) else { return };
         let at = self.walked.iter().rposition(|w| w.before.length <= from).filter(|&i| i >= first).unwrap_or(first);
         let again = self.walked.split_off(at);
-        let Some(&Walked { before: b, .. }) = again.first() else { return };
+        let Some(Walked { before: b, .. }) = again.first() else { return };
+        let b = b.clone();
+        self.bristle = b.bristle.clone();
         let keep = b.stamps.saturating_sub(self.left_out);
         // the stamps placed before the path had a direction turn with it again
         let undo = b.dab_turn - self.dab_turn;
@@ -3817,12 +3856,28 @@ impl StrokeBuilder {
             let held = if self.turned_by_pen() { std::f32::consts::PI } else { 0.0 };
             let from_eighth = wrapped(std::f32::consts::FRAC_PI_4 + turned) + own - held;
             let grain_turn = x.grain_rotation * from_eighth + self.screen_turn - made_turn;
+            let (contact_tip, contact_scale) = if let Some(contact) = &mut self.bristle {
+                let pen = self.pointer.has_pressure();
+                let pose = Pose {
+                    position: [f64::from(center.x), f64::from(center.y)],
+                    radius_px: f64::from((self.diameter * 0.5).clamp(0.25, 512.0)),
+                    pressure: if pen { f64::from(p.soft[4].clamp(0.0, 1.0)) } else { 1.0 },
+                    tilt: if pen && self.input.tilt_known { f64::from(p.tilt.clamp(0.0, std::f32::consts::FRAC_PI_2)) } else { 0.0 },
+                    azimuth: if pen { f64::from(pen_turn(p.azimuth) - self.screen_turn) } else { 0.0 },
+                    ferrule_angle: f64::from(angle),
+                    time_ms: p.ms,
+                    break_before: false,
+                };
+                let Some(tip) = Arc::make_mut(contact).mask(pose) else { continue };
+                (tip.get(), oil_bristle::MASK_RADIUS_SCALE as f32)
+            } else { (0, 1.0) };
             let placed = Placed {
                 center,
+                contact_tip,
                 thrown,
                 reach: jitter_reach,
                 distance,
-                diameter: diameter * size * wide,
+                diameter: diameter * size * wide * contact_scale,
                 alpha: alpha * fade,
                 angle,
                 roundness,
@@ -3983,7 +4038,7 @@ impl StrokeBuilder {
             time_ms: p.time_ms,
             distance: p.distance,
             overlap: p.overlap,
-            tip: 0,
+            tip: p.contact_tip,
             lightness: 1.0,
             pick_up: None,
             threshold: [0.0; 2],
@@ -8470,5 +8525,48 @@ mod tests {
             }
         }
         assert!(grew.is_empty(), "a frame's look ahead grew with the stroke: {grew:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod actual_bristle_stroke_tests {
+    use super::*;
+    use crate::oil_bristle::{BrushContact, Layout, Parameters, MASK_STATES};
+
+    fn builder() -> StrokeBuilder {
+        let mut brush=Brush::round_pen();
+        brush.spacing=0.20;
+        brush.pressure_size=0.0;
+        brush.pressure_opacity=0.0;
+        brush.set_setting("pressure_flow",1.0);
+        brush.set_setting("input_style",2.0);
+        brush.pen_taper=Taper::NONE;
+        brush.touch_taper=Taper::NONE;
+        StrokeBuilder::with_seed(brush,20.,Pointer::Stylus,53)
+            .exact_path()
+            .with_oil_bristle(BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap())
+    }
+
+    #[test]
+    fn native_bristle_indices_derive_from_settled_path_and_replay() {
+        let samples:Vec<_>=(0..28).map(|i| Sample{
+            pos:Vec2::new(60.+i as f32*3.,70.+(i as f32*0.2).sin()*3.),
+            pressure:if i<10{0.20}else if i<18{0.6}else{0.95},
+            tilt:if i<14{0.0}else{1.1},azimuth:1.1,roll:0.0,
+            time_ms:5.+f64::from(i)*8.,
+        }).collect();
+        let mut all=builder();all.add(&samples);all.finish();
+        let a=all.stamps();
+        assert!(a.len()>5);
+        assert!(a.iter().all(|p|p.tip<MASK_STATES as u32 && p.radius.is_finite() && p.alpha>0.));
+        assert!(a.iter().any(|p|p.tip>=27)&&a.iter().any(|p|p.tip<9));
+        assert!(a.iter().any(|p|p.tip%9!=0));
+        let mut partitioned=builder();
+        partitioned.add(&samples[..13]);let mut prediction=partitioned.clone();
+        prediction.add(&[Sample::at(Vec2::new(180.,150.),1.,130.)]);
+        prediction.finish();
+        partitioned.add(&samples[13..]);partitioned.finish();
+        assert_eq!(partitioned.stamps(),a,"prediction clone and event batching cannot change canonical mask assignment");
     }
 }

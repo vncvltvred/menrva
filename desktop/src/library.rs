@@ -1326,6 +1326,10 @@ impl Library {
             Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Low"), ink),
             Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Body"), ink),
             Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Ridge"), ink),
+            Entry::Rule(11.0),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Round bristles"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Flat bristles"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Fan bristles"), ink),
             Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Exit Live Oil"), ink),
         ];
         if self.recent {
@@ -1357,6 +1361,9 @@ impl Library {
             "Live Oil / Low" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Low));}
             "Live Oil / Body" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Body));}
             "Live Oil / Ridge" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Ridge));}
+            "Live Oil / Round bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleRound));}
+            "Live Oil / Flat bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleFlat));}
+            "Live Oil / Fan bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleFan));}
             "Exit Live Oil" => {session.set_live_oil_preset(None);}
             "Add 100 Oil Brushes" => {
                 // Current native Brush owner only. No actual oil material /

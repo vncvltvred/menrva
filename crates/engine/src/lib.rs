@@ -16,6 +16,7 @@ pub mod applz4;
 pub mod base64;
 pub mod board;
 pub mod brush;
+pub mod oil_bristle;
 pub mod brushfile;
 pub mod brushlibrary;
 pub mod canvas_history;

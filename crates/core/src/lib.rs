@@ -4471,8 +4471,8 @@ impl CanvasSession {
             return;
         }
         let tool = if pointer == PointerKind::StylusEraser { ToolKind::Erase } else { st.tool };
-        let (brush, mut style, diameter) = if live_oil.is_some() {
-            let b = live_oil::brush();
+        let (brush, mut style, diameter) = if let Some(preset) = live_oil {
+            let b = live_oil::brush(preset);
             let sliders = st.sliders(tool);
             let scale = st.brush_scale();
             let paint = StrokePaint { colour: st.color, secondary: st.secondary, alpha_lock: false };
@@ -4547,6 +4547,15 @@ impl CanvasSession {
             builder
         };
         let mut builder = make(st, brush.clone(), diameter, seed);
+        if let Some(parameters) = live_oil.and_then(|preset| preset.bristle_parameters()) {
+            if let Ok(contact) = procraft_engine::oil_bristle::BrushContact::new(parameters) {
+                builder = builder.with_oil_bristle(contact);
+            } else {
+                st.live_oil_refuse("Live Oil bristle parameters were invalid.");
+                self.shared.frame(st);
+                return;
+            }
+        }
         let mut second_builder =
             second.as_ref().map(|(b, _, d)| make(st, b.clone(), d * st.brush_scale(), seed ^ 0x5eed_0002));
         // a brush a plugin's brush engine made is drawn by it while it is on: its stamps, how they
@@ -4639,14 +4648,20 @@ impl CanvasSession {
                 return;
             };
             let mut oil_style = style;
-            canvas.use_tip_set(
-                gpu,
-                &mut oil_style,
-                0x5043_4F49_4C52_3634,
-                64,
-                &[live_oil::mask()],
-                procraft_gpu::TipKind::Mask,
-            );
+            let tip_id = if let Some((id, bank)) = preset.contact_bank() {
+                let tips: Vec<&[u8]> = bank.images.iter().map(Vec::as_slice).collect();
+                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &tips, procraft_gpu::TipKind::Mask);
+                id
+            } else {
+                let id = 0x5043_4F49_4C52_3634;
+                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &[live_oil::mask()], procraft_gpu::TipKind::Mask);
+                id
+            };
+            if oil_style.full_shape != Some(tip_id) {
+                st.live_oil_refuse("Live Oil contact masks could not be admitted.");
+                self.shared.frame(st);
+                return;
+            }
             let (deposit, paint_share) = preset.amounts();
             if !canvas.begin_configured_oil_relief(&st.doc, oil_style, deposit, paint_share) {
                 st.live_oil_refuse("Live Oil Relief could not admit this stroke; no ordinary paint was substituted.");
