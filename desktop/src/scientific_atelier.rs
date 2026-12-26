@@ -35,9 +35,10 @@ enum Tab {
     Ground,
     Pigments,
     Curing,
+    WetMaterial,
 }
 impl Tab {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Scale,
         Self::Values,
         Self::Edges,
@@ -49,6 +50,7 @@ impl Tab {
         Self::Ground,
         Self::Pigments,
         Self::Curing,
+        Self::WetMaterial,
     ];
     fn uses_snapshot(self) -> bool {
         matches!(self, Self::Scale | Self::Values | Self::Edges | Self::Regions | Self::Structure | Self::Ground)
@@ -65,6 +67,7 @@ impl Tab {
             Self::Paper => tr("Paper / Tooth"),
             Self::Ground => tr("Backings"),
             Self::Curing => tr("Oil Curing"),
+            Self::WetMaterial => tr("Wet Material"),
             Self::Pigments => tr("Pigment Lab"),
         }
     }
@@ -326,6 +329,8 @@ pub(crate) struct Atelier {
     paper_tooth: crate::scientific_paper_tooth_panel::PaperToothStudio,
     ground: crate::scientific_ground_panel::GroundPanel,
     curing: crate::oil_curing_panel::CuringPanel,
+    wet_material: crate::wet_material_panel::WetMaterialPanel,
+    curing_proposal: Option<crate::oil_curing_panel::SettingProposal>,
     pigment: crate::scientific_pigment_panel::PigmentPanel,
     pigment_preview_allowed: bool,
     pigment_preview: Option<u32>,
@@ -357,6 +362,8 @@ impl Default for Atelier {
             paper_tooth: Default::default(),
             ground: Default::default(),
             curing: Default::default(),
+            wet_material: Default::default(),
+            curing_proposal: None,
             pigment: Default::default(),
             pigment_preview_allowed: false,
             pigment_preview: None,
@@ -546,7 +553,7 @@ impl Atelier {
                     ui.heading(tr("Scientific Atelier"));
                     if ui.button(tr("Close")).clicked(){close=true;}
                 });
-                ui.small(tr("Read-only display study · original painting, undo and export unchanged. Only an explicit Pigment Lab preview request can select the next ordinary brush color."));
+                ui.small(tr("Scientific and material studies: the artwork stays unchanged except for explicit native Wet Material actions. Pigment Lab may explicitly select the next sRGB brush color."));
                 ui.horizontal_wrapped(|ui|for tab in Tab::ALL{
                     if ui.selectable_label(self.tab==tab,tab.name()).clicked(){self.tab=tab;}
                 });
@@ -563,8 +570,10 @@ impl Atelier {
                     if self.tab==Tab::Curing{
                         // Exact independent sample proposal stays in this study until an
                         // explicit, separately admitted material-owner action consumes it.
-                        let _=self.curing.show(ui);return;
+                        if let Some(p)=self.curing.show(ui){self.curing_proposal=Some(p);}
+                        return;
                     }
+                    if self.tab==Tab::WetMaterial{self.wet_material.show(ui,session,self.curing_proposal);return;}
                     self.source_bar(ui,session);
                     // The paired backing proof has its own explicit alpha model.
                     if self.tab!=Tab::Ground{self.settings(ui);}
@@ -598,7 +607,7 @@ impl Atelier {
                                 self.ground.show(ui,&source);
                             }else{ui.label(tr("Source changed; refresh before rendering a backing proof."));}
                         }
-                        Tab::Reference|Tab::Film|Tab::Paper|Tab::Pigments|Tab::Curing=>{}
+                        Tab::Reference|Tab::Film|Tab::Paper|Tab::Pigments|Tab::Curing|Tab::WetMaterial=>{}
                     }
                 });
             });

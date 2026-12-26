@@ -859,6 +859,9 @@ impl Interface {
         if seen && let Some((message, warning)) = session.take_live_oil_notice() {
             self.overlays.notice(message, warning);
         }
+        if seen && let Some((message, warning)) = session.take_wet_material_notice() {
+            self.overlays.notice(message, warning);
+        }
         // a crop or a smudge the GPU had no memory for
         if seen && let Some(why) = session.take_failure() {
             self.overlays.notice(why, true);
@@ -1151,7 +1154,12 @@ impl Interface {
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
         self.gallery_button = bar.rect(BarButton::Gallery);
-        if let Some(preset) = session.live_oil_preset()
+        let material_badge = if session.wet_material_settings().is_some() {
+            Some("WET")
+        } else {
+            session.live_oil_preset().map(|p| p.short())
+        };
+        if let Some(label) = material_badge
             && let Some(r) = bar.rect(BarButton::Paint)
         {
             // Passive badge, within the existing actual button, no overlay hit target.
@@ -1162,7 +1170,7 @@ impl Interface {
             p.text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
-                preset.short(),
+                label,
                 egui::FontId::proportional(8.0),
                 Color32::from_rgb(255, 210, 128),
             );
@@ -4630,6 +4638,7 @@ impl Interface {
             && session.editing_text().is_none()
             && !session.has_selection()
             && session.info().tool == procraft_core::ToolKind::Paint
+            && session.wet_material_settings().is_none()
             && self.colours.accepts_pigment_preview()
             && session
                 .scientific_stamp(procraft_core::ScientificSource::Canvas)
@@ -7376,6 +7385,45 @@ mod tests {
             (after.revision, after.can_undo, after.can_redo, after.size, after.opacity),
             (before.revision, before.can_undo, before.can_redo, before.size, before.opacity)
         );
+    }
+
+    #[test]
+    fn native_wet_material_studio_actual_controls_and_canvas_pen() {
+        let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
+        let original = w.session.current_brush();
+        let before = w.session.edits();
+        assert_eq!(w.painted(), 0);
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        let tab = w.text_at(tr("Wet Material")).expect("actual Wet Material tab");
+        w.click(tab);
+        w.frame();
+        let enable = w.text_at(tr("Activate / apply draft")).expect("actual material-mode control");
+        w.click(enable);
+        w.frame();
+        assert!(w.session.wet_material_settings().is_some());
+        assert_eq!(w.session.current_brush(), original);
+        assert_eq!(w.session.edits(), before, "enabling a session mode cannot deposit material");
+        assert_eq!(w.painted(), 0);
+        let close = w.text_at(tr("Close")).unwrap();
+        w.click(close);
+        w.frame();
+        assert!(w.ui.scientific_atelier.is_none());
+        w.session.set_brush_size(0.18);
+        let c = w.paper().center();
+        w.pen_stroke(c - vec2(45., 0.), c + vec2(45., 0.), 12);
+        for _ in 0..3 {
+            w.frame();
+        }
+        assert!(w.painted() > 0);
+        assert!(w.session.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+        assert!(w.session.undo().is_some());
+        w.frame();
+        assert_eq!(w.painted(), 0);
+        assert_eq!(w.gpu.errors(), 0);
+        eprintln!("NATIVE WET MATERIAL UI EXECUTED: actual tab, explicit activation, pen stroke and undo");
     }
 
     #[test]

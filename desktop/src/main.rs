@@ -106,6 +106,7 @@ mod trash;
 mod ui;
 mod video;
 mod web_view;
+mod wet_material_panel;
 mod window_fade;
 mod window_watch;
 mod workspace;
