@@ -983,24 +983,20 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
             },
         ).size(364.dp * k)
             .pointerInput(Unit) {
-                // the last tap on the disc, when it lifted and where: a second soon after, near it,
-                // is a double-tap, which snaps the colour to the nearest of nine places (the middle
-                // and eight round the edge, 45° apart)
-                var tappedAt = Offset.Unspecified
-                var tappedMs = 0L
+                // One shared snap owner rejects short pen-contact dropouts and unarms drags.
+                val taps = DiscSnapTaps()
                 awaitEachGesture {
                     // grown, the disc covers as much of the ring as it reaches
                     val discEdge = discRadius.toPx() * zoom.value
-                    val down = awaitPickerDown(pickerReach(ringOuter.toPx(), discEdge, zoom.value)) ?: return@awaitEachGesture
+                    val down = awaitPickerDown(pickerReach(ringOuter.toPx(), discEdge, zoom.value)) ?: run {
+                        taps.clear()
+                        return@awaitEachGesture
+                    }
                     val centre = Offset(size.width / 2f, size.height / 2f)
                     val onRing = (down.position - centre).getDistance() > maxOf(((discRadius + ringInner) / 2).toPx(), discEdge)
-                    val snap = !onRing &&
-                        tappedAt.isSpecified &&
-                        down.uptimeMillis - tappedMs <= viewConfiguration.doubleTapTimeoutMillis &&
-                        (down.position - tappedAt).getDistance() <= viewConfiguration.touchSlop * 2
                     // put back if a second finger makes it a pinch
                     val before = Triple(hue, sat, bri)
-                    fun send(p: Offset) {
+                    fun send(p: Offset, snap: Boolean) {
                         val d = p - centre
                         if (onRing) {
                             val turn = (atan2(-d.y, d.x) / (2f * PI.toFloat()) + 1f) % 1f
@@ -1018,30 +1014,10 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
                             pick.setHsv(hue, (sq.x + 1f) / 2f, (1f - sq.y) / 2f)
                         }
                     }
-                    send(down.position)
-                    var moved = false
-                    var upMs = down.uptimeMillis
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        if (event.changes.count { it.pressed } >= 2) {
-                            pick.setHsv(before.first, before.second, before.third)
-                            discPinch(event, zoom, scope) { grown = it }
-                            tappedAt = Offset.Unspecified
-                            return@awaitEachGesture
-                        }
-                        val ch = event.changes.firstOrNull { it.id == down.id } ?: break
-                        upMs = ch.uptimeMillis
-                        if (!ch.pressed) break
-                        moved = moved || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
-                        // (a double-tap's second touch stays snapped)
-                        if (!snap) send(ch.position)
-                        ch.consume()
-                    }
-                    if (!onRing && !moved && !snap) {
-                        tappedAt = down.position
-                        tappedMs = upMs
-                    } else {
-                        tappedAt = Offset.Unspecified
+                    val pinch = trackDiscTouch(taps, down, onRing, ::send)
+                    if (pinch != null) {
+                        pick.setHsv(before.first, before.second, before.third)
+                        discPinch(pinch, zoom, scope) { grown = it }
                     }
                 }
             }
@@ -1164,24 +1140,20 @@ private fun ModelDisc(m: ModelColor, compact: Boolean, short: Boolean) {
             },
         ).size(364.dp * k)
             .pointerInput(model) {
-                // the last tap on the disc, when it lifted and where: a second soon after, near it,
-                // is a double-tap, which snaps the colour to the nearest of nine places (the middle
-                // and eight round the edge, 45° apart)
-                var tappedAt = Offset.Unspecified
-                var tappedMs = 0L
+                // One shared snap owner rejects short pen-contact dropouts and unarms drags.
+                val taps = DiscSnapTaps()
                 awaitEachGesture {
                     // grown, the disc covers as much of the ring as it reaches
                     val discEdge = discRadius.toPx() * zoom.value
-                    val down = awaitPickerDown(pickerReach(ringOuter.toPx(), discEdge, zoom.value)) ?: return@awaitEachGesture
+                    val down = awaitPickerDown(pickerReach(ringOuter.toPx(), discEdge, zoom.value)) ?: run {
+                        taps.clear()
+                        return@awaitEachGesture
+                    }
                     val centre = Offset(size.width / 2f, size.height / 2f)
                     val onRing = (down.position - centre).getDistance() > maxOf(((discRadius + ringInner) / 2).toPx(), discEdge)
-                    val snap = !onRing &&
-                        tappedAt.isSpecified &&
-                        down.uptimeMillis - tappedMs <= viewConfiguration.doubleTapTimeoutMillis &&
-                        (down.position - tappedAt).getDistance() <= viewConfiguration.touchSlop * 2
                     // put back if a second finger makes it a pinch
                     val before = now.copyOf()
-                    fun send(p: Offset) {
+                    fun send(p: Offset, snap: Boolean) {
                         val d = p - centre
                         val was = now
                         if (onRing) {
@@ -1193,30 +1165,10 @@ private fun ModelDisc(m: ModelColor, compact: Boolean, short: Boolean) {
                             pick.set(picked.toFloatArray())
                         }
                     }
-                    send(down.position)
-                    var moved = false
-                    var upMs = down.uptimeMillis
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        if (event.changes.count { it.pressed } >= 2) {
-                            pick.set(before)
-                            discPinch(event, zoom, scope) { grown = it }
-                            tappedAt = Offset.Unspecified
-                            return@awaitEachGesture
-                        }
-                        val ch = event.changes.firstOrNull { it.id == down.id } ?: break
-                        upMs = ch.uptimeMillis
-                        if (!ch.pressed) break
-                        moved = moved || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
-                        // (a double-tap's second touch stays snapped)
-                        if (!snap) send(ch.position)
-                        ch.consume()
-                    }
-                    if (!onRing && !moved && !snap) {
-                        tappedAt = down.position
-                        tappedMs = upMs
-                    } else {
-                        tappedAt = Offset.Unspecified
+                    val pinch = trackDiscTouch(taps, down, onRing, ::send)
+                    if (pinch != null) {
+                        pick.set(before)
+                        discPinch(pinch, zoom, scope) { grown = it }
                     }
                 }
             }

@@ -25,3 +25,103 @@ internal suspend fun AwaitPointerEventScope.awaitPickerDown(reach: Float): Point
     down.consume()
     return down
 }
+
+/** A deliberate first tap must have lifted, stayed within slop and been short.
+ * A slow/stationary pen drag dropping contact does not arm the next touch.
+ */
+internal fun discTapArmsSnap(
+    onRing: Boolean, moved: Boolean, wasSnapped: Boolean, released: Boolean,
+    downMs: Long, upMs: Long, timeoutMs: Long,
+): Boolean = !onRing && !moved && !wasSnapped && released &&
+    downMs >= 0L && upMs >= downMs && timeoutMs >= 0L && upMs - downMs <= timeoutMs
+
+/** A pen's near-instant contact dropout is not a valid double-tap interval.
+ * Respect the platform minimum, with a strictly greater-than-50ms floor.
+ */
+internal fun discDoubleTapSnaps(
+    firstUpMs: Long, secondDownMs: Long, minimumMs: Long, timeoutMs: Long,
+    distance: Float, slop: Float,
+): Boolean = firstUpMs >= 0L && secondDownMs >= firstUpMs &&
+    secondDownMs - firstUpMs > maxOf(minimumMs, 50L) &&
+    secondDownMs - firstUpMs <= timeoutMs &&
+    distance.isFinite() && slop.isFinite() && distance >= 0f && slop >= 0f && distance <= slop * 2f
+
+/** Shared state for HSB and all model discs. A former tap belongs to the next
+ * touch attempt only; a rejected corner, ring, consumed touch or pinch clears it.
+ */
+internal class DiscSnapTaps {
+    private data class Tap(val at: Offset, val upMs: Long)
+    private var previous: Tap? = null
+
+    class Touch(
+        val down: Offset, val downMs: Long, val onRing: Boolean,
+        val wasSnapped: Boolean, private val slop: Float,
+    ) {
+        var moved = false
+            private set
+
+        val snapped: Boolean get() = wasSnapped && !moved
+
+        fun observe(at: Offset) {
+            if ((at - down).getDistance() > slop) moved = true
+        }
+    }
+
+    fun clear() { previous = null }
+
+    fun begin(at: Offset, downMs: Long, onRing: Boolean, slop: Float, minimumMs: Long, timeoutMs: Long): Touch {
+        val old = previous
+        clear() // only one chance to use the earlier tap
+        val snap = !onRing && old != null &&
+            discDoubleTapSnaps(old.upMs, downMs, minimumMs, timeoutMs, (at - old.at).getDistance(), slop)
+        return Touch(at, downMs, onRing, snap, slop)
+    }
+
+    fun finish(touch: Touch, upMs: Long, released: Boolean, timeoutMs: Long) {
+        previous = if (discTapArmsSnap(touch.onRing, touch.moved, touch.wasSnapped, released, touch.downMs, upMs, timeoutMs))
+            Tap(touch.down, upMs)
+        else null
+    }
+}
+
+/**
+ * The one-pointer disc path shared by both actual pickers. A deliberate second
+ * tap snaps once; if that touch turns into a drag, resume unsnapped tracking on
+ * the very event crossing slop. A terminal/missing/consumed touch cannot arm a
+ * tap unless its own actual up occurred. Return a two-finger event to the
+ * caller for its existing hue/model-specific pinch rollback.
+ */
+internal suspend fun AwaitPointerEventScope.trackDiscTouch(
+    taps: DiscSnapTaps,
+    down: PointerInputChange,
+    onRing: Boolean,
+    send: (Offset, Boolean) -> Unit,
+): androidx.compose.ui.input.pointer.PointerEvent? {
+    val timeout = viewConfiguration.doubleTapTimeoutMillis
+    val touch = taps.begin(down.position, down.uptimeMillis, onRing, viewConfiguration.touchSlop,
+        viewConfiguration.doubleTapMinTimeMillis, timeout)
+    send(down.position, touch.snapped)
+    while (true) {
+        val event = awaitPointerEvent()
+        if (event.changes.count { it.pressed } >= 2) {
+            taps.clear()
+            return event
+        }
+        val ch = event.changes.firstOrNull { it.id == down.id }
+        if (ch == null || ch.isConsumed) {
+            taps.clear()
+            return null
+        }
+        touch.observe(ch.position)
+        if (!ch.pressed) {
+            if (ch.previousPressed) {
+                // Include motion carried by the actual terminal up; a displaced lift is a drag.
+                if (touch.moved && ch.position != ch.previousPosition) send(ch.position, false)
+                taps.finish(touch, ch.uptimeMillis, released = true, timeoutMs = timeout)
+            } else taps.clear()
+            return null
+        }
+        if (!touch.snapped) send(ch.position, false)
+        ch.consume()
+    }
+}

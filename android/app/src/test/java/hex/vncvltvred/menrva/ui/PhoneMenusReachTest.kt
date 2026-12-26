@@ -249,6 +249,6 @@ class PhoneMenusReachTest {
     @Test
     fun bothDiscsLeaveTheirCornersToTheList() {
         val panel = File("src/main/java/hex/vncvltvred/menrva/ui/ColorPanel.kt").readText()
-        assertEquals(2, Regex("""awaitPickerDown\(pickerReach\(ringOuter\.toPx\(\), discEdge, zoom\.value\)\) \?: return@awaitEachGesture""").findAll(panel).count())
+        assertEquals(2, Regex("""awaitPickerDown\(pickerReach\(ringOuter\.toPx\(\), discEdge, zoom\.value\)\) \?: run""").findAll(panel).count())
     }
 }
