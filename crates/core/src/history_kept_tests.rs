@@ -417,6 +417,33 @@ fn a_save_cut_short_anywhere_leaves_the_old_history_or_the_new() {
     }
 }
 
+/// Every new immutable history piece and the index is flushed on the native
+/// save route before the document naming that index is flushed and published.
+#[test]
+fn new_history_index_and_pieces_are_flushed_before_artwork_publication() {
+    let Some(gpu) = gpu() else { return };
+    let dir = folder("history-flush-order");
+    small_artwork(&gpu, &dir);
+    let before = history_files(&dir, "");
+    let s = opened(&dir, &gpu);
+    go_on(&s);
+    laid(&s);
+    crate::storage::FLUSHED.take();
+    s.save(text(&dir)).unwrap();
+    let flushed = crate::storage::FLUSHED.take();
+    let doc_at = flushed.iter().position(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("artwork.json."))).unwrap();
+    let after = history_files(&dir, "");
+    let new = after.difference(&before).collect::<Vec<_>>();
+    assert!(new.iter().any(|p| p.extension().is_some_and(|e| e == "index")), "{new:?}");
+    assert!(new.iter().any(|p| p.extension().is_some_and(|e| e == "step")), "{new:?}");
+    for path in new {
+        assert!(flushed[..doc_at].contains(path), "{path:?} not synced before document: {flushed:?}");
+    }
+    same_trail(&trail(&opened(&dir, &gpu)), &trail(&s), "flushed history reopened");
+    tidy(&dir, "flushed history exact inventory");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The storage full at any byte of a save: a save that works has the art as painted, with its history
 /// or (there being no room for that) none; one that fails leaves the last save and its history. And
 /// on a device nearly full, as the system tells, no history is written at all until there is room.

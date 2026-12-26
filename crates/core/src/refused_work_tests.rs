@@ -143,6 +143,8 @@ fn a_saves_files_are_flushed_before_they_take_their_place() {
     // (each under the name it is written beside its place with, none of which is left)
     let named = |what: &str| flushed.iter().any(|p| p.file_name().unwrap().to_string_lossy().starts_with(what));
     assert!(named("artwork.json.") && flushed.iter().any(|p| p.starts_with(dir.join("layers"))), "{flushed:?}");
-    assert!(flushed.iter().all(|p| p.starts_with(&dir) && !p.exists()), "{flushed:?}");
+    assert!(flushed.iter().all(|p| {
+        p.starts_with(&dir) && (!p.exists() || p.starts_with(dir.join(crate::project::history_file::FOLDER)))
+    }), "{flushed:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

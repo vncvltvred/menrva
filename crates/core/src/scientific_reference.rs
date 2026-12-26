@@ -165,21 +165,86 @@ impl CaptureReceipt {
     }
 }
 
+fn admit_original(info: &std::fs::Metadata) -> Result<(), ReferenceError> {
+    if !info.is_file() || info.len() > MAX_FILE_BYTES {
+        return Err(ReferenceError::Budget);
+    }
+    Ok(())
+}
+
+// Unix identity and change stamps are taken from the resolved regular file, not
+// the symlink itself: existing references through a stable symlink remain valid.
+// Elsewhere keep the ordinary native open and available metadata comparison;
+// do not claim that portable timestamps are an exact Windows file identity.
+fn same_original(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if !a.is_file() || !b.is_file() || a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino(), a.ctime(), a.ctime_nsec()) == (b.dev(), b.ino(), b.ctime(), b.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        a.created().ok() == b.created().ok()
+    }
+}
+
+fn original_changed() -> ReferenceError {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "original reference changed during admission").into()
+}
+
 fn read_original(path: &Path) -> Result<Vec<u8>, ReferenceError> {
-    // Also check the opened handle, not just the path's preflight metadata.
-    let info = std::fs::metadata(path)?;
-    if !info.is_file() || info.len() > MAX_FILE_BYTES {
-        return Err(ReferenceError::Budget);
-    }
+    let initial = std::fs::metadata(path)?;
+    admit_original(&initial)?;
+    read_admitted_original(path, &initial)
+}
+
+fn read_admitted_original(path: &Path, initial: &std::fs::Metadata) -> Result<Vec<u8>, ReferenceError> {
+    // A preflight regular-file stat alone cannot make a blocking open safe:
+    // the pathname may have become a writerless FIFO since the stat. Match
+    // the existing spectral importer: nonblocking open, then inspect the fd
+    // before attempting any read. Do not add NOFOLLOW; stable regular-file
+    // symlinks were admitted by the existing owner.
+    #[cfg(unix)]
+    let file = std::fs::File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_FILE_BYTES {
-        return Err(ReferenceError::Budget);
+    let opened = file.metadata()?;
+    admit_original(&opened)?;
+    if !same_original(initial, &opened) {
+        return Err(original_changed());
     }
+    read_opened_original(path, file, &opened)
+}
+
+fn read_opened_original(
+    path: &Path,
+    mut file: std::fs::File,
+    opened: &std::fs::Metadata,
+) -> Result<Vec<u8>, ReferenceError> {
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ReferenceError::Budget);
+    }
+    // A truncation/replacement must not yield a successful partial capture
+    // or be presented as the original selected source. This is a best-effort
+    // stable snapshot check, not locking the path against hostile writers.
+    let after = file.metadata()?;
+    admit_original(&after)?;
+    let current = std::fs::metadata(path)?;
+    admit_original(&current)?;
+    if bytes.len() as u64 != opened.len() || !same_original(opened, &after) || !same_original(&after, &current) {
+        return Err(original_changed());
     }
     Ok(bytes)
 }
@@ -735,6 +800,137 @@ mod tests {
         image::codecs::png::PngEncoder::new(&mut bytes).write_image(&raw, 3, 2, ColorType::L16.into()).unwrap();
         bytes
     }
+    struct OriginalFixture(std::path::PathBuf);
+    impl OriginalFixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("menrva-scientific-original-{}", crate::gallery::fresh_name()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+    impl Drop for OriginalFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn selected_original_read_preserves_exact_readonly_bytes_and_capture_receipt() {
+        let fixture = OriginalFixture::new();
+        let selected = fixture.path("original.png");
+        let bytes = png16();
+        std::fs::write(&selected, &bytes).unwrap();
+        let permissions = std::fs::metadata(&selected).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&selected, readonly).unwrap();
+        let result = read_original(&selected);
+        let captured = capture(&selected);
+        // Test cleanup only; production never changes a source's permissions.
+        std::fs::set_permissions(&selected, permissions).unwrap();
+        assert_eq!(result.unwrap(), bytes);
+        let (receipt, picture) = captured.unwrap();
+        assert!(receipt.matches_original(&selected).unwrap());
+        assert_eq!(receipt.fingerprint(), Fingerprint::of(&bytes));
+        assert_eq!(picture.as_luma16().unwrap().get_pixel(1, 0).0, [12345]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_regular_symlink_is_admitted_but_changed_target_is_refused() {
+        use std::os::unix::fs::symlink;
+        let fixture = OriginalFixture::new();
+        let first = fixture.path("first.png");
+        let second = fixture.path("second.png");
+        let selected = fixture.path("selected.png");
+        let bytes = png16();
+        let mut other = bytes.clone();
+        other[20] ^= 1;
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&second, &other).unwrap();
+        symlink(&first, &selected).unwrap();
+        let (receipt, _) = capture(&selected).unwrap();
+        assert!(receipt.matches_original(&selected).unwrap());
+        let initial = std::fs::metadata(&selected).unwrap();
+        // Deterministically put a same-length different regular file behind
+        // the alias between the real preflight and the real opened-file gate.
+        std::fs::remove_file(&selected).unwrap();
+        symlink(&second, &selected).unwrap();
+        assert!(matches!(read_admitted_original(&selected, &initial), Err(ReferenceError::Io(_))));
+        assert!(!receipt.matches_original(&selected).unwrap());
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_eq!(std::fs::read(&second).unwrap(), other);
+    }
+
+    #[test]
+    fn original_read_rejects_shortened_bytes_after_opened_handle_admission() {
+        let fixture = OriginalFixture::new();
+        let selected = fixture.path("original.png");
+        let bytes = png16();
+        std::fs::write(&selected, &bytes).unwrap();
+        let file = std::fs::File::open(&selected).unwrap();
+        let opened = file.metadata().unwrap();
+        admit_original(&opened).unwrap();
+        // The descriptor really referred to an admissible regular original;
+        // truncate it before the actual bounded read, not a mocked reader.
+        std::fs::OpenOptions::new().write(true).open(&selected).unwrap().set_len(7).unwrap();
+        assert!(matches!(read_opened_original(&selected, file, &opened), Err(ReferenceError::Io(_))));
+        assert_eq!(std::fs::read(&selected).unwrap(), &bytes[..7]);
+        // A later explicit valid read succeeds and exactly matches its bytes.
+        std::fs::write(&selected, &bytes).unwrap();
+        assert_eq!(read_original(&selected).unwrap(), bytes);
+    }
+
+    // rustix's mkfifoat is not exposed on every Unix (e.g. some Apple
+    // targets). Linux has the pinned safe API; the regular symlink and byte
+    // fixtures remain shared on their respective supported targets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn substituted_writerless_fifo_cannot_block_scientific_original_admission() {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::time::Duration;
+        let fixture = OriginalFixture::new();
+        let selected = fixture.path("selected.png");
+        let original = fixture.path("original.png");
+        let bytes = png16();
+        std::fs::write(&selected, &bytes).unwrap();
+        let initial = std::fs::metadata(&selected).unwrap();
+        std::fs::rename(&selected, &original).unwrap();
+        mkfifoat(CWD, &selected, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(matches!(read_original(&selected), Err(ReferenceError::Budget)));
+        let worker_path = selected.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = read_admitted_original(&worker_path, &initial);
+            let _ = send.send(result);
+        });
+        match recv.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => {
+                assert!(matches!(result, Err(ReferenceError::Budget)));
+                worker.join().unwrap();
+            }
+            Err(_) => {
+                // A regression to blocking open must fail, not wedge a test
+                // runner. Linux RDWR|NONBLOCK provides the controlled writer
+                // for this synthetic FIFO only, allowing a blocked open to end.
+                let rescue = open(&selected, OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).unwrap();
+                if recv.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    worker.join().unwrap();
+                }
+                drop(rescue);
+                panic!("scientific original admission blocked on a substituted FIFO");
+            }
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        std::fs::remove_file(&selected).unwrap();
+        std::fs::rename(&original, &selected).unwrap();
+        assert_eq!(read_original(&selected).unwrap(), bytes);
+    }
+
     #[test]
     fn original_png_identity_samples_and_no_assumed_profile() {
         let bytes = png16();

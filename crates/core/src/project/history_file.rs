@@ -28,6 +28,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2041,20 +2042,41 @@ pub(super) struct Beside<'a> {
     pub(super) layer: &'a dyn Fn(LayerId) -> Option<Cow<'a, [u8]>>,
 }
 
+/// Optional history failure normally permits saving the art without history.
+/// A custody anomaly must instead abort the save, before the ordinary history
+/// collector can mistake a foreign/substituted file for an abandoned piece.
+pub(super) enum WriteFailure {
+    Optional(MobileError),
+    Custody(MobileError),
+}
+impl From<MobileError> for WriteFailure {
+    fn from(error: MobileError) -> Self { Self::Optional(error) }
+}
+
 /// A history's files written by a save: put to use once the artwork's file that names its index is in
 /// place ([`settle`]), or taken back ([`Written::take_back`]).
 pub(super) struct Written {
     files: HistoryFiles,
     index: String,
-    new: Vec<PathBuf>,
+    new: Vec<crate::storage::OwnedPath>,
+    custody_failed: bool,
 }
 
 impl Written {
-    /// The save didn't come to be: what was written for it goes.
-    pub(super) fn take_back(self) {
-        for path in self.new {
-            let _ = crate::storage::remove(&path);
+    /// The save didn't come to be: only its still-owned files go. Report a
+    /// mismatch or failed cleanup rather than authorizing a collector sweep.
+    pub(super) fn take_back(self) -> Result<(), MobileError> {
+        let mut failed = None;
+        for file in self.new {
+            if let Err(error) = file.remove() {
+                failed.get_or_insert_with(|| writing_failed(error));
+            }
         }
+        failed.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn verify(&self) -> Result<(), MobileError> {
+        self.new.iter().try_for_each(|file| file.verify().map_err(writing_failed))
     }
 
     /// Writes a file of `kind` into the history's folder `at`, named by `save`.
@@ -2065,8 +2087,31 @@ impl Written {
     }
 
     fn write(&mut self, path: PathBuf, bytes: &[u8]) -> Result<(), MobileError> {
-        self.new.push(path.clone());
-        crate::storage::write(path, bytes).map_err(writing_failed)?;
+        let mut file = crate::storage::create_new(&path).map_err(|error| {
+            self.custody_failed |= error.kind() == std::io::ErrorKind::AlreadyExists;
+            writing_failed(error)
+        })?;
+        let result = file.write_all(bytes).and_then(|()| file.sync_new(&path));
+        // This is the identity of the file opened with create_new, including
+        // the final state of a partial write. Even a failed sync is cleaned
+        // only where the pathname still identifies that file.
+        let owned = file.owned_path(&path).map_err(|error| {
+            self.custody_failed = true;
+            writing_failed(error)
+        })?;
+        owned.verify().map_err(|error| {
+            self.custody_failed = true;
+            writing_failed(error)
+        })?;
+        drop(file);
+        if let Err(error) = result {
+            if let Err(cleanup) = owned.remove() {
+                self.custody_failed = true;
+                return Err(writing_failed(cleanup));
+            }
+            return Err(writing_failed(error));
+        }
+        self.new.push(owned);
         cut_short::step();
         Ok(())
     }
@@ -2086,7 +2131,7 @@ impl Capture {
 
     /// Writes what is new of the history into `dir`, and an index of all of it for the save `save`;
     /// nothing is left of it there if it can't all be. No file a save before wrote is touched.
-    pub(super) fn write(self, dir: &Path, save: &str, beside: &Beside<'_>) -> Result<Written, MobileError> {
+    pub(super) fn write(self, dir: &Path, save: &str, beside: &Beside<'_>) -> Result<Written, WriteFailure> {
         let Capture { mut now, files, pieces, selections, .. } = self;
         let at = dir.join(FOLDER);
         fs::create_dir_all(&at).map_err(|e| writing_failed(crate::storage::noted(e)))?;
@@ -2117,15 +2162,16 @@ impl Capture {
                     room=limit;
                 }
                 Err(menrva_engine::material_binding::Error::Capacity) if room>0=>room/=2,
-                Err(e)=>return Err(writing_failed(e.to_string())),
+                Err(e)=>return Err(writing_failed(e.to_string()).into()),
             }
         };
-        let mut written = Written { files, index: index_name(save), new: Vec::new() };
+        let mut written = Written { files, index: index_name(save), new: Vec::new(), custody_failed: false };
         match written.write_all(&at, save, &now, chosen, made, selections, beside,material_table) {
             Ok(()) => Ok(written),
             Err(e) => {
-                written.take_back();
-                Err(e)
+                let custody = written.custody_failed;
+                written.take_back().map_err(WriteFailure::Custody)?;
+                Err(if custody { WriteFailure::Custody(e) } else { WriteFailure::Optional(e) })
             }
         }
     }
@@ -2697,6 +2743,71 @@ pub(crate) mod tests_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_history_pieces_are_synced_and_owned_before_they_can_be_named() {
+        use crate::storage::{FullDisk, simulated, FLUSHED};
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-history-custody-{}", crate::gallery::fresh_name()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("old.step");
+        fs::write(&old, b"old artwork history").unwrap();
+        let make = || Written { files: HistoryFiles::default(), index: String::new(), new: Vec::new(), custody_failed: false };
+        let path = dir.join("new.step");
+        let disk = FullDisk::at(&dir, 2);
+        let mut written = make();
+        assert!(written.write(path.clone(), b"new step").is_err());
+        assert!(!path.exists());
+        assert_eq!(disk.refused(), 1);
+        assert!(written.take_back().is_ok());
+        disk.make_room(100);
+        disk.refuse_next_sync();
+        FLUSHED.take();
+        let mut written = make();
+        assert!(written.write(path.clone(), b"new step").is_err());
+        assert_eq!(FLUSHED.take(), [path.clone()]);
+        assert!(!path.exists());
+        assert_eq!(disk.refused(), 2);
+        assert!(written.take_back().is_ok());
+        let mut written = make();
+        assert!(written.write(old.clone(), b"never overwrite").is_err());
+        assert!(written.custody_failed);
+        written.take_back().unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"old artwork history");
+        FLUSHED.take();
+        let mut written = make();
+        written.write(path.clone(), b"new step").unwrap();
+        let index = dir.join("new.index");
+        written.write(index.clone(), b"new index").unwrap();
+        assert_eq!(FLUSHED.take(), [path.clone(), index.clone()]);
+        written.verify().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new step");
+        assert_eq!(fs::read(&index).unwrap(), b"new index");
+        written.take_back().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(disk);
+        simulated::fresh();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_of_history_never_deletes_a_substituted_piece() {
+        let dir = std::env::temp_dir().join(format!("menrva-history-substitution-{}", crate::gallery::fresh_name()));
+        fs::create_dir(&dir).unwrap();
+        let piece = dir.join("piece.step");
+        let displaced = dir.join("displaced");
+        let mut written = Written { files: HistoryFiles::default(), index: String::new(), new: Vec::new(), custody_failed: false };
+        written.write(piece.clone(), b"ours").unwrap();
+        fs::rename(&piece, &displaced).unwrap();
+        fs::write(&piece, b"foreign").unwrap();
+        assert!(written.verify().is_err());
+        assert!(written.take_back().is_err());
+        assert_eq!(fs::read(&piece).unwrap(), b"foreign");
+        assert_eq!(fs::read(&displaced).unwrap(), b"ours");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn step(key: u64, raw: u64, needs: &[(u64, u64)]) -> StepNow {
         let needs = needs.iter().map(|&(id, key)| (LayerId(id), key)).collect();

@@ -1767,7 +1767,7 @@ fn keep_history(
     saved: &Saved,
     layers: &[(LayerId, u64, Vec<u8>)],
     planes: &std::collections::HashMap<LayerId, Vec<Vec<u8>>>,
-) -> Result<history_file::Written, MobileError> {
+) -> Result<history_file::Written, history_file::WriteFailure> {
     use std::borrow::Cow;
     let here = |id: LayerId| layers.iter().find(|(layer, ..)| *layer == id);
     let opened = captured.hashes();
@@ -2082,7 +2082,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                     kept = Some(written);
                     file.undo_history = Some(save);
                 }
-                Err(e) => {
+                Err(history_file::WriteFailure::Custody(e)) => return Err(e),
+                Err(history_file::WriteFailure::Optional(e)) => {
                     log::warn!("saving without undo history: {e}");
                     if crate::storage::says_full(&e.to_string()) {
                         saved.history.found_full();
@@ -2095,7 +2096,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         if document.is_err()
             && let Some(written) = kept.take()
         {
-            written.take_back();
+            written.take_back()?;
             saved.history.found_full();
             file.undo_history = None;
             document = write_document(&file);
@@ -2107,7 +2108,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let written = written.and_then(|()| {
         staged
             .iter()
-            .try_for_each(|(tmp, _)| crate::storage::flush(tmp).map_err(|e| file_error(crate::message!("saving"), e)))
+            .try_for_each(|(tmp, _)| crate::storage::flush(tmp).map_err(|e| file_error(crate::message!("saving"), e)))?;
+        // The document cannot publish names whose new files were substituted
+        // after the history was written. Fail before ANY artwork renames.
+        if let Some(history) = &kept {
+            history.verify()?;
+        }
+        Ok(())
     });
     // in place, in the order written (the document last), or, short of that, none of it
     let placed = written.and_then(|()| {
@@ -2121,8 +2128,10 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for (tmp, _) in &staged {
             let _ = fs::remove_file(tmp);
         }
-        if let Some(written) = kept {
-            written.take_back();
+        if let Some(written) = kept
+            && let Err(cleanup) = written.take_back()
+        {
+            log::warn!("leaving changed history path alone: {cleanup}");
         }
         return Err(e);
     }
@@ -3534,27 +3543,52 @@ pub fn save_failure_said(reason: String) -> String {
     }
 }
 
-/// Writes `path` by writing a temporary file beside it and renaming it into place.
+/// Writes `path` through its own newly reserved temporary and renames it
+/// into place. A refused write or rename releases only this write's file.
 pub(crate) fn write_atomically(
     path: &Path,
     write: impl FnOnce(&Path) -> Result<(), MobileError>,
 ) -> Result<(), MobileError> {
-    let tmp = write_beside(path, write)?;
-    fs::rename(&tmp, path).map_err(|e| file_error(crate::message!("saving"), e))
-}
-
-/// Writes what goes in `path` into a file beside it (removed again if the write fails), to be
-/// renamed over it; the file written.
-pub(crate) fn write_beside(
-    path: &Path,
-    write: impl FnOnce(&Path) -> Result<(), MobileError>,
-) -> Result<PathBuf, MobileError> {
-    let tmp = beside(path);
-    if let Err(e) = write(&tmp) {
-        let _ = fs::remove_file(&tmp);
+    let saving = |e| file_error(crate::message!("saving"), e);
+    let mut reserved = None;
+    for _ in 0..128 {
+        // A UUID avoids even cross-run stale-name reuse; create_new is the
+        // actual no-clobber ownership boundary. This is not a saved-artwork
+        // recovery name (<name>.<n>.tmp).
+        let tmp = path.with_extension(format!("{}.tmp", crate::gallery::fresh_name()));
+        match crate::storage::create_new(&tmp) {
+            Ok(file) => {
+                reserved = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(saving(e)),
+        }
+    }
+    let (tmp, reservation) = reserved.ok_or_else(|| {
+        saving(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temporary namespace exhausted"))
+    })?;
+    let result = write(&tmp);
+    // Establish identity from the still-open reservation after the writer's
+    // final metadata change, not from whatever now occupies its pathname.
+    let owned = reservation.owned_path(&tmp);
+    if let Err(e) = result {
+        if let Ok(owned) = owned
+            && let Err(cleanup) = owned.remove()
+        {
+            log::warn!("leaving refused write's temporary alone: {cleanup}");
+        }
         return Err(e);
     }
-    Ok(tmp)
+    let owned = owned.map_err(saving)?;
+    owned.verify().map_err(saving)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        if let Err(cleanup) = owned.remove() {
+            log::warn!("leaving refused rename's temporary alone: {cleanup}");
+        }
+        return Err(saving(crate::storage::noted(e)));
+    }
+    Ok(())
 }
 
 /// The number of the next write beside a file: each its own, one after another in this run.
@@ -3570,7 +3604,7 @@ fn beside(path: &Path) -> PathBuf {
 }
 
 /// What a save of an artwork writes into `path` written beside it first (removed again if the write
-/// fails), as [`write_beside`] does, under a name that keeps the whole name of the file it goes to
+/// fails), under a name that keeps the whole name of the file it goes to
 /// (`<name>.<n>.tmp`, `n` larger for each written later): a save cut short once its document was
 /// written can then be put in place (see [`finish_first_save`]).
 fn stage_beside(path: &Path, write: impl FnOnce(&Path) -> Result<(), MobileError>) -> Result<PathBuf, MobileError> {
@@ -4911,6 +4945,62 @@ mod signature_tests {
         fs::write(dir.join("about").join("signature.json"), "[[0.25,0.75,1.0,0.0]]").unwrap();
         assert_eq!(read_signature(path), vec![vec![0.25, 0.75, 1.0, 0.0]]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owned_atomic_write_refusal_keeps_old_bytes_and_retry_releases_temporary() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-owned-write-{}", crate::gallery::fresh_name()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("artwork.json");
+        fs::write(&path, b"old artwork").unwrap();
+        let write = |at: &Path| crate::storage::write(at, b"replacement")
+            .map_err(|e| file_error(crate::message!("saving"), e));
+        let disk = crate::storage::FullDisk::at(&dir, 3);
+        assert!(write_atomically(&path, write).is_err());
+        assert!(disk.refused() > 0);
+        assert_eq!(fs::read(&path).unwrap(), b"old artwork");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        disk.make_room(100);
+        write_atomically(&path, write).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        let blocked = dir.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("keep"), b"not ours").unwrap();
+        assert!(write_atomically(&blocked, write).is_err());
+        assert_eq!(fs::read(blocked.join("keep")).unwrap(), b"not ours");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(disk);
+        crate::storage::simulated::fresh();
+        fs::remove_file(blocked.join("keep")).unwrap();
+        fs::remove_dir(&blocked).unwrap();
+        write_atomically(&blocked, write).unwrap();
+        assert_eq!(fs::read(&blocked).unwrap(), b"replacement");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_atomic_write_never_publishes_or_removes_substituted_name() {
+        let dir = std::env::temp_dir().join(format!("menrva-substituted-write-{}", crate::gallery::fresh_name()));
+        fs::create_dir(&dir).unwrap();
+        let final_path = dir.join("artwork.json");
+        let preserved = dir.join("displaced");
+        fs::write(&final_path, b"old").unwrap();
+        let seen = std::cell::RefCell::new(None);
+        let result = write_atomically(&final_path, |temp| {
+            fs::rename(temp, &preserved).unwrap();
+            fs::write(temp, b"foreign").unwrap();
+            seen.replace(Some(temp.to_path_buf()));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&final_path).unwrap(), b"old");
+        assert_eq!(fs::read(seen.into_inner().unwrap()).unwrap(), b"foreign");
+        assert!(preserved.is_file());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
