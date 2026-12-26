@@ -826,7 +826,11 @@ pub struct Studio {
     /// own (a plugin's brush engine may take seconds over a brush's first).
     preview: Option<TextureHandle>,
     preview_due: Option<Instant>,
-    preview_drawing: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
+    preview_drawing: Option<(u64,std::sync::mpsc::Receiver<Option<egui::ColorImage>>)>,
+    preview_generation:u64,
+    #[cfg(test)]
+    preview_presented:Option<u64>,
+    parts_drawing:Option<(u64,std::sync::mpsc::Receiver<[Option<egui::ColorImage>;2]>)>,
     stroke_lab:stroke_lab::Panel,
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
@@ -870,6 +874,9 @@ impl Studio {
     /// Opens the studio on the current tool's brush (`new`: one just made, which Cancel throws
     /// away).
     pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, new: Option<u64>) {
+        self.preview=None;
+        self.part_previews=[None,None];
+        #[cfg(test)] {self.preview_presented=None;}
         self.name = session.studio_begin();
         self.stroke_lab.close();
         self.renaming = None;
@@ -912,7 +919,7 @@ impl Studio {
         if self.curve_points.len() < 2 {
             self.curve_points = crate::curve::straight();
         }
-        self.preview_due = Some(Instant::now());
+        self.mark_previews(Instant::now());
     }
 
     fn read_sources(&mut self, ctx: &egui::Context, session: &CanvasSession) {
@@ -944,20 +951,73 @@ impl Studio {
         }
     }
 
-    /// The two parts' sample strokes, drawn again when something has changed and nothing is held.
-    fn read_part_previews(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        if !self.dual || !self.parts_stale || ctx.input(|i| i.pointer.any_down()) {
-            return;
-        }
-        self.parts_stale = false;
-        for (i, second) in [false, true].into_iter().enumerate() {
-            let Some(t) = session.studio_part_preview(second, 680, 222) else { continue };
-            let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-            let texture = ctx.load_texture(format!("studio part {i}"), image, egui::TextureOptions::LINEAR);
-            if let Some(shown) = self.part_previews.get_mut(i) {
-                *shown = Some(texture);
+    /// All sample textures are secondary views of the current studio brush. They never
+    /// block the window, compete with an active pad redraw, or publish an old generation.
+    fn mark_previews(&mut self, due:Instant){
+        self.preview_generation=self.preview_generation.wrapping_add(1);
+        self.preview_due=Some(due);
+        self.parts_stale=self.dual;
+    }
+
+    fn read_previews(&mut self,ctx:&egui::Context,session:&Arc<CanvasSession>){
+        use std::sync::mpsc::TryRecvError;
+        if let Some((generation,rx))=&self.preview_drawing{
+            match rx.try_recv(){
+                Ok(image)=>{
+                    if *generation==self.preview_generation && let Some(i)=image{
+                        self.preview=Some(ctx.load_texture("studio preview",i,egui::TextureOptions::LINEAR));
+                        #[cfg(test)] {self.preview_presented=Some(*generation);}
+                    }
+                    self.preview_drawing=None;
+                }
+                Err(TryRecvError::Empty)=>ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(TryRecvError::Disconnected)=>self.preview_drawing=None,
             }
         }
+        if let Some((generation,rx))=&self.parts_drawing{
+            match rx.try_recv(){
+                Ok(images)=>{
+                    if *generation==self.preview_generation{
+                        for (i,image) in images.into_iter().enumerate(){
+                            if let Some(image)=image{
+                                self.part_previews[i]=Some(ctx.load_texture(format!("studio part {i}"),image,egui::TextureOptions::LINEAR));
+                            }
+                        }
+                    }
+                    self.parts_drawing=None;
+                }
+                Err(TryRecvError::Empty)=>ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(TryRecvError::Disconnected)=>self.parts_drawing=None,
+            }
+        }
+        // The combined card exists only on Preview; dual part thumbnails only on the
+        // named page strip or its actual expanded part cards.
+        let screen=ctx.content_rect();
+        let combined=PAGES.get(self.tab).is_some_and(|p|p.name=="Preview");
+        let parts=self.parts_stale && self.dual && (self.part_cards.is_some() ||
+            side_by_side(screen.width(),screen.height()) || procraft_core::studio_pages_named(screen.width()));
+        let due=combined.then_some(self.preview_due).flatten();
+        if due.is_none()&&!parts{return;}
+        // Keep at most one sample job per studio, even across Close/Begin. A held
+        // slider, pad drawing or the real redraw has priority over these samples.
+        if self.preview_drawing.is_some()||self.parts_drawing.is_some()||
+            ctx.input(|i|i.pointer.any_down())||self.pad.as_ref().is_some_and(|p|p.pad_syncing()){
+            ctx.request_repaint_after(Duration::from_millis(50));return;
+        }
+        if let Some(due)=due{
+            if Instant::now()<due{
+                ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+                return;
+            }
+            self.preview_due=None;
+            self.preview_drawing=brush_preview(session).map(|rx|(self.preview_generation,rx));
+        }else if parts{
+            // Cards use the same revision, same full sample resolutions and actual native
+            // brush renderer, not a synthetic thumbnail. Both are drawn on one worker.
+            self.parts_stale=false;
+            self.parts_drawing=part_previews(session).map(|rx|(self.preview_generation,rx));
+        }
+        if self.preview_drawing.is_some()||self.parts_drawing.is_some(){ctx.request_repaint_after(Duration::from_millis(50));}
     }
 
     /// Part `i`'s sample stroke, in `rect`.
@@ -968,6 +1028,10 @@ impl Studio {
             let at = Rect::from_center_size(rect.center(), size * scale);
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             ui.painter().image(texture.id(), at, uv, Color32::WHITE);
+        } else {
+            // The real sample is still drawing; keep part navigation identifiable.
+            text(ui.painter(),rect.center(),Align2::CENTER_CENTER,
+                if i==0{tr("Primary")}else{tr("Secondary")},13.0,Weight::Regular,argb(PAGE_INK));
         }
     }
 
@@ -1104,8 +1168,7 @@ impl Studio {
                 self.values.insert(k, v);
             }
         }
-        self.preview_due = Some(Instant::now() + PREVIEW_DELAY);
-        self.parts_stale = self.dual;
+        self.mark_previews(Instant::now() + PREVIEW_DELAY);
         self.sync_pad(session);
     }
 
@@ -1143,6 +1206,11 @@ impl Studio {
         self.pad_menu = false;
         self.source_editor = None;
         self.preview = None;
+        self.part_previews=[None,None];
+        self.preview_generation=self.preview_generation.wrapping_add(1);
+        self.preview_due=None;
+        self.parts_stale=false;
+        // Retain pending receivers until they finish so reopening cannot stack workers.
     }
 
     /// Shows the studio over everything while open.
@@ -1158,22 +1226,6 @@ impl Studio {
         }
         if self.stroke_lab.is_open(){self.stroke_lab.show(ctx,session);return None;}
         self.plugin_rows = plugin_rows(&prefs.plugins);
-        if let Some(drawing) = &self.preview_drawing {
-            match drawing.try_recv() {
-                Ok(image) => {
-                    self.preview = image.map(|i| ctx.load_texture("studio preview", i, egui::TextureOptions::LINEAR));
-                    self.preview_drawing = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.preview_drawing = None,
-            }
-        }
-        if self.preview_due.is_some_and(|due| Instant::now() >= due) && self.preview_drawing.is_none() {
-            self.preview_due = None;
-            self.preview_drawing = brush_preview(session);
-        } else if let Some(due) = self.preview_due {
-            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
-        }
         let screen = ctx.content_rect();
         let wide = side_by_side(screen.width(), screen.height());
         self.wide = wide;
@@ -1265,7 +1317,6 @@ impl Studio {
         {
             self.keypad = Some(keypad);
         }
-        self.read_part_previews(ctx, session);
         self.part_cards_view(ctx, look, session);
         // uncombined: the studio closes keeping its edits, then the pair parts in the library
         if self.uncombine_alert.show(ctx, look) == Some(crate::alert::Answer::Action) {
@@ -1278,7 +1329,7 @@ impl Studio {
         let mut curve = std::mem::take(&mut self.curve_points);
         if self.curve.menu(ctx, &mut curve) {
             session.set_studio_curve(curve.iter().flatten().copied().collect());
-            self.preview_due = Some(Instant::now() + PREVIEW_DELAY);
+            self.mark_previews(Instant::now() + PREVIEW_DELAY);
             self.sync_pad(session);
         }
         self.curve_points = curve;
@@ -1291,6 +1342,7 @@ impl Studio {
                 self.changed(session);
             }
         }
+        if self.open{self.read_previews(ctx,session);}
         asked
     }
 
@@ -1766,7 +1818,7 @@ impl Studio {
                 let mut curve = std::mem::take(&mut self.curve_points);
                 if self.curve.show(ui, square, &mut curve, &crate::curve::STUDIO, "studio") {
                     session.set_studio_curve(curve.iter().flatten().copied().collect());
-                    self.preview_due = Some(Instant::now() + PREVIEW_DELAY);
+                    self.mark_previews(Instant::now() + PREVIEW_DELAY);
                     self.sync_pad(session);
                 }
                 self.curve_points = curve;
@@ -2224,13 +2276,24 @@ fn brush_preview(session: &Arc<CanvasSession>) -> Option<std::sync::mpsc::Receiv
     let session = Arc::clone(session);
     let thread = std::thread::Builder::new().name("studio preview".into());
     let started = thread.spawn(move || {
-        let b = session.current_brush();
+        // The open studio brush's exact current settings, not the library's potentially
+        // imported/cached thumbnail or a brush selected after this worker was launched.
         let image = session
-            .brush_preview(b.set, b.index, 1060, 324)
+            .studio_preview(1060, 324)
             .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba));
         let _ = done.send(image);
     });
     started.ok().map(|_| drawing)
+}
+
+fn part_previews(session:&Arc<CanvasSession>)->Option<std::sync::mpsc::Receiver<[Option<egui::ColorImage>;2]>>{
+    let (done,rx)=std::sync::mpsc::channel();
+    let session=Arc::clone(session);
+    std::thread::Builder::new().name("studio parts preview".into()).spawn(move||{
+        let images=[false,true].map(|second|session.studio_part_preview(second,680,222)
+            .map(|t|egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba)));
+        let _=done.send(images);
+    }).ok().map(|_|rx)
 }
 
 /// A blend mode's name, as the picker shows it (a file may give the grain a layer mode its list
@@ -2815,7 +2878,7 @@ impl Studio {
     /// Something changed the brush outside a control's own value: the sample stroke and the pad
     /// follow it.
     fn changed(&mut self, session: &Arc<CanvasSession>) {
-        self.preview_due = Some(Instant::now() + PREVIEW_DELAY);
+        self.mark_previews(Instant::now() + PREVIEW_DELAY);
         self.sync_pad(session);
     }
 
@@ -2885,7 +2948,7 @@ impl Studio {
         if let Some(id) = picked {
             if combining {
                 session.set_studio_combine_mode(id);
-                self.parts_stale = true;
+                self.mark_previews(Instant::now() + PREVIEW_DELAY);
                 self.sync_pad(session);
             } else {
                 self.set(session, key, id as f32);
@@ -3015,6 +3078,49 @@ mod tests {
             }
         }
         shapes.iter().find_map(|c| find(&c.shape, words))
+    }
+
+    #[test]
+    fn native_studio_sample_workers_only_visible_and_stale_generation_never_published(){
+        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
+        let session=CanvasSession::new(64,64);
+        session.use_gpu(gpu.clone());
+        let plain=session.brush_library().into_iter().flat_map(|s|s.brushes).find(|b|b.name=="Round Pen").expect("actual ordinary stock brush");
+        assert!(session.select_brush_by_id(plain.id));
+        let mut open=Open{ctx:egui::Context::default(),look:Look::default(),prefs:crate::prefs::Prefs::default(),
+            studio:Studio::default(),session,time:0.0};
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx,&open.session,None);
+        // Opening Studio itself creates a legitimate reset point on first entry.
+        // Capture the exact owner after that explicit transition, before any edit.
+        let before=open.session.saved_brush_library();
+        assert!(!open.studio.dual);
+        open.studio.tab=PAGES.iter().position(|p|p.name=="Stroke Path").unwrap_or(0);
+        assert_ne!(PAGES[open.studio.tab].name,"Preview");
+        // A pending preview revision on any other page must not launch a combined raster.
+        for _ in 0..4{open.frame(Vec::new());}
+        assert!(open.studio.preview_due.is_some());
+        assert!(open.studio.preview_drawing.is_none());
+        open.studio.tab=PAGES.iter().position(|p|p.name=="Preview").unwrap();
+        open.frame(Vec::new());
+        let old=open.studio.preview_generation;
+        assert_eq!(open.studio.preview_drawing.as_ref().map(|(g,_)|*g),Some(old));
+        // A real Studio edit occurs before the window receives the old result.
+        let spacing=open.studio.value("spacing");
+        open.studio.set(&open.session,"spacing",if spacing>0.5{spacing-0.1}else{spacing+0.1});
+        let new=open.studio.preview_generation;
+        assert_ne!(old,new);
+        let began=Instant::now();
+        while open.studio.preview_presented!=Some(new)&&began.elapsed()<Duration::from_secs(60){
+            open.frame(Vec::new());
+            assert_ne!(open.studio.preview_presented,Some(old),"obsolete real sample cannot publish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(open.studio.preview_presented,Some(new));
+        assert_eq!(open.studio.preview.as_ref().unwrap().size(),[1060,324]);
+        open.studio.close(&open.session,false);
+        assert!(open.session.saved_brush_library()==before,"Cancel or preview changed the exact post-open saved brush owner");
+        assert_eq!(gpu.errors(),0);
     }
 
     #[test]

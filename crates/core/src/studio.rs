@@ -1083,6 +1083,14 @@ impl CanvasSession {
             };
             pad.draw_again_beside(twin, &brush, colour, paced, apart)
         };
+        // Giving up while a hidden canvas still has unsubmitted strokes does not
+        // cancel those canvas ops. A subsequent Clear would merely queue behind
+        // them, spending a full obsolete redraw before the newest one can start.
+        // Drop only the unpublished, unfinished twin; the live pad and all kept
+        // input stay as they are. Between strokes an already-idle twin is reusable.
+        let abandoned=redrawn==Redrawn::GivenUp && twin.as_ref().is_some_and(|t|
+            t.canvas.lays_over_frames()||t.canvas.busy());
+        if abandoned{*twin=None;}
         let told = match redrawn {
             Redrawn::Shown(told) => told,
             Redrawn::GivenUp | Redrawn::Changed => false,
@@ -1091,6 +1099,7 @@ impl CanvasSession {
         {
             let mut sync = pad.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             sync.waits = redrawn == Redrawn::InPlace;
+            #[cfg(test)] if abandoned{sync.abandoned_twins+=1;}
             if matches!(redrawn, Redrawn::Shown(_) | Redrawn::InPlace) {
                 sync.shown = Some((asked, std::time::Instant::now()));
             }
@@ -1172,10 +1181,7 @@ impl CanvasSession {
             st.paint_with(brush.clone(), colour);
             if let Some(twin) = twin.as_mut() {
                 st.on_twin(&self.shared, twin, |st| {
-                    let current = st.doc.current();
-                    if let Some(canvas) = st.canvas.as_mut() {
-                        canvas.clear_layer(current);
-                    }
+                    clear_pad_pixels(st);
                 });
             }
             let every = match apart {
@@ -1254,6 +1260,15 @@ impl CanvasSession {
             self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shares += 1;
             if !more {
                 return true;
+            }
+            #[cfg(test)]{
+                // A native test may suspend at an actual incomplete GPU share;
+                // release the sync mutex before notifying/waiting.
+                let gate=self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pause_queued_share.take();
+                if let Some((reached,release))=gate{
+                    let _=reached.send(());
+                    let _=release.recv_timeout(std::time::Duration::from_secs(10));
+                }
             }
             if self.newer_ask_rested() {
                 return false;
@@ -1374,10 +1389,7 @@ impl CanvasSession {
     fn wipe_pad_held(&self, st: &mut State) {
         st.finish_stroke();
         st.settle();
-        let current = st.doc.current();
-        if let Some(canvas) = st.canvas.as_mut() {
-            canvas.clear_layer(current);
-        }
+        clear_pad_pixels(st);
         self.shared.frame(st);
     }
 
@@ -1394,6 +1406,79 @@ impl CanvasSession {
             drop(guard);
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
+    }
+}
+
+/// Only ordinary scratch-pad pixels use the existing non-history wipe. Preserve the
+/// general Clear path for non-pad/drawn-from-data/outside/material owners.
+fn clear_pad_pixels(st:&mut State) {
+    let id=st.doc.current();
+    let scratch=st.pad_strokes.is_some() && st.doc.layer(id).is_some_and(|l|
+        l.kind==procraft_engine::document::LayerKind::Paint && !l.drawn_from_data() && l.outside.is_none());
+    if let Some(canvas)=st.canvas.as_mut(){
+        if scratch && canvas.store(id).is_none(){canvas.wipe_layer(id);}
+        else{canvas.clear_layer(id);}
+    }
+}
+
+#[cfg(test)]
+mod pad_scratch_work_tests {
+    use super::*;
+
+    #[test]
+    fn native_hidden_pad_target_keeps_full_pixels_without_minified_copies() {
+        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
+        let doc=procraft_engine::document::Document::new(512,640);
+        let id=doc.current();
+        let mut before=PadTwin::made(&gpu,doc.clone(),0).unwrap();
+        let mut after=PadTwin::made(&gpu,doc,0).unwrap();
+        // Test the real copy-enabled owner independent of backend's default.
+        // Both twins retain full-resolution layers and identical paced rendering.
+        for t in [&mut before,&mut after]{
+            t.canvas.show_from_copies(true);
+            t.canvas.pace(true);
+            t.canvas.fill_layer(id,[170,30,210]);
+        }
+        let old=procraft_engine::view::View::fit((512,640),(PAD_UNSEEN_SIDE,PAD_UNSEEN_SIDE)).to_screen();
+        let begun=std::time::Instant::now();
+        while before.lay_share_at(&gpu,old){assert!(begun.elapsed()<std::time::Duration::from_secs(30));}
+        let begun=std::time::Instant::now();
+        while after.lay_share(&gpu){assert!(begun.elapsed()<std::time::Duration::from_secs(30));}
+        let old_copy=before.canvas.copied_pixels();
+        assert!(old_copy>0,"former hidden zoom-out actually manufactured composite copies");
+        assert_eq!(after.canvas.copied_pixels(),0,"invisible 1:1 target must never build copies");
+        let old_pixels=before.canvas.read_composite(&gpu).unwrap();
+        let new_pixels=after.canvas.read_composite(&gpu).unwrap();
+        assert_eq!(old_pixels.len(),512*640*4);
+        assert_eq!(old_pixels,new_pixels,"full real composite remains byte-identical");
+        assert_eq!(&new_pixels[..4],&[170,30,210,255]);
+        eprintln!("hidden pad copied pixels: old {old_copy}, now {}",after.canvas.copied_pixels());
+        assert_eq!(gpu.errors(),0);
+    }
+
+    #[test]
+    fn native_pad_scratch_wipe_keeps_ink_until_actual_wipe_and_no_new_undo_copy() {
+        let pad=crate::tests::session(256,256).expect("native GPU required");
+        pad.keep_strokes();
+        pad.set_brush_size(0.025);
+        pad.set_color(0.0,0.0,0.0);
+        pad.stroke_begin(PointerKind::Finger,vec![crate::tests::sample(128.,128.,0.)]);
+        pad.stroke_end(vec![]);
+        let actual=crate::tests::pixel(&pad,128,128);
+        assert!(actual[0]<250,"native pad must contain ink: {actual:?}");
+        let before={
+            let st=pad.shared.lock();
+            let c=st.canvas.as_ref().unwrap();
+            (c.undo_steps(),c.history_bytes(),c.undo_name())
+        };
+        assert!(before.0>0 && before.1>0 && before.1<256*256*4,"actual small stroke history: {before:?}");
+        pad.forget_strokes();
+        pad.wipe_pad();
+        assert_eq!(crate::tests::pixel(&pad,128,128),[255,255,255,255]);
+        let st=pad.shared.lock();let c=st.canvas.as_ref().unwrap();
+        assert_eq!((c.undo_steps(),c.history_bytes(),c.undo_name()),before,
+            "scratch wipe must not snapshot a full previous pad into history");
+        assert_eq!(st.gpu.as_ref().unwrap().errors(),0);
     }
 }
 
@@ -1478,9 +1563,15 @@ impl PadTwin {
     /// seconds of a weak GPU's work with it, the pad's frames waiting behind that); whether more
     /// is left.
     fn lay_share(&mut self, gpu: &procraft_gpu::Gpu) -> bool {
+        // This 16px target is never displayed. A 1:1 crop avoids manufacturing full
+        // minified composite copies during each hidden share. The actual whole canvas
+        // is still rendered/paced; the visible pad chooses its own display view upon swap.
+        self.lay_share_at(gpu,Affine::IDENTITY)
+    }
+
+    fn lay_share_at(&mut self,gpu:&procraft_gpu::Gpu,to_screen:Affine)->bool {
         let view = self.unseen.create_view(&wgpu::TextureViewDescriptor::default());
         let size = (PAD_UNSEEN_SIDE, PAD_UNSEEN_SIDE);
-        let to_screen = procraft_engine::view::View::fit((self.doc.width(), self.doc.height()), size).to_screen();
         self.canvas.render(
             gpu,
             &mut self.doc,
@@ -2021,6 +2112,10 @@ pub(crate) struct PadSync {
     /// How many of those sleeps were a frame's (or a gap set for tests) between two shares, not a
     /// look at a GPU still busy: for tests holding that a redraw lays its shares back to back.
     pub(crate) frames_slept: u64,
+    #[cfg(test)]
+    pub(crate) abandoned_twins:u64,
+    #[cfg(test)]
+    pub(crate) pause_queued_share:Option<(std::sync::mpsc::Sender<()>,std::sync::mpsc::Receiver<()>)>,
     /// The next this many redraws panic, a stroke of theirs begun on the pad's second picture
     /// (see [`CanvasSession::panic_if_asked`]): for tests.
     pub(crate) panics: u32,
