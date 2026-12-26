@@ -130,6 +130,12 @@ pub fn starts_stale(info: &wgpu::AdapterInfo) -> bool {
 /// or canvas made took up 50 to 120 KB more.
 const CLEARS_A_SUBMIT: usize = 32;
 
+/// Do not enlarge the encoder's framebuffer table. For a single multi-part
+/// texture, at most two adjacent encoders can share one submit if their
+/// storage-sized clear work fits the ordinary 32-layer 256² RGBA8 budget.
+/// This bounds scheduling work, not a claim about driver execution time.
+const CLEAR_PAIR_BYTES: u64 = 32 * 256 * 256 * 4;
+
 /// Whether the app runs on a computer (Windows, Linux, a Mac), not a tablet or a phone.
 pub(crate) const ON_A_COMPUTER: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 
@@ -181,6 +187,8 @@ pub(crate) struct Stale {
     /// they cleared (see [`Gpu::send_clears`]; for tests).
     clear_submits: AtomicU64,
     parts_cleared: AtomicU64,
+    #[cfg(test)]
+    clear_encoders: AtomicU64,
     /// Textures made together are each cleared in a submission of their own all the same (see
     /// [`Gpu::clear_textures_apart`]; for tests).
     clears_apart: AtomicBool,
@@ -204,6 +212,8 @@ impl Stale {
             noted: Mutex::new(Vec::new()),
             clear_submits: AtomicU64::new(0),
             parts_cleared: AtomicU64::new(0),
+            #[cfg(test)]
+            clear_encoders: AtomicU64::new(0),
             clears_apart: AtomicBool::new(false),
             drawers: Mutex::new(Vec::new()),
         }
@@ -264,6 +274,28 @@ type Part<'a> = (&'a wgpu::Texture, u32, u32);
 fn parts_of(texture: &wgpu::Texture) -> Vec<Part<'_>> {
     let layers = texture.depth_or_array_layers();
     (0..texture.mip_level_count()).flat_map(|mip| (0..layers).map(move |layer| (texture, mip, layer))).collect()
+}
+
+/// Estimate exactly the independently cleared layer's nominal block
+/// storage, not wall time or driver memory. Unknown formats/extents/overflow
+/// fail closed to the existing one-encoder submit.
+fn clear_pair_fits(parts: &[Part<'_>]) -> bool {
+    if parts.len() <= CLEARS_A_SUBMIT || parts.len() > 2 * CLEARS_A_SUBMIT {
+        return false;
+    }
+    let bytes = parts.iter().try_fold(0u64, |sum, &(texture, mip, _)| {
+        let format = texture.format();
+        let (block_w, block_h) = format.block_dimensions();
+        let size = texture.size().mip_level_size(mip, texture.dimension()).physical_size(format);
+        let blocks = u64::from(size.width.checked_div(block_w)?)
+            .checked_mul(u64::from(size.height.checked_div(block_h)?))?;
+        let bytes = blocks.checked_mul(u64::from(format.block_copy_size(None)?))?;
+        if bytes == 0 {
+            return None;
+        }
+        sum.checked_add(bytes)
+    });
+    bytes.is_some_and(|bytes| bytes <= CLEAR_PAIR_BYTES)
 }
 
 /// The bytes a texture as `desc` asks holds: every mip level and layer of it.
@@ -500,8 +532,8 @@ impl Gpu {
     }
 
     /// Textures made together from now on (`on`), on this device and its clones, are each cleared
-    /// in a submission of their own, as before they went in one (see [`ClearedTogether`]): for
-    /// tests, which compare the two (a canvas's own as it is made, before it can be told).
+    /// in a submission of their own, as before they went in one (see [`ClearedTogether`]); the
+    /// bounded adjacent-encoder pairing for a single texture is disabled too. For native comparison tests.
     #[doc(hidden)]
     pub fn clear_textures_apart(&self, on: bool) {
         self.stale.clears_apart.store(on, Ordering::Relaxed);
@@ -578,11 +610,30 @@ impl Gpu {
         texture
     }
 
-    /// Clears every mip level and layer of `texture` by drawing (made able to be drawn into), at
-    /// most [`CLEARS_A_SUBMIT`] of them a submission.
+    /// Clears every mip level and layer of a new texture by drawing before
+    /// any copy/write/use can reach it. Keep the established encoder-size
+    /// cap; two small independent batches may share one native submission.
     fn clear_by_drawing(&self, texture: &wgpu::Texture) {
-        for some in parts_of(texture).chunks(CLEARS_A_SUBMIT) {
-            self.send_clears(some);
+        let parts = parts_of(texture);
+        let apart = self.stale.clears_apart.load(Ordering::Relaxed);
+        let mut left = parts.as_slice();
+        while !left.is_empty() {
+            let first_len = left.len().min(CLEARS_A_SUBMIT);
+            let pair_len = left.len().min(2 * CLEARS_A_SUBMIT);
+            if !apart && let Some(pair) = left.get(..pair_len).filter(|pair| clear_pair_fits(pair)) {
+                // The same record/validation owner as ClearedTogether:
+                // a refused recording is never submitted as a pair.
+                if !self.send_clears_unless_refused(pair) {
+                    for first in pair.chunks(CLEARS_A_SUBMIT) {
+                        self.send_clears(first);
+                    }
+                }
+                left = left.get(pair_len..).unwrap_or_default();
+            } else {
+                let Some(first) = left.get(..first_len) else { break };
+                self.send_clears(first);
+                left = left.get(first_len..).unwrap_or_default();
+            }
         }
     }
 
@@ -623,7 +674,14 @@ impl Gpu {
 
     /// Sends `buffers`, the clears of `parts` levels and layers, in one submission.
     fn submit_clears(&self, buffers: Vec<wgpu::CommandBuffer>, parts: usize) {
-        self.queue.submit(buffers);
+        #[cfg(test)]
+        let encoders = buffers.len();
+        {
+            let _probe = crate::sent::flight_clear_probe(buffers.len(), parts);
+            self.queue.submit(buffers);
+        }
+        #[cfg(test)]
+        self.stale.clear_encoders.fetch_add(encoders as u64, Ordering::Relaxed);
         self.stale.clear_submits.fetch_add(1, Ordering::Relaxed);
         self.stale.parts_cleared.fetch_add(parts as u64, Ordering::Relaxed);
     }
@@ -1338,26 +1396,144 @@ mod tests {
     fn a_texture_of_many_layers_is_cleared_a_few_dozen_parts_a_command_buffer() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         gpu.emulate_stale_textures(StaleTextures::Cleared);
-        let counts =
-            || (gpu.stale.clear_submits.load(Ordering::Relaxed), gpu.stale.parts_cleared.load(Ordering::Relaxed));
+        let counts = || (gpu.stale.clear_submits.load(Ordering::Relaxed),
+            gpu.stale.parts_cleared.load(Ordering::Relaxed),
+            gpu.stale.clear_encoders.load(Ordering::Relaxed));
         let (layers, levels) = (70u32, 9u32);
-        let before = counts();
-        let _texture = gpu.texture(&wgpu::TextureDescriptor {
-            label: Some("brushes' pictures"),
-            size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: layers },
-            mip_level_count: levels,
+        let parts = u64::from(layers * levels);
+        let encoders = parts.div_ceil(CLEARS_A_SUBMIT as u64);
+        for (apart, submits) in [(true, encoders), (false, encoders.div_ceil(2))] {
+            gpu.clear_textures_apart(apart);
+            let before = counts();
+            let _texture = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("brushes' pictures"),
+                size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: layers },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let after = counts();
+            assert_eq!(after.1 - before.1, parts, "every level and layer cleared");
+            assert_eq!(after.2 - before.2, encoders, "{CLEARS_A_SUBMIT} a command buffer, unchanged");
+            assert_eq!(after.0 - before.0, submits, "exact native wrapper submits apart={apart}");
+            gpu.wait().unwrap();
+        }
+        gpu.clear_textures_apart(false);
+        gpu.emulate_stale_textures(StaleTextures::Fresh);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    }
+
+    /// Actual native old/new clear ordering, every mip/layer including the
+    /// tail of a pair. First read all untouched data, then write transparent/
+    /// coloured mixed bytes to selected subresources and check every byte of
+    /// the array, including those that were not written.
+    #[test]
+    fn paired_small_layer_mip_clears_reduce_exact_submissions_preserve_all_native_bytes() {
+        let gpu = Gpu::headless().expect("native GPU required");
+        gpu.emulate_stale_textures(StaleTextures::Cleared);
+        let desc = wgpu::TextureDescriptor {
+            label: Some("clear pair native all subresources"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 65 },
+            mip_level_count: 2,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+        };
+        let read_all = |texture: &wgpu::Texture| {
+            let mut result = Vec::new();
+            for mip in 0..desc.mip_level_count {
+                let size = desc.mip_level_size(mip).unwrap();
+                let row = size.width * 4;
+                let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+                let rows = size.height * size.depth_or_array_layers;
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("clear pair readback"),
+                    size: u64::from(pitch) * u64::from(rows),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(size.height) }
+                    },
+                    size
+                );
+                gpu.queue.submit([encoder.finish()]);
+                buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                gpu.wait().unwrap();
+                let raw = buffer.slice(..).get_mapped_range().unwrap();
+                for padded in raw.chunks_exact(pitch as usize) {
+                    result.extend_from_slice(&padded[..row as usize]);
+                }
+                drop(raw);
+                buffer.unmap();
+            }
+            result
+        };
+        let mut views = Vec::new();
+        for (apart, submits) in [(true, 5), (false, 3)] {
+            gpu.clear_textures_apart(apart);
+            let count = || (gpu.texture_clears_sent(), gpu.stale.parts_cleared.load(Ordering::Relaxed), gpu.stale.clear_encoders.load(Ordering::Relaxed));
+            let before = count();
+            let texture = gpu.texture(&desc);
+            let after = count();
+            assert_eq!((after.0-before.0,after.1-before.1,after.2-before.2),(submits,130,5));
+            let parts = parts_of(&texture);
+            assert!(clear_pair_fits(parts.get(..64).unwrap()));
+            assert!(!clear_pair_fits(parts.get(..32).unwrap()));
+            assert!(!clear_pair_fits(&parts));
+            let zero = read_all(&texture);
+            assert_eq!(zero.len(), (16*16+8*8)*65*4);
+            assert!(zero.iter().all(|&b| b==0));
+            let mut expected = Vec::new();
+            for mip in 0..desc.mip_level_count {
+                let level = desc.mip_level_size(mip).unwrap();
+                let row = level.width * 4;
+                for layer in 0..level.depth_or_array_layers {
+                    let bytes = row * level.height;
+                    if layer % 5 == 0 || layer == level.depth_or_array_layers - 1 {
+                        let mixed = (0..bytes).map(|i| if i % 7 == 0 { 0 } else { ((i+layer*13+mip*31)%251) as u8 }).collect::<Vec<_>>();
+                        gpu.write_texture(
+                            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip,
+                                origin: wgpu::Origin3d { x:0,y:0,z:layer }, aspect: wgpu::TextureAspect::All },
+                            &mixed, wgpu::TexelCopyBufferLayout { offset:0, bytes_per_row:Some(row), rows_per_image:None },
+                            wgpu::Extent3d { depth_or_array_layers:1, ..level }
+                        );
+                        expected.extend_from_slice(&mixed);
+                    } else {
+                        expected.extend(std::iter::repeat_n(0, bytes as usize));
+                    }
+                }
+            }
+            // Writes to different subresources still use the current queue's
+            // ordinary visibility route.
+            gpu.flush();
+            let actual = read_all(&texture);
+            assert_eq!(actual, expected);
+            views.push(actual);
+        }
+        assert_eq!(views[0], views[1]);
+        // A pair whose total nominal clear bytes exceed the small-work cap
+        // is kept in original chunks, even though it has <=64 parts. The
+        // pure size gate is exercised without allocating a giant image:
+        // repeat the same real 512 RGBA8 subresource for a probe of storage.
+        let wide = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("clear pair bytes boundary"),
+            size: wgpu::Extent3d { width:512,height:512,depth_or_array_layers:1 },
+            mip_level_count:1, ..desc.clone()
         });
-        let after = counts();
+        assert!(!clear_pair_fits(&vec![(&wide,0,0);33]));
+        gpu.clear_textures_apart(false);
         gpu.emulate_stale_textures(StaleTextures::Fresh);
-        let parts = u64::from(layers * levels);
-        assert_eq!(after.1 - before.1, parts, "every level and layer cleared");
-        assert_eq!(after.0 - before.0, parts.div_ceil(CLEARS_A_SUBMIT as u64), "{CLEARS_A_SUBMIT} a command buffer");
-        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        assert_eq!(gpu.errors(),0);
     }
 
     /// Textures made together, as a smudge window's new tiles are, are cleared in one submission,
