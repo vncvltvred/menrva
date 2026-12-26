@@ -19147,6 +19147,38 @@ lines gj"
 }
 
 #[test]
+fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint(){
+    use procraft_engine::{geom::Vec2,stroke::Stamp};
+    use procraft_gpu::{StrokeStyle,StrokeTool};
+    let Some(s)=session(96,96)else{return eprintln!("skipped full native source trim");};
+    let source:Vec<u8>=(0..256*256).map(|i|if (i%256/11+i/256/17)%2==0{255}else{80}).collect();
+    let(layer,before,bytes,steps)={
+        let mut st=s.shared.lock();let st=&mut *st;let id=st.doc.current();
+        let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.0;3],1.);
+        style.grain_depth=1.;style.grain_scale=44.;
+        c.use_full_shape(g,&mut style,601,256,&source);
+        c.use_full_grain(g,&mut style,602,256,&source);
+        c.begin_stroke(id,style);c.add_stamps(&[Stamp::round(Vec2::new(48.,48.),20.,1.)]);c.end_stroke();
+        c.render_finished(g,&mut st.doc);
+        let pixels=c.read_layer(g,id).unwrap();assert!(pixels.chunks_exact(4).any(|p|p[3]>0));
+        (id,pixels,c.full_image_bytes(),c.steps_made())
+    };
+    assert!(bytes>0);
+    s.trim_memory();
+    let mut st=s.shared.lock();let st=&mut *st;
+    let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+    assert_eq!(c.full_images_held(),(0,0),"actual public memory trim releases dormant full sources");
+    assert_eq!(c.full_image_bytes(),0);
+    assert_eq!(c.steps_made(),steps);
+    c.render_finished(g,&mut st.doc);assert_eq!(c.read_layer(g,layer).unwrap(),before);
+    c.undo();c.render_finished(g,&mut st.doc);assert!(c.read_layer(g,layer).unwrap().iter().all(|&v|v==0));
+    c.redo();c.render_finished(g,&mut st.doc);assert_eq!(c.read_layer(g,layer).unwrap(),before);
+    assert_eq!(g.errors(),0);
+    eprintln!("actual CanvasSession trim released {bytes} cached texture bytes, pixels+history exact");
+}
+
+#[test]
 fn memory_trimmed_mid_work_leaves_the_canvas_as_it_was_and_working() {
     use crate::Adjustment;
     let Some(s) = session(240, 240) else { return };

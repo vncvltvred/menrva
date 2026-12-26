@@ -1485,6 +1485,9 @@ impl State {
     pub(crate) fn trim_memory_now(&mut self) {
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.let_go_of_spares();
+            // The full-resolution imported brush's last few GPU arrays are
+            // also dormant cache, but never while a real stroke needs them.
+            canvas.let_go_of_full_images();
         }
         self.shape_aside = None;
         self.preview = None;

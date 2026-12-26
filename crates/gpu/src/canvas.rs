@@ -5333,7 +5333,9 @@ pub struct Canvas {
     /// Shapes, grains and the selection for the stamp shader.
     brush_bind: wgpu::BindGroup,
     /// Every texture slot bound to the stroke texture: for draws that only read the stroke.
-    stroke_bind: wgpu::BindGroup,
+    /// Idle full-image trim may drop the last bind (which otherwise owns its
+    /// full grain texture); recreate lazily on the actual rendering thread.
+    stroke_bind: OnceLock<wgpu::BindGroup>,
     /// The picture as shown: smoothed between its pixels, or each a square ([`Target::crisp_from`]).
     display_bind: wgpu::BindGroup,
     crisp_bind: wgpu::BindGroup,
@@ -6122,7 +6124,7 @@ impl Canvas {
             table_view,
             selection: None,
             brush_bind,
-            stroke_bind,
+            stroke_bind: OnceLock::from(stroke_bind),
             display_bind,
             crisp_bind,
             dim_others: 0.0,
@@ -6630,11 +6632,18 @@ impl Canvas {
     /// held a set's worth of the GPU's memory for nothing (a brush engine's set of shapes can be
     /// hundreds of MB). Not while a stroke is open or work waits.
     pub fn let_go_of_full_images(&mut self) {
-        if self.active.is_some() || self.smudge.is_some() || !self.ops.is_empty() {
+        if self.active.is_some() || self.smudge.is_some() || self.held.is_some()
+            || self.lays_over_frames() || !self.full_shapes.due.is_empty() || !self.full_grains.due.is_empty() {
             return;
         }
+        if self.full_shapes.held.is_empty()&&self.full_grains.held.is_empty(){return;}
         self.full_shapes.let_go();
         self.full_grains.let_go();
+        self.bound_full_grain = None;
+        // A BindGroup owns its texture views. Do not leave the last full grain
+        // alive through this independent handle after the cache is dropped.
+        // No device creation/submission on the app's memory-warning thread.
+        drop(self.stroke_bind.take());
     }
 
     /// [`Canvas::use_full_shape`] for an image given with its smaller levels (see [`grey_levels`]),
@@ -6746,14 +6755,23 @@ impl Canvas {
             [&self.shapes_view, &self.grains_view, mask],
             [&self.shape_sampler, &self.grain_sampler],
         );
-        self.stroke_bind = quad_bind(
+        self.stroke_bind = OnceLock::from(quad_bind(
             device,
             &self.pipelines.quad_layout,
             [&self.stroke_view; 7],
             self.grain_view(),
             &self.grain_sampler,
             &self.paper_view,
-        );
+        ));
+    }
+
+    /// Ordinary native render use, never a GPU operation on the memory
+    /// warning thread. All previous eager rebinds remain unchanged; only
+    /// a genuinely removed idle binding needs this one lazy reconstruction.
+    fn stroke_bind(&self)->&wgpu::BindGroup{
+        self.stroke_bind.get_or_init(||quad_bind(
+            &self.gpu.device,&self.pipelines.quad_layout,[&self.stroke_view;7],
+            self.grain_view(),&self.grain_sampler,&self.paper_view))
     }
 
     /// Whether the queued work or the stroke open reads the shape or grain images: stamps, the
@@ -10446,7 +10464,7 @@ impl Canvas {
                 let mut pass = render_pass(encoder, "trace background", &trace.view, wgpu::LoadOp::Load);
                 scissor(&mut pass, rect);
                 pass.set_pipeline(&self.pipelines.solid);
-                pass.set_bind_group(0, &self.stroke_bind, &[]);
+                pass.set_bind_group(0, self.stroke_bind(), &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                 pass.draw(0..3, 0..1);
             }
@@ -14491,7 +14509,7 @@ impl Canvas {
                             StrokeTool::Erase => &self.pipelines.commit_erase,
                         });
                         scissor(&mut pass, rect);
-                        pass.set_bind_group(0, dual.as_ref().unwrap_or(&self.stroke_bind), &[]);
+                        pass.set_bind_group(0, dual.as_ref().unwrap_or_else(||self.stroke_bind()), &[]);
                         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                         pass.draw(0..3, 0..1);
                     }
@@ -15795,7 +15813,7 @@ impl Canvas {
             let offset = uniforms.push(&self.background_uniform(doc));
             let mut pass = render_pass(encoder, "background", &self.composite_view, wgpu::LoadOp::Load);
             pass.set_pipeline(&self.pipelines.solid);
-            pass.set_bind_group(0, &self.stroke_bind, &[]);
+            pass.set_bind_group(0, self.stroke_bind(), &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             draw_within(&mut pass, rects);
         }
@@ -16119,7 +16137,7 @@ impl Canvas {
                 let mut pass =
                     render_pass(&mut start, "below", &caches.below.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
                 pass.set_pipeline(&self.pipelines.solid);
-                pass.set_bind_group(0, &self.stroke_bind, &[]);
+                pass.set_bind_group(0, self.stroke_bind(), &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                 pass.draw(0..3, 0..1);
             }
@@ -16160,7 +16178,7 @@ impl Canvas {
                 let mut pass =
                     render_pass(encoder, "below", &caches.below.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
                 pass.set_pipeline(&self.pipelines.solid);
-                pass.set_bind_group(0, &self.stroke_bind, &[]);
+                pass.set_bind_group(0, self.stroke_bind(), &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                 pass.draw(0..3, 0..1);
             }
@@ -25840,6 +25858,58 @@ mod tests {
         drop(uploads.take(&gpu.device, 300_000));
         assert_eq!(waits(), 1);
         assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn idle_full_source_trim_releases_actual_texture_bind_and_preserves_queued_stroke(){
+        use procraft_engine::geom::Vec2;
+        let Ok(gpu)=Gpu::headless()else{return eprintln!("skipped: full brush texture trim requires actual GPU");};
+        let mut doc=procraft_engine::document::Document::new(96,96);
+        let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
+        let mask:Vec<u8>=(0..256*256).map(|i|if (i%256/9+i/256/13)%2==0{255}else{70}).collect();
+        let layer=doc.current();
+        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.1,0.2,0.3],1.);
+        style.grain_depth=1.;style.grain_scale=48.;
+        c.use_full_shape(&gpu,&mut style,771,256,&mask);
+        c.use_full_grain(&gpu,&mut style,772,256,&mask);
+        // Ready source due but no stroke yet: trim cannot discard this input.
+        c.let_go_of_full_images();
+        assert_eq!((c.full_shapes.due.len(),c.full_grains.due.len()),(1,1));
+        c.begin_stroke(layer,style);
+        c.add_stamps(&[procraft_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
+        c.render(&gpu,&mut doc,None);
+        assert_eq!(c.full_images_held(),(1,1));
+        let bytes=c.full_image_bytes();assert!(bytes>0);
+        assert!(c.stroke_bind.get().is_some());
+        c.let_go_of_full_images();assert_eq!(c.full_image_bytes(),bytes,"active stroke retains exact source");
+        c.end_stroke();
+        c.let_go_of_full_images();assert_eq!(c.full_image_bytes(),bytes,"queued commit retains exact source");
+        c.render_finished(&gpu,&mut doc);
+        let first=c.read_layer(&gpu,layer).unwrap();
+        assert!(first.chunks_exact(4).any(|p|p[3]>0));let steps=c.steps_made();
+        let sent=crate::work_sent_here();
+        c.let_go_of_full_images();
+        assert_eq!(crate::work_sent_here(),sent,"trim sends no GPU work");
+        assert_eq!(c.full_images_held(),(0,0));assert_eq!(c.full_image_bytes(),0);
+        assert!(c.stroke_bind.get().is_none(),"last possible retained view is removed");
+        assert_eq!(c.steps_made(),steps);
+        assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
+        c.undo();c.render_finished(&gpu,&mut doc);
+        assert!(c.read_layer(&gpu,layer).unwrap().iter().all(|&v|v==0));
+        c.redo();c.render_finished(&gpu,&mut doc);assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
+        c.undo();c.render_finished(&gpu,&mut doc);
+        // Reacquire the same actual source through the ordinary registration
+        // owner and draw exactly the same stamp, no lower-resolution fallback.
+        let mut again=style;
+        c.use_full_shape(&gpu,&mut again,771,256,&mask);
+        c.use_full_grain(&gpu,&mut again,772,256,&mask);
+        c.begin_stroke(layer,again);
+        c.add_stamps(&[procraft_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
+        c.end_stroke();c.render_finished(&gpu,&mut doc);
+        assert_eq!(c.full_images_held(),(1,1));
+        assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
+        assert_eq!(gpu.errors(),0);
+        eprintln!("actual idle full-source texture cache released {bytes} bytes before exact reacquisition");
     }
 
     #[test]
