@@ -18,6 +18,15 @@ pub struct FramesInserted {
 const MOST_FRAMES: usize = 999;
 
 impl State {
+    /// RGBA alpha describes the visible projection, not private oil volume.
+    /// Pending real oil store headers also block an empty-layer reuse/cut
+    /// until their native custody has resolved; history-only stores do not.
+    fn has_clipboard_oil_owner(&self,id:LayerId)->bool{
+        self.doc.layer(id).is_some()&&(self.canvas.as_ref().is_some_and(|c|
+            c.store(id).is_some_and(|s|menrva_gpu::is_oil_kind(s.kind)))
+            ||self.pending_stores.iter().any(|(owner,bytes)|*owner==id&&crate::layer_store::is_oil_header(bytes)))
+    }
+
     /// The current layer's pixels within the selection (all of it without one), the canvas's
     /// size.
     fn selected_pixels(&mut self) -> Option<Vec<u8>> {
@@ -215,7 +224,24 @@ pub(crate) fn flipped(pixels: &[u8], width: usize, horizontal: bool) -> Vec<u8> 
 
 #[uniffi::export]
 impl CanvasSession {
-    /// The current layer within the selection, to paste later.
+    /// The exact current raster clipboard limitation, as a localized
+    /// notice: None for ordinary paint. None layer means current row;
+    /// whole_canvas instead checks live document owners, not oil in undo.
+    /// This is informational; cut and paste owners independently recheck.
+    pub fn raster_clipboard_notice(&self,layer:Option<u64>,whole_canvas:bool,cut:bool)->Option<String>{
+        let st=self.shared.lock();
+        let oil=if whole_canvas {
+            st.doc.pixel_layer_ids().any(|id|st.has_clipboard_oil_owner(id))
+        }else{st.has_clipboard_oil_owner(layer.map(LayerId).unwrap_or_else(||st.doc.current()))};
+        oil.then(||crate::tr(if cut {
+            "Cut cannot carry private oil material. Copy the visible pixels, or keep the native artwork with its material and history."
+        }else{
+            "Copied visible pixels only. The native oil material and its history remain in the artwork."
+        }).to_owned())
+    }
+
+    /// The current layer's visible raster within the selection, to paste
+    /// later. This is never raw material, binder or age-book export.
     pub fn copy_layer(&self) -> Option<ThumbnailImage> {
         self.keep_text_and_fill();
         self.frames_laid_first();
@@ -245,10 +271,25 @@ impl CanvasSession {
     }
 
     /// Copies the current layer within the selection, then clears that.
+    /// Raster Cut cannot faithfully carry even visibly clear native oil
+    /// stock. Refuse before changing either the material or the clipboard.
+    /// Ordinary copy and clear use the same settled state/owner under lock.
     pub fn cut_layer(&self) -> Option<ThumbnailImage> {
-        let copied = self.copy_layer()?;
-        self.clear_layer();
-        Some(copied)
+        {
+            let st=self.shared.lock();
+            if st.has_clipboard_oil_owner(st.doc.current()){return None;}
+        }
+        self.keep_text_and_fill();
+        self.frames_laid_first();
+        let mut guard=self.shared.lock();let st=&mut *guard;
+        let id=st.doc.current();
+        if st.has_clipboard_oil_owner(id){return None;}
+        let rgba=st.selected_pixels()?;
+        // Pixel read settled queued work, which can resolve a pending
+        // native owner. The destructive step must still refer to this row.
+        if st.doc.current()!=id||st.has_clipboard_oil_owner(id){return None;}
+        let copied=ThumbnailImage{width:st.doc.width(),height:st.doc.height(),rgba};
+        self.clear_layer_locked(st).then_some(copied)
     }
 
     /// A new layer above the current one holding `image` where it was copied from (from a canvas
@@ -529,11 +570,14 @@ impl CanvasSession {
                 && l.filter.is_none()
                 && (l.private || !private)
         });
-        if !takes || st.doc.is_locked(id) || st.canvas.is_none() || st.gpu.is_none() {
+        if !takes || st.doc.is_locked(id) || st.canvas.is_none() || st.gpu.is_none()
+            || st.has_clipboard_oil_owner(id) {
             return None;
         }
-        // (painted_box flushes what is queued and asks the GPU: the whole canvas if it can't tell)
-        if st.painted_box(id).is_some() {
+        // A transparent material projection can still hold nonzero binder,
+        // pigment and age. Never treat that layer as an empty raster slot.
+        // painted_box settles queued work, so recheck custody afterwards.
+        if st.painted_box(id).is_some() || st.has_clipboard_oil_owner(id) {
             return None;
         }
         let w = st.doc.width();
@@ -558,6 +602,9 @@ impl CanvasSession {
         Some(id.0)
     }
 }
+
+#[cfg(test)]
+mod material_clipboard_tests;
 
 #[cfg(test)]
 mod tests {

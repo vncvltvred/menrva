@@ -2163,11 +2163,18 @@ final class CanvasModel {
             closePanels()
             return nil
         }
+        if let notice = session.rasterClipboardNotice(layer: nil, wholeCanvas: false, cut: true) {
+            closePanels()
+            showNotice(notice, warning: true)
+            return nil
+        }
         let cut = session.cutLayer()
         closePanels()
         refresh()
         if cut != nil {
             showDone(tr("Layer cut"))
+        } else if let notice = session.rasterClipboardNotice(layer: nil, wholeCanvas: false, cut: true) {
+            showNotice(notice, warning: true)
         }
         return cut
     }
@@ -2181,7 +2188,11 @@ final class CanvasModel {
         let copied = session.copyLayer()
         closePanels()
         if copied != nil {
-            showDone(tr("Layer copied"))
+            if let notice = session.rasterClipboardNotice(layer: nil, wholeCanvas: false, cut: false) {
+                showNotice(notice)
+            } else {
+                showDone(tr("Layer copied"))
+            }
         }
         return copied
     }
@@ -2201,6 +2212,9 @@ final class CanvasModel {
     func copyLayerContents(_ l: LayerInfo) {
         if let copied = session.copyLayerContents(id: l.id) {
             keepCopy(copied)
+            if let notice = session.rasterClipboardNotice(layer: l.id, wholeCanvas: false, cut: false) {
+                showNotice(notice)
+            }
         }
     }
 
@@ -2213,7 +2227,11 @@ final class CanvasModel {
             DispatchQueue.main.async {
                 guard let self, let copied else { return }
                 self.keepCopy(copied)
-                self.showDone(tr("Canvas copied"))
+                if let notice = session.rasterClipboardNotice(layer: nil, wholeCanvas: true, cut: false) {
+                    self.showNotice(notice)
+                } else {
+                    self.showDone(tr("Canvas copied"))
+                }
             }
         }
     }

@@ -2918,7 +2918,16 @@ impl Interface {
         if !self.say_blocked(session, why) {
             return None;
         }
-        let cut = session.cut_layer()?;
+        if let Some(notice) = session.raster_clipboard_notice(None, false, true) {
+            self.overlays.notice(notice, true);
+            return None;
+        }
+        let Some(cut) = session.cut_layer() else {
+            if let Some(notice) = session.raster_clipboard_notice(None, false, true) {
+                self.overlays.notice(notice, true);
+            }
+            return None;
+        };
         self.overlays.done(tr("Layer cut"), false);
         Some(cut)
     }
@@ -2939,7 +2948,12 @@ impl Interface {
             return None;
         }
         let copied = session.copy_layer()?;
-        self.overlays.done(tr("Layer copied"), false);
+        let notice = session.raster_clipboard_notice(None, false, false);
+        if let Some(notice) = notice {
+            self.overlays.notice(notice, false);
+        } else {
+            self.overlays.done(tr("Layer copied"), false);
+        }
         Some(copied)
     }
 
@@ -2948,7 +2962,12 @@ impl Interface {
         self.open = None;
         if let Some(copied) = session.copy_canvas() {
             self.keep_copy(session, copied);
-            self.overlays.done(tr("Canvas copied"), false);
+            let notice = session.raster_clipboard_notice(None, true, false);
+            if let Some(notice) = notice {
+                self.overlays.notice(notice, false);
+            } else {
+                self.overlays.done(tr("Canvas copied"), false);
+            }
         }
     }
 

@@ -1758,7 +1758,14 @@ impl Layers {
             LayerOption::Ungroup => _ = session.ungroup(l.id),
             LayerOption::Flatten => _ = session.flatten_group(l.id),
             LayerOption::Select => _ = session.select_layer_contents(l.id),
-            LayerOption::Copy => self.copied = session.copy_layer_contents(l.id).or(self.copied.take()),
+            LayerOption::Copy => {
+                if let Some(copied)=session.copy_layer_contents(l.id){
+                    self.copied=Some(copied);
+                    if let Some(notice)=session.raster_clipboard_notice(Some(l.id),false,false){
+                        self.notice=Some((notice,false,NoticeKind::Problem));
+                    }
+                }
+            }
             LayerOption::Fill => _ = session.fill_layer(l.id),
             LayerOption::Clear => {clear_row(session,l.id);}
             LayerOption::Invert => _ = session.invert_layer(l.id),

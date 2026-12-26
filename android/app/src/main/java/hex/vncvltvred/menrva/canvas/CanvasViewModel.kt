@@ -5247,7 +5247,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         val copied = session?.copyLayer()
         closePanels()
-        if (copied != null) showDone(tr("Layer copied"))
+        if (copied != null) {
+            val notice = session?.rasterClipboardNotice(null, false, false)
+            if (notice != null) showNotice(notice) else showDone(tr("Layer copied"))
+        }
         return copied
     }
 
@@ -5259,7 +5262,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val copied = withContext(Dispatchers.IO) { runCatching { s.copyCanvas() }.getOrNull() }
             clipboard = copied ?: clipboard
             offerPaste()
-            if (copied != null) showDone(tr("Canvas copied"))
+            if (copied != null) {
+                val notice = s.rasterClipboardNotice(null, true, false)
+                if (notice != null) showNotice(notice) else showDone(tr("Canvas copied"))
+            }
         }
     }
 
@@ -5275,10 +5281,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             closePanels()
             return null
         }
+        val notice = session?.rasterClipboardNotice(null, false, true)
+        if (notice != null) {
+            closePanels()
+            showNotice(notice, warning = true)
+            return null
+        }
         val cut = session?.cutLayer()
         closePanels()
         refresh()
         if (cut != null) showDone(tr("Layer cut"))
+        else session?.rasterClipboardNotice(null, false, true)?.let { showNotice(it, warning = true) }
         return cut
     }
 
@@ -11587,7 +11600,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun copyLayerContents(l: LayerInfo) {
-        clipboard = session?.copyLayerContents(l.id) ?: clipboard
+        val copied = session?.copyLayerContents(l.id)
+        if (copied != null) {
+            clipboard = copied
+            session?.rasterClipboardNotice(l.id, false, false)?.let { showNotice(it) }
+        }
         offerPaste()
     }
 

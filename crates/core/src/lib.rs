@@ -5950,23 +5950,30 @@ impl CanvasSession {
         self.keep_text_and_fill();
         self.frames_laid_first();
         let mut guard = self.shared.lock();
-        let st = &mut *guard;
+        let _ = self.clear_layer_locked(&mut guard);
+    }
+
+    /// Shared ordinary Clear owner; Cut calls this while still holding the
+    /// same settled state it used for the visible copy. Explicit ordinary
+    /// Clear retains its original rasterization/history policy.
+    fn clear_layer_locked(&self, st: &mut State) -> bool {
         let current = st.doc.current();
         st.finish_stroke();
         st.settle_but_beside();
         // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
         if st.plugin_layer_kind(current).is_some() {
-            if st.delete_taken_items(current) {
+            let ok = st.delete_taken_items(current);
+            if ok {
                 self.shared.frame(st);
             }
-            return;
+            return ok;
         }
         if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| l.drawn_from_data()) {
-            return;
+            return false;
         }
         // with a selection, only what is selected is cleared
         if let Some(mask) = st.reach_selection() {
-            let Some(rect) = layer_ops::mask_rect(&mask) else { return };
+            let Some(rect) = layer_ops::mask_rect(&mask) else { return false };
             let pixels = st.layer_part(current, rect);
             if let (Some(mut pixels), Some(canvas)) = (pixels, st.canvas.as_mut()) {
                 for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&layer_ops::mask_part(&mask, rect)) {
@@ -5975,8 +5982,9 @@ impl CanvasSession {
                 }
                 canvas.write_layer_part(current, rect, pixels);
                 self.shared.frame(st);
+                return true;
             }
-            return;
+            return false;
         }
         // the undo step keeps only what was painted, where the GPU can tell
         st.flush();
@@ -5991,7 +5999,9 @@ impl CanvasSession {
                 None => canvas.clear_layer(current),
             }
             self.shared.frame(st);
+            return true;
         }
+        false
     }
 
     pub fn info(&self) -> CanvasInfo {
