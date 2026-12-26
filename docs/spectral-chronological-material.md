@@ -54,6 +54,18 @@ the last eligible cohort or binder during sparse pickup. Different actual
 eligibility/stock vectors remain independent. The shared numerical phase lives only in the
 current pulse; no age or paint passes between donors and no phase is persisted.
 
+Chronological model time retains the same chemistry substeps, global per-lot
+per-channel network targets, and prior fixed stock. Newly due fixed units
+are placed spatially by exact proportional midpoint deadlines rather than
+restarting row-end residual allocation every tick. This minimizes weighted
+integer fixed-fraction disparity under each fragment's current fixed lower
+bound, without moving any material. Uniform eight-cell samples no longer
+accumulate the first eight newly fixed units in just the final cell. The
+complete action has the same spatial outcome as partitioned model time
+with identical inputs and no intervening paint edits, including save/reopen.
+Older already-fixed distributions are not retroactively corrected. This is
+a numerical allocation policy, not a calibrated local curing law.
+
 A bound palette is immutable for the life of the layer. Preparing another
 palette in Pigment Lab does not change the material. Ordinary RGB preview
 selection remains a separate action. Exact source CSV and reference table

@@ -391,9 +391,13 @@ impl Layer {
     }
 
     /// Effective work budget lets the UI show the largest legal explicit
-    /// time action. Weight each depth column and each five-channel fragment.
-    /// This cap bounds the worst-case repeated tick work, even if no network
-    /// forms. No automatic background or wall-clock advancement.
+    /// time action. Retain the original conservative admission limit even
+    /// though spatial apportionment now runs just once at the final target.
+    /// Its worst case is 33 threshold scans and one assignment scan per
+    /// fragment/channel (<11.2M at MAX_FRAGMENTS). For <=34 ticks this plus
+    /// 128*MAX_COHORTS*34 fits MAX_ADVANCE_WORK; for longer actions the old
+    /// per-tick fragment charge already covers the complete spatial pass.
+    /// No automatic background or wall-clock advancement.
     pub fn max_advance_ticks(&self) -> u32 {
         let cost = (self.fragments.len() as u64 * CHANNELS as u64
             + self.cohorts.len() as u64 * 128).max(1);
@@ -401,14 +405,18 @@ impl Layer {
             .min(curing::MAX_MODEL_TICKS.saturating_sub(self.clock)) as u32
     }
 
-    /// Advance each existing cohort by the same explicit model time. On each
-    /// exact model substep the cumulative network fraction q sets the global
-    /// per-cohort, per-channel target floor(total*q/65535). Apportion only
-    /// newly due quanta to mobile fragments in canonical cell order, without
-    /// touching older fixed material. Integer prefix differences conserve
-    /// each channel exactly and assign no fragment more than it owns.
-    /// Performing the same climate substeps in different action partitions
-    /// gives identical physical state (only edit revision count differs).
+    /// Advance each existing cohort by the same explicit model time. The
+    /// exact existing chemistry substeps and export-anchor network target
+    /// are unchanged. Only the spatial allocation of newly due fixed
+    /// quanta changes: use earliest proportional midpoint deadlines from
+    /// each fragment's immutable total and current fixed lower bound.
+    /// This conserves the target, cannot unfix or overfill a cell, and is
+    /// independent of how a user partitions the same substeps into actions.
+    /// Existing fixed bias due to prior painting/import is never undone.
+    /// Because stocks do not move during this action and q is monotone, all
+    /// incremental target gains telescope to one final exact selection of
+    /// the same ordered available deadlines. No spatial per-tick scan or
+    /// hidden ageing cursor is needed.
     pub fn advance(&mut self, expected: Owner, climate: Environment,
         ticks: u32) -> Result<Advance, Error>
     {
@@ -429,53 +437,31 @@ impl Layer {
             sums.get_mut(id).ok_or(Error::Custody)?.add(f);
         }
         let (w, _) = staged.owner.extent().size();
-        for _ in 0..ticks {
-            for ((cohort, indices), accum) in staged.cohorts.iter_mut().zip(&groups).zip(&mut sums) {
-                if cohort.phase.retired_at.is_some() { continue; }
-                let before_q = network(&cohort.chemistry);
-                cohort.chemistry.advance(climate, 1)?;
-                let after_q = network(&cohort.chemistry);
-                if after_q < before_q { return Err(Error::Custody); }
-                if after_q == before_q { continue; }
-                let total = accum.total();
-                let mut due = [0u64; CHANNELS];
-                for (((d, all), old), base) in due.iter_mut().zip(total).zip(accum.fixed).zip(cohort.phase.fixed) {
-                    *d = cohort.phase.target(all, base, after_q)?.checked_sub(old).ok_or(Error::Custody)?;
-                }
-                if due == [0; CHANNELS] { continue; }
-                let available = accum.mobile;
-                let mut prefixes = [0u64; CHANNELS];
-                let mut assigned = [0u64; CHANNELS];
-                for &at in indices {
-                    let p = staged.fragments.get_mut(at).ok_or(Error::Custody)?;
-                    let mut changed = false;
-                    for (((((prefix, prev), need), den), m), f) in prefixes.iter_mut().zip(&mut assigned)
-                        .zip(due).zip(available).zip(&mut p.mobile).zip(&mut p.fixed) {
-                        *prefix += u64::from(*m);
-                        let next = if den == 0 {
-                            if need != 0 { return Err(Error::Custody); }
-                            0
-                        } else {
-                            // Even the maximum admitted layer product is
-                            // evaluated without depending on u64 headroom.
-                            (u128::from(need) * u128::from(*prefix) / u128::from(den)) as u64
-                        };
-                        let gain = next.checked_sub(*prev).ok_or(Error::Custody)?;
-                        let gain = u16::try_from(gain).map_err(|_| Error::Custody)?;
-                        *prev = next;
-                        *m = m.checked_sub(gain).ok_or(Error::Custody)?;
-                        *f = f.checked_add(gain).ok_or(Error::Custody)?;
-                        changed |= gain != 0;
-                    }
-                    if changed { mark(&mut receipt.dirty, p.cell % w, p.cell / w); }
-                }
-                if assigned != due || prefixes != available { return Err(Error::Custody); }
-                for (((m, f), gain), all_gain) in accum.mobile.iter_mut().zip(&mut accum.fixed)
-                    .zip(due).zip(&mut receipt.fixed_gain) {
-                    *m = m.checked_sub(gain).ok_or(Error::Custody)?;
-                    *f += gain;
-                    *all_gain += gain;
-                }
+        for ((cohort,indices),accum) in staged.cohorts.iter_mut().zip(&groups).zip(&mut sums){
+            if cohort.phase.retired_at.is_some(){continue;}
+            let before_q=network(&cohort.chemistry);
+            let mut q=before_q;
+            // Preserve EACH independent chemistry substep and its validity
+            // check, just as before. No coupling to spatial film allocation
+            // or to another cohort is introduced.
+            for _ in 0..ticks{
+                cohort.chemistry.advance(climate,1)?;
+                let next=network(&cohort.chemistry);
+                if next<q{return Err(Error::Custody);}
+                q=next;
+            }
+            if q==before_q{continue;}
+            let total=accum.total();
+            for channel in 0..CHANNELS{
+                let due=cohort.phase.target(total[channel],cohort.phase.fixed[channel],q)?
+                    .checked_sub(accum.fixed[channel]).ok_or(Error::Custody)?;
+                if due==0{continue;}
+                // Per-channel deadlines use actual mobile+fixed quantities.
+                // This cannot borrow from another channel or old fixed stock.
+                apportion_fixed(&mut staged.fragments,indices,channel,due,accum.mobile[channel],w,&mut receipt.dirty)?;
+                accum.mobile[channel]=accum.mobile[channel].checked_sub(due).ok_or(Error::Custody)?;
+                accum.fixed[channel]=accum.fixed[channel].checked_add(due).ok_or(Error::Custody)?;
+                receipt.fixed_gain[channel]=receipt.fixed_gain[channel].checked_add(due).ok_or(Error::Custody)?;
             }
         }
         staged.clock = end;
@@ -799,7 +785,77 @@ fn material_cell(parts: &[Fragment]) -> Result<Cell, Error> {
     Ok(Cell::new(Stock::new(m)?,Stock::new(f)?)?)
 }
 
+/// Exact fixed-point deadline ordering. Every nonzero channel total is at
+/// most CELL_CAP (65535). Distinct fractions with those denominators differ
+/// by at least 1/CELL_CAP^2 > 1/2^32, so their ceil-scaled keys cannot collide.
+/// Equal rationals retain exactly equal keys. A next unit k has marginal
+/// weighted squared fixed-fraction cost (2*k-1)/total, in (0,2).
+const FIXED_DEADLINE_SCALE:u64=1u64<<32;
+const FIXED_DEADLINE_LAST:u64=2*FIXED_DEADLINE_SCALE;
+
+fn fixed_units_through(m:u16,f:u16,key:u64)->u64{
+    let total=u64::from(m)+u64::from(f);
+    // 2*k-1 <= floor(key*total/2^32). The product fits within 49 bits.
+    let max_k=(key*total/FIXED_DEADLINE_SCALE+1)/2;
+    max_k.saturating_sub(u64::from(f)).min(u64::from(m))
+}
+
+/// Among all choices with monotonic per-cell fixed stock and this exact
+/// global target, selecting the earliest available marginal costs minimizes
+/// sum(fixed_i^2/total_i), or equivalently the cell-mass-weighted squared
+/// disparity of fixed fractions. This is a digital allocation policy, not
+/// a material kinetics/transport law. The global chemistry target is supplied
+/// by the existing phase; an already overrepresented fixed cell is left alone.
+/// Search the threshold with at most 33 linear scans, then assign lower keys
+/// plus exact-threshold ties in canonical cell order. No per-quantum loops,
+/// global sorting, fractional state, or guessing the original pre-edit film.
+fn apportion_fixed(fragments:&mut[Fragment],indices:&[usize],channel:usize,need:u64,
+    available:u64,width:u32,dirty:&mut Option<Dirty>)->Result<(),Error>
+{
+    if need==0{return Ok(());}
+    if need>available||channel>=CHANNELS||indices.is_empty(){return Err(Error::Custody);}
+    // The all-mobile case needs no threshold scans. If only some stock
+    // is due, every available deadline is uniquely ordered except genuine
+    // equal-ratio ties, selected by the existing canonical cell order.
+    let(low,high,mut ties)=if need==available{(FIXED_DEADLINE_LAST,FIXED_DEADLINE_LAST,0u64)}
+    else{
+        let(mut lo,mut hi,mut below)=(0u64,FIXED_DEADLINE_LAST,0u64);
+        while hi-lo>1{
+            let key=lo+(hi-lo)/2;
+            let mut n=0u64;
+            for &at in indices{
+                let p=fragments.get(at).ok_or(Error::Custody)?;
+                n=n.checked_add(fixed_units_through(p.mobile[channel],p.fixed[channel],key))
+                    .ok_or(Error::Custody)?;
+                if n>=need{break;}
+            }
+            if n>=need{hi=key;}else{lo=key;below=n;}
+        }
+        (lo,hi,need.checked_sub(below).ok_or(Error::Custody)?)
+    };
+    let mut assigned=0u64;
+    for &at in indices{
+        let p=fragments.get_mut(at).ok_or(Error::Custody)?;
+        let m=p.mobile[channel];let f=p.fixed[channel];
+        let below=fixed_units_through(m,f,low);
+        let at_key=fixed_units_through(m,f,high).checked_sub(below).ok_or(Error::Custody)?;
+        if at_key>1{return Err(Error::Custody);}
+        let extra=ties.min(at_key);ties-=extra;
+        let n=below.checked_add(extra).ok_or(Error::Custody)?;
+        if n==0{continue;}
+        let gain=u16::try_from(n).map_err(|_|Error::Custody)?;
+        p.mobile[channel]=m.checked_sub(gain).ok_or(Error::Custody)?;
+        p.fixed[channel]=f.checked_add(gain).ok_or(Error::Custody)?;
+        assigned=assigned.checked_add(n).ok_or(Error::Custody)?;
+        mark(dirty,p.cell%width,p.cell/width);
+    }
+    if ties!=0||assigned!=need{return Err(Error::Custody);}
+    Ok(())
+}
+
 pub mod stroke;
+#[cfg(test)]
+mod drying_apportionment_tests;
 
 /// Source-ordered prefix apportionment exactly conserves wanted units, without
 /// silently preferentially drawing binder or any particular pigment slot.
