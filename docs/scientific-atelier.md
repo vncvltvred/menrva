@@ -89,12 +89,17 @@ refuse singular or incompatible marks. See [Criminisi et al., Single View
 Metrology](https://www.robots.ox.ac.uk/~lav/Papers/criminisi_etal_ijcv2000/criminisi_etal_ijcv2000.html)
 and [Hartley and Zisserman, Multiple View Geometry, chapter 2](https://doi.org/10.1017/CBO9780511811685.005).
 
-**Film Lab** is a controlled hypothetical optical study, independent of the
-painting engine. Synthetic, dimensionless three-band reflection/transmission,
+**Film Lab** holds controlled hypothetical optical and material studies,
+independent of the painting engine. Synthetic, dimensionless three-band reflection/transmission,
 coverage versus hiding, normal-incidence interface reflection, layer-order
 comparisons, and virtual curing/rewetting conserve their stated quantities. No
 named pigment is calibrated; these are independent linear-sRGB bands, not
 spectral reflectance or a predictive physical watercolor/oil solver.
+Its separate [Oil sag · incline study](oil-sag-study.md) explores explicit
+gravity-driven yield-limited transport in a closed homogeneous scratch
+strip, with fixed stock, original receiver capacity and exact conserved
+virtual unit receipts. It never applies a flow, timer or settings change
+to the painting.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual

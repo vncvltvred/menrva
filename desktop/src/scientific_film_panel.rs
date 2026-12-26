@@ -5,6 +5,8 @@ use menrva_core::{
     paint_film_lab::{self as lab, Film, LabError, MediumState},
     tr,
 };
+mod sag;
+use sag::SagPanel;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 enum Page {
@@ -13,15 +15,17 @@ enum Page {
     Interface,
     Order,
     Rewet,
+    Sag,
 }
 impl Page {
-    const ALL: [Self; 4] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet];
+    const ALL: [Self; 5] = [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag];
     fn name(self) -> &'static str {
         match self {
             Self::Hiding => tr("Hiding & coverage"),
             Self::Interface => tr("Clear interface"),
             Self::Order => tr("Layer order"),
             Self::Rewet => tr("Rewet & lock"),
+            Self::Sag => tr("Oil sag · incline"),
         }
     }
 }
@@ -37,6 +41,7 @@ pub(crate) struct FilmPanel {
     amount: [f64; 3],
     mosaic: f64,
     lift: f64,
+    sag: SagPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -54,6 +59,7 @@ impl Default for FilmPanel {
             amount: [4., 8., 5.],
             mosaic: 0.5,
             lift: 0.55,
+            sag: SagPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
@@ -62,7 +68,7 @@ impl Default for FilmPanel {
 impl FilmPanel {
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         ui.heading(tr("Paint Film Lab"));
-        ui.label(tr("Hypothetical virtual three-band terms, not measured artist pigments, actual film chemistry or a calibrated display. No changes to the painting."));
+        ui.label(tr("Controlled hypothetical optical and virtual material studies, not measured artist pigments, actual film chemistry or a calibrated display. No changes to the painting."));
         #[cfg(test)]
         self.targets.clear();
         ui.horizontal_wrapped(|ui| {
@@ -86,6 +92,7 @@ impl FilmPanel {
             Page::Interface => self.interface(ui),
             Page::Order => self.order(ui),
             Page::Rewet => self.rewet(ui),
+            Page::Sag => self.sag.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -333,7 +340,7 @@ mod tests {
         assert!(!output.shapes.is_empty());
         let hiding = lab::hiding_study(panel.film).unwrap();
         assert_ne!(hiding.dark_full, hiding.dark_covered);
-        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Hiding] {
+        for target in [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Hiding] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: p,

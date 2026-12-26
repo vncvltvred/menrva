@@ -4,6 +4,9 @@
 //! calibrated surface, canvas mutation, profile inference or file I/O.
 use std::fmt;
 
+/// Independent explicit virtual gravity/yield material-flow study.
+pub mod sag;
+
 pub const MAX_COEFFICIENT: f64 = 64.0;
 pub const MAX_THICKNESS: f64 = 16.0;
 pub const MAX_VIRTUAL_AMOUNT: f64 = 64.0;
