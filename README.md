@@ -213,6 +213,8 @@ The AppImage and the `.deb` look for their libraries where NixOS doesn't keep th
 * **Add it to your configuration**: `procraft.url = "github:bearcraft-studios/procraft";` among your flake's inputs, then `nixpkgs.overlays = [ procraft.overlays.default ];` and `environment.systemPackages = [ pkgs.procraft ];`
 * Or run the AppImage with nixpkgs' `appimage-run`: `appimage-run procraft-<version>-linux-x86_64.AppImage`
 
+Public pushed release tags in the existing GitHub latest channel (including non-nightly beta/RC releases under the current release policy) also build a matching architecture-specific `.AppImage.zsync` beside the AppImage. The embedded locator targets the repository that built it, not a hardcoded upstream. The build verifies that locator in the final native runtime and checks the companion's exact filename, length and digest. External compatible AppImage update tools can use the companion for delta updates after release publication. Manual, nightly and nonpublic builds do not advertise this channel. No updater runs from ProCraft, and the companion is not an application or a signature.
+
 <br>
 
 ## Building Instructions

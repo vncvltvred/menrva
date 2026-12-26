@@ -49,6 +49,7 @@ jobs:
       - run: python3 packaging/android-release-verify.py --self-test
       - run: python3 tools/stock-preview-cache.py selftest
       - run: bash packaging/native-reuse-test.sh
+      - run: python3 packaging/linux/appimage-update.py --self-test
       - name: Linux desktop integration (isolated XDG, real GLib)
         run: |
           sudo apt-get update

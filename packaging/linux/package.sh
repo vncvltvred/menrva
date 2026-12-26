@@ -2,6 +2,7 @@
 # Packages the desktop app for Linux into $DIST (default dist/), <arch> being this machine's:
 #
 #   procraft-<version>-linux-<arch>.AppImage   any distro with glibc as new as the build host's
+#   procraft-<version>-linux-<arch>.AppImage.zsync  eligible public tagged latest-channel releases only
 #   procraft-<version>-linux-<arch>.deb        Debian, Ubuntu, Mint, Pop!_OS, ...
 #   procraft-<version>-linux-<arch>.tar.gz     the plain tree (bin/, lib/, share/)
 #
@@ -10,7 +11,9 @@
 # VERSION is the release's (default: procraft.version in android/gradle.properties). Needs cargo,
 # WebKitGTK's headers for the web view library (libwebkit2gtk-4.1-dev; the app loads it only where
 # WebKitGTK is installed), nfpm for the .deb (https://nfpm.goreleaser.com) and appimagetool for the
-# AppImage (downloaded into the target folder if missing). Build on an old distro (CI: Ubuntu 22.04) so the binary
+# AppImage (downloaded into the target folder if missing). AppImage metadata is checked with
+# Python 3; eligible public release builds also need zsyncmake (Ubuntu's zsync package).
+# Build on an old distro (CI: Ubuntu 22.04) so the binary
 # runs on newer ones. Modelled on SolidCraft's packaging (tangency-labs/solidcraft).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -41,6 +44,15 @@ case "$ARCH" in
 esac
 BASENAME="procraft-$VERSION-linux-$ARCH"
 has() { case " $FORMATS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+if has appimage; then
+  # Exact release identity is already resolved once by the workflow;
+  # the helper independently verifies the public tag and real repository.
+  UPDATE_INFO="$(python3 "$HERE/appimage-update.py" locator "$VERSION" "$ARCH")"
+  python3 "$HERE/appimage-update.py" fresh "$VERSION" "$ARCH" "$DIST"
+  if [[ -n "$UPDATE_INFO" ]]; then
+    command -v zsyncmake >/dev/null || { echo "error: eligible AppImage release needs zsyncmake (zsync package)" >&2; exit 1; }
+  fi
+fi
 echo "==> ProCraft $VERSION for Linux $ARCH ($FORMATS)"
 
 if [ "$SKIP_BUILD" = 0 ]; then
@@ -112,6 +124,9 @@ if has appimage; then
   done
   install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   cp "$HERE/procraft.desktop" "$APPDIR/procraft.desktop"
+  # Only the AppImage entry gets these keys; deb and tar remain unchanged.
+  python3 "$HERE/appimage-update.py" desktop "$VERSION" "$ARCH" >>"$APPDIR/procraft.desktop"
+  desktop-file-validate "$APPDIR/procraft.desktop"
   cp "$ROOT/assets/app-icon/hicolor/256x256/apps/procraft.png" "$APPDIR/procraft.png"
   ln -s procraft.png "$APPDIR/.DirIcon"
   TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
@@ -122,9 +137,25 @@ if has appimage; then
       chmod +x "$TOOL"
     fi
   fi
-  # extracted and run, so it needs no FUSE (containers, CI)
-  ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$DIST/$BASENAME.AppImage"
+  # Resolve the existing tool before changing directories (relative caller
+  # overrides continue to work). appimagetool runs zsyncmake in its cwd,
+  # and the relative URL in the companion must be this exact basename.
+  TOOL="$(realpath -e -- "$(command -v -- "$TOOL")")"
+  [[ -x "$TOOL" ]] || { echo "error: appimagetool is not executable" >&2; exit 1; }
+  python3 "$HERE/appimage-update.py" fresh "$VERSION" "$ARCH" "$DIST"
+  args=(--no-appstream)
+  if [[ -n "$UPDATE_INFO" ]]; then args+=(-u "$UPDATE_INFO"); fi
+  # Extracted and run, so it needs no FUSE (containers, CI).
+  (cd "$DIST" && VERSION="$VERSION" ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "${args[@]}" "$APPDIR" "$BASENAME.AppImage")
+  # The supported appimagetool generates its companion after the final image
+  # bytes. If an override omitted it, use the same real zsyncmake explicitly.
+  # A malformed or stale pre-existing companion never triggers replacement.
+  if [[ -n "$UPDATE_INFO" && ! -e "$DIST/$BASENAME.AppImage.zsync" && ! -L "$DIST/$BASENAME.AppImage.zsync" ]]; then
+    (cd "$DIST" && zsyncmake -u "$BASENAME.AppImage" "$BASENAME.AppImage")
+  fi
+  python3 "$HERE/appimage-update.py" verify "$VERSION" "$ARCH" "$DIST"
   echo "wrote $DIST/$BASENAME.AppImage"
+  if [[ -n "$UPDATE_INFO" ]]; then echo "wrote $DIST/$BASENAME.AppImage.zsync"; fi
 fi
 
 echo "==> done"

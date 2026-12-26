@@ -16,9 +16,11 @@
 #   procraft-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
 #   procraft-<version>-windows-arm64-portable.zip
 #   procraft-<version>-linux-x86_64.AppImage      any distro (packaging/linux)
+#   procraft-<version>-linux-x86_64.AppImage.zsync   public tagged latest-channel builds only
 #   procraft-<version>-linux-x86_64.deb           Debian, Ubuntu and the like
 #   procraft-<version>-linux-x86_64.tar.gz        the plain tree
 #   procraft-<version>-linux-aarch64.AppImage     the same three for 64-bit ARM (Raspberry Pi 4 and 5,
+#   procraft-<version>-linux-aarch64.AppImage.zsync  public tagged latest-channel builds only
 #   procraft-<version>-linux-aarch64.deb          ARM laptops and boards)
 #   procraft-<version>-linux-aarch64.tar.gz
 #   procraft-<version>-macos-universal.dmg        Apple silicon and Intel Macs (packaging/macos):
@@ -94,6 +96,7 @@ jobs:
           bash packaging/release-test.sh
           python3 packaging/android-release-verify.py --self-test
           bash packaging/native-reuse-test.sh
+          python3 packaging/linux/appimage-update.py --self-test
       - id: v
         name: Resolve and validate version once
         run: |
@@ -375,7 +378,7 @@ jobs:
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
-          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev >/dev/null
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev zsync >/dev/null
 
       - name: Package for Linux
         if: runner.os == 'Linux'
@@ -383,17 +386,34 @@ jobs:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
+          # Reuse the resolver's actual latest-channel policy (including non-nightly beta/rc).
+          PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
         run: |
           python3 packaging/linux/desktop-integration-test.py
+          python3 packaging/linux/appimage-update.py --zsync-self-test
           bash packaging/linux/package.sh
 
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
         with:
           name: release-desktop-${{ matrix.name }}
           path: dist/*
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: release-desktop-${{ matrix.name }}
+          # Exact files, never a stale other-version/architecture companion.
+          path: |
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage.zsync
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.deb
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.tar.gz
           compression-level: 1
           if-no-files-found: error
 
@@ -631,7 +651,7 @@ jobs:
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
-          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev >/dev/null
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libglib2.0-bin shared-mime-info libwebkit2gtk-4.1-dev zsync >/dev/null
 
       # the AppImage, .deb and .tar.gz for aarch64 (package.sh builds for the machine it runs on)
       - name: Package for Linux on ARM
@@ -639,8 +659,11 @@ jobs:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
+          # Reuse the resolver's actual latest-channel policy (including non-nightly beta/rc).
+          PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
         run: |
           python3 packaging/linux/desktop-integration-test.py
+          python3 packaging/linux/appimage-update.py --zsync-self-test
           bash packaging/linux/package.sh
 
       - name: Files
@@ -649,7 +672,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-desktop-linux-aarch64
-          path: dist/*
+          path: |
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage.zsync
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.deb
+            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.tar.gz
           compression-level: 1
           if-no-files-found: error
 
