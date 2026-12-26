@@ -1256,6 +1256,39 @@ fn storage_folder_pending_message_and_job_refuse_newly_selected_destination() {
     assert!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).is_ok());
 }
 
+/// A legacy opaque provider location is not a human label: trimming distinct filesystem names
+/// redirects synchronization. Actual Unix directories with trailing space and NBSP are distinct.
+#[cfg(unix)]
+#[test]
+fn legacy_folder_choice_preserves_exact_location_whitespace_on_restart() {
+    let app = App::new("legacy-folder-whitespace", &[]);
+    let plugins_dir = app.root.join("plugins");
+    let key = format!("{ID}.folder");
+    let state = crate::plugin_file::folder_choice_path(&plugins_dir, ID, &key);
+    std::fs::remove_file(state).unwrap();
+    let (legacy, label, _) = crate::plugin_file::chosen_folder_paths(&plugins_dir, ID, &key);
+    let plain = app.root.join("Art");
+    std::fs::create_dir(&plain).unwrap();
+    let source = app.root.join("art.procraft");
+    let bytes = package_bytes("Exact", [1, 2, 3, 255]);
+    std::fs::write(&source, &bytes).unwrap();
+    for leaf in ["Art ", "Art\u{00a0}"] {
+        let actual = app.root.join(leaf);
+        std::fs::create_dir(&actual).unwrap();
+        let location = actual.to_string_lossy().into_owned();
+        std::fs::write(&legacy, &location).unwrap();
+        std::fs::write(&label, "  Art shelf  ").unwrap();
+        let reload = Plugins::with_store(plugins_dir.to_string_lossy().into_owned());
+        let grants = reload.folder_grants(ID);
+        let grant = grants.get("folder").unwrap();
+        assert_eq!(grant.location, location);
+        assert_eq!(grant.label, "Art shelf");
+        PlainFolderAccess.write_whole(grant.location.clone(), "kept.procraft".into(), source.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(std::fs::read(actual.join("kept.procraft")).unwrap(), bytes);
+        assert!(!plain.join("kept.procraft").exists());
+    }
+}
+
 #[test]
 fn each_feature_names_the_folder_only_while_it_is_on_and_one_is_picked() {
     let app = App::new("features", &[]);

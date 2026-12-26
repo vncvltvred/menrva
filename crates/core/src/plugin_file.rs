@@ -2148,8 +2148,9 @@ pub(crate) fn read_folder_choice(dir: &Path, id: &str, key: &str) -> std::io::Re
     // name remain the authority; its exact legacy receipt is reused on same-folder selection.
     let (location, name, _) = legacy_folder_paths(dir, id, key);
     let Some(bytes) = read(&location)? else { return Ok(None) };
-    let location = String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?.trim().to_owned();
-    if location.is_empty() { return Ok(None); }
+    let location = String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    if location.trim().is_empty() { return Ok(None); }
+    if location.contains('\0') { return Err(Error::new(ErrorKind::InvalidData, "invalid legacy folder location")); }
     let label = match read(&name)? {
         Some(bytes) => String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?.trim().to_owned(),
         None => "Folder".to_owned(),
