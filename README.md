@@ -28,6 +28,9 @@ Fork pretty much features a [Munsell Colour system](https://en.wikipedia.org/wik
 - [Full-spectrum material and chronological oil](docs/spectral-chronological-material.md):
   optional 81-band immutable pigment palette, distinct depth-resolved age cohorts,
   explicit chemistry time, aged pickup/redeposition, and 24-bundle continuous contact.
+- [Native source fidelity and study tools](docs/native-fidelity-studies.md):
+  bounded exact native backup, actual paper contact, procedural mark workshop,
+  detached stroke conformance and actual selected-model UV/mipmap diagnostics.
 
 The scientific studies are independent of artwork unless an explicit action
 commits a color, material, or other supported change. The live material owners
@@ -176,8 +179,8 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 | Selection (automatic, freehand, shapes, feather) and transform (freeform, uniform, distort, warp, snapping) | ✅ |
 | Shapes that snap clean, drawing guides and drawing assist (2D, isometric, perspective, symmetry), text | ✅ |
 | Animation and page assists, the reference window | ✅ |
-| Gallery: stacks, presets, file import, share, animation and time-lapse; destination-bound multi-file import and explicit model-companion grouping | 🚧 working native workflows; further search, exchange and portable native-history backup work |
-| 3D painting: actual OBJ/USDZ models, texture sets, projected paint and flat UV tools, PBR texture channels, lights/environments and selected-set albedo study | 🚧 working native workflows; further UV, color, export and material fidelity work |
+| Gallery: stacks, presets, file import, share, animation and time-lapse; destination-bound multi-file import, explicit model-companion grouping and bounded native-history backup | 🚧 working native workflows; further search and exchange work |
+| 3D painting: actual OBJ/USDZ models, texture sets, projected paint and flat UV tools, PBR texture channels, lights/environments, selected-set albedo study, exact odd-size mip handling and sampled UV diagnostic | 🚧 working native workflows; further color, export and material fidelity work |
 | Desktop: Windows and Linux, opt-in native workspaces, keyboard and pen interface, installer, AppImage and .deb; optional macOS release build | 🚧 beta · native Linux software-Vulkan regression and package checks; platform input/installer proof still needed |
 | iPad: the same app in SwiftUI over the shared engine, with the Apple Pencil's hover, squeeze and barrel roll; an unsigned .ipa to sideload | 🚧 beta |
 | Plugins: `.procraft-plugin` files you import in Actions › Plugins, each off until you turn it on and gone without a trace when you turn it off. Filters (a few lines of WGSL, under Adjustments) and sandboxed WebAssembly that changes how the app behaves, such as Interface, Touch offset and ColorDrop tools. How to write one: [docs/plugins.md](docs/plugins.md) | ✅ |
