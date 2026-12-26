@@ -1691,10 +1691,18 @@ fn same_stamp_unrelated_folder_package_keeps_its_own_artwork_and_bytes() {
         assert_eq!(artwork_colour(&original), [2, 4, 6, 255]);
         assert_eq!(artwork_colour(&other), [7, 9, 11, 255]);
         app.save_over(&original, "Dragon", [33, 44, 55, 255]);
+        assert_eq!(artwork_colour(&original), [33, 44, 55, 255]);
+        // The CPU export double encodes a fingerprint of document and layer files,
+        // not the input's paint colour. Independently make the expected package
+        // from the exact original owner before invoking the sync path.
+        let expected_path = app.root.join("expected-dragon.procraft");
+        assert!(CpuPackages::default().make(None, &original, &expected_path).unwrap());
+        let expected = std::fs::read(expected_path).unwrap();
         app.saved(&original);
         let files = app.folder_files();
         assert_eq!(files.get("Wyvern.procraft"), Some(&unrelated), "never overwrite an unrelated file");
-        assert_eq!(package_says(files.get("Dragon_2.procraft").unwrap()), ("Dragon".into(), [33, 44, 55, 255]));
+        assert_eq!(package_says(files.get("Dragon_2.procraft").unwrap()), package_says(&expected));
+        assert_eq!(package_says(&expected).0, "Dragon");
         assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
         assert_eq!(artwork_colour(&other), [7, 9, 11, 255]);
     });
