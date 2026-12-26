@@ -63,7 +63,9 @@ fn making_run(dir: &Path) -> Option<String> {
 
 /// Whether the folder `dir` is noted as being made (see [`MAKING`]).
 fn being_made(dir: &Path) -> bool {
-    dir.join(MAKING).exists() || dir.join(IMPORTING).exists()
+    [MAKING, IMPORTING].iter().any(|name| {
+        !matches!(fs::symlink_metadata(dir.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Whether a run of the app holds the import's note in `dir` now (see [`Importing::begin`]): the
@@ -1019,59 +1021,520 @@ pub(crate) fn fresh_name() -> String {
     )
 }
 
-/// The folder `from` copied to `to`, the file named `last` in it (if there is one) after the rest.
-fn copy_dir(from: &Path, to: &Path, last: Option<&str>) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        // a copy is an artwork already, never a new canvas's folder (see `UNSAVED`)
-        if entry.file_name() == UNSAVED {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            // a copy starts with no kept version of its own (see `previous.rs`)
-            if crate::previous::is_version_folder(&entry.file_name().to_string_lossy()) {
-                continue;
-            }
-            copy_dir(&entry.path(), &target, None)?;
-        } else if last.is_none_or(|last| entry.file_name() != last) {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    if let Some(last) = last.map(|l| from.join(l)).filter(|l| l.is_file()) {
-        // whole or not at all: one cut short (the storage full) would be an artwork that can't be read
-        let to = to.join(name_of(&last));
-        let beside = to.with_extension("copying");
-        fs::copy(&last, &beside).and_then(|_| fs::rename(&beside, &to)).inspect_err(|_| {
-            let _ = fs::remove_file(&beside);
-        })?;
-    }
-    Ok(())
+fn duplicate_error(why: &str) -> std::io::Error {
+    std::io::Error::other(why)
 }
 
-/// The artwork in `from` copied to `to`, its own file last (a copy half made isn't an artwork in
-/// the gallery yet) and as recent as the original's (not worked on yet). Noted as being made until
-/// it is whole, as an import is: one the app stopped during is taken away by the gallery a day on,
-/// not left taking room.
-fn copy_artwork(from: &Path, to: &Path) -> std::io::Result<()> {
-    let making = Importing::begin(to);
-    // a copy that couldn't be finished (the storage full) goes whole: it would only take room (its
-    // note let go first: one held open isn't taken away at once everywhere)
-    if let Err(e) = copy_dir(from, to, Some(ARTWORK_FILE)) {
-        log::warn!("copying an artwork: {e}");
-        drop(making);
-        let _ = fs::remove_dir_all(to);
-        return Err(e);
-    }
-    crate::project::cut_short::step();
-    let when = fs::metadata(from.join(ARTWORK_FILE)).and_then(|m| m.modified());
-    if let (Ok(when), Ok(file)) = (when, fs::File::options().write(true).open(to.join(ARTWORK_FILE))) {
-        let _ = file.set_modified(when);
-    }
-    making.done();
-    Ok(())
+/// Real directories and regular files only. The identity of a directory is kept alive through
+/// the duplicate, preventing an unrelated folder reusing its name/inode during publication.
+struct DuplicateDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    _file: fs::File,
+    #[cfg(unix)]
+    key: (u64, u64),
+    #[cfg(windows)]
+    key: same_file::Handle,
 }
+
+impl DuplicateDir {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        if !fs::symlink_metadata(path)?.file_type().is_dir() {
+            return Err(duplicate_error("duplicate folder is not a real directory"));
+        }
+        #[cfg(unix)]
+        let pin = {
+            use std::os::unix::fs::MetadataExt as _;
+            let file = fs::File::open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() || meta.ino() == 0 { return Err(duplicate_error("duplicate identity unavailable")); }
+            Self { path: path.to_path_buf(), key: (meta.dev(), meta.ino()), _file: file }
+        };
+        #[cfg(windows)]
+        let pin = Self { path: path.to_path_buf(), key: same_file::Handle::from_path(path)? };
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("duplicate identity unavailable"));
+        #[cfg(any(unix, windows))]
+        {
+            pin.verify()?;
+            Ok(pin)
+        }
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        if !meta.file_type().is_dir() { return Err(duplicate_error("duplicate folder changed")); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (meta.dev(), meta.ino()) != self.key { return Err(duplicate_error("duplicate folder changed")); }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & REPARSE_POINT != 0 || same_file::Handle::from_path(&self.path)? != self.key {
+                return Err(duplicate_error("duplicate folder changed"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copy only files observed in a complete source inventory. A read or copy error is not an
+/// optional missing artwork. Stamps are conservative change witnesses, not content hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DuplicateStamp {
+    directory: bool,
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    key: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    key: (u32, u64, u64),
+}
+
+impl DuplicateStamp {
+    fn from(meta: fs::Metadata) -> std::io::Result<Self> {
+        if !meta.file_type().is_dir() && !meta.file_type().is_file() {
+            return Err(duplicate_error("duplicate source contains a link or special file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+        #[cfg(windows)]
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(duplicate_error("duplicate source contains a reparse point"));
+        }
+        Ok(Self {
+            directory: meta.is_dir(), size: meta.len(), modified: meta.modified()?, created: meta.created().ok(),
+            #[cfg(unix)]
+            key: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            key: (meta.file_attributes(), meta.creation_time(), meta.last_write_time()),
+        })
+    }
+    fn read(path: &Path) -> std::io::Result<Self> { Self::from(fs::symlink_metadata(path)?) }
+}
+
+type DuplicateInventory = Vec<(PathBuf, DuplicateStamp)>;
+
+/// Same exclusions as ordinary Duplicate: no previous versions or unsaved.new note. A marked
+/// nested import/copy is not ours to read. No links are followed, even a link to a regular file.
+fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::io::Result<DuplicateInventory> {
+    let mut out = Vec::new();
+    let mut look = vec![PathBuf::new()];
+    while let Some(rel) = look.pop() {
+        for entry in fs::read_dir(root.join(&rel))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            if !destination && (name == UNSAVED || (kind.is_dir()
+                && crate::previous::is_version_folder(&name.to_string_lossy()))) {
+                continue;
+            }
+            if name == MAKING || name == IMPORTING {
+                if destination && own_mark && rel.as_os_str().is_empty() && name == MAKING {
+                    continue; // the strictly held outer copy journal, never a copied source file
+                }
+                return Err(duplicate_error("duplicate inventory contains an active or uncertain import"));
+            }
+            let child = rel.join(name);
+            let stamp = DuplicateStamp::read(&root.join(&child))?;
+            if stamp.directory { look.push(child.clone()); }
+            out.push((child, stamp));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+struct DuplicateArtwork {
+    dir: DuplicateDir,
+    files: DuplicateInventory,
+}
+
+impl DuplicateArtwork {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        let dir = DuplicateDir::capture(path)?;
+        if being_made(path) || crate::project::being_saved(path) || crate::folders::is_open(path)
+            || !regular_duplicate_file(&path.join(ARTWORK_FILE)) || read_artwork(path).is_none()
+            || !duplicate_missing(&path.join(STACK_FILE)) {
+            return Err(duplicate_error("duplicate requires a closed published artwork"));
+        }
+        let files = duplicate_inventory(path, false, false)?;
+        let plan = Self { dir, files };
+        plan.verify()?;
+        Ok(plan)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.dir.verify()?;
+        if being_made(&self.dir.path) || crate::project::being_saved(&self.dir.path)
+            || crate::folders::is_open(&self.dir.path) || !regular_duplicate_file(&self.dir.path.join(ARTWORK_FILE))
+            || duplicate_inventory(&self.dir.path, false, false)? != self.files
+        {
+            return Err(duplicate_error("duplicate artwork changed"));
+        }
+        Ok(())
+    }
+
+    fn copy_to(&self, to: &Path, own_mark: bool) -> std::io::Result<DuplicateInventory> {
+        crate::folders::unless_in_use(&self.dir.path, || {
+            use std::io::{Read as _, Write as _};
+            self.verify()?;
+            let destination = DuplicateDir::capture(to)?;
+            // The parent/stage root was freshly created; never merge into a preexisting child.
+            for (rel, _) in self.files.iter().filter(|(_, s)| s.directory) {
+                fs::create_dir(to.join(rel))?;
+            }
+            let mut buffer = vec![0u8; 128 * 1024];
+            // An artwork document is written only after all its other files succeed.
+            for (rel, expected) in self.files.iter().filter(|(p, s)| !s.directory && p.as_path() != Path::new(ARTWORK_FILE))
+                .chain(self.files.iter().filter(|(p, s)| !s.directory && p.as_path() == Path::new(ARTWORK_FILE)))
+            {
+                destination.verify()?;
+                let source = self.dir.path.join(rel);
+                let dest = to.join(rel);
+                let document = rel.as_path() == Path::new(ARTWORK_FILE);
+                let temporary = if document { dest.with_extension(format!("{}.copying", fresh_name())) } else { dest.clone() };
+                if DuplicateStamp::read(&source)? != *expected {
+                    return Err(duplicate_error("duplicate source file changed"));
+                }
+                let mut from = fs::File::open(&source)?;
+                if DuplicateStamp::from(from.metadata()?)? != *expected {
+                    return Err(duplicate_error("duplicate opened a changed file"));
+                }
+                #[cfg(windows)]
+                let opened = same_file::Handle::from_file(from.try_clone()?)?;
+                let mut out = crate::storage::create_new(&temporary)?;
+                let mut left = expected.size;
+                loop {
+                    let n = from.read(&mut buffer)?;
+                    if n == 0 { break; }
+                    left = left.checked_sub(n as u64).ok_or_else(|| duplicate_error("duplicate source grew"))?;
+                    out.write_all(buffer.get(..n).ok_or_else(|| duplicate_error("invalid duplicate read"))?)?;
+                }
+                if left != 0 || DuplicateStamp::from(from.metadata()?)? != *expected
+                    || DuplicateStamp::read(&source)? != *expected {
+                    return Err(duplicate_error("duplicate source changed while reading"));
+                }
+                #[cfg(windows)]
+                if same_file::Handle::from_path(&source)? != opened {
+                    return Err(duplicate_error("duplicate source path changed"));
+                }
+                out.flush()?;
+                out.sync_new(&temporary)?;
+                let owned = out.owned_path(&temporary)?;
+                owned.verify()?;
+                drop(out);
+                if document {
+                    if !duplicate_missing(&dest) { return Err(duplicate_error("duplicate destination already exists")); }
+                    // The original and its duplicate retain the same recency, as before.
+                    fs::File::options().write(true).open(&temporary)?.set_modified(expected.modified)?;
+                    fs::rename(&temporary, &dest)?;
+                }
+            }
+            self.verify()?;
+            destination.verify()?;
+            let copied = duplicate_inventory(to, true, own_mark)?;
+            if copied.len() != self.files.len() || copied.iter().zip(&self.files).any(|((p, a), (q, b))|
+                p != q || a.directory != b.directory || (!a.directory && a.size != b.size))
+                || read_artwork_header(to).is_none() {
+                return Err(duplicate_error("duplicate destination is incomplete"));
+            }
+            crate::project::cut_short::step();
+            Ok(copied)
+        }).ok_or_else(|| duplicate_error("duplicate source is open"))?
+    }
+}
+
+fn regular_duplicate_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn duplicate_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// An exact fresh name is reserved, and a complete owned marker strictly held, before any child
+/// can be written. The outer journal covers the entire duplicate, including individually complete
+/// children. Ordinary refused copies remove only their own verified reservation; interruption
+/// leaves the same journal for the existing startup sweep.
+struct DuplicateStage {
+    dir: DuplicateDir,
+    mark: crate::storage::OwnedPath,
+    held: Option<fs::File>,
+}
+
+impl DuplicateStage {
+    fn reserve(path: &Path) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        fs::create_dir(path)?;
+        let dir = DuplicateDir::capture(path)?;
+        let mark = path.join(MAKING);
+        let mut note = match crate::storage::create_new(&mark) {
+            Ok(note) => note,
+            Err(e) => {
+                if dir.verify().is_ok() { let _ = fs::remove_dir(path); }
+                return Err(e);
+            }
+        };
+        let written = note.write_all(std::process::id().to_string().as_bytes())
+            .and_then(|()| note.flush()).and_then(|()| note.sync_new(&mark));
+        let identity = note.owned_path(&mark);
+        drop(note);
+        let mark = match (written, identity) {
+            (Ok(()), Ok(owned)) => owned,
+            (written, identity) => {
+                if let Ok(owned) = identity && dir.verify().is_ok() {
+                    let _ = owned.remove();
+                    let _ = fs::remove_dir(path);
+                }
+                return Err(written.err().unwrap_or_else(|| duplicate_error("duplicate note identity unavailable")));
+            }
+        };
+        let hold = fs::File::open(path.join(MAKING)).and_then(|f| {
+            f.try_lock_shared().map_err(|e| std::io::Error::other(e.to_string()))?;
+            Ok(f)
+        });
+        match hold {
+            Ok(held) => {
+                let stage = Self { dir, mark, held: Some(held) };
+                stage.verify()?;
+                Ok(stage)
+            }
+            Err(e) => {
+                if dir.verify().is_ok() {
+                    let _ = mark.remove();
+                    let _ = fs::remove_dir(path);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.dir.verify()?;
+        self.mark.verify()?;
+        if self.held.is_none() { return Err(duplicate_error("duplicate journal is not held")); }
+        Ok(())
+    }
+
+    fn discard(mut self) {
+        // No guessed cleanup of a substituted folder/journal.
+        if self.verify().is_ok() {
+            drop(self.held.take());
+            if let Err(e) = fs::remove_dir_all(&self.dir.path) {
+                log::warn!("refused duplicate retained: {e}");
+            }
+        } else {
+            log::warn!("duplicate ownership changed; leaving uncertain contents alone");
+        }
+    }
+
+    fn publish(mut self) -> std::io::Result<()> {
+        self.verify()?;
+        drop(self.held.take());
+        self.mark.remove()?;
+        if being_made(&self.dir.path) { return Err(duplicate_error("duplicate is still hidden")); }
+        Ok(())
+    }
+}
+
+/// Metadata and immediate membership of the selected original stack. Unshown, unmarked
+/// unknown folders stay in the original for explicit Recovery, as before; a readable source
+/// artwork is mandatory once included, not something a failed copy may silently skip.
+#[derive(PartialEq, Eq)]
+struct DuplicateStack {
+    name: Vec<u8>,
+    order: Option<String>,
+    children: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    shown: Vec<PathBuf>,
+}
+
+fn duplicate_stack(path: &Path) -> std::io::Result<DuplicateStack> {
+    if being_made(path) || !regular_duplicate_file(&path.join(STACK_FILE)) || !duplicate_missing(&path.join(ARTWORK_FILE)) {
+        return Err(duplicate_error("duplicate stack is not a published stack"));
+    }
+    let name = fs::read(path.join(STACK_FILE))?;
+    if !serde_json::from_slice::<serde_json::Value>(&name).ok()
+        .is_some_and(|j| j.get("name").and_then(serde_json::Value::as_str).is_some()) {
+        return Err(duplicate_error("duplicate stack name is not readable"));
+    }
+    let order = if duplicate_missing(&path.join(ORDER_FILE)) {
+        None
+    } else if regular_duplicate_file(&path.join(ORDER_FILE)) {
+        Some(fs::read_to_string(path.join(ORDER_FILE))?)
+    } else {
+        return Err(duplicate_error("duplicate stack order is unavailable"));
+    };
+    let mut children = Vec::new();
+    let mut files = Vec::new();
+    let mut present = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let file = entry.path();
+        let stamp = DuplicateStamp::read(&file)?;
+        if stamp.directory {
+            children.push(file.clone());
+            if !is_deleted(&file) && !crate::previous::is_version_folder(&name_of(&file)) {
+                let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                    return Err(duplicate_error("duplicate stack has an ambiguous member"));
+                };
+                if regular_duplicate_file(&file.join(ARTWORK_FILE)) && let Some(artwork) = read_artwork(&file) {
+                    present.push((name.to_owned(), artwork.modified_ms));
+                }
+            }
+        } else {
+            files.push(file);
+        }
+    }
+    children.sort();
+    files.sort();
+    let saved: Vec<String> = order.as_deref().unwrap_or_default().lines()
+        .filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
+    let shown = arrange(&present, &saved).iter().map(|n| path.join(n)).collect();
+    Ok(DuplicateStack { name, order, children, files, shown })
+}
+
+struct DuplicatePlan {
+    root: DuplicateDir,
+    parent: Option<DuplicateDir>,
+    source: DuplicateDir,
+    stack: Option<DuplicateStack>,
+    artworks: Vec<DuplicateArtwork>,
+}
+
+impl DuplicatePlan {
+    fn capture(store: &ArtworkStore, source: &Path) -> std::io::Result<Self> {
+        use std::path::Component::Normal;
+        let relative = source.strip_prefix(&store.root).map_err(std::io::Error::other)?;
+        let mut parts = relative.components();
+        let root = DuplicateDir::capture(&store.root)?;
+        let parent = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Normal(_)), None, None) if source.parent() == Some(store.root.as_path()) => None,
+            (Some(Normal(_)), Some(Normal(_)), None) => {
+                let parent = source.parent().ok_or_else(|| duplicate_error("duplicate source parent unavailable"))?;
+                let pin = DuplicateDir::capture(parent)?;
+                if parent.parent() != Some(store.root.as_path()) || being_made(parent)
+                    || !regular_duplicate_file(&parent.join(STACK_FILE)) || !duplicate_missing(&parent.join(ARTWORK_FILE))
+                    || is_deleted(parent) || crate::previous::is_version_folder(&name_of(parent)) {
+                    return Err(duplicate_error("duplicate source is not in a local published stack"));
+                }
+                Some(pin)
+            }
+            _ => return Err(duplicate_error("duplicate source is not a local Gallery entry")),
+        };
+        if is_deleted(source) || crate::previous::is_version_folder(&name_of(source)) || being_made(source) {
+            return Err(duplicate_error("duplicate source is hidden"));
+        }
+        let source = DuplicateDir::capture(source)?;
+        let stack = if parent.is_none() && regular_duplicate_file(&source.path.join(STACK_FILE)) {
+            Some(duplicate_stack(&source.path)?)
+        } else {
+            None
+        };
+        let artworks = if let Some(stack) = &stack {
+            if stack.shown.is_empty() { return Err(duplicate_error("duplicate stack has no published artwork")); }
+            stack.shown.iter().map(|p| DuplicateArtwork::capture(p)).collect::<std::io::Result<Vec<_>>>()?
+        } else {
+            vec![DuplicateArtwork::capture(&source.path)?]
+        };
+        let result = Self { root, parent, source, stack, artworks };
+        result.verify()?;
+        Ok(result)
+    }
+
+    fn parent(&self) -> &Path {
+        self.parent.as_ref().map_or(self.root.path.as_path(), |p| p.path.as_path())
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        self.root.verify()?;
+        if let Some(parent) = &self.parent {
+            parent.verify()?;
+            if being_made(&parent.path) || !regular_duplicate_file(&parent.path.join(STACK_FILE))
+                || !duplicate_missing(&parent.path.join(ARTWORK_FILE)) {
+                return Err(duplicate_error("duplicate parent stack changed"));
+            }
+        }
+        self.source.verify()?;
+        if let Some(stack) = &self.stack && duplicate_stack(&self.source.path)? != *stack {
+            return Err(duplicate_error("duplicate stack changed"));
+        }
+        for artwork in &self.artworks { artwork.verify()?; }
+        Ok(())
+    }
+
+    /// Copy all admitted children, or refuse the entire new stack. No per-child publish marker:
+    /// the held outer journal protects the whole subtree from list/recovery/sweep.
+    fn build(&self, stage: &DuplicateStage) -> std::io::Result<Vec<(PathBuf, DuplicateInventory)>> {
+        let mut made = Vec::new();
+        for artwork in &self.artworks {
+            stage.verify()?;
+            let at = if self.stack.is_some() {
+                let dir = stage.dir.path.join(fresh_name());
+                fs::create_dir(&dir)?;
+                dir
+            } else {
+                stage.dir.path.clone()
+            };
+            let copied = artwork.copy_to(&at, self.stack.is_none())?;
+            made.push((at.clone(), copied));
+            #[cfg(test)]
+            duplicate_hook::child(&stage.dir.path, &at);
+        }
+        Ok(made)
+    }
+
+    fn verify_copy(&self, stage: &DuplicateStage, made: &[(PathBuf, DuplicateInventory)]) -> std::io::Result<()> {
+        stage.verify()?;
+        if made.len() != self.artworks.len() {
+            return Err(duplicate_error("duplicate lost a child"));
+        }
+        for (at, copied) in made {
+            if duplicate_inventory(at, true, self.stack.is_none())? != *copied || read_artwork_header(at).is_none() {
+                return Err(duplicate_error("duplicate child changed or disappeared"));
+            }
+        }
+        if self.stack.is_some() {
+            let mut expected: Vec<PathBuf> = made.iter().map(|(at, _)| at.clone()).collect();
+            expected.push(stage.dir.path.join(MAKING));
+            expected.sort();
+            let mut actual = fs::read_dir(&stage.dir.path)?.map(|e| e.map(|p| p.path())).collect::<std::io::Result<Vec<_>>>()?;
+            actual.sort();
+            if expected != actual { return Err(duplicate_error("duplicate stack has unexpected or missing content")); }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod duplicate_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+    type Hook = Box<dyn FnMut(&Path, &Path)>;
+    thread_local! { static CHILD: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+    pub(crate) fn with_child<T>(hook: Hook, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<Hook>);
+        impl Drop for Reset {
+            fn drop(&mut self) { CHILD.with(|s| *s.borrow_mut() = self.0.take()); }
+        }
+        let old = CHILD.with(|s| s.replace(Some(hook)));
+        let _reset = Reset(old);
+        run()
+    }
+    pub(super) fn child(stage: &Path, copied: &Path) {
+        CHILD.with(|s| {
+            if let Some(hook) = s.borrow_mut().as_mut() { hook(stage, copied); }
+        });
+    }
+}
+
 
 
  // Gallery listing needs only the two dimensions of a saved document.
@@ -1149,6 +1612,11 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     if being_made(dir) {
         return None;
     }
+    read_artwork_header(dir)
+}
+
+/// Verify the header inside a held duplicate journal, without granting Gallery visibility.
+fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
     let file = dir.join(ARTWORK_FILE);
     #[derive(serde::Deserialize)]
     struct Header {
@@ -1181,10 +1649,49 @@ fn finish_first_save(dir: &Path) -> bool {
     finished
 }
 
+/// Recovery may not enter an import/copy/save subtree, including individually complete children
+/// of a still-journaled stack duplicate. Unknown markers/links are refusal, not proof of absence.
+fn recovery_owned(root: &Path, dir: &Path) -> bool {
+    use std::path::Component::Normal;
+    let Ok(relative) = dir.strip_prefix(root) else { return false };
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir()) { return false; }
+    let mut at = root.to_path_buf();
+    for part in relative.components() {
+        let Normal(name) = part else { return false };
+        at.push(name);
+        let Ok(meta) = fs::symlink_metadata(&at) else { return false };
+        if !meta.file_type().is_dir() || is_deleted(&at) || crate::previous::is_version_folder(&name_of(&at))
+            || being_made(&at) || crate::project::being_saved(&at) || crate::folders::is_open(&at) {
+            return false;
+        }
+        for name in [ARTWORK_FILE, STACK_FILE] {
+            match fs::symlink_metadata(at.join(name)) {
+                Ok(m) if m.file_type().is_file() => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return false,
+            }
+        }
+        match fs::symlink_metadata(at.join("layers")) {
+            Ok(m) if m.file_type().is_dir() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return false,
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if meta.file_attributes() & 0x400 != 0 { return false; }
+        }
+    }
+    at != root
+}
+
 /// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
 /// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
 /// `artwork.json.damaged`. True if it reads now.
 fn mend_artwork(dir: &Path) -> bool {
+    if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir) {
+        return false;
+    }
     if read_artwork(dir).is_some() || (finish_first_save(dir) && read_artwork(dir).is_some()) {
         return true;
     }
@@ -1201,7 +1708,7 @@ fn mend_artwork(dir: &Path) -> bool {
                 .map(|e| e.path())
                 .filter(|p| {
                     let name = name_of(p);
-                    name.starts_with("artwork.") && name.ends_with(".tmp") && p.is_file() && whole(p)
+                    name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
                 })
                 .max_by_key(|p| modified(p))
         })
@@ -1879,57 +2386,73 @@ impl ArtworkStore {
         }
     }
 
-    /// A copy of the artwork in `dir`, under the same name, right after it; a stack's copy holds
-    /// a copy of each of its artworks, in its order. Returns its folder (none there if no copy could
-    /// be made, the storage full: nothing half made is left).
+    /// Duplicate a closed published local artwork, or every readable artwork in the selected
+    /// published stack. A fresh strictly-held journal covers all children; the copy only becomes
+    /// visible after its complete plan, source and destination have been checked.
     pub fn duplicate(&self, dir: String) -> String {
         let dir = PathBuf::from(dir);
-        let at = self.parent_of(&dir);
-        let copy = at.join(fresh_name());
-        if dir.join(STACK_FILE).is_file() {
-            // each artwork in a folder of its own name, so no two in the gallery share one; the
-            // stack's own file last, and noted as being made until then: a copy half made isn't a
-            // stack in the gallery yet (one the app stopped during is taken away by the gallery a day on)
-            let making = Importing::begin(&copy);
-            let inside: Vec<String> = self
-                .order(&dir)
-                .iter()
-                .filter(|name| read_artwork(&dir.join(name)).is_some())
-                .filter_map(|name| {
-                    let fresh = fresh_name();
-                    copy_artwork(&dir.join(name), &copy.join(&fresh)).ok().map(|()| fresh)
-                })
-                .collect();
-            write_order(&copy, &inside);
-            let named = || {
-                let file = fs::read(dir.join(STACK_FILE))
-                    .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e));
-                file.and_then(|bytes| {
-                    crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
-                        crate::storage::write(p, &bytes)
-                            .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
-                    })
-                })
-                .inspect_err(|e| log::warn!("{e}"))
-                .is_ok()
-            };
-            // none of them copied, or its name not kept (the storage full): no copy left
-            if inside.is_empty() || !named() {
-                drop(making);
-                let _ = fs::remove_dir_all(&copy);
+        // Failure still returns a non-created local candidate (the existing API returns String).
+        // No raw caller pathname is used as a destination before local source admission.
+        let mut copy = self.root.join(fresh_name());
+        let prepared = (|| -> std::io::Result<(DuplicatePlan, DuplicateStage)> {
+            let _keeping = keeping();
+            let plan = DuplicatePlan::capture(self, &dir)?;
+            copy = plan.parent().join(fresh_name());
+            let stage = DuplicateStage::reserve(&copy)?;
+            Ok((plan, stage))
+        })();
+        let (plan, stage) = match prepared {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("duplicate not admitted: {e}");
+                if !duplicate_missing(&copy) {
+                    // A failed reservation may collide or retain an uncertain journal. Never
+                    // return that existing path as a new successful-looking destination.
+                    return String::new();
+                }
                 return copy.to_string_lossy().into_owned();
             }
-            crate::project::cut_short::step();
-            making.done();
-        } else if copy_artwork(&dir, &copy).is_err() {
+        };
+        let built = plan.build(&stage);
+        // Long streaming copy above is outside the Gallery order lock; Recovery can run meanwhile
+        // but must not enter the marked subtree. Publication and placement are short and serialized.
+        let _keeping = keeping();
+        let publishable = built.and_then(|made| {
+            plan.verify()?;
+            plan.verify_copy(&stage, &made)?;
+            if let Some(stack) = &plan.stack {
+                let names: Vec<String> = made.iter().map(|(p, _)| name_of(p)).collect();
+                let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+                crate::project::write_atomically(&copy.join(ORDER_FILE), |p| {
+                    crate::storage::write(p, &text)
+                        .map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
+                }).map_err(|e| std::io::Error::other(e.to_string()))?;
+                // The stack's name is the LAST file: startup sweep may keep a marked stack
+                // with a name file only after all admitted child bytes and their order are present.
+                crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
+                    crate::storage::write(p, &stack.name)
+                        .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
+                }).map_err(|e| std::io::Error::other(e.to_string()))?;
+                crate::project::cut_short::step();
+            }
+            Ok(())
+        });
+        if let Err(e) = publishable {
+            log::warn!("duplicate refused: {e}");
+            stage.discard();
+            if !duplicate_missing(&copy) { return String::new(); }
             return copy.to_string_lossy().into_owned();
         }
-        // right after the original, in the order as it is now (not as it was before the copy, which
-        // a long copy would write over what was kept meanwhile)
-        let _keeping = keeping();
-        let order: Vec<String> = self.order(&at).into_iter().filter(|n| *n != name_of(&copy)).collect();
+        if let Err(e) = stage.publish() {
+            // A whole but still journaled copy remains hidden for the existing startup sweep;
+            // do not normalize placement/pretend success or delete uncertain contents.
+            log::warn!("duplicate could not be published: {e}");
+            return String::new();
+        }
+        let at = plan.parent();
+        let order: Vec<String> = self.order(at).into_iter().filter(|n| *n != name_of(&copy)).collect();
         let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
-        write_order(&at, &moved(&order, &name_of(&copy), place as i64));
+        write_order(at, &moved(&order, &name_of(&copy), place as i64));
         copy.to_string_lossy().into_owned()
     }
 
@@ -2062,7 +2585,10 @@ impl ArtworkStore {
         let mut look = vec![(self.root.clone(), 0)];
         while let Some((at, depth)) = look.pop() {
             // (an artwork's kept version is no artwork of its own: see `previous.rs`)
-            for dir in folders(&at).into_iter().filter(|d| !crate::previous::is_version_folder(&name_of(d))) {
+            for dir in folders(&at) {
+                // A complete child under an active/incomplete parent is NOT lost. Recheck the
+                // whole ancestry before mending, descending, and again before any move.
+                if !recovery_owned(&self.root, &dir) { continue; }
                 if !shown.contains(&dir) && mend_artwork(&dir) {
                     lost.push(dir);
                 } else if depth < 2 {
@@ -2075,11 +2601,18 @@ impl ArtworkStore {
         }
         let stack = self.root.join(fresh_name());
         // named first: moved into a folder without its name file, they would be lost again
-        if fs::create_dir_all(&stack).is_err() || !write_stack_name(&stack, RECOVERED) {
-            let _ = fs::remove_dir_all(&stack);
+        if fs::create_dir(&stack).is_err() {
+            return 0; // never erase or use a preexisting candidate
+        }
+        if !write_stack_name(&stack, RECOVERED) {
+            let _ = fs::remove_dir(&stack);
             return 0;
         }
-        let moved = lost.iter().filter(|a| fs::rename(a, stack.join(name_of(a))).is_ok()).count();
+        let moved = lost.iter().filter(|a| {
+            let destination = stack.join(name_of(a));
+            recovery_owned(&self.root, a) && read_artwork(a).is_some() && duplicate_missing(&destination)
+                && fs::rename(a, destination).is_ok()
+        }).count();
         // first in the gallery
         let order: Vec<String> = std::iter::once(name_of(&stack)).chain(self.order(&self.root)).collect();
         write_order(&self.root, &order);
@@ -2137,10 +2670,12 @@ impl ArtworkStore {
         top.sort();
         let mut found = Vec::new();
         for dir in top {
+            if !recovery_owned(&self.root, &dir) { continue; }
             if unreadable_artwork(&dir) {
                 found.push(dir);
             } else if read_artwork(&dir).is_none() {
-                let mut inside: Vec<PathBuf> = folders(&dir).into_iter().filter(|d| unreadable_artwork(d)).collect();
+                let mut inside: Vec<PathBuf> = folders(&dir).into_iter().filter(|d|
+                    recovery_owned(&self.root, d) && unreadable_artwork(d)).collect();
                 inside.sort();
                 found.extend(inside);
             }
