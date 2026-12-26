@@ -407,8 +407,9 @@ impl Colours {
                     }
                     let ink = argb(PANEL_TITLE);
                     let name_at = pos2(card.left() + if n == default { 35.0 } else { 12.0 }, tick.y);
-                    text(ui.painter(), name_at, Align2::LEFT_CENTER, &p.name, 15.0, Weight::SemiBold, ink);
                     let more = Rect::from_center_size(pos2(card.right() - 24.0, tick.y), vec2(40.0, 40.0));
+                    let painter=ui.painter_at(card);
+                    self.palette_name_field(ui, &painter, n as u32, p, name_at, more, 15.0, ink);
                     look.icon(ui, &icons::MORE, more.center(), 20.0, ink);
                     if ui.interact(more, ui.scope_id().with(("floating palette more", n)), Sense::click()).clicked() {
                         menu = Some((n as u32, more));

@@ -627,7 +627,7 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
         itemsIndexed(vm.palettes) { i, p ->
             val held = remember { HeldSwatch() }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FloatingGroup)) {
-                PaletteHeader(p.name, i == vm.defaultPalette, floating = true, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) }
+                PaletteHeader(p.name, i == vm.defaultPalette, floating = true, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) { renaming = i } }
                 if (vm.paletteCards) {
                     // as measured: the tiles' block with its top corners rounded
                     PaletteTiles(vm, c, i, p, across = 2, modifier = Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)))
@@ -1559,7 +1559,7 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
     ) {
         itemsIndexed(vm.palettes) { i, p ->
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Pc.SetCell)) {
-                PaletteHeader(p.name, i == vm.defaultPalette, floating = false, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) }
+                PaletteHeader(p.name, i == vm.defaultPalette, floating = false, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) { renaming = i } }
                 if (cards) PaletteTiles(vm, c, i, p) else SwatchGrid(vm, c, i, p, Modifier, droppable = false)
             }
         }
@@ -1567,11 +1567,11 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
 }
 
 /**
- * The ... button of a palette card and its menu: Set as active (unless it is), Duplicate, Share;
+ * The ... button of a palette card and its menu: Set as active (unless it is), Rename, Duplicate, Share;
  * Delete.
  */
 @Composable
-private fun PaletteMenu(vm: CanvasViewModel, i: Int) {
+private fun PaletteMenu(vm: CanvasViewModel, i: Int, onRename: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -1585,6 +1585,10 @@ private fun PaletteMenu(vm: CanvasViewModel, i: Int) {
                     open = false
                     vm.chooseDefaultPalette(i)
                 }
+            }
+            MenuItem(PcIcons.MenuRename, tr("Rename")) {
+                open = false
+                onRename()
             }
             MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                 open = false

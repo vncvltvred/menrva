@@ -543,12 +543,13 @@ private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, 
     )
 }
 
-/** The "…" menu: Set as active (unless it is), Duplicate, Share | Delete, which asks first. */
+/** The "…" menu: Set as active (unless it is), Rename, Duplicate, Share | Delete, which asks first. */
 private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, active: Boolean): List<List<MenuItem>> {
     val store = vm.palettes
     val was = store.palettes.getOrNull(i)
     val first = buildList {
         if (!active) add(MenuItem(tr("Set as active"), PcIcons.MenuCheckCircle) { store.onPalette(i, was) { store.makeActive(it) } })
+        add(MenuItem(tr("Rename"), PcIcons.MenuRename) { store.onPalette(i, was) { store.renaming = it } })
         add(MenuItem(tr("Duplicate"), PcIcons.MenuDuplicate) { store.onPalette(i, was) { store.duplicate(it) } })
         add(MenuItem(tr("Share"), PcIcons.MenuShare) { store.onPalette(i, was) { store.share(context, it) } })
     }

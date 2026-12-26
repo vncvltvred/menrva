@@ -28,8 +28,7 @@ import org.robolectric.annotation.Config
 /**
  * GitHub #610 (a tablet, the colour panel floating, Compact and Cards): a palette couldn't be renamed, from its "..."
  * nor by holding it. Docked, a tap on its name renamed it in place; floating, the name was only words. Now both
- * headers are one ([PaletteHeader]): a tap on the name types it over, kept at the keyboard's return. No menu row and
- * no hold renames it (the menu stays Set as active, Duplicate, Share and Delete).
+ * headers are one ([PaletteHeader]): a tap on the name types it over, kept at the keyboard's return. The explicit Rename row is an additional discoverable route to the same editor.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -86,6 +85,10 @@ class PaletteRenameTest {
         assertEquals(1, Regex("""PaletteHeader\(p\.name, i == vm\.defaultPalette, floating = false,""").findAll(panel).count())
         assertTrue(panel.contains("""listOf(tr("Compact"), tr("Cards"))"""))
         assertTrue(panel.contains("val label = tr(key)"))
+        assertEquals(2, Regex("""PaletteMenu\(vm, i\) \{ renaming = i \}""").findAll(panel).count())
+        val menu = panel.substringAfter("private fun PaletteMenu(").substringBefore("\n}\n")
+        assertTrue(menu.contains("""MenuItem(PcIcons.MenuRename, tr("Rename"))"""))
+        assertTrue(menu.contains("onRename()"))
         assertFalse("no Cards left untranslated", panel.contains(""""Compact"), "Cards")"""))
     }
 }

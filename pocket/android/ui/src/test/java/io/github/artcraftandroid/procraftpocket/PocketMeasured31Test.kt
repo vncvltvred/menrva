@@ -114,8 +114,10 @@ class PocketMeasured31Test {
         // full: the grabber 42 down under a 47-pt safe area
         assertEquals(42f, sheetTop(Detent.Full, 844.dp, 47.dp).value, 0.01f)
         val palettes = File("$dir/PocketPalettes.kt").readText()
-        // no Rename in the "…" menu; the name typed afresh over a dim placeholder, capitals for a sentence
-        assertFalse(palettes.substringAfter("private fun paletteMenu(").substringBefore("\n}\n").contains("Rename"))
+        // The visible Rename row opens the same full-height name editor after resolving the actual palette.
+        val menu = palettes.substringAfter("private fun paletteMenu(").substringBefore("\n}\n")
+        assertTrue(menu.contains("""MenuItem(tr("Rename"), PcIcons.MenuRename)"""))
+        assertTrue(menu.contains("store.onPalette(i, was) { store.renaming = it }"))
         assertTrue(palettes.contains("KeyboardCapitalization.Sentences"))
         assertEquals(argb(0xFF353536), PaletteDark.Placeholder.toArgb())
     }

@@ -1745,7 +1745,7 @@ private struct ColorMenus: View {
         .menuTransition(.bottom)
     }
 
-    /// A palette's "..." menu: Set as active (unless it is), Duplicate, Share; Delete. Its right edge
+    /// A palette's "..." menu: Set as active (unless it is), Rename, Duplicate, Share; Delete. Its right edge
     /// 5 left of the button, its top 25 below the button's.
     private func paletteMenu(_ i: Int) -> some View {
         GlassMenu(overPanel: true) {
@@ -1754,6 +1754,10 @@ private struct ColorMenus: View {
                     close()
                     model.chooseDefaultPalette(i)
                 }
+            }
+            MenuRow(icon: PcIcons.menuRename, label: tr("Rename")) {
+                close()
+                ui.renaming = i
             }
             MenuRow(icon: PcIcons.menuDuplicate, label: tr("Duplicate")) {
                 close()
@@ -2625,11 +2629,22 @@ private struct FloatingPalettes: View {
                         .background(Circle().fill(Pc.accent))
                         .padding(.leading, 8.5)
                 }
-                Text(verbatim: palette.name)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Pc.panelTitle)
-                    .lineLimit(1)
-                    .padding(.leading, isDefault ? 6 : 12)
+                Group {
+                    if ui.renaming == i {
+                        InlineName(name: palette.name, color: Pc.panelTitle, fontSize: 15) {
+                            model.renamePalette(i, $0)
+                            ui.renaming = nil
+                        }
+                    } else {
+                        Text(verbatim: palette.name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Pc.panelTitle)
+                            .lineLimit(1)
+                            .contentShape(Rectangle())
+                            .onTapGesture { ui.renaming = i }
+                    }
+                }
+                .padding(.leading, isDefault ? 6 : 12)
                 Spacer(minLength: 0)
                 PcIconView(PcIcons.more, size: 20, color: Pc.panelTitle)
                     .frame(width: 30, height: 44)

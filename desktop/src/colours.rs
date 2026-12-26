@@ -1906,7 +1906,7 @@ pub(crate) fn hex_pad(ctx: &egui::Context, look: &mut Look, typed: &mut Option<S
 impl Colours {
     /// The hex keypad or discrete atlas receives keys, not canvas shortcuts.
     pub fn takes_keys(&self) -> bool {
-        self.palette_note.is_some()
+        self.palette_note.is_some() || self.renaming_palette.is_some()
             || self.mode == Mode::Munsell || self.mode == Mode::Harmony && self.pickers.reference_lab.open
             || self.mode == Mode::Value && self.hex.is_some()
     }
@@ -2012,36 +2012,7 @@ impl Colours {
         }
         let name_left = card.left() + if default { 11.5 + 20.0 + 4.0 } else { 12.0 };
         let more = Rect::from_min_size(pos2(card.right() - 8.5 - 30.0, card.top()), vec2(30.0, 44.0));
-        if let Some((_, typed, focused)) = self.renaming_palette.as_mut().filter(|(r, _, _)| *r == i) {
-            let field = Rect::from_min_max(pos2(name_left, mid - 10.0), pos2(more.left() - 4.0, mid + 10.0));
-            let mut output = egui::TextEdit::singleline(typed)
-                .font(Weight::Regular.font(14.0))
-                .text_color(ink)
-                .frame(egui::Frame::NONE)
-                .margin(vec2(0.0, 0.0))
-                .desired_width(field.width())
-                .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
-            if !*focused {
-                output.response.request_focus();
-                let all = egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(typed.chars().count()),
-                );
-                output.state.cursor.set_char_range(Some(all));
-                output.state.store(ui.ctx(), output.response.id);
-                *focused = true;
-            } else if output.response.lost_focus() {
-                let name = typed.clone();
-                self.renaming_palette = None;
-                self.palettes.rename(i, name);
-            }
-        } else {
-            let shown = text(&painter, pos2(name_left, mid), Align2::LEFT_CENTER, &p.name, 14.0, Weight::SemiBold, ink);
-            // a tap on the name renames it in place
-            if ui.interact(shown, ui.scope_id().with(("palette name", i)), Sense::click()).clicked() {
-                self.renaming_palette = Some((i, p.name.clone(), false));
-            }
-        }
+        self.palette_name_field(ui, &painter, i, p, pos2(name_left, mid), more, 14.0, ink);
         look.icon(ui, &icons::MORE, more.center(), 20.0, ink);
         if ui.interact(more, ui.scope_id().with(("palette more", i)), Sense::click()).clicked() {
             self.palette_menu_for = Some((i, more));
@@ -2145,7 +2116,48 @@ impl Colours {
         }
     }
 
-    /// A palette's menu, left of its button: Set as active (unless it is), Duplicate, Share;
+    fn begin_palette_rename(&mut self, i: u32) {
+        if let Some(p) = self.palettes.list().get(i as usize) {
+            self.renaming_palette = Some((i, p.name.clone(), false));
+        }
+    }
+
+    /// Shared actual inline name field for both docked and floating cards.
+    fn palette_name_field(&mut self, ui: &mut Ui, painter: &egui::Painter, i: u32,
+        p: &procraft_core::PaletteInfo, at: Pos2, more: Rect, size: f32, ink: Color32) {
+        if let Some((_, typed, focused)) = self.renaming_palette.as_mut().filter(|(r, _, _)| *r == i) {
+            let field = Rect::from_min_max(pos2(at.x, at.y - 10.0), pos2(more.left() - 4.0, at.y + 10.0));
+            let mut output = egui::TextEdit::singleline(typed)
+                .font(Weight::Regular.font(size))
+                .text_color(ink)
+                .frame(egui::Frame::NONE)
+                .margin(vec2(0.0, 0.0))
+                .desired_width(field.width())
+                .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
+            if !*focused {
+                output.response.request_focus();
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(typed.chars().count()),
+                );
+                output.state.cursor.set_char_range(Some(all));
+                output.state.store(ui.ctx(), output.response.id);
+                *focused = true;
+            } else if output.response.lost_focus() {
+                let name = typed.clone();
+                self.renaming_palette = None;
+                self.palettes.rename(i, name);
+            }
+        } else {
+            let shown = text(painter, at, Align2::LEFT_CENTER, &p.name, size, Weight::SemiBold, ink);
+            // a tap on the name renames it in place
+            if ui.interact(shown, ui.scope_id().with(("palette name", i)), Sense::click()).clicked() {
+                self.begin_palette_rename(i);
+            }
+        }
+    }
+
+    /// A palette's menu, left of its button: Set as active (unless it is), Rename, Duplicate, Share;
     /// Delete (unless it is the only one).
     fn palette_menu(&mut self, ctx: &egui::Context, look: &mut Look, backdrops: &mut Vec<f32>) {
         if self.palette_note.is_some() {
@@ -2162,6 +2174,7 @@ impl Colours {
                 ink,
             ));
         }
+        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink));
         entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
         entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Palette notes"), ink));
         entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
@@ -2191,6 +2204,7 @@ impl Colours {
         self.palette_menu.close();
         match *label {
             "Set as active" => self.palettes.choose_default(i),
+            "Rename" => { self.begin_palette_rename(i); ctx.request_repaint(); }
             "Duplicate" => self.palettes.duplicate(i),
             "Palette notes" => {
                 self.begin_palette_note(i);
@@ -2696,6 +2710,40 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_palette_rename_menu_opens_shared_editor_and_preserves_swatches() {
+        use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+        let file=std::env::temp_dir().join(format!("palette-rename-menu-{}-{}.json",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let palettes=Palettes::open(file.to_string_lossy().into_owned());
+        let mut c=Colours{palettes,..Colours::default()};
+        c.palettes.choose_default(1);c.palettes.set_swatch(1,29,Some(0x3267AB));
+        let before=c.palettes.list();let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
+        let mut look=Look::default();let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
+        let button=Rect::from_min_size(pos2(600.,100.),vec2(30.,44.));
+        c.palette_menu_for=Some((1,button));c.palette_menu.open_whole();
+        // Since index 1 is active, Rename is the first actual menu row.
+        let row=pos2(button.left()-5.-crate::menu::LIBRARY_WIDTH/2.,button.top()+25.+7.+crate::menu::ITEM_HEIGHT/2.);
+        let press=|pressed|Event::PointerButton{pos:row,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        for (frame,events) in [vec![],vec![Event::PointerMoved(row)],vec![press(true)],vec![press(false)]].into_iter().enumerate(){
+            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(frame as f64/60.),events,..Default::default()},|ui|{
+                c.palette_menu(ui.ctx(),&mut look,&mut Vec::new());
+            });output.textures_delta.clear();
+        }
+        assert_eq!(c.renaming_palette.as_ref().map(|(i,n,_)|(*i,n.as_str())),Some((1,before[1].name.as_str())));
+        assert!(c.takes_keys());assert_eq!(c.palettes.list(),before,"menu does not rename until edit");
+        let name_at=pos2(100.,150.);let more=Rect::from_min_size(pos2(500.,130.),vec2(30.,44.));
+        let enter=Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        for (frame,events) in [vec![],vec![],vec![Event::Text("Skin tones".into())],vec![enter],vec![]].into_iter().enumerate(){
+            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(1.+frame as f64/60.),events,..Default::default()},|ui|{
+                let painter=ui.painter().clone();c.palette_name_field(ui,&painter,1,&before[1],name_at,more,15.,Color32::WHITE);
+            });output.textures_delta.clear();
+        }
+        let after=c.palettes.list();assert_eq!(after[1].name,"Skin tones");assert_eq!(after[1].colors,before[1].colors);
+        assert_eq!(after[0],before[0]);assert_eq!(c.palettes.default_palette(),1);assert!(c.renaming_palette.is_none());
+        assert_eq!(Palettes::open(file.to_string_lossy().into_owned()).list(),after);let _=std::fs::remove_file(&file);
+    }
 
     #[test]
     fn desktop_perceptual_image_png_and_native_palette_note_modal_owner() {
