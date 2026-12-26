@@ -280,6 +280,138 @@ mod tests {
         (longest, at, after)
     }
 
+    /// Exact owner/readback regression for the same desktop spacing method used by the Studio.
+    /// Real native headless canvas, actual shipped dual brush, normal and deferred desk edits.
+    /// This is deliberately not a frame-time assertion: the existing strict latency gates remain.
+    #[test]
+    fn desktop_spacing_readback_preserves_the_real_studio_owner() {
+        let Some(s) = crate::tests::session(64, 64) else { return };
+        use procraft_engine::brush::Brush;
+        const SIZE_KEYS: [&str; 3] = ["max_size", "min_size", "most_size"];
+        const ALL_KEYS: [&str; 5] = ["max_size", "min_size", "most_size", "spacing", "spacing_version"];
+        let values = |brush: &Brush| ALL_KEYS.map(|key| brush.setting(key).to_bits());
+        let sizes = |brush: &Brush| SIZE_KEYS.map(|key| brush.setting(key).to_bits());
+        // Independent oracle: the preexisting two engine writes, then the same three reads.
+        let write_spacing = |brush: &mut Brush, value: f32| {
+            brush.set_setting("spacing", value);
+            brush.set_setting("spacing_version", 1.0);
+            sizes(brush)
+        };
+        let part = |second| s.shared.lock().studio_part(second).unwrap();
+        let assert_part = |second, expected: &Brush| {
+            assert_eq!(values(&part(second)), values(expected));
+        };
+        let read = || s.studio_settings(ALL_KEYS.map(str::to_owned).to_vec())
+            .into_iter().map(f32::to_bits).collect::<Vec<_>>();
+
+        // No open Studio: exactly the old missing-settings fallback.
+        assert_eq!(s.set_studio_spacing(0.3).map(f32::to_bits), [0; 3]);
+        // Plain brush also retains its single active part and the ordinary Cancel behavior.
+        s.studio_begin();
+        assert!(!s.studio_is_dual());
+        s.studio_show_second(true);
+        assert!(!s.studio_shows_second());
+        let mut plain = part(false);
+        assert_eq!(s.set_studio_spacing(0.17).map(f32::to_bits), write_spacing(&mut plain, 0.17));
+        assert_part(false, &plain);
+        s.studio_end(false);
+
+        // Establish actual artwork undo/redo state, unrelated to brush-library edits.
+        s.add_layer();
+        s.add_layer();
+        s.undo();
+        let history = s.steps_ahead();
+        assert!(history.0 > 0 && history.1 > 0, "fixture needs both undo and redo: {history:?}");
+
+        let id = {
+            let st = s.shared.lock();
+            let at = st.library.iter().enumerate().find_map(|(set, entry)| {
+                entry.brushes.iter().position(|brush| brush.name == "Shorewalker")
+                    .map(|index| (set, index))
+            }).expect("shipped Shorewalker");
+            st.brush_id(at)
+        };
+        assert!(s.select_brush_by_id(id));
+        s.studio_begin();
+        assert!(s.studio_is_dual());
+        // Distinct persisted control positions, with a legacy spacing version in both parts.
+        for (second, max, min) in [(false, 0.74, 0.21), (true, 0.42, 0.11)] {
+            s.studio_show_second(second);
+            s.set_studio_setting("spacing".into(), 0.3);
+            s.set_studio_setting("spacing_version".into(), 0.0);
+            s.set_studio_setting("max_size".into(), max);
+            s.set_studio_setting("min_size".into(), min);
+        }
+        s.studio_end(true);
+        s.studio_begin();
+        let (first_before, second_before) = (part(false), part(true));
+        let (mut first, mut second) = (first_before.clone(), second_before.clone());
+        assert_ne!(sizes(&first), sizes(&second));
+        assert_eq!(first.setting("spacing_version"), 0.0);
+        assert_eq!(second.setting("spacing_version"), 0.0);
+
+        // Ordinary free-canvas edit, compared as raw f32 bits.
+        assert!(!s.studio_shows_second());
+        assert_eq!(s.set_studio_spacing(0.09).map(f32::to_bits), write_spacing(&mut first, 0.09));
+        assert!(s.shared.desk.lock().later.is_empty(), "free-canvas path");
+        assert_part(false, &first);
+        assert_part(true, &second);
+        assert_eq!(read(), values(&first));
+
+        // Keep the actual canvas locked until all queued operations have been inspected.
+        // No sleep/timing oracle: the lock cannot be admitted, so the real desk path must run.
+        let mut held = s.shared.lock();
+        assert!(s.shared.desk.lock().later.is_empty());
+        let held_first = held.studio_part(false).unwrap();
+        let held_second = held.studio_part(true).unwrap();
+        s.studio_show_second(true);
+        assert_eq!(s.set_studio_spacing(f32::NAN).map(f32::to_bits), write_spacing(&mut second, f32::NAN));
+        assert_eq!(s.set_studio_spacing(0.0).map(f32::to_bits), write_spacing(&mut second, 0.0));
+        s.set_studio_setting("max_size".into(), 0.5);
+        second.set_setting("max_size", 0.5);
+        assert_eq!(s.set_studio_spacing(0.77).map(f32::to_bits), write_spacing(&mut second, 0.77));
+        assert_eq!(read(), values(&second));
+        s.studio_show_second(false);
+        assert_eq!(s.set_studio_spacing(1.5).map(f32::to_bits), write_spacing(&mut first, 1.5));
+        assert_eq!(read(), values(&first));
+        {
+            let desk = s.shared.desk.lock();
+            assert_eq!(desk.later.len(), 7, "one queued owner mutation for each of seven writes");
+            assert!(!desk.open.as_ref().unwrap().second);
+        }
+        assert_eq!(values(&held.studio_part(false).unwrap()), values(&held_first));
+        assert_eq!(values(&held.studio_part(true).unwrap()), values(&held_second));
+        drop(held);
+        s.await_canvas();
+        assert!(s.shared.desk.lock().later.is_empty());
+        assert_part(false, &first);
+        assert_part(true, &second);
+        assert_eq!(read(), values(&first));
+
+        // Cancel restores the original owner, both parts and spacing versions, and not the
+        // artwork's undo/redo stacks. Reopen and Done retain both owners' changes instead.
+        s.studio_end(false);
+        s.studio_begin();
+        assert!(!s.studio_shows_second());
+        assert_part(false, &first_before);
+        assert_part(true, &second_before);
+        assert_eq!(s.steps_ahead(), history);
+        let (mut first, mut second) = (first_before, second_before);
+        assert_eq!(s.set_studio_spacing(0.18).map(f32::to_bits), write_spacing(&mut first, 0.18));
+        s.studio_show_second(true);
+        assert_eq!(s.set_studio_spacing(-0.2).map(f32::to_bits), write_spacing(&mut second, -0.2));
+        s.studio_end(true);
+        s.studio_begin();
+        assert!(!s.studio_shows_second());
+        assert_part(false, &first);
+        assert_part(true, &second);
+        s.studio_end(false);
+        assert_eq!(s.steps_ahead(), history);
+        assert_eq!(s.current_brush().id, id);
+        assert_eq!(s.set_studio_spacing(0.3).map(f32::to_bits), [0; 3]);
+        println!("native desktop spacing: exact owner, desk replay, Cancel, Done, and artwork history");
+    }
+
     /// The studio's controls never wait for the canvas: with another thread holding it for two
     /// seconds (a tablet's autosave held it more than ten, and the app was ended as not responding),
     /// every call returns within [`CALL_MOST`] and reads what was last set, and the brush has every

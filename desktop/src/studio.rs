@@ -1161,13 +1161,15 @@ impl Studio {
 
     fn set(&mut self, session: &Arc<CanvasSession>, key: &str, value: f32) {
         self.values.insert(key.to_owned(), value);
-        session.set_studio_setting(key.to_owned(), value);
-        // the spacing sets how big the brush may be, so where the size controls sit
+        // the spacing sets how big the brush may be, so where the size controls sit.
+        // Read those values at the edit, without asking for the canvas a second time.
         if key == "spacing" {
-            let keys = ["max_size", "min_size", "most_size"].map(str::to_owned).to_vec();
-            for (k, v) in keys.clone().into_iter().zip(session.studio_settings(keys)) {
-                self.values.insert(k, v);
+            let sizes = session.set_studio_spacing(value);
+            for (k, v) in ["max_size", "min_size", "most_size"].into_iter().zip(sizes) {
+                self.values.insert(k.to_owned(), v);
             }
+        } else {
+            session.set_studio_setting(key.to_owned(), value);
         }
         self.mark_previews(Instant::now() + PREVIEW_DELAY);
         self.sync_pad(session);

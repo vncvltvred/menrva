@@ -351,7 +351,28 @@ pub struct NativeTipOwner {
     before: Brush,
 }
 
+/// Preserve the legacy control write, including manual spacing's current format, for both
+/// the platform setter and the desktop's combined spacing edit/readback.
+fn move_studio_control(brush: &mut Brush, key: &str, value: f32) {
+    brush.set_setting(key, value);
+    // spacing set by hand is spaced the current way, as a new brush is
+    if key == "spacing" {
+        brush.set_setting("spacing_version", 1.0);
+    }
+}
+
 impl CanvasSession {
+    /// Moves Spacing and returns the three dependent size controls (max, min, most) from
+    /// that same active brush part. A queued edit still runs on the actual canvas brush
+    /// in order. Desktop only: the existing exported setters and getters are unchanged.
+    pub fn set_studio_spacing(&self, value: f32) -> [f32; 3] {
+        self.shared.studio_edit(move |b| {
+            let Some(brush) = b.change() else { return [0.0; 3] };
+            move_studio_control(brush, "spacing", value);
+            ["max_size", "min_size", "most_size"].map(|key| brush.setting(key))
+        }).unwrap_or([0.0; 3])
+    }
+
     pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {
         let st = self.shared.lock();
         let at = st.studio_at()?;
@@ -499,11 +520,7 @@ impl CanvasSession {
     pub fn set_studio_setting(&self, key: String, value: f32) {
         self.shared.studio_edit(move |b| {
             if let Some(brush) = b.change() {
-                brush.set_setting(&key, value);
-                // spacing set by hand is spaced the current way, as a new brush is
-                if key == "spacing" {
-                    brush.set_setting("spacing_version", 1.0);
-                }
+                move_studio_control(brush, &key, value);
             }
         });
     }
