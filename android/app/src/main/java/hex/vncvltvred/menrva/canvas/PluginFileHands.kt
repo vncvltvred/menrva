@@ -1,9 +1,16 @@
 package hex.vncvltvred.menrva.canvas
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import hex.vncvltvred.menrva.AppLog
 import hex.vncvltvred.menrva.core.PickedFile
 import hex.vncvltvred.menrva.core.Plugins
@@ -21,7 +28,7 @@ class PluginFileHands(private val app: Context, private val plugins: Plugins) {
     fun answer(ask: PluginFileAsk, uris: List<Uri>) {
         when (ask) {
             is PluginFileAsk.Save -> {
-                val saved = uris.firstOrNull()?.let { save(File(ask.path), it) } == true
+                val saved = uris.firstOrNull()?.let { save(ask.plugin, File(ask.path), it) } == true
                 runCatching { plugins.fileSaved(ask.plugin, ask.request, saved) }.onFailure { AppLog.e(TAG, "telling a plugin its file was saved", it) }
             }
             is PluginFileAsk.Pick -> {
@@ -63,12 +70,127 @@ class PluginFileHands(private val app: Context, private val plugins: Plugins) {
         app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     }.getOrNull()
 
-    private fun save(from: File, to: Uri): Boolean = runCatching {
-        app.contentResolver.openOutputStream(to, "wt")?.use { out -> from.inputStream().use { it.copyTo(out) } } != null
-    }.onFailure { AppLog.e(TAG, "saving a plugin's file", it) }.getOrDefault(false)
+    /** Save only to a freshly created, identifiable document. There is no safe generic
+     * transactional overwrite of an arbitrary provider URI; never use "w", "wt" or "rwt". */
+    private fun save(plugin: String, from: File, to: Uri): Boolean = runCatching {
+        val root = File(app.filesDir, "plugins").canonicalFile
+        val owner = File(root, plugin).canonicalFile
+        val data = File(owner, "data").canonicalFile
+        val source = from.canonicalFile
+        require(owner.parentFile == root && data.parentFile == owner &&
+            source != data && source.toPath().startsWith(data.toPath())) { "source is not the plugin's own file" }
+
+        val cache = File(app.cacheDir, "plugin-saves")
+        require(cache.isDirectory || cache.mkdirs()) { "private staging folder is unavailable" }
+        val staged = File.createTempFile("save-", ".tmp", cache)
+        try {
+            PluginFileSave.transfer(
+                stage = staged,
+                openSource = { localRead(source) },
+                sourceNow = { fileStamp(Os.stat(source.path)) },
+                stageNow = { fileStamp(Os.stat(staged.path)) },
+                openStage = { localRead(staged) },
+                describe = { describeSave(to) },
+                openRead = {
+                    saveProvider(to)?.let { p ->
+                        app.contentResolver.openFileDescriptor(to, "r")?.let { DocumentRead(it, !p.system) }
+                    }
+                },
+                openWrite = {
+                    saveProvider(to)?.let { p ->
+                        app.contentResolver.openFileDescriptor(to, "rw")?.let { DocumentWrite(it, !p.system) }
+                    }
+                },
+            )
+            true
+        } finally {
+            if (!staged.delete()) AppLog.w(TAG, "a private plugin save stage could not be cleared")
+        }
+    }.onFailure { AppLog.e(TAG, "saving a plugin's file (verification failed; a new destination may be incomplete)", it) }.getOrDefault(false)
+
+    private data class SaveProvider(val identity: String, val system: Boolean)
+
+    private fun saveProvider(uri: Uri): SaveProvider? {
+        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT || !DocumentsContract.isDocumentUri(app, uri)) return null
+        val authority = uri.authority?.takeIf { it.isNotBlank() } ?: return null
+        val provider = app.packageManager.resolveContentProvider(authority, 0) ?: return null
+        val application = provider.applicationInfo ?: return null
+        if (application.uid == app.applicationInfo.uid) return null
+        val system = application.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        return SaveProvider("${provider.packageName}/${application.uid}/$system", system)
+    }
+
+    /** Compare the provider's exact opaque document ID, not a display name or URI spelling. A
+     * nullable size, non-document URI, ambiguous response or own-UID source is not admissible. */
+    private fun describeSave(uri: Uri): PluginFileSave.Document? {
+        val provider = saveProvider(uri) ?: return null
+        val authority = uri.authority ?: return null
+        val id = DocumentsContract.getDocumentId(uri).takeIf { it.isNotBlank() } ?: return null
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_SIZE, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS)
+        return app.contentResolver.query(uri, columns, null, null, null)?.use { c ->
+            if (c.extras.getBoolean(DocumentsContract.EXTRA_LOADING, false) || !c.moveToFirst() || c.count != 1) return@use null
+            val idColumn = c.getColumnIndex(Document.COLUMN_DOCUMENT_ID)
+            val sizeColumn = c.getColumnIndex(Document.COLUMN_SIZE)
+            val mimeColumn = c.getColumnIndex(Document.COLUMN_MIME_TYPE)
+            val flagsColumn = c.getColumnIndex(Document.COLUMN_FLAGS)
+            if (listOf(idColumn, sizeColumn, mimeColumn, flagsColumn).any { it < 0 || c.isNull(it) } ||
+                c.getString(idColumn) != id || c.getString(mimeColumn).isNullOrBlank() ||
+                c.getString(mimeColumn) == Document.MIME_TYPE_DIR) return@use null
+            val flags = c.getInt(flagsColumn)
+            if (flags and (Document.FLAG_VIRTUAL_DOCUMENT or Document.FLAG_PARTIAL) != 0) return@use null
+            PluginFileSave.Document(authority, id, provider.identity, c.getLong(sizeColumn), flags and Document.FLAG_SUPPORTS_WRITE != 0)
+        }
+    }
+
+    private fun localRead(file: File): PluginFileSave.Reader {
+        val input = file.inputStream()
+        return object : PluginFileSave.Reader {
+            override fun stamp() = fileStamp(Os.fstat(input.fd))
+            override fun rewind() { input.channel.position(0) }
+            override fun read(bytes: ByteArray) = input.read(bytes)
+            override fun close() = input.close()
+        }
+    }
+
+    private open class DocumentRead(
+        private val descriptor: ParcelFileDescriptor,
+        private val requirePathWitness: Boolean,
+    ) : PluginFileSave.Reader {
+        protected val fd get() = descriptor.fileDescriptor
+        override fun stamp(): PluginFileSave.Stamp {
+            val current = fileStamp(Os.fstat(fd))
+            // A third-party provider can supply a seekable proxy whose kernel descriptor does
+            // not identify the backing document. Require an independently stat-able pathname
+            // instead of treating its advertised document ID or a synthetic fd as proof.
+            if (requirePathWitness) {
+                val path = Os.readlink("/proc/self/fd/${descriptor.fd}")
+                if (!path.startsWith("/") || fileStamp(Os.stat(path)) != current || !current.known) {
+                    throw java.io.IOException("third-party document has no independently verifiable backing file")
+                }
+            }
+            return current
+        }
+        override fun rewind() {
+            if (Os.lseek(fd, 0L, OsConstants.SEEK_SET) != 0L) throw java.io.IOException("document cannot seek to start")
+        }
+        override fun read(bytes: ByteArray) = Os.read(fd, bytes, 0, bytes.size).let { if (it == 0) -1 else it }
+        override fun close() {
+            try { descriptor.checkError() } finally { descriptor.close() }
+        }
+    }
+
+    private class DocumentWrite(descriptor: ParcelFileDescriptor, requirePathWitness: Boolean) :
+        DocumentRead(descriptor, requirePathWitness), PluginFileSave.Writer {
+        override fun write(bytes: ByteArray, offset: Int, count: Int) = Os.write(fd, bytes, offset, count)
+        override fun sync() { Os.fsync(fd) }
+    }
 
     companion object {
         private const val TAG = "ProCraft"
+
+        private fun fileStamp(stat: StructStat) = PluginFileSave.Stamp(
+            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime, OsConstants.S_ISREG(stat.st_mode),
+        )
 
         /** The most bytes of a picked file handed to a plugin (the core's MOST_PICKED_BYTES, plugins/v2.rs). */
         const val MOST_BYTES = 1L shl 30
