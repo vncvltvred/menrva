@@ -71,6 +71,9 @@ pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Re
         let allowed=vec![true;r.pixels()];
         let mut raster=planes::raster_contact(extent,r,d.dab,d.tip,&allowed,motion)?;
         if let Some(p)=paper{p.apply_for_tip(r,&mut raster,d.tip)?;}
+        // A completely inhibited actual dab is not a time/leveling pulse.
+        // Preserve the original tangent and bounding/work validation.
+        if !raster.has_effective_touch(){continue;}
         contact.push((r,raster,motion));
     }
     let staged=if flow_enabled{

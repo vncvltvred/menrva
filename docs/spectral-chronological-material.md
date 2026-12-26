@@ -38,7 +38,9 @@ identity, spectrum or age of existing RGB pixels or older material stores.
    stroke can pick up different aged mobile lots and redeposit them on later
    contact, carrying their original age. Earlier fixed paint cannot be moved. Actual signed cardinal drag and
    leveling can transfer mobile stock while retaining each cohort's original
-   age and fixed material. Older paint left on the brush at lift is recorded as export, never quietly
+   age and fixed material. A completely inhibited native dab (including one
+   whose effective contact quantizes entirely to zero) is not a redistribution
+   or time pulse. Partial actual contact still admits local leveling. Older paint left on the brush at lift is recorded as export, never quietly
    treated as new supply.
 
 A bound palette is immutable for the life of the layer. Preparing another

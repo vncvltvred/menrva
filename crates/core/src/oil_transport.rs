@@ -152,7 +152,7 @@ impl Default for Rates {
     }
 }
 impl Rates {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         [self.mobility,self.viscosity,self.drag,self.leveling,self.yield_threshold,self.pickup,self.deposit,self.setting]
             .iter().all(|&v| v <= ONE)
     }

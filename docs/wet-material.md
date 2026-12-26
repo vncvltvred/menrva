@@ -42,6 +42,10 @@ pigment identities or fresh wet paint.
 4. Optional **Pressure-sensitive paper reach** requires both continuous bristle contact and the active native Paper tooth. It uses the actual settled bristle's normalized contact load, not stamp alpha/opacity, to extend virtual contact below the original paper peak. Non-pressure pointers keep the bristle model's existing full-load convention. Only the tooth branch changes; the prior soft grain, zero-tooth and zero-strength controls retain their old behavior. A flat support has no pressure-dependent tooth relief. It is not measured force or micrometer depth, absorption, paint-film indentation, or any additional paint budget. The setting is off by default and is session-only; palette-only and chronological native paint use the same contact gate. A changed/missing paper or noncontinuous geometry refuses the operation rather than guessing a load.
 5. Overlap distinct wet strokes to pick up, move and redeposit actual stock.
    A zero-charge brush only moves or picks up existing mobile stock.
+   A native dab needs at least one nonzero effective, quantized contact cell
+   after shape, opacity and paper/tooth gating. A wholly inhibited dab never
+   triggers spontaneous local leveling or adds a history step. Partial contact
+   retains the local writable footprint and neighbor transport.
    Exiting Wet Material alone does not flatten the material.
 6. To test setting, prepare an explicit model sample target in **Oil Curing**,
    return to **Wet Material**, and choose **Apply model setting target to

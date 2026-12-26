@@ -497,6 +497,10 @@ impl RasterContact{
         }
         Ok(())
     }
+    /// A native brush pulse exists only when admitted contact survives all
+    /// opacity/shape/tooth gates and integer quantization. Keep the writable
+    /// ROI distinct: a contact-bearing pulse may still level into neighbours.
+    pub(crate) fn has_effective_touch(&self)->bool{self.touch.iter().any(|&q|q!=0)}
     pub fn touch(&self)->&[u16]{&self.touch}
     pub fn writable(&self)->&[bool]{&self.writable}
 }

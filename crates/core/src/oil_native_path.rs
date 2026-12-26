@@ -7,6 +7,8 @@ use crate::{oil_transport::{self as t, BrushLoad, Cell, Film, Rates, Report},
 
 pub(crate) mod cohort_path;
 pub(crate) mod paper;
+#[cfg(test)]
+mod no_contact_tests;
 
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;
@@ -64,6 +66,7 @@ pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[Contact
 pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
     mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer,paper:Option<&paper::PaperContact>)->Result<Option<MaterialEdit>,Error>{
     if bounds(extent,dabs)?!=Some(expected)||capture.rect()!=expected.captured{return Err(Error::Capture)}
+    if !rates.valid(){return Err(Error::Transport)}
     let (bx,by,bw,bh)=capture.rect().xywh();
     let source=capture.film().map_err(|_|Error::Capture)?;
     let conserved=source.totals(&brush);
@@ -73,16 +76,21 @@ pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dab
     for item in dabs {
         let Some(roi)=planes::dab_roi(extent,item.dab).map_err(|_|Error::Bounds)? else {continue};
         let (x,y,w,h)=roi.xywh();
-        let offset=|cx:u32,cy:u32|((cy-by)*bw+(cx-bx)) as usize;
-        let mut patch=Vec::with_capacity(roi.pixels());
-        for cy in y..y+h { for cx in x..x+w { patch.push(cells[offset(cx,cy)]); } }
-        let mut field=Film::from_cells(w as usize,h as usize,patch).map_err(|_|Error::Transport)?;
         let tangent=previous.map_or([0.,0.],|p|[item.dab.center[0]-p[0],item.dab.center[1]-p[1]]);
         previous=Some(item.dab.center);
         let motion=planes::directional_motion(tangent,t::ONE).map_err(|_|Error::Transport)?;
         let allowed=vec![true;roi.pixels()]; // native owner explicitly refuses even partial selections
         let mut contact=planes::raster_contact(extent,roi,item.dab,item.tip,&allowed,motion).map_err(|_|Error::Transport)?;
         if let Some(p)=paper{p.apply_for_tip(roi,&mut contact,item.tip).map_err(|_|Error::Transport)?;}
+        // No actual brush contact: do not turn a wholly inhibited dab into
+        // an unsolicited passive leveling event. The original trajectory
+        // still supplies tangent for subsequent dabs. Partially touched
+        // ROIs retain their exact existing local transport and halo.
+        if !contact.has_effective_touch(){continue;}
+        let offset=|cx:u32,cy:u32|((cy-by)*bw+(cx-bx)) as usize;
+        let mut patch=Vec::with_capacity(roi.pixels());
+        for cy in y..y+h { for cx in x..x+w { patch.push(cells[offset(cx,cy)]); } }
+        let mut field=Film::from_cells(w as usize,h as usize,patch).map_err(|_|Error::Transport)?;
         let report=field.step(&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
         aggregate.moved+=report.moved;
         aggregate.flux_edges+=report.flux_edges;
