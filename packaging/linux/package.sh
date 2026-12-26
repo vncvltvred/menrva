@@ -122,7 +122,11 @@ if has tar; then
   # the executable a second time. The archive has exactly its former root.
   mv "$STAGE/usr" "$WORK/tar/$BASENAME"
   start=$SECONDS
-  tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
+  epoch="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}"
+  if ! python3 "$HERE/tar-payload.py" "$WORK/tar/$BASENAME" "$DIST/$BASENAME.tar.gz" "$epoch"; then
+    mv "$WORK/tar/$BASENAME" "$STAGE/usr"
+    exit 1
+  fi
   mv "$WORK/tar/$BASENAME" "$STAGE/usr"
   echo "wrote $DIST/$BASENAME.tar.gz (tar: $((SECONDS-start))s)"
 fi
