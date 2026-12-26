@@ -215,7 +215,9 @@ mod tests{
         let mut time=0.;
         let mut run=|panel:&mut RheologyPanel,events:Vec<egui::Event>|{
             time+=1./60.;
-            let output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|panel.show(ui));
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|panel.show(ui));
+            // This input-only fixture intentionally has no GPU painter.
+            output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         };
         let click=|panel:&mut RheologyPanel,which:fn(&RheologyPanel)->Option<Rect>,run:&mut dyn FnMut(&mut RheologyPanel,Vec<egui::Event>)|{

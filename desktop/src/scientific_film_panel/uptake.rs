@@ -229,7 +229,9 @@ mod tests{
         let mut time=0.;
         let mut run=|panel:&mut UptakePanel,events:Vec<egui::Event>|{
             time+=1./60.;
-            let output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|panel.show(ui));
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|panel.show(ui));
+            // This input-only fixture intentionally has no GPU painter.
+            output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         };
         let click=|panel:&mut UptakePanel,which:fn(&UptakePanel)->Option<Rect>,run:&mut dyn FnMut(&mut UptakePanel,Vec<egui::Event>)|{
