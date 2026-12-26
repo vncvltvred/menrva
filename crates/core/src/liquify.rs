@@ -8,8 +8,8 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use procraft_engine::geom::Vec2;
-use procraft_gpu::{LiquifyMode, LiquifyStamp};
+use menrva_engine::geom::Vec2;
+use menrva_gpu::{LiquifyMode, LiquifyStamp};
 
 use crate::adjust::{LiquifyBrush, LiquifyKind};
 

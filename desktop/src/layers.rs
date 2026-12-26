@@ -9,7 +9,7 @@
 //! texture set's name over its meshes (each its picture and box), the open mesh's layers under it,
 //! and under a layer its channels (colour, roughness, metalness), one of which a click paints on.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::{RowDrag, ScrollArea};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelInfo, NoticeKind, RowDragNow,
     RowDragging, RowDrop, ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at,
     blend_pull_for, blend_pulled, blend_tap, blend_tap_at, scroll_drag_velocity,
@@ -106,7 +106,7 @@ const THUMB_MISSING_COOLDOWN: std::time::Duration=std::time::Duration::from_mill
 const OPTIONS_LEFT: f32 = -183.0;
 const OPTIONS_WIDTH: f32 = 194.0;
 /// Delete on a locked layer's row says this.
-const LOCKED_DELETE: &str = procraft_core::message!("A locked layer can\u{2019}t be deleted. Unlock it first.");
+const LOCKED_DELETE: &str = menrva_core::message!("A locked layer can\u{2019}t be deleted. Unlock it first.");
 const OPTIONS_TOP: f32 = 57.0;
 const OPTIONS_CORNER: f32 = 24.0;
 /// The blend editor under a row: the opacity and its slider, then the list of modes (nine rows
@@ -299,19 +299,19 @@ pub struct Layers {
     twin: Option<Twin>,
     /// What the panel asks of the app: a notice to show, a layer's contents copied, the chosen
     /// layers shared, a text layer's text edited.
-    pub notice: Option<(String, bool, procraft_core::NoticeKind)>,
+    pub notice: Option<(String, bool, menrva_core::NoticeKind)>,
     pub copied: Option<ThumbnailImage>,
     pub share: bool,
     pub edit_text: Option<u64>,
     /// The plugins' actions for the current layer's options, and the one tapped there, to run.
-    pub plugin_actions: Vec<procraft_core::PluginAction>,
+    pub plugin_actions: Vec<menrva_core::PluginAction>,
     /// The plugins' actions for the panel itself: a row each under the background's (interface 12).
-    pub panel_actions: Vec<procraft_core::PluginAction>,
+    pub panel_actions: Vec<menrva_core::PluginAction>,
     /// The kinds of layer the plugins on add, which the + offers beside a plain layer.
-    pub layer_kinds: Vec<procraft_core::PluginKind>,
+    pub layer_kinds: Vec<menrva_core::PluginKind>,
     /// The filter layers the plugins on offer (interface 17): the + offers a Filter Layer that
     /// lists them; asked to list them, and asked for the current filter layer's settings.
-    pub layer_filters: Vec<procraft_core::PluginLayerFilter>,
+    pub layer_filters: Vec<menrva_core::PluginLayerFilter>,
     pub filter_list: bool,
     pub filter_settings: bool,
     pub run_action: Option<String>,
@@ -377,7 +377,7 @@ fn items<'a>(
     };
     let mut out = Vec::new();
     for (set, name) in model.texture_sets.iter().enumerate() {
-        let meshes: Vec<(usize, &procraft_core::SubmeshInfo)> =
+        let meshes: Vec<(usize, &menrva_core::SubmeshInfo)> =
             model.submeshes.iter().enumerate().filter(|(_, m)| m.texture_set as usize == set).collect();
         if meshes.is_empty() {
             continue;
@@ -539,7 +539,7 @@ impl Layers {
         // The ordinary row loop may mutate self as it draws; own this one metadata
         // snapshot. Nested miniatures and the channel tray use the same snapshot.
         let versions=self.thumb_frame.versions.clone();
-        let modes = procraft_core::blend_modes();
+        let modes = menrva_core::blend_modes();
         // a closed group's layers are left out
         let collapsed: Vec<u64> =
             layers.iter().filter(|l| l.kind == LayerType::Group && l.collapsed).map(|l| l.id).collect();
@@ -902,16 +902,16 @@ impl Layers {
     ) {
         let ink = menu::INK;
         let mut entries =
-            vec![Entry::Item(&icons::MENU_SELECT_ALL, procraft_core::message!("Select All"), ink), menu::DIVIDER];
+            vec![Entry::Item(&icons::MENU_SELECT_ALL, menrva_core::message!("Select All"), ink), menu::DIVIDER];
         if picked {
-            entries.push(Entry::Item(&icons::MENU_GROUP, procraft_core::message!("Group"), ink));
-            entries.push(Entry::Item(&icons::MENU_MERGE, procraft_core::message!("Merge"), ink));
+            entries.push(Entry::Item(&icons::MENU_GROUP, menrva_core::message!("Group"), ink));
+            entries.push(Entry::Item(&icons::MENU_MERGE, menrva_core::message!("Merge"), ink));
             entries.push(menu::DIVIDER);
         }
-        entries.push(Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
-        entries.push(Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
+        entries.push(Entry::Item(&icons::MENU_SHARE, menrva_core::message!("Share"), ink));
+        entries.push(Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), ink));
         entries.push(menu::DIVIDER);
-        entries.push(Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER));
+        entries.push(Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER));
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let screen = panel::screen(ctx);
         let left = (title.center().x - size.x / 2.0).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
@@ -1147,7 +1147,7 @@ impl Layers {
         let Some(path) = crate::files::dialog().set_title(tr("Replace Material Map Content")).pick_file() else {
             return;
         };
-        let Ok(picture) = procraft_core::open_upright(&path) else {
+        let Ok(picture) = menrva_core::open_upright(&path) else {
             self.notice = Some((tr("This picture can't be opened.").to_owned(), true, NoticeKind::Problem));
             return;
         };
@@ -1289,12 +1289,12 @@ impl Layers {
     /// them, revealed from the right (they showed whole through its clear row, Delete first, as
     /// soon as it moved).
     fn swipe_buttons(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, row: Rect, slide: f32, alone: bool) {
-        use procraft_core::message;
+        use menrva_core::message;
 
         let shown = Rect::from_min_max(pos2(row.right() + slide.min(0.0), row.top()), row.max);
         let painter = ui.painter().with_clip_rect(shown.intersect(ui.clip_rect()));
         let mut buttons = vec![(
-            if l.locked { procraft_core::message!("Unlock") } else { procraft_core::message!("Lock") },
+            if l.locked { menrva_core::message!("Unlock") } else { menrva_core::message!("Lock") },
             SWIPE_FILL,
             SWIPE_INK,
         )];
@@ -1340,7 +1340,7 @@ impl Layers {
                     }
                     _ if shared_by_meshes(session) => {
                         self.shared_going = Some(l.id);
-                        let on_all = procraft_core::trf(
+                        let on_all = menrva_core::trf(
                             "\u{201c}{0}\u{201d} is on every mesh of this texture set.",
                             &[("0", &l.name)],
                         );
@@ -1640,7 +1640,7 @@ impl Layers {
                 if slide > PICK_REACH / 2.0 {
                     session.pick_layer(p.id);
                 } else {
-                    let opened = procraft_core::layer_row_opens(slide - p.start, open);
+                    let opened = menrva_core::layer_row_opens(slide - p.start, open);
                     if opened != open {
                         self.swiped = opened.then_some(p.id);
                     }
@@ -2147,7 +2147,7 @@ impl Layers {
         mini.set_clip_rect(window.intersect(ui.clip_rect()));
         let width = self.list.map_or(LAYERS_WIDTH - 24.0, |l| l.width());
         let scale = (window.width() - 2.0) / width;
-        let modes = procraft_core::blend_modes();
+        let modes = menrva_core::blend_modes();
         let masked = |l: &LayerInfo| rows.iter().any(|(m, _)| m.kind == LayerType::Mask && m.parent == Some(l.id));
         let mut y = window.top() + 1.0;
         let mut read = 0;
@@ -2301,15 +2301,15 @@ impl Layers {
 
 /// The +'s menu's rows: a plain layer, then each kind of layer, named as its plugin names it, beside
 /// its badge (or a plug, when it draws none).
-fn add_entries(kinds: &[procraft_core::PluginKind], filters: bool) -> Vec<Entry<'_>> {
-    let mut entries = vec![Entry::Item(&icons::MENU_NEW_LAYER, procraft_core::message!("Layer"), menu::INK)];
-    let badged = |k: &procraft_core::PluginKind| procraft_core::plugin_kind_badge(k.clone());
+fn add_entries(kinds: &[menrva_core::PluginKind], filters: bool) -> Vec<Entry<'_>> {
+    let mut entries = vec![Entry::Item(&icons::MENU_NEW_LAYER, menrva_core::message!("Layer"), menu::INK)];
+    let badged = |k: &menrva_core::PluginKind| menrva_core::plugin_kind_badge(k.clone());
     entries.extend(kinds.iter().map(|k| Entry::Badge(badged(k), k.label.as_str(), menu::INK)));
     // the filter layers the plugins offer, in a list of their own
     if filters {
         entries.push(Entry::Badge(
-            procraft_core::PluginBadge::filter(),
-            procraft_core::message!("Filter Layer"),
+            menrva_core::PluginBadge::filter(),
+            menrva_core::message!("Filter Layer"),
             menu::INK,
         ));
     }
@@ -2327,7 +2327,7 @@ fn labelled(label: u32) -> Color32 {
 
 /// A plugin's layer's badge (its drawing in white over a dark rounded box) in the bottom right
 /// corner of its thumbnail's `rect`.
-fn plugin_badge(painter: &egui::Painter, rect: Rect, badge: &procraft_core::PluginBadge) {
+fn plugin_badge(painter: &egui::Painter, rect: Rect, badge: &menrva_core::PluginBadge) {
     let area = Rect::from_min_size(rect.right_bottom() - vec2(3.0 + 18.0, 3.0 + 14.0), vec2(18.0, 14.0));
     painter.rect_filled(area, 4u8, Color32::from_black_alpha(0x99));
     badge_drawing(painter, area, badge, Color32::WHITE, 1.5);
@@ -2338,7 +2338,7 @@ fn plugin_badge(painter: &egui::Painter, rect: Rect, badge: &procraft_core::Plug
 pub fn badge_drawing(
     painter: &egui::Painter,
     area: Rect,
-    badge: &procraft_core::PluginBadge,
+    badge: &menrva_core::PluginBadge,
     ink: Color32,
     width: f32,
 ) {
@@ -2697,7 +2697,7 @@ mod tests {
     #[test]
     fn a_slight_swipe_opens_and_shuts_a_layer_s_buttons() {
         let reach = 3.0 * SWIPE_BUTTON + 2.0 * SWIPE_GAP + 6.0;
-        let opens = |slide: f32, start: f32| procraft_core::layer_row_opens(slide - start, start < 0.0);
+        let opens = |slide: f32, start: f32| menrva_core::layer_row_opens(slide - start, start < 0.0);
         assert!(opens(-23.0, 0.0), "a slight swipe left");
         assert!(!opens(-20.0, 0.0));
         assert!(!opens(-reach + 4.0, -reach), "four points back");
@@ -2708,7 +2708,7 @@ mod tests {
     fn blend_highlight_stays_centered_while_rows_move() {
         let (ctx, mut look) = (egui::Context::default(), Look::default());
         crate::look::install_fonts(&ctx);
-        let modes = procraft_core::blend_modes();
+        let modes = menrva_core::blend_modes();
         let list = Rect::from_min_size(pos2(12.0, 12.0), vec2(360.0, BLEND_LIST_HEIGHT));
         for scroll in [0.0, 2.4 * BLEND_ROW, 5.0 * BLEND_ROW] {
             let mut output = ctx.clone().run_ui(RawInput::default(), |ui| {
@@ -2732,7 +2732,7 @@ mod tests {
     fn a_blend_name_half_in_the_band_is_white_only_where_the_band_covers_it() {
         let (ctx, mut look) = (egui::Context::default(), Look::default());
         crate::look::install_fonts(&ctx);
-        let modes = procraft_core::blend_modes();
+        let modes = menrva_core::blend_modes();
         let list = Rect::from_min_size(pos2(12.0, 12.0), vec2(360.0, BLEND_LIST_HEIGHT));
         let pad = (BLEND_LIST_HEIGHT - BLEND_ROW) / 2.0;
         let band = Rect::from_min_size(list.min + vec2(0.0, pad), vec2(list.width(), BLEND_ROW));
@@ -2801,7 +2801,7 @@ mod tests {
             let (ctx, look) = (egui::Context::default(), Look::default());
             crate::look::install_fonts(&ctx);
             let id = session.layers()[0].id;
-            let modes = procraft_core::blend_modes();
+            let modes = menrva_core::blend_modes();
             let mut run = BlendEditorRun { ctx, look, session, layers: Layers::default(), modes, id, frame: 0 };
             run.put(0);
             // a frame first, for the editor's parts to be there to touch
@@ -2890,7 +2890,7 @@ mod tests {
     /// at most), never turning, with no second move to centre them.
     #[test]
     fn a_flicked_blend_list_coasts_about_500_points_straight_onto_a_row() {
-        let rows = procraft_core::blend_modes().len() as u32;
+        let rows = menrva_core::blend_modes().len() as u32;
         let mut blend = Blend { id: 1, scroll: 0.0, motion: BlendMotion::Resting };
         blend.let_go(1000.0, 0.0, rows);
         let (mut last, mut last_moved, mut frames) = (0.0f32, f32::MAX, 0);
@@ -2985,7 +2985,7 @@ mod tests {
     /// A movement through the modes is one undo step, "blend mode", and a tap after it another.
     #[test]
     fn a_blend_movement_is_one_undo_step_and_a_tap_another() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         // the first mode put before there are steps to undo
         let mut run = BlendEditorRun::new(CanvasSession::new(64, 64));
         run.session.use_gpu(gpu);
@@ -3137,9 +3137,9 @@ mod tests {
 
     #[test]
     fn the_plus_menu_offers_a_new_layer_then_each_kind_of_layer_beside_its_badge() {
-        let curve = procraft_core::BadgeLine { points: vec![0.2, 0.7, 0.4, 0.1, 0.6, 0.9, 0.8, 0.3], curved: true };
-        let badge = procraft_core::PluginBadge { lines: vec![curve], dots: vec![0.2, 0.7, 0.8, 0.3] };
-        let kind = |key: &str, label: &str, badge| procraft_core::PluginKind {
+        let curve = menrva_core::BadgeLine { points: vec![0.2, 0.7, 0.4, 0.1, 0.6, 0.9, 0.8, 0.3], curved: true };
+        let badge = menrva_core::PluginBadge { lines: vec![curve], dots: vec![0.2, 0.7, 0.8, 0.3] };
+        let kind = |key: &str, label: &str, badge| menrva_core::PluginKind {
             key: key.to_owned(),
             label: label.to_owned(),
             badge,
@@ -3151,21 +3151,21 @@ mod tests {
         ];
         // with filter layers offered, Filter Layer last, beside the filter badge
         let with_filters = add_entries(&kinds, true);
-        let filter = procraft_core::PluginBadge::filter();
+        let filter = menrva_core::PluginBadge::filter();
         assert!(
-            matches!(with_filters.last(), Some(Entry::Badge(b, procraft_core::message!("Filter Layer"), _)) if *b == filter)
+            matches!(with_filters.last(), Some(Entry::Badge(b, menrva_core::message!("Filter Layer"), _)) if *b == filter)
         );
         let entries = add_entries(&kinds, false);
         assert_eq!(entries.len(), 3);
-        let first = matches!(&entries[0], Entry::Item(icon, procraft_core::message!("Layer"), _) if icon.name == "menunewlayer");
+        let first = matches!(&entries[0], Entry::Item(icon, menrva_core::message!("Layer"), _) if icon.name == "menunewlayer");
         assert!(first, "a plain layer first, beside the new layer glyph");
         assert!(
-            matches!(&entries[1], Entry::Badge(b, procraft_core::message!("Curves"), _) if *b == badge),
+            matches!(&entries[1], Entry::Badge(b, menrva_core::message!("Curves"), _) if *b == badge),
             "a kind beside its badge"
         );
-        let plug = procraft_core::PluginBadge::plug();
+        let plug = menrva_core::PluginBadge::plug();
         assert!(
-            matches!(&entries[2], Entry::Badge(b, procraft_core::message!("Plain"), _) if *b == plug),
+            matches!(&entries[2], Entry::Badge(b, menrva_core::message!("Plain"), _) if *b == plug),
             "a plug when a kind draws none"
         );
         // drawn, a click on the last row picks it
@@ -3210,10 +3210,10 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(64, 64);
         let (mut layers, mut colours) = (Layers::default(), Colours::default());
-        let action = |key: &str, label: &str| procraft_core::PluginAction {
+        let action = |key: &str, label: &str| menrva_core::PluginAction {
             key: key.to_owned(),
             label: label.to_owned(),
-            place: procraft_core::PluginPlace::Layers,
+            place: menrva_core::PluginPlace::Layers,
         };
         layers.panel_actions = vec![action("p.settings", "Paper"), action("p.views", "Layer view")];
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
@@ -3624,7 +3624,7 @@ mod tests {
 
     #[test]
     fn native_layer_thumbnails_share_one_frame_budget_and_defer_actual_pen_work(){
-        let Ok(gpu)=procraft_gpu::Gpu::headless() else{return eprintln!("skipped: no GPU")};
+        let Ok(gpu)=menrva_gpu::Gpu::headless() else{return eprintln!("skipped: no GPU")};
         let session=CanvasSession::new(64,64);
         let upper=session.add_layer();
         let group=session.combine_down(upper).unwrap();
@@ -3657,8 +3657,8 @@ mod tests {
         assert_eq!(most,THUMBS_A_FRAME,"native rows reach the shared budget");
         assert!(run.layers.thumbnails.contains_key(&current));
         let before=run.layers.thumbnails.get(&current).unwrap().0;
-        let at=|x:f32,t:f64|procraft_core::PenSample{x,y:100.0,pressure:1.,tilt:0.,orientation:0.,roll:0.,time_ms:t};
-        run.session.stroke_begin(procraft_core::PointerKind::Stylus,vec![at(60.,0.)]);
+        let at=|x:f32,t:f64|menrva_core::PenSample{x,y:100.0,pressure:1.,tilt:0.,orientation:0.,roll:0.,time_ms:t};
+        run.session.stroke_begin(menrva_core::PointerKind::Stylus,vec![at(60.,0.)]);
         run.session.stroke_add(vec![at(100.,8.)]);
         assert!(!run.session.desktop_thumbnail_work_allowed(),"actual pen owner is busy");
         run.frame(Vec::new());
@@ -3670,7 +3670,7 @@ mod tests {
         // PanelRun draws only the egui layer panel, not the canvas. Pump
         // the actual canvas frame owner just as the desktop screen does:
         // otherwise queued pen completion has no rendering opportunity.
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let format=wgpu::TextureFormat::Rgba8Unorm;
         let target=gpu.device.create_texture(&wgpu::TextureDescriptor{
             label:Some("native layer thumbnail pen completion"),
@@ -3681,7 +3681,7 @@ mod tests {
         let view=target.create_view(&Default::default());
         let until=Instant::now()+std::time::Duration::from_secs(30);
         while Instant::now()<until {
-            run.session.draw(&view,format,(200,200),procraft_engine::profile::Profile::Srgb,Instant::now());
+            run.session.draw(&view,format,(200,200),menrva_engine::profile::Profile::Srgb,Instant::now());
             gpu.flush();
             run.frame(Vec::new());
             assert!(run.layers.thumb_frame.attempted<=THUMBS_A_FRAME);

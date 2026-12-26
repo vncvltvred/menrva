@@ -4,7 +4,7 @@
 
 use std::f32::consts::TAU;
 
-use procraft_engine::geom::Vec2;
+use menrva_engine::geom::Vec2;
 
 use crate::tests::{sample, session};
 use crate::{CanvasSession, PenSample, PointerKind, QuickShapeInfo, QuickShapeKind, TouchCommand};
@@ -520,9 +520,9 @@ fn behind(st: &crate::State) -> u64 {
 /// drawn with `brush`, held until it snaps, let go, and its outline dragged out to 448 window points
 /// (1792 canvas pixels) 16 at a time, a move and a frame (drawn and waited for) each display frame.
 fn drag_a_big_circle(brush: DragBrush) -> Option<DragTimes> {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const SIDE: u32 = 1024;
     const CANVAS: u32 = 4096;
@@ -648,7 +648,7 @@ fn drag_a_big_circle(brush: DragBrush) -> Option<DragTimes> {
 /// the drag at most as long as the bound says, the stroke caught up within a few frames of the
 /// drag's end, and the line as wide dragged out as it was snapped and as it is kept (the stroke is
 /// laid again along the shape, never stretched).
-/// `cargo test -p procraft-core --release quickshape_drag_frames -- --ignored --nocapture --test-threads 1`
+/// `cargo test -p menrva-core --release quickshape_drag_frames -- --ignored --nocapture --test-threads 1`
 #[test]
 #[ignore]
 fn quickshape_drag_frames() {
@@ -723,9 +723,9 @@ struct HeavyShape {
 /// until it is in its layer. Each frame's GPU work is waited for after it (outside the canvas's
 /// lock).
 fn heavy_shape(brush: &str, pace: ShapePace) -> Option<HeavyShape> {
-    use procraft_engine::profile::Profile;
-    use procraft_engine::view::View;
-    use procraft_gpu::{Gpu, wgpu};
+    use menrva_engine::profile::Profile;
+    use menrva_engine::view::View;
+    use menrva_gpu::{Gpu, wgpu};
     use std::time::{Duration, Instant};
     let (width, height) = (1600u32, 2560u32);
     let gpu = Gpu::headless().ok()?;
@@ -876,7 +876,7 @@ fn heavy_shape(brush: &str, pace: ShapePace) -> Option<HeavyShape> {
     let spent_most = s.shared.lock().canvas.as_ref().map_or(0.0, |c| c.paced_spent().0);
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current))?;
+    let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current))?;
     Some(HeavyShape {
         longest_hold,
         longest_gpu,
@@ -903,7 +903,7 @@ fn heavy_shape(brush: &str, pace: ShapePace) -> Option<HeavyShape> {
 /// at most 200 ms (150 ms and the least lot of each part); kept as laid at once, bit for bit.
 /// (Before: one frame held it 2.1 s, the picture never changed through the drag, and the stroke
 /// was laid 97 s after the lift, 28 moves of it queued and laid in turn.)
-/// `cargo test -p procraft-core --release heavy_shape_frames -- --ignored --nocapture --test-threads 1`
+/// `cargo test -p menrva-core --release heavy_shape_frames -- --ignored --nocapture --test-threads 1`
 #[test]
 #[ignore]
 fn heavy_shape_frames() {
@@ -999,9 +999,9 @@ struct HeavyDrag {
 /// work a millisecond, each frame its share of 150 ms), else all of them in each frame. `hurried`:
 /// dragged out as far in 40 moves, a move every frame however far behind the stroke laid is.
 fn drag_heavy_shape(slow: bool, hurried: bool) -> Option<HeavyDrag> {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::{Duration, Instant};
     const SIDE: u32 = 512;
     let s = session(1024, SIDE)?;
@@ -1144,7 +1144,7 @@ fn drag_heavy_shape(slow: bool, hurried: bool) -> Option<HeavyDrag> {
     drag.spent_most = s.shared.lock().canvas.as_ref()?.paced_spent().0;
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    drag.layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current))?;
+    drag.layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current))?;
     Some(drag)
 }
 
@@ -1212,7 +1212,7 @@ fn a_heavy_shape_dragged_about_shows_every_move_and_is_kept_as_laid_at_once() {
 /// for more of that frame to come (a big circle showed a gap at its seam until it was kept).
 #[test]
 fn an_open_shape_of_wet_paint_shows_as_it_is_kept() {
-    use procraft_engine::brush::{Brush, Taper};
+    use menrva_engine::brush::{Brush, Taper};
     use std::time::Duration;
     let Some(s) = session(512, 512) else { return };
     {
@@ -1319,9 +1319,9 @@ struct ShownDrag {
 /// moves to the same place, a frame after each (its GPU work waited for); then lifted, kept, and
 /// frames drawn until it is in its layer.
 fn drag_from_a_smaller_canvas(moves: usize) -> Option<ShownDrag> {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const SIDE: u32 = 1024;
     let s = session(4096, SIDE)?;
@@ -1392,7 +1392,7 @@ fn drag_from_a_smaller_canvas(moves: usize) -> Option<ShownDrag> {
         drag.every_move &= latest;
     }
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    let layer = procraft_engine::document::LayerId(current);
+    let layer = menrva_engine::document::LayerId(current);
     // (read as it shows: not kept first, as reading it for keeps would)
     drag.shown = {
         let mut st = s.shared.lock();
@@ -1476,7 +1476,7 @@ fn a_heavy_shape_dragged_fast_shows_every_move_from_a_smaller_canvas_and_is_kept
 /// [`drag_from_a_smaller_canvas`]'s drag frames timed, run alone: the median at most 40 ms, its GPU
 /// work waited for (about 20 on the PC's GPU; laid again at each move at the canvas's resolution, a
 /// tablet took 30 ms a move and trailed the handle).
-/// `cargo test -p procraft-core --release heavy_shape_drag_frames -- --ignored --nocapture --test-threads 1`
+/// `cargo test -p menrva-core --release heavy_shape_drag_frames -- --ignored --nocapture --test-threads 1`
 #[test]
 #[ignore = "a bench: run alone"]
 fn heavy_shape_drag_frames() {
@@ -1499,7 +1499,7 @@ fn heavy_shape_drag_frames() {
 /// blue). (A NaN draws clear on the PC's GPU and may draw black on others.)
 #[test]
 fn a_shape_snapped_with_aberdeen_and_strokes_after_it_show_no_black_or_nan() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let side = 1024;
     let Some(s) = session(side, side) else { return };
     s.set_display_scale(2.0);
@@ -1529,10 +1529,10 @@ fn a_shape_snapped_with_aberdeen_and_strokes_after_it_show_no_black_or_nan() {
     let black = |px: &[u8]| px.chunks(4).filter(|p| p.iter().take(3).all(|&c| c < 6)).count();
     // a frame drawn and looked at
     let frame = |when: &str| {
-        s.draw(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        s.draw(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), menrva_engine::profile::Profile::Srgb, started);
         assert_eq!(gpu.errors(), 0, "{when}: GPU errors");
         assert!(!gpu.is_lost(), "{when}: the device lost");
-        let shown = procraft_gpu::read_texture(&gpu, &window, side, side).unwrap();
+        let shown = menrva_gpu::read_texture(&gpu, &window, side, side).unwrap();
         assert!(black(&shown) * 100 < shown.len() / 4, "{when}: {} of the window's pixels black", black(&shown));
         let floats = {
             let st = s.shared.lock();
@@ -1621,9 +1621,9 @@ fn a_shape_snapped_with_aberdeen_and_strokes_after_it_show_no_black_or_nan() {
 /// canvas's resolution in the end.
 #[test]
 fn a_heavy_shape_shows_its_stroke_in_every_frame_as_its_drag_begins_and_ends() {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const SIDE: u32 = 512;
     let Some(s) = session(1024, SIDE) else { return };
@@ -1759,7 +1759,7 @@ fn dragging_moves_a_quickshape_only_while_editing() {
     };
     let painted = |x: u32, y: u32| {
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-        let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap_or_default();
+        let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap_or_default();
         (y - 3..=y + 3)
             .any(|y| (x - 3..=x + 3).any(|x| layer.get(((y * 400 + x) * 4 + 3) as usize).is_some_and(|&a| a > 64)))
     };
@@ -1828,7 +1828,7 @@ fn a_quickshape_edited_and_kept_by_a_tap_undoes_its_drags_as_one_step() {
     // shape, so only once it is kept)
     let painted = |x: u32, y: u32| {
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-        let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap_or_default();
+        let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap_or_default();
         (y - 3..=y + 3)
             .any(|y| (x - 3..=x + 3).any(|x| layer.get(((y * 400 + x) * 4 + 3) as usize).is_some_and(|&a| a > 64)))
     };
@@ -1988,9 +1988,9 @@ fn settle(s: &CanvasSession, out: &mut BesideReference, frame: &mut Frame<'_>) -
 /// a thread of its own every 50 ms once the frames are drawn (the app reads it after each stroke
 /// and change, every 300 ms at most).
 fn shape_beside_the_reference(window: Window) -> Option<BesideReference> {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -2043,7 +2043,7 @@ fn shape_beside_the_reference(window: Window) -> Option<BesideReference> {
         let behind = st.shape.as_ref().map_or(0, |e| e.moves_behind());
         let more = st.needs_frame || behind > 0 || laying;
         drop(st);
-        let pixels = procraft_gpu::read_texture(&gpu, &target, SIDE, SIDE).ok()?;
+        let pixels = menrva_gpu::read_texture(&gpu, &target, SIDE, SIDE).ok()?;
         let at = ((SIDE / 2 * SIDE + SIDE / 2) * 4) as usize;
         let middle = pixels.get(at..at + 3)?;
         out.black += usize::from(middle.iter().all(|&c| c < 24));
@@ -2063,7 +2063,7 @@ fn shape_beside_the_reference(window: Window) -> Option<BesideReference> {
                 let read = if window == Window::AsBefore {
                     let until = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < until
-                        && s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames)
+                        && s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames)
                     {
                         std::thread::sleep(Duration::from_millis(4));
                     }
@@ -2192,8 +2192,8 @@ fn a_heavy_shape_edited_with_the_reference_window_open_is_laid_by_the_frames_alo
 /// its middle) and held until it snaps: its stamps as drawn, and the shape's handles.
 fn drawn_arc(
     s: &CanvasSession,
-    brush: procraft_engine::brush::Brush,
-) -> (Vec<procraft_engine::stroke::Stamp>, Vec<Vec2>) {
+    brush: menrva_engine::brush::Brush,
+) -> (Vec<menrva_engine::stroke::Stamp>, Vec<Vec2>) {
     {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
@@ -2226,7 +2226,7 @@ fn drawn_arc(
 }
 
 /// The open stroke's stamps along the shape as it is now (laid here and now).
-fn shape_stamps(s: &CanvasSession) -> Vec<procraft_engine::stroke::Stamp> {
+fn shape_stamps(s: &CanvasSession) -> Vec<menrva_engine::stroke::Stamp> {
     let mut st = s.shared.lock();
     st.draw_shape_now();
     st.stroke.as_ref().unwrap().stamps()
@@ -2239,7 +2239,7 @@ fn shape_stamps(s: &CanvasSession) -> Vec<procraft_engine::stroke::Stamp> {
 /// shape's stamps all turned otherwise than the stroke's: none of the first ten kept its turn.)
 #[test]
 fn a_shape_keeps_its_strokes_random_stamps_as_it_snaps_and_is_edited() {
-    use procraft_engine::brush::{Brush, Shape};
+    use menrva_engine::brush::{Brush, Shape};
     let Some(s) = session(1000, 1000) else { return };
     let jittery = Brush {
         shape: Shape { scatter: 0.6, size_jitter: 0.5, count: 2, randomise: true, ..Shape::default() },
@@ -2247,7 +2247,7 @@ fn a_shape_keeps_its_strokes_random_stamps_as_it_snaps_and_is_edited() {
         ..Brush::round_pen()
     };
     let (drawn, handles) = drawn_arc(&s, jittery);
-    let turned_alike = |a: &[procraft_engine::stroke::Stamp], b: &[procraft_engine::stroke::Stamp]| {
+    let turned_alike = |a: &[menrva_engine::stroke::Stamp], b: &[menrva_engine::stroke::Stamp]| {
         let n = a.len().min(b.len()).min(40);
         let alike = a.iter().zip(b).take(n).filter(|(a, b)| {
             let d = (a.angle - b.angle).rem_euclid(TAU);
@@ -2280,7 +2280,7 @@ fn a_shape_keeps_its_strokes_random_stamps_as_it_snaps_and_is_edited() {
 /// the stamps, the spread of their gaps over their size, the ends and the time each took.
 #[test]
 fn a_shapes_stamps_stay_evenly_spaced_with_its_ends_at_its_ends_as_it_is_edited() {
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Some(s) = session(1000, 1000) else { return };
     let (_, handles) = drawn_arc(&s, Brush { spacing: 1.2, ..Brush::round_pen() });
     let mut wrong = Vec::new();
@@ -2336,10 +2336,10 @@ fn a_shapes_stamps_stay_evenly_spaced_with_its_ends_at_its_ends_as_it_is_edited(
 /// resized, coming back only once the pen lifted).
 #[test]
 fn a_dual_brush_shape_resized_with_the_pen_down_shows_in_every_frame() {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::document::BlendMode;
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::document::BlendMode;
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const SIDE: u32 = 512;
     for (closed, blend) in [(false, BlendMode::Normal), (false, BlendMode::Multiply), (true, BlendMode::Multiply)] {
@@ -2477,9 +2477,9 @@ fn drag_a_held_line(
     length: f32,
     parted: bool,
 ) -> Option<LineTimes> {
-    use procraft_engine::brush::{Brush, Rendering, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Rendering, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const SIDE: u32 = 1024;
     const CANVAS: u32 = 4096;
@@ -2594,7 +2594,7 @@ fn drag_a_held_line(
 /// slower than in the rectangle; where the GPU spent a while on the rectangle (over 3 ms past the
 /// level line's: a tablet's), it spends under half that past it; the slanting line costs little
 /// more than the level one; and the line laid trails the pen by two moves at most. (`PCQ_ONLY=pen,pen-rule,pastel` picks brushes.)
-/// `cargo test -p procraft-core --release held_line_drag_steps -- --ignored --nocapture --test-threads 1`
+/// `cargo test -p menrva-core --release held_line_drag_steps -- --ignored --nocapture --test-threads 1`
 #[test]
 #[ignore]
 fn held_line_drag_steps() {
@@ -2653,9 +2653,9 @@ fn held_line_drag_steps() {
 /// where the line's stamps reach in parts along it if `parted`, else in the rectangle about them;
 /// the round pen building up by its rule if `rule`.
 fn held_line_pictures(parted: bool, rule: bool) -> Option<(Vec<Vec<u8>>, u64)> {
-    use procraft_engine::brush::{Brush, Rendering, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Rendering, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     const SIDE: u32 = 512;
     const CANVAS: u32 = 2048;
     let s = session(CANVAS, SIDE)?;
@@ -2763,7 +2763,7 @@ fn a_long_held_line_dragged_about_is_made_again_in_parts_along_it_and_shows_the_
 /// arc's line and the box's quadrilateral first.
 #[test]
 fn the_phone_offers_its_own_kinds_for_each_stroke_drawn() {
-    use procraft_engine::quickshape::{ShapeKind as K, recognise};
+    use menrva_engine::quickshape::{ShapeKind as K, recognise};
     let pts = |f: &dyn Fn(f32) -> (f32, f32), n: usize| -> Vec<Vec2> {
         (0..=n).map(|i| f(i as f32 / n as f32)).map(|(x, y)| Vec2::new(x, y)).collect()
     };
@@ -2848,9 +2848,9 @@ fn the_phone_offers_its_own_kinds_for_each_stroke_drawn() {
 /// frames and undo with it). Must fail with the canvas made at the k wanted.
 #[test]
 fn a_moving_shape_s_smaller_canvas_is_coarser_where_the_memory_free_is_short() {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     const WINDOW: u32 = 1024;
     let Some(s) = session(2048, WINDOW) else { return };
@@ -2936,16 +2936,16 @@ fn a_moving_shape_s_smaller_canvas_is_coarser_where_the_memory_free_is_short() {
 /// GPU's memory beside the canvas where it is shown from a smaller canvas the canvas's size (zoomed
 /// to a canvas pixel a screen pixel, k = 1), against what `ShapeAside::bytes` reckons it takes: the
 /// GPU's allocations before the stroke, with the stroke held, and at their most as the shape moves.
-/// `cargo test -p procraft-core --lib a_wet_dual_moving_shape_s_memory -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib a_wet_dual_moving_shape_s_memory -- --ignored --nocapture`
 #[test]
 #[ignore = "a measure: run alone"]
 fn a_wet_dual_moving_shape_s_memory() {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::profile::Profile;
-    use procraft_engine::view::View;
-    use procraft_gpu::wgpu;
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::profile::Profile;
+    use menrva_engine::view::View;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     let allocated = || gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes);
     if allocated().is_none() {
         println!("this GPU's backend tells nothing of its allocations");

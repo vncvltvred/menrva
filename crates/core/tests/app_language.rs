@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use procraft_core::{Plugins, configure_app_language, tr, trf};
+use menrva_core::{Plugins, configure_app_language, tr, trf};
 
 const VIEW_TOOLS: &str = "io.github.artcraftandroid.view-tools";
 

@@ -245,7 +245,7 @@ fn only_a_folder_noted_as_a_new_canvas_is_taken_and_its_note_goes_with_its_first
     assert!(finished > 0, "no first save put in place as the gallery looked");
     // an artwork file unpacked
     let zip = root.join("artwork.zip");
-    let mut w = procraft_engine::zip::ZipWriter::new();
+    let mut w = menrva_engine::zip::ZipWriter::new();
     w.add("artwork.json", doc("Shared").as_bytes());
     w.add("timelapse/frame-000000.jpg", b"frame");
     fs::write(&zip, w.finish()).unwrap();
@@ -256,7 +256,7 @@ fn only_a_folder_noted_as_a_new_canvas_is_taken_and_its_note_goes_with_its_first
     ));
     assert!(!note(&unpacked), "kept by an artwork file unpacked");
     // a model's artwork unpacked
-    let mut w = procraft_engine::zip::ZipWriter::new();
+    let mut w = menrva_engine::zip::ZipWriter::new();
     w.add("artwork.json", doc("Model").as_bytes());
     w.add("model.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
     fs::write(&zip, w.finish()).unwrap();

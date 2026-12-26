@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_engine::document::LayerId;
-use procraft_gpu::Gpu;
+use menrva_engine::document::LayerId;
+use menrva_gpu::Gpu;
 
 use crate::CanvasSession;
 
@@ -318,7 +318,7 @@ fn undo_steps_kept_compressed_put_layers_back_exactly() {
                 canvas.write_layer(LayerId(*id), other.clone());
                 canvas.render(gpu, &mut st.doc, None);
             }
-            let part = procraft_engine::geom::IRect::new(13, 7, (w as i32) - 29, (h as i32) * 2 / 3);
+            let part = menrva_engine::geom::IRect::new(13, 7, (w as i32) - 29, (h as i32) * 2 / 3);
             let n = part.width() as usize * part.height() as usize * 4;
             let doc = st.doc.clone();
             canvas.write_layer_parts_and_document(vec![(LayerId(ids[0]), part, vec![90; n])], doc);
@@ -326,7 +326,7 @@ fn undo_steps_kept_compressed_put_layers_back_exactly() {
             // and two small steps after, so those above are old enough to be kept compressed
             for _ in 0..2 {
                 let doc = st.doc.clone();
-                let dot = procraft_engine::geom::IRect::new(0, 0, 1, 1);
+                let dot = menrva_engine::geom::IRect::new(0, 0, 1, 1);
                 canvas.write_layer_parts_and_document(vec![(LayerId(ids[3]), dot, vec![5; 4])], doc);
                 canvas.render(gpu, &mut st.doc, None);
             }
@@ -536,7 +536,7 @@ fn an_exported_artwork_carries_no_undo_history_and_opens_as_before() {
 
     // the art alone, as packages always were
     let bytes = std::fs::read(&package).unwrap();
-    let zip = procraft_engine::zip::ZipReader::new(&bytes).unwrap();
+    let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
     let names: Vec<&str> = zip.names().collect();
     assert!(names.contains(&"Document.archive"), "{names:?}");
     assert!(
@@ -550,7 +550,7 @@ fn an_exported_artwork_carries_no_undo_history_and_opens_as_before() {
     println!("package {} bytes, the undo history left on the device {left} bytes", bytes.len());
     drop(zip);
     // the reader every version has opened packages with
-    let read = procraft_engine::native::read(&bytes).unwrap();
+    let read = menrva_engine::native::read(&bytes).unwrap();
     assert_eq!(read.pixels.len(), 1);
     assert_eq!(read.pixels[0].1, cropped[0]);
 
@@ -617,7 +617,7 @@ fn the_autosave_writes_every_layer_exactly() {
 /// The GPU's memory used before and let go: textures `w` × `h` filled with a colour and buffers of
 /// another picture's rows, as an artwork opened before (or its preview) leaves it.
 fn memory_used_before(gpu: &Gpu, w: u32, h: u32) {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("used") });
     let textures: Vec<wgpu::Texture> = (0..6)
         .map(|k| {
@@ -775,7 +775,7 @@ fn painted_to_its_edges(w: u32, h: u32) -> Vec<u8> {
 /// texture cleared as it is made, the layer comes back and saves exactly.
 #[test]
 fn an_artwork_opened_where_new_textures_start_stale_comes_back_and_saves_exactly() {
-    use procraft_gpu::{STALE, StaleTextures};
+    use menrva_gpu::{STALE, StaleTextures};
     let Some(gpu) = gpu() else { return };
     gpu.draw_copies(false);
     let mut wrong = Vec::new();
@@ -834,7 +834,7 @@ fn an_artwork_opened_where_new_textures_start_stale_comes_back_and_saves_exactly
 /// saving and after opening, on whichever backend runs the test (`WGPU_BACKEND`).
 #[test]
 fn a_crop_saved_and_opened_where_new_textures_come_stale_keeps_nothing_the_memory_held() {
-    use procraft_gpu::{STALE, StaleTextures};
+    use menrva_gpu::{STALE, StaleTextures};
     let Some(gpu) = gpu() else { return };
     if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         assert_eq!(gpu.stale_textures(), StaleTextures::Cleared, "a computer's GPU clears its new textures");
@@ -851,8 +851,8 @@ fn a_crop_saved_and_opened_where_new_textures_come_stale_keeps_nothing_the_memor
     ];
     let (mut wrong, mut stale_seen) = (Vec::new(), Vec::new());
     for (k, (what, [x, y, cw, ch], angle, size)) in crops.into_iter().enumerate() {
-        let c = procraft_engine::crop::crop([x, y, cw, ch], angle, size);
-        let expected: Vec<Vec<u8>> = want.iter().map(|p| procraft_engine::crop::resample(p, w, h, &c)).collect();
+        let c = menrva_engine::crop::crop([x, y, cw, ch], angle, size);
+        let expected: Vec<Vec<u8>> = want.iter().map(|p| menrva_engine::crop::resample(p, w, h, &c)).collect();
         // moved by whole pixels every pixel comes across as it was; resampled on the GPU, its float
         // sums may round a level apart from the CPU's
         let most = if c.whole_pixels().is_some() { 0 } else { 1 };
@@ -960,7 +960,7 @@ fn the_version_before_a_run_and_before_a_crop_is_kept_and_comes_back_exactly() {
 }
 
 /// What clearing each new texture as it is made costs, now that every GPU of a computer does (see
-/// `procraft_gpu::stale`), on the canvas of the Discord report above (2048 × 2220, six layers): how
+/// `menrva_gpu::stale`), on the canvas of the Discord report above (2048 × 2220, six layers): how
 /// many textures strokes, undo, a crop and opening make, and what a layer-sized texture's clear
 /// takes on this GPU beside making one wgpu clears itself (printed). Bounds: the clear under 15 ms
 /// a texture (a GT 710 writes the 18 MB in about 1.5), and a stroke making no more than two.
@@ -968,7 +968,7 @@ fn the_version_before_a_run_and_before_a_crop_is_kept_and_comes_back_exactly() {
 fn clearing_each_new_texture_as_it_is_made_costs_little_beside_what_makes_them() {
     use crate::tests::sample;
     use crate::{PointerKind, ToolKind};
-    use procraft_gpu::{StaleTextures, wgpu};
+    use menrva_gpu::{StaleTextures, wgpu};
     let Some(gpu) = gpu() else { return };
     let (w, h) = (2048, 2220);
     let mut kinds = pictures(w, h);
@@ -1067,7 +1067,7 @@ fn clearing_each_new_texture_as_it_is_made_costs_little_beside_what_makes_them()
 /// that holds it every layer comes back exactly.
 #[test]
 fn an_artwork_past_what_the_gpu_holds_keeps_its_files_as_they_were() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let Some(gpu) = gpu() else { return };
     let small = match Gpu::headless_limited(wgpu::Limits {
         max_texture_dimension_2d: 4096,
@@ -1121,7 +1121,7 @@ fn layers_wet_painted_and_smudged_save_and_open_as_they_show() {
         {
             let mut st = s.shared.lock();
             st.window_size = (w, h);
-            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.view = Some(menrva_engine::view::View::fit((w, h), (w, h)));
         }
         let wet = {
             let st = s.shared.lock();

@@ -1,7 +1,7 @@
 //! Explicit, separate local interpolation study. Estimated colors never
 //! replace the selected atlas row or modify the brush, profile or document.
 use egui::{TextEdit,Ui,Sense,vec2,Color32};
-use procraft_core::munsell::{chips,notation,source_metrics,estimate::{Hvc,Estimate,ChromaMap,forward,inverse,reduce_chroma}};
+use menrva_core::munsell::{chips,notation,source_metrics,estimate::{Hvc,Estimate,ChromaMap,forward,inverse,reduce_chroma}};
 use crate::colours::{of_hex,srgb};
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
@@ -164,7 +164,7 @@ mod tests{
     use super::*;
     #[test]
     fn native_local_estimate_panel_actual_calculate_gamut_inverse_and_stale_refusal(){
-        let candidate=procraft_core::munsell::lookup_notation("5R 5/4").unwrap();
+        let candidate=menrva_core::munsell::lookup_notation("5R 5/4").unwrap();
         let ctx=egui::Context::default();
         let mut s=EstimateState::default();
         let frame=|s:&mut EstimateState,events:Vec<egui::Event>|{

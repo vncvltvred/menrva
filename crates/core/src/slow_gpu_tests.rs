@@ -6,10 +6,10 @@
 
 use std::time::Instant;
 
-use procraft_engine::brush::Brush;
-use procraft_engine::profile::Profile;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::brush::Brush;
+use menrva_engine::profile::Profile;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
@@ -89,7 +89,7 @@ struct Drawn {
     held_most_mb: u64,
     laid: bool,
     /// What the frame that laid the most of the stroke's work laid (see the canvas's `RenderNote`).
-    worst: procraft_gpu::RenderNote,
+    worst: menrva_gpu::RenderNote,
 }
 
 /// A fast stroke (`samples` pen samples 4 ms apart, zigzagging across the canvas, a frame every four
@@ -114,14 +114,14 @@ fn draw(s: &CanvasSession, samples: usize) -> Drawn {
     };
     let before = held(s);
     let mut held_most = before;
-    let mut worst = procraft_gpu::RenderNote::default();
-    let frame = |s: &CanvasSession, held_most: &mut u64, worst: &mut procraft_gpu::RenderNote| -> bool {
+    let mut worst = menrva_gpu::RenderNote::default();
+    let frame = |s: &CanvasSession, held_most: &mut u64, worst: &mut menrva_gpu::RenderNote| -> bool {
         let (more, note) = {
             let mut st = s.shared.lock();
             st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, Profile::Srgb, began);
             let c = st.canvas.as_deref();
             let more = st.needs_frame || c.is_some_and(|c| c.lays_over_frames() || c.catching_up());
-            (more, c.map(procraft_gpu::Canvas::last_render).unwrap_or_default())
+            (more, c.map(menrva_gpu::Canvas::last_render).unwrap_or_default())
         };
         if note.in_place + note.dry > worst.in_place + worst.dry {
             *worst = note;
@@ -145,7 +145,7 @@ fn draw(s: &CanvasSession, samples: usize) -> Drawn {
     let screen = |p: (f32, f32)| {
         let st = s.shared.lock();
         let view = st.view.expect("a view");
-        let at = view.to_screen().apply(procraft_engine::geom::Vec2::new(p.0, p.1));
+        let at = view.to_screen().apply(menrva_engine::geom::Vec2::new(p.0, p.1));
         (at.x, at.y)
     };
     let (mut x, mut y, mut dx, mut dy) = (w * 0.2, h * 0.3, 9.0f32, 6.0f32);
@@ -160,7 +160,7 @@ fn draw(s: &CanvasSession, samples: usize) -> Drawn {
     };
     let mut frames = 0;
     let mut drawing_most_ms = 0.0f64;
-    let ms = |note: &procraft_gpu::RenderNote| (note.in_place + note.dry) as f64 / MALI_GL_RATE;
+    let ms = |note: &menrva_gpu::RenderNote| (note.in_place + note.dry) as f64 / MALI_GL_RATE;
     s.stroke_begin(PointerKind::Stylus, vec![pen(screen((x, y)), 0)]);
     let mut batch = Vec::new();
     for k in 1..samples {
@@ -175,7 +175,7 @@ fn draw(s: &CanvasSession, samples: usize) -> Drawn {
         if k % 4 == 0 {
             s.stroke_add(std::mem::take(&mut batch));
             frame(s, &mut held_most, &mut worst);
-            let note = s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::last_render).unwrap_or_default();
+            let note = s.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::last_render).unwrap_or_default();
             drawing_most_ms = drawing_most_ms.max(ms(&note));
             frames += 1;
         }
@@ -347,23 +347,23 @@ fn a_heavy_brush_after_a_light_one_on_a_slow_built_in_gpu_is_sent_in_short_piece
     let began = Instant::now();
     // a frame, a while after the last and never waiting for the GPU: what it laid, and whether more
     // is to come
-    let frame = |s: &CanvasSession| -> (procraft_gpu::RenderNote, bool) {
+    let frame = |s: &CanvasSession| -> (menrva_gpu::RenderNote, bool) {
         std::thread::sleep(std::time::Duration::from_millis(8));
         let mut st = s.shared.lock();
         st.needs_frame = true;
         st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, Profile::Srgb, began);
         let c = st.canvas.as_deref();
         let more = c.is_some_and(|c| c.lays_over_frames() || c.catching_up());
-        (c.map(procraft_gpu::Canvas::last_render).unwrap_or_default(), more)
+        (c.map(menrva_gpu::Canvas::last_render).unwrap_or_default(), more)
     };
     let (w, h) = (CANVAS.0 as f32, CANVAS.1 as f32);
     // a stroke of `samples` pen samples zigzagging across the canvas, `at_once` of them a frame, then
     // frames until it is all laid: what each frame laid, and whether all of it was
-    let stroke = |s: &CanvasSession, samples: usize, at_once: usize| -> (Vec<procraft_gpu::RenderNote>, bool) {
+    let stroke = |s: &CanvasSession, samples: usize, at_once: usize| -> (Vec<menrva_gpu::RenderNote>, bool) {
         let screen = |p: (f32, f32)| {
             let st = s.shared.lock();
             let view = st.view.expect("a view");
-            let at = view.to_screen().apply(procraft_engine::geom::Vec2::new(p.0, p.1));
+            let at = view.to_screen().apply(menrva_engine::geom::Vec2::new(p.0, p.1));
             (at.x, at.y)
         };
         let pen = |p: (f32, f32), k: usize| PenSample {
@@ -405,7 +405,7 @@ fn a_heavy_brush_after_a_light_one_on_a_slow_built_in_gpu_is_sent_in_short_piece
         }
         (notes, laid)
     };
-    let model = |rate: f64| procraft_gpu::SlowModel {
+    let model = |rate: f64| menrva_gpu::SlowModel {
         in_place_rate: rate,
         dry_rate: rate,
         render_ms: 4.0,
@@ -414,11 +414,11 @@ fn a_heavy_brush_after_a_light_one_on_a_slow_built_in_gpu_is_sent_in_short_piece
     };
     let dual_wet = |b: &Brush| b.secondary.is_some() && b.mixes_wet();
     // the lighter brush, and frames until the GPU is seen done with it (its rates known)
-    procraft_gpu::model_slow(&device, Some(model(LIGHT_RATE)));
+    menrva_gpu::model_slow(&device, Some(model(LIGHT_RATE)));
     let name = choose(&s, dual_wet, 19.0, |_| {}).expect("a dual wet brush");
     s.set_color(0.2, 0.1, 0.5);
     let (light_notes, light_laid) = stroke(&s, 480, 240);
-    let mut light = procraft_gpu::RenderNote::default();
+    let mut light = menrva_gpu::RenderNote::default();
     for _ in 0..500 {
         light = frame(&s).0;
         if light.in_place_rate.is_some() && light.dry_rate.is_some() {
@@ -433,12 +433,12 @@ fn a_heavy_brush_after_a_light_one_on_a_slow_built_in_gpu_is_sent_in_short_piece
         light_frame as f64 / LIGHT_RATE
     );
     // the heavy one
-    procraft_gpu::model_slow(&device, Some(model(BUILT_IN_RATE)));
+    menrva_gpu::model_slow(&device, Some(model(BUILT_IN_RATE)));
     choose(&s, dual_wet, 120.0, |_| {}).expect("a dual wet brush");
     s.set_color(0.6, 0.2, 0.1);
     let (notes, laid) = stroke(&s, 600, 200);
     let (in_place, dry) = s.shared.lock().canvas.as_mut().map(|c| c.take_piece_most()).unwrap_or_default();
-    procraft_gpu::model_slow(&device, None);
+    menrva_gpu::model_slow(&device, None);
     let ms = |work: u64| work as f64 / BUILT_IN_RATE;
     let submission_ms = ms(in_place + dry);
     let worst = notes.iter().copied().max_by_key(|n| n.in_place + n.dry).unwrap_or_default();

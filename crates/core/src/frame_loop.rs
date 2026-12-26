@@ -7,8 +7,8 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::Shared;
 use crate::activity::Counts;
@@ -84,7 +84,7 @@ pub(crate) fn on_screen(
     Some(crate::stroke_lag::OnScreen { at: latch.checked_add(after)?, told: false })
 }
 
-/// The most work of strokes' stamps a frame lays (see [`procraft_gpu::Canvas::last_render`]) and
+/// The most work of strokes' stamps a frame lays (see [`menrva_gpu::Canvas::last_render`]) and
 /// counts as light (see [`InFlight`]): a quarter of a mega of work, as many pixels of a pen's dots
 /// (a 12 px pen's frame lays some 20k), less than any stamp of paint laid in place (each 256k
 /// besides its pixels: wet paint, smudges and blends are never light).
@@ -92,7 +92,7 @@ pub(crate) const LIGHT_WORK: u64 = 256 << 10;
 
 /// Whether a frame that laid `note` (none: it showed no canvas) laid light work: little of
 /// strokes' stamps (see [`LIGHT_WORK`]), none left for the frames after.
-pub(crate) fn light(note: Option<procraft_gpu::RenderNote>) -> bool {
+pub(crate) fn light(note: Option<menrva_gpu::RenderNote>) -> bool {
     note.is_none_or(|n| !n.left && n.in_place.saturating_add(n.dry) <= LIGHT_WORK)
 }
 
@@ -113,7 +113,7 @@ pub(crate) enum Load {
 impl Load {
     /// Of a frame that laid `note` (none: it showed no canvas); `composited`: it made the picture
     /// again anywhere, or showed something else than the flat canvas.
-    pub(crate) fn of(note: Option<procraft_gpu::RenderNote>, composited: bool) -> Load {
+    pub(crate) fn of(note: Option<menrva_gpu::RenderNote>, composited: bool) -> Load {
         match note {
             Some(n) if !composited && !n.left && n.in_place == 0 && n.dry == 0 => Load::View,
             n if light(n) => Load::Light,
@@ -294,7 +294,7 @@ pub(crate) enum Ended {
     /// render thread makes a new one (see `render.rs`).
     Lost,
     /// The canvas's display was found to draw nothing on its Vulkan device (see
-    /// [`procraft_gpu::Canvas::check_display`]): the render thread shows it on OpenGL ES instead,
+    /// [`menrva_gpu::Canvas::check_display`]): the render thread shows it on OpenGL ES instead,
     /// as where Vulkan couldn't make the canvas (see `device::lost::canvas_failed`).
     Unshown,
 }
@@ -308,7 +308,7 @@ pub(crate) const UNSHOWN: &str = "the canvas's display drew nothing on this GPU"
 /// line in the log is all that comes of it).
 fn unshown(st: &crate::State) -> bool {
     let (Some(canvas), Some(gpu)) = (st.canvas.as_ref(), st.gpu.as_ref()) else { return false };
-    canvas.display_blank() && crate::device::canvas_retried(gpu, &procraft_gpu::GpuError::Failed(UNSHOWN.to_owned()))
+    canvas.display_blank() && crate::device::canvas_retried(gpu, &menrva_gpu::GpuError::Failed(UNSHOWN.to_owned()))
 }
 
 /// Draws frames into `screen` as they are asked for until the session says stop, or its device is
@@ -409,7 +409,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 // it. (Work done a part a render, remaking the caches, goes on as fast as it can
                 // then; timed to the refreshes, a part each. Not the history's packing, which its
                 // own thread does: frames drawn back to back while it worked showed nothing new.)
-                let working = st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::wants_frame);
+                let working = st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::wants_frame);
                 let spacing = st.frame_spacing.filter(|_| !working);
                 let next = match planned {
                     Some((_, plan)) => Some(plan.begin),
@@ -545,7 +545,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 st.trim_memory_now();
             }
             #[cfg(test)]
-            let (input_began, work_before) = (Instant::now(), procraft_gpu::work_here());
+            let (input_began, work_before) = (Instant::now(), menrva_gpu::work_here());
             shared.take_queued_input(st);
             #[cfg(test)]
             let input_took = input_began.elapsed();
@@ -560,14 +560,14 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 lag.image_waited(image_waited);
                 lag.gathered(Instant::now());
             }
-            let waited = procraft_gpu::gpu_waited_here();
+            let waited = menrva_gpu::gpu_waited_here();
             #[cfg(test)]
             let draw_began = Instant::now();
             // (what it sends waits for none of the GPU's work before it, the touches waiting on the
             // canvas: that is waited for below, once it is let go)
-            let waits_for_none = procraft_gpu::waits_for_none();
+            let waits_for_none = menrva_gpu::waits_for_none();
             sent_to = st.gpu.clone();
-            let composites = st.canvas.as_deref().map(procraft_gpu::Canvas::composites);
+            let composites = st.canvas.as_deref().map(menrva_gpu::Canvas::composites);
             st.draw_frame(&view, format, size, profile, started);
             drop(waits_for_none);
             #[cfg(test)]
@@ -586,14 +586,14 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             } else {
                 let canvas = st.canvas.as_deref();
                 let flat = !st.scene_shown() && st.sphere.is_none();
-                let again = !flat || canvas.map(procraft_gpu::Canvas::composites) != composites;
-                Load::of(canvas.map(procraft_gpu::Canvas::last_render), again)
+                let again = !flat || canvas.map(menrva_gpu::Canvas::composites) != composites;
+                Load::of(canvas.map(menrva_gpu::Canvas::last_render), again)
             };
             #[cfg(test)]
             let draw_took = draw_began.elapsed();
             #[cfg(test)]
             holds::shown(st.stroke.is_some().then_some(st.drawn_at));
-            let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
+            let waited = menrva_gpu::gpu_waited_here().saturating_sub(waited);
             gpu_waited = waited;
             shared.stroke_lag.lock().drawn(st.canvas.as_deref());
             shared.lands_on.note(st);
@@ -607,14 +607,14 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             took = held.elapsed();
             #[cfg(test)]
             if let Some(frames) = st.laid_beside.frames.as_mut() {
-                frames.push((procraft_gpu::work_here().since(work_before), took));
+                frames.push((menrva_gpu::work_here().since(work_before), took));
             }
             #[cfg(test)]
             holds::note(
                 took,
                 waited,
                 (input_took, draw_took),
-                st.canvas.as_deref().map(procraft_gpu::Canvas::last_render),
+                st.canvas.as_deref().map(menrva_gpu::Canvas::last_render),
             );
             // a second display showing the canvas draws it again now
             shared.wake.notify_all();
@@ -721,7 +721,7 @@ pub(crate) mod holds {
     use std::time::Duration;
 
     /// The longest hold, its wait for the GPU, all the holds together, how many, and the strokes'
-    /// work their renders laid (see `procraft_gpu::RenderNote`).
+    /// work their renders laid (see `menrva_gpu::RenderNote`).
     pub(crate) type Holds = (Duration, Duration, Duration, u64, (u64, u64));
 
     static HOLDS: Mutex<Holds> = Mutex::new((Duration::ZERO, Duration::ZERO, Duration::ZERO, 0, (0, 0)));
@@ -735,7 +735,7 @@ pub(crate) mod holds {
         took: Duration,
         waited: Duration,
         parts: (Duration, Duration),
-        laid: Option<procraft_gpu::RenderNote>,
+        laid: Option<menrva_gpu::RenderNote>,
     ) {
         let mut h = HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if took > h.0 {
@@ -886,7 +886,7 @@ mod tests {
     #[test]
     fn a_frame_shows_the_view_alone_where_nothing_was_laid_or_composited() {
         let note = |in_place: u64, dry: u64, left: bool| {
-            Some(procraft_gpu::RenderNote { in_place, dry, left, ..Default::default() })
+            Some(menrva_gpu::RenderNote { in_place, dry, left, ..Default::default() })
         };
         assert_eq!(Load::of(note(0, 0, false), false), Load::View);
         assert_eq!(Load::of(note(0, 0, false), true), Load::Light, "composited");
@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn a_frame_is_light_by_the_work_it_laid() {
         let note = |in_place: u64, dry: u64, left: bool| {
-            Some(procraft_gpu::RenderNote { in_place, dry, left, ..Default::default() })
+            Some(menrva_gpu::RenderNote { in_place, dry, left, ..Default::default() })
         };
         assert!(super::light(None));
         assert!(super::light(note(0, 0, false)));
@@ -965,11 +965,11 @@ mod tests {
     /// long it waited.
     #[test]
     fn a_wait_on_the_gpu_counts_for_the_thread_that_waits() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
-        let before = procraft_gpu::gpu_waited_here();
-        let other = std::thread::spawn(procraft_gpu::gpu_waited_here).join().expect("a thread");
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
+        let before = menrva_gpu::gpu_waited_here();
+        let other = std::thread::spawn(menrva_gpu::gpu_waited_here).join().expect("a thread");
         let _ = gpu.wait();
-        let after = procraft_gpu::gpu_waited_here();
+        let after = menrva_gpu::gpu_waited_here();
         assert!(after >= before, "{after:?} {before:?}");
         assert_eq!(other, Duration::ZERO, "another thread's count is its own");
     }

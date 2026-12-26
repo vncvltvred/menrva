@@ -40,7 +40,7 @@ public abstract class UniffiBindgen extends DefaultTask {
         getExecOperations().exec(spec -> {
             spec.setWorkingDir(getWorkspaceDir().get());
             spec.commandLine(
-                getCargo().get(), "run", "--quiet", "--locked", "-p", "procraft-bindgen", "--",
+                getCargo().get(), "run", "--quiet", "--locked", "-p", "menrva-bindgen", "--",
                 "generate", getLibrary().get().getAsFile().getAbsolutePath(), "--language", "kotlin", "--out-dir", out.getAbsolutePath(), "--no-format");
         });
     }

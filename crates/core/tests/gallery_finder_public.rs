@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use procraft_core::{FinderCompletion, FinderError, FinderIndex, FinderSort, FinderWorker};
+use menrva_core::{FinderCompletion, FinderError, FinderIndex, FinderSort, FinderWorker};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};

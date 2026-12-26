@@ -9,7 +9,7 @@
 //! those it stands for laid over one another, no further apart than [`TIP_GAP`] of their size. The
 //! line shows up to the pen; what it settles to, and the stroke itself, are laid whole as ever.
 
-use procraft_engine::brush::Rendering;
+use menrva_engine::brush::Rendering;
 
 use super::{Canvas, IRect, Op, Paced, StampInstance, TIP_WORK_LEAST, by_rule, stamps_work};
 

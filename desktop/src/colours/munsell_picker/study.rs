@@ -2,7 +2,7 @@
 //! Neither a ramp nor the comparative neutral backing is a mixing formula.
 //! All picks remain staged; the original Munsell Use action owns commitment.
 use egui::{Align2, Color32, Id, Key, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     Palettes,
     munsell::{
         MunsellChip, Reference, chips, display_difference, hue_label, lookup_notation, lower_chroma_in_gamut,
@@ -648,7 +648,7 @@ mod tests {
     use super::*;
     use crate::colours::{Colours, HEADER_HEIGHT, Mode, to_hex};
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
-    use procraft_core::CanvasSession;
+    use menrva_core::CanvasSession;
 
     #[test]
     fn munsell_native_studio_measurement_extra_row_actual_click_in_compact_picker() {
@@ -713,6 +713,7 @@ mod tests {
         assert_eq!(p.current, Some(current));
         assert_eq!(palettes.list(), prior);
         assert_eq!(palettes.default_palette(), default);
+
         assert_eq!(p.candidate, candidate);
         assert_eq!(p.current, Some(current));
         assert_eq!(palettes.list(), prior);

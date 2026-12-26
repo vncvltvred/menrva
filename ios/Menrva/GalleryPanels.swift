@@ -315,7 +315,7 @@ struct ImageFormats: View {
                         if i > 0 {
                             Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
                         }
-                        Text(verbatim: formats[i])
+                        Text(verbatim: GalleryModel.formatTitle(formats[i]))
                             .font(.system(size: 17))
                             .foregroundStyle(formats[i] == off ? Pc.actionsDisabled : Pc.panelTitle)
                             .padding(.leading, 16)
@@ -395,7 +395,7 @@ struct AboutApp: View {
                 }
                 .frame(width: 300, height: 300)
                 .clipShape(RoundedRectangle(cornerRadius: 67, style: .circular))
-                Text(verbatim: tr("ProCraft"))
+                Text(verbatim: tr("Menrva"))
                     .font(.system(size: 64, weight: .bold))
                     .foregroundStyle(Color.white)
                     .lineLimit(1)

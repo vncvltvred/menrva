@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.APP_BRAND
+import io.github.artcraftandroid.procraft.brandFormatLabel
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -241,7 +243,7 @@ fun PocketGallery(vm: PocketViewModel) {
                         swipeActions = listOf(
                             {
                                 val dirs = artworksOf(vm.items, listOf(item.dir)).map { it.dir }
-                                shareAt.at?.let { at -> vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, dirs, f) { tell(tr("The artwork couldn't be shared.")) } } }), at, screenHeight) }
+                                shareAt.at?.let { at -> vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(brandFormatLabel(f)) { vm.shareArtworks(context, dirs, f) { tell(tr("The artwork couldn't be shared.")) } } }), at, screenHeight) }
                                 swiped = null
                             },
                             { vm.duplicateArtworks(listOf(item.dir)); swiped = null },
@@ -282,7 +284,7 @@ fun PocketGallery(vm: PocketViewModel) {
                         val chosen = artworksOf(vm.items, picked).map { it.dir }
                         toolAt[shareSlot].at?.takeIf { chosen.isNotEmpty() }?.let { at ->
                             vm.menu = glassMenu(
-                                listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(f) { vm.shareArtworks(context, chosen, f) { tell(tr("The artworks couldn't be shared.")) } } }),
+                                listOf(GALLERY_SHARE_FORMATS.map { f -> MenuItem(brandFormatLabel(f)) { vm.shareArtworks(context, chosen, f) { tell(tr("The artworks couldn't be shared.")) } } }),
                                 at, screenHeight,
                             )
                         }
@@ -393,7 +395,7 @@ private fun Wordmark(modifier: Modifier) {
     val c = LocalPocketColors.current
     Text(
         buildAnnotatedString {
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("ProCraft") }
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(APP_BRAND) }
             append(" Pocket")
         },
         modifier.height(42.dp), color = c.galleryTitle, letterSpacing = PocketSize.TitleTracking, maxLines = 1,

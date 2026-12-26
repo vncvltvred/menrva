@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::{BrushFileWriting, CanvasSession};
-use procraft_engine::brush::Brush;
-use procraft_engine::brushfile::{Pictures, write_set};
+use menrva_core::{BrushFileWriting, CanvasSession};
+use menrva_engine::brush::Brush;
+use menrva_engine::brushfile::{Pictures, write_set};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -152,7 +152,7 @@ fn a_big_set_is_written_a_brush_at_a_time() {
     let path = dir.join("Big.brushset");
     let took = counted(|| export_set(&s, set, &path));
     let file_bytes = std::fs::metadata(&path).unwrap().len() as usize;
-    let back = procraft_engine::brushfile::read_set(&std::fs::read(&path).unwrap()).expect("the set reads back");
+    let back = menrva_engine::brushfile::read_set(&std::fs::read(&path).unwrap()).expect("the set reads back");
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!(
         "set of {BRUSHES}: heap at its fullest {} KB, {} allocations, {} ms; file {} KB",
@@ -227,7 +227,7 @@ fn a_library_is_written_a_brush_at_a_time() {
             .expect("the library's file");
     });
     let file_bytes = std::fs::metadata(&path).unwrap().len() as usize;
-    let names = procraft_engine::zip::names_in_file(&path).expect("a zip");
+    let names = menrva_engine::zip::names_in_file(&path).expect("a zip");
     let brushes = names.iter().filter(|n| n.ends_with(".brush")).count();
     let _ = std::fs::remove_dir_all(&dir);
     let library: usize = s.brush_library().iter().map(|set| set.brushes.len()).sum();

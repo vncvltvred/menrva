@@ -168,7 +168,7 @@ pub(crate) struct Ended {
     pub(crate) lagged: bool,
 }
 
-/// How far a stroke is laid as a frame leaves it (see `procraft_gpu::Canvas::stroke_left`): the
+/// How far a stroke is laid as a frame leaves it (see `menrva_gpu::Canvas::stroke_left`): the
 /// stamps it has been given, its own and a dual brush's second's, those of them still queued, and
 /// whether the picture is held as it was meanwhile, showing none of it (the stroke laid again).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -187,7 +187,7 @@ impl Laid {
     }
 }
 
-/// A stroke as its pen lifted: which it is (see `procraft_gpu::Canvas::strokes_ended`; none where
+/// A stroke as its pen lifted: which it is (see `menrva_gpu::Canvas::strokes_ended`; none where
 /// nothing of it was left to lay), the stamps it had been given once ended, its own and its
 /// second's, how many were still queued as the lift came, of those given by then, and whether its
 /// end laid it again from its start (as a tapering end does).
@@ -375,7 +375,7 @@ impl StrokeLag {
     }
 
     /// The frame is drawn on `canvas`: how far it leaves each stroke laid.
-    pub(crate) fn drawn(&mut self, canvas: Option<&procraft_gpu::Canvas>) {
+    pub(crate) fn drawn(&mut self, canvas: Option<&menrva_gpu::Canvas>) {
         self.drawn_as(|lifted| {
             let canvas = canvas?;
             let left = canvas.stroke_left(lifted)?;
@@ -619,13 +619,13 @@ impl Stroke {
 }
 
 /// Logs where the GPU's time at the stroke just told went, pass by pass, where the device times its
-/// passes (see `procraft_gpu::Canvas::take_pass_times`): the stroke's frames came as far apart as the
+/// passes (see `menrva_gpu::Canvas::take_pass_times`): the stroke's frames came as far apart as the
 /// GPU's work a frame took, and the line of the stroke says only how long the frames waited. With
 /// it, on any device, what the stroke's renders were counted to lay and how long after a frame was
-/// sent the GPU was seen done with it (see `procraft_gpu::Canvas::take_stroke_work`): a GPU that
+/// sent the GPU was seen done with it (see `menrva_gpu::Canvas::take_stroke_work`): a GPU that
 /// times no passes (OpenGL ES) still tells what its frames were made of, and one that does, how
 /// many pixels each of its milliseconds went through.
-pub(crate) fn tell_passes(passes: Option<&procraft_gpu::PassTimesSaid>, work: &procraft_gpu::WorkSaid) {
+pub(crate) fn tell_passes(passes: Option<&menrva_gpu::PassTimesSaid>, work: &menrva_gpu::WorkSaid) {
     let line = passes_line(passes, work);
     log::info!(target: "strokes", "{line}");
     #[cfg(test)]
@@ -633,7 +633,7 @@ pub(crate) fn tell_passes(passes: Option<&procraft_gpu::PassTimesSaid>, work: &p
 }
 
 /// The line [`tell_passes`] logs.
-fn passes_line(passes: Option<&procraft_gpu::PassTimesSaid>, work: &procraft_gpu::WorkSaid) -> String {
+fn passes_line(passes: Option<&menrva_gpu::PassTimesSaid>, work: &menrva_gpu::WorkSaid) -> String {
     match passes {
         Some(passes) => format!("that stroke's work on the GPU: {}; {}", passes.said(), work.said()),
         None => format!(
@@ -1042,8 +1042,8 @@ mod tests {
         let Some(s) = crate::tests::session(256, 256) else { return };
         let view = crate::tests::window_view(&s, 256);
         let draw = || {
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
         };
         s.shared.set_frames_take_pen(true);
         let t0 = Instant::now();
@@ -1088,8 +1088,8 @@ mod tests {
         let Some(s) = crate::tests::session(1024, 1024) else { return };
         let view = crate::tests::window_view(&s, 256);
         let draw = || {
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
         };
         // a dual brush 320 px across, laying 32 stamps every three pixels
         let found = {
@@ -1178,10 +1178,10 @@ mod tests {
         at(10_169.0);
         s.touch_up(1, pen(180.0, 10_160.0));
         TEST_CLOCK.with(|c| c.set(None));
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
         // (its end may take more frames than one to lay, on a GPU busy with other tests)
         let line = (0..500).find_map(|_| {
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
             let told = TOLD.with(|told| told.borrow_mut().take());
             if told.is_none() {
                 std::thread::sleep(Duration::from_millis(4));
@@ -1231,8 +1231,8 @@ mod tests {
             TEST_CLOCK.with(|c| c.set(Some(5103.0)));
             s.touch_up(1, pen(120.0, 5100.0));
             TEST_CLOCK.with(|c| c.set(None));
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
             let line = TOLD.with(|told| told.borrow_mut().take()).unwrap();
             println!("{line}");
             assert!(line.contains("; event to app 3.0 ms median, 3.0 ms p95, 3.0 ms at most;"), "{line}");
@@ -1343,8 +1343,8 @@ mod tests {
         let Some(s) = crate::tests::session(256, 256) else { return };
         let view = crate::tests::window_view(&s, 256);
         let draw = || {
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
         };
         let stroke = |tool: crate::ToolKind| {
             s.set_tool(tool);
@@ -1397,7 +1397,7 @@ mod tests {
         println!("{smudged}");
         assert!(number(&smudged, " px, ") > 0.0 && smudged.contains(" px laid in place in "), "{smudged}");
         // where the passes aren't timed, the line says so and counts all the same
-        let work = procraft_gpu::WorkSaid { frames: 3, stamps: 30, stamp_pixels: 3000, ..Default::default() };
+        let work = menrva_gpu::WorkSaid { frames: 3, stamps: 30, stamp_pixels: 3000, ..Default::default() };
         let untimed = passes_line(None, &work);
         assert!(
             untimed.starts_with(
@@ -1406,7 +1406,7 @@ mod tests {
             ),
             "{untimed}"
         );
-        let timed = passes_line(Some(&procraft_gpu::PassTimesSaid::default()), &work);
+        let timed = passes_line(Some(&menrva_gpu::PassTimesSaid::default()), &work);
         assert!(timed.contains("nothing timed; counted a frame: 10 stamps over 1k px, "), "{timed}");
     }
 }

@@ -7,7 +7,7 @@
 use crate::scroll::ScrollArea;
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
-use procraft_core::{CanvasSession, LayoutPiece};
+use menrva_core::{CanvasSession, LayoutPiece};
 
 use super::{
     Colours, EMPTY_SLOT, GRABBER, HarmonyKind, Mode, PALETTE_TILE, colours_in_p3, hex_pad, of_hex, rgb_to_hsv, srgb,
@@ -66,7 +66,7 @@ impl Colours {
     /// Where the layout has the window this frame, while a plugin lays the panels out: held by its
     /// grabber, following the pointer (snapping) until let go and kept; else where it was left.
     /// None for where the window is as the app has it; `Err` with its tab, folded.
-    fn laid_out(&mut self, ctx: &egui::Context, height: f32) -> Option<Result<Pos2, procraft_core::PieceShown>> {
+    fn laid_out(&mut self, ctx: &egui::Context, height: f32) -> Option<Result<Pos2, menrva_core::PieceShown>> {
         let layout = self.layout.clone()?;
         layout.set_colours_size(WIDTH, height);
         if self.floating_grab.is_some() {
@@ -408,7 +408,7 @@ impl Colours {
                     let ink = argb(PANEL_TITLE);
                     let name_at = pos2(card.left() + if n == default { 35.0 } else { 12.0 }, tick.y);
                     let more = Rect::from_center_size(pos2(card.right() - 24.0, tick.y), vec2(40.0, 40.0));
-                    let painter=ui.painter_at(card);
+                    let painter = ui.painter_at(card);
                     self.palette_name_field(ui, &painter, n as u32, p, name_at, more, 15.0, ink);
                     look.icon(ui, &icons::MORE, more.center(), 20.0, ink);
                     if ui.interact(more, ui.scope_id().with(("floating palette more", n)), Sense::click()).clicked() {
@@ -506,7 +506,7 @@ fn floating_tiles(ui: &Ui, n: usize, filled: &[(usize, u32)], at: Rect) -> Optio
         let lettering = if rgb_to_hsv(of_hex(rgb))[2] >= 0.85 { Color32::BLACK } else { Color32::WHITE };
         let mut job = egui::text::LayoutJob::default();
         job.append(
-            &procraft_core::colour_name(rgb),
+            &menrva_core::colour_name(rgb),
             0.0,
             egui::TextFormat {
                 font_id: Weight::Regular.font(15.0),

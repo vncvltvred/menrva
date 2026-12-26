@@ -57,7 +57,7 @@ fn zigzag(s: &crate::CanvasSession, seen: f32, (w, h): (u32, u32)) -> [f32; 2] {
         s.stroke_add(batch.to_vec());
     }
     s.stroke_end(vec![]);
-    let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+    let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
     if let Ok(dir) = std::env::var("SPEED_DYN_OUT") {
         let grey: Vec<u8> = px.as_chunks::<4>().0.iter().map(|p| 255 - p[3]).collect();
         let picture = crate::brush_files::sized_gray_png(w, h, &grey);
@@ -90,11 +90,11 @@ fn a_quick_zigzag_fades_where_the_hand_is_quick_at_any_zoom() {
     crate::plugin_migrate_tests::settled(&plugins);
     let mut shares = Vec::new();
     for seen in [0.5_f32, 2.0] {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let size = ((372.0 / seen) as u32, (312.0 / seen) as u32);
         let s = crate::CanvasSession::new(size.0, size.1);
         {
-            use procraft_engine::{geom::Affine, view::View};
+            use menrva_engine::{geom::Affine, view::View};
             let mut st = s.shared.lock();
             st.window_size = ((372.0 * SCALE) as u32, (312.0 * SCALE) as u32);
             st.display_scale = SCALE;

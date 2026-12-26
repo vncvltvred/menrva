@@ -2,7 +2,7 @@
 //! draft or opening this panel; native session admission and commit own it.
 use std::sync::Arc;
 use egui::{ComboBox,Ui};
-use procraft_core::{CanvasSession,tr,wet_material::{CureSettings,WetBristle,WetPigment,WetSettings},
+use menrva_core::{CanvasSession,tr,wet_material::{CureSettings,WetBristle,WetPigment,WetSettings},
     oil_curing::{self as chemistry,Environment,Medium,OilFamily},spectral_palette::Palette};
 use crate::oil_curing_panel::SettingProposal;
 
@@ -19,7 +19,7 @@ impl Default for WetMaterialPanel {
 }
 impl WetMaterialPanel {
     fn oil_study(&mut self,ui:&mut Ui){
-        use procraft_core::oil_studio::{self,FAMILIES,PRESETS};
+        use menrva_core::oil_studio::{self,FAMILIES,PRESETS};
         ui.collapsing(tr("Oil Studio material studies"),|ui|{
             ui.small(tr("Choose an original catalogue study, independent of the current editable RGB brush. This only sets draft virtual transport controls."));
             let mut family=oil_studio::preset(self.study_id).map_or(0,|p|p.family);

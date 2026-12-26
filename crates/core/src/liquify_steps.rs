@@ -7,8 +7,8 @@
 //! the canvas's (`Canvas::liquify_mark`); here are their names and the Adjust amount on either side
 //! of each.
 
-use procraft_engine::document::LayerId;
-use procraft_gpu::Filter;
+use menrva_engine::document::LayerId;
+use menrva_gpu::Filter;
 
 use crate::adjust::LiquifyKind;
 use crate::liquify::LiquifyRun;

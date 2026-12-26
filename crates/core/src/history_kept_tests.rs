@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
-use procraft_gpu::Gpu;
+use menrva_gpu::Gpu;
 use serde_json::Value;
 
 use crate::history_size_tests::{
@@ -710,7 +710,7 @@ fn the_version_kept_before_shares_the_history() {
 /// after the artwork is opened again; and one the layer has still is kept once, with the layer.
 #[test]
 fn a_store_a_step_dried_comes_back_with_it() {
-    use procraft_engine::document::LayerId;
+    use menrva_engine::document::LayerId;
     let Some(gpu) = gpu() else { return };
     let dir = folder("store");
     let s = new_canvas(&gpu, 64, 48);
@@ -730,7 +730,7 @@ fn a_store_a_step_dried_comes_back_with_it() {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
-        assert!(canvas.put_store(gpu, layer, procraft_gpu::STORE_LIT, &planes));
+        assert!(canvas.put_store(gpu, layer, menrva_gpu::STORE_LIT, &planes));
         canvas.mark_changed([layer]);
     }
     assert!(s.save_if_idle(text(&dir)).unwrap());
@@ -753,8 +753,8 @@ fn a_store_a_step_dried_comes_back_with_it() {
 // Append to crates/core/src/history_kept_tests.rs; relies on its existing native helpers.
 #[test]
 fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
-    use procraft_engine::{document::LayerId, geom::Vec2, stroke::Stamp};
-    use procraft_gpu::{StrokeStyle,StrokeTool,TipKind};
+    use menrva_engine::{document::LayerId, geom::Vec2, stroke::Stamp};
+    use menrva_gpu::{StrokeStyle,StrokeTool,TipKind};
     let Some(gpu)=gpu() else {eprintln!("SKIPPED OIL CARRIER");return};
     let dir=folder("oil-live-carrier");
     let s=new_canvas(&gpu,64,48);
@@ -767,7 +767,7 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
         canvas.render(gpu,&mut st.doc,None);
         let visible=canvas.read_layer(gpu,layer).unwrap();
         let planes=canvas.store(layer).map(|store|{
-            assert_eq!(store.kind,procraft_gpu::STORE_OIL_RELIEF);
+            assert_eq!(store.kind,menrva_gpu::STORE_OIL_RELIEF);
             store.planes.iter().map(|p|canvas.read_layer(gpu,*p).unwrap()).collect::<Vec<_>>()
         });
         (visible,planes)
@@ -800,14 +800,14 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     let store_file=crate::layer_store::store_path(&dir,layer);
     let bytes=std::fs::read(&store_file).unwrap();
     let decoded=crate::layer_store::decode(&bytes,(64,48)).unwrap();
-    assert_eq!(decoded.kind,procraft_gpu::STORE_OIL_RELIEF);
+    assert_eq!(decoded.kind,menrva_gpu::STORE_OIL_RELIEF);
     assert_eq!(Some(decoded.planes.clone()),last.1);
     let mut trailing=bytes.clone();trailing.push(0);
     assert!(crate::layer_store::decode(&trailing,(64,48)).is_none());
     let mut malformed=decoded.planes;
     let at=malformed[1].chunks_exact_mut(4).find(|q|q[3]>=8).unwrap();
     at[0]=0;
-    let bytes=crate::layer_store::encode(procraft_gpu::STORE_OIL_RELIEF,(64,48),decoded.layer_hash,&malformed).unwrap();
+    let bytes=crate::layer_store::encode(menrva_gpu::STORE_OIL_RELIEF,(64,48),decoded.layer_hash,&malformed).unwrap();
     assert!(crate::layer_store::decode(&bytes,(64,48)).is_none(),"non-scalar premult amount");
     drop(s);
     let o=opened(&dir,&gpu);
@@ -857,14 +857,14 @@ fn first_party_live_oil_actual_pen_path_pressure_preset_and_explicit_exit() {
     s.set_color(0.7,0.3,0.4);
     let chosen=s.current_brush();
     let recipes=s.brush_library();
-    let layer=procraft_engine::document::LayerId(current(&s));
+    let layer=menrva_engine::document::LayerId(current(&s));
     let actual=|s:&CanvasSession|{
         let mut guard=s.shared.lock();let st=&mut *guard;
         let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
         c.render(g,&mut st.doc,None);
         let visible=c.read_layer(g,layer).unwrap();
         let planes=c.store(layer).map(|o|{
-            assert_eq!(o.kind,procraft_gpu::STORE_OIL_RELIEF);
+            assert_eq!(o.kind,menrva_gpu::STORE_OIL_RELIEF);
             o.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
         });
         (visible,planes)
@@ -926,7 +926,7 @@ fn actual_live_bristle_pen_footprints_and_prediction() {
     s.set_brush_size(0.23);
     s.set_brush_opacity(0.8);
     s.set_color(0.56,0.18,0.09);
-    let layer=procraft_engine::document::LayerId(current(&s));
+    let layer=menrva_engine::document::LayerId(current(&s));
     let original_brush=s.current_brush();
     let actual=||{
         let mut guard=s.shared.lock();let st=&mut *guard;
@@ -1013,7 +1013,7 @@ fn actual_continuous_wet_pressure_ramp_event_density_conserved_geometry(){
             let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
             c.render(g,&mut st.doc,None);
             let store=c.store(layer).expect("actual native material carrier");
-            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            assert_eq!(store.kind,menrva_gpu::STORE_OIL_MATERIAL);
             store.planes.iter().map(|id|c.read_layer(g,*id).unwrap()).collect::<Vec<_>>()
         };
         let stock=planes::validate_full(extent,&raw).unwrap();
@@ -1081,7 +1081,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
         wet_material::{WetSettings,WetPigment,WetReceipt},
         spectral_palette::Palette,
     };
-    use procraft_engine::material_binding::MaterialBinding;
+    use menrva_engine::material_binding::MaterialBinding;
     let gpu=gpu().expect("actual native GPU required for explicit spectral pen witness");
     let dir=folder("bound-spectral-native-pen");
     let [a,b]=spectral_fixture_pair();
@@ -1117,7 +1117,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
         s.shared.lock().canvas.as_ref().unwrap().steps_made()
     }
     fn exact_bound(s:&Snapshot,p:&Palette,revision:u64){
-        assert_eq!(s.kind,Some(procraft_gpu::STORE_OIL_BOUND));
+        assert_eq!(s.kind,Some(menrva_gpu::STORE_OIL_BOUND));
         let bound=s.binding.as_ref().expect("real current bound metadata");
         assert_eq!(bound.revision(),revision);
         assert_eq!(bound.palette().bytes(),Some(p.wire()));
@@ -1155,7 +1155,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     let first_path=([25.,40.],[59.,40.]);
     let s=new_canvas(&gpu,96,96);
     prepare_canvas(&s,[0.8,0.2,0.1]);
-    let layer=procraft_engine::document::LayerId(current(&s));
+    let layer=menrva_engine::document::LayerId(current(&s));
     let before=actual(&s);let old_brush=s.current_brush();let old_color=s.color();
     assert!(!s.has_private_oil_material_for_export());
     let opening_steps=steps(&s);
@@ -1228,7 +1228,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     let bytes=std::fs::read(crate::layer_store::store_path(&dir,layer)).unwrap();
     let saved=crate::layer_store::decode(&bytes,(96,96)).expect("valid actual bound PCSTORE/3");
     assert!(crate::saved_artwork_has_oil_store(&dir.to_string_lossy()),"actual native bound save requires Gallery export disclosure");
-    assert_eq!(saved.kind,procraft_gpu::STORE_OIL_BOUND);
+    assert_eq!(saved.kind,menrva_gpu::STORE_OIL_BOUND);
     assert_eq!(saved.bound_owner,Some(layer));
     assert_eq!(Some(saved.planes),second.raw.clone());
     assert_eq!(saved.material,second.binding);
@@ -1266,7 +1266,7 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     assert!(legacy.set_wet_material_settings(Some(settings)));
     let r_old=paint(&legacy,first_path.0,first_path.1,100.,false);
     let old=actual(&legacy);
-    assert_eq!(old.kind,Some(procraft_gpu::STORE_OIL_MATERIAL));assert!(old.binding.is_none());
+    assert_eq!(old.kind,Some(menrva_gpu::STORE_OIL_MATERIAL));assert!(old.binding.is_none());
     assert!(!r_old.full_spectral&&r_old.palette.is_none());
     conserved(extent,None,&old,r_old);
     assert_eq!(old.raw,first.raw);
@@ -1293,7 +1293,7 @@ fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens(){
         c.render(g,&mut st.doc,None);
         let visible=c.read_layer(g,layer).unwrap();
         let raw=c.store(layer).map(|store|{
-            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            assert_eq!(store.kind,menrva_gpu::STORE_OIL_MATERIAL);
             store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
         });
         (visible,raw)
@@ -1349,7 +1349,7 @@ fn actual_oil_catalogue_draft_changes_native_finite_pen_stock_without_rgb_rebind
     let mut actual_results=Vec::new();
     for id in [11,71]{
         let s=new_canvas(&gpu,96,96);
-        let layer=procraft_engine::document::LayerId(current(&s));
+        let layer=menrva_engine::document::LayerId(current(&s));
         let extent=planes::Extent::new(96,96).unwrap();
         let read=|s:&CanvasSession|{
             let mut guard=s.shared.lock();let st=&mut *guard;
@@ -1403,7 +1403,7 @@ fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
     let dir=folder("wet-material-native");
     let s=new_canvas(&gpu,96,96);
     s.set_brush_size(0.19);s.set_brush_opacity(0.8);
-    let layer=procraft_engine::document::LayerId(current(&s));
+    let layer=menrva_engine::document::LayerId(current(&s));
     let extent=planes::Extent::new(96,96).unwrap();
     let actual=|s:&CanvasSession|{
         let mut guard=s.shared.lock();let st=&mut *guard;
@@ -1411,7 +1411,7 @@ fn actual_wet_material_native_pen_conservation_setting_save_undo_redo(){
         c.render(g,&mut st.doc,None);
         let visible=c.read_layer(g,layer).unwrap();
         let data=c.store(layer).map(|store|{
-            assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);
+            assert_eq!(store.kind,menrva_gpu::STORE_OIL_MATERIAL);
             store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>()
         });
         (visible,data)
@@ -1505,7 +1505,7 @@ fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
     let dir=folder("bound-age-actual-native");
     let extent=planes::Extent::new(96,96).unwrap();
     let s=new_canvas(&gpu,96,96);
-    let original_layer=procraft_engine::document::LayerId(current(&s));
+    let original_layer=menrva_engine::document::LayerId(current(&s));
     s.set_brush_size(0.19);s.set_brush_opacity(0.8);
     let snapshot=|session:&CanvasSession|{
         let mut guard=session.shared.lock();let st=&mut *guard;
@@ -1514,7 +1514,7 @@ fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
         let layer=st.doc.current();
         let visible=canvas.read_layer(g,layer).unwrap();
         let store=canvas.store(layer).expect("actual admitted bound age owner");
-        assert_eq!(store.kind,procraft_gpu::STORE_OIL_BOUND);
+        assert_eq!(store.kind,menrva_gpu::STORE_OIL_BOUND);
         let binding=store.material.as_ref().unwrap().clone();
         let raw=store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
         let owner=planes::Owner::new(layer.0,binding.revision(),extent,planes::PALETTE_LAYOUT).unwrap();
@@ -1680,7 +1680,7 @@ fn actual_bound_aged_material_pen_time_mix_export_both_native_carriers(){
     assert!(gallery.restore_native_backup(&damaged,None,&||false,&|_|{}).is_err());
     assert_eq!(gallery.list(None).len(),1);
     let escaping=backup_root.join("escaping.pcbak");
-    let mut zip=procraft_engine::zip::ZipWriter::new();
+    let mut zip=menrva_engine::zip::ZipWriter::new();
     zip.add_aligned("../escape",&original_doc,1);
     std::fs::write(&escaping,zip.finish()).unwrap();
     assert!(gallery.restore_native_backup(&escaping,None,&||false,&|_|{}).is_err());
@@ -1722,7 +1722,7 @@ fn actual_bound_aged_material_signed_flow_two_ages_leveling_and_both_native_carr
     let dir=folder("bound-aged-native-flow");
     let extent=planes::Extent::new(96,96).unwrap();
     let s=new_canvas(&gpu,96,96);
-    let original_layer=procraft_engine::document::LayerId(current(&s));
+    let original_layer=menrva_engine::document::LayerId(current(&s));
     s.set_brush_size(0.19);s.set_brush_opacity(0.8);
     let snapshot=|session:&CanvasSession|{
         let mut guard=session.shared.lock();let st=&mut *guard;
@@ -1731,7 +1731,7 @@ fn actual_bound_aged_material_signed_flow_two_ages_leveling_and_both_native_carr
         let layer=st.doc.current();
         let visible=canvas.read_layer(g,layer).unwrap();
         let store=canvas.store(layer).expect("actual admitted bound age owner");
-        assert_eq!(store.kind,procraft_gpu::STORE_OIL_BOUND);
+        assert_eq!(store.kind,menrva_gpu::STORE_OIL_BOUND);
         let binding=store.material.as_ref().unwrap().clone();
         let raw=store.planes.iter().map(|p|canvas.read_layer(g,*p).unwrap()).collect::<Vec<_>>();
         let owner=planes::Owner::new(layer.0,binding.revision(),extent,planes::PALETTE_LAYOUT).unwrap();
@@ -1907,7 +1907,7 @@ fn actual_existing_legacy_wet_paint_cannot_be_relabelled_spectral_or_aged(){
         let mut g=s.shared.lock();let st=&mut *g;let layer=st.doc.current();
         let(c,gpu)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
         c.render(gpu,&mut st.doc,None);
-        let store=c.store(layer).unwrap();assert_eq!(store.kind,procraft_gpu::STORE_OIL_MATERIAL);assert!(store.material.is_none());
+        let store=c.store(layer).unwrap();assert_eq!(store.kind,menrva_gpu::STORE_OIL_MATERIAL);assert!(store.material.is_none());
         (c.read_layer(gpu,layer).unwrap(),store.planes.iter().map(|id|c.read_layer(gpu,*id).unwrap()).collect::<Vec<_>>())
     };
     let before=actual(&s);
@@ -1924,7 +1924,7 @@ fn actual_existing_legacy_wet_paint_cannot_be_relabelled_spectral_or_aged(){
 #[test]
 #[ignore = "requires exact local published CIE D65 and 1931 CMF CSVs plus actual native GPU"]
 fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
-    use procraft_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
+    use menrva_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
     let gpu=Gpu::headless().expect("actual native GPU required");
     let bytes=|key:&str|std::fs::read(std::env::var_os(key).expect("local CIE source path")).unwrap();
     let palette=crate::spectral_palette::Palette::authored_four(
@@ -1940,7 +1940,7 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
         let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
         c.render(g,&mut st.doc,None);
         let st=c.store(id).expect("bound store");
-        assert_eq!(st.kind,procraft_gpu::STORE_OIL_BOUND);
+        assert_eq!(st.kind,menrva_gpu::STORE_OIL_BOUND);
         (c.read_layer(g,id).unwrap(), st.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect::<Vec<_>>(),
             st.material.clone().unwrap())
     };
@@ -1975,7 +1975,7 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     assert!(crate::layer_store::decode(&bad,(4,4)).is_none());
     let mut bad=raw.clone();bad.extend_from_slice(&[0]);
     assert!(crate::layer_store::decode(&bad,(4,4)).is_none());
-    assert!(crate::layer_store::encode(procraft_gpu::STORE_OIL_BOUND,(4,4),decoded.layer_hash,&decoded.planes).is_err());
+    assert!(crate::layer_store::encode(menrva_gpu::STORE_OIL_BOUND,(4,4),decoded.layer_hash,&decoded.planes).is_err());
     drop(s);
     let o=opened(&dir,&gpu);
     assert_eq!(actual(&o),second);
@@ -2003,7 +2003,7 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery(){
     let at=corrupt.windows(palette.wire().len()).position(|w|w==palette.wire()).unwrap();
     corrupt[at+16]^=1;
     // Recompute outer CRC so rejection discriminates the inner SHA/body.
-    let len=corrupt.len();let crc=procraft_engine::zip::crc32(&corrupt[..len-4]);corrupt[len-4..].copy_from_slice(&crc.to_le_bytes());
+    let len=corrupt.len();let crc=menrva_engine::zip::crc32(&corrupt[..len-4]);corrupt[len-4..].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(index,corrupt).unwrap();
     let recovered=opened(&dir,&gpu);
     assert_eq!(actual(&recovered),second,"valid independent current PCSTORE survives corrupt history");
@@ -2066,7 +2066,7 @@ fn actual_gallery_earlier_copy_preserves_original_and_typed_old_oil_history(){
     let env=Environment::new(20.,0.5,0.,1.).unwrap();
     {
         let s=new_canvas(&gpu,64,64);
-        id=procraft_engine::document::LayerId(current(&s));
+        id=menrva_engine::document::LayerId(current(&s));
         s.set_brush_size(0.19);s.set_brush_opacity(0.8);
         let settings=WetSettings{drag:0,leveling:0,pickup:0,..WetSettings::default()};
         let cure=CureSettings{
@@ -2164,7 +2164,7 @@ fn actual_gallery_earlier_copy_preserves_original_and_typed_old_oil_history(){
 #[test]
 #[ignore = "requires exact local published CIE D65 and 1931 CMF CSVs plus actual native GPU"]
 fn actual_bound_age_metadata_only_native_history_exact_revision_and_store(){
-    use procraft_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
+    use menrva_engine::{document::LayerId,geom::IRect,material_binding::{MaterialBinding,BlobRef,BlobKind}};
     use crate::{oil_transport_planes as planes,oil_curing_cohorts::Layer,oil_transport::Stock,
         oil_curing::{Formulation,OilFamily,Medium,Environment}};
     let gpu=Gpu::headless().expect("actual age/material GPU required");
@@ -2227,7 +2227,7 @@ fn actual_bound_age_metadata_only_native_history_exact_revision_and_store(){
     // cell. A real age book for cell17 must not admit it under a new outer SHA.
     let mut moved=third.1.clone();
     for plane in &mut moved{for j in 0..4{plane.swap(17*4+j,18*4+j);}}
-    assert!(procraft_gpu::valid_oil_material_planes(&moved,16*16));
+    assert!(menrva_gpu::valid_oil_material_planes(&moved,16*16));
     assert!(crate::layer_store::encode_bound(id,(16,16),opened_store.layer_hash,&moved,&c).is_err());
     let wrong=MaterialBinding::new(2,c.palette().clone(),c.cohorts().cloned()).unwrap();
     assert!(crate::layer_store::encode_bound(id,(16,16),opened_store.layer_hash,&third.1,&wrong).is_err());

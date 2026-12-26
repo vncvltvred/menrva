@@ -1,8 +1,8 @@
 //! The brushes' sample strokes drawn for hundreds of brushes brought in at once, on a GPU that
 //! offers less than most: in bounded memory and time, the device never lost (discord).
 
-use procraft_engine::brush::Brush;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::brush::Brush;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::CanvasSession;
 
@@ -30,7 +30,7 @@ fn picture_of(seed: usize, side: usize) -> Vec<u8> {
 /// place among them) with a shape and a grain of its own, `side` square, and its second's own
 /// where it has one; none with a preview of its own, so the library draws each.
 pub(crate) fn set_of_own_brushes(s: &CanvasSession, count: usize, side: usize) -> Vec<u8> {
-    use procraft_engine::brushfile::{Pictures, write_set};
+    use menrva_engine::brushfile::{Pictures, write_set};
     let stock: Vec<Brush> = {
         let st = s.shared.lock();
         st.library.iter().flat_map(|set| set.brushes.iter().cloned()).collect()

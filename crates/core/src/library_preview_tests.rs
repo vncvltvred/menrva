@@ -226,7 +226,7 @@ fn a_damaged_kept_stroke_is_drawn_again() {
     assert_eq!(counts(&s), (0, 2, 1), "the two damaged drawn again, the whole one from disk");
     drawn_previews::written();
     // written whole again: the same stroke (drawn again, a level apart here and there at most)
-    let (cw, ch) = (procraft_engine::preview::CANVAS.0 as u32, procraft_engine::preview::CANVAS.1 as u32);
+    let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
     let unpack = |png: &[u8]| drawn_previews::unpacked(cw, ch, png).expect("a whole stroke");
     if let Err(e) = drawn_alike(&unpack(&std::fs::read(&files[0]).unwrap()), &unpack(&whole)) {
         panic!("written whole again: {e}");
@@ -283,7 +283,7 @@ fn past_the_most_kept_on_disk_the_least_recently_used_go() {
 /// Prints each time and what the strokes hold. Bounds: after the first time none is drawn again
 /// (the second pass all kept, the restart all from disk), each of those under a fifth of the first
 /// time; memory within its most, disk within its most.
-/// `cargo test -p procraft-core --lib --release library_shows_every_stock_brush -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib --release library_shows_every_stock_brush -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn library_shows_every_stock_brush_first_then_kept() {
@@ -372,8 +372,8 @@ fn the_library_opens_as_it_closed_only_on_the_same_set_of_the_same_library() {
 
 /// The pictures bundled with a release (the archive kept beside the code, its pictures as they
 /// are), made this build's: what the stock brushes' rows show with no stroke drawn.
-fn bundled_archive() -> Option<&'static procraft_engine::zip::ZipReader<'static>> {
-    use procraft_engine::zip::{Ready, ZipReader, ZipWriter};
+fn bundled_archive() -> Option<&'static menrva_engine::zip::ZipReader<'static>> {
+    use menrva_engine::zip::{Ready, ZipReader, ZipWriter};
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/quick-look.zip");
     let kept = std::fs::read(path).ok()?;
     let kept = ZipReader::new(&kept)?;

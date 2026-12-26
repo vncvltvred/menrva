@@ -112,19 +112,19 @@ pub(crate) fn job_switched(key: &str, on: bool) -> bool {
 // ---- GPU compute
 
 /// The plugins' GPU, made the first time one is asked for; none where there is no GPU.
-fn plugin_gpu() -> Option<procraft_gpu::Gpu> {
-    static GPU: OnceLock<Mutex<Option<Option<procraft_gpu::Gpu>>>> = OnceLock::new();
+fn plugin_gpu() -> Option<menrva_gpu::Gpu> {
+    static GPU: OnceLock<Mutex<Option<Option<menrva_gpu::Gpu>>>> = OnceLock::new();
     let mut held = GPU.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // a GPU lost is made again at the next run
     if held.as_ref().is_some_and(|gpu| gpu.as_ref().is_some_and(|g| g.is_lost())) {
         *held = None;
     }
-    held.get_or_insert_with(|| procraft_gpu::Gpu::headless().ok()).clone()
+    held.get_or_insert_with(|| menrva_gpu::Gpu::headless().ok()).clone()
 }
 
 /// The last programs compiled, by their code and keys: a plugin running the same code again
 /// isn't compiled again.
-type Compiled = Vec<((String, Vec<String>), Arc<procraft_gpu::ComputeProgram>)>;
+type Compiled = Vec<((String, Vec<String>), Arc<menrva_gpu::ComputeProgram>)>;
 
 fn compiled() -> &'static Mutex<Compiled> {
     static COMPILED: OnceLock<Mutex<Compiled>> = OnceLock::new();
@@ -161,7 +161,7 @@ impl ComputeRunner for GpuRunner {
         let program = match kept {
             Some(program) => program,
             None => {
-                let checked = procraft_gpu::read_compute(code, keys).map_err(|why| ("bad_code", why))?;
+                let checked = menrva_gpu::read_compute(code, keys).map_err(|why| ("bad_code", why))?;
                 let program = gpu.make_compute(checked).map_err(|e| ("failed", e.to_string()))?;
                 let mut kept = compiled().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.insert(0, (key, Arc::clone(&program)));
@@ -170,14 +170,14 @@ impl ComputeRunner for GpuRunner {
             }
         };
         gpu.run_compute(&program, values, &buffers, items, canvas).map_err(|stop| match stop {
-            procraft_gpu::ComputeStop::Unsupported => {
+            menrva_gpu::ComputeStop::Unsupported => {
                 ("unsupported", "this device's GPU runs no compute code".to_owned())
             }
-            procraft_gpu::ComputeStop::TooBig => ("too_big", "a buffer is more than this GPU holds".to_owned()),
-            procraft_gpu::ComputeStop::Spent => ("spent", "an item's loops ran out of their budget".to_owned()),
-            procraft_gpu::ComputeStop::Cut => ("too_slow", "the GPU took too long: nothing was kept".to_owned()),
-            procraft_gpu::ComputeStop::Lost => ("failed", "the GPU was lost".to_owned()),
-            procraft_gpu::ComputeStop::Failed(why) => ("failed", why),
+            menrva_gpu::ComputeStop::TooBig => ("too_big", "a buffer is more than this GPU holds".to_owned()),
+            menrva_gpu::ComputeStop::Spent => ("spent", "an item's loops ran out of their budget".to_owned()),
+            menrva_gpu::ComputeStop::Cut => ("too_slow", "the GPU took too long: nothing was kept".to_owned()),
+            menrva_gpu::ComputeStop::Lost => ("failed", "the GPU was lost".to_owned()),
+            menrva_gpu::ComputeStop::Failed(why) => ("failed", why),
         })
     }
 }
@@ -190,7 +190,7 @@ struct SessionLayers<'a> {
 
 impl SessionLayers<'_> {
     /// The whole canvas, as `read_pixels` and `write_pixels` take a rectangle.
-    fn whole(&self) -> Option<procraft_engine::geom::IRect> {
+    fn whole(&self) -> Option<menrva_engine::geom::IRect> {
         let (w, h) = (i32::try_from(self.size.0).ok()?, i32::try_from(self.size.1).ok()?);
         crate::plugin_commands::rect_on(self.size, 0, 0, w, h).map(|(rect, _)| rect)
     }

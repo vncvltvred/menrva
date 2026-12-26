@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_core::{CanvasSession, KeyDrag, PenSample, PointerKind, TouchCommand};
+use menrva_core::{CanvasSession, KeyDrag, PenSample, PointerKind, TouchCommand};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn a_finger_on_the_interface_beside_a_resting_hand_is_no_gesture_on_the_canvas() {
         let (session, mut input) = (shown(), Input::default());
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         let on_interface = |p: (f32, f32)| p.0 < 100.0;
         let mut send = |event: WindowEvent| input.on_event(&session, &event, false, on_interface);
         send(finger(1, TouchPhase::Started, 400.0, 300.0));
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn two_fingers_tapped_right_after_the_mouse_or_pen_undo_at_once() {
         let (session, mut input) = (shown(), Input::default());
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         let moved = |x: f64, y: f64| WindowEvent::CursorMoved {
             device_id: DeviceId::dummy(),
             position: PhysicalPosition::new(x, y),
@@ -1259,7 +1259,7 @@ mod tests {
         let x11 = |hold| {
             let input = Input { hold_whole_touches: hold, test_clock: Some(0.0), ..Input::default() };
             let session = shown();
-            session.set_touch_settings(procraft_core::TouchSettings::default());
+            session.set_touch_settings(menrva_core::TouchSettings::default());
             (session, input)
         };
         let undid = |input: &Input| input.commands.contains(&TouchCommand::Undo);
@@ -1298,7 +1298,7 @@ mod tests {
     fn x11_fingers_heard_as_they_go_lift_at_once_and_pinch_and_a_lone_whole_tap_lifts_a_moment_later() {
         let (session, mut input) =
             (shown(), Input { hold_whole_touches: true, test_clock: Some(0.0), ..Input::default() });
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         // a two-finger tap heard as it went: the undo at the first lift, nothing held
         x11_finger(&mut input, &session, 3201, TouchPhase::Started, (300.0, 300.0), true, 1000.0);
         x11_finger(&mut input, &session, 3202, TouchPhase::Started, (400.0, 300.0), false, 1020.0);
@@ -1358,7 +1358,7 @@ mod tests {
     #[test]
     fn a_pinch_with_finger_painting_on_leaves_no_stroke_and_zooms_however_hard_the_fingers_press() {
         let (session, mut input) = (shown(), Input::default());
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         let before = view(&session).0;
         // the first paints until the second lands, each move its own event, as the system's frames
         // give them
@@ -1380,7 +1380,7 @@ mod tests {
     #[test]
     fn a_finger_the_system_takes_back_leaves_no_stroke() {
         let (session, mut input) = (shown(), Input::default());
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         send(&mut input, &session, &finger(9003, TouchPhase::Started, 300.0, 300.0));
         send(&mut input, &session, &finger(9003, TouchPhase::Moved, 340.0, 320.0));
         assert!(painted(&input), "a finger paints as it lands");
@@ -1469,7 +1469,7 @@ mod tests {
     fn a_finger_or_a_pen_taken_for_one_moves_the_view_with_space_held() {
         for id in [9011, 9012] {
             let (session, mut input) = (shown(), Input::default());
-            session.set_touch_settings(procraft_core::TouchSettings::default());
+            session.set_touch_settings(menrva_core::TouchSettings::default());
             let touch = |phase, x: f64, y: f64| {
                 if id == 9011 {
                     finger(id, phase, x, y)
@@ -1501,7 +1501,7 @@ mod tests {
         for turn in [false, true] {
             let run = |second: bool| {
                 let (session, mut input) = (shown(), Input::default());
-                session.set_touch_settings(procraft_core::TouchSettings::default());
+                session.set_touch_settings(menrva_core::TouchSettings::default());
                 if turn {
                     input.r_key = Some(Instant::now());
                 } else {
@@ -1581,7 +1581,7 @@ mod tests {
         let session = shown();
         let dir = std::env::temp_dir().join(format!("procraft-key-drag-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
         let card = plugins.plugins().into_iter().find(|p| p.id.ends_with(".keyboard-shortcuts")).unwrap();
         assert!(!card.on, "it comes off");
         if on {
@@ -1896,16 +1896,16 @@ mod tests {
     /// (1.2); none without a GPU.
     struct Window {
         session: Arc<CanvasSession>,
-        gpu: procraft_gpu::Gpu,
-        target: procraft_gpu::wgpu::Texture,
+        gpu: menrva_gpu::Gpu,
+        target: menrva_gpu::wgpu::Texture,
         size: (u32, u32),
         started: Instant,
     }
 
     impl Window {
         fn open(side: u32) -> Option<Window> {
-            use procraft_gpu::wgpu;
-            let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
+            use menrva_gpu::wgpu;
+            let gpu = menrva_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
             let size = (1728, 1080);
             let session = CanvasSession::new(side, side);
             session.set_display_scale(1.2);
@@ -1929,9 +1929,9 @@ mod tests {
         /// A frame drawn, the GPU waited for; whether another is wanted at once.
         fn frame(&self) -> bool {
             let view = self.target.create_view(&Default::default());
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
             let again =
-                self.session.draw(&view, format, self.size, procraft_engine::profile::Profile::Srgb, self.started);
+                self.session.draw(&view, format, self.size, menrva_engine::profile::Profile::Srgb, self.started);
             self.gpu.flush();
             again == Some(Duration::ZERO)
         }
@@ -1948,7 +1948,7 @@ mod tests {
         /// What the window shows, the canvas settled.
         fn picture(&self) -> Vec<u8> {
             self.settle();
-            procraft_gpu::read_texture(&self.gpu, &self.target, self.size.0, self.size.1).unwrap()
+            menrva_gpu::read_texture(&self.gpu, &self.target, self.size.0, self.size.1).unwrap()
         }
 
         /// The library's brush named `name` chosen.
@@ -2143,7 +2143,7 @@ mod tests {
     /// second, each move handed on as it came and once a frame. Fails if a pen's move waiting for
     /// the frame costs past `MOVE_BUDGET_US` (the median); run alone (other work on the machine
     /// slows it).
-    /// `cargo test -p procraft-desktop pen_cost_by_brush -- --ignored --nocapture`
+    /// `cargo test -p menrva-desktop pen_cost_by_brush -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn pen_cost_by_brush() {
@@ -2196,7 +2196,7 @@ mod tests {
         assert!(input.commands.contains(&TouchCommand::StrokeEnded), "{:?}", input.commands);
         // a finger painting (on a canvas no pen has been near, which would take it for a hand)
         let (session, mut input) = (shown(), Input::default());
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         send(&mut input, &session, &finger(9030, TouchPhase::Started, 300.0, 300.0));
         input.commands.clear();
         send(&mut input, &session, &finger(9030, TouchPhase::Moved, 340.0, 320.0));
@@ -2214,7 +2214,7 @@ mod tests {
             None
         }
         let session = shown();
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         let mut input = Input { read_mouse_pen: no_pen, test_clock: Some(0.0), ..Input::default() };
         let device_id = DeviceId::dummy();
         let moved = |x: f64| WindowEvent::CursorMoved { device_id, position: PhysicalPosition::new(x, 200.0) };
@@ -2254,7 +2254,7 @@ mod tests {
         let _one = crate::pen::tests::mouse_pointer_tests();
         let Some(window) = Window::open(1024) else { return };
         let session = &window.session;
-        session.set_touch_settings(procraft_core::TouchSettings::default());
+        session.set_touch_settings(menrva_core::TouchSettings::default());
         let mut input = Input { read_mouse_pen: tablet_pen, test_clock: Some(0.0), ..Input::default() };
         TABLET_PEN.with(|p| p.set(Some(crate::pen::MousePen { pressure: 0.5, eraser: false })));
         let device_id = DeviceId::dummy();
@@ -2289,12 +2289,12 @@ mod tests {
     /// the pointer moved as the pen reaches each next pixel. Each is drawn twice: above as a stroke
     /// takes input it isn't told comes in whole pixels (its first sample half a pixel off them, the
     /// rest whole), below as it is. The artwork goes to `PROCRAFT_DUMP/whole-pixels.png`.
-    /// `BRUSH_FILE=x.brush PROCRAFT_DUMP=dir cargo test -p procraft-desktop dump_whole_pixel_strokes -- --ignored`
+    /// `BRUSH_FILE=x.brush PROCRAFT_DUMP=dir cargo test -p menrva-desktop dump_whole_pixel_strokes -- --ignored`
     #[test]
     #[ignore]
     fn dump_whole_pixel_strokes() {
         let (Ok(file), Ok(dir)) = (std::env::var("BRUSH_FILE"), std::env::var("PROCRAFT_DUMP")) else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let session = CanvasSession::new(2048, 2048);
         session.set_display_scale(1.0);
         session.use_gpu(gpu);

@@ -95,7 +95,7 @@ impl TipRecipe {
     pub fn raster(self) -> Vec<u8> {
         // The native Source size is fixed. Each 1/4-pixel sample is located at its midpoint,
         // not on a pixel edge. Centered integer coordinates (-1023..1023).
-        const N: usize = procraft_engine::textures::TEXTURE_SIZE;
+        const N: usize = menrva_engine::textures::TEXTURE_SIZE;
         assert_eq!(N, 256, "native source contract changed");
         let mut out = vec![0; N*N];
         for py in 0..N {

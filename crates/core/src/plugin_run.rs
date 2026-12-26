@@ -322,7 +322,7 @@ const MOST_VIEW_LOOK: f32 = 16.0;
 const PAPER_FUEL: u64 = 400_000_000;
 const MOST_PAPER_TIME: Duration = Duration::from_secs(3);
 /// The tile's side the app asks a paper for.
-pub(crate) const PAPER_SIDE: usize = procraft_engine::textures::TEXTURE_SIZE;
+pub(crate) const PAPER_SIDE: usize = menrva_engine::textures::TEXTURE_SIZE;
 /// How many Reference windows a plugin may let be open at once.
 pub(crate) const MOST_REFERENCE_WINDOWS: i32 = 8;
 const PRESSURE: &str = "procraft_pressure";
@@ -2728,8 +2728,8 @@ impl Running {
             let grain = match (&paper.grain, picture) {
                 (Some(grain), None) => match long_call(store, grain, (), &mut left, until)? {
                     -1 | 0 => None,
-                    n if (1..=procraft_engine::textures::GRAIN_COUNT as i32).contains(&n) => {
-                        procraft_engine::textures::grain_at(n as u32 - 1, PAPER_SIDE)
+                    n if (1..=menrva_engine::textures::GRAIN_COUNT as i32).contains(&n) => {
+                        menrva_engine::textures::grain_at(n as u32 - 1, PAPER_SIDE)
                     }
                     _ => return Err(Stop::Nonsense),
                 },

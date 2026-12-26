@@ -4,10 +4,10 @@
 //! its own (or the keyboard), in millimetres, centimetres, inches or pixels; the background's colour
 //! is picked on the compact picker.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasPreset, Palettes, cmyk_profiles, color_profiles, is_cmyk_profile, layers_for, per_inch, preset_height,
     preset_number, preset_width,
 };
@@ -44,17 +44,17 @@ const TYPED_BOTTOM: f32 = PAGE_TOP + ROW * 2.0 + 1.0 + 24.0 + ROW;
 
 /// The units sizes are typed in: the key's name, the unit's (as presets keep it) and its mark.
 const UNITS: [(&str, &str, &str); 4] = [
-    (procraft_core::message!("Millimeters"), "mm", "mm"),
-    (procraft_core::message!("Centimeters"), "cm", "cm"),
-    (procraft_core::message!("Inches"), "in", "\u{2033}"),
-    (procraft_core::message!("Pixels"), "px", "px"),
+    (menrva_core::message!("Millimeters"), "mm", "mm"),
+    (menrva_core::message!("Centimeters"), "cm", "cm"),
+    (menrva_core::message!("Inches"), "in", "\u{2033}"),
+    (menrva_core::message!("Pixels"), "px", "px"),
 ];
 
 const SECTIONS: [(&str, &Icon, f32); 4] = [
-    (procraft_core::message!("Dimensions"), &icons::INFO_DIMENSIONS, 50.0),
-    (procraft_core::message!("Color profile"), &icons::INFO_PROFILE, 35.0),
-    (procraft_core::message!("Time-lapse settings"), &icons::INFO_VIDEO, 60.0),
-    (procraft_core::message!("Canvas properties"), &icons::TAB_CANVAS, 40.0),
+    (menrva_core::message!("Dimensions"), &icons::INFO_DIMENSIONS, 50.0),
+    (menrva_core::message!("Color profile"), &icons::INFO_PROFILE, 35.0),
+    (menrva_core::message!("Time-lapse settings"), &icons::INFO_VIDEO, 60.0),
+    (menrva_core::message!("Canvas properties"), &icons::TAB_CANVAS, 40.0),
 ];
 
 /// The fields the keypad types into.
@@ -103,7 +103,7 @@ impl CustomCanvas {
         let (editing, p) = match start {
             Some((i, p)) => (Some(i), p),
             // as the last new one made here was
-            None => (None, procraft_core::custom_canvas_start(crate::kept_files::read(LAST_MADE))),
+            None => (None, menrva_core::custom_canvas_start(crate::kept_files::read(LAST_MADE))),
         };
         CustomCanvas {
             editing,
@@ -270,9 +270,9 @@ impl CustomCanvas {
             // Cancel, and Import beside it on the colour profile page, then Done
             let tick = Rect::from_min_size(pos2(screen.right() - 20.0 - 44.0, screen.top() + 20.0), vec2(44.0, 45.0));
             let words: &[&str] = if self.section == 1 {
-                &[procraft_core::message!("Cancel"), procraft_core::message!("Import")]
+                &[menrva_core::message!("Cancel"), menrva_core::message!("Import")]
             } else {
-                &[procraft_core::message!("Cancel")]
+                &[menrva_core::message!("Cancel")]
             };
             match capsule_words(ui, tick.left() - 13.0, screen.top() + 21.0, words, CAPSULE_INK.into()) {
                 Some("Cancel") => done = Some(Done::Cancel),
@@ -333,7 +333,7 @@ impl CustomCanvas {
         if let Some(pick) = self.picking.as_mut() {
             let size = pick.size();
             let rect = Rect::from_min_size(pos2(screen.right() - size.x, screen.top() + 168.0), size);
-            let p3 = procraft_core::colours_in_p3(self.profile.clone());
+            let p3 = menrva_core::colours_in_p3(self.profile.clone());
             match pick.show(ctx, look, rect, rect.left() + 200.0, palettes, harmony, p3) {
                 Some(Picked::Colour(rgb)) => self.background = rgb,
                 Some(Picked::Closed) => self.picking = None,
@@ -705,5 +705,5 @@ const LAST_MADE: &str = "custom-canvas.json";
 
 /// Keeps `made`, a new canvas made in Custom Canvas, for the next one to open with.
 pub fn keep_last_made(made: &CanvasPreset) {
-    crate::kept_files::keep(LAST_MADE, &procraft_core::custom_canvas_kept(made.clone()));
+    crate::kept_files::keep(LAST_MADE, &menrva_core::custom_canvas_kept(made.clone()));
 }

@@ -353,7 +353,7 @@ fn undo_in_the_guide_editor_goes_back_a_change_at_a_time_and_done_is_one_step() 
     assert_eq!(s.redo().as_deref(), Some("Edit Drawing Guide"));
     assert!(assisted() && s.guide().kind == GuideType::Symmetry);
     // cancelled, or closed as it was: no step
-    let steps = || s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_ahead);
+    let steps = || s.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::steps_ahead);
     let before = steps();
     open(&s, Editor::Guide);
     s.set_guide_kind(GuideType::Grid);

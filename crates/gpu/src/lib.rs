@@ -1134,7 +1134,7 @@ impl Gpu {
         // new canvases and crops kept to what its textures can be (not by one made as an old GPU's
         // to test with: that would hold every other test's canvases to its size)
         if within.is_none() {
-            procraft_engine::document::set_gpu_texture_most(device.limits().max_texture_dimension_2d);
+            menrva_engine::document::set_gpu_texture_most(device.limits().max_texture_dimension_2d);
         }
         // a validation error must never take the app down: log it instead
         let errors = Arc::new(AtomicU64::new(0));
@@ -1434,7 +1434,7 @@ impl Gpu {
         let _ = self.canvas_pipelines();
         self.keep_pipelines();
         let pipelines = started.elapsed().as_millis();
-        procraft_engine::textures::prepare();
+        menrva_engine::textures::prepare();
         log::info!(
             "canvases prepared: their pipelines in {pipelines} ms, the brushes' shapes and grains in {} ms",
             started.elapsed().as_millis().saturating_sub(pipelines)

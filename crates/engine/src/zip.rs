@@ -573,7 +573,7 @@ mod tests {
 
     /// 16 MB checked at least twice as fast as a byte at a time, the fastest of three rounds each.
     /// Run in release for the numbers that matter:
-    /// `cargo test -p procraft-engine --release zip::tests::crc32_of_megabytes -- --nocapture`
+    /// `cargo test -p menrva-engine --release zip::tests::crc32_of_megabytes -- --nocapture`
     #[test]
     fn crc32_of_megabytes_is_twice_as_quick_as_a_byte_at_a_time() {
         let bytes: Vec<u8> = (0..16usize << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();

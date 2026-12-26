@@ -16,7 +16,7 @@ homepage: https://github.com/bearcraft-studios/procraft
 license: MIT OR Apache-2.0
 description: |-
   Paint, draw and sketch
-  ProCraft is a painting app with brushes, layers, adjustments, text and animation: the same
+  Menrva is a painting app with brushes, layers, adjustments, text and animation: the same
   engine and interface as on Android tablets.
 
 # The binary links only glibc and libgcc_s itself. The windowing (X11 or Wayland, xkbcommon) and
@@ -53,6 +53,9 @@ recommends:
   - curl
 
 contents:
+  - src: ${STAGE}/usr/bin/menrva
+    dst: /usr/bin/menrva
+    file_info: { mode: 0755 }
   - src: ${STAGE}/usr/bin/procraft
     dst: /usr/bin/procraft
     file_info: { mode: 0755 }

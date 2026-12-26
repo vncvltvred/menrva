@@ -32,9 +32,9 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::CanvasSession;
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 const SIDE: (u32, u32) = (2000, 1200);
 const MB: u64 = 1 << 20;

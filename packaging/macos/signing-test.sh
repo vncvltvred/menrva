@@ -11,7 +11,7 @@ for f in package.sh signing.sh Info.plist procraft.entitlements; do
   cp "$ROOT/packaging/macos/$f" "$repo/packaging/macos/$f"
 done
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do printf 'synthetic fixture\n' >"$repo/$f"; done
-printf 'synthetic image\n' >"$repo/assets/app-icon/procraft-1024.png"
+printf 'synthetic image\n' >"$repo/assets/app-icon/menrva-1024.png"
 cat >"$repo/packaging/macos/icns.py" <<'PY'
 import sys
 from pathlib import Path
@@ -19,7 +19,7 @@ Path(sys.argv[2]).write_bytes(b'synthetic icon fixture')
 PY
 for arch in aarch64-apple-darwin x86_64-apple-darwin; do
   mkdir -p "$work/target/$arch/release"
-  printf 'synthetic slice\n' >"$work/target/$arch/release/procraft"
+  printf 'synthetic slice\n' >"$work/target/$arch/release/menrva"
 done
 cat >"$work/release-check" <<'MOCK'
 #!/usr/bin/env bash
@@ -107,7 +107,9 @@ completed() {
   grep -Fqx "signing_mode=$1" "$work/output"
   [ "$(grep -c 'macOS package complete:' "$work/summary")" = 1 ]
   grep -Fq "$2" "$work/summary"
-  [ -s "$work/dist/procraft-1.2.3-test-macos-universal.dmg" ]
+  [ -s "$work/dist/menrva-1.2.3-test-macos-universal.dmg" ]
+  [ "$(readlink "$work/target/macos-package/Menrva.app/Contents/MacOS/procraft")" = menrva ]
+  [ -x "$work/target/macos-package/Menrva.app/Contents/MacOS/menrva" ]
 }
 reset; package; completed app-ad-hoc 'ad hoc app signature; DMG unsigned, not notarized.'
 if grep -q '^dmg-\|^notarytool-\|^stapler-\|^spctl$' "$work/trace"; then echo 'ad hoc path signed/notarized DMG' >&2; exit 1; fi

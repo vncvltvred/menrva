@@ -46,7 +46,7 @@ enum View {
     Page(crate::actions::Page),
     LayerOptions,
     LayerBlend,
-    Adjust(procraft_core::Adjustment),
+    Adjust(menrva_core::Adjustment),
     CanvasInfo,
     Gestures,
     PdfQuestion,
@@ -89,7 +89,7 @@ fn views() -> Vec<View> {
     use crate::actions::Page;
     views.extend([Page::Pressure, Page::Cursor, Page::PenButtons].map(View::Page));
     views.extend([View::LayerOptions, View::LayerBlend]);
-    use procraft_core::Adjustment as A;
+    use menrva_core::Adjustment as A;
     views.extend(
         [A::Hsb, A::ColorBalance, A::Curves, A::GradientMap, A::GaussianBlur, A::Liquify, A::Clone].map(View::Adjust),
     );
@@ -105,7 +105,7 @@ struct Shown {
     session: Arc<CanvasSession>,
     size: Vec2,
     time: f64,
-    gpu: procraft_gpu::Gpu,
+    gpu: menrva_gpu::Gpu,
     gallery: crate::gallery::Gallery,
     gallery_dir: PathBuf,
     /// Every texture made so far, in order, while pictures are wanted.
@@ -113,7 +113,7 @@ struct Shown {
 }
 
 impl Shown {
-    fn open(gpu: &procraft_gpu::Gpu, scale: f32, keep_textures: bool) -> Shown {
+    fn open(gpu: &menrva_gpu::Gpu, scale: f32, keep_textures: bool) -> Shown {
         let size = vec2(SCREEN.0 / scale, SCREEN.1 / scale);
         let session = CanvasSession::new(800, 600);
         session.set_display_scale(scale);
@@ -121,7 +121,7 @@ impl Shown {
         session.show_in(SCREEN.0 as u32, SCREEN.1 as u32);
         // something on the layer, for Transform
         let block = [40, 90, 200, 255].repeat(200 * 150);
-        let _ = session.paste(procraft_core::ThumbnailImage { width: 200, height: 150, rgba: block });
+        let _ = session.paste(menrva_core::ThumbnailImage { width: 200, height: 150, rgba: block });
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(scale);
         crate::look::install_fonts_now(&ctx);
@@ -129,7 +129,7 @@ impl Shown {
         ui.opened(&session, scale);
         let dir = std::env::temp_dir().join(format!("procraft-fit-walk-{}-{scale}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = procraft_core::ArtworkStore::open(dir.to_string_lossy().into_owned());
+        let store = menrva_core::ArtworkStore::open(dir.to_string_lossy().into_owned());
         for name in ["Untitled Artwork", "Portrait study"] {
             let folder = store.new_folder(None);
             let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":48}}}}"#);
@@ -255,7 +255,7 @@ impl Shown {
 
     /// `shapes` drawn as the window draws them, `outlined` in red; the picture.
     fn picture(&self, shapes: Vec<ClippedShape>, outlined: &[Rect]) -> Option<image::RgbaImage> {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let textures = self.textures.as_ref()?;
         let scale = self.ctx.pixels_per_point();
         let size = [SCREEN.0 as u32, SCREEN.1 as u32];
@@ -300,7 +300,7 @@ impl Shown {
             renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
         }
         gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
-        let pixels = procraft_gpu::read_texture(gpu, &target, size[0], size[1]).ok()?;
+        let pixels = menrva_gpu::read_texture(gpu, &target, size[0], size[1]).ok()?;
         let mut picture = image::RgbaImage::from_raw(size[0], size[1], pixels)?;
         for r in outlined {
             let r = Rect::from_min_max(r.min * scale, r.max * scale).expand(1.0);
@@ -344,7 +344,7 @@ fn walk(
     dump: Option<&std::path::Path>,
     english_dir: Option<&std::path::Path>,
 ) -> (Vec<Found>, usize) {
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else {
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else {
         println!("skipped: no GPU");
         return (Vec::new(), 0);
     };
@@ -359,7 +359,7 @@ fn walk(
     // each language's text drawn smaller, and cut short (each piece once)
     let mut fitted: BTreeMap<String, (HashSet<String>, HashSet<String>)> = BTreeMap::new();
     for language in languages {
-        procraft_core::configure_app_language(vec![language.clone()]);
+        menrva_core::configure_app_language(vec![language.clone()]);
         for scale in SCALES {
             let wanted: Vec<&String> =
                 pictures.iter().filter(|(_, l, s)| l == language && *s == scale).map(|(v, _, _)| v).collect();
@@ -442,7 +442,7 @@ fn walk(
             }
         }
     }
-    procraft_core::configure_app_language(vec!["en".to_owned()]);
+    menrva_core::configure_app_language(vec!["en".to_owned()]);
     for (language, (smaller, cut)) in &fitted {
         println!("{language}: {} pieces of text drawn smaller, {} cut short {cut:?}", smaller.len(), cut.len());
     }
@@ -464,10 +464,10 @@ fn worst(found: &[Found], n: usize) -> Vec<(String, String, f32)> {
 
 /// `places` (view, language, size) drawn into `dir`, each problem outlined in red.
 fn draw(places: &[(String, String, f32)], dir: &std::path::Path) {
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     for (name, language, scale) in places {
         let Some(view) = views().into_iter().find(|v| v.name() == *name) else { continue };
-        procraft_core::configure_app_language(vec![language.clone()]);
+        menrva_core::configure_app_language(vec![language.clone()]);
         let mut shown = Shown::open(&gpu, *scale, true);
         let shapes = shown.show(view);
         let problems = fit_audit::read(&shown.ctx, &shapes).problems(fit_audit::screen(shown.size));
@@ -478,14 +478,14 @@ fn draw(places: &[(String, String, f32)], dir: &std::path::Path) {
             println!("drew {}", path.display());
         }
     }
-    procraft_core::configure_app_language(vec!["en".to_owned()]);
+    menrva_core::configure_app_language(vec!["en".to_owned()]);
 }
 
 /// The languages walked: English, then each the app can be shown in (`only`'s, if given).
 fn languages(only: Option<&str>) -> Vec<String> {
     let wanted: Option<Vec<&str>> = only.map(|o| o.split(',').map(str::trim).filter(|t| !t.is_empty()).collect());
     let mut tags = vec!["en".to_owned()];
-    for choice in procraft_core::language_choices() {
+    for choice in menrva_core::language_choices() {
         if choice.tag != "en" && wanted.as_ref().is_none_or(|w| w.contains(&choice.tag.as_str())) {
             tags.push(choice.tag);
         }

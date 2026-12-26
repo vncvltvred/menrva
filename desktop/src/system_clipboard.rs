@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-use procraft_core::ThumbnailImage;
+use menrva_core::ThumbnailImage;
 
 /// The system's clipboard, one connection for as long as the app runs: looks and copies take
 /// turns on it, and under X11 it is what hands other apps what was copied here.
@@ -60,8 +60,8 @@ pub fn own_copy_unless_replaced() -> Option<ThumbnailImage> {
 #[cfg(windows)]
 fn put(_clipboard: &mut arboard::Clipboard, copy: &ThumbnailImage, icc: &[u8]) -> bool {
     use clipboard_win::{formats, raw};
-    let straight = procraft_core::copy_straight(copy);
-    let (Some(png), Some(dib)) = (procraft_core::picture_png(&straight, icc), dibv5(&straight)) else { return false };
+    let straight = menrva_core::copy_straight(copy);
+    let (Some(png), Some(dib)) = (menrva_core::picture_png(&straight, icc), dibv5(&straight)) else { return false };
     let Some(png_format) = clipboard_win::register_format("PNG") else { return false };
     let Ok(_open) = clipboard_win::Clipboard::new_attempts(10) else { return false };
     raw::empty().is_ok()
@@ -74,7 +74,7 @@ fn put(_clipboard: &mut arboard::Clipboard, copy: &ThumbnailImage, icc: &[u8]) -
 /// profile here). Whether it went.
 #[cfg(not(windows))]
 fn put(clipboard: &mut arboard::Clipboard, copy: &ThumbnailImage, _icc: &[u8]) -> bool {
-    let straight = procraft_core::copy_straight(copy);
+    let straight = menrva_core::copy_straight(copy);
     let (width, height) = (straight.width as usize, straight.height as usize);
     clipboard.set_image(arboard::ImageData { width, height, bytes: straight.rgba.into() }).is_ok()
 }
@@ -106,7 +106,7 @@ fn dibv5(straight: &ThumbnailImage) -> Option<Vec<u8>> {
     out.extend_from_slice(&BI_BITFIELDS.to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     // 132 pixels an inch, no palette
-    let resolution = i32::try_from(procraft_core::COPY_PIXELS_A_METRE).ok()?;
+    let resolution = i32::try_from(menrva_core::COPY_PIXELS_A_METRE).ok()?;
     out.extend_from_slice(&resolution.to_le_bytes());
     out.extend_from_slice(&resolution.to_le_bytes());
     out.extend_from_slice(&[0; 8]);
@@ -419,9 +419,9 @@ mod tests {
         assert_eq!(read.into_raw(), rgba);
         // its PNG too, and a copy's colours brought out of their alpha
         let copy = ThumbnailImage { width: 1, height: 1, rgba: vec![50, 25, 0, 128] };
-        let straight = procraft_core::copy_straight(&copy);
+        let straight = menrva_core::copy_straight(&copy);
         assert_eq!(straight.rgba, vec![100, 50, 0, 128]);
-        let png = procraft_core::picture_png(&straight, &[]).unwrap();
+        let png = menrva_core::picture_png(&straight, &[]).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().into_rgba8().into_raw(), straight.rgba);
     }
 

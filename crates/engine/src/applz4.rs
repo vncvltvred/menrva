@@ -1125,7 +1125,7 @@ mod tests {
     /// over, which no decoder saves). A layer of soft paint, the slowest, unpacks in 120 ms at
     /// most on the computer this was written on (150 to 350 ms before), two and a half times as
     /// fast as before at least, and 1.8 times as fast on one thread. A bench, in a release build:
-    /// `cargo test --release -p procraft-engine applz4 -- --ignored --nocapture`.
+    /// `cargo test --release -p menrva-engine applz4 -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn a_layer_unpacks_quicker_than_before() {

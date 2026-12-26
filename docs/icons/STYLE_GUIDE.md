@@ -14,7 +14,7 @@ contributor. `LucideIcons` keeps the Lucide set beside them.
   nothing else about the old glyph is used.
 - **A distinctive mark gets our own idea.** Where a control's usual picture is one app's own
   invention rather than a common metaphor, pick a different, plain idea.
-- **Every drawing is recorded.** Its master SVG lives in `assets/icons/procraft/`, it is made by
+- **Every drawing is recorded.** Its master SVG lives in `assets/icons/menrva/`, it is made by
   `tools/icons/draw_icons.py`, and it has a line in `ATTRIBUTION.md` as original work.
 - **A contributor's drawing** keeps its own SVG in `assets/icons/contributed/<who>/`, on this grid
   and under the same first rule. `draw_icons.py` rounds its corners to the set's smallest round and

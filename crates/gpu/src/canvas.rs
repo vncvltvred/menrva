@@ -9,12 +9,12 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
-use procraft_engine::animation::{self, FrameLook};
-use procraft_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
-use procraft_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
-use procraft_engine::geom::{Affine, IRect, apart};
-use procraft_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
-use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
+use menrva_engine::animation::{self, FrameLook};
+use menrva_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
+use menrva_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
+use menrva_engine::geom::{Affine, IRect, apart};
+use menrva_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
+use menrva_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 
 use crate::stale::ClearedTogether;
 use crate::{Gpu, GpuError, ViewStudy};
@@ -106,7 +106,7 @@ const _: () = assert!(
 /// see [`scaled_radius`]).
 fn scaled_stamp(s: &Stamp, origin: [f32; 2], k: f32) -> Stamp {
     let mut s = *s;
-    s.center = procraft_engine::geom::Vec2::new((s.center.x - origin[0]) * k, (s.center.y - origin[1]) * k);
+    s.center = menrva_engine::geom::Vec2::new((s.center.x - origin[0]) * k, (s.center.y - origin[1]) * k);
     s.grain_offset = s.grain_offset * k;
     s.grain_size *= k;
     s.distance *= k;
@@ -1064,7 +1064,7 @@ fn reaches_glass(changed: IRect, to_screen: Affine, reach: f32, backdrop: Backdr
     }
     let corners =
         [(changed.x0, changed.y0), (changed.x1, changed.y0), (changed.x0, changed.y1), (changed.x1, changed.y1)]
-            .map(|(x, y)| to_screen.apply(procraft_engine::geom::Vec2::new(x as f32, y as f32)));
+            .map(|(x, y)| to_screen.apply(menrva_engine::geom::Vec2::new(x as f32, y as f32)));
     let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
     for p in corners {
         x0 = x0.min(p.x);
@@ -1311,7 +1311,7 @@ impl StampInstance {
 /// How much work stamp `s` is on a canvas `full`: the pixels it covers there, more for one
 /// painted `in_place` (see [`WORK_AT_ONCE`]).
 fn stamp_work(s: &StampInstance, full: IRect, in_place: bool) -> u64 {
-    let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+    let at = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
     let reach = IRect::around(at, s.radius * s.roundness.max(1.0) * std::f32::consts::SQRT_2).intersect(full);
     let pixels = u64::from(reach.width()) * u64::from(reach.height());
     if in_place { pixels * IN_PLACE_PIXEL_WORK + IN_PLACE_STAMP_WORK } else { pixels + STAMP_WORK }
@@ -1324,7 +1324,7 @@ fn stamps_reach(stamps: &[StampInstance]) -> IRect {
 
 /// Where a stamp can draw.
 fn instance_reach(s: &StampInstance) -> IRect {
-    let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+    let at = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
     IRect::around(at, s.radius * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
 }
 
@@ -1400,7 +1400,7 @@ mod stamp_parts_tests {
         (0..=n)
             .map(|i| {
                 let t = i as f32 / n as f32;
-                let at = procraft_engine::geom::Vec2::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                let at = menrva_engine::geom::Vec2::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 IRect::around(at, radius)
             })
             .collect()
@@ -1640,7 +1640,7 @@ fn by_rule(rendering: Rendering) -> Option<u32> {
 /// stamps put the paint together with it too.
 fn in_place_writes(instances: &[StampInstance], full: IRect) -> IRect {
     instances.iter().filter(|s| s.radius > 0.0).fold(IRect::EMPTY, |r, s| {
-        let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+        let at = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
         let reach = (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2;
         r.union(IRect::around(at, reach).intersect(full))
     })
@@ -1648,7 +1648,7 @@ fn in_place_writes(instances: &[StampInstance], full: IRect) -> IRect {
 
 /// How far a stamp's quad reaches on the canvas: a pixel past the stamp, turned any way.
 fn quad_reach(s: &StampInstance) -> IRect {
-    let at = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+    let at = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
     let r = s.radius.max(0.25) * s.roundness.max(1.0);
     IRect::around(at, (r + 1.0) * std::f32::consts::SQRT_2 + 1.0)
 }
@@ -3141,7 +3141,7 @@ impl Trace {
 /// An encoded colour moved by a linear-light matrix (clipped), as the display shader does.
 fn convert_colour(c: [f32; 3], m: Option<[[f32; 3]; 3]>) -> [f32; 3] {
     let Some(m) = m else { return c };
-    use procraft_engine::profile::{apply, decode, encode};
+    use menrva_engine::profile::{apply, decode, encode};
     apply(m, c.map(decode)).map(|v| encode(v.clamp(0.0, 1.0)))
 }
 
@@ -3581,7 +3581,7 @@ struct SmudgeUniform {
     pass_origin: [i32; 2],
     /// 1: it picks up from the image as last shown (see [`StrokeStyle::from_image`]).
     source_image: u32,
-    /// What it picks up comes through a warp (see `procraft_engine::stroke::Warp`): its kind (0
+    /// What it picks up comes through a warp (see `menrva_engine::stroke::Warp`): its kind (0
     /// none; 16 added: the nearest pixel), its shift and its amount; and how much what it picks up
     /// is sharpened against its blur.
     warp_kind: u32,
@@ -3713,7 +3713,7 @@ fn deposit_runs(boxes: &[(usize, IRect)]) -> Vec<(usize, usize, IRect)> {
 /// Conservative square held by the original wet stamp; same arithmetic for dry
 /// deposit, wet group windows, and individual pass entries.
 fn wet_stamp_box(s:&StampInstance,full:IRect)->IRect {
-    let center=procraft_engine::geom::Vec2::new(s.center[0],s.center[1]);
+    let center=menrva_engine::geom::Vec2::new(s.center[0],s.center[1]);
     let bbox=IRect::around(center,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);
     if s.radius<=0.0{IRect::EMPTY}else{bbox}
 }
@@ -4374,7 +4374,7 @@ struct Transforming {
     /// The copy's pyramid of blurs for a Gaussian blur painted on, made the first time it is
     /// wanted (the copy stays as it is while the edit is open).
     pyramid: OnceLock<Option<wgpu::TextureView>>,
-    retained: Option<Arc<procraft_engine::outside::Paint>>,
+    retained: Option<Arc<menrva_engine::outside::Paint>>,
     outside: OnceLock<Result<wgpu::BindGroup, GpuError>>,
 }
 
@@ -4679,10 +4679,10 @@ struct Snapshot {
 
 enum Held {
     Texture(wgpu::Texture),
-    /// Packed here (see [`procraft_engine::applz4`]), or as an artwork opened kept it (see
-    /// [`procraft_engine::canvas_history::Small`]): then perhaps only where it differs from what
+    /// Packed here (see [`menrva_engine::applz4`]), or as an artwork opened kept it (see
+    /// [`menrva_engine::canvas_history::Small`]): then perhaps only where it differs from what
     /// the layer has as the step is undone.
-    Packed(procraft_engine::canvas_history::Pixels),
+    Packed(menrva_engine::canvas_history::Pixels),
 }
 
 impl Snapshot {
@@ -4744,7 +4744,7 @@ fn packer(gpu: &Gpu) -> Option<mpsc::Sender<PackLot>> {
     }
 }
 
-/// `rect` of `texture` compressed (see [`procraft_engine::applz4`]), read back a band of rows at a
+/// `rect` of `texture` compressed (see [`menrva_engine::applz4`]), read back a band of rows at a
 /// time through `band` (made, or made bigger, as wanted): neither the whole region nor a buffer
 /// its size is ever held (buffers the CPU reads, each of another size, stayed in the process's
 /// memory as it went). None if it couldn't be read.
@@ -4764,7 +4764,7 @@ fn pack_region(gpu: &Gpu, band: &mut Option<wgpu::Buffer>, texture: &wgpu::Textu
     }
     let buffer = band.as_ref()?;
     let read = || -> Option<Vec<u8>> {
-        let mut packer = procraft_engine::applz4::Packer::default();
+        let mut packer = menrva_engine::applz4::Packer::default();
         let mut y = 0;
         while y < height {
             let n = rows.min(height - y);
@@ -5337,7 +5337,7 @@ pub struct Canvas {
     /// Pictures of the user's own given for the arrays' spare layers since the last render, to put
     /// there before its work (see [`Canvas::use_sources`]): whether the shape array's (else the
     /// grain's), the layer, the picture.
-    sources_due: Vec<(bool, u32, procraft_engine::brush::Pixels)>,
+    sources_due: Vec<(bool, u32, menrva_engine::brush::Pixels)>,
     /// Full coverage, stood in for the selection when there is none.
     everything: wgpu::TextureView,
     /// Where an adjustment is painted on (Pencil), instead of everywhere the selection takes.
@@ -5775,7 +5775,7 @@ pub struct Canvas {
     transforming: Option<Transforming>,
     /// Other layers transformed along with it (layers picked together, the planes of their stores).
     transform_more: Vec<Transforming>,
-    outside_changed: Vec<(LayerId, Option<Arc<procraft_engine::outside::Paint>>)>,
+    outside_changed: Vec<(LayerId, Option<Arc<menrva_engine::outside::Paint>>)>,
     /// What layers keep for the brushes that paint into them (see [`LayerStore`]), and the planes
     /// numbered so far.
     stores: HashMap<LayerId, LayerStore>,
@@ -9439,7 +9439,7 @@ impl Canvas {
             if let Some(s) = held
                 && let Held::Texture(old) = std::mem::replace(
                     &mut s.pixels,
-                    Held::Packed(procraft_engine::canvas_history::Pixels(Arc::new(bytes))),
+                    Held::Packed(menrva_engine::canvas_history::Pixels(Arc::new(bytes))),
                 )
             {
                 gone.push(old);
@@ -13737,7 +13737,7 @@ impl Canvas {
         for k in order {
             let (Some(s), Some(copy)) = (instances.get(k), times.get(k).map(|t| t.copy)) else { continue };
             let Some(carry) = smudge.carries.get_mut(copy) else { continue };
-            let center = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+            let center = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
             let bbox = IRect::around(center, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
                 .intersect(full);
             if bbox.is_empty() || s.radius <= 0.0 {
@@ -13861,7 +13861,7 @@ impl Canvas {
             smudge.carries_for(&paced);
             for (s, w, paced) in by_copy(&paced).into_iter().filter_map(|k| group.get(k)) {
                 let Some(carry) = smudge.carries.get_mut(paced.copy) else { continue };
-                let center = procraft_engine::geom::Vec2::new(s.center[0], s.center[1]);
+                let center = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
                 let bbox =
                     IRect::around(center, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
                         .intersect(full);
@@ -15998,7 +15998,7 @@ impl Canvas {
     fn played_items(
         &self,
         doc: &Document,
-        a: &procraft_engine::animation::Animation,
+        a: &menrva_engine::animation::Animation,
     ) -> Option<(Vec<LayerId>, std::ops::Range<usize>)> {
         self.play_frame?;
         let busy = self.active.is_some()
@@ -19104,7 +19104,7 @@ impl Canvas {
     }
 
     /// A colour table for [`Target::lut`] from `lut` (its first three outputs, 0..1 encoded).
-    pub fn display_lut(&self, gpu: &Gpu, lut: &procraft_engine::cms::Lut) -> DisplayLut {
+    pub fn display_lut(&self, gpu: &Gpu, lut: &menrva_engine::cms::Lut) -> DisplayLut {
         let rgba: Vec<u8> = lut
             .values
             .chunks(lut.outputs.max(1))
@@ -21534,13 +21534,13 @@ impl Parked {
                 rows.extend_from_slice(rgba.get(start..start + row).unwrap_or_default());
             }
         }
-        Parked { rect, lz4: Arc::from(procraft_engine::applz4::encode(&rows)) }
+        Parked { rect, lz4: Arc::from(menrva_engine::applz4::encode(&rows)) }
     }
 
     /// The painted rectangle's rows, one after another; none if damaged.
     fn rows(&self) -> Option<Vec<u8>> {
         let size = self.rect.map_or(0, |r| r.width() as usize * r.height() as usize * 4);
-        procraft_engine::applz4::decode(&self.lz4, size).filter(|p| p.len() == size)
+        menrva_engine::applz4::decode(&self.lz4, size).filter(|p| p.len() == size)
     }
 
     /// The whole layer (`width` x `height`, clear outside the rectangle); none if damaged.
@@ -22686,7 +22686,7 @@ fn half_bits(v: f32) -> u16 {
 }
 
 fn coverage_bounds(rows: &[u8], width: u32, first: usize) -> IRect {
-    use procraft_engine::selection::{first_set, last_set};
+    use menrva_engine::selection::{first_set, last_set};
     let w = (width as usize).max(1);
     let mut bounds = IRect::EMPTY;
     for (j, row) in rows.chunks(w).enumerate() {
@@ -24290,7 +24290,7 @@ mod tests {
 
     #[test]
     fn a_canvas_made_for_filling_holds_no_layer_textures_until_they_come() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let Ok(gpu) = Gpu::headless() else { return };
         let mut doc = Document::new(512, 512);
         for _ in 0..7 {
@@ -24311,8 +24311,8 @@ mod tests {
 
     #[test]
     fn the_history_takes_from_the_room_for_layers() {
-        use procraft_engine::document::Document;
-        use procraft_engine::stroke::Stamp;
+        use menrva_engine::document::Document;
+        use menrva_engine::stroke::Stamp;
         let Ok(gpu) = Gpu::headless() else { return };
         let mut doc = Document::new(64, 64);
         let per = 64 * 64 * 4;
@@ -24323,7 +24323,7 @@ mod tests {
         // each stroke over the whole layer keeps a layer's worth to undo
         for _ in 0..2 {
             canvas.begin_stroke(id, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
-            canvas.add_stamps(&[Stamp::round(procraft_engine::geom::Vec2::new(32.0, 32.0), 64.0, 1.0)]);
+            canvas.add_stamps(&[Stamp::round(menrva_engine::geom::Vec2::new(32.0, 32.0), 64.0, 1.0)]);
             canvas.end_stroke();
             canvas.render(&gpu, &mut doc, None);
         }
@@ -24336,7 +24336,7 @@ mod tests {
 
     #[test]
     fn with_little_memory_the_history_keeps_to_half_the_room_for_layers() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let Ok(gpu) = Gpu::headless() else { return };
         let doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -24356,7 +24356,7 @@ mod tests {
 
     #[test]
     fn a_step_let_go_while_it_is_packed_leaves_the_next_step_its_own_pixels() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let Ok(gpu) = Gpu::headless() else { return };
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -24405,7 +24405,7 @@ mod tests {
 
     #[test]
     fn a_parked_layer_the_gpu_has_no_memory_for_keeps_its_pixels() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let Ok(gpu) = Gpu::headless() else { return };
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -24431,7 +24431,7 @@ mod tests {
 
     #[test]
     fn a_layer_left_out_for_want_of_memory_shows_once_there_is_room() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let Ok(gpu) = Gpu::headless() else { return };
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -24461,10 +24461,10 @@ mod tests {
 
     #[test]
     fn a_smudge_the_gpu_has_no_memory_for_draws_on_and_makes_no_step() {
-        use procraft_engine::document::Document;
-        use procraft_engine::stroke::Stamp;
+        use menrva_engine::document::Document;
+        use menrva_engine::stroke::Stamp;
         let Ok(gpu) = Gpu::headless() else { return };
-        let dot = |x: f32, radius: f32| Stamp::round(procraft_engine::geom::Vec2::new(x, 32.0), radius, 1.0);
+        let dot = |x: f32, radius: f32| Stamp::round(menrva_engine::geom::Vec2::new(x, 32.0), radius, 1.0);
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let id = doc.current();
@@ -24530,7 +24530,7 @@ mod tests {
     /// The layer of colour patches (see `patches`) on `gpu` once `style`'s stroke of `stamps` has
     /// gone over it, a few stamps a frame, its smudge windows held to `most` bytes if given.
     fn stroked(gpu: &Gpu, style: StrokeStyle, stamps: &[Stamp], most: Option<u64>) -> Vec<u8> {
-        let mut doc = procraft_engine::document::Document::new(150, 110);
+        let mut doc = menrva_engine::document::Document::new(150, 110);
         let mut canvas = Canvas::new(gpu, &doc).unwrap();
         let id = doc.current();
         canvas.upload_layer(gpu, id, &patches(150, 110)).unwrap();
@@ -24556,12 +24556,12 @@ mod tests {
     /// the same whether its windows are roomy or small.
     #[test]
     fn an_old_gpu_lays_every_kind_of_stroke_as_a_full_one_does() {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::stroke::{PickUp, Warp, WarpKind};
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::{PickUp, Warp, WarpKind};
         let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
         assert!(!old.draws_half_floats() && !old.computes());
         assert_eq!(
-            Canvas::new(&old, &procraft_engine::document::Document::new(8, 8)).unwrap().stroke_format(),
+            Canvas::new(&old, &menrva_engine::document::Document::new(8, 8)).unwrap().stroke_format(),
             LAYER_FORMAT
         );
         let stamps: Vec<Stamp> = (0..18)
@@ -24649,7 +24649,7 @@ mod tests {
     /// its windows copied back, and lays each texel for texel as a full one.
     #[test]
     fn a_gpu_whose_smudge_windows_come_out_wrong_lays_strokes_in_fragment_passes_as_a_full_one_does() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(faulty), Ok(back)) = (Gpu::headless(), Gpu::headless(), Gpu::headless()) else { return };
         if !(full.computes() && full.draws_half_floats()) {
             return eprintln!("skipped: no full GPU");
@@ -24658,7 +24658,7 @@ mod tests {
         faulty.emulate_window_fault(WindowFault::ComputeIdle);
         back.emulate_window_fault(WindowFault::BackIdle);
         {
-            let doc = procraft_engine::document::Document::new(8, 8);
+            let doc = menrva_engine::document::Document::new(8, 8);
             let on = |gpu: &Gpu| Canvas::new(gpu, &doc).unwrap();
             let (sound, unsound, copied) = (on(&full), on(&faulty), on(&back));
             // (a full GPU's check made by its first canvas on OpenGL alone)
@@ -24731,7 +24731,7 @@ mod tests {
     /// them wrong, and the gradual and capped ones go through the plain pass, near the rule.
     #[test]
     fn a_gpu_whose_fragment_passes_lay_nothing_still_paints_every_stroke() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(fragments), Ok(blank)) = (Gpu::headless(), Gpu::headless(), Gpu::headless()) else {
             return;
         };
@@ -24795,7 +24795,7 @@ mod tests {
     /// check finds them empty, and they are laid dry by the plain pass, over about as many pixels.
     #[test]
     fn a_gpu_whose_fragment_passes_lay_nothing_in_place_still_paints_wet_and_pencil_strokes() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(fragments), Ok(blank)) = (Gpu::headless(), Gpu::headless(), Gpu::headless()) else {
             return;
         };
@@ -24855,7 +24855,7 @@ mod tests {
     /// fewer dispatches.
     #[test]
     fn wet_paint_laid_in_runs_comes_out_as_laid_stamp_by_stamp() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
         // overlapping stamps a few milliseconds apart (many to a pass), turning, of two sizes, a
         // few off the canvas's edge
@@ -24893,7 +24893,7 @@ mod tests {
             ("laid in place, burnt", StrokeStyle { wet_pull: None, laid_in_place: true, burnt_edges: 0.5, ..wet }),
         ];
         let laid = |gpu: &Gpu, style: StrokeStyle, one_by_one: bool, most: Option<u64>| {
-            let mut doc = procraft_engine::document::Document::new(150, 110);
+            let mut doc = menrva_engine::document::Document::new(150, 110);
             let mut canvas = Canvas::new(gpu, &doc).unwrap();
             let id = doc.current();
             canvas.upload_layer(gpu, id, &patches(150, 110)).unwrap();
@@ -24942,7 +24942,7 @@ mod tests {
     /// the stroke) over less than 65% of their pixels, and turning, some squashed, over less than 92%.
     #[test]
     fn wet_runs_in_fragment_passes_go_over_their_stamps_own_boxes() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(old) = Gpu::headless_old() else { return };
         let (w, h) = (700u32, 400u32);
         let stroke = |turning: bool| -> Vec<Stamp> {
@@ -24965,7 +24965,7 @@ mod tests {
             ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0)
         };
         let laid = |stamps: &[Stamp], loose: bool| {
-            let mut doc = procraft_engine::document::Document::new(w, h);
+            let mut doc = menrva_engine::document::Document::new(w, h);
             let mut canvas = Canvas::new(&old, &doc).unwrap();
             let id = doc.current();
             canvas.upload_layer(&old, id, &patches(w, h)).unwrap();
@@ -25023,7 +25023,7 @@ mod tests {
                 let old_calls=Cell::new(0usize);
                 let prior=|n:usize|rest[..n].iter().fold(IRect::EMPTY,|r,(s,..)|{
                     old_calls.set(old_calls.get()+1);
-                    let c=procraft_engine::geom::Vec2::new(s.center[0],s.center[1]);let old_box=IRect::around(c,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);let old_box=if s.radius<=0.0{IRect::EMPTY}else{old_box};r.union(smudge::plot_reach(s,1,None,full)).union(old_box)
+                    let c=menrva_engine::geom::Vec2::new(s.center[0],s.center[1]);let old_box=IRect::around(c,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);let old_box=if s.radius<=0.0{IRect::EMPTY}else{old_box};r.union(smudge::plot_reach(s,1,None,full)).union(old_box)
                 });
                 let old=smudge::longest(0,rest.len().min(WET_PASS_MOST)as u32,|_,n|fits(prior(n as usize)))as usize;
                 let expected=prior(old);
@@ -25069,7 +25069,7 @@ mod tests {
     /// lists stay within that, and are made once and kept from frame to frame.
     #[test]
     fn stamps_laid_by_their_rule_come_out_alike_however_their_parts_are_cut() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
         let stamps: Vec<Stamp> = (0..60)
             .map(|i| Stamp {
@@ -25081,7 +25081,7 @@ mod tests {
         for rendering in [Rendering::Gradual, Rendering::Capped] {
             for gpu in [&full, &old] {
                 let laid = |most: Option<usize>| {
-                    let mut doc = procraft_engine::document::Document::new(1300, 140);
+                    let mut doc = menrva_engine::document::Document::new(1300, 140);
                     let mut canvas = Canvas::new(gpu, &doc).unwrap();
                     let id = doc.current();
                     if let Some(most) = most {
@@ -25118,8 +25118,8 @@ mod tests {
     /// one panicked there, which closed the app as a brush's sample stroke was drawn).
     #[test]
     fn stamps_laid_by_their_rule_go_on_when_their_list_cant_be_made() {
-        use procraft_engine::document::Document;
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
         if !gpu.computes() {
             return;
@@ -25174,8 +25174,8 @@ mod tests {
     /// each one's, which stalls in bands where the stamps are faintest).
     #[test]
     fn on_an_old_gpu_faint_soft_stamps_build_up_as_in_half_floats() {
-        use procraft_engine::document::Document;
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
         let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
         let built = |gpu: &Gpu, rendering: Rendering| {
             let mut doc = Document::new(96, 96);
@@ -25226,7 +25226,7 @@ mod tests {
     fn on_an_old_gpu_liquify_moves_paint_as_on_a_full_one() {
         let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
         let liquified = |gpu: &Gpu| {
-            let mut doc = procraft_engine::document::Document::new(150, 110);
+            let mut doc = menrva_engine::document::Document::new(150, 110);
             let mut canvas = Canvas::new(gpu, &doc).unwrap();
             let id = doc.current();
             canvas.upload_layer(gpu, id, &patches(150, 110)).unwrap();
@@ -25257,7 +25257,7 @@ mod tests {
         // (where an edge is pushed, the half floats' rounding of the sums shifts it a fraction of a pixel)
         assert!(most <= 6 && n * 100 < on_full.len(), "{most} {n}");
         // and it moved paint
-        let mut doc = procraft_engine::document::Document::new(150, 110);
+        let mut doc = menrva_engine::document::Document::new(150, 110);
         let mut plain = Canvas::new(&old, &doc).unwrap();
         plain.upload_layer(&old, doc.current(), &patches(150, 110)).unwrap();
         plain.render(&old, &mut doc, None);
@@ -25271,7 +25271,7 @@ mod tests {
     fn liquify_draws_again_only_where_its_stamps_reached() {
         let Ok(gpu) = Gpu::headless() else { return };
         let (w, h) = (1024u32, 768u32);
-        let mut doc = procraft_engine::document::Document::new(w, h);
+        let mut doc = menrva_engine::document::Document::new(w, h);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let id = doc.current();
         canvas.upload_layer(&gpu, id, &patches(w, h)).unwrap();
@@ -25362,7 +25362,7 @@ mod tests {
             (LiquifyMode::Reconstruct, 0.25),
         ];
         let liquified = |gpu: &Gpu, in_integers: bool| {
-            let mut doc = procraft_engine::document::Document::new(150, 110);
+            let mut doc = menrva_engine::document::Document::new(150, 110);
             let mut canvas = Canvas::new(gpu, &doc).unwrap();
             assert_eq!(canvas.liquifies_in_integers(), in_integers);
             // (only Liquify gives way: strokes keep the compute passes)
@@ -25430,12 +25430,12 @@ mod tests {
     }
 
     /// A layer of colour patches, `width` by `height`, to smudge and paint over.
-    fn patched(gpu: &Gpu, width: u32, height: u32) -> (procraft_engine::document::Document, Canvas) {
-        let mut doc = procraft_engine::document::Document::new(width, height);
+    fn patched(gpu: &Gpu, width: u32, height: u32) -> (menrva_engine::document::Document, Canvas) {
+        let mut doc = menrva_engine::document::Document::new(width, height);
         let mut canvas = Canvas::new(gpu, &doc).unwrap();
         let id = doc.current();
         for (k, color) in [[0.9, 0.1, 0.1], [0.1, 0.3, 0.9], [0.2, 0.8, 0.2]].into_iter().enumerate() {
-            let at = procraft_engine::geom::Vec2::new(20.0 + 45.0 * k as f32, 18.0 + 22.0 * k as f32);
+            let at = menrva_engine::geom::Vec2::new(20.0 + 45.0 * k as f32, 18.0 + 22.0 * k as f32);
             canvas.begin_stroke(id, StrokeStyle::new(StrokeTool::Paint, color, 0.5 + 0.25 * k as f32));
             canvas.add_stamps(&[Stamp::round(at, 22.0, 1.0)]);
             canvas.end_stroke();
@@ -25446,7 +25446,7 @@ mod tests {
 
     #[test]
     fn smudges_and_paint_laid_in_place_past_what_a_binding_holds_come_out_as_with_room() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
         // stamps across the canvas, the third wider than a small binding holds; wet paint a pass a
         // stamp (a pass of more is laid as several where it reaches past a binding)
@@ -25526,7 +25526,7 @@ mod tests {
     /// is all laid, with no GPU error, on a GPU held to the least buffers wgpu allows.
     #[test]
     fn a_wet_stroke_laid_at_once_keeps_its_passes_buffer_bounded() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless_limited(wgpu::Limits::downlevel_defaults()) else { return };
         let (mut doc, mut canvas) = patched(&gpu, 300, 200);
         let id = doc.current();
@@ -25570,7 +25570,7 @@ mod tests {
     /// copies can start at), a tile's part copied in at once wrote over its neighbours' rows.
     #[test]
     fn wet_paint_cut_close_to_what_a_binding_holds_is_laid_whole_and_alike_where_copies_are_placed() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
         if !gpu.computes() {
             return;
@@ -25614,7 +25614,7 @@ mod tests {
         // binding holds) `room` bytes if given
         let drawn = |style: StrokeStyle, room: Option<u64>, placed: bool| {
             gpu.emulate_placed_copies(placed);
-            let mut doc = procraft_engine::document::Document::new(width, height);
+            let mut doc = menrva_engine::document::Document::new(width, height);
             let mut canvas = Canvas::new(&gpu, &doc).unwrap();
             let id = doc.current();
             canvas.upload_layer(&gpu, id, &picture).unwrap();
@@ -25885,9 +25885,9 @@ mod tests {
 
     #[test]
     fn idle_full_source_trim_releases_actual_texture_bind_and_preserves_queued_stroke(){
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu)=Gpu::headless()else{return eprintln!("skipped: full brush texture trim requires actual GPU");};
-        let mut doc=procraft_engine::document::Document::new(96,96);
+        let mut doc=menrva_engine::document::Document::new(96,96);
         let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
         let mask:Vec<u8>=(0..256*256).map(|i|if (i%256/9+i/256/13)%2==0{255}else{70}).collect();
         let layer=doc.current();
@@ -25899,7 +25899,7 @@ mod tests {
         c.let_go_of_full_images();
         assert_eq!((c.full_shapes.due.len(),c.full_grains.due.len()),(1,1));
         c.begin_stroke(layer,style);
-        c.add_stamps(&[procraft_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
+        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
         c.render(&gpu,&mut doc,None);
         assert_eq!(c.full_images_held(),(1,1));
         let bytes=c.full_image_bytes();assert!(bytes>0);
@@ -25927,7 +25927,7 @@ mod tests {
         c.use_full_shape(&gpu,&mut again,771,256,&mask);
         c.use_full_grain(&gpu,&mut again,772,256,&mask);
         c.begin_stroke(layer,again);
-        c.add_stamps(&[procraft_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
+        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
         c.end_stroke();c.render_finished(&gpu,&mut doc);
         assert_eq!(c.full_images_held(),(1,1));
         assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
@@ -26002,19 +26002,19 @@ mod tests {
         let batched=make(true);
         let draw=|device:&Gpu,rendering:Rendering,protected:bool,bleed:f32,press:f32,lean:f32|{
             let mut brush=Brush::round_pen();
-            brush.shape.image=Some(procraft_engine::textures::shape::SOFT_ROUND);
+            brush.shape.image=Some(menrva_engine::textures::shape::SOFT_ROUND);
             brush.rendering=rendering;
             brush.set_setting("pressure_bleed",bleed);
             brush.set_setting("pressure_bleed_preserve",if protected{1.0}else{0.0});
             let style=StrokeStyle::for_brush(&brush,StrokeTool::Paint,[0.0;3],1.0,false);
             assert!(style.shape.is_some());
             assert!(!style.in_place());
-            let mut doc=procraft_engine::document::Document::new(48,48);
+            let mut doc=menrva_engine::document::Document::new(48,48);
             let mut canvas=Canvas::new(device,&doc).unwrap();
             let base=bleed.powf(2.2);let amount=base+lean;
             let effective=if amount>0.0{(base*press+lean)/amount}else{1.0};
             let stamp=Stamp{grain_bleed:amount,grain_press:effective,transfer:0.8,
-                ..Stamp::round(procraft_engine::geom::Vec2::new(24.5,24.5),17.0,0.6)};
+                ..Stamp::round(menrva_engine::geom::Vec2::new(24.5,24.5),17.0,0.6)};
             canvas.begin_stroke(doc.current(),style);
             canvas.add_stamps(&[stamp]);
             canvas.end_stroke();canvas.render(device,&mut doc,None);
@@ -26131,7 +26131,7 @@ mod tests {
 
     #[test]
     fn wet_edges_where_strokes_cross_stay_the_paint_s_own_colour() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
         let colour = [0.1, 0.5, 0.8];
         let dry = StrokeStyle { wet_edges: 1.0, ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0) };
@@ -26150,7 +26150,7 @@ mod tests {
                 .collect()
         };
         for (k, style) in [wet, StrokeStyle { rendering: Rendering::Strongest, ..wet }, dry].into_iter().enumerate() {
-            let mut doc = procraft_engine::document::Document::new(120, 120);
+            let mut doc = menrva_engine::document::Document::new(120, 120);
             let mut canvas = Canvas::new(&gpu, &doc).unwrap();
             let id = doc.current();
             // across at full, then down, corner to corner and across again lighter, each over the last
@@ -26194,7 +26194,7 @@ mod tests {
 
     #[test]
     fn a_smudge_that_runs_out_of_memory_part_way_stops_and_undoes_whole() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
         // (two tiles across: the second where it smudges next)
         let (mut doc, mut canvas) = patched(&gpu, smudge::TILE + 100, 120);
@@ -26231,7 +26231,7 @@ mod tests {
     /// separate directional drag. Both actual compute and old fragment paths.
     #[test]
     fn issue_598_zero_smudge_pull_still_blurs_in_place_on_compute_and_fragments(){
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let (Ok(full),Ok(old))=(Gpu::headless(),Gpu::headless_old()) else {
             return eprintln!("issue #598 GPU witness skipped: no full/old GPU");
         };
@@ -26246,7 +26246,7 @@ mod tests {
         }).collect();
         for (kind,gpu) in [("compute",&full),("fragments",&old)]{
             let run=|pull:f32,blur:f32,stamps:&[Stamp]|{
-                let mut doc=procraft_engine::document::Document::new(96,96);
+                let mut doc=menrva_engine::document::Document::new(96,96);
                 let mut canvas=Canvas::new(gpu,&doc).unwrap();
                 let id=doc.current();
                 canvas.upload_layer(gpu,id,&source).unwrap();
@@ -26927,12 +26927,12 @@ mod tests {
     /// its render (on OpenGL the driver's work is done in it) and with the GPU waited for, the
     /// whole stroke's with its end, ms; and the layer after.
     fn glaze_frames(out: crate::RuleOut, per: usize) -> Option<([f64; 3], Vec<u8>)> {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         use std::time::Instant;
         let gpu = Gpu::headless().ok()?;
         gpu.emulate_rule_out(Some(out));
         let side = 2048;
-        let mut doc = procraft_engine::document::Document::new(side, side);
+        let mut doc = menrva_engine::document::Document::new(side, side);
         let mut canvas = Canvas::new(&gpu, &doc).ok()?;
         assert_eq!(canvas.pipelines.compute.as_ref().map(|c| c.rule_out), Some(out));
         let id = doc.current();
@@ -27021,11 +27021,11 @@ mod tests {
     /// time in its render and with the GPU waited for, the median still frame's, ms; the renders'
     /// waits for the rule's lists; and the layer after.
     fn glaze_tip_frames(per: usize, tip: usize, still: usize) -> Option<([f64; 4], u64, Vec<u8>)> {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         use std::time::Instant;
         let gpu = Gpu::headless().ok()?;
         let side = 2048;
-        let mut doc = procraft_engine::document::Document::new(side, side);
+        let mut doc = menrva_engine::document::Document::new(side, side);
         let mut canvas = Canvas::new(&gpu, &doc).ok()?;
         let id = doc.current();
         let style =
@@ -27164,9 +27164,9 @@ mod tests {
     /// after the still ones, and the layer once the stroke ends; and the ops the still frames
     /// queued. None where the stroke shows no such tips.
     fn dual_tips_held_still(wet: bool, still: usize) -> Option<([Vec<u8>; 3], usize)> {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let gpu = Gpu::headless().ok()?;
-        let mut doc = procraft_engine::document::Document::new(512, 160);
+        let mut doc = menrva_engine::document::Document::new(512, 160);
         let mut canvas = Canvas::new(&gpu, &doc).ok()?;
         let id = doc.current();
         canvas.fill_layer(id, [176, 92, 57]);
@@ -27245,9 +27245,9 @@ mod tests {
     /// GPU's frame has one for every input event since the last). Three given before a render.
     #[test]
     fn a_dual_brush_s_tips_given_again_before_a_render_come_off_with_its_held_stamps_staying() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         let Ok(gpu) = Gpu::headless() else { return };
-        let mut doc = procraft_engine::document::Document::new(512, 160);
+        let mut doc = menrva_engine::document::Document::new(512, 160);
         let Ok(mut canvas) = Canvas::new(&gpu, &doc) else { return };
         let id = doc.current();
         let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
@@ -27345,7 +27345,7 @@ mod composite_note_tests {
         assert_eq!(canvas.composite_told, 1, "made from every layer");
         canvas.set_resident_budget(64 << 20);
         canvas.begin_stroke(bottom, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
-        canvas.add_stamps(&[Stamp::round(procraft_engine::geom::Vec2::new(10.0, 10.0), 3.0, 1.0)]);
+        canvas.add_stamps(&[Stamp::round(menrva_engine::geom::Vec2::new(10.0, 10.0), 3.0, 1.0)]);
         canvas.end_stroke();
         canvas.render(&gpu, &mut doc, None);
         assert!(canvas.composites_cached(), "made around the picture above ({top:?})");

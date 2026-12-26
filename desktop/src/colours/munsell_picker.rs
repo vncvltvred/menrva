@@ -7,7 +7,7 @@ mod solid;
 mod study;
 
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     Palettes,
     munsell::{MunsellChip, chips, hue_label, nearest, notation},
     tr,
@@ -551,7 +551,7 @@ mod tests {
     use super::*;
     use crate::colours::{Colours, Mode, to_hex};
     use egui::{Context, Event, PointerButton, Pos2, RawInput};
-    use procraft_core::CanvasSession;
+    use menrva_core::CanvasSession;
 
     #[test]
     fn munsell_native_atlas_all_pages_keep_actual_sparse_coordinates() {
@@ -707,7 +707,7 @@ mod tests {
         let brush_index = colours.munsell.candidate;
         colours.swap_munsell(&mut background);
         colours.munsell.sync(background_rgb);
-        let bg_index = procraft_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let bg_index = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
         colours.munsell.page(chips()[bg_index].hue);
         colours.munsell.select(bg_index);
         colours.munsell.open_study();

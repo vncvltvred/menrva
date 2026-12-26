@@ -4236,7 +4236,7 @@ mod tests {
 
     /// What making a big shape's stamps costs, by part: a circle of radius 1792 drawn along an exact
     /// path with samples `step` apart (ms a round, the best of five), the pen's spacing `spacing`.
-    /// `cargo test -p procraft-engine --release big_shape_stamps -- --ignored --nocapture`
+    /// `cargo test -p menrva-engine --release big_shape_stamps -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn big_shape_stamps_cost() {

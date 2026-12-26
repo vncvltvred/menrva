@@ -33,7 +33,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ProCraft"
+rootProject.name = "Menrva"
 include(":app")
 // ProCraft Pocket's phone interface, in ../pocket, as a library with the core as one under it, for
 // its own tests (the app compiles the interface's sources itself, and its pocket flavor is the

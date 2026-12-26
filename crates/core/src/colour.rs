@@ -5,9 +5,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use procraft_engine::cms::{CanvasIcc, IccProfile, Space};
-use procraft_engine::document::Document;
-use procraft_engine::profile::Profile;
+use menrva_engine::cms::{CanvasIcc, IccProfile, Space};
+use menrva_engine::document::Document;
+use menrva_engine::profile::Profile;
 
 use crate::CanvasSession;
 
@@ -26,7 +26,7 @@ fn imported() -> Vec<Arc<IccProfile>> {
 /// ProCraft's own CMYK profile, read once.
 fn generic_cmyk() -> Option<Arc<IccProfile>> {
     static READ: std::sync::OnceLock<Option<Arc<IccProfile>>> = std::sync::OnceLock::new();
-    READ.get_or_init(|| IccProfile::parse(&procraft_engine::cmyk::profile()).map(Arc::new)).clone()
+    READ.get_or_init(|| IccProfile::parse(&menrva_engine::cmyk::profile()).map(Arc::new)).clone()
 }
 
 /// What a profile name puts a canvas in: a built-in profile, and a profile of its own if any.
@@ -59,9 +59,9 @@ fn rgb_named(name: &str, doc: Option<&Document>) -> Option<Arc<IccProfile>> {
 /// The table taking a canvas's colours to the screen's (as a press would print them, for a CMYK
 /// canvas), for a canvas with a profile of its own; none for the built-in profiles, which the
 /// display moves by matrix.
-pub(crate) fn display_table(doc: &Document, screen: Profile) -> Option<procraft_engine::cms::Lut> {
+pub(crate) fn display_table(doc: &Document, screen: Profile) -> Option<menrva_engine::cms::Lut> {
     doc.icc.as_ref()?;
-    use procraft_engine::cms;
+    use menrva_engine::cms;
     Some(cms::Lut::build(&doc.rgb_profile(), &cms::builtin(screen), doc.press().as_deref(), 33))
 }
 
@@ -227,13 +227,13 @@ fn proof_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileProof>{
     }else{
         let (p,icc)=resolve(target)?;
         match icc {
-            Some(i) if i.0.space==Space::Cmyk=>(procraft_engine::cms::builtin(Profile::DisplayP3),Some(Profile::DisplayP3),Some(i.0)),
+            Some(i) if i.0.space==Space::Cmyk=>(menrva_engine::cms::builtin(Profile::DisplayP3),Some(Profile::DisplayP3),Some(i.0)),
             Some(i) if i.0.space==Space::Rgb=>(i.0,None,None),
-            None=>(procraft_engine::cms::builtin(p),Some(p),None),
+            None=>(menrva_engine::cms::builtin(p),Some(p),None),
             _=>return None,
         }
     };
-    let srgb=procraft_engine::cms::builtin(Profile::Srgb);
+    let srgb=menrva_engine::cms::builtin(Profile::Srgb);
     let common=|v:u32,profile:&IccProfile,builtin|proof_convert(v,profile,&srgb,builtin,Some(Profile::Srgb));
     let before=common(rgb,&source,source_builtin)?;
     let (converted,inks,returned,after,assigned)=if let Some(press)=target_press {
@@ -265,10 +265,10 @@ pub struct ProfileCapabilityProof{
     pub target_profile:String,
     pub target_encoding:String,
     pub route:&'static str,
-    pub matrix:Option<procraft_engine::profile::MatrixGamutProof>,
-    pub source_rgb:procraft_engine::cms::IccCapability,
-    pub source_press:Option<procraft_engine::cms::IccCapability>,
-    pub target:procraft_engine::cms::IccCapability,
+    pub matrix:Option<menrva_engine::profile::MatrixGamutProof>,
+    pub source_rgb:menrva_engine::cms::IccCapability,
+    pub source_press:Option<menrva_engine::cms::IccCapability>,
+    pub target:menrva_engine::cms::IccCapability,
 }
 fn capability_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileCapabilityProof>{
     let source_name=doc.profile_name();
@@ -284,7 +284,7 @@ fn capability_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileCapabilit
         match icc{
             Some(i) if i.0.space==Space::Cmyk=>(i.0,None,true),
             Some(i) if i.0.space==Space::Rgb=>(i.0,None,false),
-            None=>(procraft_engine::cms::builtin(p),Some(p),false),
+            None=>(menrva_engine::cms::builtin(p),Some(p),false),
             _=>return None,
         }
     };
@@ -366,10 +366,10 @@ mod tests {
         assert_eq!(r.source_encoding,Profile::DisplayP3.name());
         let matrix=r.matrix.unwrap();
         assert!(matrix.outside()&&matrix.target_linear[0]>1.&&matrix.target_linear[1]<0.);
-        assert_eq!(r.target.pcs_white,procraft_engine::cms::D50);
+        assert_eq!(r.target.pcs_white,menrva_engine::cms::D50);
         assert!(r.source_press.is_none());
         assert!(session.profile_capability_proof(0,"no actual profile").is_none());
-        let print=session.profile_capability_proof(0xff0000,procraft_engine::cmyk::NAME).unwrap();
+        let print=session.profile_capability_proof(0xff0000,menrva_engine::cmyk::NAME).unwrap();
         assert!(print.matrix.is_none());assert_eq!(print.target.device,Space::Cmyk);
         assert_eq!(session.profile(),profile);assert_eq!(session.color(),color);
         // An imported RGB ICC uses its exact allocated profile bytes, even
@@ -379,14 +379,14 @@ mod tests {
         doc.assign_profile(Profile::DisplayP3,Some(CanvasIcc(custom)));
         let raw=capability_sample(&doc,0xff0000,Profile::Srgb.name()).unwrap();
         assert!(raw.matrix.is_none());assert_eq!(raw.source_encoding,"Imported 3");
-        assert_eq!(raw.source_rgb.to_pcs,procraft_engine::cms::IccPath::MatrixTrc);
+        assert_eq!(raw.source_rgb.to_pcs,menrva_engine::cms::IccPath::MatrixTrc);
         // Actual press canvas stores RGB numbers in Display P3; target
         // RGB preclip is explicitly only that encoding, not the press gamut.
-        assert!(session.set_new_profile(procraft_engine::cmyk::NAME.to_owned()));
+        assert!(session.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
         let p=session.profile_capability_proof(0xff0000,Profile::Srgb.name()).unwrap();
         assert_eq!(p.source_encoding,Profile::DisplayP3.name());
         assert!(p.source_press.is_some()&&p.matrix.is_some());
-        let same=session.profile_capability_proof(0xff0000,procraft_engine::cmyk::NAME).unwrap();
+        let same=session.profile_capability_proof(0xff0000,menrva_engine::cmyk::NAME).unwrap();
         assert!(same.matrix.is_none()&&same.source_press.is_some());
     }
     #[test]
@@ -410,25 +410,25 @@ mod tests {
         let identity=session.profile_proof(color,Profile::Srgb.name()).unwrap();
         assert_eq!(identity.converted_rgb,Some(color));assert_eq!(identity.display_delta_e00,0.0);
         assert!(session.profile_proof(color,"no actual profile").is_none());
-        let press=session.profile_proof(color,procraft_engine::cmyk::NAME).unwrap();
+        let press=session.profile_proof(color,menrva_engine::cmyk::NAME).unwrap();
         assert!(press.converted_rgb.is_none()&&press.assigned_srgb.is_none());
         assert!(press.inks.unwrap().iter().all(|v|(0.0..=1.0).contains(v)));
         assert!(press.returned_rgb.is_some());
         assert_eq!(session.profile(),before_profile);assert_eq!(session.color(),before_color);
         // Actual CMYK canvas uses the same native press proof_color route.
-        assert!(session.set_new_profile(procraft_engine::cmyk::NAME.to_owned()));
-        let current=session.profile_proof(0x00FF00,procraft_engine::cmyk::NAME).unwrap();
+        assert!(session.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
+        let current=session.profile_proof(0x00FF00,menrva_engine::cmyk::NAME).unwrap();
         assert_eq!(current.source_encoding,Profile::DisplayP3.name());
         assert_eq!(current.returned_rgb,Some(session.proof_color(0x00FF00)));
         assert_eq!(current.display_delta_e00,crate::munsell::display_difference(current.before_srgb,current.after_srgb));
     }
     #[test]
     fn our_cmyk_profile_is_offered_and_resolves() {
-        assert_eq!(cmyk_profiles().first().map(String::as_str), Some(procraft_engine::cmyk::NAME));
-        let (profile, icc) = resolve(procraft_engine::cmyk::NAME).unwrap();
+        assert_eq!(cmyk_profiles().first().map(String::as_str), Some(menrva_engine::cmyk::NAME));
+        let (profile, icc) = resolve(menrva_engine::cmyk::NAME).unwrap();
         assert_eq!(profile, Profile::DisplayP3);
         assert_eq!(icc.unwrap().0.space, Space::Cmyk);
-        assert!(is_cmyk_profile(procraft_engine::cmyk::NAME.to_owned()));
+        assert!(is_cmyk_profile(menrva_engine::cmyk::NAME.to_owned()));
         assert!(!is_cmyk_profile("Display P3".to_owned()));
         assert_eq!(resolve("sRGB IEC61966-2.1"), Some((Profile::Srgb, None)));
         assert!(resolve("no such profile").is_none());
@@ -438,7 +438,7 @@ mod tests {
     fn a_cmyk_canvas_shows_through_a_table() {
         let mut doc = Document::new(4, 4);
         assert!(display_table(&doc, Profile::Srgb).is_none() && table_key(&doc, Profile::Srgb).is_none());
-        let (profile, icc) = resolve(procraft_engine::cmyk::NAME).unwrap();
+        let (profile, icc) = resolve(menrva_engine::cmyk::NAME).unwrap();
         doc.change_to(profile, icc);
         let table = display_table(&doc, Profile::DisplayP3).unwrap();
         // the press dulls a pure green; white stays white
@@ -454,7 +454,7 @@ mod tests {
         let p3_red = convert_color(0xFF0000, "sRGB IEC61966-2.1".to_owned(), "Display P3".to_owned());
         assert_eq!(p3_red, Profile::Srgb.convert_rgb(0xFF0000, Profile::DisplayP3));
         // a CMYK profile's colours are Display P3's
-        let same = convert_color(0x12AB34, "Display P3".to_owned(), procraft_engine::cmyk::NAME.to_owned());
+        let same = convert_color(0x12AB34, "Display P3".to_owned(), menrva_engine::cmyk::NAME.to_owned());
         assert!((same >> 16).abs_diff(0x12) <= 1 && ((same >> 8) & 0xFF).abs_diff(0xAB) <= 1, "{same:06x}");
         assert_eq!(convert_color(0x123456, "nothing".to_owned(), "Display P3".to_owned()), 0x123456);
     }
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn the_panel_s_p3_colours_go_into_srgb_canvases_only() {
         assert!(colours_in_p3("Display P3".to_owned()));
-        assert!(colours_in_p3(procraft_engine::cmyk::NAME.to_owned()));
+        assert!(colours_in_p3(menrva_engine::cmyk::NAME.to_owned()));
         assert!(!colours_in_p3("sRGB IEC61966-2.1".to_owned()));
     }
 
@@ -471,7 +471,7 @@ mod tests {
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
         let (from, to) = (utf16("Display P3"), utf16(name));
         assert_eq!(from.len(), to.len());
-        let mut icc = procraft_engine::icc::icc(Profile::DisplayP3);
+        let mut icc = menrva_engine::icc::icc(Profile::DisplayP3);
         let at = icc.windows(from.len()).position(|w| w == from).unwrap();
         icc[at..at + to.len()].copy_from_slice(&to);
         icc

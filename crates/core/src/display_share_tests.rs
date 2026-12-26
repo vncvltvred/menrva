@@ -9,10 +9,10 @@
 // (the helpers too are the test's)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
-use procraft_engine::geom::Affine;
-use procraft_engine::profile::Profile;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::geom::Affine;
+use menrva_engine::profile::Profile;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::CanvasSession;
 

@@ -33,7 +33,7 @@ use crate::adjusting::{CLONE_PUCK_RADIUS, CLONE_PUCK_SLOP, DIRECTIONAL_INNER, DI
 use crate::gestures::GesturePurpose;
 use crate::pour::{PourTarget, pour_target};
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
-use procraft_engine::document::LayerKind;
+use menrva_engine::document::LayerKind;
 
 /// A tap: down and up within this, moving no further than [`TAP_SLOP`] points.
 const TAP_MS: f64 = 300.0;
@@ -1290,7 +1290,7 @@ impl CanvasSession {
             if !t.freehand.is_empty() {
                 return None;
             }
-            let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+            let step = self.shared.lock().canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step);
             if step.is_none() || t.freehand_closed.as_ref().map(|c| c.step) != step {
                 return None;
             }
@@ -1312,7 +1312,7 @@ impl CanvasSession {
             let t = self.touches();
             t.selecting?;
             let reopened = t.freehand_reopened.as_ref()?;
-            let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::redo_step);
+            let step = self.shared.lock().canvas.as_deref().and_then(menrva_gpu::Canvas::redo_step);
             if step != Some(reopened.step) || t.freehand != reopened.path || !t.freehand_undone.is_empty() {
                 return None;
             }
@@ -1764,7 +1764,7 @@ impl CanvasSession {
         let mut path: Vec<f32> = points
             .iter()
             .flat_map(|&(x, y)| {
-                let p = view.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+                let p = view.to_screen().apply(menrva_engine::geom::Vec2::new(x, y));
                 [p.x, p.y]
             })
             .collect();
@@ -1849,16 +1849,16 @@ impl CanvasSession {
             let Some(view) = st.view else { return };
             path.iter()
                 .flat_map(|&(x, y)| {
-                    let p = view.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+                    let p = view.to_screen().apply(menrva_engine::geom::Vec2::new(x, y));
                     [p.x, p.y]
                 })
                 .collect()
         };
-        let made = || self.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let made = || self.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
         let before = made();
         self.close_polygon(window, join);
         // the step that closed it, to open it again by undo while the tool is open
-        let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+        let step = self.shared.lock().canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step);
         let mut t = self.touches();
         t.freehand_reopened = None;
         t.freehand_closed = step.filter(|_| made() > before).map(|step| ClosedFreehand { step, path, steps });
@@ -4068,7 +4068,7 @@ impl CanvasSession {
                     (
                         st.window_to_canvas(at.0, at.1).map(|p| (p.x, p.y)),
                         last.and_then(|(x, y)| {
-                            view.map(|v| v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y)))
+                            view.map(|v| v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y)))
                         }),
                     )
                 };
@@ -4078,7 +4078,7 @@ impl CanvasSession {
                     let mut t = self.touches();
                     let first = t.freehand.first().copied();
                     let near_first = first.zip(self.shared.lock().view).is_some_and(|((x, y), v)| {
-                        let p = v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+                        let p = v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y));
                         dist((p.x, p.y), at) <= FREEHAND_CLOSE * scale
                     });
                     if t.freehand.len() > 2 && near_first {
@@ -4137,7 +4137,7 @@ impl CanvasSession {
     fn transform_handle_at(&self, at: (f32, f32), how: TransformTouch) -> crate::TransformHandle {
         let (shown, view, density, warping) = {
             let st = self.shared.lock();
-            let warping = st.transform_mode == procraft_engine::transform::TransformMode::Warp;
+            let warping = st.transform_mode == menrva_engine::transform::TransformMode::Warp;
             (st.transform_box(), st.view.map(|v| v.to_screen()), st.interface_scale(), warping)
         };
         let (Some(b), Some(m)) = (shown, view) else { return crate::TransformHandle::Move };
@@ -4445,7 +4445,7 @@ pub(crate) type TouchState = Mutex<Touches>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
 
     fn at(x: f32, y: f32, ms: f64) -> Vec<PenSample> {
         vec![PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: ms, roll: 0.0 }]
@@ -5032,7 +5032,7 @@ mod tests {
     fn tablet_session() -> std::sync::Arc<CanvasSession> {
         let s = session();
         s.set_display_scale(2.0);
-        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
         s
     }
 
@@ -5463,7 +5463,7 @@ mod tests {
     /// held against the GPU's own finding at each step, in the artwork saved and opened again too.
     #[test]
     fn a_pen_set_to_erase_is_told_of_once_more_on_an_empty_layer() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         // which of the layers the canvas knows to be empty, the work so far done; none of them painted
         let empty = |s: &CanvasSession| -> Vec<bool> {
             let mut st = s.shared.lock();
@@ -5487,7 +5487,7 @@ mod tests {
         // the lower layer painted: erasing there is told of, the run's first, and leaves the rest
         s.select_layer(lower);
         crosses(&s, 1, PointerKind::Stylus, 0.0);
-        assert!(!s.shared.lock().canvas.as_ref().unwrap().layer_is_blank(procraft_engine::document::LayerId(lower)));
+        assert!(!s.shared.lock().canvas.as_ref().unwrap().layer_is_blank(menrva_engine::document::LayerId(lower)));
         assert_eq!(empty(&s), [false, true], "the lower painted");
         s.set_touch_settings(erasing.clone());
         assert_eq!(turned_in(&crosses(&s, 2, PointerKind::Stylus, 1000.0)).len(), 1);
@@ -6646,7 +6646,7 @@ mod tests {
             assert!((0.134..0.2).contains(&seconds), "{from}: {seconds}");
             let kept = m.from.to_screen().apply(about);
             for along in [0.3, 0.7] {
-                let mid = procraft_engine::view::View::between(&m.from, &m.to, about, along);
+                let mid = menrva_engine::view::View::between(&m.from, &m.to, about, along);
                 assert!(mid.to_screen().apply(about).distance(kept) < 1e-2, "{from}");
             }
             assert!(about.distance(middle) > 1.0, "{from}: the fingers moved it");
@@ -7701,7 +7701,7 @@ mod tests {
         let s = CanvasSession::new(1000, 800);
         {
             let mut st = s.shared.lock();
-            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
             st.adjust = crate::adjusting::Adjusting::opened(Adjustment::PerspectiveBlur);
         }
         s.adjustment_perspective_kind(kind);
@@ -7866,11 +7866,11 @@ mod tests {
 
     #[test]
     fn after_a_warp_the_other_kinds_drag_the_box_s_nodes() {
-        use procraft_engine::transform::{Transform, TransformMode};
+        use menrva_engine::transform::{Transform, TransformMode};
         let s = session();
         {
             let mut st = s.shared.lock();
-            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
             let mut t = Transform::new(100.0, 100.0, 200.0, 100.0, Vec::new());
             t.start_warp();
             st.transform = Some(t);
@@ -8014,7 +8014,7 @@ mod tests {
     #[test]
     fn recolor_s_touch_drags_its_reticle_or_taps_it_elsewhere_and_paints_nothing() {
         let s = session();
-        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
         s.recolor_start(32.0, 32.0, 0.0, 0.0, 1.0, 0.0);
         // the app moves the reticle where the touches say
         let obey = |out: Vec<TouchCommand>| {
@@ -8045,7 +8045,7 @@ mod tests {
     #[test]
     fn the_companion_s_move_takes_a_lone_press_and_moves_the_view_without_painting() {
         let s = session();
-        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
         s.set_touch_companion(Some(CompanionMode::Move));
         s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
         let out = s.touch_move(1, at(130.0, 120.0, 16.0));
@@ -8068,7 +8068,7 @@ mod tests {
     #[test]
     fn one_finger_set_to_move_the_canvas_moves_it_and_the_pen_still_paints() {
         let s = session();
-        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::IDENTITY));
         let g = crate::gestures::GestureSettings::new(crate::gestures::KeptGestures::default());
         let changed = g.set(crate::gestures::GesturePurpose::General, "ONE_FINGER_PAN".into(), true);
         // painting with a finger goes off with it, and back on turns it off again
@@ -8169,7 +8169,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.window_size = (64, 64);
-            st.view = Some(procraft_engine::view::View::fit((64, 64), (64, 64)));
+            st.view = Some(menrva_engine::view::View::fit((64, 64), (64, 64)));
         }
         s.set_touch_filling(Some(Fill { r: 1.0, g: 0.0, b: 0.0, threshold: 0.5 }));
         // a tap: nothing as it lands, filled as it lifts and kept

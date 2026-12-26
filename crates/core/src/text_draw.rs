@@ -17,7 +17,7 @@ use cosmic_text::{
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::{Angle, Format, Stroke, Transform, Vector};
 
-use procraft_engine::geom::{Affine, IRect, Vec2};
+use menrva_engine::geom::{Affine, IRect, Vec2};
 
 use crate::text::{TextAlignment, TextInfo};
 
@@ -779,7 +779,7 @@ fn font_metrics(f: &mut Fonts, family: &str, weight: u16, italic: bool, size: f3
 /// what the calls an app makes with text of its own lay out and draw (a size or a box worked out
 /// by the app can be anything).
 fn sane(info: TextInfo) -> TextInfo {
-    TextInfo::from(&procraft_engine::document::LayerText::from(info).sanitized())
+    TextInfo::from(&menrva_engine::document::LayerText::from(info).sanitized())
 }
 
 /// The text's box on the canvas: its left, top, width and height (pixels).
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn each_run_draws_in_its_own_colour_and_raise() {
-        use procraft_engine::document::TextRun;
+        use menrva_engine::document::TextRun;
         inter();
         let base = text("HHHH", 0.0);
         let plain = base.each_run().remove(0);
@@ -1739,7 +1739,7 @@ mod tests {
 
     #[test]
     fn text_carried_by_a_map_draws_where_the_map_takes_it_as_sharp_as_drawn_there() {
-        use procraft_engine::geom::{Affine, IRect};
+        use menrva_engine::geom::{Affine, IRect};
         inter();
         let info = TextInfo { x: 30.0, y: 40.0, ..text("Hi there", 0.0) };
         let whole = IRect::from_size(400, 400);

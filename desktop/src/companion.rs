@@ -3,7 +3,7 @@
 //! Undo, redo, Zoom and Move (while one is on, a press dragged on the canvas zooms it, up zooming
 //! in about where it started, or moves it), and Fit Canvas. Dragged by its top edge.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, pos2, vec2};
 

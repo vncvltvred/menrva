@@ -786,7 +786,7 @@ fn window_of(session: Option<&Arc<CanvasSession>>) -> (WindowPoint, (f32, f32)) 
     let (w, h) = st.window_size;
     let view = st.view;
     let at = move |x: f32, y: f32| {
-        let p = view?.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+        let p = view?.to_screen().apply(menrva_engine::geom::Vec2::new(x, y));
         p.is_finite().then_some((p.x, p.y))
     };
     (Box::new(at), (w as f32 / 2.0, h as f32 / 2.0))
@@ -944,8 +944,8 @@ fn layers_set(state: &mut HostState, args: &Value) -> Answer {
 }
 
 fn selection_set_rect(state: &mut HostState, args: &Value) -> Answer {
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::selection::Mask;
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::selection::Mask;
     let (x, y, w, h) = (number(args, "x")?, number(args, "y")?, number(args, "w")?, number(args, "h")?);
     if w <= 0.0 || h <= 0.0 {
         return Err(ApiError::bad("a rectangle has a width and a height"));

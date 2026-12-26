@@ -3,13 +3,13 @@
 //! card at the left (a rail of icons on an upright window), the artwork's name to edit as the
 //! title, Cancel and Done. About keeps the author's photo and signature in the artwork's folder.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::path::Path;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     ArtworkInfo, CanvasSession, cmyk_profiles, color_profiles, convert_color, is_cmyk_profile, read_signature,
     write_photo, write_signature,
 };
@@ -17,7 +17,7 @@ use procraft_core::{
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
 
-fn profile_capability_rows(ui:&mut Ui,title:&str,p:&procraft_core::IccCapability){
+fn profile_capability_rows(ui:&mut Ui,title:&str,p:&menrva_core::IccCapability){
     ui.separator();
     ui.label(format!("{title}: {} ({:?}, {})",p.name,p.device,p.pcs));
     let header=match p.header_intent{Some(0)=>"0 perceptual",Some(1)=>"1 media-relative colorimetric",
@@ -62,12 +62,12 @@ const WIDE_START: f32 = 358.0;
 const WIDE_END: f32 = 28.0;
 
 const PAGES: [(&str, &Icon, f32); 6] = [
-    (procraft_core::message!("About this artwork"), &icons::INFO_ABOUT, 39.0),
-    (procraft_core::message!("Dimensions"), &icons::INFO_DIMENSIONS, 51.0),
-    (procraft_core::message!("Layers"), &icons::INFO_LAYERS, 35.0),
-    (procraft_core::message!("Color profile"), &icons::INFO_PROFILE, 33.0),
-    (procraft_core::message!("Video settings"), &icons::INFO_VIDEO, 55.0),
-    (procraft_core::message!("Statistics"), &icons::INFO_STATISTICS, 35.0),
+    (menrva_core::message!("About this artwork"), &icons::INFO_ABOUT, 39.0),
+    (menrva_core::message!("Dimensions"), &icons::INFO_DIMENSIONS, 51.0),
+    (menrva_core::message!("Layers"), &icons::INFO_LAYERS, 35.0),
+    (menrva_core::message!("Color profile"), &icons::INFO_PROFILE, 33.0),
+    (menrva_core::message!("Video settings"), &icons::INFO_VIDEO, 55.0),
+    (menrva_core::message!("Statistics"), &icons::INFO_STATISTICS, 35.0),
 ];
 
 /// How Canvas information ended.
@@ -92,7 +92,7 @@ pub struct CanvasInfo {
     profile: String,
     /// Independent preview target, never assigned to the artwork.
     proof_target: String,
-    uv_report:Option<(u32,Result<procraft_engine::mesh::uv_diagnostic::Report,procraft_engine::mesh::uv_diagnostic::Error>)>,
+    uv_report:Option<(u32,Result<menrva_engine::mesh::uv_diagnostic::Report,menrva_engine::mesh::uv_diagnostic::Error>)>,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
     /// The time-lapse recorded so far: its frames and what they take on disk (bytes), and its
@@ -110,7 +110,7 @@ impl CanvasInfo {
         session: &CanvasSession,
         dir: Option<String>,
         lapse: (u32, u64),
-        video: procraft_core::TimeLapseSettings,
+        video: menrva_core::TimeLapseSettings,
     ) -> CanvasInfo {
         let info = session.artwork_info();
         CanvasInfo {
@@ -127,7 +127,7 @@ impl CanvasInfo {
             proof_target: session.profile(),
             uv_report:None,
             lapse,
-            video: procraft_core::time_lapse_setting_names(video),
+            video: menrva_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),
             failure: None,
         }
@@ -169,7 +169,7 @@ impl CanvasInfo {
         if !self.photo_read {
             self.photo_read = true;
             let file = self.dir.as_ref().map(|d| Path::new(d).join("about").join("photo.jpg"));
-            if let Some(picture) = file.and_then(|f| procraft_core::open_upright(&f).ok()) {
+            if let Some(picture) = file.and_then(|f| menrva_core::open_upright(&f).ok()) {
                 self.photo = Some(photo_texture(ctx, &picture.to_rgba8()));
             }
         }
@@ -257,9 +257,9 @@ impl CanvasInfo {
             // Cancel, Import before it on the colour profile page, and Done
             let done = Rect::from_min_size(pos2(screen.right() - 20.0 - 44.0, screen.top() + 20.0), vec2(44.0, 45.0));
             let words: &[&str] = if self.page == 3 {
-                &[procraft_core::message!("Import"), procraft_core::message!("Cancel")]
+                &[menrva_core::message!("Import"), menrva_core::message!("Cancel")]
             } else {
-                &[procraft_core::message!("Cancel")]
+                &[menrva_core::message!("Cancel")]
             };
             match crate::custom_canvas::capsule_words(ui, done.left() - 13.0, screen.top() + 21.0, words, CAPSULE_INK) {
                 Some("Cancel") => ended = Some(Ended::Cancel),
@@ -368,7 +368,7 @@ impl CanvasInfo {
                         sets.iter().map(|s| (s.name.as_str(), format!("{} of {}", s.used, s.maximum))).collect();
                     rows(ui, width, &each, 50.0);
                     egui::CollapsingHeader::new(tr("Selected texture UV diagnostic")).show(ui,|ui|{
-                        use procraft_engine::mesh::uv_diagnostic::{Coverage,SIDE};
+                        use menrva_engine::mesh::uv_diagnostic::{Coverage,SIDE};
                         let set=session.texture_set();
                         if self.uv_report.as_ref().is_some_and(|(old,_)|*old!=set){self.uv_report=None;}
                         ui.small(tr("Read-only sampled UV atlas occupancy, not exact continuous intersection or physical measurement. Includes all geometry sharing this texture set."));
@@ -470,7 +470,7 @@ impl CanvasInfo {
             4 => {
                 // the time-lapse recorded so far, as its video would be
                 let (frames, bytes) = self.lapse;
-                let seconds = frames / procraft_core::TIME_LAPSE_FPS;
+                let seconds = frames / menrva_core::TIME_LAPSE_FPS;
                 let video = [
                     (tr("Video length"), format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)),
                     (tr("Video quality"), self.video.first().cloned().unwrap_or_default()),
@@ -598,7 +598,7 @@ impl CanvasInfo {
                 .set_title(tr("Photo"))
                 .add_filter(tr("Pictures"), &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                 .pick_file()
-            && let Ok(picture) = procraft_core::open_upright(&path)
+            && let Ok(picture) = menrva_core::open_upright(&path)
         {
             let rgba = picture.to_rgba8();
             self.photo = Some(photo_texture(ui.ctx(), &rgba));
@@ -735,7 +735,7 @@ fn crop_uv([w, h]: [usize; 2]) -> Rect {
 /// A moment as the page shows it: "October 30, 2026 at 3:15 PM", in local time.
 fn date_text(ms: i64) -> String {
     use chrono::{Datelike, TimeZone, Timelike};
-    use procraft_core::{message, trf};
+    use menrva_core::{message, trf};
     const MONTHS: [&str; 12] = [
         message!("January"),
         message!("February"),
@@ -802,7 +802,7 @@ mod native_profile_proof_tests {
         let profile = session.profile();
         let color = session.color();
         let edits = session.edits();
-        let mut info = CanvasInfo::new(&session, None, (0, 0), procraft_core::TimeLapseSettings::default());
+        let mut info = CanvasInfo::new(&session, None, (0, 0), menrva_core::TimeLapseSettings::default());
         info.proof_target = "Display P3".to_owned();
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);

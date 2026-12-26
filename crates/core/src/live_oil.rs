@@ -1,6 +1,6 @@
 //! First-party, session-local live relief mode. Separate from ordinary Brush library settings.
 //! All amounts are dimensionless artistic controls, not calibrated physics or pigment chemistry.
-use procraft_engine::{brush::{Brush,Taper},geom::Vec2,oil_bristle::{Layout,Parameters,MaskBank}};
+use menrva_engine::{brush::{Brush,Taper},geom::Vec2,oil_bristle::{Layout,Parameters,MaskBank}};
 use crate::{CanvasSession,State,ToolKind};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -109,16 +109,16 @@ impl State {
         }
         let layer=self.doc.current();
         if self.doc.is_locked(layer) || self.doc.unseen(layer).is_some()
-            || self.doc.layer(layer).is_none_or(|l|l.kind!=procraft_engine::document::LayerKind::Paint
+            || self.doc.layer(layer).is_none_or(|l|l.kind!=menrva_engine::document::LayerKind::Paint
                 || l.drawn_from_data() || l.alpha_lock)
         {return Some("Choose an unlocked, visible ordinary paint layer without alpha lock.");}
         let Some(canvas)=self.canvas.as_ref().filter(|_|self.gpu.is_some()) else {
             return Some("Wait for the drawing canvas to be ready.");
         };
-        if canvas.store(layer).is_some_and(|s|s.kind!=procraft_gpu::STORE_OIL_RELIEF) {
+        if canvas.store(layer).is_some_and(|s|s.kind!=menrva_gpu::STORE_OIL_RELIEF) {
             return Some("This layer has another material store. Choose a different ordinary layer.");
         }
-        if canvas.stores().iter().any(|(id,s)|*id!=layer && procraft_gpu::is_oil_kind(s.kind)) {
+        if canvas.stores().iter().any(|(id,s)|*id!=layer && menrva_gpu::is_oil_kind(s.kind)) {
             return Some("Only one live relief layer is supported. Select that layer to continue.");
         }
         None

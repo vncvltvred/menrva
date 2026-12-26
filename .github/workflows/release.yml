@@ -2,31 +2,31 @@
 # draft GitHub release named after the tag (with an empty "What's Changed" section: fill it in on
 # GitHub and publish the draft) of:
 #
-#   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
-#   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
-#   procraft-<version>-android-x86_64.apk         Chromebooks and PCs with an Intel or AMD chip, signed likewise
-#   procraft-pocket-<pocket version>-android-arm64.apk                ProCraft Pocket, the phone download
-#   procraft-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
-#   procraft-pocket-<pocket version>-android-x86_64.apk
+#   menrva-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
+#   menrva-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
+#   menrva-<version>-android-x86_64.apk         Chromebooks and PCs with an Intel or AMD chip, signed likewise
+#   menrva-pocket-<pocket version>-android-arm64.apk                Menrva Pocket, the phone download
+#   menrva-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
+#   menrva-pocket-<pocket version>-android-x86_64.apk
 #                                                 three, signed likewise; at Pocket's own version
 #                                                 (pocket/android/version.properties), a nightly's
 #                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
-#   procraft-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
-#   procraft-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
-#   procraft-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
-#   procraft-<version>-windows-arm64-portable.zip
-#   procraft-<version>-linux-x86_64.AppImage      any distro (packaging/linux)
-#   procraft-<version>-linux-x86_64.AppImage.zsync   public tagged latest-channel builds only
-#   procraft-<version>-linux-x86_64.deb           Debian, Ubuntu and the like
-#   procraft-<version>-linux-x86_64.tar.gz        the plain tree
-#   procraft-<version>-linux-aarch64.AppImage     the same three for 64-bit ARM (Raspberry Pi 4 and 5,
-#   procraft-<version>-linux-aarch64.AppImage.zsync  public tagged latest-channel builds only
-#   procraft-<version>-linux-aarch64.deb          ARM laptops and boards)
-#   procraft-<version>-linux-aarch64.tar.gz
-#   procraft-<version>-macos-universal.dmg        Apple silicon and Intel Macs (packaging/macos):
+#   menrva-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
+#   menrva-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
+#   menrva-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
+#   menrva-<version>-windows-arm64-portable.zip
+#   menrva-<version>-linux-x86_64.AppImage      any distro (packaging/linux)
+#   menrva-<version>-linux-x86_64.AppImage.zsync   public tagged latest-channel builds only
+#   menrva-<version>-linux-x86_64.deb           Debian, Ubuntu and the like
+#   menrva-<version>-linux-x86_64.tar.gz        the plain tree
+#   menrva-<version>-linux-aarch64.AppImage     the same three for 64-bit ARM (Raspberry Pi 4 and 5,
+#   menrva-<version>-linux-aarch64.AppImage.zsync  public tagged latest-channel builds only
+#   menrva-<version>-linux-aarch64.deb          ARM laptops and boards)
+#   menrva-<version>-linux-aarch64.tar.gz
+#   menrva-<version>-macos-universal.dmg        Apple silicon and Intel Macs (packaging/macos):
 #                                                 signed with a Developer ID and notarized when
 #                                                 the APPLE_* secrets exist, else ad hoc
-#   procraft-<version>-ipados-unsigned.ipa        the iPad app (ios/), unsigned: sideloading tools
+#   menrva-<version>-ipados-unsigned.ipa        the iPad app (ios/), unsigned: sideloading tools
 #                                                 (AltStore, SideStore, Sideloadly) sign it with the
 #                                                 user's own Apple ID
 #   SHA256SUMS.txt                                each file's SHA-256
@@ -40,9 +40,9 @@
 # A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, its chosen base version, the day
 # it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
 # and push it). It is built as a release is, every platform, with the release key, and drafted the
-# same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
+# same way, but as a pre-release (never the latest) titled "Menrva <tag> (nightly)", whose notes
 # the run writes itself: one line linking to the commits since the tag before it, a nightly or a
-# release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
+# release (packaging/nightly-notes.sh). Its files are menrva-<version>-nightly.<date>.<n>-...
 # The tag supplies its version, including a nightly's name, and its calculated build code. All
 # platform jobs consume the same checked resolver outputs. The tracked gradle.properties values
 # remain the local/manual build defaults; no source, version file or lockfile is rewritten. A
@@ -55,7 +55,7 @@
 # version in gradle.properties, includes the opted-in Apple targets, and keeps the run's
 # artifacts, and releases nothing. Nightlies replace these for testers, but it still works. It also
 # signs the iPad app with the team's certificate and profile when the IOS_* secrets exist
-# (procraft-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
+# (menrva-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
 # released.
 name: Release
 
@@ -95,6 +95,7 @@ jobs:
         run: |
           bash packaging/release-test.sh
           bash packaging/macos/signing-test.sh
+          python3 -I packaging/rebrand-test.py
           python3 packaging/android-release-verify.py --self-test
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
@@ -174,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/stock-preview-cache"
-          cargo run --locked -p procraft-core --example stock_quick_looks -- "$dir/quick-look.zip" 2>&1 | tee "$RUNNER_TEMP/stock-preview-producer.log"
+          cargo run --locked -p menrva-core --example stock_quick_looks -- "$dir/quick-look.zip" 2>&1 | tee "$RUNNER_TEMP/stock-preview-producer.log"
           count="$(sed -n 's/^Packed \([0-9][0-9]*\) Quick Look PNGs$/\1/p' "$RUNNER_TEMP/stock-preview-producer.log")"
           [[ "$count" =~ ^[0-9]+$ ]]
           python3 tools/stock-preview-cache.py record "$dir" "$INPUT_KEY" "$count" >>"$GITHUB_STEP_SUMMARY"
@@ -277,7 +278,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           # Full and Pocket keep their own app IDs, resources, version codes
           # and signed standalone APKs. They share exactly one native
-          # producer for this ABI and ProCraft version.
+          # producer for this ABI and Menrva version.
           pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           pocket_build="$(sed -n 's/^pocket\.versionCode=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
@@ -285,8 +286,8 @@ jobs:
             started=$SECONDS
             ./gradlew --no-daemon :app:assembleFullRelease :app:assemblePocketRelease \
               "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$BUILD" "-Ppocket.version=$pocket"
-            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
-            cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
+            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/menrva-$VERSION-android-${build#*:}.apk"
+            cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/menrva-pocket-$pocket-android-${build#*:}.apk"
             echo "    ${build%:*}: paired Gradle assembly $((SECONDS-started))s" >>"$GITHUB_STEP_SUMMARY"
           done
           # Actual package identity, ABI isolation and common native core
@@ -416,10 +417,10 @@ jobs:
           name: release-desktop-${{ matrix.name }}
           # Exact files, never a stale other-version/architecture companion.
           path: |
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage.zsync
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.deb
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-x86_64.tar.gz
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage.zsync
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-x86_64.deb
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-x86_64.tar.gz
           compression-level: 1
           if-no-files-found: error
 
@@ -472,7 +473,7 @@ jobs:
           PROCRAFT_APP_VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
           bash packaging/macos/package.sh
-          test -s "$DIST/procraft-$VERSION-macos-universal.dmg"
+          test -s "$DIST/menrva-$VERSION-macos-universal.dmg"
 
       - name: Remove the signing keychain and key
         if: always()
@@ -485,7 +486,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-desktop-macos-universal
-          path: dist/procraft-${{ needs.resolve-release.outputs.version }}-macos-universal.dmg
+          path: dist/menrva-${{ needs.resolve-release.outputs.version }}-macos-universal.dmg
           compression-level: 1
           if-no-files-found: error
 
@@ -533,7 +534,7 @@ jobs:
           PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
         run: |
           bash ios/build-ipa.sh
-          test -s "$DIST/procraft-$VERSION-ipados-unsigned.ipa"
+          test -s "$DIST/menrva-$VERSION-ipados-unsigned.ipa"
 
       - name: Sign the IPA for testers
         # manual runs only, never released: it installs on the profile's devices alone. Without
@@ -557,7 +558,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-ipados
-          path: dist/procraft-${{ needs.resolve-release.outputs.version }}-ipados-unsigned.ipa
+          path: dist/menrva-${{ needs.resolve-release.outputs.version }}-ipados-unsigned.ipa
           compression-level: 1
           if-no-files-found: error
 
@@ -681,10 +682,10 @@ jobs:
         with:
           name: release-desktop-linux-aarch64
           path: |
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage.zsync
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.deb
-            dist/procraft-${{ needs.resolve-release.outputs.version }}-linux-aarch64.tar.gz
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage.zsync
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.deb
+            dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.tar.gz
           compression-level: 1
           if-no-files-found: error
 
@@ -797,7 +798,7 @@ jobs:
 
       - name: Check optional Apple release files
         run: |
-          for check in "macOS:$MAC_STATUS:procraft-$VERSION-macos-universal.dmg" "iPadOS:$IPAD_STATUS:procraft-$VERSION-ipados-unsigned.ipa"; do
+          for check in "macOS:$MAC_STATUS:menrva-$VERSION-macos-universal.dmg" "iPadOS:$IPAD_STATUS:menrva-$VERSION-ipados-unsigned.ipa"; do
             platform="${check%%:*}"
             rest="${check#*:}"
             status="${rest%%:*}"

@@ -4,13 +4,13 @@
 //! (the middle held, the menus), while still held. The touch that opened it, still down, aims at
 //! the buttons (the one it aims at shows pressed) and lifted taps that one.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Shape, Stroke, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     BrushInfo, CanvasSession, QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, quick_action_label,
     quick_actions_listed, quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_aim,
     quick_menu_renamed, quick_menus, quick_menus_saved,
@@ -346,7 +346,7 @@ impl QuickMenu {
                 // held, it lists the actions it can be set to (and is not tapped)
                 if response.is_pointer_button_down_on() && self.press_held(ctx, i) && !self.menus_open {
                     self.choosing = Some(i);
-                    let adjusts = slots.get(i).copied().is_some_and(procraft_core::quick_action_adjusts);
+                    let adjusts = slots.get(i).copied().is_some_and(menrva_core::quick_action_adjusts);
                     self.page = if adjusts { Page::Adjustments } else { Page::Actions };
                     self.scroll_to = true;
                 }

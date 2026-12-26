@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use procraft_engine::stroke::{HeldPen, hover_angle};
+use menrva_engine::stroke::{HeldPen, hover_angle};
 
 use crate::{CanvasSession, Shared, State};
 

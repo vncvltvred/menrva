@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A ProCraft plugin"
+description = "A Menrva plugin using the compatible shared SDK"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-procraft-plugin = { path = "../procraft-plugin" }
+menrva-plugin = { package = "procraft-plugin", path = "../procraft-plugin" }
 
 # Not a member of the app's workspace, and linked into nothing: it builds to a module of its own.
 [workspace]

@@ -6,8 +6,8 @@
 
 use crate::tests::settled;
 use crate::{CanvasSession, PenSample, PointerKind};
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

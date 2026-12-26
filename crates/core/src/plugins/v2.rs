@@ -126,12 +126,12 @@ pub(crate) use craft_plugin_host::trust::RESTRICTED_NOTE;
 
 /// What turning Restricted mode off asks first.
 pub const FULL_ACCESS_WARNING: &str = crate::message!(
-    "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust."
+    "Plugins can do anything Menrva can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust."
 );
 
 /// What the import screen says a version 2 plugin can do.
 pub(crate) const FULL_ACCESS_SENTENCE: &str = crate::message!(
-    "This plugin can do anything ProCraft can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it."
+    "This plugin can do anything Menrva can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it."
 );
 
 /// What it adds to the import screen while Restricted mode is on.
@@ -289,7 +289,7 @@ fn picture_of(
     let (text, _) = crate::plugin_file::read_picture_code(store, &host.id, &host.version)
         .ok_or("the picker door draws the plugin's picture.wgsl, and its file has none")?;
     let keys = crate::plugin_file::value_names(controls);
-    procraft_gpu::read_picture_given(&text, &keys).map_err(|why| format!("its picture.wgsl can't be drawn: {why}"))?;
+    menrva_gpu::read_picture_given(&text, &keys).map_err(|why| format!("its picture.wgsl can't be drawn: {why}"))?;
     Ok(crate::hooks::Picture { text: text.into(), keys: Some(keys.into()), values: values.to_vec() })
 }
 
@@ -796,7 +796,7 @@ impl Plugins {
             None => (None, (0.0, 0.0)),
         };
         let at = |x: f32, y: f32| {
-            let p = view?.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+            let p = view?.to_screen().apply(menrva_engine::geom::Vec2::new(x, y));
             p.is_finite().then_some((p.x, p.y))
         };
         match crate::commands::resolve(name, args, &at, middle) {
@@ -1424,7 +1424,7 @@ impl Plugins {
             Some((last, rest)) => crate::trf("{0} and {1}", &[("0", &rest.join(", ")), ("1", last)]),
         };
         let message = crate::trf(
-            "ProCraft closed unexpectedly while these plugins were on: {0}. Start with them turned off? You can turn each on again on the Plugins page.",
+            "Menrva closed unexpectedly while these plugins were on: {0}. Start with them turned off? You can turn each on again on the Plugins page.",
             &[("0", &names_told)],
         );
         Some(SafeModeOffer { ids, names, message })

@@ -4,7 +4,7 @@
 //! third-party crates (Android's does), so they follow here (desktop/licenses.txt, written by
 //! tools/licenses.py).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::sync::{Arc, OnceLock};

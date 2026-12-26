@@ -2,7 +2,7 @@
 //! sRGB colors; CAM16 predicts appearance under shared hypothetical
 //! conditions, not the spatial induction of those context fields.
 use egui::{Id, Rect, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     munsell::{Reference, chips, notation, reference_indices},
     tr,
     viewing_conditions::{Appearance, Surround, ViewingConditions, appearance},
@@ -463,7 +463,7 @@ impl MunsellPicker {
         } else {
             line(ui, width, 22.0, tr("Appearance prediction is unavailable."), 11.0, Weight::Medium);
         }
-        if let Some(m) = procraft_core::munsell::source_metrics(index) {
+        if let Some(m) = menrva_core::munsell::source_metrics(index) {
             let [x, y] = m.illuminant_c_xy;
             let [dx, dy, dz] = m.d65_xyz;
             let [l, a, b] = m.d65_lab;
@@ -501,7 +501,7 @@ mod tests {
         Context, Event, Modifiers, PointerButton, Pos2, RawInput,
         epaint::{ClippedShape, Shape},
     };
-    use procraft_core::{CanvasSession, munsell::lookup_notation};
+    use menrva_core::{CanvasSession, munsell::lookup_notation};
 
     #[test]
     fn munsell_context_exact_surround_coordinates_and_appearance_assumptions() {

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use procraft_engine::geom::Vec2;
+use menrva_engine::geom::Vec2;
 
 /// The longest side a picture round the canvas keeps: a bigger one is made this big.
 pub(crate) const MOST_SIDE: u32 = 4096;
@@ -34,7 +34,7 @@ pub(crate) fn picture_now(
 }
 
 /// `canvas` shows `picture` round itself where a target's grid says, unless it does already.
-pub(crate) fn put_on(canvas: &mut procraft_gpu::Canvas, gpu: &procraft_gpu::Gpu, picture: Option<&SurroundPicture>) {
+pub(crate) fn put_on(canvas: &mut menrva_gpu::Canvas, gpu: &menrva_gpu::Gpu, picture: Option<&SurroundPicture>) {
     if canvas.surround_picture_id() != picture.map(|p| p.id) {
         let id = picture.map_or(0, |p| p.id);
         canvas.set_surround_picture(gpu, id, picture.map(|p| (p.width, p.height, p.rgba.as_slice())));

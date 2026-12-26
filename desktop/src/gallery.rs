@@ -5,7 +5,7 @@
 //! share, duplicate or delete. The artworks are the core's store (gallery.rs), kept in the app's folder; the presets
 //! are the core's too, kept as the Android app keeps them.
 
-use procraft_core::{message, tr, trf};
+use menrva_core::{message, tr, trf};
 
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     ArtworkStore, CanvasPreset, DragRest, GalleryAction, GalleryArtwork, GalleryEntry, GalleryHeaderFit, GalleryPick,
     P3, gallery_columns, gallery_header_fit, gallery_pick_ending, preset_label, presets_from_json, profile_chip,
 };
@@ -162,7 +162,7 @@ pub enum Asked {
     PluginKind(String, Option<String>),
     /// A new artwork of the picture on the system's clipboard (straight RGBA), its size, in this
     /// folder.
-    Clipboard(Arc<procraft_core::ThumbnailImage>, Option<String>),
+    Clipboard(Arc<menrva_core::ThumbnailImage>, Option<String>),
     Import(Option<String>),
     Photo(Option<String>),
     /// These artworks written as this format, where the user picks.
@@ -238,7 +238,7 @@ const FORMATS_WIDTH: f32 = 260.0;
 pub struct Gallery {
     pub store: Arc<ArtworkStore>,
     /// What a plugin brings in from its folder as the gallery opens, brought on a thread of its own.
-    bringing: Option<std::thread::JoinHandle<procraft_core::FolderBroughtIn>>,
+    bringing: Option<std::thread::JoinHandle<menrva_core::FolderBroughtIn>>,
     // A refresh publishes a complete immutable listing. A frame borrows
     // this snapshot rather than deep-cloning every artwork in every stack.
     entries: Arc<Vec<GalleryEntry>>,
@@ -278,14 +278,14 @@ pub struct Gallery {
     /// While the New canvas list is open: the picture on the system's clipboard its Clipboard row
     /// makes an artwork of, the look at the clipboard under way, and when the last one began (it
     /// looks again now and then, as the clipboard may change).
-    clipboard_picture: Option<Arc<procraft_core::ThumbnailImage>>,
-    clipboard_look: Option<std::sync::mpsc::Receiver<Option<procraft_core::ThumbnailImage>>>,
+    clipboard_picture: Option<Arc<menrva_core::ThumbnailImage>>,
+    clipboard_look: Option<std::sync::mpsc::Receiver<Option<menrva_core::ThumbnailImage>>>,
     clipboard_looked: Option<Instant>,
     presets: Vec<CanvasPreset>,
     /// The canvas sizes as last read or kept: another window may have changed them since.
     presets_held: Vec<CanvasPreset>,
     /// The kinds of artwork the plugins on make: the New canvas list's last rows.
-    pub kinds: Vec<procraft_core::PluginKind>,
+    pub kinds: Vec<menrva_core::PluginKind>,
     /// The screen's size, pixels: Screen Size's canvas.
     pub screen_px: (u32, u32),
     /// Select: on, the artworks and stacks picked (by folder), More's list open, the picked
@@ -318,11 +318,11 @@ pub struct Gallery {
     swiped: Option<String>,
     deleting: Option<String>,
     /// The artwork (by folder) whose kept earlier version a right-click offered back, and the alert
-    /// asking before it is put back (see `procraft_core`'s `previous.rs`).
+    /// asking before it is put back (see `menrva_core`'s `previous.rs`).
     restoring: Option<String>,
     restore_alert: crate::alert::Alert,
     earlier_copy_job:Option<EarlierCopyJob>,
-    earlier_copy_offer:Option<(String,procraft_core::EarlierCopyOffer)>,
+    earlier_copy_offer:Option<(String,menrva_core::EarlierCopyOffer)>,
     // A successful worker's exact destination, offered by the completion alert only.
     earlier_copy_destination: Option<String>,
     // An explicit reveal scrolls once. Its marker is separate and expires without
@@ -444,7 +444,7 @@ const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
 enum EarlierCopyJob{
-    Checking{dir:String,task:std::thread::JoinHandle<Option<procraft_core::EarlierCopyOffer>>},
+    Checking{dir:String,task:std::thread::JoinHandle<Option<menrva_core::EarlierCopyOffer>>},
     Copying(std::thread::JoinHandle<Option<String>>),
 }
 impl EarlierCopyJob{
@@ -461,7 +461,7 @@ impl Gallery {
             crate::files::app_dir().join("artworks").to_string_lossy().into_owned(),
         ));
         if let Some(said) = gallery.store.take_unreadable_said() {
-            crate::files::tell_later(procraft_core::tr("Not every artwork can be shown"), &said);
+            crate::files::tell_later(menrva_core::tr("Not every artwork can be shown"), &said);
         }
         gallery
     }
@@ -554,7 +554,7 @@ impl Gallery {
 
     /// The gallery shows: what a plugin brings in from its folder comes in, on a thread of its own
     /// (one at a time). With no plugin bringing anything in, nothing happens.
-    pub fn bring_in(&mut self, plugins: &Arc<procraft_core::Plugins>) {
+    pub fn bring_in(&mut self, plugins: &Arc<menrva_core::Plugins>) {
         if self.bringing.is_some() {
             return;
         }
@@ -614,7 +614,7 @@ impl Gallery {
     /// Keeps the canvas sizes, with what another window changed in them.
     fn keep_presets(&mut self) {
         let read = |text| presets_from_json(Some(text));
-        crate::kept_files::keep_list(PRESETS, &mut self.presets_held, &self.presets, read, procraft_core::presets_json);
+        crate::kept_files::keep_list(PRESETS, &mut self.presets_held, &self.presets, read, menrva_core::presets_json);
     }
 
     /// The folder new artworks go in: the stack open's, or the gallery's.
@@ -873,7 +873,7 @@ impl Gallery {
             SelectAction::Stack => {
                 // all of them or none: short of one, the rest would be a stack never asked for
                 let all = pick.dirs.len();
-                let dirs = self.not_open_elsewhere(pick.dirs, tr("ProCraft"));
+                let dirs = self.not_open_elsewhere(pick.dirs, tr("Menrva"));
                 if dirs.len() < all {
                     return;
                 }
@@ -911,7 +911,7 @@ impl Gallery {
     /// The title row laid out for the window (the core's rules): the buttons that fit, the rest
     /// under More, the title on one line shrunk to fit beside them.
     fn header_fit(&mut self, ui: &Ui, screen: Rect) -> GalleryHeaderFit {
-        let title = self.stack.as_ref().map_or("ProCraft", |s| s.1.as_str()).to_owned();
+        let title = self.stack.as_ref().map_or("Menrva", |s| s.1.as_str()).to_owned();
         let own = crate::look::layout_no_wrap(ui.painter(), title, Weight::Bold.font(36.0), Color32::WHITE).size();
         // in a stack the name follows the way back; selecting, it stands alone
         let title_x = if self.stack.is_some() && !self.selecting { 60.0 } else { 32.0 };
@@ -942,7 +942,7 @@ impl Gallery {
     fn select_header(&mut self, ui: &Ui, look: &mut Look, screen: Rect) {
         let top = screen.top();
         let fit = self.header_fit(ui, screen);
-        let title = self.stack.as_ref().map_or("ProCraft", |s| s.1.as_str()).to_owned();
+        let title = self.stack.as_ref().map_or("Menrva", |s| s.1.as_str()).to_owned();
         title_text(ui, pos2(screen.left() + 32.0, top + 11.0), Align2::LEFT_TOP, &title, argb(TITLE), &fit);
         let painter = ui.painter();
         let done = Rect::from_min_size(pos2(screen.right() - 20.0 - 44.0, top + 10.0), vec2(44.0, 45.0));
@@ -1203,7 +1203,7 @@ impl Gallery {
                 ui.painter(),
                 pos2(field.center().x, field.bottom() + 12.0),
                 Align2::CENTER_TOP,
-                tr("ProCraft"),
+                tr("Menrva"),
                 64.0,
                 Weight::Bold,
                 Color32::WHITE,
@@ -1393,7 +1393,7 @@ impl Gallery {
         let ppp = ctx.pixels_per_point();
         let (bw, bh) = ((screen.width() * ppp).round() as u32, (screen.height() * ppp).round() as u32);
         let (w, h) = if a.turns % 2 == 1 { (a.height, a.width) } else { (a.width, a.height) };
-        let side = procraft_core::preview_side(w, h, bw, bh);
+        let side = menrva_core::preview_side(w, h, bw, bh);
         if side <= THUMBNAIL_SIDE {
             return None;
         }
@@ -1460,7 +1460,7 @@ impl Gallery {
                 ui,
                 pos2(screen.left() + 32.0, top + 11.0),
                 Align2::LEFT_TOP,
-                tr("ProCraft"),
+                tr("Menrva"),
                 argb(TITLE).gamma_multiply(title_in),
                 &fit,
             );
@@ -1921,7 +1921,7 @@ impl Gallery {
             moved.push(onto.clone());
         }
         let all = moved.len();
-        if moves && self.not_open_elsewhere(moved, tr("ProCraft")).len() < all {
+        if moves && self.not_open_elsewhere(moved, tr("Menrva")).len() < all {
             return;
         }
         if back {
@@ -1960,7 +1960,7 @@ impl Gallery {
         self.restore_alert.ask(crate::alert::Asking {
             title,
             message,
-            action: procraft_core::tr("Restore").to_owned(),
+            action: menrva_core::tr("Restore").to_owned(),
             icon: None,
             destructive: false,
             extra: Some(tr("Earlier copy").to_owned()),
@@ -2008,7 +2008,7 @@ impl Gallery {
             }
         }else if answer==Answer::Action{
             // Unchanged existing in-place Restore, only its explicit button.
-            let free=!self.not_open_elsewhere(vec![dir.clone()],tr("ProCraft")).is_empty();
+            let free=!self.not_open_elsewhere(vec![dir.clone()],tr("Menrva")).is_empty();
             if free&&!self.store.restore_previous_version(dir.clone()){
                 log::warn!("the artwork's earlier version couldn't be put back");
             }
@@ -2207,7 +2207,7 @@ impl Gallery {
         // (the other package holds no model: greyed, as Share is with one open)
         let ids = list.iter().map(|a| a.dir.as_str()).collect::<Vec<_>>();
         if self.share_models.0 != ids {
-            let any = list.iter().any(|a| procraft_core::holds_model(a.dir.clone()));
+            let any = list.iter().any(|a| menrva_core::holds_model(a.dir.clone()));
             self.share_models = (ids.into_iter().map(str::to_owned).collect(), any);
         }
         let models = self.share_models.1;
@@ -2404,7 +2404,7 @@ impl Gallery {
         let (open, free): (Vec<_>, Vec<_>) =
             dirs.into_iter().partition(|dir| crate::held_artwork::open_elsewhere(dir, &self.locks));
         if !open.is_empty() {
-            let said = tr("It is open in another ProCraft window. Close it there first.");
+            let said = tr("It is open in another Menrva window. Close it there first.");
             self.elsewhere_alert.tell(title, said, None);
         }
         free
@@ -2761,7 +2761,7 @@ impl Gallery {
                     let line = row.translate(vec2(0.0, 38.0 + 1.0));
                     ui.painter().rect_filled(line, 19.0, argb(LIGHT_ROW_STRONG));
                     let size = format!("{} \u{d7} {}px", picture.width, picture.height);
-                    preset_row(ui, line, procraft_core::tr("Clipboard"), &size, procraft_core::SRGB);
+                    preset_row(ui, line, menrva_core::tr("Clipboard"), &size, menrva_core::SRGB);
                     if ui.interact(line, ui.scope_id().with("clipboard"), Sense::click()).clicked() {
                         asked = Some(Asked::Clipboard(picture.clone(), self.folder()));
                     }
@@ -3014,8 +3014,8 @@ impl Sharp {
         let (done, read) = std::sync::mpsc::channel();
         let dir = a.dir.clone();
         let _ = std::thread::Builder::new().name("preview".into()).spawn(move || {
-            let left = procraft_core::artwork_plays(dir.clone()) || procraft_core::opening_ended_app(dir.clone());
-            let made = if left { None } else { procraft_core::artwork_preview_png(dir, side) };
+            let left = menrva_core::artwork_plays(dir.clone()) || menrva_core::opening_ended_app(dir.clone());
+            let made = if left { None } else { menrva_core::artwork_preview_png(dir, side) };
             let image = made
                 .and_then(|png| crate::files::png_rgba(&png))
                 .filter(|(w, h, rgba)| rgba.len() == *w as usize * *h as usize * 4)
@@ -3044,10 +3044,10 @@ impl Sharp {
 
 /// An artwork's frames as read for Preview, and how they play.
 struct PlayedFrames {
-    pictures: Vec<procraft_core::ThumbnailImage>,
+    pictures: Vec<menrva_core::ThumbnailImage>,
     order: Vec<u32>,
     fps: u32,
-    playback: procraft_core::AnimationPlayback,
+    playback: menrva_core::AnimationPlayback,
 }
 
 /// An animated artwork in Preview: being read, then played.
@@ -3057,7 +3057,7 @@ struct Played {
     frames: Vec<TextureHandle>,
     order: Vec<u32>,
     fps: u32,
-    playback: procraft_core::AnimationPlayback,
+    playback: menrva_core::AnimationPlayback,
     at: u32,
     step: i32,
     due: Option<Instant>,
@@ -3068,7 +3068,7 @@ impl Played {
     /// let go of once its files are.
     fn start(dir: String, side: u32, in_hand: Arc<()>) -> Played {
         let (done, read) = std::sync::mpsc::channel();
-        let (from, plays) = (dir.clone(), procraft_core::artwork_plays(dir.clone()));
+        let (from, plays) = (dir.clone(), menrva_core::artwork_plays(dir.clone()));
         if plays {
             std::thread::spawn(move || {
                 let frames = read_frames(from, side);
@@ -3082,7 +3082,7 @@ impl Played {
             frames: Vec::new(),
             order: Vec::new(),
             fps: 1,
-            playback: procraft_core::AnimationPlayback::Loop,
+            playback: menrva_core::AnimationPlayback::Loop,
             at: 0,
             step: 1,
             due: None,
@@ -3122,7 +3122,7 @@ impl Played {
             return;
         }
         let len = u32::try_from(self.order.len()).unwrap_or(0);
-        match procraft_core::animation_next_step(self.playback, len, self.at, self.step) {
+        match menrva_core::animation_next_step(self.playback, len, self.at, self.step) {
             Some(next) => {
                 (self.at, self.step) = (next.at, next.step);
                 self.due = Some(now + frame);
@@ -3142,7 +3142,7 @@ impl Played {
 
 /// The frames of the artwork in `dir`, at no more than `side` pixels and [`PLAYED_MOST`] together.
 fn read_frames(dir: String, side: u32) -> Option<PlayedFrames> {
-    let session = procraft_core::CanvasSession::open(dir).ok()?;
+    let session = menrva_core::CanvasSession::open(dir).ok()?;
     // a model goes round
     if session.model_info().is_some() {
         if !session.draw_without_window() {
@@ -3152,7 +3152,7 @@ fn read_frames(dir: String, side: u32) -> Option<PlayedFrames> {
         let fit = (PLAYED_MOST / 4.0 / f64::from(count.max(1))).sqrt() as u32;
         let pictures: Vec<_> = (0..count).filter_map(|i| session.model_preview_picture(i, side.min(fit))).collect();
         let order = (0..pictures.len() as u32).collect();
-        let (fps, playback) = (session.model_preview_fps(), procraft_core::AnimationPlayback::Loop);
+        let (fps, playback) = (session.model_preview_fps(), menrva_core::AnimationPlayback::Loop);
         return Some(PlayedFrames { pictures, order, fps, playback });
     }
     let settings = session.animation_settings().filter(|s| !s.pages)?;
@@ -4387,7 +4387,7 @@ mod tests {
         let store=ArtworkStore::open(root.to_string_lossy().into_owned());
         let dir=store.new_folder(None);
         {
-            let s=procraft_core::CanvasSession::new(32,32);
+            let s=menrva_core::CanvasSession::new(32,32);
             assert!(s.prepare_offscreen(),"actual native GPU required");
             assert!(s.set_name("Earlier sketch".into()));
             s.save(dir.clone()).unwrap();
@@ -4395,7 +4395,7 @@ mod tests {
         let path=std::path::Path::new(&dir);
         let old=std::fs::read(path.join("artwork.json")).unwrap();
         {
-            let s=procraft_core::CanvasSession::open(dir.clone()).unwrap();
+            let s=menrva_core::CanvasSession::open(dir.clone()).unwrap();
             assert!(s.prepare_offscreen());
             assert!(s.set_name("Current sketch".into()));
             s.save(dir.clone()).unwrap();

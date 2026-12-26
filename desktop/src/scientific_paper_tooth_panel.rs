@@ -5,7 +5,7 @@
 #[cfg(test)]
 use egui::Rect;
 use egui::{Color32, ColorImage, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasSession,
     paper_tooth::{
         self as tooth, BrushStamp, Error, Field, Fingerprint, Map, Maps, NativePaperReceipt, Origin, Preset, Response,

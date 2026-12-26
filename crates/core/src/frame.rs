@@ -3,9 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_engine::geom::Vec2;
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Backdrop, Gpu, SelectionLook, Stripes, Target, wgpu};
+use menrva_engine::geom::Vec2;
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Backdrop, Gpu, SelectionLook, Stripes, Target, wgpu};
 
 use crate::selection::SelectionDisplay;
 use crate::{
@@ -53,7 +53,7 @@ impl State {
         // (the art alone: what is laid round it is for the one drawing)
         canvas.set_board(None, None);
         canvas.set_board_marks(gpu, &[]);
-        let to_screen = procraft_engine::view::View::fit((self.doc.width(), self.doc.height()), size).to_screen();
+        let to_screen = menrva_engine::view::View::fit((self.doc.width(), self.doc.height()), size).to_screen();
         let convert = colours_to(self.doc.profile, screen);
         let key = crate::colour::table_key(&self.doc, screen);
         if self.display_lut.as_ref().map(|(k, _)| *k) != key {
@@ -78,7 +78,7 @@ impl State {
                 lut,
                 crisp_from,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -270,7 +270,7 @@ impl State {
                     lut,
                     crisp_from,
                     look: shown_look,
-                    study: if screen.is_p3() { procraft_gpu::ViewStudy::Off } else { self.view_study },
+                    study: if screen.is_p3() { menrva_gpu::ViewStudy::Off } else { self.view_study },
                     traced: true,
                 }),
             );
@@ -312,7 +312,7 @@ impl State {
         self.take_lapse_picture(at_once);
     }
 
-    /// Looks at the history being packed off the GPU (see [`procraft_gpu::Canvas::pack_more`]):
+    /// Looks at the history being packed off the GPU (see [`menrva_gpu::Canvas::pack_more`]):
     /// a lot its thread is done with is taken in and the next started, nothing drawn; looked at
     /// again in [`PACK_LOOK_EVERY`] while one is still being packed. (The desktop's own loop draws
     /// a frame then instead: see `CanvasSession::draw`.)
@@ -485,7 +485,7 @@ fn configure_tries(mut configure: impl FnMut() -> Option<String>) -> Result<u32,
 
 #[cfg(test)]
 mod tests {
-    use procraft_gpu::wgpu::PresentMode;
+    use menrva_gpu::wgpu::PresentMode;
 
     /// As a Galaxy Tab S10 Ultra's log had it: a configure refused for the GPU not coming idle
     /// (another thread's work sent meanwhile) is tried again at once, and the canvas shows as soon

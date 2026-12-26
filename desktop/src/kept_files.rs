@@ -69,7 +69,7 @@ fn text_in(dir: &Path, name: &str) -> io::Result<Option<String>> {
     };
     let text = String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'));
     if text.is_none() {
-        procraft_core::set_unreadable_aside(&path);
+        menrva_core::set_unreadable_aside(&path);
     }
     Ok(text)
 }
@@ -110,7 +110,7 @@ fn keep_list_in<T: Clone + PartialEq>(
     written: impl FnOnce(Vec<T>) -> String,
 ) {
     let Ok(file) = theirs_in(dir, name) else { return };
-    let all = file.map_or_else(|| ours.to_vec(), |file| procraft_core::merged_lists(held, ours, &read(file)));
+    let all = file.map_or_else(|| ours.to_vec(), |file| menrva_core::merged_lists(held, ours, &read(file)));
     if keep_in(dir, name, &written(all)) {
         *held = ours.to_vec();
     }

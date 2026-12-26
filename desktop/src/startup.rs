@@ -46,9 +46,9 @@
 //! (`signals`), the system's own crash report following. Each run's part of the log begins with
 //! its process, so a start tells in its own log how the runs in the run before's ended (its "last
 //! runs", as the tablet tells what the system kept of them), and the question about an artwork
-//! whose opening closed the app can say whether that run crashed (see `procraft_core::run_ends`).
+//! whose opening closed the app can say whether that run crashed (see `menrva_core::run_ends`).
 
-use procraft_core::{tr, trf};
+use menrva_core::{tr, trf};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_gpu::{Gpu, wgpu};
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::files;
 
@@ -125,8 +125,8 @@ pub fn opening_ended_said(run: Option<u32>) -> String {
 
 /// [`opening_ended_said`] with the logs in `dir`.
 fn opening_ended_said_in(dir: &Path, run: Option<u32>) -> String {
-    let end = run.map_or(procraft_core::RunEnd::Unknown, |run| procraft_core::run_end_in_folder(dir, run));
-    procraft_core::opening_ended_app_said_after(end)
+    let end = run.map_or(menrva_core::RunEnd::Unknown, |run| menrva_core::run_end_in_folder(dir, run));
+    menrva_core::opening_ended_app_said_after(end)
 }
 
 /// The log to the terminal and to the app folder's log file, and a crash's message into it. A
@@ -142,14 +142,14 @@ pub fn init() {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("panicked: {info}\n{}", std::backtrace::Backtrace::force_capture());
         // what led up to it: the last actions, odd strokes and the drawing's pace
-        procraft_core::log_crash_trail();
+        menrva_core::log_crash_trail();
         before(info);
     }));
     let again = if tried > 0 { format!(", started again with {tried} graphics backends tried") } else { String::new() };
     log::info!(
-        "ProCraft {} (commit {}) on {} {}{again}",
+        "Menrva {} (commit {}) on {} {}{again}",
         env!("PROCRAFT_VERSION"),
-        procraft_core::build_commit(),
+        menrva_core::build_commit(),
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -176,7 +176,7 @@ fn begin_log(dir: &Path, again: bool) -> std::io::Result<std::fs::File> {
         let _ = std::fs::rename(dir.join(LOG), dir.join(PREVIOUS_LOG));
         std::fs::File::create(dir.join(LOG))?
     };
-    let _ = file.write_all(procraft_core::process_line(std::process::id()).as_bytes());
+    let _ = file.write_all(menrva_core::process_line(std::process::id()).as_bytes());
     Ok(file)
 }
 
@@ -217,7 +217,7 @@ fn watch_crashes() {
 /// its own: the start doesn't wait for the log to be read.
 fn tell_last_runs(dir: PathBuf) {
     let told = std::thread::Builder::new().name("procraft-last-runs".to_owned()).spawn(move || {
-        for said in procraft_core::last_runs_in_folder(&dir) {
+        for said in menrva_core::last_runs_in_folder(&dir) {
             log::info!(target: "last runs", "{said}");
         }
     });
@@ -265,7 +265,7 @@ fn spawn_again(tried: Option<usize>, with_files: bool) -> bool {
 
 /// [`spawn_again`], with `env` set in the new process.
 fn spawn_with(tried: Option<usize>, with_files: bool, env: &[(&str, &str)]) -> bool {
-    log::info!("{}", procraft_core::RUN_STARTING_AGAIN);
+    log::info!("{}", menrva_core::RUN_STARTING_AGAIN);
     if let Ok(mut file) = LOG_FILE.try_lock() {
         file.take();
     }
@@ -380,7 +380,7 @@ pub fn backend_order() -> &'static [usize] {
     })
 }
 
-/// The GPU the app draws with, of those Direct3D 12 lists (see `procraft_gpu::choose_gpu`), and the
+/// The GPU the app draws with, of those Direct3D 12 lists (see `menrva_gpu::choose_gpu`), and the
 /// one versions before drew with (see [`drawn_with`]), once a run, and how long that took (ms);
 /// none where they can't be listed: the last start stopped as they were (a driver that crashes as
 /// it is asked mustn't do so at every start).
@@ -401,7 +401,7 @@ fn d3d12_choice() -> Option<&'static (Option<wgpu::AdapterInfo>, Option<wgpu::Ad
             // as Direct3D 12 sees them: Vulkan's driver is what may crash, so it isn't asked
             let started = Instant::now();
             let seen = std::panic::catch_unwind(|| Gpu::adapters(wgpu::Backends::DX12)).unwrap_or_else(|panic| {
-                log::warn!("the GPUs couldn't be listed: {}", procraft_gpu::panic_message(panic.as_ref()));
+                log::warn!("the GPUs couldn't be listed: {}", menrva_gpu::panic_message(panic.as_ref()));
                 Vec::new()
             });
             if recorded() {
@@ -409,9 +409,9 @@ fn d3d12_choice() -> Option<&'static (Option<wgpu::AdapterInfo>, Option<wgpu::Ad
             }
             let gpus: Vec<(u32, wgpu::DeviceType)> = seen.iter().map(|a| (a.vendor, a.device_type)).collect();
             let before = drawn_with(&gpus).and_then(|i| seen.get(i)).cloned();
-            let at = procraft_gpu::choose_gpu(&seen);
+            let at = menrva_gpu::choose_gpu(&seen);
             let picked = at.and_then(|i| seen.get(i)).cloned();
-            if let Some(why) = at.and_then(|i| procraft_gpu::passed_over(&seen, i)) {
+            if let Some(why) = at.and_then(|i| menrva_gpu::passed_over(&seen, i)) {
                 log::info!("the GPU to draw with: {why}");
             }
             Some((picked, before, started.elapsed().as_millis()))
@@ -461,7 +461,7 @@ fn keeps_backend(saved: &str, count: usize, ends_told: bool) -> bool {
 /// Which of `gpus` (vendor, type) versions before this one drew with: the first discrete one, else
 /// the first integrated one, as wgpu picks one for high performance; none if all are software or
 /// unknown. (Now an old or entry-level card gives way to a recent integrated GPU: see
-/// `procraft_gpu::choose_gpu`.)
+/// `menrva_gpu::choose_gpu`.)
 fn drawn_with(gpus: &[(u32, wgpu::DeviceType)]) -> Option<usize> {
     use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
     let first = |kind| gpus.iter().position(|&(_, t)| t == kind);
@@ -753,7 +753,7 @@ pub fn canvas_shown(drawn: Option<bool>) {
 /// This run is ending as it should: its backend is kept for the next, unless the canvases'
 /// pipelines failed on it; and the log says so, for the next start to tell (see [`init`]).
 pub fn gpu_ended() {
-    log::info!("{}", procraft_core::RUN_ENDING);
+    log::info!("{}", menrva_core::RUN_ENDING);
     let mut run = run_now();
     run.end();
     keep(&mut run);
@@ -864,11 +864,11 @@ fn this_build() -> &'static str {
         let exe = std::env::current_exe().and_then(std::fs::metadata).ok();
         let made = exe.as_ref().and_then(|m| m.created().or_else(|_| m.modified()).ok());
         let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-        build_name(env!("PROCRAFT_VERSION"), &procraft_core::build_commit(), exe.map(|m| m.len()).zip(made))
+        build_name(env!("PROCRAFT_VERSION"), &menrva_core::build_commit(), exe.map(|m| m.len()).zip(made))
     })
 }
 
-/// The name of a build of `version` made from `commit` (see `procraft_core::build_commit`), its
+/// The name of a build of `version` made from `commit` (see `menrva_core::build_commit`), its
 /// .exe `exe` (its size in bytes, and when the file was made, in seconds since 1970; none where it
 /// can't be read): `0.0.8-beta+ab8255d5a`; where the commit isn't known, by its .exe,
 /// `0.0.8-beta+31457280.1764547200`; else the version alone. Every test build of a version carries
@@ -1309,7 +1309,7 @@ pub fn stopped(what: &str) {
 /// [`stopped`], on a crash in the tablet's driver (`tablet`): started again once without its
 /// WinTab (said, if it can't be), rather than on another graphics backend.
 fn stop_with(what: &str, tablet: bool) {
-    log::error!("{}{what}", procraft_core::RUN_STOPPED);
+    log::error!("{}{what}", menrva_core::RUN_STOPPED);
     // the tablet's driver isn't the graphics backend's fault: the record says the backend ended as
     // it should, so the start made again keeps it rather than moving on as if it had failed
     if tablet && let Some(mut run) = run_if_free() {
@@ -1340,7 +1340,7 @@ fn stop_with(what: &str, tablet: bool) {
         stop => stop,
     };
     let text = stopped_text(what, stop);
-    apart("procraft-stopped", move || files::tell(tr("ProCraft stopped"), &text));
+    apart("procraft-stopped", move || files::tell(tr("Menrva stopped"), &text));
 }
 
 /// This run's part in the record as it is now, if another thread lets go of it soon: a crash may
@@ -1381,12 +1381,12 @@ fn stopped_text(what: &str, stop: Stop) -> String {
         Stop::SayAnother | Stop::Again(_) => tr("\n\nStart it again to try another graphics backend."),
         Stop::SayAllTried => tr("\n\nEach graphics backend has been tried. Updating the graphics driver may help."),
         Stop::Tablet => tr(
-            "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
+            "\n\nIt was the tablet's driver. Menrva now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
         ),
         Stop::Say => "",
     };
     trf(
-        "ProCraft stopped: {0}.{1}\n\nIts log is {2}",
+        "Menrva stopped: {0}.{1}\n\nIts log is {2}",
         &[("0", &what), ("1", &after), ("2", &files::app_dir().join(LOG).display())],
     )
 }
@@ -1394,7 +1394,7 @@ fn stopped_text(what: &str, stop: Stop) -> String {
 /// What the app says when no backend could draw the window, `why` each failed.
 pub fn no_gpu_text(why: &str) -> String {
     trf(
-        "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
+        "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. Menrva's log is {1}",
         &[("0", &why), ("1", &files::app_dir().join(LOG).display())],
     )
 }
@@ -1407,7 +1407,7 @@ pub fn no_gpu_text(why: &str) -> String {
 mod native {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use procraft_core::{CRASH_TARGET, CrashLine, RUN_CRASHED};
+    use menrva_core::{CRASH_TARGET, CrashLine, RUN_CRASHED};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_POINTERS, RtlCaptureStackBackTrace, SetUnhandledExceptionFilter,
@@ -1539,9 +1539,9 @@ mod native {
             log::error!(target: CRASH_TARGET, "{}", frame_line(&mut line, first + index, pc));
         }
         // what led up to it (never waiting on what another thread holds)
-        procraft_core::log_crash_trail();
+        menrva_core::log_crash_trail();
         let tablet = super::wintab_crashed(&file);
-        let said = procraft_core::trf(
+        let said = menrva_core::trf(
             "it crashed in {0} (exception {1})",
             &[("0", &file), ("1", &format_args!("{code:#010X}"))],
         );
@@ -1599,7 +1599,7 @@ mod crash_tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
 
-    use procraft_core::RunEnd;
+    use menrva_core::RunEnd;
 
     /// How the child crashes ("bad access" or "overflow"), and the folder its log is begun in.
     const HOW: &str = "PROCRAFT_CRASH_CHILD";
@@ -1684,7 +1684,7 @@ mod crash_tests {
     /// and what it tells of the last runs, as one text.
     fn next_start(dir: &Path) -> String {
         drop(super::begin_log(dir, false).unwrap());
-        procraft_core::last_runs_in_folder(dir).join("\n")
+        menrva_core::last_runs_in_folder(dir).join("\n")
     }
 
     /// This test binary's file name, as the crash's frames name the file of its code.
@@ -1698,7 +1698,7 @@ mod crash_tests {
     fn told(dir: &Path, process: u32, said: &str) {
         let log = left(dir);
         assert!(log.starts_with(&format!("process {process}\n")), "{log}");
-        let crashed = format!(" ERROR crash] {}{said}", procraft_core::RUN_CRASHED);
+        let crashed = format!(" ERROR crash] {}{said}", menrva_core::RUN_CRASHED);
         assert!(log.contains(&crashed), "{crashed:?} not in\n{log}");
         assert!(log.contains(" ERROR crash] backtrace, the innermost frame first:\n"), "{log}");
         assert!(log.contains(" ERROR crash]   #00 0x"), "{log}");
@@ -1706,9 +1706,9 @@ mod crash_tests {
         let last = next_start(dir);
         assert!(last.contains(&format!("process {process}: it crashed: {said}")), "{last}");
         assert!(last.contains("\n    backtrace, the innermost frame first:\n      #00 0x"), "{last}");
-        let after_crash = procraft_core::opening_ended_app_said_after(RunEnd::Crashed);
+        let after_crash = menrva_core::opening_ended_app_said_after(RunEnd::Crashed);
         assert_eq!(super::opening_ended_said_in(dir, Some(process)), after_crash);
-        assert_eq!(procraft_core::log_of_run(dir, process), Some(dir.join(super::PREVIOUS_LOG)));
+        assert_eq!(menrva_core::log_of_run(dir, process), Some(dir.join(super::PREVIOUS_LOG)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1763,7 +1763,7 @@ mod crash_tests {
     /// opening an artwork; else (it ended as it should, or no log has it) not known.
     #[test]
     fn the_question_after_an_opening_closed_the_app_says_what_the_log_recorded() {
-        use procraft_core::{RUN_CRASHED, RUN_ENDING, RUN_STOPPED};
+        use menrva_core::{RUN_CRASHED, RUN_ENDING, RUN_STOPPED};
         let dir = std::env::temp_dir().join(format!("procraft-crash-said-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1780,8 +1780,8 @@ mod crash_tests {
         std::fs::write(dir.join("procraft-crashed.log"), kept).unwrap();
         std::fs::write(dir.join(super::LOG), "process 43\n").unwrap();
         let (crashed, unknown) = (
-            procraft_core::opening_ended_app_said_after(RunEnd::Crashed),
-            procraft_core::opening_ended_app_said_after(RunEnd::Unknown),
+            menrva_core::opening_ended_app_said_after(RunEnd::Crashed),
+            menrva_core::opening_ended_app_said_after(RunEnd::Unknown),
         );
         assert_ne!(crashed, unknown);
         let said = |run| super::opening_ended_said_in(&dir, run);
@@ -1849,8 +1849,8 @@ mod tests {
     }
 
     use super::{Chosen, INTEL, drawn_with, keeps_backend, order_for};
-    use procraft_gpu::wgpu::Backends;
-    use procraft_gpu::wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+    use menrva_gpu::wgpu::Backends;
+    use menrva_gpu::wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
 
     /// Windows on x64's backends, as `Gpu::backends` lists them.
     const WINDOWS: [Backends; 3] = [Backends::VULKAN, Backends::DX12, Backends::GL];
@@ -1859,14 +1859,14 @@ mod tests {
     const MICROSOFT: u32 = 0x1414;
 
     /// The order for a machine whose GPUs (vendor, type) are `gpus`, as Direct3D 12 lists them.
-    fn order_with(backends: &[Backends], gpus: &[(u32, procraft_gpu::wgpu::DeviceType)]) -> Vec<usize> {
+    fn order_with(backends: &[Backends], gpus: &[(u32, menrva_gpu::wgpu::DeviceType)]) -> Vec<usize> {
         order_for(backends, drawn_with(gpus).and_then(|i| gpus.get(i).copied()))
     }
 
     #[test]
     fn opengl_s_gpu_is_told_apart_from_direct3d_12_s_by_vendor_or_name() {
         use super::same_gpu;
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let gpu = |name: &str, vendor: u32, backend| wgpu::AdapterInfo {
             name: name.to_owned(),
             vendor,
@@ -1934,7 +1934,7 @@ mod tests {
     /// another GPU was picked in the settings, for none.
     #[test]
     fn a_record_kept_for_another_gpu_counts_for_nothing() {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let gt710 = (NVIDIA, 0x128b);
         let uhd630 = (INTEL, 0x3e92);
         // the file as written and read again
@@ -2291,11 +2291,11 @@ mod tests {
     #[test]
     fn a_stop_says_what_happened_and_where_the_log_is() {
         let text = super::stopped_text("wgpu error: Validation Error.\n", Stop::Say);
-        assert!(text.starts_with("ProCraft stopped: wgpu error: Validation Error."), "{text}");
+        assert!(text.starts_with("Menrva stopped: wgpu error: Validation Error."), "{text}");
         assert!(text.contains("procraft.log"), "{text}");
         assert!(!text.contains("graphics"), "{text}");
         let text = super::stopped_text("", Stop::Say);
-        assert!(text.starts_with("ProCraft stopped: something went wrong."), "{text}");
+        assert!(text.starts_with("Menrva stopped: something went wrong."), "{text}");
         let text = super::stopped_text("it crashed in igvk64.dll (exception 0xC0000005)", Stop::SayAnother);
         assert!(text.contains("Start it again to try another graphics backend."), "{text}");
         let text = super::stopped_text("it crashed in a driver (exception 0xC0000005)", Stop::SayAllTried);
@@ -2549,7 +2549,7 @@ mod tests {
     #[test]
     fn a_crash_in_the_tablets_driver_says_so_and_what_the_next_start_does() {
         let text = stopped_text("it crashed in wintab32.dll (exception 0xC0000005)", Stop::Tablet);
-        assert!(text.starts_with("ProCraft stopped: it crashed in wintab32.dll (exception 0xC0000005).\n\n"), "{text}");
+        assert!(text.starts_with("Menrva stopped: it crashed in wintab32.dll (exception 0xC0000005).\n\n"), "{text}");
         assert!(text.contains("tablet's driver") && text.contains("Windows Ink"), "{text}");
         assert!(!text.contains("graphics backend"), "{text}");
     }

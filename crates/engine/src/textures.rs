@@ -4322,7 +4322,7 @@ mod tests {
     }
 
     /// Writes every shape and grain as a PGM into the directory in `PROCRAFT_DUMP`, for looking at
-    /// them: `cargo test -p procraft-engine dump_textures -- --ignored`.
+    /// them: `cargo test -p menrva-engine dump_textures -- --ignored`.
     #[test]
     #[ignore]
     fn dump_textures() {

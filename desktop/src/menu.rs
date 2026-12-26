@@ -178,7 +178,7 @@ impl Menu {
             ctx.request_repaint();
         }
         // at the size a plugin gives popovers and menus, from where it hangs
-        let scale = scale * crate::panel::part_scale(ctx, procraft_core::InterfacePart::Menus);
+        let scale = scale * crate::panel::part_scale(ctx, menrva_core::InterfacePart::Menus);
         if self.open {
             // the rest of the window takes no presses while it is open
             let screen = ctx.content_rect();
@@ -347,7 +347,7 @@ pub enum Entry<'a> {
     /// An item that opens more (a chevron at its end).
     More(&'a icons::Icon, &'a str, Themed),
     /// An item whose glyph is a plugin's badge, drawn as on a layer's thumbnail.
-    Badge(procraft_core::PluginBadge, &'a str, Themed),
+    Badge(menrva_core::PluginBadge, &'a str, Themed),
     Rule(f32),
 }
 
@@ -391,7 +391,7 @@ pub fn entries(ui: &Ui, look: &mut Look, rect: Rect, entries: &[Entry]) -> Optio
                     ui.painter(),
                     pos2(row.left() + 52.0, row.center().y),
                     Align2::LEFT_CENTER,
-                    procraft_core::tr(label),
+                    menrva_core::tr(label),
                     18.0,
                     Weight::Regular,
                     ink,

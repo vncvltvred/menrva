@@ -1,12 +1,12 @@
 # The iPad app's Xcode project, made by XcodeGen (https://github.com/yonaskolb/XcodeGen):
 #
-#   ios/build-rust.sh && (cd ios && xcodegen generate) && open ios/ProCraft.xcodeproj
+#   ios/build-rust.sh && (cd ios && xcodegen generate) && open ios/Menrva.xcodeproj
 #
 # iPad only (phones get an app of their own). The core is linked as a static library and called
 # through its UniFFI Swift bindings, both made by build-rust.sh before each build into Generated/
 # (not kept in git, nor is the project). To run it on an iPad, pick a team under Signing &
 # Capabilities; build-ipa.sh makes an unsigned .ipa instead.
-name: ProCraft
+name: Menrva
 # the home screen's Recent artwork widget, an extension needing signing of its own (an App ID, the
 # app group and a profile: see widget.yml): built only when PROCRAFT_WIDGET=YES
 include:
@@ -24,12 +24,12 @@ settings:
     MARKETING_VERSION: "0.0.3"
     CURRENT_PROJECT_VERSION: "301"
 targets:
-  ProCraft:
+  Menrva:
     type: application
     platform: iOS
     sources:
-      - path: ProCraft
-      - path: Generated/ProCraftCore.swift
+      - path: Menrva
+      - path: Generated/MenrvaCore.swift
         optional: true
       - path: Generated/Assets.xcassets
         optional: true
@@ -63,7 +63,7 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
-        CFBundleDisplayName: ProCraft
+        CFBundleDisplayName: Menrva
         CFBundleLocalizations: [en, ar, bn, de, es, es-419, es-ES, fil, fr, hi, id, it, ja, ko, mr, ms, pa-Guru, pl, pt-BR, ru, sw, ta, te, th, tr, uk, ur, vi, zh-Hans, zh-Hant]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -83,18 +83,18 @@ targets:
         UILaunchScreen: {}
         UIRequiresFullScreen: false
         NSCameraUsageDescription: A photo you take can become a palette of its colours.
-        # the Recent artwork widget's tap: procraft://recent opens the artwork worked on last
+        # the Recent artwork widget's tap: menrva://recent opens the artwork worked on last; the existing procraft:// URL remains accepted
         CFBundleURLTypes:
           - CFBundleURLName: io.github.artcraftandroid.procraft
-            CFBundleURLSchemes: [procraft]
+            CFBundleURLSchemes: [menrva, procraft]
         # what other apps can open here: copied in for the gallery to bring in, as Import does
         LSSupportsOpeningDocumentsInPlace: false
         CFBundleDocumentTypes:
-          - CFBundleTypeName: ProCraft artwork
+          - CFBundleTypeName: Menrva artwork
             LSHandlerRank: Owner
             LSItemContentTypes: [io.github.artcraftandroid.procraft.artwork]
           # asked about where the app stands, not brought into the gallery
-          - CFBundleTypeName: ProCraft plugin
+          - CFBundleTypeName: Menrva plugin
             LSHandlerRank: Owner
             LSItemContentTypes: [io.github.artcraftandroid.procraft.plugin]
           - CFBundleTypeName: Artwork, brushes and palettes
@@ -114,12 +114,12 @@ targets:
               - public.geometry-definition-format
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: io.github.artcraftandroid.procraft.artwork
-            UTTypeDescription: ProCraft artwork
+            UTTypeDescription: Menrva artwork
             UTTypeConformsTo: [public.data, public.content]
             UTTypeTagSpecification:
               public.filename-extension: [procraft]
           - UTTypeIdentifier: io.github.artcraftandroid.procraft.plugin
-            UTTypeDescription: ProCraft plugin
+            UTTypeDescription: Menrva plugin
             UTTypeConformsTo: [public.data, public.content]
             UTTypeTagSpecification:
               public.filename-extension: [procraft-plugin, procraftplugin]
@@ -147,7 +147,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.artcraftandroid.procraft
-        PRODUCT_NAME: ProCraft
+        PRODUCT_NAME: Menrva
         TARGETED_DEVICE_FAMILY: "2"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -163,7 +163,7 @@ targets:
         # the core, and what it links as `rustc --print native-static-libs` lists it (libSystem,
         # libobjc, libc and libm come with any app)
         OTHER_LDFLAGS:
-          - -lprocraft_core
+          - -lmenrva_core
           - -liconv
           - -framework
           - CoreFoundation

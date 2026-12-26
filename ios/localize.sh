@@ -6,7 +6,7 @@ TARGET="${2:-all}"
 # XcodeGen generates all resources, then the app and widget each run this
 # again before building. Generate the exact original text in scratch, and
 # update only changed resources (never touch the other target's files).
-OUT="$(mktemp -d "${TMPDIR:-/tmp}/procraft-localizations.XXXXXX")"
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/menrva-localizations.XXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
 
 if [ "$TARGET" != widget ]; then
@@ -14,10 +14,10 @@ if [ "$TARGET" != widget ]; then
   cp "$IOS/Settings.bundle/Root.plist" "$OUT/Settings.bundle/Root.plist"
 
   cat >"$OUT/App/ar.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "يمكنك إنشاء لوحة ألوان من صورة تلتقطها.";
-"ProCraft artwork" = "عمل فني بتنسيق ProCraft";
-"ProCraft plugin" = "إضافة ProCraft";
+"Menrva artwork" = "عمل فني بتنسيق Menrva";
+"Menrva plugin" = "إضافة Menrva";
 "Artwork, brushes and palettes" = "أعمال فنية وفرش ولوحات ألوان";
 "Pictures" = "صور";
 "3D models" = "نماذج ثلاثية الأبعاد";
@@ -41,7 +41,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "تنسيق الملف المفضل";
 "Preferred image format" = "تنسيق الصورة المفضل";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "تراجع مبسط";
 "Single Touch Gestures Companion" = "مساعد إيماءات اللمس بإصبع واحد";
 "TIFF" = "TIFF";
@@ -50,10 +50,10 @@ STRINGS
 
   mkdir -p "$OUT/App/bn.lproj" "$OUT/Settings.bundle/bn.lproj"
   cat >"$OUT/App/bn.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "আপনার তোলা ছবির রং দিয়ে প্যালেট তৈরি করা যায়।";
-"ProCraft artwork" = "ProCraft শিল্পকর্ম";
-"ProCraft plugin" = "ProCraft প্লাগইন";
+"Menrva artwork" = "Menrva শিল্পকর্ম";
+"Menrva plugin" = "Menrva প্লাগইন";
 "Artwork, brushes and palettes" = "শিল্পকর্ম, ব্রাশ ও প্যালেট";
 "Pictures" = "ছবি";
 "3D models" = "৩ডি মডেল";
@@ -77,7 +77,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "পছন্দের ফাইল ফরম্যাট";
 "Preferred image format" = "পছন্দের ছবির ফরম্যাট";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "এক ধাপে পূর্বাবস্থায় ফেরা";
 "Single Touch Gestures Companion" = "এক আঙুলের ইশারা সহায়ক";
 "TIFF" = "TIFF";
@@ -86,10 +86,10 @@ STRINGS
 
   mkdir -p "$OUT/App/de.lproj" "$OUT/Settings.bundle/de.lproj"
   cat >"$OUT/App/de.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Mit der Kamera kannst du ein Foto aufnehmen und aus dessen Farben eine Palette erstellen.";
-"ProCraft artwork" = "ProCraft-Bild";
-"ProCraft plugin" = "ProCraft-Plugin";
+"Menrva artwork" = "Menrva-Bild";
+"Menrva plugin" = "Menrva-Plugin";
 "Artwork, brushes and palettes" = "Bilder, Pinsel und Paletten";
 "Pictures" = "Bilder";
 "3D models" = "3D-Modelle";
@@ -113,7 +113,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Bevorzugtes Dateiformat";
 "Preferred image format" = "Bevorzugtes Bildformat";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Vereinfachtes Rückgängigmachen";
 "Single Touch Gestures Companion" = "Leiste für Ein-Finger-Gesten";
 "TIFF" = "TIFF";
@@ -122,10 +122,10 @@ STRINGS
 
   mkdir -p "$OUT/App/es.lproj" "$OUT/Settings.bundle/es.lproj"
   cat >"$OUT/App/es.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "La cámara permite tomar una foto y crear una paleta con sus colores.";
-"ProCraft artwork" = "Obra de ProCraft";
-"ProCraft plugin" = "Complemento de ProCraft";
+"Menrva artwork" = "Obra de Menrva";
+"Menrva plugin" = "Complemento de Menrva";
 "Artwork, brushes and palettes" = "Obras, pinceles y paletas";
 "Pictures" = "Imágenes";
 "3D models" = "Modelos 3D";
@@ -149,7 +149,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Formato de archivo preferido";
 "Preferred image format" = "Formato de imagen preferido";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Deshacer simplificado";
 "Single Touch Gestures Companion" = "Panel de gestos con un dedo";
 "TIFF" = "TIFF";
@@ -158,10 +158,10 @@ STRINGS
 
   mkdir -p "$OUT/App/fil.lproj" "$OUT/Settings.bundle/fil.lproj"
   cat >"$OUT/App/fil.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Gamitin ang camera para kumuha ng litrato at gumawa ng paleta mula sa mga kulay nito.";
-"ProCraft artwork" = "Gawa sa ProCraft";
-"ProCraft plugin" = "Plugin ng ProCraft";
+"Menrva artwork" = "Gawa sa Menrva";
+"Menrva plugin" = "Plugin ng Menrva";
 "Artwork, brushes and palettes" = "Mga gawa, brush at paleta";
 "Pictures" = "Mga larawan";
 "3D models" = "Mga modelong 3D";
@@ -185,7 +185,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Gustong format ng file";
 "Preferred image format" = "Gustong format ng larawan";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Pinagsamang undo";
 "Single Touch Gestures Companion" = "Panel ng gesture gamit ang isang daliri";
 "TIFF" = "TIFF";
@@ -194,10 +194,10 @@ STRINGS
 
   mkdir -p "$OUT/App/fr.lproj" "$OUT/Settings.bundle/fr.lproj"
   cat >"$OUT/App/fr.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Créez une palette à partir des couleurs d'une photo prise avec l'appareil photo.";
-"ProCraft artwork" = "Création ProCraft";
-"ProCraft plugin" = "Extension ProCraft";
+"Menrva artwork" = "Création Menrva";
+"Menrva plugin" = "Extension Menrva";
 "Artwork, brushes and palettes" = "Créations, pinceaux et palettes";
 "Pictures" = "Images";
 "3D models" = "Modèles 3D";
@@ -221,7 +221,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Format de fichier préféré";
 "Preferred image format" = "Format d'image préféré";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Annulations simplifiées";
 "Single Touch Gestures Companion" = "Assistant de gestes à un doigt";
 "TIFF" = "TIFF";
@@ -230,10 +230,10 @@ STRINGS
 
   mkdir -p "$OUT/App/hi.lproj" "$OUT/Settings.bundle/hi.lproj"
   cat >"$OUT/App/hi.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "कैमरे से फ़ोटो लें और उसके रंगों से पैलेट बनाएँ।";
-"ProCraft artwork" = "ProCraft कलाकृति";
-"ProCraft plugin" = "ProCraft प्लगइन";
+"Menrva artwork" = "Menrva कलाकृति";
+"Menrva plugin" = "Menrva प्लगइन";
 "Artwork, brushes and palettes" = "कलाकृतियाँ, ब्रश और पैलेट";
 "Pictures" = "चित्र";
 "3D models" = "3D मॉडल";
@@ -257,7 +257,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "पसंदीदा फ़ाइल फ़ॉर्मैट";
 "Preferred image format" = "पसंदीदा चित्र फ़ॉर्मैट";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "आसान अनडू";
 "Single Touch Gestures Companion" = "एक उंगली वाले जेस्चर की सहायक पट्टी";
 "TIFF" = "TIFF";
@@ -266,10 +266,10 @@ STRINGS
 
   mkdir -p "$OUT/App/id.lproj" "$OUT/Settings.bundle/id.lproj"
   cat >"$OUT/App/id.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Gunakan kamera untuk mengambil foto dan membuat palet dari warnanya.";
-"ProCraft artwork" = "Karya ProCraft";
-"ProCraft plugin" = "Plugin ProCraft";
+"Menrva artwork" = "Karya Menrva";
+"Menrva plugin" = "Plugin Menrva";
 "Artwork, brushes and palettes" = "Karya, kuas, dan palet";
 "Pictures" = "Gambar";
 "3D models" = "Model 3D";
@@ -293,7 +293,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Format berkas pilihan";
 "Preferred image format" = "Format gambar pilihan";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Urungkan sederhana";
 "Single Touch Gestures Companion" = "Bilah gestur satu jari";
 "TIFF" = "TIFF";
@@ -302,10 +302,10 @@ STRINGS
 
   mkdir -p "$OUT/App/it.lproj" "$OUT/Settings.bundle/it.lproj"
   cat >"$OUT/App/it.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Usa la fotocamera per creare una palette dai colori di una foto.";
-"ProCraft artwork" = "Opera ProCraft";
-"ProCraft plugin" = "Plugin ProCraft";
+"Menrva artwork" = "Opera Menrva";
+"Menrva plugin" = "Plugin Menrva";
 "Artwork, brushes and palettes" = "Opere, pennelli e palette";
 "Pictures" = "Immagini";
 "3D models" = "Modelli 3D";
@@ -329,7 +329,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Formato file preferito";
 "Preferred image format" = "Formato immagine preferito";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Annullamento semplificato";
 "Single Touch Gestures Companion" = "Barra dei gesti a un dito";
 "TIFF" = "TIFF";
@@ -338,10 +338,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ja.lproj" "$OUT/Settings.bundle/ja.lproj"
   cat >"$OUT/App/ja.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "カメラで撮影した写真の色からパレットを作成できます。";
-"ProCraft artwork" = "ProCraftの作品";
-"ProCraft plugin" = "ProCraftプラグイン";
+"Menrva artwork" = "Menrvaの作品";
+"Menrva plugin" = "Menrvaプラグイン";
 "Artwork, brushes and palettes" = "作品、ブラシ、パレット";
 "Pictures" = "画像";
 "3D models" = "3Dモデル";
@@ -365,7 +365,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "優先ファイル形式";
 "Preferred image format" = "優先画像形式";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "取り消し操作を簡略化";
 "Single Touch Gestures Companion" = "1本指のジェスチャーバー";
 "TIFF" = "TIFF";
@@ -374,10 +374,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ko.lproj" "$OUT/Settings.bundle/ko.lproj"
   cat >"$OUT/App/ko.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "카메라로 촬영한 사진의 색으로 팔레트를 만들 수 있습니다.";
-"ProCraft artwork" = "ProCraft 작품";
-"ProCraft plugin" = "ProCraft 플러그인";
+"Menrva artwork" = "Menrva 작품";
+"Menrva plugin" = "Menrva 플러그인";
 "Artwork, brushes and palettes" = "작품, 브러시 및 팔레트";
 "Pictures" = "이미지";
 "3D models" = "3D 모델";
@@ -401,7 +401,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "선호 파일 형식";
 "Preferred image format" = "선호 이미지 형식";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "실행 취소 간소화";
 "Single Touch Gestures Companion" = "한 손가락 제스처 막대";
 "TIFF" = "TIFF";
@@ -410,10 +410,10 @@ STRINGS
 
   mkdir -p "$OUT/App/mr.lproj" "$OUT/Settings.bundle/mr.lproj"
   cat >"$OUT/App/mr.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "कॅमेऱ्याने फोटो घेऊन त्यातील रंगांचे पॅलेट तयार करता येते.";
-"ProCraft artwork" = "ProCraft कलाकृती";
-"ProCraft plugin" = "ProCraft प्लगइन";
+"Menrva artwork" = "Menrva कलाकृती";
+"Menrva plugin" = "Menrva प्लगइन";
 "Artwork, brushes and palettes" = "कलाकृती, ब्रश आणि पॅलेट";
 "Pictures" = "चित्रे";
 "3D models" = "3D मॉडेल";
@@ -437,7 +437,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "पसंतीचा फाइल फॉरमॅट";
 "Preferred image format" = "पसंतीचा चित्र फॉरमॅट";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "टप्पे एकत्र पूर्ववत करा";
 "Single Touch Gestures Companion" = "एका बोटाच्या हावभावांची पट्टी";
 "TIFF" = "TIFF";
@@ -446,10 +446,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ms.lproj" "$OUT/Settings.bundle/ms.lproj"
   cat >"$OUT/App/ms.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Gunakan kamera untuk mengambil foto dan membuat palet daripada warnanya.";
-"ProCraft artwork" = "Karya ProCraft";
-"ProCraft plugin" = "Pemalam ProCraft";
+"Menrva artwork" = "Karya Menrva";
+"Menrva plugin" = "Pemalam Menrva";
 "Artwork, brushes and palettes" = "Karya, berus dan palet";
 "Pictures" = "Imej";
 "3D models" = "Model 3D";
@@ -473,7 +473,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Format fail pilihan";
 "Preferred image format" = "Format imej pilihan";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Buat asal ringkas";
 "Single Touch Gestures Companion" = "Bar gerak isyarat satu jari";
 "TIFF" = "TIFF";
@@ -482,10 +482,10 @@ STRINGS
 
   mkdir -p "$OUT/App/pa-Guru.lproj" "$OUT/Settings.bundle/pa-Guru.lproj"
   cat >"$OUT/App/pa-Guru.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "ਕੈਮਰੇ ਨਾਲ ਫੋਟੋ ਖਿੱਚ ਕੇ ਉਸ ਦੇ ਰੰਗਾਂ ਦੀ ਪੈਲੇਟ ਬਣਾ ਸਕਦੇ ਹੋ।";
-"ProCraft artwork" = "ProCraft ਰਚਨਾ";
-"ProCraft plugin" = "ProCraft ਪਲੱਗਇਨ";
+"Menrva artwork" = "Menrva ਰਚਨਾ";
+"Menrva plugin" = "Menrva ਪਲੱਗਇਨ";
 "Artwork, brushes and palettes" = "ਰਚਨਾਵਾਂ, ਬੁਰਸ਼ ਅਤੇ ਪੈਲੇਟ";
 "Pictures" = "ਤਸਵੀਰਾਂ";
 "3D models" = "3D ਮਾਡਲ";
@@ -509,7 +509,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "ਪਸੰਦੀਦਾ ਫ਼ਾਈਲ ਫਾਰਮੈਟ";
 "Preferred image format" = "ਪਸੰਦੀਦਾ ਤਸਵੀਰ ਫਾਰਮੈਟ";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "ਸੌਖਾ ਵਾਪਸ ਕਰਨਾ";
 "Single Touch Gestures Companion" = "ਇੱਕ ਉਂਗਲ ਦੇ ਇਸ਼ਾਰਿਆਂ ਦੀ ਸਹਾਇਕ ਪੱਟੀ";
 "TIFF" = "TIFF";
@@ -518,10 +518,10 @@ STRINGS
 
   mkdir -p "$OUT/App/pl.lproj" "$OUT/Settings.bundle/pl.lproj"
   cat >"$OUT/App/pl.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Za pomocą aparatu możesz zrobić zdjęcie i utworzyć paletę z jego kolorów.";
-"ProCraft artwork" = "Praca ProCraft";
-"ProCraft plugin" = "Wtyczka ProCraft";
+"Menrva artwork" = "Praca Menrva";
+"Menrva plugin" = "Wtyczka Menrva";
 "Artwork, brushes and palettes" = "Prace, pędzle i palety";
 "Pictures" = "Obrazy";
 "3D models" = "Modele 3D";
@@ -545,7 +545,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Preferowany format pliku";
 "Preferred image format" = "Preferowany format obrazu";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Uproszczone cofanie";
 "Single Touch Gestures Companion" = "Panel gestów jednym palcem";
 "TIFF" = "TIFF";
@@ -554,10 +554,10 @@ STRINGS
 
   mkdir -p "$OUT/App/pt-BR.lproj" "$OUT/Settings.bundle/pt-BR.lproj"
   cat >"$OUT/App/pt-BR.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Você pode criar uma paleta com as cores de uma foto que tirar.";
-"ProCraft artwork" = "Arte do ProCraft";
-"ProCraft plugin" = "Plugin do ProCraft";
+"Menrva artwork" = "Arte do Menrva";
+"Menrva plugin" = "Plugin do Menrva";
 "Artwork, brushes and palettes" = "Artes, pincéis e paletas";
 "Pictures" = "Imagens";
 "3D models" = "Modelos 3D";
@@ -581,7 +581,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Formato de arquivo preferido";
 "Preferred image format" = "Formato de imagem preferido";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Desfazer simplificado";
 "Single Touch Gestures Companion" = "Assistente de gestos com um dedo";
 "TIFF" = "TIFF";
@@ -590,10 +590,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ru.lproj" "$OUT/Settings.bundle/ru.lproj"
   cat >"$OUT/App/ru.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Камера нужна, чтобы сделать фото и создать палитру из его цветов.";
-"ProCraft artwork" = "Работа ProCraft";
-"ProCraft plugin" = "Плагин ProCraft";
+"Menrva artwork" = "Работа Menrva";
+"Menrva plugin" = "Плагин Menrva";
 "Artwork, brushes and palettes" = "Работы, кисти и палитры";
 "Pictures" = "Изображения";
 "3D models" = "Модели 3D";
@@ -617,7 +617,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Предпочитаемый формат файла";
 "Preferred image format" = "Предпочитаемый формат изображения";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Упрощённая отмена";
 "Single Touch Gestures Companion" = "Панель жестов одним пальцем";
 "TIFF" = "TIFF";
@@ -626,10 +626,10 @@ STRINGS
 
   mkdir -p "$OUT/App/sw.lproj" "$OUT/Settings.bundle/sw.lproj"
   cat >"$OUT/App/sw.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Unaweza kuunda paleti kwa kutumia rangi za picha unayopiga.";
-"ProCraft artwork" = "Mchoro wa ProCraft";
-"ProCraft plugin" = "Programu jalizi ya ProCraft";
+"Menrva artwork" = "Mchoro wa Menrva";
+"Menrva plugin" = "Programu jalizi ya Menrva";
 "Artwork, brushes and palettes" = "Michoro, brashi na paleti";
 "Pictures" = "Picha";
 "3D models" = "Modeli za 3D";
@@ -653,7 +653,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Umbizo la faili linalopendelewa";
 "Preferred image format" = "Umbizo la picha linalopendelewa";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Kutendua kwa njia rahisi";
 "Single Touch Gestures Companion" = "Upau wa ishara za kidole kimoja";
 "TIFF" = "TIFF";
@@ -662,10 +662,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ta.lproj" "$OUT/Settings.bundle/ta.lproj"
   cat >"$OUT/App/ta.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "நீங்கள் எடுக்கும் ஒளிப்படத்தின் நிறங்களிலிருந்து நிறத்தட்டை உருவாக்கலாம்.";
-"ProCraft artwork" = "ProCraft படைப்பு";
-"ProCraft plugin" = "ProCraft செருகுநிரல்";
+"Menrva artwork" = "Menrva படைப்பு";
+"Menrva plugin" = "Menrva செருகுநிரல்";
 "Artwork, brushes and palettes" = "படைப்புகள், தூரிகைகள், நிறத்தட்டுகள்";
 "Pictures" = "படங்கள்";
 "3D models" = "3D மாதிரிகள்";
@@ -689,7 +689,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "விருப்பமான கோப்பு வடிவம்";
 "Preferred image format" = "விருப்பமான பட வடிவம்";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "எளிய செயல்தவிர்ப்பு";
 "Single Touch Gestures Companion" = "ஒரு விரல் சைகைகளுக்கான துணைப் பட்டை";
 "TIFF" = "TIFF";
@@ -698,10 +698,10 @@ STRINGS
 
   mkdir -p "$OUT/App/te.lproj" "$OUT/Settings.bundle/te.lproj"
   cat >"$OUT/App/te.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "మీరు తీసిన ఫోటో రంగులతో ప్యాలెట్ తయారు చేయవచ్చు.";
-"ProCraft artwork" = "ProCraft చిత్రం";
-"ProCraft plugin" = "ProCraft ప్లగిన్";
+"Menrva artwork" = "Menrva చిత్రం";
+"Menrva plugin" = "Menrva ప్లగిన్";
 "Artwork, brushes and palettes" = "చిత్రాలు, బ్రష్‌లు, ప్యాలెట్‌లు";
 "Pictures" = "బొమ్మలు";
 "3D models" = "3D నమూనాలు";
@@ -725,7 +725,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "ఇష్టపడే ఫైల్ ఫార్మాట్";
 "Preferred image format" = "ఇష్టపడే బొమ్మ ఫార్మాట్";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "సరళమైన రద్దు చర్యలు";
 "Single Touch Gestures Companion" = "ఒక్క వేలు సంజ్ఞల సహాయ పట్టీ";
 "TIFF" = "TIFF";
@@ -734,10 +734,10 @@ STRINGS
 
   mkdir -p "$OUT/App/th.lproj" "$OUT/Settings.bundle/th.lproj"
   cat >"$OUT/App/th.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "ใช้กล้องถ่ายรูปเพื่อสร้างจานสีจากสีในภาพ";
-"ProCraft artwork" = "ผลงาน ProCraft";
-"ProCraft plugin" = "ปลั๊กอิน ProCraft";
+"Menrva artwork" = "ผลงาน Menrva";
+"Menrva plugin" = "ปลั๊กอิน Menrva";
 "Artwork, brushes and palettes" = "ผลงาน แปรง และจานสี";
 "Pictures" = "ภาพ";
 "3D models" = "โมเดล 3D";
@@ -761,7 +761,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "รูปแบบไฟล์ที่ต้องการ";
 "Preferred image format" = "รูปแบบภาพที่ต้องการ";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "เลิกทำแบบย่อ";
 "Single Touch Gestures Companion" = "แผงท่าทางสำหรับนิ้วเดียว";
 "TIFF" = "TIFF";
@@ -770,10 +770,10 @@ STRINGS
 
   mkdir -p "$OUT/App/tr.lproj" "$OUT/Settings.bundle/tr.lproj"
   cat >"$OUT/App/tr.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Çektiğiniz fotoğraftaki renklerden bir palet oluşturabilirsiniz.";
-"ProCraft artwork" = "ProCraft çalışması";
-"ProCraft plugin" = "ProCraft eklentisi";
+"Menrva artwork" = "Menrva çalışması";
+"Menrva plugin" = "Menrva eklentisi";
 "Artwork, brushes and palettes" = "Çalışmalar, fırçalar ve paletler";
 "Pictures" = "Görseller";
 "3D models" = "3B modeller";
@@ -797,7 +797,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Tercih edilen dosya biçimi";
 "Preferred image format" = "Tercih edilen görsel biçimi";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Basitleştirilmiş geri alma";
 "Single Touch Gestures Companion" = "Tek parmak hareketleri paneli";
 "TIFF" = "TIFF";
@@ -806,10 +806,10 @@ STRINGS
 
   mkdir -p "$OUT/App/uk.lproj" "$OUT/Settings.bundle/uk.lproj"
   cat >"$OUT/App/uk.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Кольори зі зробленого фото можна використати для створення палітри.";
-"ProCraft artwork" = "Робота ProCraft";
-"ProCraft plugin" = "Плагін ProCraft";
+"Menrva artwork" = "Робота Menrva";
+"Menrva plugin" = "Плагін Menrva";
 "Artwork, brushes and palettes" = "Роботи, пензлі й палітри";
 "Pictures" = "Зображення";
 "3D models" = "Моделі 3D";
@@ -833,7 +833,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Бажаний формат файлу";
 "Preferred image format" = "Бажаний формат зображення";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Спрощені жести скасування";
 "Single Touch Gestures Companion" = "Панель жестів одним пальцем";
 "TIFF" = "TIFF";
@@ -842,10 +842,10 @@ STRINGS
 
   mkdir -p "$OUT/App/ur.lproj" "$OUT/Settings.bundle/ur.lproj"
   cat >"$OUT/App/ur.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "آپ اپنی لی ہوئی تصویر کے رنگوں سے پیلیٹ بنا سکتے ہیں۔";
-"ProCraft artwork" = "ProCraft کا فن پارہ";
-"ProCraft plugin" = "ProCraft کا پلگ اِن";
+"Menrva artwork" = "Menrva کا فن پارہ";
+"Menrva plugin" = "Menrva کا پلگ اِن";
 "Artwork, brushes and palettes" = "فن پارے، برش اور پیلیٹ";
 "Pictures" = "تصاویر";
 "3D models" = "تین بعدی ماڈل";
@@ -869,7 +869,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "پسندیدہ فائل فارمیٹ";
 "Preferred image format" = "پسندیدہ تصویری فارمیٹ";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "واپسی کے آسان اشارے";
 "Single Touch Gestures Companion" = "ایک انگلی کے اشاروں کا پینل";
 "TIFF" = "TIFF";
@@ -878,10 +878,10 @@ STRINGS
 
   mkdir -p "$OUT/App/vi.lproj" "$OUT/Settings.bundle/vi.lproj"
   cat >"$OUT/App/vi.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "Bạn có thể tạo bảng màu từ các màu trong ảnh vừa chụp.";
-"ProCraft artwork" = "Tác phẩm ProCraft";
-"ProCraft plugin" = "Tiện ích ProCraft";
+"Menrva artwork" = "Tác phẩm Menrva";
+"Menrva plugin" = "Tiện ích Menrva";
 "Artwork, brushes and palettes" = "Tác phẩm, cọ và bảng màu";
 "Pictures" = "Ảnh";
 "3D models" = "Mô hình 3D";
@@ -905,7 +905,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "Định dạng tệp ưu tiên";
 "Preferred image format" = "Định dạng ảnh ưu tiên";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "Hoàn tác đơn giản";
 "Single Touch Gestures Companion" = "Bảng cử chỉ một ngón";
 "TIFF" = "TIFF";
@@ -914,10 +914,10 @@ STRINGS
 
   mkdir -p "$OUT/App/zh-Hans.lproj" "$OUT/Settings.bundle/zh-Hans.lproj"
   cat >"$OUT/App/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "使用相机拍照，可以从照片中提取颜色并创建调色板。";
-"ProCraft artwork" = "ProCraft 作品";
-"ProCraft plugin" = "ProCraft 插件";
+"Menrva artwork" = "Menrva 作品";
+"Menrva plugin" = "Menrva 插件";
 "Artwork, brushes and palettes" = "作品、笔刷和调色板";
 "Pictures" = "图片";
 "3D models" = "3D 模型";
@@ -941,7 +941,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "首选文件格式";
 "Preferred image format" = "首选图像格式";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "简化撤销";
 "Single Touch Gestures Companion" = "单指手势辅助栏";
 "TIFF" = "TIFF";
@@ -950,10 +950,10 @@ STRINGS
 
   mkdir -p "$OUT/App/zh-Hant.lproj" "$OUT/Settings.bundle/zh-Hant.lproj"
   cat >"$OUT/App/zh-Hant.lproj/InfoPlist.strings" <<'STRINGS'
-"CFBundleDisplayName" = "ProCraft";
+"CFBundleDisplayName" = "Menrva";
 "NSCameraUsageDescription" = "使用相機拍照，以照片中的顏色建立調色盤。";
-"ProCraft artwork" = "ProCraft 作品";
-"ProCraft plugin" = "ProCraft 外掛";
+"Menrva artwork" = "Menrva 作品";
+"Menrva plugin" = "Menrva 外掛";
 "Artwork, brushes and palettes" = "作品、筆刷和調色盤";
 "Pictures" = "圖片";
 "3D models" = "3D 模型";
@@ -977,7 +977,7 @@ STRINGS
 "PSD" = "PSD";
 "Preferred file format" = "首選檔案格式";
 "Preferred image format" = "首選影像格式";
-"ProCraft" = "ProCraft";
+"Menrva" = "Menrva";
 "Simplified Undos" = "簡化復原";
 "Single Touch Gestures Companion" = "單指手勢輔助列";
 "TIFF" = "TIFF";
@@ -1001,7 +1001,7 @@ STRINGS
 
   cat >"$OUT/Widget/ar.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "آخر عمل فني";
-"Opens ProCraft at the artwork you worked on last." = "يفتح ProCraft على آخر عمل فني عدّلته.";
+"Opens Menrva at the artwork you worked on last." = "يفتح Menrva على آخر عمل فني عدّلته.";
 STRINGS
 
   mkdir -p "$OUT/Widget/bn.lproj"
@@ -1011,7 +1011,7 @@ STRINGS
 
   cat >"$OUT/Widget/bn.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "সাম্প্রতিক শিল্পকর্ম";
-"Opens ProCraft at the artwork you worked on last." = "শেষ যে শিল্পকর্মে কাজ করেছিলেন, ProCraft সেটি খুলবে।";
+"Opens Menrva at the artwork you worked on last." = "শেষ যে শিল্পকর্মে কাজ করেছিলেন, Menrva সেটি খুলবে।";
 STRINGS
 
   mkdir -p "$OUT/Widget/de.lproj"
@@ -1021,7 +1021,7 @@ STRINGS
 
   cat >"$OUT/Widget/de.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Letztes Bild";
-"Opens ProCraft at the artwork you worked on last." = "Öffnet das zuletzt bearbeitete Bild in ProCraft.";
+"Opens Menrva at the artwork you worked on last." = "Öffnet das zuletzt bearbeitete Bild in Menrva.";
 STRINGS
 
   mkdir -p "$OUT/Widget/es.lproj"
@@ -1030,7 +1030,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/es.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "Abre en ProCraft la última obra que editaste.";
+"Opens Menrva at the artwork you worked on last." = "Abre en Menrva la última obra que editaste.";
 "Recent artwork" = "Última obra";
 STRINGS
 
@@ -1040,7 +1040,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/fil.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "Binubuksan sa ProCraft ang huling gawang in-edit mo.";
+"Opens Menrva at the artwork you worked on last." = "Binubuksan sa Menrva ang huling gawang in-edit mo.";
 "Recent artwork" = "Huling gawa";
 STRINGS
 
@@ -1051,7 +1051,7 @@ STRINGS
 
   cat >"$OUT/Widget/fr.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Dernière création";
-"Opens ProCraft at the artwork you worked on last." = "Ouvre dans ProCraft la dernière création sur laquelle vous avez travaillé.";
+"Opens Menrva at the artwork you worked on last." = "Ouvre dans Menrva la dernière création sur laquelle vous avez travaillé.";
 STRINGS
 
   mkdir -p "$OUT/Widget/hi.lproj"
@@ -1061,7 +1061,7 @@ STRINGS
 
   cat >"$OUT/Widget/hi.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "पिछली कलाकृति";
-"Opens ProCraft at the artwork you worked on last." = "ProCraft में पिछली बार संपादित की गई कलाकृति खोलता है।";
+"Opens Menrva at the artwork you worked on last." = "Menrva में पिछली बार संपादित की गई कलाकृति खोलता है।";
 STRINGS
 
   mkdir -p "$OUT/Widget/id.lproj"
@@ -1071,7 +1071,7 @@ STRINGS
 
   cat >"$OUT/Widget/id.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Karya terakhir";
-"Opens ProCraft at the artwork you worked on last." = "Membuka karya yang terakhir Anda kerjakan di ProCraft.";
+"Opens Menrva at the artwork you worked on last." = "Membuka karya yang terakhir Anda kerjakan di Menrva.";
 STRINGS
 
   mkdir -p "$OUT/Widget/it.lproj"
@@ -1081,7 +1081,7 @@ STRINGS
 
   cat >"$OUT/Widget/it.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Ultima opera";
-"Opens ProCraft at the artwork you worked on last." = "Apre in ProCraft l'ultima opera su cui hai lavorato.";
+"Opens Menrva at the artwork you worked on last." = "Apre in Menrva l'ultima opera su cui hai lavorato.";
 STRINGS
 
   mkdir -p "$OUT/Widget/ja.lproj"
@@ -1091,7 +1091,7 @@ STRINGS
 
   cat >"$OUT/Widget/ja.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "最近の作品";
-"Opens ProCraft at the artwork you worked on last." = "ProCraftで最後に編集した作品を開きます。";
+"Opens Menrva at the artwork you worked on last." = "Menrvaで最後に編集した作品を開きます。";
 STRINGS
 
   mkdir -p "$OUT/Widget/ko.lproj"
@@ -1101,7 +1101,7 @@ STRINGS
 
   cat >"$OUT/Widget/ko.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "최근 작품";
-"Opens ProCraft at the artwork you worked on last." = "ProCraft에서 마지막으로 편집한 작품을 엽니다.";
+"Opens Menrva at the artwork you worked on last." = "Menrva에서 마지막으로 편집한 작품을 엽니다.";
 STRINGS
 
   mkdir -p "$OUT/Widget/mr.lproj"
@@ -1111,7 +1111,7 @@ STRINGS
 
   cat >"$OUT/Widget/mr.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "शेवटची कलाकृती";
-"Opens ProCraft at the artwork you worked on last." = "ProCraft मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.";
+"Opens Menrva at the artwork you worked on last." = "Menrva मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.";
 STRINGS
 
   mkdir -p "$OUT/Widget/ms.lproj"
@@ -1121,7 +1121,7 @@ STRINGS
 
   cat >"$OUT/Widget/ms.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Karya terakhir";
-"Opens ProCraft at the artwork you worked on last." = "Membuka karya yang kali terakhir anda sunting dalam ProCraft.";
+"Opens Menrva at the artwork you worked on last." = "Membuka karya yang kali terakhir anda sunting dalam Menrva.";
 STRINGS
 
   mkdir -p "$OUT/Widget/pa-Guru.lproj"
@@ -1130,7 +1130,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/pa-Guru.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "ProCraft ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।";
+"Opens Menrva at the artwork you worked on last." = "Menrva ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।";
 "Recent artwork" = "ਆਖਰੀ ਰਚਨਾ";
 STRINGS
 
@@ -1141,7 +1141,7 @@ STRINGS
 
   cat >"$OUT/Widget/pl.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Ostatnia praca";
-"Opens ProCraft at the artwork you worked on last." = "Otwiera ostatnią edytowaną pracę w ProCraft.";
+"Opens Menrva at the artwork you worked on last." = "Otwiera ostatnią edytowaną pracę w Menrva.";
 STRINGS
 
   mkdir -p "$OUT/Widget/pt-BR.lproj"
@@ -1151,7 +1151,7 @@ STRINGS
 
   cat >"$OUT/Widget/pt-BR.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Arte recente";
-"Opens ProCraft at the artwork you worked on last." = "Abre o ProCraft na última arte em que você trabalhou.";
+"Opens Menrva at the artwork you worked on last." = "Abre o Menrva na última arte em que você trabalhou.";
 STRINGS
 
   mkdir -p "$OUT/Widget/ru.lproj"
@@ -1160,7 +1160,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/ru.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "Открывает в ProCraft работу, которую вы редактировали последней.";
+"Opens Menrva at the artwork you worked on last." = "Открывает в Menrva работу, которую вы редактировали последней.";
 "Recent artwork" = "Последняя работа";
 STRINGS
 
@@ -1170,7 +1170,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/sw.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "Hufungua ProCraft kwenye mchoro uliohariri mara ya mwisho.";
+"Opens Menrva at the artwork you worked on last." = "Hufungua Menrva kwenye mchoro uliohariri mara ya mwisho.";
 "Recent artwork" = "Mchoro wa mwisho";
 STRINGS
 
@@ -1180,7 +1180,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/ta.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "ProCraft இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.";
+"Opens Menrva at the artwork you worked on last." = "Menrva இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.";
 "Recent artwork" = "அண்மைய படைப்பு";
 STRINGS
 
@@ -1190,7 +1190,7 @@ STRINGS
 STRINGS
 
   cat >"$OUT/Widget/te.lproj/Localizable.strings" <<'STRINGS'
-"Opens ProCraft at the artwork you worked on last." = "మీరు చివరిగా సవరించిన చిత్రాన్ని ProCraftలో తెరుస్తుంది.";
+"Opens Menrva at the artwork you worked on last." = "మీరు చివరిగా సవరించిన చిత్రాన్ని Menrvaలో తెరుస్తుంది.";
 "Recent artwork" = "ఇటీవలి చిత్రం";
 STRINGS
 
@@ -1201,7 +1201,7 @@ STRINGS
 
   cat >"$OUT/Widget/th.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "ผลงานล่าสุด";
-"Opens ProCraft at the artwork you worked on last." = "เปิดผลงานที่คุณแก้ไขล่าสุดใน ProCraft";
+"Opens Menrva at the artwork you worked on last." = "เปิดผลงานที่คุณแก้ไขล่าสุดใน Menrva";
 STRINGS
 
   mkdir -p "$OUT/Widget/tr.lproj"
@@ -1211,7 +1211,7 @@ STRINGS
 
   cat >"$OUT/Widget/tr.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Son çalışma";
-"Opens ProCraft at the artwork you worked on last." = "ProCraft son düzenlediğiniz çalışmayı açar.";
+"Opens Menrva at the artwork you worked on last." = "Menrva son düzenlediğiniz çalışmayı açar.";
 STRINGS
 
   mkdir -p "$OUT/Widget/uk.lproj"
@@ -1221,7 +1221,7 @@ STRINGS
 
   cat >"$OUT/Widget/uk.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Остання робота";
-"Opens ProCraft at the artwork you worked on last." = "Відкриває в ProCraft роботу, яку ви редагували останньою.";
+"Opens Menrva at the artwork you worked on last." = "Відкриває в Menrva роботу, яку ви редагували останньою.";
 STRINGS
 
   mkdir -p "$OUT/Widget/ur.lproj"
@@ -1231,7 +1231,7 @@ STRINGS
 
   cat >"$OUT/Widget/ur.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "حالیہ فن پارہ";
-"Opens ProCraft at the artwork you worked on last." = "ProCraft میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔";
+"Opens Menrva at the artwork you worked on last." = "Menrva میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔";
 STRINGS
 
   mkdir -p "$OUT/Widget/vi.lproj"
@@ -1241,7 +1241,7 @@ STRINGS
 
   cat >"$OUT/Widget/vi.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "Tác phẩm gần đây";
-"Opens ProCraft at the artwork you worked on last." = "Mở tác phẩm bạn chỉnh sửa gần nhất trong ProCraft.";
+"Opens Menrva at the artwork you worked on last." = "Mở tác phẩm bạn chỉnh sửa gần nhất trong Menrva.";
 STRINGS
 
   mkdir -p "$OUT/Widget/zh-Hans.lproj"
@@ -1251,7 +1251,7 @@ STRINGS
 
   cat >"$OUT/Widget/zh-Hans.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "最近的作品";
-"Opens ProCraft at the artwork you worked on last." = "打开 ProCraft 中上次编辑的作品。";
+"Opens Menrva at the artwork you worked on last." = "打开 Menrva 中上次编辑的作品。";
 STRINGS
 
   mkdir -p "$OUT/Widget/zh-Hant.lproj"
@@ -1261,7 +1261,7 @@ STRINGS
 
   cat >"$OUT/Widget/zh-Hant.lproj/Localizable.strings" <<'STRINGS'
 "Recent artwork" = "最近的作品";
-"Opens ProCraft at the artwork you worked on last." = "在 ProCraft 中開啟上次編輯的作品。";
+"Opens Menrva at the artwork you worked on last." = "在 Menrva 中開啟上次編輯的作品。";
 STRINGS
 fi
 

@@ -43,7 +43,7 @@ pub(crate) struct Recovery {
     pending:bool,
 }
 impl Recovery{
-    pub(crate) fn layer_refused(&mut self,id:procraft_engine::document::LayerId){
+    pub(crate) fn layer_refused(&mut self,id:menrva_engine::document::LayerId){
         self.pending|=self.unavailable.insert(id.0);
     }
     pub(crate) fn reject_history(&mut self){
@@ -62,12 +62,12 @@ fn status(st:&State)->MaterialCustodyStatus{
     let (kind,revision)=match st.canvas.as_ref(){
         None=>(MaterialOwnerKind::Waiting,None),
         Some(c)=>match c.store(layer){
-            Some(s) if s.kind==procraft_gpu::STORE_OIL_RELIEF=>(MaterialOwnerKind::Relief,None),
-            Some(s) if s.kind==procraft_gpu::STORE_OIL_MATERIAL=>{
+            Some(s) if s.kind==menrva_gpu::STORE_OIL_RELIEF=>(MaterialOwnerKind::Relief,None),
+            Some(s) if s.kind==menrva_gpu::STORE_OIL_MATERIAL=>{
                 if s.material.is_some(){(MaterialOwnerKind::InvalidBinding,None)}
                 else{(MaterialOwnerKind::VirtualWet,None)}
             }
-            Some(s) if s.kind==procraft_gpu::STORE_OIL_BOUND=>match s.material.as_ref(){
+            Some(s) if s.kind==menrva_gpu::STORE_OIL_BOUND=>match s.material.as_ref(){
                 Some(b) if b.palette().bytes().is_some()&&b.revision()>0
                     &&b.cohorts().is_none_or(|c|c.bytes().is_some())=>{
                     (if b.cohorts().is_some(){MaterialOwnerKind::BoundAged}else{MaterialOwnerKind::BoundSpectral},
@@ -101,7 +101,7 @@ impl CanvasSession{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use procraft_engine::document::LayerId;
+    use menrva_engine::document::LayerId;
     #[test]
     fn material_recovery_one_shot_status_facts_not_consumed(){
         let mut r=Recovery::default();

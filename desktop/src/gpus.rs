@@ -46,9 +46,9 @@ pub fn system_gpus() -> &'static [SystemGpu] {
 pub fn tell_gpu_memory() {
     let known = system_gpus()
         .iter()
-        .map(|g| procraft_gpu::GpuMemory { vendor: g.vendor, device: g.device, dedicated: g.dedicated })
+        .map(|g| menrva_gpu::GpuMemory { vendor: g.vendor, device: g.device, dedicated: g.dedicated })
         .collect();
-    procraft_gpu::know_gpu_memory(known);
+    menrva_gpu::know_gpu_memory(known);
 }
 
 /// The GPUs DXGI lists, as [`system_gpus`] gives them.

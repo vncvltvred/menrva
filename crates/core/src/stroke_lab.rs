@@ -1,7 +1,7 @@
 //! Detached conformance of the real ordinary StrokeBuilder. Original synthetic
 //! samples, neutral app-level settings and seeded finalized dabs. No document
 //! operations, user-input recording, predicted points or material custody.
-use procraft_engine::{brush::Brush,geom::Vec2,input::{Pointer,Sample},stroke::{InputSettings,Stamp,StrokeBuilder}};
+use menrva_engine::{brush::Brush,geom::Vec2,input::{Pointer,Sample},stroke::{InputSettings,Stamp,StrokeBuilder}};
 use crate::ThumbnailImage;
 
 pub const SEED:u32=0x4c41_4231;
@@ -156,7 +156,7 @@ impl Trace{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use procraft_engine::brush::Taper;
+    use menrva_engine::brush::Taper;
     fn plain()->Brush{
         let mut b=Brush::round_pen();
         b.streamline=0.0;b.pressure_smoothing=0.0;b.pen_taper=Taper::NONE;

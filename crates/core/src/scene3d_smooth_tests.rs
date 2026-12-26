@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_engine::geom::IRect;
-use procraft_gpu::{Gpu, Orbit, wgpu};
+use menrva_engine::geom::IRect;
+use menrva_gpu::{Gpu, Orbit, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind};
 
@@ -157,13 +157,13 @@ fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint(){
     let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL OIL ADMISSION NATIVE")};
     let shown=Shown::new(&gpu,CUBE,64,(400,300));
     let s=&shown.s;
-    let id=procraft_engine::document::LayerId(s.add_layer());
+    let id=menrva_engine::document::LayerId(s.add_layer());
     assert_ne!(id.0,0);
     let guard="Oil material stores are not yet supported on model texture sets.";
     let actual=||{
         let mut st=s.shared.lock();let st=&mut *st;
         let canvas=st.canvas.as_mut().unwrap();canvas.render(&gpu,&mut st.doc,None);
-        assert!(canvas.stores().iter().all(|(_,v)|!procraft_gpu::is_oil_kind(v.kind)));
+        assert!(canvas.stores().iter().all(|(_,v)|!menrva_gpu::is_oil_kind(v.kind)));
         (canvas.read_layer(&gpu,id).unwrap(),canvas.steps_made())
     };
     let before=actual();
@@ -357,7 +357,7 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence(){
 
 #[test]
 fn native_model_uv_report_is_actual_selected_set_not_color_or_view(){
-    use procraft_engine::mesh::uv_diagnostic::Coverage;
+    use menrva_engine::mesh::uv_diagnostic::Coverage;
     // Two imported actual texture sets: first fills a square, second repeats.
     let obj="v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 2 0\nusemtl first\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\nusemtl second\nf 5/1 6/5 7/4\n";
     let s=CanvasSession::open_model(obj.as_bytes().to_vec(),"uv.obj".into(),Vec::new(),"UV".into(),128).unwrap();
@@ -559,10 +559,10 @@ fn model_stroke_bench() {
 /// it never had.
 #[test]
 fn a_canvas_says_where_it_was_redrawn_since() {
-    use procraft_engine::document::Document;
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::stroke::Stamp;
-    use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+    use menrva_engine::document::Document;
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::stroke::Stamp;
+    use menrva_gpu::{Canvas, StrokeStyle, StrokeTool};
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let mut doc = Document::new(256, 256);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();

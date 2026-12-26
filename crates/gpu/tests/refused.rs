@@ -1,7 +1,7 @@
 //! Readbacks on a GPU that refuses the work it is sent and says nothing of it (Apple's, from the
 //! background): each fails, none gives back what its buffer held before.
 
-use procraft_gpu::{Gpu, start_reading, wgpu};
+use menrva_gpu::{Gpu, start_reading, wgpu};
 
 fn filled(gpu: &Gpu, side: u32, with: u8) -> wgpu::Texture {
     let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 };

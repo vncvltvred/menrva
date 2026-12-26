@@ -348,6 +348,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menrva_display_brand_is_consistent_in_every_locale() {
+        for &(locale, messages) in CATALOGS {
+            assert!(messages.contains(&("Menrva", "Menrva")), "{locale}: missing app name");
+            assert!(messages.contains(&("ProCraft.brushLibrary", "ProCraft.brushLibrary")), "{locale}: renamed internal queue");
+            assert_eq!(messages.iter().filter(|(source, _)| source.contains("Menrva")).count(), 30, "{locale}: branded source keys");
+            for &(source, translated) in messages {
+                if source != "ProCraft.brushLibrary" {
+                    assert!(!source.contains("ProCraft") && !translated.contains("ProCraft"), "{locale}: legacy brand in {source}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn locale_chain_prefers_region_and_respects_english_fallback() {
         let tags = ["es_MX.UTF-8", "en-GB", "de"].map(language_tag);
         let available: &[Catalog] =

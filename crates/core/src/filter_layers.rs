@@ -2,7 +2,7 @@
 //! through a filter a plugin offers. The layer keeps the filter's name (`<plugin id>.<key>`) and
 //! its values (`LayerFilter` in the document), so it saves, undoes, duplicates and groups as any
 //! layer, and its opacity, blend mode, mask, clipping and visibility say how it shows. The canvas
-//! draws it (procraft-gpu's `filter_layers.rs`); this gives the canvas each filter, made from the
+//! draws it (menrva-gpu's `filter_layers.rs`); this gives the canvas each filter, made from the
 //! plugin's code the first time an artwork has a layer of it, and opens a layer's values in the
 //! filter's panel, as an adjustment is open: what is set there shows at once, Apply keeps it as one
 //! step and Cancel puts it back. With its plugin off or gone, the layer shows nothing, its values
@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use procraft_engine::document::{Document, LayerFilter, LayerId};
-use procraft_gpu::{FilterReach, FilterRun, FilterTable, LayerFilterProgram};
+use menrva_engine::document::{Document, LayerFilter, LayerId};
+use menrva_gpu::{FilterReach, FilterRun, FilterTable, LayerFilterProgram};
 
 use crate::plugin_file::{self, value_names};
 use crate::plugins::PluginControl;
@@ -193,7 +193,7 @@ impl State {
     /// has stays while it is offered: the work queued as its layer went (merged down into the layer
     /// below) runs it yet.
     pub(crate) fn give_layer_filters(&mut self) {
-        let (Some(gpu), Some(canvas_id)) = (self.gpu.clone(), self.canvas.as_deref().map(procraft_gpu::Canvas::id))
+        let (Some(gpu), Some(canvas_id)) = (self.gpu.clone(), self.canvas.as_deref().map(menrva_gpu::Canvas::id))
         else {
             return;
         };
@@ -261,14 +261,14 @@ impl State {
 /// is: a driver that falls over on it takes the app with it, and the plugin is off when it starts
 /// again.
 fn make(
-    gpu: &procraft_gpu::Gpu,
-    canvas: &procraft_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
     name: &str,
     def: &LayerFilterDef,
 ) -> Option<LayerFilterProgram> {
     let keys = def.keys();
     let read =
-        if def.editor.is_some() { procraft_gpu::read_layer_table_filter } else { procraft_gpu::read_layer_filter };
+        if def.editor.is_some() { menrva_gpu::read_layer_table_filter } else { menrva_gpu::read_layer_filter };
     let code = match read(&def.text, &keys) {
         Ok(code) => code,
         Err(why) => {
@@ -544,7 +544,7 @@ impl CanvasSession {
 /// keeps them, or the library's gradient with its stops chosen (the first, with none).
 fn gradient_preset_index(list:&[crate::gradients::GradientInfo],filter:&LayerFilter)->Option<usize>{
     let kept=filter.table("gradient").unwrap_or_default();
-    let mode=procraft_engine::tone::GradientInterpolation::from_table(filter.table("gradient.interpolation")).code();
+    let mode=menrva_engine::tone::GradientInterpolation::from_table(filter.table("gradient.interpolation")).code();
     list.iter().position(|g|{
         let stops=crate::gradients::Gradients::map_stops(g);
         g.interpolation==mode&&stops.len()==kept.len()&&stops.iter().zip(kept).all(|(a,b)|
@@ -596,7 +596,7 @@ impl CanvasSession {
         // exact old legacy record (no added key).
         let Some(mut next)=st.doc.layer(layer).and_then(|l|l.filter.clone())else{return true;};
         if !next.set_table("gradient",stops){return true;}
-        let mode=procraft_engine::tone::GradientInterpolation::from_code(mode).code();
+        let mode=menrva_engine::tone::GradientInterpolation::from_code(mode).code();
         if mode==0{next.tables.remove("gradient.interpolation");}
         else if !next.set_table("gradient.interpolation",&[mode as f32]){return true;}
         if !st.doc.put_filter(layer,next){return true;}
@@ -662,7 +662,7 @@ impl LayerEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_engine::document::Document;
+    use menrva_engine::document::Document;
 
     fn slider(key: &str, least: f32, most: f32, starts: f32) -> PluginControl {
         PluginControl::Slider {

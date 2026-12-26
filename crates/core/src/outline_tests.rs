@@ -1,10 +1,10 @@
 //! A dual brush drawn as an outline: a bigger second behind the first, the first painting the
 //! secondary colour by pressure and the second the stroke's colour, so the stroke shows ringed.
 
-use procraft_engine::brush::Brush;
-use procraft_engine::curve::Curve;
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::Vec2;
+use menrva_engine::brush::Brush;
+use menrva_engine::curve::Curve;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::Vec2;
 
 use crate::tests::{sample, session};
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -238,7 +238,7 @@ fn dump_outline_strokes() {
         for path in outline_paths(side as f32) {
             draw(&s, &path);
         }
-        let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let file = format!("{root}/outline{tag}-{size}.png");
         std::fs::write(&file, crate::project::rgba_png(side, side, &rgba)).unwrap();
         s.set_layer_visible(layer, false);

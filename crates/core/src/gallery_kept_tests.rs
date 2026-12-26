@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 
-use procraft_engine::document::Document;
+use menrva_engine::document::Document;
 
 use crate::project::cut_short;
 use crate::storage::{FullDisk, simulated};
@@ -561,7 +561,7 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
 #[test]
 fn an_artwork_file_the_app_stopped_unpacking_is_in_the_gallery_whole_or_not_at_all() {
     let zip = std::env::temp_dir().join(format!("procraft-kept-unpack-{}.zip", std::process::id()));
-    let mut w = procraft_engine::zip::ZipWriter::new();
+    let mut w = menrva_engine::zip::ZipWriter::new();
     w.add("artwork.json", br#"{"name":"Shared","document":{"width":8,"height":8}}"#);
     for n in 1..=3 {
         w.add(&format!("layers/{n}.png"), format!("layer {n}").as_bytes());

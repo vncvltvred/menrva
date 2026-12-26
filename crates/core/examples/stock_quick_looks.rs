@@ -2,8 +2,8 @@
 
 use std::{io, path::PathBuf};
 
-use procraft_core::CanvasSession;
-use procraft_engine::zip::{Ready, ZipWriter};
+use menrva_core::CanvasSession;
+use menrva_engine::zip::{Ready, ZipWriter};
 
 // Quick Look producer-only lossless packaging. Current previews are
 // RGBA8, noninterlaced IHDR/IDAT/IEND PNGs. Recompress the exact zlib
@@ -29,7 +29,7 @@ fn png_chunk(out:&mut Vec<u8>,kind:&[u8;4],data:&[u8])->Option<()>{
     out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_be_bytes());
     let from=out.len();
     out.extend_from_slice(kind);out.extend_from_slice(data);
-    let crc=procraft_engine::zip::crc32(out.get(from..)?);
+    let crc=menrva_engine::zip::crc32(out.get(from..)?);
     out.extend_from_slice(&crc.to_be_bytes());
     Some(())
 }
@@ -42,7 +42,7 @@ fn compact_png(original:&[u8])->Option<Vec<u8>>{
         let n=word(original.get(at..at.checked_add(4)?)?)? as usize;
         let start=at.checked_add(8)?;let end=start.checked_add(n)?;let after=end.checked_add(4)?;
         let kind=original.get(at+4..start)?;let data=original.get(start..end)?;
-        if word(original.get(end..after)?)?!=procraft_engine::zip::crc32(original.get(at+4..end)?){return None;}
+        if word(original.get(end..after)?)?!=menrva_engine::zip::crc32(original.get(at+4..end)?){return None;}
         match kind{
             b"IHDR" if at==8&&n==13=>ihdr=Some(data),
             b"IDAT" if ihdr.is_some()=>{
@@ -113,7 +113,7 @@ mod tests{
         let mut zip=ZipWriter::new();
         zip.add_ready("0/0/QuickLook/Thumbnail.png",Ready::of(&compact,false));
         let zipped=zip.finish();
-        assert_eq!(procraft_engine::zip::ZipReader::new(&zipped).unwrap().read("0/0/QuickLook/Thumbnail.png").unwrap(),compact);
+        assert_eq!(menrva_engine::zip::ZipReader::new(&zipped).unwrap().read("0/0/QuickLook/Thumbnail.png").unwrap(),compact);
         // Unknown/ancillary metadata cannot disappear merely to save bytes.
         let mut tagged=original.clone();let mut chunk=Vec::new();
         png_chunk(&mut chunk,b"tEXt",b"comment\0keep this").unwrap();tagged.splice(33..33,chunk);
@@ -126,7 +126,7 @@ mod tests{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).map(PathBuf::from).ok_or_else(|| {
-        io::Error::other("usage: cargo run -p procraft-core --example stock_quick_looks -- <output.zip>")
+        io::Error::other("usage: cargo run -p menrva-core --example stock_quick_looks -- <output.zip>")
     })?;
     let session = CanvasSession::new(64, 64);
     if !session.prepare_offscreen() {

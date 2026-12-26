@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use procraft_engine::document::Document;
+use menrva_engine::document::Document;
 use serde_json::json;
 
 use super::*;
@@ -205,7 +205,7 @@ pub(crate) fn package_bytes(name: &str, colour: [u8; 4]) -> Vec<u8> {
     let mut pixels = std::collections::HashMap::new();
     pixels.insert(doc.current(), colour.repeat(64));
     let composite = colour.repeat(64);
-    procraft_engine::native::write(&procraft_engine::native::Export {
+    menrva_engine::native::write(&menrva_engine::native::Export {
         document: &doc,
         pixels: &pixels,
         composite: &composite,
@@ -224,7 +224,7 @@ pub(crate) fn package_bytes(name: &str, colour: [u8; 4]) -> Vec<u8> {
 
 /// The colour of the one layer of the package `bytes`, and its name.
 pub(crate) fn package_says(bytes: &[u8]) -> (String, [u8; 4]) {
-    let read = procraft_engine::native::read(bytes).unwrap();
+    let read = menrva_engine::native::read(bytes).unwrap();
     let (_, pixels) = read.pixels.first().unwrap();
     (read.name, [pixels[0], pixels[1], pixels[2], pixels[3]])
 }
@@ -1321,7 +1321,7 @@ fn a_package_waits_for_a_stroke_under_way() {
     s.stroke_end(vec![]);
     let _ = pixel(&s, 0, 0);
     assert!(s.export_package_when(to.to_string_lossy().into_owned(), 1, None, true).unwrap());
-    assert!(procraft_engine::native::read(&std::fs::read(&to).unwrap()).is_ok());
+    assert!(menrva_engine::native::read(&std::fs::read(&to).unwrap()).is_ok());
     let _ = std::fs::remove_file(&to);
 }
 

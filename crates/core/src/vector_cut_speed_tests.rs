@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use procraft_engine::document::LayerId;
+use menrva_engine::document::LayerId;
 
 use crate::tests::{frame_of, sample, session};
 use crate::{CanvasSession, PointerKind, ToolKind};
@@ -107,7 +107,7 @@ fn opened_beside(
     {
         let mut st = opened.shared.lock();
         st.window_size = (side, side);
-        st.view = Some(procraft_engine::view::View::fit((side, side), (side, side)));
+        st.view = Some(menrva_engine::view::View::fit((side, side), (side, side)));
         st.gpu = Some(gpu);
         if let Made::Held = made {
             st.ensure_canvas();
@@ -152,13 +152,13 @@ fn a_cut_on_a_full_vector_layer_lays_only_what_it_reached_and_takes_little_time(
     let first_opened = timed_cut(&opened, side * 0.35, side);
     let (whole2, part2) = lays(&opened);
     let cut_opened = items(&opened, vector);
-    let laid_over_frames = opened.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let laid_over_frames = opened.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     let shown = frame_of(&opened, SIDE);
     let shown_next = frame_of(&opened, SIDE);
     let again_opened = timed_cut(&opened, side * 0.75, side);
     let (whole3, part3) = lays(&opened);
     let cut = layer_rgba(&opened, vector);
-    let steps = opened.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_ahead);
+    let steps = opened.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::steps_ahead);
     let undone = opened.undo();
     let redone = opened.redo();
     let undone_and_done = layer_rgba(&opened, vector);

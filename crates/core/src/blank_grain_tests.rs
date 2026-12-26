@@ -4,9 +4,9 @@
 //! (on a headless GPU; skipped without one), and stays so in the kept library and written out again.
 //! The stock brushes on the blank grain or none at all draw their sample strokes so too.
 
-use procraft_engine::keyed::Builder;
-use procraft_engine::plist::Value;
-use procraft_engine::zip::ZipWriter;
+use menrva_engine::keyed::Builder;
+use menrva_engine::plist::Value;
+use menrva_engine::zip::ZipWriter;
 
 use crate::tests::{sample, session};
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -235,8 +235,8 @@ fn a_brush_with_no_grain_to_show_keeps_a_white_one_kept_and_written_out() {
 }
 
 /// Whether a stock brush kept with `grain` has no grain to show: none at all, or the blank one.
-fn blank_or_none(grain: Option<procraft_engine::brushfile::StandIn>) -> bool {
-    grain.is_none_or(|g| g.pick == procraft_engine::brushfile::Pick::Blank)
+fn blank_or_none(grain: Option<menrva_engine::brushfile::StandIn>) -> bool {
+    grain.is_none_or(|g| g.pick == menrva_engine::brushfile::Pick::Blank)
 }
 
 /// The size the libraries ask for their rows' sample strokes.
@@ -244,7 +244,7 @@ const ROW: (u32, u32) = (530, 162);
 
 /// Brush `index` of `set`'s sample stroke as the library draws it, drawn as `brush` instead (the
 /// brush put back after): its coverage, a byte a pixel.
-fn stroke_as(s: &CanvasSession, set: u32, index: u32, brush: &procraft_engine::brush::Brush) -> Vec<u8> {
+fn stroke_as(s: &CanvasSession, set: u32, index: u32, brush: &menrva_engine::brush::Brush) -> Vec<u8> {
     let kept = std::mem::replace(&mut s.shared.lock().library[set as usize].brushes[index as usize], brush.clone());
     let px = s.brush_preview(set, index, ROW.0, ROW.1).expect("a sample stroke").rgba;
     s.shared.lock().library[set as usize].brushes[index as usize] = kept;
@@ -280,9 +280,9 @@ const CHANGED: [&str; 9] =
 fn stock_brushes_on_the_blank_grain_or_none_draw_as_on_a_white_one() {
     let Some(s) = crate::tests::session(64, 64) else { return };
     let white_png = crate::project::rgba_png(8, 8, &[255; 8 * 8 * 4]);
-    let white = || procraft_engine::brushfile::Texture::Image { bytes: white_png.clone(), inverted: false };
+    let white = || menrva_engine::brushfile::Texture::Image { bytes: white_png.clone(), inverted: false };
     let bare =
-        |b: &mut procraft_engine::brush::Brush| (b.grain.image, b.grain.source, b.grain_file) = (None, None, None);
+        |b: &mut menrva_engine::brush::Brush| (b.grain.image, b.grain.source, b.grain_file) = (None, None, None);
     let (mut rows, mut wrong, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     for (i, set) in crate::stock_brushes::SETS.iter().enumerate() {
         for (j, kept) in set.brushes.iter().enumerate() {

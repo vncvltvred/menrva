@@ -2,7 +2,7 @@
 //! at a steady speed and pressure, at a few input rates, under a pen and a finger, the app's own
 //! smoothing off. Benches, run by hand with `--ignored --nocapture`.
 
-use procraft_engine::stroke::Stamp;
+use menrva_engine::stroke::Stamp;
 
 use crate::tests::session;
 use crate::{PenSample, PointerKind, State};
@@ -192,7 +192,7 @@ fn trail_by_brush() {
 #[test]
 #[ignore]
 fn trail_on_screen() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
     let speed: f32 = env("TRAIL_SPEED", "2000").parse().unwrap_or(2000.0);
     let rates: Vec<f64> = env("TRAIL_RATES", "120,240,500").split(',').filter_map(|r| r.parse().ok()).collect();
@@ -219,7 +219,7 @@ fn trail_on_screen() {
     let read = |s: &crate::CanvasSession| {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
-        st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        st.draw_frame(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, started);
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         canvas.read_composite(gpu).unwrap()
     };

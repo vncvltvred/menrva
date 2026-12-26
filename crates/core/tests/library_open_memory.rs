@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::CanvasSession;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;

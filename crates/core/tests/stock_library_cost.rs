@@ -12,7 +12,7 @@ fn the_stock_library_is_made_quickly_and_draws_no_pictures() {
     let started = std::time::Instant::now();
     // the brushes the app comes with, made ahead as the gallery does (no library kept here)
     let dir = std::env::temp_dir().join(format!("procraft-stock-cost-{}", std::process::id()));
-    procraft_core::prepare_brushes(dir.to_string_lossy().into_owned());
+    menrva_core::prepare_brushes(dir.to_string_lossy().into_owned());
     let took = started.elapsed();
     let stats = dhat::HeapStats::get();
     drop(profiler);

@@ -1,11 +1,11 @@
 //! The panels hanging from the top bar, as the Android app's (ui/Popover.kt, ui/AppRoot.kt): a
 //! frosted body with an arrow pointing up at its button, a soft shadow around it, and a header.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2, pos2};
-use procraft_core::{HangSide, InterfacePart};
+use menrva_core::{HangSide, InterfacePart};
 use resvg::tiny_skia;
 
 use crate::icons;
@@ -54,8 +54,8 @@ pub struct FloatingChrome {
     /// What its menu chose.
     pub act: Option<WindowAct>,
     /// Holding several panels: the tab tapped, or the one torn out and where the pointer is.
-    pub pick: Option<procraft_core::LayoutPiece>,
-    pub tear: Option<(procraft_core::LayoutPiece, Pos2)>,
+    pub pick: Option<menrva_core::LayoutPiece>,
+    pub tear: Option<(menrva_core::LayoutPiece, Pos2)>,
     /// Its collapse button tapped (Collapse to edge).
     pub collapse: bool,
 }
@@ -63,15 +63,15 @@ pub struct FloatingChrome {
 /// The side the window drawn next goes into at its collapse button's tap (Collapse to edge), if it
 /// may; and whether Collapse All in its menu reads Open All (some window or bar is collapsed), or
 /// none with Collapse to edge off.
-pub fn window_collapse(ctx: &egui::Context, edge: Option<procraft_core::WindowEdge>, all: Option<bool>) {
+pub fn window_collapse(ctx: &egui::Context, edge: Option<menrva_core::WindowEdge>, all: Option<bool>) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique("window collapse edge"), edge);
         d.insert_temp(egui::Id::unique("window collapse all"), all);
     });
 }
 
-fn collapse_edge(ctx: &egui::Context) -> Option<procraft_core::WindowEdge> {
-    ctx.data(|d| d.get_temp::<Option<procraft_core::WindowEdge>>(egui::Id::unique("window collapse edge"))).flatten()
+fn collapse_edge(ctx: &egui::Context) -> Option<menrva_core::WindowEdge> {
+    ctx.data(|d| d.get_temp::<Option<menrva_core::WindowEdge>>(egui::Id::unique("window collapse edge"))).flatten()
 }
 
 fn collapse_all(ctx: &egui::Context) -> Option<bool> {
@@ -80,7 +80,7 @@ fn collapse_all(ctx: &egui::Context) -> Option<bool> {
 
 /// The tabs of the window drawn next, while it holds several panels: each, its name, and whether
 /// it shows; none for a window holding one.
-pub fn window_tabs(ctx: &egui::Context, tabs: Vec<(procraft_core::LayoutPiece, &'static str, bool)>) {
+pub fn window_tabs(ctx: &egui::Context, tabs: Vec<(menrva_core::LayoutPiece, &'static str, bool)>) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("window tabs"), tabs));
 }
 
@@ -112,10 +112,10 @@ fn strip_tabs(
     ui: &Ui,
     window: Rect,
     buttons: usize,
-) -> (Option<procraft_core::LayoutPiece>, Option<(procraft_core::LayoutPiece, Pos2)>) {
+) -> (Option<menrva_core::LayoutPiece>, Option<(menrva_core::LayoutPiece, Pos2)>) {
     let tabs = ui
         .ctx()
-        .data(|d| d.get_temp::<Vec<(procraft_core::LayoutPiece, &'static str, bool)>>(egui::Id::unique("window tabs")))
+        .data(|d| d.get_temp::<Vec<(menrva_core::LayoutPiece, &'static str, bool)>>(egui::Id::unique("window tabs")))
         .unwrap_or_default();
     let (mut pick, mut tear) = (None, None);
     let cells = tab_cells(window, tabs.len(), buttons);
@@ -276,7 +276,7 @@ pub fn torn(ctx: &egui::Context) -> Option<(Pos2, Pos2)> {
 
 /// A toolbar or an adjustment's controls being drawn now, `piece` in the layout, and where its
 /// top-left shows while it floats (the window's points); or none.
-pub fn drawing_bottom(ctx: &egui::Context, bottom: Option<(procraft_core::LayoutPiece, Option<Pos2>)>) {
+pub fn drawing_bottom(ctx: &egui::Context, bottom: Option<(menrva_core::LayoutPiece, Option<Pos2>)>) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("bottom drawn"), bottom));
 }
 
@@ -285,7 +285,7 @@ pub fn drawing_bottom(ctx: &egui::Context, bottom: Option<(procraft_core::Layout
 /// its grabber and its strip), with the frame it was told in.
 pub fn bottom_rect(ctx: &egui::Context, rect: Rect) -> Rect {
     let Some((piece, at)) = ctx
-        .data(|d| d.get_temp::<Option<(procraft_core::LayoutPiece, Option<Pos2>)>>(egui::Id::unique("bottom drawn")))
+        .data(|d| d.get_temp::<Option<(menrva_core::LayoutPiece, Option<Pos2>)>>(egui::Id::unique("bottom drawn")))
         .flatten()
     else {
         return rect;
@@ -298,7 +298,7 @@ pub fn bottom_rect(ctx: &egui::Context, rect: Rect) -> Rect {
 /// Where `piece` (a toolbar or an adjustment's controls) always is, if it was drawn this frame or
 /// the one before (the Selection and Transform toolbars are drawn after the windows' strips, which
 /// ask).
-pub fn bottom_home(ctx: &egui::Context, piece: procraft_core::LayoutPiece) -> Option<Rect> {
+pub fn bottom_home(ctx: &egui::Context, piece: menrva_core::LayoutPiece) -> Option<Rect> {
     let (rect, frame) = ctx.data(|d| d.get_temp::<(Rect, u64)>(egui::Id::unique("bottom home").with(piece)))?;
     (frame + 1 >= ctx.cumulative_frame_nr()).then_some(rect)
 }
@@ -385,7 +385,7 @@ fn floating_chrome_of(ui: &Ui, window: Rect, sizable: bool) -> FloatingChrome {
     // holding several panels: their tabs in place of the grabber
     let several = ui
         .ctx()
-        .data(|d| d.get_temp::<Vec<(procraft_core::LayoutPiece, &'static str, bool)>>(egui::Id::unique("window tabs")))
+        .data(|d| d.get_temp::<Vec<(menrva_core::LayoutPiece, &'static str, bool)>>(egui::Id::unique("window tabs")))
         .is_some_and(|t| t.len() > 1);
     let (pick, tear) = if several {
         strip_tabs(ui, window, right_buttons(ui.ctx()))
@@ -472,15 +472,15 @@ struct SideBarPlace {
 }
 
 /// How big each part of the interface shows next to the rest of it this frame, as the plugins say
-/// (in [`procraft_core::InterfacePart`]'s order), for what draws a part to read.
-pub fn set_part_scales(ctx: &egui::Context, plugins: &procraft_core::Plugins) {
+/// (in [`menrva_core::InterfacePart`]'s order), for what draws a part to read.
+pub fn set_part_scales(ctx: &egui::Context, plugins: &menrva_core::Plugins) {
     put_part_scales(ctx, part_scales(plugins));
 }
 
 /// How big each part of the interface is to show next to the rest of it, as the plugins say, in
 /// [`InterfacePart`]'s order.
-pub fn part_scales(plugins: &procraft_core::Plugins) -> [f32; 5] {
-    use procraft_core::InterfacePart as P;
+pub fn part_scales(plugins: &menrva_core::Plugins) -> [f32; 5] {
+    use menrva_core::InterfacePart as P;
     [P::Floating, P::Menus, P::SideBar, P::TopBar, P::Panels].map(|p| plugins.interface_part_scale(p))
 }
 
@@ -509,7 +509,7 @@ pub fn fit_part_scales(ctx: &egui::Context) {
         let id = egui::Id::unique("interface part scales"); // i18n: literal
         let scales = d.get_temp_mut_or(id, [1.0f32; 5]);
         let needs = pc::bar_needs(pc::TIGHTEST);
-        let fits = procraft_core::interface_parts_fit(window.x, window.y, 0.0, needs, size, scales.to_vec());
+        let fits = menrva_core::interface_parts_fit(window.x, window.y, 0.0, needs, size, scales.to_vec());
         for (scale, most) in scales.iter_mut().zip(fits) {
             *scale = scale.min(most);
         }
@@ -611,12 +611,12 @@ pub fn side_bar_shown_at(ctx: &egui::Context) -> Option<Rect> {
 
 /// What a panel opened from a button of a bar Edit layout moved hangs from: the bars (which work out
 /// where), the bar, and the button's middle in the window.
-type HangFrom = Option<(std::sync::Arc<procraft_core::BarLayout>, procraft_core::LayoutBar, Pos2)>;
+type HangFrom = Option<(std::sync::Arc<menrva_core::BarLayout>, menrva_core::LayoutBar, Pos2)>;
 
 /// Where the panel open now hangs from a button Edit layout moved, in the panels' space: the side
 /// of the bar it is on, its left edge, its top (its bottom, over the bar), its arrow's tip along its
 /// edge (from its left, or its top beside the bar) and the room it has. See
-/// [`procraft_core::BarLayout::hang`].
+/// [`menrva_core::BarLayout::hang`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Hung {
     side: HangSide,
@@ -713,7 +713,7 @@ pub fn place(ctx: &egui::Context, width: f32, button_x: f32) -> (f32, f32) {
     let side = ctx.data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place"))).unwrap_or(SideBarPlace {
         shown: true,
         right: false,
-        centre: procraft_core::side_bar_first_centre(),
+        centre: menrva_core::side_bar_first_centre(),
     });
     let side_bar = pc::SIDE_BAR_WIDTH * part_scale(ctx, InterfacePart::SideBar);
     let clear = if side.shown { side_bar + POPOVER_GAP } else { POPOVER_GAP };
@@ -1265,7 +1265,7 @@ mod tests {
             for side in [1.0, 1.5] {
                 put_part_scales(ctx, [1.0, 1.0, side, 1.0, 1.0]);
                 for right in [false, true] {
-                    side_bar_at(ctx, true, right, procraft_core::side_bar_first_centre());
+                    side_bar_at(ctx, true, right, menrva_core::side_bar_first_centre());
                     for scale in [0.5, 1.0, 1.5] {
                         let space = PanelSpace::new(window, pc::BAR_HEIGHT, scale);
                         drawing_panel(ctx, Some(space));

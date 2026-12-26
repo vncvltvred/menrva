@@ -7,7 +7,7 @@
 // compiler: the core's plugins reach the GPU's types, as in the core itself)
 #![recursion_limit = "256"]
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 mod actions;
 mod adjust_panels;
@@ -116,7 +116,7 @@ mod zoom;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
+use menrva_core::CanvasSession;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -149,14 +149,14 @@ struct Importing {
 /// Each selected import retains its own destination, not the active
 /// queue head's stack. A job has either one artwork or one explicitly
 /// selected model with compatible companion files.
-#[derive(Debug,PartialEq,Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ImportJob {
-    paths:Vec<std::path::PathBuf>,
-    folder:Option<String>,
+    paths: Vec<std::path::PathBuf>,
+    folder: Option<String>,
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImportQuestion {
-    Pictures{several:bool},
+    Pictures { several: bool },
     UnassignedLibraries,
 }
 
@@ -171,7 +171,7 @@ enum ImportStage {
     /// destination. It creates a new saved project without altering the
     /// artwork the person may have opened meanwhile.
     NativeBackup(std::path::PathBuf),
-    RestoringNativeBackup(std::thread::JoinHandle<Result<String,String>>),
+    RestoringNativeBackup(std::thread::JoinHandle<Result<String, String>>),
 }
 
 impl ImportStage {
@@ -180,8 +180,8 @@ impl ImportStage {
             ImportStage::Reading(t) => t.is_finished(),
             ImportStage::Read(..) => true,
             ImportStage::TakingTimeLapse(t, ..) => t.is_finished(),
-            ImportStage::NativeBackup(..)=>true,
-            ImportStage::RestoringNativeBackup(t)=>t.is_finished(),
+            ImportStage::NativeBackup(..) => true,
+            ImportStage::RestoringNativeBackup(t) => t.is_finished(),
         }
     }
 }
@@ -189,13 +189,13 @@ impl ImportStage {
 impl Importing {
     /// Pop the exact queued job and its own original destination before
     /// reading. The next artwork does not inherit the previous stack.
-    fn next(mut artworks:std::collections::VecDeque<ImportJob>)->Option<Importing>{
-        let ImportJob{paths,folder}=artworks.pop_front()?;
-        let stage=match paths.as_slice(){
-            [one] if files::is_native_backup_file(one)=>ImportStage::NativeBackup(one.clone()),
-            _=>ImportStage::Reading(std::thread::spawn(move||files::open_artwork_files(paths))),
+    fn next(mut artworks: std::collections::VecDeque<ImportJob>) -> Option<Importing> {
+        let ImportJob { paths, folder } = artworks.pop_front()?;
+        let stage = match paths.as_slice() {
+            [one] if files::is_native_backup_file(one) => ImportStage::NativeBackup(one.clone()),
+            _ => ImportStage::Reading(std::thread::spawn(move || files::open_artwork_files(paths))),
         };
-        Some(Importing{since:Instant::now(),stage,folder,rest:artworks})
+        Some(Importing { since: Instant::now(), stage, folder, rest: artworks })
     }
 
     /// Plan the entire selected batch before enqueuing any part. An MTL
@@ -203,73 +203,101 @@ impl Importing {
     /// owner, a user must select one model with its material files.
     /// Pictures are both valid standalone art and possible companions.
     /// Never infer their purpose based on selection order or extension.
-    fn plan(paths:&[std::path::PathBuf],roles:&[files::ImportSource],folder:Option<String>,attach_pictures:Option<bool>)
-        ->Result<std::collections::VecDeque<ImportJob>,ImportQuestion>
-    {
-        debug_assert_eq!(paths.len(),roles.len());
+    fn plan(
+        paths: &[std::path::PathBuf],
+        roles: &[files::ImportSource],
+        folder: Option<String>,
+        attach_pictures: Option<bool>,
+    ) -> Result<std::collections::VecDeque<ImportJob>, ImportQuestion> {
+        debug_assert_eq!(paths.len(), roles.len());
         use files::ImportSource as Kind;
-        let owners=|libraries:bool|{
-            roles.iter().enumerate().filter_map(|(i,role)|match role{
-                Kind::Model{pictures,libraries:mtl}=>(if libraries{*mtl}else{*pictures}).then_some(i),
-                _=>None,
-            }).collect::<Vec<_>>()
+        let owners = |libraries: bool| {
+            roles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, role)| match role {
+                    Kind::Model { pictures, libraries: mtl } => (if libraries { *mtl } else { *pictures }).then_some(i),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
-        let library_target=if roles.contains(&Kind::MaterialLibrary){
-            let candidates=owners(true);
-            if candidates.len()!=1{return Err(ImportQuestion::UnassignedLibraries);}
+        let library_target = if roles.contains(&Kind::MaterialLibrary) {
+            let candidates = owners(true);
+            if candidates.len() != 1 {
+                return Err(ImportQuestion::UnassignedLibraries);
+            }
             candidates.first().copied()
-        }else{None};
-        let picture_target=if roles.contains(&Kind::Picture){
-            let candidates=owners(false);
-            if candidates.is_empty(){None}
-            else if attach_pictures==Some(false){None}
-            else if candidates.len()==1&&attach_pictures==Some(true){candidates.first().copied()}
-            else{return Err(ImportQuestion::Pictures{several:candidates.len()>1});}
-        }else{None};
-        let mut jobs=std::collections::VecDeque::new();
+        } else {
+            None
+        };
+        let picture_target = if roles.contains(&Kind::Picture) {
+            let candidates = owners(false);
+            if candidates.is_empty() {
+                None
+            } else if attach_pictures == Some(false) {
+                None
+            } else if candidates.len() == 1 && attach_pictures == Some(true) {
+                candidates.first().copied()
+            } else {
+                return Err(ImportQuestion::Pictures { several: candidates.len() > 1 });
+            }
+        } else {
+            None
+        };
+        let mut jobs = std::collections::VecDeque::new();
         // One linear pass for selected companions; do not rescan a batch
         // of thousands of separate pictures for every artwork.
-        let mut companions=std::collections::HashMap::<usize,Vec<std::path::PathBuf>>::new();
-        for (path,kind) in paths.iter().zip(roles){
-            let target=match kind{
-                Kind::MaterialLibrary=>library_target,
-                Kind::Picture=>picture_target,
-                _=>None,
+        let mut companions = std::collections::HashMap::<usize, Vec<std::path::PathBuf>>::new();
+        for (path, kind) in paths.iter().zip(roles) {
+            let target = match kind {
+                Kind::MaterialLibrary => library_target,
+                Kind::Picture => picture_target,
+                _ => None,
             };
-            if let Some(i)=target{companions.entry(i).or_default().push(path.clone());}
+            if let Some(i) = target {
+                companions.entry(i).or_default().push(path.clone());
+            }
         }
-        for (i,(path,kind)) in paths.iter().zip(roles).enumerate(){
-            if *kind==Kind::MaterialLibrary||(*kind==Kind::Picture&&picture_target.is_some()){continue;}
-            let mut group=vec![path.clone()];
-            if let Some(extra)=companions.remove(&i){group.extend(extra);}
-            jobs.push_back(ImportJob{paths:group,folder:folder.clone()});
+        for (i, (path, kind)) in paths.iter().zip(roles).enumerate() {
+            if *kind == Kind::MaterialLibrary || (*kind == Kind::Picture && picture_target.is_some()) {
+                continue;
+            }
+            let mut group = vec![path.clone()];
+            if let Some(extra) = companions.remove(&i) {
+                group.extend(extra);
+            }
+            jobs.push_back(ImportJob { paths: group, folder: folder.clone() });
         }
         Ok(jobs)
     }
 
     /// Explicitly resolve ambiguous picture intent before adding model
     /// jobs. Already queued jobs are untouched by any cancel or refusal.
-    fn add(importing:&mut Option<Importing>,paths:Vec<std::path::PathBuf>,folder:Option<String>){
-        let roles:Vec<_>=paths.iter().map(|p|files::import_source(p)).collect();
-        let first=Self::plan(&paths,&roles,folder.clone(),None);
-        let planned=match first{
-            Err(ImportQuestion::Pictures{several})=>{
-                let Some(attach)=files::choose_import_pictures(several)else{return;};
-                Self::plan(&paths,&roles,folder,Some(attach))
+    fn add(importing: &mut Option<Importing>, paths: Vec<std::path::PathBuf>, folder: Option<String>) {
+        let roles: Vec<_> = paths.iter().map(|p| files::import_source(p)).collect();
+        let first = Self::plan(&paths, &roles, folder.clone(), None);
+        let planned = match first {
+            Err(ImportQuestion::Pictures { several }) => {
+                let Some(attach) = files::choose_import_pictures(several) else {
+                    return;
+                };
+                Self::plan(&paths, &roles, folder, Some(attach))
             }
-            other=>other,
+            other => other,
         };
-        let artworks=match planned{
-            Ok(jobs)=>jobs,
-            Err(ImportQuestion::UnassignedLibraries)=>{
-                files::say(tr("Material library files require exactly one selected OBJ model (or a ZIP containing an OBJ). Select one model and its material files at a time. No artwork/model files from this selection were queued."));
+        let artworks = match planned {
+            Ok(jobs) => jobs,
+            Err(ImportQuestion::UnassignedLibraries) => {
+                files::say(tr(
+                    "Material library files require exactly one selected OBJ model (or a ZIP containing an OBJ). Select one model and its material files at a time. No artwork/model files from this selection were queued.",
+                ));
                 return;
             }
-            Err(ImportQuestion::Pictures{..})=>return,
+            Err(ImportQuestion::Pictures { .. }) => return,
         };
-        match importing{
-            Some(i)=>i.rest.extend(artworks),
-            None=>*importing=Importing::next(artworks),
+        match importing {
+            Some(i) => i.rest.extend(artworks),
+            None => *importing = Importing::next(artworks),
         }
     }
 }
@@ -386,7 +414,7 @@ fn watch_memory() {
         && most > 0
         && left * MEMORY_LOW_SHARE < most
     {
-        procraft_core::log_memory_warning(format!("{what} within a tenth of its most ({} GB)", most >> 10), left);
+        menrva_core::log_memory_warning(format!("{what} within a tenth of its most ({} GB)", most >> 10), left);
     }
 }
 
@@ -428,7 +456,7 @@ impl Drop for Timed {
         // tablets' waits, told at most once a minute with the longest
         let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         if ms >= 250 {
-            procraft_core::log_main_thread_wait(ms, self.0.to_owned());
+            menrva_core::log_main_thread_wait(ms, self.0.to_owned());
         }
     }
 }
@@ -456,7 +484,7 @@ fn veil(ctx: &egui::Context, what: &str) {
 /// compiler they take a minute or more, and a canvas opened meanwhile waits for them).
 const CANVASES_SLOW: Duration = Duration::from_secs(2);
 /// What the window says meanwhile.
-const GETTING_READY: &str = procraft_core::message!("Getting the canvas ready…");
+const GETTING_READY: &str = menrva_core::message!("Getting the canvas ready…");
 
 /// What a canvas's veil says while it opens: while the pipelines it waits for are still being
 /// made (`waiting`), that.
@@ -483,28 +511,38 @@ fn getting_ready_note(ctx: &egui::Context) {
 /// Packaging diagnostics run before any writable application directory,
 /// logger, window/event loop or GPU is opened. Exit status works for
 /// Windows GUI subsystems that have no normal stdout.
-fn package_check(mut args:impl Iterator<Item=std::ffi::OsString>)->Option<bool>{
-    if args.next().as_deref()!=Some(std::ffi::OsStr::new("--verify-release")){return None}
-    let expected=args.next();
-    let desktop=std::ffi::OsStr::new(env!("PROCRAFT_VERSION"));
-    Some(expected.as_deref()==Some(desktop)&&args.next().is_none()
-        &&procraft_core::application_version()==env!("PROCRAFT_VERSION"))
+fn package_check(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<bool> {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--verify-release")) {
+        return None;
+    }
+    let expected = args.next();
+    let desktop = std::ffi::OsStr::new(env!("PROCRAFT_VERSION"));
+    Some(
+        expected.as_deref() == Some(desktop)
+            && args.next().is_none()
+            && menrva_core::application_version() == env!("PROCRAFT_VERSION"),
+    )
 }
 #[cfg(test)]
 #[test]
-fn desktop_package_check_admits_exact_compiled_identity_only(){
-    let run=|v:&[&str]|package_check(v.iter().map(|s|std::ffi::OsString::from(*s)));
-    let version=env!("PROCRAFT_VERSION");
-    assert_eq!(run(&["--verify-release",version]),Some(true));
-    assert_eq!(run(&["--verify-release","not-the-built-version"]),Some(false));
-    assert_eq!(run(&["--verify-release"]),Some(false));
-    assert_eq!(run(&["--verify-release",version,"extra"]),Some(false));
-    assert_eq!(run(&["artwork.procraft"]),None);
-    assert_eq!(run(&[]),None);
+fn desktop_package_check_admits_exact_compiled_identity_only() {
+    let run = |v: &[&str]| package_check(v.iter().map(|s| std::ffi::OsString::from(*s)));
+    let version = env!("PROCRAFT_VERSION");
+    assert_eq!(run(&["--verify-release", version]), Some(true));
+    assert_eq!(run(&["--verify-release", "not-the-built-version"]), Some(false));
+    assert_eq!(run(&["--verify-release"]), Some(false));
+    assert_eq!(run(&["--verify-release", version, "extra"]), Some(false));
+    assert_eq!(run(&["artwork.procraft"]), None);
+    assert_eq!(run(&[]), None);
 }
 fn main() {
-    if let Some(ok)=package_check(std::env::args_os().skip(1)){
-        std::process::exit(if ok{0}else{78});
+    if let Some(ok) = package_check(std::env::args_os().skip(1)) {
+        std::process::exit(if ok { 0 } else { 78 });
+    }
+    // Resolve the compatible data root before any preference, log or gallery uses it.
+    if let Err(error) = files::init_app_dir() {
+        files::tell("Menrva cannot open its data folder", &error.to_string());
+        std::process::exit(1);
     }
     // the language picked in Advanced settings, else the system's, before anything shows words
     locale::configure(prefs::kept_language().as_deref());
@@ -512,20 +550,20 @@ fn main() {
     startup::init();
     // artworks being opened, noted until they show: one the app ended while opening is asked about
     // when next picked, not opened at once into the same end
-    procraft_core::set_open_marks_file(files::app_dir().join("opening.txt").to_string_lossy().into_owned());
+    menrva_core::set_open_marks_file(files::app_dir().join("opening.txt").to_string_lossy().into_owned());
     // and the log of a run that closed while it opened one kept apart, to share when it is asked about
-    procraft_core::keep_desktop_logs_of_ended_runs(&files::app_dir());
+    menrva_core::keep_desktop_logs_of_ended_runs(&files::app_dir());
     // the layers may take half the computer's memory, as on the tablet (so how many a canvas holds
     // grows with it), their textures up to 2 GiB of it; the composite is made around the layers
     // not being worked on, so a frame composites only those
     if let Some(total) = memory_total() {
-        procraft_core::set_layer_budget(total / 2);
+        menrva_core::set_layer_budget(total / 2);
     }
-    procraft_core::set_resident_budget(LAYERS_ON_GPU);
+    menrva_core::set_resident_budget(LAYERS_ON_GPU);
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
-            startup::stopped(&procraft_core::trf("it couldn't make its window's event loop: {0}", &[("0", &e)]));
+            startup::stopped(&menrva_core::trf("it couldn't make its window's event loop: {0}", &[("0", &e)]));
             return;
         }
     };
@@ -538,7 +576,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     finder::watch();
     // the colour profiles imported before
-    procraft_core::set_profile_folder(files::app_dir().join("profiles").to_string_lossy().into_owned());
+    menrva_core::set_profile_folder(files::app_dir().join("profiles").to_string_lossy().into_owned());
     // what a plugin changes from its own thread is drawn at once, the window waiting or not
     plugin_platform::wake_window_with(event_loop.create_proxy());
     let mut app = App {
@@ -590,14 +628,14 @@ fn main() {
     // (its message and place are in the log already)
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app))) {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => startup::stopped(&procraft_core::trf("its window's event loop stopped: {0}", &[("0", &e)])),
+        Ok(Err(e)) => startup::stopped(&menrva_core::trf("its window's event loop stopped: {0}", &[("0", &e)])),
         Err(panic) => {
             if let Some(screen) = &app.screen {
                 screen.window.set_visible(false);
             }
             // what was painted since the last autosave, or in a tool still open, kept
             last_save::save(last_save::AFTER_PANIC);
-            startup::stopped(procraft_gpu::panic_message(panic.as_ref()));
+            startup::stopped(menrva_gpu::panic_message(panic.as_ref()));
             // what the app held is let go by the system: a driver that panicked may not take it back
             std::process::exit(101);
         }
@@ -706,7 +744,7 @@ impl TitleWatch {
     /// at again [`TITLE_CHECK`] later while it isn't saved.
     fn follow(&mut self, name: &str, saved: bool, now: Instant) -> Option<String> {
         let unsaved = if saved { "" } else { " •" };
-        let title = procraft_core::trf("{0}{1} \u{2014} ProCraft", &[("0", &name), ("1", &unsaved)]);
+        let title = menrva_core::trf("{0}{1} \u{2014} Menrva", &[("0", &name), ("1", &unsaved)]);
         self.check_at = (!saved).then(|| now + TITLE_CHECK);
         (title != self.shown).then(|| {
             self.shown.clone_from(&title);
@@ -730,11 +768,11 @@ impl TitleWatch {
 }
 
 /// The window's title over the gallery.
-const GALLERY_TITLE: &str = "ProCraft";
+const GALLERY_TITLE: &str = "Menrva";
 
 /// The app's icon, for the window's title bar and the task bar.
 fn window_icon() -> Option<winit::window::Icon> {
-    let picture = image::load_from_memory(include_bytes!("../../assets/app-icon/procraft-256.png")).ok()?;
+    let picture = image::load_from_memory(include_bytes!("../../assets/app-icon/menrva-256.png")).ok()?;
     let rgba = picture.into_rgba8();
     let (width, height) = rgba.dimensions();
     winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
@@ -794,7 +832,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title(tr("ProCraft"))
+            .with_title(tr("Menrva"))
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(640.0, 480.0))
@@ -815,7 +853,7 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                startup::stopped(&procraft_core::trf("it couldn't open its window: {0}", &[("0", &e)]));
+                startup::stopped(&menrva_core::trf("it couldn't open its window: {0}", &[("0", &e)]));
                 event_loop.exit();
                 return;
             }
@@ -830,19 +868,19 @@ impl ApplicationHandler for App {
         input::set_whole_touches(is_x11(&window));
         // the brushes read while the gallery shows, so the first artwork opens without reading them
         let read = std::thread::Builder::new().name("procraft-read-brushes".to_owned());
-        if let Err(e) = read.spawn(|| procraft_core::prepare_brushes(files::brushes_dir())) {
+        if let Err(e) = read.spawn(|| menrva_core::prepare_brushes(files::brushes_dir())) {
             log::warn!("reading the brushes ahead: {e}");
         }
         // how much memory of its own each GPU has, and the one picked in the settings, for the
         // choice of which to draw with (before the backends' order, which goes by it)
         gpus::tell_gpu_memory();
-        procraft_gpu::prefer_gpu(self.ui.gpu_preference());
+        menrva_gpu::prefer_gpu(self.ui.gpu_preference());
         // in this machine's order, from the backend the last run used, or the next if that one
         // was at risk when it stopped
         let order = startup::backend_order();
         let from = startup::gpu_start(order);
         // the canvases' pipelines kept between runs, where the GPU can
-        procraft_gpu::keep_pipelines_in(files::app_dir());
+        menrva_gpu::keep_pipelines_in(files::app_dir());
         // what the start waits for logged while it does
         startup::watch_start(self.wake.clone());
         let tried = startup::gpu_tried();
@@ -856,12 +894,12 @@ impl ApplicationHandler for App {
                 // canvas is made)
                 let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total(), s.gpu.dedicated_memory());
                 log::info!("the layers' textures may take {} MB on the GPU", layers >> 20);
-                procraft_core::set_resident_budget(layers);
+                menrva_core::set_resident_budget(layers);
                 s
             }
             Err(e) => {
                 log::error!("no GPU for the window:\n{e}");
-                files::tell(tr("ProCraft can't draw"), &startup::no_gpu_text(&e));
+                files::tell(tr("Menrva can't draw"), &startup::no_gpu_text(&e));
                 event_loop.exit();
                 return;
             }
@@ -1479,7 +1517,7 @@ impl App {
         // closing as it should: nothing for safe mode to ask on the next start
         self.ui.plugins().set_foreground(false);
         // the last actions, odd strokes and the drawing's pace into the log before it ends
-        procraft_core::log_action_trail("as the app closes".to_owned());
+        menrva_core::log_action_trail("as the app closes".to_owned());
         files::finish_writing();
         files::tell_what_was_told();
         self.closed = true;
@@ -1608,7 +1646,7 @@ impl App {
                 if !busy {
                     let (w, h) = self.gallery.screen_px;
                     let session = CanvasSession::new(w, h);
-                    session.set_new_profile(procraft_core::P3.into());
+                    session.set_new_profile(menrva_core::P3.into());
                     let dir = self.gallery.store.new_folder(folder);
                     self.open_artwork(session, dir);
                     self.ui.started_new();
@@ -1619,7 +1657,7 @@ impl App {
                 if !busy {
                     let session = CanvasSession::from_image(
                         Arc::unwrap_or_clone(picture),
-                        procraft_core::tr("Untitled Artwork").into(),
+                        menrva_core::tr("Untitled Artwork").into(),
                     );
                     let dir = self.gallery.store.new_folder(folder);
                     self.open_artwork(session, dir);
@@ -1633,7 +1671,7 @@ impl App {
                 match canvas {
                     Some(canvas) if !busy => {
                         let session = CanvasSession::new(w, h);
-                        session.set_new_profile(procraft_core::P3.into());
+                        session.set_new_profile(menrva_core::P3.into());
                         if session.attach_plugin_canvas(kind, canvas) {
                             let dir = self.gallery.store.new_folder(folder);
                             self.open_artwork(session, dir);
@@ -1653,9 +1691,9 @@ impl App {
             }
             Some(gallery::Asked::DragOut(artwork)) => self.drag_out(&artwork),
             // opened (read as Open reads it), then shared
-            Some(gallery::Asked::NativeBackup(artwork))=>{
-                if !busy&&self.session.is_none(){
-                    files::share_native_backup(&artwork,&mut self.ui.export_card);
+            Some(gallery::Asked::NativeBackup(artwork)) => {
+                if !busy && self.session.is_none() {
+                    files::share_native_backup(&artwork, &mut self.ui.export_card);
                 }
             }
             Some(gallery::Asked::ShareAnimated(artwork, format)) => {
@@ -1728,7 +1766,7 @@ impl App {
             WindowEvent::Occluded(false) => {
                 projection.invalidate();
                 projection.window.request_redraw();
-            },
+            }
             // closed there, or Escape pressed on it: Project canvas goes off
             WindowEvent::CloseRequested => {
                 log::info!("Project canvas: its window closed");
@@ -1859,11 +1897,11 @@ impl App {
         // one whose opening ended the app last time is opened again only when asked to (the
         // gallery stays as it is meanwhile, the artwork in it), so that it can't take the app down
         // each time it is picked
-        if procraft_core::opening_ended_app(dir.clone()) {
+        if menrva_core::opening_ended_app(dir.clone()) {
             log::warn!("the app ended while opening {dir} last time: asking before opening it again");
             // what is said follows how that run ended, as its log tells (a crash, or not known);
             // Share Log shares the logs, that run's among them, as Help's does
-            let said = startup::opening_ended_said(procraft_core::opening_ended_run(dir.clone()));
+            let said = startup::opening_ended_said(menrva_core::opening_ended_run(dir.clone()));
             self.open_anyway.ask((dir, shared_as), said);
             return;
         }
@@ -1875,10 +1913,7 @@ impl App {
     fn read_artwork_anyway(&mut self, dir: String, shared_as: Option<animated_export::Animated>) {
         // open in another ProCraft: the two would save over each other
         if !self.held.take(&dir, &held_artwork::locks()) {
-            files::tell(
-                tr("Can't open the artwork"),
-                tr("It is open in another ProCraft window. Close it there first."),
-            );
+            files::tell(tr("Can't open the artwork"), tr("It is open in another Menrva window. Close it there first."));
             return;
         }
         let folder = dir.clone();
@@ -1942,30 +1977,35 @@ impl App {
         }
         let Some(importing) = self.importing.take_if(|i| i.stage.is_finished()) else { return };
         let Importing { since, stage, folder, rest } = importing;
-        let stage=match stage{
-            ImportStage::NativeBackup(path)=>{
-                let store=Arc::clone(&self.gallery.store);
-                let destination=folder.clone();
-                let restoring=std::thread::spawn(move||{
-                    store.restore_native_backup(&path,destination,&||false,&|_|{})
-                        .map(|(dir,_)|dir).map_err(|e|e.to_string())
+        let stage = match stage {
+            ImportStage::NativeBackup(path) => {
+                let store = Arc::clone(&self.gallery.store);
+                let destination = folder.clone();
+                let restoring = std::thread::spawn(move || {
+                    store
+                        .restore_native_backup(&path, destination, &|| false, &|_| {})
+                        .map(|(dir, _)| dir)
+                        .map_err(|e| e.to_string())
                 });
-                self.importing=Some(Importing{since,stage:ImportStage::RestoringNativeBackup(restoring),folder,rest});
+                self.importing =
+                    Some(Importing { since, stage: ImportStage::RestoringNativeBackup(restoring), folder, rest });
                 return;
             }
-            ImportStage::RestoringNativeBackup(restoring)=>{
-                match restoring.join(){
-                    Ok(Ok(_))=>{
+            ImportStage::RestoringNativeBackup(restoring) => {
+                match restoring.join() {
+                    Ok(Ok(_)) => {
                         self.gallery.refresh();
-                        files::say(tr("Native project backup restored as a new Gallery artwork. Its original and any open artwork are unchanged."));
+                        files::say(tr(
+                            "Native project backup restored as a new Gallery artwork. Its original and any open artwork are unchanged.",
+                        ));
                     }
-                    Ok(Err(e))=>files::tell(tr("Can't restore native backup"),&e),
-                    Err(_)=>files::tell(tr("Can't restore native backup"),tr("The restore worker stopped.")),
+                    Ok(Err(e)) => files::tell(tr("Can't restore native backup"), &e),
+                    Err(_) => files::tell(tr("Can't restore native backup"), tr("The restore worker stopped.")),
                 }
-                self.importing=Importing::next(rest);
+                self.importing = Importing::next(rest);
                 return;
             }
-            stage=>stage,
+            stage => stage,
         };
         // read (now, or before the artwork open was asked whether to be left unsaved), or with its
         // time-lapse taken in
@@ -1973,7 +2013,7 @@ impl App {
             ImportStage::Reading(reading) => Ok(reading.join().ok().flatten()),
             ImportStage::Read(session, package) => Ok(Some((session, package))),
             ImportStage::TakingTimeLapse(taking, session, dir) => Err((taking, session, dir)),
-            ImportStage::NativeBackup(..)|ImportStage::RestoringNativeBackup(..)=>return,
+            ImportStage::NativeBackup(..) | ImportStage::RestoringNativeBackup(..) => return,
         };
         let (session, dir) = match read {
             Ok(read) => {
@@ -2018,19 +2058,21 @@ impl App {
     /// An artwork dragged out of the window: written as Drag and Drop export's file format says, on
     /// a thread of its own (a big one takes seconds), then dragged on as that file ([`Self::drag_written`]).
     #[cfg(any(windows, target_os = "macos"))]
-    fn drag_out(&mut self, artwork: &procraft_core::GalleryArtwork) {
+    fn drag_out(&mut self, artwork: &menrva_core::GalleryArtwork) {
         if self.dragging_out.is_some() {
             return;
         }
-        let format=self.ui.drag_format();
+        let format = self.ui.drag_format();
         // A modal during a held native drag would lose its pointer gesture.
         // Do not silently make a lossy package: direct material users to
         // the same explicit Share approval. Ordinary legacy drag remains.
-        if files::gallery_package_needs_material_notice(std::slice::from_ref(artwork),format){
-            files::say(tr("This artwork has native material store data. Use Share to confirm exporting a compatible pixel-layer copy; the Gallery files are unchanged."));
+        if files::gallery_package_needs_material_notice(std::slice::from_ref(artwork), format) {
+            files::say(tr(
+                "This artwork has native material store data. Use Share to confirm exporting a compatible pixel-layer copy; the Gallery files are unchanged.",
+            ));
             return;
         }
-        let artwork=artwork.clone();
+        let artwork = artwork.clone();
         let dir = artwork.dir.clone();
         self.dragging_out = Some((dir, std::thread::spawn(move || files::drag_file(&artwork, format))));
         self.drag_written();
@@ -2078,7 +2120,7 @@ impl App {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn drag_out(&mut self, _artwork: &procraft_core::GalleryArtwork) {}
+    fn drag_out(&mut self, _artwork: &menrva_core::GalleryArtwork) {}
 
     #[cfg(not(any(windows, target_os = "macos")))]
     fn drag_written(&mut self) {}
@@ -2125,7 +2167,7 @@ impl App {
         } else {
             files::tell(
                 tr("The graphics device stopped"),
-                tr("ProCraft starts again, with the artwork as it was last saved."),
+                tr("Menrva starts again, with the artwork as it was last saved."),
             );
             startup::start_again(None);
         }
@@ -2235,11 +2277,11 @@ impl App {
         files::keep_brushes(&session);
         let edits = session.edits();
         match Arc::clone(&session).save_to_leave(dir) {
-            procraft_core::Leaving::Left => {
+            menrva_core::Leaving::Left => {
                 self.ui.saved_edits = edits;
                 true
             }
-            procraft_core::Leaving::Stays { title, message } => {
+            menrva_core::Leaving::Stays { title, message } => {
                 match then {
                     Some(then) => self.leave_question.ask(&title, &message, then),
                     None => log::warn!("{title}: {message}"),
@@ -2248,7 +2290,7 @@ impl App {
             }
             // the graphics stopped: nothing more can be saved, nor would staying save it; left as
             // last saved (its folder never written over), and said so
-            procraft_core::Leaving::Lost { message } => {
+            menrva_core::Leaving::Lost { message } => {
                 log::warn!("left with the GPU device lost: {message}");
                 if then.is_some() {
                     files::tell(tr("The graphics stopped working"), &message);
@@ -2277,7 +2319,7 @@ impl App {
                 // (the storage full said plainly: it stays open until there is room)
                 let why = e.to_string();
                 let said =
-                    if procraft_core::storage_was_full(why.clone()) { procraft_core::NO_ROOM.to_owned() } else { why };
+                    if menrva_core::storage_was_full(why.clone()) { menrva_core::NO_ROOM.to_owned() } else { why };
                 files::tell(tr("Can't keep the artwork"), &said);
                 false
             }
@@ -2322,7 +2364,7 @@ impl App {
             Action::Open => {
                 if let Some(paths) = files::pick_artwork_files(&[]) {
                     let folder = self.artwork_folder();
-                    self.import(paths,folder);
+                    self.import(paths, folder);
                 }
                 None
             }
@@ -2410,117 +2452,146 @@ mod tests {
         let names = |paths: &Vec<std::path::PathBuf>| {
             paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(rest.iter().map(|job|names(&job.paths)).collect::<Vec<_>>(), ["b.png", "c.png", "cat.obj cat.mtl"]);
+        assert_eq!(rest.iter().map(|job| names(&job.paths)).collect::<Vec<_>>(), ["b.png", "c.png", "cat.obj cat.mtl"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn queued_gallery_imports_keep_each_actual_stack_destination(){
-        use super::{files,Importing,ImportStage};
+    fn queued_gallery_imports_keep_each_actual_stack_destination() {
+        use super::{ImportStage, Importing, files};
         use std::path::Path;
-        let dir=std::env::temp_dir().join(format!("procraft-import-stacks-{}",std::process::id()));
-        let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
-        let root=dir.join("gallery");
-        let store=procraft_core::ArtworkStore::open(root.to_string_lossy().into_owned());
-        let seed=|name:&str|{
-            let path=store.new_folder(None);
-            let doc=format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
-            std::fs::write(Path::new(&path).join("artwork.json"),doc).unwrap();
+        let dir = std::env::temp_dir().join(format!("procraft-import-stacks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("gallery");
+        let store = menrva_core::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let seed = |name: &str| {
+            let path = store.new_folder(None);
+            let doc = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(Path::new(&path).join("artwork.json"), doc).unwrap();
             path
         };
-        let a=store.stack(vec![seed("A1"),seed("A2")]);
-        let b=store.stack(vec![seed("B1"),seed("B2")]);
-        assert_ne!(a,b);
-        let picture=|n:u32|{
-            let path=dir.join(format!("actual-{n}.png"));
-            image::RgbaImage::from_pixel(n,2,image::Rgba([9,8,7,255])).save(&path).unwrap();
+        let a = store.stack(vec![seed("A1"), seed("A2")]);
+        let b = store.stack(vec![seed("B1"), seed("B2")]);
+        assert_ne!(a, b);
+        let picture = |n: u32| {
+            let path = dir.join(format!("actual-{n}.png"));
+            image::RgbaImage::from_pixel(n, 2, image::Rgba([9, 8, 7, 255])).save(&path).unwrap();
             path
         };
-        let mut importing=None;
-        Importing::add(&mut importing,vec![picture(4),picture(5)],Some(a.clone()));
-        Importing::add(&mut importing,vec![picture(6),picture(7)],Some(b.clone()));
-        Importing::add(&mut importing,vec![picture(8)],None);
-        let expected=[(4,Some(a.clone())),(5,Some(a.clone())),(6,Some(b.clone())),(7,Some(b.clone())),(8,None)];
-        for (width,wanted) in expected{
-            let Importing{stage,folder,rest,..}=importing.take().unwrap();
-            assert_eq!(folder,wanted,"destination belongs to this exact queued import");
-            let ImportStage::Reading(reading)=stage else{panic!("queued real file must be decoded");};
-            let (session,_)=reading.join().unwrap().expect("actual local PNG read");
-            assert_eq!((session.info().width,session.info().height),(width,2));
+        let mut importing = None;
+        Importing::add(&mut importing, vec![picture(4), picture(5)], Some(a.clone()));
+        Importing::add(&mut importing, vec![picture(6), picture(7)], Some(b.clone()));
+        Importing::add(&mut importing, vec![picture(8)], None);
+        let expected =
+            [(4, Some(a.clone())), (5, Some(a.clone())), (6, Some(b.clone())), (7, Some(b.clone())), (8, None)];
+        for (width, wanted) in expected {
+            let Importing { stage, folder, rest, .. } = importing.take().unwrap();
+            assert_eq!(folder, wanted, "destination belongs to this exact queued import");
+            let ImportStage::Reading(reading) = stage else {
+                panic!("queued real file must be decoded");
+            };
+            let (session, _) = reading.join().unwrap().expect("actual local PNG read");
+            assert_eq!((session.info().width, session.info().height), (width, 2));
             // Same destination allocation and real initial save as the UI's
             // imported/new-artwork route. No mock destination labels.
-            let target=store.new_folder(folder.clone());
-            let parent=folder.as_deref().map(Path::new).unwrap_or(root.as_path());
-            assert_eq!(Path::new(&target).parent(),Some(parent));
-            files::keep_new_artwork(&session,&target).unwrap().join().unwrap();
-            assert!(store.list(folder).iter().any(|e|matches!(e,
-                procraft_core::GalleryEntry::Artwork{artwork} if artwork.dir==target&&artwork.width==width)));
-            importing=Importing::next(rest);
+            let target = store.new_folder(folder.clone());
+            let parent = folder.as_deref().map(Path::new).unwrap_or(root.as_path());
+            assert_eq!(Path::new(&target).parent(), Some(parent));
+            files::keep_new_artwork(&session, &target).unwrap().join().unwrap();
+            assert!(store.list(folder).iter().any(|e| matches!(e,
+                menrva_core::GalleryEntry::Artwork{artwork} if artwork.dir==target&&artwork.width==width)));
+            importing = Importing::next(rest);
         }
         assert!(importing.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn mixed_gallery_model_companions_require_explicit_choice_without_losing_artworks(){
-        use super::{files,Importing,ImportQuestion};
+    fn mixed_gallery_model_companions_require_explicit_choice_without_losing_artworks() {
+        use super::{ImportQuestion, Importing, files};
         use std::path::PathBuf;
-        let dir=std::env::temp_dir().join(format!("procraft-mixed-import-{}",std::process::id()));
-        let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
-        let picture=dir.join("texture.png");
-        image::RgbaImage::from_pixel(6,4,image::Rgba([30,120,50,255])).save(&picture).unwrap();
-        let model=dir.join("mesh.obj");
-        std::fs::write(&model,b"mtllib mesh.mtl\nusemtl body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
-        let mtl=dir.join("mesh.mtl");
-        std::fs::write(&mtl,b"newmtl body\nKd 1 1 1\nmap_Kd texture.png\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("procraft-mixed-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = dir.join("texture.png");
+        image::RgbaImage::from_pixel(6, 4, image::Rgba([30, 120, 50, 255])).save(&picture).unwrap();
+        let model = dir.join("mesh.obj");
+        std::fs::write(
+            &model,
+            b"mtllib mesh.mtl\nusemtl body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        let mtl = dir.join("mesh.mtl");
+        std::fs::write(&mtl, b"newmtl body\nKd 1 1 1\nmap_Kd texture.png\n").unwrap();
         // Paths of layered formats are planner-only examples: their actual
         // decoder tests are separate. They can never become model textures.
-        let pdf=dir.join("book.pdf");let psd=dir.join("layers.psd");
-        let input=vec![pdf.clone(),picture.clone(),model.clone(),mtl.clone(),psd.clone()];
-        let classify=|files:&[PathBuf]|files.iter().map(|p|super::files::import_source(p)).collect::<Vec<_>>();
-        let roles=classify(&input);
-        let destination=Some("requested-stack".to_owned());
-        assert_eq!(Importing::plan(&input,&roles,destination.clone(),None).unwrap_err(),
-            ImportQuestion::Pictures{several:false});
-        let attached=Importing::plan(&input,&roles,destination.clone(),Some(true)).unwrap();
-        let paths=|jobs:&std::collections::VecDeque<super::ImportJob>|
-            jobs.iter().map(|j|j.paths.clone()).collect::<Vec<_>>();
-        assert_eq!(paths(&attached),[vec![pdf.clone()],vec![model.clone(),picture.clone(),mtl.clone()],vec![psd.clone()]]);
-        assert!(attached.iter().all(|j|j.folder==destination));
-        let separate=Importing::plan(&input,&roles,destination.clone(),Some(false)).unwrap();
-        assert_eq!(paths(&separate),[vec![pdf],vec![picture.clone()],vec![model.clone(),mtl.clone()],vec![psd]]);
+        let pdf = dir.join("book.pdf");
+        let psd = dir.join("layers.psd");
+        let input = vec![pdf.clone(), picture.clone(), model.clone(), mtl.clone(), psd.clone()];
+        let classify = |files: &[PathBuf]| files.iter().map(|p| super::files::import_source(p)).collect::<Vec<_>>();
+        let roles = classify(&input);
+        let destination = Some("requested-stack".to_owned());
+        assert_eq!(
+            Importing::plan(&input, &roles, destination.clone(), None).unwrap_err(),
+            ImportQuestion::Pictures { several: false }
+        );
+        let attached = Importing::plan(&input, &roles, destination.clone(), Some(true)).unwrap();
+        let paths = |jobs: &std::collections::VecDeque<super::ImportJob>| {
+            jobs.iter().map(|j| j.paths.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&attached),
+            [vec![pdf.clone()], vec![model.clone(), picture.clone(), mtl.clone()], vec![psd.clone()]]
+        );
+        assert!(attached.iter().all(|j| j.folder == destination));
+        let separate = Importing::plan(&input, &roles, destination.clone(), Some(false)).unwrap();
+        assert_eq!(paths(&separate), [vec![pdf], vec![picture.clone()], vec![model.clone(), mtl.clone()], vec![psd]]);
         // Real selected model plus material and texture file enters the
         // actual model decoder; the separated image likewise enters the
         // ordinary artwork decoder, independently.
-        let job=attached.get(1).unwrap();
-        let (model_session,_)=files::open_artwork_files(job.paths.clone()).expect("actual selected OBJ and companions");
-        assert_eq!(model_session.model_info().unwrap().triangles,1);
-        let (image,_)=files::open_artwork_files(vec![picture.clone()]).expect("actual independent image");
-        assert!(image.model_info().is_none());assert_eq!((image.info().width,image.info().height),(6,4));
-        let multiple=vec![model.clone(),dir.join("other.obj"),picture.clone()];
-        let roles=classify(&multiple);
-        assert_eq!(Importing::plan(&multiple,&roles,None,None).unwrap_err(),ImportQuestion::Pictures{several:true});
-        assert_eq!(Importing::plan(&multiple,&roles,None,Some(true)).unwrap_err(),ImportQuestion::Pictures{several:true});
-        assert_eq!(paths(&Importing::plan(&multiple,&roles,None,Some(false)).unwrap()),
-            multiple.iter().cloned().map(|p|vec![p]).collect::<Vec<_>>());
-        let ambiguous=vec![model,dir.join("other.obj"),mtl];
-        let roles=classify(&ambiguous);
-        assert_eq!(Importing::plan(&ambiguous,&roles,None,None).unwrap_err(),ImportQuestion::UnassignedLibraries);
-        drop(model_session);drop(image);std::fs::remove_dir_all(&dir).unwrap();
+        let job = attached.get(1).unwrap();
+        let (model_session, _) =
+            files::open_artwork_files(job.paths.clone()).expect("actual selected OBJ and companions");
+        assert_eq!(model_session.model_info().unwrap().triangles, 1);
+        let (image, _) = files::open_artwork_files(vec![picture.clone()]).expect("actual independent image");
+        assert!(image.model_info().is_none());
+        assert_eq!((image.info().width, image.info().height), (6, 4));
+        let multiple = vec![model.clone(), dir.join("other.obj"), picture.clone()];
+        let roles = classify(&multiple);
+        assert_eq!(
+            Importing::plan(&multiple, &roles, None, None).unwrap_err(),
+            ImportQuestion::Pictures { several: true }
+        );
+        assert_eq!(
+            Importing::plan(&multiple, &roles, None, Some(true)).unwrap_err(),
+            ImportQuestion::Pictures { several: true }
+        );
+        assert_eq!(
+            paths(&Importing::plan(&multiple, &roles, None, Some(false)).unwrap()),
+            multiple.iter().cloned().map(|p| vec![p]).collect::<Vec<_>>()
+        );
+        let ambiguous = vec![model, dir.join("other.obj"), mtl];
+        let roles = classify(&ambiguous);
+        assert_eq!(Importing::plan(&ambiguous, &roles, None, None).unwrap_err(), ImportQuestion::UnassignedLibraries);
+        drop(model_session);
+        drop(image);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn native_backup_remains_an_independent_destination_bound_queue_job(){
-        use super::{files,ImportJob,ImportStage,Importing};
-        let path=std::path::PathBuf::from("actual.PCBAK");
+    fn native_backup_remains_an_independent_destination_bound_queue_job() {
+        use super::{ImportJob, ImportStage, Importing, files};
+        let path = std::path::PathBuf::from("actual.PCBAK");
         assert!(files::is_native_backup_file(&path));
-        let pending=std::collections::VecDeque::from([
-            ImportJob{paths:vec![path.clone()],folder:Some("first-stack".to_owned())},
-            ImportJob{paths:vec!["picture.png".into()],folder:Some("other-stack".to_owned())}]);
-        let Importing{stage,folder,rest,..}=Importing::next(pending).unwrap();
+        let pending = std::collections::VecDeque::from([
+            ImportJob { paths: vec![path.clone()], folder: Some("first-stack".to_owned()) },
+            ImportJob { paths: vec!["picture.png".into()], folder: Some("other-stack".to_owned()) },
+        ]);
+        let Importing { stage, folder, rest, .. } = Importing::next(pending).unwrap();
         assert!(matches!(stage,ImportStage::NativeBackup(p) if p==path));
-        assert_eq!(folder.as_deref(),Some("first-stack"));
-        assert_eq!(rest.front().and_then(|j|j.folder.as_deref()),Some("other-stack"));
+        assert_eq!(folder.as_deref(), Some("first-stack"));
+        assert_eq!(rest.front().and_then(|j| j.folder.as_deref()), Some("other-stack"));
     }
 
     /// The title marks an artwork with changes no save has yet, and is looked at again a second
@@ -2531,7 +2602,7 @@ mod tests {
     fn the_title_is_looked_at_again_each_second_until_saved_and_sets_only_changes() {
         let mut title = super::TitleWatch::default();
         let now = std::time::Instant::now();
-        assert_eq!(title.follow("Untitled", false, now).as_deref(), Some("Untitled \u{2022} \u{2014} ProCraft"));
+        assert_eq!(title.follow("Untitled", false, now).as_deref(), Some("Untitled \u{2022} \u{2014} Menrva"));
         assert!(!title.due(now));
         assert!(title.due(now + super::TITLE_CHECK));
         // still unsaved a second later: nothing to set, looked at again
@@ -2539,11 +2610,11 @@ mod tests {
         assert_eq!(title.follow("Untitled", false, later), None);
         assert_eq!(title.check_at, Some(later + super::TITLE_CHECK));
         // saved: the mark goes, and it isn't looked at again
-        assert_eq!(title.follow("Untitled", true, later).as_deref(), Some("Untitled \u{2014} ProCraft"));
+        assert_eq!(title.follow("Untitled", true, later).as_deref(), Some("Untitled \u{2014} Menrva"));
         assert_eq!(title.check_at, None);
         assert!(!title.due(later + super::TITLE_CHECK * 10));
         // the gallery: its title once, nothing to look at again
-        assert_eq!(title.gallery(), Some("ProCraft"));
+        assert_eq!(title.gallery(), Some("Menrva"));
         assert_eq!(title.gallery(), None);
     }
 

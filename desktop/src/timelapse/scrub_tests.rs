@@ -65,7 +65,7 @@ fn kept_as_videos(
     mut frame: impl FnMut(u32) -> Vec<u8>,
 ) -> Option<Arc<TimeLapse>> {
     let lapse = TimeLapse::new(dir.to_string_lossy().into_owned());
-    lapse.set_settings(procraft_core::TimeLapseSettings { hevc, ..lapse.settings() });
+    lapse.set_settings(menrva_core::TimeLapseSettings { hevc, ..lapse.settings() });
     for i in 0..clips * each {
         assert!(lapse.record(frame(i), w, h), "frame {i} recorded");
         if (i + 1) % each == 0 {

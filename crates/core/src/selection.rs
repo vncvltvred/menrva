@@ -1,10 +1,10 @@
 //! Selections: shapes drawn on the window become a selection on the canvas, which painting keeps
 //! inside, and which can be inverted, feathered, saved, filled or copied to a layer of its own.
 
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::Vec2;
-use procraft_engine::selection::{ColourFlood, Combine, Mask, feather_radius};
-use procraft_gpu::FillPreview;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::Vec2;
+use menrva_engine::selection::{ColourFlood, Combine, Mask, feather_radius};
+use menrva_gpu::FillPreview;
 
 use crate::{CanvasSession, State};
 
@@ -199,12 +199,12 @@ impl State {
         self.finish_stroke();
         self.settle();
         self.flush();
-        let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let steps = |st: &State| st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
         let before = steps(self);
         if !self.fill_selected() {
             return false;
         }
-        let made = self.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(self) > before);
+        let made = self.canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step).filter(|_| steps(self) > before);
         self.drop_selection_with_step(made);
         true
     }
@@ -612,7 +612,7 @@ impl CanvasSession {
         let Some(canvas) = st.canvas.as_mut() else { return };
         canvas.record_outside_change(crate::message!("delete selection"));
         st.flush();
-        let step = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+        let step = st.canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step);
         if let Some(step) = step {
             // (a step let go of can't come back, nor can what it deleted)
             let canvas = st.canvas.as_deref();
@@ -708,7 +708,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if let (Some(canvas), Some(gpu), Some((rect, pixels))) = (st.canvas.as_mut(), st.gpu.as_ref(), part) {
-            let _ = canvas.upload_layer_part(gpu, procraft_engine::document::LayerId(id), rect, &pixels);
+            let _ = canvas.upload_layer_part(gpu, menrva_engine::document::LayerId(id), rect, &pixels);
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -782,7 +782,7 @@ fn to_byte(v: f32) -> u8 {
 /// in canvas pixels, a byte a pixel (0 out, 255 in).
 impl CanvasSession {
     /// The selection's bytes inside `rect` (wholly on the canvas), row by row; all 0 with none.
-    pub(crate) fn plugin_selection_part(&self, rect: procraft_engine::geom::IRect) -> Vec<u8> {
+    pub(crate) fn plugin_selection_part(&self, rect: menrva_engine::geom::IRect) -> Vec<u8> {
         let st = self.shared.lock();
         match &st.selection {
             Some(mask) => crate::layer_ops::mask_part(mask, rect),
@@ -792,7 +792,7 @@ impl CanvasSession {
 
     /// Sets the selection inside `rect` to `part` (its bytes, row by row), the rest as it was: one
     /// step undo takes back. False if `part` isn't the rectangle's size.
-    pub(crate) fn plugin_write_selection(&self, rect: procraft_engine::geom::IRect, part: &[u8]) -> bool {
+    pub(crate) fn plugin_write_selection(&self, rect: menrva_engine::geom::IRect, part: &[u8]) -> bool {
         let (w, h) = (rect.width() as usize, rect.height() as usize);
         if part.len() != w * h || rect.x0 < 0 || rect.y0 < 0 {
             return false;

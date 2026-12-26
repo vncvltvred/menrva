@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes the iPad app's unsigned .ipa into $DIST (default dist/), on a Mac (CI: a macOS runner):
 #
-#   procraft-<version>-ipados-unsigned.ipa   signed by whoever installs it (with their own Apple
+#   menrva-<version>-ipados-unsigned.ipa   signed by whoever installs it (with their own Apple
 #                                            ID: AltStore, SideStore, Sideloadly, iloader, ...)
 #
 # Usage: ios/build-ipa.sh
@@ -29,24 +29,24 @@ DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="$(cd "$ROOT" && mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd)"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 WORK="$TARGET_DIR/ios-package"
-IPA="$DIST/procraft-$VERSION-ipados-unsigned.ipa"
-echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"
+IPA="$DIST/menrva-$VERSION-ipados-unsigned.ipa"
+echo "==> Menrva $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"
 
 # the core and its bindings first: the project lists the files they make
 bash "$ROOT/ios/build-rust.sh" iphoneos
 (cd "$ROOT/ios" && xcodegen generate --spec project.yml)
 
 rm -rf "$WORK"
-xcodebuild -project "$ROOT/ios/ProCraft.xcodeproj" -scheme ProCraft -configuration Release \
-  -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$WORK/ProCraft.xcarchive" archive \
+xcodebuild -project "$ROOT/ios/Menrva.xcodeproj" -scheme Menrva -configuration Release \
+  -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$WORK/Menrva.xcarchive" archive \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   MARKETING_VERSION="$SHORT" CURRENT_PROJECT_VERSION="$BUILD" PROCRAFT_NIGHTLY="$NIGHTLY"
 
-APP="$WORK/ProCraft.xcarchive/Products/Applications/ProCraft.app"
-[ -d "$APP" ] || { echo "error: the archive has no ProCraft.app" >&2; exit 1; }
+APP="$WORK/Menrva.xcarchive/Products/Applications/Menrva.app"
+[ -d "$APP" ] || { echo "error: the archive has no Menrva.app" >&2; exit 1; }
 # an .ipa is the app in a Payload folder, zipped
 mkdir -p "$WORK/ipa/Payload"
-ditto "$APP" "$WORK/ipa/Payload/ProCraft.app"
+ditto "$APP" "$WORK/ipa/Payload/Menrva.app"
 rm -f "$IPA"
 (cd "$WORK/ipa" && zip -qry "$IPA" Payload)
 echo "wrote $IPA"

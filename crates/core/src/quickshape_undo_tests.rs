@@ -3,8 +3,8 @@
 //! strokes go on; then every step is undone and redone, the artwork saved at each. A line snapped,
 //! edited and kept as the last thing done goes back to the stroke it was made of, then to nothing.
 
-use procraft_engine::geom::Vec2;
-use procraft_gpu::wgpu;
+use menrva_engine::geom::Vec2;
+use menrva_gpu::wgpu;
 
 use crate::tests::session;
 use crate::{CanvasSession, PenSample, PointerKind, QuickShapeKind, TouchCommand};
@@ -82,7 +82,7 @@ impl Window {
             &self.view,
             wgpu::TextureFormat::Rgba8Unorm,
             (SIDE, SIDE),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             self.started,
         );
         self.frames += 1;
@@ -95,7 +95,7 @@ impl Window {
                 let st = s.shared.lock();
                 st.needs_frame
                     || s.shared.touch_input_kept()
-                    || st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::busy)
+                    || st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::busy)
                     || st.shape.as_ref().is_some_and(|e| e.moves_behind() > 0)
             };
             if !more {
@@ -108,7 +108,7 @@ impl Window {
     /// What the window shows (RGBA8, rows top to bottom).
     fn shown(&self, s: &CanvasSession) -> Vec<u8> {
         let gpu = s.shared.lock().gpu.clone().unwrap();
-        procraft_gpu::read_texture(&gpu, &self.texture, SIDE, SIDE).unwrap()
+        menrva_gpu::read_texture(&gpu, &self.texture, SIDE, SIDE).unwrap()
     }
 }
 
@@ -341,7 +341,7 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
         shown_frames += usize::from(off > 0);
         let more = {
             let st = s.shared.lock();
-            st.needs_frame || st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::busy)
+            st.needs_frame || st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::busy)
         };
         if !more {
             break;
@@ -536,7 +536,7 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
         let read = {
             let mut st = opened.shared.lock();
             st.window_size = (SIDE, SIDE);
-            st.view = Some(procraft_engine::view::View::fit((SIDE, SIDE), (SIDE, SIDE)));
+            st.view = Some(menrva_engine::view::View::fit((SIDE, SIDE), (SIDE, SIDE)));
             st.ensure_canvas();
             let id = st.doc.current();
             st.layer_pixels(id)
@@ -655,7 +655,7 @@ fn a_save_that_fails_says_why_in_the_log() {
 /// the strokes' textures a number.
 #[test]
 fn a_circle_whose_handles_are_dragged_never_turns_the_canvas_black() {
-    use procraft_engine::brush::{Brush, Rendering};
+    use menrva_engine::brush::{Brush, Rendering};
     type Wanted = Box<dyn Fn(&Brush) -> bool>;
     let kinds: [(&str, Wanted); 4] = [
         ("dry", Box::new(|b: &Brush| b.secondary.is_none() && !b.mixes_wet() && !b.laid_in_place())),

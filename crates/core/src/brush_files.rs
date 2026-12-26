@@ -3,14 +3,14 @@
 //! from it. A brush's shape and grain images go with it; an image a file only
 //! names (one that came with the app that made it) is stood in for by the nearest of ours.
 
-use procraft_engine::brush::{
+use menrva_engine::brush::{
     Author, Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, MaterialSource, ShapeFile, Source, StockImage, StockImages,
 };
-use procraft_engine::brushfile::{self, BrushFile, Pick, Pictures, StandIn, Texture};
-use procraft_engine::brushlibrary;
-use procraft_engine::curve::Curve;
-use procraft_engine::stroke::LEAST_ROUNDNESS;
-use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
+use menrva_engine::brushfile::{self, BrushFile, Pick, Pictures, StandIn, Texture};
+use menrva_engine::brushlibrary;
+use menrva_engine::curve::Curve;
+use menrva_engine::stroke::LEAST_ROUNDNESS;
+use menrva_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 use crate::brush_library::{LibrarySet, Slot, next_number};
 pub use crate::plugin_brushes::BrushFileBytes;
@@ -22,7 +22,7 @@ use crate::{CanvasSession, MobileError};
 const IMPORTED: &str = "Imported";
 
 /// The size of the preview a brush file carries: the sample stroke's canvas, whole.
-const THUMBNAIL: (u32, u32) = (procraft_engine::preview::CANVAS.0 as u32, procraft_engine::preview::CANVAS.1 as u32);
+const THUMBNAIL: (u32, u32) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
 
 /// The most a brush file's picture may decode to (8192 × 8192 in colour), bytes.
 const MOST_PNG_BYTES: usize = 256 << 20;
@@ -169,7 +169,7 @@ fn pending_mypaint(bytes:&[u8],name:String,file_name:String,file:BrushFileBytes)
 /// file is called: a brush or set file sent on as a plain zip.
 #[uniffi::export]
 pub fn is_brush_zip(bytes: Vec<u8>) -> bool {
-    procraft_engine::zip::ZipReader::new(&bytes)
+    menrva_engine::zip::ZipReader::new(&bytes)
         .is_some_and(|zip| brush_names(zip.names()) || !packed_files(zip.names()).is_empty())
 }
 
@@ -219,7 +219,7 @@ fn most_packed() -> usize {
 /// folder (`stem` with none). A zip in the zip isn't looked into. None if none could be read, or
 /// `reading` was stopped.
 fn read_pack(
-    zip: &procraft_engine::zip::ZipReader<'_>,
+    zip: &menrva_engine::zip::ZipReader<'_>,
     path: Option<&std::path::Path>,
     stem: &str,
     reading: &BrushFileReading,
@@ -293,7 +293,7 @@ fn read_packed(
         return pending_mypaint(&bytes,stem.to_owned(),name.to_owned(),from);
     }
     if !OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ending)) {
-        let zip = procraft_engine::zip::ZipReader::new(&bytes)?;
+        let zip = menrva_engine::zip::ZipReader::new(&bytes)?;
         return read_archive(&zip, ending, stem, reading).or_else(|| {
             let brush = reading.made(Some(brushfile::read_zip(&zip)?))?;
             Some(ReadBrushes::One(Box::new(brush)))
@@ -343,7 +343,7 @@ pub enum ReadBrushes {
 
 /// A library file's sets in `bytes`, as a library called `name`; none if it isn't one.
 fn read_library(bytes: &[u8], name: String) -> Option<ReadBrushes> {
-    let zip = procraft_engine::zip::ZipReader::new(bytes)?;
+    let zip = menrva_engine::zip::ZipReader::new(bytes)?;
     Some(library_brushes(brushlibrary::read_with(&zip, |f| Some(brush_from(&f)))?, name))
 }
 
@@ -417,7 +417,7 @@ fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<Re
     }
     // a library, by its name or by what the zip holds
     let library = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(brushlibrary::EXTENSION))
-        || procraft_engine::zip::ZipReader::new(bytes).is_some_and(|zip| brushlibrary::is_library(zip.names()));
+        || menrva_engine::zip::ZipReader::new(bytes).is_some_and(|zip| brushlibrary::is_library(zip.names()));
     if library && let Some(read) = read_library(bytes, stem.clone()) {
         return Ok(read);
     }
@@ -438,7 +438,7 @@ fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<Re
         Some(ReadBrushes::Text(text.to_owned()))
     });
     let ours = ours.or_else(|| {
-        let zip = procraft_engine::zip::ZipReader::new(bytes).filter(|zip| !is_bundle(zip))?;
+        let zip = menrva_engine::zip::ZipReader::new(bytes).filter(|zip| !is_bundle(zip))?;
         read_pack(&zip, None, &stem, &BrushFileReading::default())
     });
     match ours {
@@ -814,7 +814,7 @@ impl BrushFileReading {
         let size = match file {
             BrushFileBytes::Memory(bytes) => bytes.len() as u64,
             BrushFileBytes::Disk(path) => std::fs::metadata(path).map_or(1, |m| m.len().max(1)),
-            BrushFileBytes::Packed { zip, file } => procraft_engine::zip::ZipReader::open(zip)
+            BrushFileBytes::Packed { zip, file } => menrva_engine::zip::ZipReader::open(zip)
                 .and_then(|zip| zip.size(file))
                 .map_or(1, |size| (size as u64).max(1)),
         };
@@ -870,7 +870,7 @@ impl BrushFileReading {
         }
         // its pictures decoded only once they fit in memory beside the other brushes' read meanwhile
         // (side by side, a set's big pictures decoded all at once closed the app, #548)
-        let mut brush = file.map(|f| procraft_engine::par::holding(decoding_bytes(&f), || brush_from(&f)));
+        let mut brush = file.map(|f| menrva_engine::par::holding(decoding_bytes(&f), || brush_from(&f)));
         if let Some(brush) = brush.as_mut() {
             self.share_makers(brush);
         }
@@ -896,7 +896,7 @@ const BRUSH_READ_BYTES: usize = 8 << 20;
 /// A library's or a set file's brushes in `zip` (its name's ending `ending`, `stem` without it), a
 /// brush at a time, `reading` following; none if it is neither, or the reading was stopped.
 fn read_archive(
-    zip: &procraft_engine::zip::ZipReader<'_>,
+    zip: &menrva_engine::zip::ZipReader<'_>,
     ending: &str,
     stem: &str,
     reading: &BrushFileReading,
@@ -923,7 +923,7 @@ fn read_archive(
         }
     }
     let each = sizes.values().max().map_or(0, |&s| s.saturating_mul(2)).max(BRUSH_READ_BYTES);
-    let made = procraft_engine::par::side_by_side_within(&folders, each, |folder| {
+    let made = menrva_engine::par::side_by_side_within(&folders, each, |folder| {
         reading.made(brushfile::read_folder(zip, folder))
     });
     if reading.cancelled() {
@@ -935,7 +935,7 @@ fn read_archive(
 
 /// Whether `zip` is another app's bundle of brushes, whatever it is called: read as one, not as a
 /// pack of the files in it.
-fn is_bundle(zip: &procraft_engine::zip::ZipReader<'_>) -> bool {
+fn is_bundle(zip: &menrva_engine::zip::ZipReader<'_>) -> bool {
     zip.names().any(|n| n == "META-INF/manifest.xml")
 }
 
@@ -959,7 +959,7 @@ pub fn read_brushes_from(
     // each brush's pictures put in their files as it is read, so however many there are only a
     // few are held (thousands of them closed the app on a phone, #415)
     *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
-    if !other && let Some(zip) = procraft_engine::zip::ZipReader::open(path) {
+    if !other && let Some(zip) = menrva_engine::zip::ZipReader::open(path) {
         if let Some(read) = read_archive(&zip, ext, &stem, reading) {
             return Some(read);
         }
@@ -1338,12 +1338,12 @@ fn folder_id(seed: u64, i: usize) -> String {
 /// A Photoshop tip fitted into a shape's square, centred on black: each pixel the average of the
 /// tip's pixels it covers, or (drawn up) between the four nearest, so a small tip made large is
 /// smooth, as other apps draw it, not in blocks.
-fn fitted(t: &procraft_engine::abr::AbrTip) -> Vec<u8> {
+fn fitted(t: &menrva_engine::abr::AbrTip) -> Vec<u8> {
     fitted_at(t, TEXTURE_SIZE)
 }
 
 /// `t` fitted into a square `n` pixels a side, as [`fitted`] fits it.
-pub(crate) fn fitted_at(t: &procraft_engine::abr::AbrTip, n: usize) -> Vec<u8> {
+pub(crate) fn fitted_at(t: &menrva_engine::abr::AbrTip, n: usize) -> Vec<u8> {
     let (w, h) = (t.width as usize, t.height as usize);
     let mut out = vec![0u8; n * n];
     if w == 0 || h == 0 {
@@ -1404,27 +1404,27 @@ fn other_brushes(
     bytes: &[u8],
     name: String,
 ) -> Result<(String, Vec<Brush>, Option<String>, Option<String>), Option<String>> {
-    use procraft_engine::krita;
+    use menrva_engine::krita;
     // each made a brush side by side (a big tip takes a while), in their order
     fn each<T: Sync>(items: &[T], f: impl Fn(&T) -> Brush + Sync) -> Vec<Brush> {
-        procraft_engine::par::side_by_side(items, f).into_iter().flatten().collect()
+        menrva_engine::par::side_by_side(items, f).into_iter().flatten().collect()
     }
-    if let Some(brushes) = procraft_engine::abr::read_brushes(bytes) {
+    if let Some(brushes) = menrva_engine::abr::read_brushes(bytes) {
         return Ok((name, each(&brushes, abr_brush), None, None));
     }
-    if let Some(tips) = procraft_engine::gbr::read(bytes) {
+    if let Some(tips) = menrva_engine::gbr::read(bytes) {
         return Ok((name, each(&tips, tip_brush), None, None));
     }
-    if let Some(g) = procraft_engine::gbr::read_generated(bytes) {
+    if let Some(g) = menrva_engine::gbr::read_generated(bytes) {
         return Ok((name, vec![generated_brush(&g)], None, None));
     }
     if let Some((title, presets)) = krita::read_bundle(bytes) {
         let name = if title.trim().is_empty() { name } else { title };
         // each preset's pictures decoded only once they fit in memory beside the others' (#548)
-        let made = |k: &krita::KritaBrush| procraft_engine::par::holding(krita_decoding_bytes(k), || krita_brush(k));
+        let made = |k: &krita::KritaBrush| menrva_engine::par::holding(krita_decoding_bytes(k), || krita_brush(k));
         return Ok((name, each(&presets, made), None, None));
     }
-    if let Some(brushes) = procraft_engine::csp::read(bytes) {
+    if let Some(brushes) = menrva_engine::csp::read(bytes) {
         return Ok((name, each(&brushes, csp_brush), None, None));
     }
     // a preset alone has only the pictures it holds itself (newer ones do): one it only names (one
@@ -1467,7 +1467,7 @@ pub const UNREAD_PICTURE: &str = crate::message!(
 /// which isn't in its code).
 const IBIS_UNNAMED: &str = crate::message!("Untitled Brush");
 
-/// The brushes in a picture of ibisPaint brushes' QR codes (see [`procraft_engine::ibis`]), in the
+/// The brushes in a picture of ibisPaint brushes' QR codes (see [`menrva_engine::ibis`]), in the
 /// order the codes are read, what to say of what they use that our engine leaves out (see
 /// [`ibis_note`]) and of codes it shows that couldn't be read (see [`missed_said`]). If it shows no
 /// brush: why, in plain words (see [`no_brushes_said`]); nothing to say if it is no picture.
@@ -1476,7 +1476,7 @@ fn ibis_brushes(bytes: &[u8]) -> Result<(Vec<Brush>, Option<String>, Option<Stri
     let Some((w, h, channels, pixels)) = decode_shared_picture(bytes) else { return Err(None) };
     let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
     drop(pixels);
-    let read = procraft_engine::ibis::read_picture_codes(w, h, &grey);
+    let read = menrva_engine::ibis::read_picture_codes(w, h, &grey);
     if read.brushes.is_empty() {
         return Err(Some(no_brushes_said(read.others, read.unread)));
     }
@@ -1519,8 +1519,8 @@ fn missed_said(unread: usize) -> Option<String> {
 /// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type
 /// (Watercolor, Double, a pattern in its own colours), ends timed or swelling, blur (by speed
 /// too), particles, a blend mode and the pictures it names.
-fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
-    use procraft_engine::ibis::IbisKind;
+fn ibis_left_out(i: &menrva_engine::ibis::IbisBrush) -> Vec<&'static str> {
+    use menrva_engine::ibis::IbisKind;
     let ends = [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity];
     let blurs = [i.blur[0], i.blur[1], i.blur[2], i.blur_degree, i.jitter_blur, i.speed_blur, i.pressure_blur];
     [
@@ -1550,7 +1550,7 @@ const IBIS_NOTE_TITLE: &str = crate::message!("Drawn by the built-in reader");
 /// (their base brush's own tip isn't in their code). Said with [`IBIS_NOTE_TITLE`], as an alert:
 /// passing by under the top bar, or not said at all for brushes using none of it, a brush came in
 /// as a hard round one and nothing said why (Discord).
-fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
+fn ibis_note(brushes: &[menrva_engine::ibis::IbisBrush]) -> Option<String> {
     let each: Vec<Vec<&str>> = brushes.iter().map(ibis_left_out).collect();
     let using = each.iter().filter(|l| !l.is_empty()).count();
     let mut all: Vec<&str> = Vec::new();
@@ -1599,7 +1599,7 @@ fn lightness_on_white(px: &[u8]) -> u8 {
     ((v * a + 255 * (255 - a) + 127) / 255) as u8
 }
 
-/// A brush of a shared brush's QR code (see [`procraft_engine::ibis`]), on our round tip: its pattern and its texture are only named
+/// A brush of a shared brush's QR code (see [`menrva_engine::ibis`]), on our round tip: its pattern and its texture are only named
 /// in the code (by a digest of their pixels), so neither comes. Its thickness and opacity are where
 /// its size and opacity sliders start, its least and most thickness the size's ends, its pattern's
 /// opacity our flow; its spacing, the pressure on its thickness and opacity (with their curves,
@@ -1611,9 +1611,9 @@ fn lightness_on_white(px: &[u8]) -> u8 {
 /// wetness and dragging are wet paint's that keeps its body (see `wet_body`). Left out: its angle
 /// (our tip is round), a double brush's second colour (it paints as a plain one), a blend mode other
 /// than normal, its particles and its on/off switches.
-fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
-    use procraft_engine::brush::{SIZE_CURVE, Taper};
-    use procraft_engine::geom::Vec2;
+fn ibis_brush(i: &menrva_engine::ibis::IbisBrush) -> Brush {
+    use menrva_engine::brush::{SIZE_CURVE, Taper};
+    use menrva_engine::geom::Vec2;
     let name = if i.name.trim().is_empty() { crate::tr(IBIS_UNNAMED).to_owned() } else { i.name.trim().to_owned() };
     let mut b = Brush { name, ..Brush::round_pen() };
     // blurred, the tip is as soft (fully blurred, soft to its middle): a soft brush came in hard
@@ -1691,7 +1691,7 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     // plainly): each stamp lays its own colour as far as its colour mix leaves, the rest what it
     // carries, which it keeps from stamp to stamp as far as its dragging says; its wetness thins it
     let [mix, wetness, drag] = i.water.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-    if i.kind == procraft_engine::ibis::IbisKind::Water && (mix > 0.0 || wetness > 0.0) {
+    if i.kind == menrva_engine::ibis::IbisKind::Water && (mix > 0.0 || wetness > 0.0) {
         // (our fresh paint is what the dilution leaves to the 2.4, our pull the control to the 1/8;
         // some dilution is what makes a brush wet)
         b.set_setting("wet_dilution", (1.0 - (1.0 - mix).powf(1.0 / 2.4)).max(1e-3));
@@ -1722,7 +1722,7 @@ const IBIS_OPACITY_CURVE: u32 = 1 << 11;
 /// What pressure leaves of an ibisPaint brush's thickness or opacity at an amount `k` (0 to 2),
 /// through its `curve`: 1 - k (1 - curve), nothing where that is less.
 fn ibis_pressed(curve: &Curve, k: f32) -> Curve {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     let k = k.clamp(0.0, 2.0);
     let places = (0..=16).map(|i| i as f32 / 16.0).chain(curve.points().iter().map(|p| p.x));
     Curve::new(&places.map(|x| Vec2::new(x, (1.0 - k * (1.0 - curve.eval(x))).max(0.0))).collect::<Vec<_>>())
@@ -1744,7 +1744,7 @@ const IBIS_LEAST_DAB: f32 = 0.3;
 
 /// A brush of a Clip Studio sub tool: its tip (an image, else round with its edge and roundness),
 /// spacing, angle and how it turns, size, opacity and flow, and its texture.
-fn csp_brush(c: &procraft_engine::csp::CspBrush) -> Brush {
+fn csp_brush(c: &menrva_engine::csp::CspBrush) -> Brush {
     use std::f32::consts::{FRAC_PI_2, TAU};
     // the first of its pictures that lays any ink
     let tip = c.tip_pngs.iter().find_map(|png| csp_ink(png));
@@ -1763,7 +1763,7 @@ fn csp_brush(c: &procraft_engine::csp::CspBrush) -> Brush {
     };
     let picture = tip.as_ref().map(|t| (t.width as f32, t.height as f32));
     let mut b = match tip {
-        Some(t) => tip_brush(&procraft_engine::abr::AbrTip { name: c.name.clone(), ..t }),
+        Some(t) => tip_brush(&menrva_engine::abr::AbrTip { name: c.name.clone(), ..t }),
         None => Brush { name: c.name.clone(), ..Brush::round_pen() },
     };
     if let Some(h) = c.hardness {
@@ -1814,7 +1814,7 @@ fn csp_brush(c: &procraft_engine::csp::CspBrush) -> Brush {
     }
     // the texture's density by pressure, now that it has its grain
     if let (Some(d), true) = (&c.pen.texture_density, b.grain.source.is_some()) {
-        use procraft_engine::brush::PressureCurve;
+        use menrva_engine::brush::PressureCurve;
         // the depth scaled by the curve, from what it leaves at none up to all of it
         let curve = d.pressure.as_ref().map(|p| csp_curve(&p.points, p.least));
         b.pressure_curves.set(PressureCurve::GrainDepth, curve);
@@ -1828,7 +1828,7 @@ fn csp_brush(c: &procraft_engine::csp::CspBrush) -> Brush {
 /// random as far as the `area` the particles fall in reaches (nearer the middle the more they
 /// gather), turned as the particles are. The sub tool's spacing goes by the area; none (the app's
 /// own), ours.
-fn csp_spray(b: &mut Brush, s: &procraft_engine::csp::CspSpray, area: f32, stamp: f32, spacing: Option<f32>) {
+fn csp_spray(b: &mut Brush, s: &menrva_engine::csp::CspSpray, area: f32, stamp: f32, spacing: Option<f32>) {
     use std::f32::consts::{FRAC_PI_2, TAU};
     // the particle carries the tip's roundness: the area is round
     b.shape.roundness = 1.0;
@@ -1838,7 +1838,7 @@ fn csp_spray(b: &mut Brush, s: &procraft_engine::csp::CspSpray, area: f32, stamp
     b.shape.count = s.density.clamp(1, 16);
     // fewer with less pressure (down to the share it leaves), and at random
     if let Some(d) = &s.density_by {
-        use procraft_engine::brush::PressureCurve;
+        use menrva_engine::brush::PressureCurve;
         b.pressure_curves.set(PressureCurve::Count, d.pressure.as_ref().map(|p| csp_curve(&p.points, p.least)));
         b.set_setting("count_jitter", d.random.map_or(0.0, |least| 1.0 - least.clamp(0.0, 1.0)));
     }
@@ -1858,12 +1858,12 @@ fn csp_spray(b: &mut Brush, s: &procraft_engine::csp::CspSpray, area: f32, stamp
 /// bottom if `flattened.1`, else side to side) and turned by its `angle`. Each pixel is the mean
 /// of 16 places in it, so a particle a few pixels across keeps its ink.
 fn spray_tip(
-    particle: Option<&procraft_engine::abr::AbrTip>,
+    particle: Option<&menrva_engine::abr::AbrTip>,
     hardness: f32,
     flattened: (f32, bool),
     angle: f32,
     share: f32,
-) -> procraft_engine::abr::AbrTip {
+) -> menrva_engine::abr::AbrTip {
     const PLACES: usize = 4;
     let n = TEXTURE_SIZE;
     let side = (n as f32 * share.clamp(0.0, 1.0)).max(1.0);
@@ -1916,14 +1916,14 @@ fn spray_tip(
             (sum / (PLACES * PLACES) as f32 * 255.0).round() as u8
         })
         .collect();
-    procraft_engine::abr::AbrTip { name: String::new(), spacing: None, width: n as u32, height: n as u32, pixels }
+    menrva_engine::abr::AbrTip { name: String::new(), spacing: None, width: n as u32, height: n as u32, pixels }
 }
 
 /// Our jitter's control that throws a stamp of `b` at most `amount` of its diameters away: our
 /// jitter throws a stamp up to its control to the power 2.2 times the scale, of half its diagonal
 /// (for a round stamp a little over 0.7 of its diameter).
 fn jitter_control(b: &Brush, amount: f32) -> f32 {
-    use procraft_engine::stroke::JITTER_FILE_SCALE;
+    use menrva_engine::stroke::JITTER_FILE_SCALE;
     let reach = 0.5 * (1.0 + b.shape.roundness * b.shape.roundness).sqrt();
     (amount / reach / JITTER_FILE_SCALE).powf(1.0 / 2.2).clamp(0.0, 1.0)
 }
@@ -1934,7 +1934,7 @@ fn jitter_control(b: &Brush, amount: f32) -> f32 {
 /// its very end fell below nothing in its middle), so where it would stray from the file's it is
 /// given the file's at [`CSP_CURVE_PLACES`] places as well as at its own points.
 fn csp_curve(points: &[(f32, f32)], least: f32) -> Curve {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     let least = least.clamp(0.0, 1.0);
     let scaled = |y: f32| least + (1.0 - least) * y;
     let own = Curve::new(&points.iter().map(|&(x, y)| Vec2::new(x, scaled(y))).collect::<Vec<_>>());
@@ -2002,14 +2002,14 @@ fn csp_curve_at(points: &[(f32, f32)], x: f32) -> f32 {
 /// paces a hand draws at ([`by_pace`], [`csp_pace`]); of the other settings it is left out. Of
 /// tilt, only fading the opacity and flattening the tip as the pen leans are ours (as far as tilt
 /// takes them, its curve left out); tilt growing or shrinking the size is not. What scales our
-/// opacity before it is eased (by the power [`procraft_engine::brush::FLOW_POWER`]) is unwound by
+/// opacity before it is eased (by the power [`menrva_engine::brush::FLOW_POWER`]) is unwound by
 /// that power, so a stamp lays what the file says.
-fn csp_pen(b: &mut Brush, pen: &procraft_engine::csp::CspPen) {
-    use procraft_engine::brush::{FLOW_POWER, PressureCurve};
+fn csp_pen(b: &mut Brush, pen: &menrva_engine::csp::CspPen) {
+    use menrva_engine::brush::{FLOW_POWER, PressureCurve};
     let taken = |least: Option<f32>| least.map_or(0.0, |l| 1.0 - l.clamp(0.0, 1.0));
     let unwound = |least: Option<f32>| least.map(|l| l.clamp(0.0, 1.0).powf(1.0 / FLOW_POWER));
     // how far pressure takes a setting down, and its curve
-    fn pressed(d: &procraft_engine::csp::CspDynamics) -> Option<(f32, &procraft_engine::csp::CspCurve)> {
+    fn pressed(d: &menrva_engine::csp::CspDynamics) -> Option<(f32, &menrva_engine::csp::CspCurve)> {
         d.pressure.as_ref().map(|p| (1.0 - p.least.clamp(0.0, 1.0), p))
     }
     if let Some(d) = &pen.size {
@@ -2067,7 +2067,7 @@ fn csp_pen(b: &mut Brush, pen: &procraft_engine::csp::CspPen) {
 /// The share of a setting a Clip Studio velocity leaves at a pace, screen points a second. Measured
 /// (constant strokes from 50 to 9600 pixels a second, within 0.02): full at 9150 pixels a second,
 /// rising all but straight.
-fn csp_pace(speed: &procraft_engine::csp::CspCurve, pace: f32) -> f32 {
+fn csp_pace(speed: &menrva_engine::csp::CspCurve, pace: f32) -> f32 {
     let quick = (pace.max(0.0) / 9150.0).powf(0.934).min(1.0);
     let least = speed.least.clamp(0.0, 1.0);
     least + (1.0 - least) * csp_curve_at(&speed.points, quick)
@@ -2100,7 +2100,7 @@ fn by_pace(left: impl Fn(f32) -> f32) -> (f32, f32) {
 /// Gives `b` what of its ink another app leaves at each pace of the hand (`left`, as [`by_pace`]
 /// has it): ours scales a stamp's opacity before it is eased, so by its root.
 fn fade_by_pace(b: &mut Brush, left: impl Fn(f32) -> f32) {
-    use procraft_engine::brush::FLOW_POWER;
+    use menrva_engine::brush::FLOW_POWER;
     let (most, amount) = by_pace(|pace| left(pace).clamp(0.0, 1.0).powf(1.0 / FLOW_POWER));
     b.set_setting("speed_opacity", amount);
     b.flow *= most.powf(FLOW_POWER);
@@ -2109,8 +2109,8 @@ fn fade_by_pace(b: &mut Brush, left: impl Fn(f32) -> f32) {
 /// Gives `b` a Clip Studio sub tool's start and end, for a pen and a finger alike: as long as its
 /// own (as classic tapers, over canvas pixels; one kept as a share of the stroke taken of a stroke
 /// as long as a full taper), thinning and fading as far as it says.
-fn csp_taper(b: &mut Brush, t: &procraft_engine::csp::CspTaper) {
-    let span = procraft_engine::brush::CLASSIC_TAPER_SPAN;
+fn csp_taper(b: &mut Brush, t: &menrva_engine::csp::CspTaper) {
+    let span = menrva_engine::brush::CLASSIC_TAPER_SPAN;
     let length = |l: Option<f32>| l.map_or(0.0, |l| if t.of_stroke { l } else { l / span });
     b.set_setting("classic_taper", 1.0);
     for tool in ["pen", "touch"] {
@@ -2130,9 +2130,9 @@ const CSP_PIXEL_PATTERN: u32 = 64;
 /// picture lays (which the grain lets through; reversed, where it lays none), tiled at the size of
 /// the picture itself times its scale, as strongly as its density says (its differences made
 /// stronger: from half of it on, fully), combined with the stroke by the nearest of its modes.
-fn csp_paper(b: &mut Brush, t: &procraft_engine::csp::CspTexture) {
-    use procraft_engine::csp::TextureMode as M;
-    use procraft_engine::document::BlendMode;
+fn csp_paper(b: &mut Brush, t: &menrva_engine::csp::CspTexture) {
+    use menrva_engine::csp::TextureMode as M;
+    use menrva_engine::document::BlendMode;
     let Some(ink) = t.pngs.iter().find_map(|png| csp_ink(png)) else { return };
     // its thumbnail may be smaller than the picture
     let own = t.width.filter(|w| *w > 0).map_or(1.0, |w| w as f32 / ink.width.max(1) as f32);
@@ -2148,7 +2148,7 @@ fn csp_paper(b: &mut Brush, t: &procraft_engine::csp::CspTexture) {
         M::Overlay => BlendMode::Overlay.id(),
         M::ColorDodge => BlendMode::ColorDodge.id(),
         M::HardMix => BlendMode::HardMix.id(),
-        M::Height => procraft_engine::brush::GRAIN_HEIGHT,
+        M::Height => menrva_engine::brush::GRAIN_HEIGHT,
         M::Normal | M::Multiply | M::Other => BlendMode::Multiply.id(),
     };
     // a lighter picture lays less ink, which the grain is (reversed, more)
@@ -2171,7 +2171,7 @@ fn csp_paper(b: &mut Brush, t: &procraft_engine::csp::CspTexture) {
 /// A Clip Studio material's picture (PNG) as the ink it lays, a tip of it: its dark parts as far
 /// as they are opaque (a material is dark on clear, or a picture on white); a picture with next to
 /// no dark in it (light on clear) by how opaque it is. None if it lays none, or isn't a picture.
-fn csp_ink(png: &[u8]) -> Option<procraft_engine::abr::AbrTip> {
+fn csp_ink(png: &[u8]) -> Option<menrva_engine::abr::AbrTip> {
     let (w, h, channels, buf) = decode_picture(png)?;
     let (dark, cover): (Vec<u8>, Vec<u8>) = buf
         .chunks_exact(channels.max(1))
@@ -2190,7 +2190,7 @@ fn csp_ink(png: &[u8]) -> Option<procraft_engine::abr::AbrTip> {
     let sum = |v: &[u8]| v.iter().map(|&x| u64::from(x)).sum::<u64>();
     // the dark under one fiftieth of what the coverage lays: light on clear
     let pixels = if sum(&dark) * 50 < sum(&cover) { cover } else { dark };
-    (pixels.len() == w * h && pixels.iter().any(|&v| v > 0)).then(|| procraft_engine::abr::AbrTip {
+    (pixels.len() == w * h && pixels.iter().any(|&v| v > 0)).then(|| menrva_engine::abr::AbrTip {
         name: String::new(),
         spacing: None,
         width: w as u32,
@@ -2213,7 +2213,7 @@ fn paper(b: &mut Brush, (w, h): (usize, usize), pixels: &[u8], inverted: bool, d
         b.grain.image = None;
         b.grain.source = Some(source);
         b.grain.depth = depth.clamp(0.0, 1.0);
-        b.set_setting("grain_scale", w as f32 * scale / procraft_engine::studio::MAX_GRAIN_SCALE);
+        b.set_setting("grain_scale", w as f32 * scale / menrva_engine::studio::MAX_GRAIN_SCALE);
     }
 }
 
@@ -2221,8 +2221,8 @@ fn paper(b: &mut Brush, (w, h): (usize, usize), pixels: &[u8], inverted: bool, d
 /// StreamLine, glazed uniformly at its tool's flow and opacity; its size from its tip's pixels;
 /// its shape dynamics, scattering, texture (as its grain), transfer and colour dynamics, and its
 /// dual brush (as a dual brush's second).
-fn abr_brush(a: &procraft_engine::abr::AbrBrush) -> Brush {
-    use procraft_engine::abr::{ANGLE_BY_DIRECTION, BY_PRESSURE};
+fn abr_brush(a: &menrva_engine::abr::AbrBrush) -> Brush {
+    use menrva_engine::abr::{ANGLE_BY_DIRECTION, BY_PRESSURE};
     let mut b = abr_shape(a);
     let d = a.dynamics;
     if d.tip && d.angle_control == ANGLE_BY_DIRECTION {
@@ -2257,7 +2257,7 @@ fn abr_brush(a: &procraft_engine::abr::AbrBrush) -> Brush {
     }
     // its most size from its tip's pixels, the least 1%
     if let Some(px) = abr_pixels(a) {
-        procraft_engine::brushfile::set_sizes(&mut b, px * ABR_SIZE_PER_PIXEL, Some(0.01));
+        menrva_engine::brushfile::set_sizes(&mut b, px * ABR_SIZE_PER_PIXEL, Some(0.01));
     }
     // the shape dynamics: pressure or tilt (controls 2, 3) on the size, half of what it lets go
     // of; tilt to the full; its size jitter
@@ -2315,7 +2315,7 @@ fn abr_brush(a: &procraft_engine::abr::AbrBrush) -> Brush {
 
 /// A brush of a Photoshop preset's tip (or a dual brush's): its sampled tip, mirrored as it says,
 /// or round with its hardness; its roundness, spacing and angle.
-fn abr_shape(a: &procraft_engine::abr::AbrBrush) -> Brush {
+fn abr_shape(a: &menrva_engine::abr::AbrBrush) -> Brush {
     let mut b = match &a.tip {
         Some(t) if a.flipped.0 || a.flipped.1 => tip_brush(&mirrored(t, a.flipped)),
         Some(t) => tip_brush(t),
@@ -2344,7 +2344,7 @@ fn abr_shape(a: &procraft_engine::abr::AbrBrush) -> Brush {
 }
 
 /// A Photoshop tip mirrored side to side (`flipped.0`) and top to bottom (`flipped.1`).
-fn mirrored(t: &procraft_engine::abr::AbrTip, (across, down): (bool, bool)) -> procraft_engine::abr::AbrTip {
+fn mirrored(t: &menrva_engine::abr::AbrTip, (across, down): (bool, bool)) -> menrva_engine::abr::AbrTip {
     let (w, h) = (t.width as usize, t.height as usize);
     let pixels = (0..w * h)
         .map(|i| {
@@ -2353,12 +2353,12 @@ fn mirrored(t: &procraft_engine::abr::AbrTip, (across, down): (bool, bool)) -> p
             t.pixels.get(y * w + x).copied().unwrap_or(0)
         })
         .collect();
-    procraft_engine::abr::AbrTip { pixels, ..t.clone() }
+    menrva_engine::abr::AbrTip { pixels, ..t.clone() }
 }
 
 /// A Photoshop preset's size in its own pixels: a computed tip's diameter, a sampled one's no
 /// taller than its picture.
-fn abr_pixels(a: &procraft_engine::abr::AbrBrush) -> Option<f32> {
+fn abr_pixels(a: &menrva_engine::abr::AbrBrush) -> Option<f32> {
     match (&a.tip, a.diameter) {
         (None, d) => d,
         (Some(t), d) => Some(d.map_or(t.height as f32, |d| d.min(t.height as f32))),
@@ -2370,10 +2370,10 @@ fn abr_pixels(a: &procraft_engine::abr::AbrBrush) -> Option<f32> {
 /// amount), as far as the pressure lets it if the pressure controls it; as many stamps a step as
 /// its count (times `per_step`), fewer at random by its count jitter, and fewer with less pressure
 /// if the pressure controls the count.
-fn abr_scatter(b: &mut Brush, s: &procraft_engine::abr::AbrScatter, reach: f32, per_step: u32) {
-    use procraft_engine::abr::BY_PRESSURE;
-    use procraft_engine::brush::PressureCurve;
-    use procraft_engine::geom::Vec2;
+fn abr_scatter(b: &mut Brush, s: &menrva_engine::abr::AbrScatter, reach: f32, per_step: u32) {
+    use menrva_engine::abr::BY_PRESSURE;
+    use menrva_engine::brush::PressureCurve;
+    use menrva_engine::geom::Vec2;
     let rising = || Some(Curve::new(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)]));
     let control = jitter_control(b, reach);
     for (on, key, by) in [
@@ -2387,7 +2387,7 @@ fn abr_scatter(b: &mut Brush, s: &procraft_engine::abr::AbrScatter, reach: f32, 
             }
         }
     }
-    b.shape.count = s.count.saturating_mul(per_step).clamp(1, procraft_engine::studio::MAX_COUNT);
+    b.shape.count = s.count.saturating_mul(per_step).clamp(1, menrva_engine::studio::MAX_COUNT);
     if b.shape.count > 1 {
         if s.count_jitter > 0.0 {
             b.set_setting("count_jitter", s.count_jitter);
@@ -2408,11 +2408,11 @@ fn abr_scatter(b: &mut Brush, s: &procraft_engine::abr::AbrScatter, reach: f32, 
 /// preset says, and at random by its depth jitter. Over the stroke as a whole the depth is how
 /// much of the texture shows (none at 0%, the pattern's dark taking all the paint at 100%), so a
 /// height is multiplied: as a height a shallow one would leave no paint at all.
-fn abr_paper(b: &mut Brush, t: &procraft_engine::abr::AbrTexture) {
-    use procraft_engine::abr::{BY_PRESSURE, BY_TILT};
-    use procraft_engine::brush::PressureCurve;
-    use procraft_engine::document::BlendMode;
-    use procraft_engine::geom::Vec2;
+fn abr_paper(b: &mut Brush, t: &menrva_engine::abr::AbrTexture) {
+    use menrva_engine::abr::{BY_PRESSURE, BY_TILT};
+    use menrva_engine::brush::PressureCurve;
+    use menrva_engine::document::BlendMode;
+    use menrva_engine::geom::Vec2;
     let depth = t.depth.unwrap_or(1.0);
     paper(b, (t.width as usize, t.height as usize), &t.pixels, t.invert, depth, t.scale.unwrap_or(1.0));
     if b.grain.source.is_none() {
@@ -2471,7 +2471,7 @@ fn abr_paper(b: &mut Brush, t: &procraft_engine::abr::AbrTexture) {
 /// fixed to the canvas, a pixel a texel, going on each stamp as a height raising a stamp twice
 /// over, so a stamp's full parts stay whole and a half covered pixel is covered or not at random.
 fn abr_noise(b: &mut Brush) {
-    use procraft_engine::brush::GRAIN_HEIGHT;
+    use menrva_engine::brush::GRAIN_HEIGHT;
     let mut seed = 0x2545_F491_4F6C_DD1D_u64;
     let pixels = (0..TEXTURE_SIZE * TEXTURE_SIZE)
         .map(|_| {
@@ -2488,7 +2488,7 @@ fn abr_noise(b: &mut Brush) {
         ("grain_behavior", 1.0),
         ("grain_each_stamp", 1.0),
         ("grain_blend", GRAIN_HEIGHT as f32),
-        ("grain_scale", TEXTURE_SIZE as f32 / procraft_engine::studio::MAX_GRAIN_SCALE),
+        ("grain_scale", TEXTURE_SIZE as f32 / menrva_engine::studio::MAX_GRAIN_SCALE),
         ("grain_filtering", 0.0),
     ] {
         b.set_setting(key, value);
@@ -2501,16 +2501,16 @@ fn abr_noise(b: &mut Brush) {
 /// tip's size: a dual brush's tip a fraction of the first's (grit across a dry brush, say) is
 /// thrown across all of the first's stroke. Thrown farther than our jitter throws a stamp of its
 /// own size, it is sprayed (see [`abr_spray`]).
-fn abr_dual(b: &mut Brush, a: &procraft_engine::abr::AbrBrush, dual: &procraft_engine::abr::AbrBrush) {
+fn abr_dual(b: &mut Brush, a: &menrva_engine::abr::AbrBrush, dual: &menrva_engine::abr::AbrBrush) {
     let main_px = abr_pixels(a).filter(|p| *p > 0.0).unwrap_or(1.0);
     let dual_px = abr_pixels(dual).filter(|p| *p > 0.0).unwrap_or(main_px);
     // how far its stamps are thrown either way, pixels; sprayed, no farther than a stamp (of a
     // picture) as big as a brush may be holds (the first's most size is its own pixels)
     let thrown = dual.scatter.map_or(0.0, |s| s.amount / 2.0 * main_px);
-    let most = procraft_engine::studio::MOST_SIZE * procraft_engine::brushfile::PIXELS_PER_SIZE;
+    let most = menrva_engine::studio::MOST_SIZE * menrva_engine::brushfile::PIXELS_PER_SIZE;
     let widest = main_px * most / b.max_size.max(1e-3);
     let sprayed = (2.0 * thrown + dual_px).min(widest);
-    let plain = procraft_engine::abr::AbrBrush { scatter: None, ..dual.clone() };
+    let plain = menrva_engine::abr::AbrBrush { scatter: None, ..dual.clone() };
     let (mut second, stamp_px, per_step, thrown) = if (sprayed - dual_px) / 2.0 <= ABR_SPRAYED_FROM * dual_px {
         (abr_brush(&plain), dual_px, 1, thrown)
     } else {
@@ -2529,7 +2529,7 @@ fn abr_dual(b: &mut Brush, a: &procraft_engine::abr::AbrBrush, dual: &procraft_e
     b.secondary = Some(Box::new(second));
     let mode = a.dual_mode.as_deref().and_then(texture_blend).unwrap_or_else(|| {
         log::warn!("Photoshop preset \"{}\": dual brush mode {:?} combines as multiply", a.name, a.dual_mode);
-        procraft_engine::document::BlendMode::Multiply.id()
+        menrva_engine::document::BlendMode::Multiply.id()
     });
     b.set_setting("dual_blend", mode as f32);
 }
@@ -2541,10 +2541,10 @@ const ABR_SPRAYED_FROM: f32 = 2.0;
 /// A Photoshop dual brush's tip, `dual_px` pixels across, as a spray `stamp_px` across: a stamp as
 /// wide as the reach the tip is thrown across holding it in its middle (see [`spray_tip`]), laying
 /// as many of the tip along the stroke as its own spacing does. A stamp so large keeps a roomy
-/// spacing (see [`procraft_engine::studio::ROOMY_SPACING`]): where the tip's own steps are closer,
+/// spacing (see [`menrva_engine::studio::ROOMY_SPACING`]): where the tip's own steps are closer,
 /// more of it are laid at each step. With how many stamps a step lays for each one the tip does.
-fn abr_spray(dual: &procraft_engine::abr::AbrBrush, dual_px: f32, stamp_px: f32) -> (Brush, u32) {
-    use procraft_engine::abr::{AbrBrush, AbrTip};
+fn abr_spray(dual: &menrva_engine::abr::AbrBrush, dual_px: f32, stamp_px: f32) -> (Brush, u32) {
+    use menrva_engine::abr::{AbrBrush, AbrTip};
     let particle = dual.tip.as_ref().map(|t| mirrored(t, dual.flipped));
     let tip = spray_tip(particle.as_ref(), dual.hardness.unwrap_or(1.0), (1.0, false), 0.0, dual_px / stamp_px);
     let sprayed = AbrBrush {
@@ -2558,9 +2558,9 @@ fn abr_spray(dual: &procraft_engine::abr::AbrBrush, dual_px: f32, stamp_px: f32)
     let mut b = abr_brush(&sprayed);
     // the tip's own steps (half a pixel less, as its spacing comes in), and the stamp's
     let step = (dual.spacing.unwrap_or(ABR_DEFAULT_SPACING) * dual_px - ABR_SPACING_LESS_PX).max(0.1);
-    let spacing = (step / stamp_px).max(procraft_engine::studio::ROOMY_SPACING);
+    let spacing = (step / stamp_px).max(menrva_engine::studio::ROOMY_SPACING);
     b.spacing = Brush::spacing_within_reach(spacing);
-    let per_step = (b.spacing * stamp_px / step).round().clamp(1.0, procraft_engine::studio::MAX_COUNT as f32);
+    let per_step = (b.spacing * stamp_px / step).round().clamp(1.0, menrva_engine::studio::MAX_COUNT as f32);
     (b, per_step as u32)
 }
 
@@ -2570,7 +2570,7 @@ const ABR_DEFAULT_SPACING: f32 = 0.25;
 /// The grain blend mode of a Photoshop texture's or dual brush's mode (its four-letter name), if
 /// we have it.
 fn texture_blend(name: &str) -> Option<u32> {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     Some(match name {
         "Mltp" => BlendMode::Multiply.id(),
         "Sbtr" => BlendMode::Subtract.id(),
@@ -2580,15 +2580,15 @@ fn texture_blend(name: &str) -> Option<u32> {
         "CBrn" => BlendMode::ColorBurn.id(),
         "linearBurn" => BlendMode::LinearBurn.id(),
         "hardMix" => BlendMode::HardMix.id(),
-        "Hght" => procraft_engine::brush::GRAIN_HEIGHT,
-        "linearHeight" => procraft_engine::brush::GRAIN_LINEAR_HEIGHT,
+        "Hght" => menrva_engine::brush::GRAIN_HEIGHT,
+        "linearHeight" => menrva_engine::brush::GRAIN_LINEAR_HEIGHT,
         _ => return None,
     })
 }
 
 /// The blend mode of a Photoshop tool's mode (its four-letter name), for those we have but Normal.
 fn tool_blend(name: &str) -> Option<u32> {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     Some(match name {
         "Mltp" => BlendMode::Multiply.id(),
         "Drkn" => BlendMode::Darken.id(),
@@ -2603,13 +2603,13 @@ fn tool_blend(name: &str) -> Option<u32> {
 
 /// A brush of a GIMP generated brush: round with its hardness and how round it is, or its square
 /// or diamond drawn; its spacing and angle.
-fn generated_brush(g: &procraft_engine::gbr::Generated) -> Brush {
-    let mut b = match procraft_engine::gbr::generated_tip(g) {
+fn generated_brush(g: &menrva_engine::gbr::Generated) -> Brush {
+    let mut b = match menrva_engine::gbr::generated_tip(g) {
         Some(tip) => tip_brush(&tip),
         None => {
             let mut b = Brush { name: g.name.clone(), ..Brush::round_pen() };
             // ours paints half halfway between its hardness and its edge: where GIMP's does
-            b.hardness = (2.0 * procraft_engine::gbr::generated_half(g.hardness) - 1.0).clamp(0.0, 1.0);
+            b.hardness = (2.0 * menrva_engine::gbr::generated_half(g.hardness) - 1.0).clamp(0.0, 1.0);
             b.shape.roundness = (1.0 / g.aspect).clamp(LEAST_ROUNDNESS, 1.0);
             b
         }
@@ -2623,21 +2623,21 @@ fn generated_brush(g: &procraft_engine::gbr::Generated) -> Brush {
 /// tip goes (a power of two no larger than its longer side, up to [`FULL_GRAIN_MOST`]): drawn large,
 /// a stamp then shows the tip's own detail rather than the small square's blown up. None for a
 /// tip no larger than a `Source`.
-fn full_tip(t: &procraft_engine::abr::AbrTip) -> Option<FullGrain> {
+fn full_tip(t: &menrva_engine::abr::AbrTip) -> Option<FullGrain> {
     let longest = t.width.max(t.height) as usize;
     let side = (1usize << longest.max(1).ilog2()).min(FULL_GRAIN_MOST);
     (side > TEXTURE_SIZE).then(|| FullGrain::new(side as u32, fitted_at(t, side))).flatten()
 }
 
 /// `b`'s shape as the sampled tip `t`: the small square, and the tip at its own size beside it.
-fn give_tip(b: &mut Brush, t: &procraft_engine::abr::AbrTip) {
+fn give_tip(b: &mut Brush, t: &menrva_engine::abr::AbrTip) {
     b.shape.image = None;
     b.shape.source = Source::new(fitted(t));
     b.shape_file = b.shape.source.as_ref().zip(full_tip(t)).map(|(source, full)| ShapeFile { source: source.id, full });
 }
 
 /// A brush of a sampled tip: its shape, with its spacing.
-fn tip_brush(t: &procraft_engine::abr::AbrTip) -> Brush {
+fn tip_brush(t: &menrva_engine::abr::AbrTip) -> Brush {
     let mut b = Brush { name: t.name.clone(), ..Brush::round_pen() };
     give_tip(&mut b, t);
     if let Some(spacing) = t.spacing {
@@ -2648,8 +2648,8 @@ fn tip_brush(t: &procraft_engine::abr::AbrTip) -> Brush {
 
 /// A brush of a Krita preset: its tip (round, or an image), spacing, angle, and what pressure
 /// changes.
-fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
-    use procraft_engine::krita::KritaTip;
+fn krita_brush(k: &menrva_engine::krita::KritaBrush) -> Brush {
+    use menrva_engine::krita::KritaTip;
     let tip = match &k.tip {
         KritaTip::Round { .. } => None,
         KritaTip::Image(t) => Some(t.clone()),
@@ -2707,14 +2707,14 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
     }
     // the secondary colour (Krita's background) where pressure leaves its colour out
     if let Some(points) = &k.mix_pressure {
-        let left: Vec<procraft_engine::geom::Vec2> =
-            points.iter().map(|p| procraft_engine::geom::Vec2::new(p.x, 1.0 - p.y.clamp(0.0, 1.0))).collect();
+        let left: Vec<menrva_engine::geom::Vec2> =
+            points.iter().map(|p| menrva_engine::geom::Vec2::new(p.x, 1.0 - p.y.clamp(0.0, 1.0))).collect();
         b.set_setting("pressure_secondary", 1.0);
-        b.pressure_curves.set(procraft_engine::brush::PressureCurve::Secondary, Some(Curve::new(&left)));
+        b.pressure_curves.set(menrva_engine::brush::PressureCurve::Secondary, Some(Curve::new(&left)));
     }
     if let Some(points) = &k.ratio_pressure {
         b.set_setting("pressure_roundness", 1.0);
-        b.pressure_curves.set(procraft_engine::brush::PressureCurve::Roundness, Some(Curve::new(points)));
+        b.pressure_curves.set(menrva_engine::brush::PressureCurve::Roundness, Some(Curve::new(points)));
     }
     // the size from nothing up to all of it along its pressure curve, if pressure drives it
     match &k.size_pressure {
@@ -2750,7 +2750,7 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
         b.secondary = Some(Box::new(second));
         let mode = masking_mode(&m.op).unwrap_or_else(|| {
             log::warn!("Krita preset \"{}\": masking op {} combines as multiply", k.name, m.op);
-            procraft_engine::document::BlendMode::Multiply.id()
+            menrva_engine::document::BlendMode::Multiply.id()
         });
         b.set_setting("dual_blend", mode as f32);
     }
@@ -2768,10 +2768,10 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
 /// picture their mode takes away by, as deep as their strength raises a stamp (by the pressure, if
 /// it follows it). Soft, the strength is how deep the mask goes. Each stamp is textured as it is
 /// laid, as Krita's are, unless its tip is `speckled` and the strength holds still.
-fn krita_paper(b: &mut Brush, t: &procraft_engine::krita::KritaTexture, speckled: bool, name: &str) {
-    use procraft_engine::brush::PressureCurve;
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::krita::KritaPicture;
+fn krita_paper(b: &mut Brush, t: &menrva_engine::krita::KritaTexture, speckled: bool, name: &str) {
+    use menrva_engine::brush::PressureCurve;
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::krita::KritaPicture;
     let mask = |grey: f32, alpha: f32| (t.mask_value(grey / 255.0, alpha / 255.0) * 255.0).round() as u8;
     let picture = match &t.picture {
         KritaPicture::Encoded(png) => decode_picture(png).map(|(w, h, channels, buf)| {
@@ -2835,7 +2835,7 @@ fn krita_paper(b: &mut Brush, t: &procraft_engine::krita::KritaTexture, speckled
     }
     let mode = t.op().and_then(masking_mode).unwrap_or_else(|| {
         log::warn!("Krita preset \"{name}\": texturing mode {} combines as multiply", t.mode);
-        procraft_engine::document::BlendMode::Multiply.id()
+        menrva_engine::document::BlendMode::Multiply.id()
     });
     b.set_setting("grain_blend", mode as f32);
     match (t.mode, t.soft) {
@@ -2888,7 +2888,7 @@ impl KritaHeight {
 
     /// Our grain mode it is drawn by.
     fn mode(self) -> u32 {
-        use procraft_engine::brush::{GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT};
+        use menrva_engine::brush::{GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT};
         match self {
             KritaHeight::Height { linear: true } | KritaHeight::PhotoshopHeight { linear: true } => GRAIN_LINEAR_HEIGHT,
             _ => GRAIN_HEIGHT,
@@ -2921,10 +2921,10 @@ impl KritaHeight {
 /// Two pressure curves (points 0..1 from the left) multiplied across, at 17 places; either alone
 /// as it is; none for neither.
 fn multiplied(
-    a: Option<&[procraft_engine::geom::Vec2]>,
-    b: Option<&[procraft_engine::geom::Vec2]>,
-) -> Option<Vec<procraft_engine::geom::Vec2>> {
-    use procraft_engine::geom::Vec2;
+    a: Option<&[menrva_engine::geom::Vec2]>,
+    b: Option<&[menrva_engine::geom::Vec2]>,
+) -> Option<Vec<menrva_engine::geom::Vec2>> {
+    use menrva_engine::geom::Vec2;
     match (a, b) {
         (None, None) => None,
         (Some(one), None) | (None, Some(one)) => Some(one.to_vec()),
@@ -2936,13 +2936,13 @@ fn multiplied(
 }
 
 /// The curve that, eased as a stamp's opacity is (to the power
-/// [`procraft_engine::brush::FLOW_POWER`]), lays what `curve` says: its root, taken across it (at 17
+/// [`menrva_engine::brush::FLOW_POWER`]), lays what `curve` says: its root, taken across it (at 17
 /// places and at its own points, so a straight one bends as it should, and between them wherever it
 /// would still lay something else: a root rises steeply from nothing, so at 17 places alone a pen
 /// touching lightly laid a quarter of what it should).
 fn eased_root(curve: &Curve) -> Curve {
-    use procraft_engine::brush::FLOW_POWER;
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::brush::FLOW_POWER;
+    use menrva_engine::geom::Vec2;
     let mut places: Vec<f32> =
         (0..=16).map(|i| i as f32 / 16.0).chain(curve.points().iter().map(|p| p.x.clamp(0.0, 1.0))).collect();
     let lays = |x: f32| curve.eval(x).max(0.0);
@@ -2970,8 +2970,8 @@ fn eased_root(curve: &Curve) -> Curve {
 
 /// Gives `b` a Krita preset's scatter as jitter along the stroke and across it: as far at most
 /// (its amount of diameters, up to as far as our jitter reaches) and as the pressure lets it.
-fn krita_scatter(b: &mut Brush, s: &procraft_engine::krita::KritaScatter) {
-    use procraft_engine::brush::PressureCurve;
+fn krita_scatter(b: &mut Brush, s: &menrva_engine::krita::KritaScatter) {
+    use menrva_engine::brush::PressureCurve;
     let control = jitter_control(b, s.amount);
     let curve = s.pressure.as_deref().map(Curve::new);
     for (on, key, by) in [
@@ -2987,8 +2987,8 @@ fn krita_scatter(b: &mut Brush, s: &procraft_engine::krita::KritaScatter) {
 
 /// Gives `b` how a Krita preset's size, opacity and flow follow the hand's speed, by their speed
 /// sensors' curves. The preset's own size isn't kept, so the size chosen is its widest.
-fn krita_speed(b: &mut Brush, s: &procraft_engine::krita::KritaSpeed) {
-    let at = |curve: &Curve, pace: f32| curve.eval(pace / procraft_engine::krita::SPEED_FULL).clamp(0.0, 1.0);
+fn krita_speed(b: &mut Brush, s: &menrva_engine::krita::KritaSpeed) {
+    let at = |curve: &Curve, pace: f32| curve.eval(pace / menrva_engine::krita::SPEED_FULL).clamp(0.0, 1.0);
     if let Some(points) = &s.size {
         let curve = Curve::new(points);
         b.set_setting("speed_size", by_pace(|pace| at(&curve, pace)).1);
@@ -3001,7 +3001,7 @@ fn krita_speed(b: &mut Brush, s: &procraft_engine::krita::KritaSpeed) {
 
 /// Gives a masking brush's second how much it lays, as Krita's wash mode (the only one it masks
 /// in) has it (see [`krita_paint`]).
-fn masking_paint(second: &mut Brush, m: &procraft_engine::krita::KritaMasking) {
+fn masking_paint(second: &mut Brush, m: &menrva_engine::krita::KritaMasking) {
     krita_paint(second, m.opacity, m.flow, m.opacity_pressure.as_deref(), m.flow_pressure.as_deref(), true);
 }
 
@@ -3012,12 +3012,12 @@ fn krita_paint(
     b: &mut Brush,
     opacity: f32,
     flow: f32,
-    opacity_pressure: Option<&[procraft_engine::geom::Vec2]>,
-    flow_pressure: Option<&[procraft_engine::geom::Vec2]>,
+    opacity_pressure: Option<&[menrva_engine::geom::Vec2]>,
+    flow_pressure: Option<&[menrva_engine::geom::Vec2]>,
     wash: bool,
 ) {
-    use procraft_engine::brush::PressureCurve;
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::brush::PressureCurve;
+    use menrva_engine::geom::Vec2;
     b.max_opacity = 1.0;
     let rooted = |points: &[Vec2]| eased_root(&Curve::new(points));
     b.pressure_opacity = 0.0;
@@ -3051,7 +3051,7 @@ fn krita_paint(
 /// is one. Each takes the main brush's coverage as the backdrop and the mask's as the source, as
 /// the dual modes do; Add and Vivid Light aren't ones the studio lists, but they draw.
 fn masking_mode(op: &str) -> Option<u32> {
-    use procraft_engine::document::BlendMode as B;
+    use menrva_engine::document::BlendMode as B;
     Some(match op {
         "normal" | "over" => B::Normal.id(),
         "multiply" => B::Multiply.id(),
@@ -3071,14 +3071,14 @@ fn masking_mode(op: &str) -> Option<u32> {
         "difference" => B::Difference.id(),
         "subtract" => B::Subtract.id(),
         "divide" => B::Divide.id(),
-        "height_photoshop" => procraft_engine::brush::GRAIN_HEIGHT,
-        "linear_height_photoshop" => procraft_engine::brush::GRAIN_LINEAR_HEIGHT,
+        "height_photoshop" => menrva_engine::brush::GRAIN_HEIGHT,
+        "linear_height_photoshop" => menrva_engine::brush::GRAIN_LINEAR_HEIGHT,
         _ => return None,
     })
 }
 
 /// A PNG tip as a grey one: its opaque pixels paint, the light ones if `white`, else the dark.
-fn png_tip(png: &[u8], white: bool) -> Option<procraft_engine::abr::AbrTip> {
+fn png_tip(png: &[u8], white: bool) -> Option<menrva_engine::abr::AbrTip> {
     let (w, h, channels, buf) = decode_picture(png)?;
     let pixels: Vec<u8> = buf
         .chunks_exact(channels.max(1))
@@ -3095,7 +3095,7 @@ fn png_tip(png: &[u8], white: bool) -> Option<procraft_engine::abr::AbrTip> {
             (ink * alpha / 255) as u8
         })
         .collect();
-    (pixels.len() == w * h).then(|| procraft_engine::abr::AbrTip {
+    (pixels.len() == w * h).then(|| menrva_engine::abr::AbrTip {
         name: String::new(),
         spacing: None,
         width: w as u32,
@@ -3160,7 +3160,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
     // its own preview, if it can be shown
     b.thumbnail = file.thumbnail.as_deref().filter(|t| own_thumbnail_pixels(t).is_some()).map(Into::into);
     // drawn by a plugin's brush engine, if one was
-    b.engine = file.engine.as_ref().map(|(engine, data)| procraft_engine::brush::OutsideBrush {
+    b.engine = file.engine.as_ref().map(|(engine, data)| menrva_engine::brush::OutsideBrush {
         engine: engine.clone(),
         data: data.as_slice().into(),
     });
@@ -3304,8 +3304,8 @@ fn decoding_bytes(file: &BrushFile) -> usize {
 /// About the most memory making a brush of Krita preset `k` ([`krita_brush`]) holds at once, by
 /// its pictures' headers: its tip decoded, its grey kept beside it; its texture's picture decoded,
 /// its mask beside it; and its masking brush's.
-fn krita_decoding_bytes(k: &procraft_engine::krita::KritaBrush) -> usize {
-    use procraft_engine::krita::{KritaPicture, KritaTip};
+fn krita_decoding_bytes(k: &menrva_engine::krita::KritaBrush) -> usize {
+    use menrva_engine::krita::{KritaPicture, KritaTip};
     let tip = match &k.tip {
         KritaTip::Round { .. } => 0,
         KritaTip::Image(t) => t.pixels.len(),
@@ -3820,7 +3820,7 @@ const MOST_FILE_GRAIN_SCALE: f32 = 16.0;
 /// as widely as the stock picture it stands in for: Quicksilver's 4039 px tile came back 2896 px).
 fn written_grain_side(brush: &Brush) -> u32 {
     let mut side = TEXTURE_SIZE;
-    if brush.grain.mode == procraft_engine::brush::GrainMode::Texturized && brush.grain_file_now().is_some() {
+    if brush.grain.mode == menrva_engine::brush::GrainMode::Texturized && brush.grain_file_now().is_some() {
         let tile = brush.grain_tile();
         while side < FULL_GRAIN_MOST && tile * std::f32::consts::SQRT_2 / side as f32 > MOST_FILE_GRAIN_SCALE {
             side *= 2;
@@ -3891,7 +3891,7 @@ mod light_press_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_engine::brush::GrainMode;
+    use menrva_engine::brush::GrainMode;
 
     #[test]
     fn a_stock_tip_of_one_curved_stroke_stands_in_as_our_hook() {
@@ -4077,7 +4077,7 @@ mod tests {
 
     #[test]
     fn a_small_tip_is_drawn_up_smoothly_and_a_large_one_down_by_its_average() {
-        use procraft_engine::abr::AbrTip;
+        use menrva_engine::abr::AbrTip;
         // two pixels side by side, black and white: drawn up, grey between them, not two blocks
         let small = AbrTip { name: String::new(), spacing: None, width: 2, height: 2, pixels: vec![0, 255, 0, 255] };
         let n = TEXTURE_SIZE;
@@ -4102,8 +4102,8 @@ mod tests {
 
     #[test]
     fn a_krita_texture_is_its_mask_combined_by_its_mode() {
-        use procraft_engine::document::BlendMode;
-        use procraft_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
+        use menrva_engine::document::BlendMode;
+        use menrva_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
         // black dots on clear, which Krita takes as white about them
         let dots: Vec<u8> = (0..16 * 16).flat_map(|i| [0, 0, 0, if i % 4 == 0 { 255 } else { 0 }]).collect();
         let texture = KritaTexture {
@@ -4157,7 +4157,7 @@ mod tests {
         assert!(dark > 0 && light > 3 * dark, "{dark} {light}");
         // subtracted, as it says (as a height, by the strength); multiplied otherwise, and where a
         // mode has no near one of ours
-        assert_eq!(b.setting("grain_blend"), procraft_engine::brush::GRAIN_HEIGHT as f32);
+        assert_eq!(b.setting("grain_blend"), menrva_engine::brush::GRAIN_HEIGHT as f32);
         assert_eq!(
             brush(KritaTexture { mode: 0, ..texture.clone() }).setting("grain_blend"),
             BlendMode::Multiply.id() as f32
@@ -4175,10 +4175,10 @@ mod tests {
 
     #[test]
     fn a_krita_texture_s_strength_follows_the_pressure_as_krita_takes_it() {
-        use procraft_engine::brush::{GRAIN_HEIGHT, PressureCurve};
-        use procraft_engine::document::BlendMode;
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
+        use menrva_engine::brush::{GRAIN_HEIGHT, PressureCurve};
+        use menrva_engine::document::BlendMode;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
         let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
         let dots: Vec<u8> = (0..16 * 16).flat_map(|i| [0, 0, 0, if i % 4 == 0 { 255 } else { 0 }]).collect();
         let pressed = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
@@ -4254,9 +4254,9 @@ mod tests {
 
     #[test]
     fn a_krita_texture_that_takes_paint_away_comes_in_as_a_height() {
-        use procraft_engine::brush::{GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT, PressureCurve};
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
+        use menrva_engine::brush::{GRAIN_HEIGHT, GRAIN_LINEAR_HEIGHT, PressureCurve};
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaPicture, KritaTexture, KritaTip};
         let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
         // at a full stamp ours lays twelve times its depth less its grain; Krita's own mode, at a
         // strength and a mask value, what each says
@@ -4363,9 +4363,9 @@ mod tests {
 
     #[test]
     fn a_krita_brush_follows_the_pen_and_lays_as_its_painting_mode_says() {
-        use procraft_engine::brush::{FLOW_POWER, PressureCurve};
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaTip};
+        use menrva_engine::brush::{FLOW_POWER, PressureCurve};
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaTip};
         let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
         let straight = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
         let built = KritaBrush {
@@ -4419,8 +4419,8 @@ mod tests {
     /// of what the file says pressed 0.02.
     #[test]
     fn an_imported_brushs_opacity_is_its_curves_at_the_lightest_touch() {
-        use procraft_engine::brush::FLOW_POWER;
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::brush::FLOW_POWER;
+        use menrva_engine::geom::Vec2;
         let curves: [(&str, &[(f32, f32)]); 4] = [
             ("straight", &[(0.0, 0.0), (1.0, 1.0)]),
             ("from 0.3 on", &[(0.0, 0.0), (0.3, 0.0), (0.31, 0.01), (1.0, 1.0)]),
@@ -4444,9 +4444,9 @@ mod tests {
 
     #[test]
     fn a_krita_brush_turns_mirrors_and_scatters_as_its_preset_says() {
-        use procraft_engine::brush::PressureCurve;
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaScatter, KritaTip};
+        use menrva_engine::brush::PressureCurve;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaScatter, KritaTip};
         let straight = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
         let k = KritaBrush {
             name: "Spray".into(),
@@ -4483,7 +4483,7 @@ mod tests {
         // half a diameter at most along the stroke: our jitter's control to the power 2.2, times its
         // scale, of half the round stamp's diagonal; by the pressure; none across
         let thrown =
-            procraft_engine::stroke::JITTER_FILE_SCALE * b.setting("jitter_linear").powf(2.2) * 0.5 * 2f32.sqrt();
+            menrva_engine::stroke::JITTER_FILE_SCALE * b.setting("jitter_linear").powf(2.2) * 0.5 * 2f32.sqrt();
         assert!((thrown - 0.5).abs() < 1e-3, "{thrown}");
         assert!(b.pressure_curves.get(PressureCurve::LinearJitter).is_some());
         assert!(b.pressure_curves.get(PressureCurve::LateralJitter).is_none());
@@ -4501,9 +4501,9 @@ mod tests {
 
     #[test]
     fn a_masking_brush_lays_as_krita_s_wash_mode_does() {
-        use procraft_engine::brush::{FLOW_POWER, PressureCurve, Rendering};
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaMasking, KritaTip};
+        use menrva_engine::brush::{FLOW_POWER, PressureCurve, Rendering};
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaMasking, KritaTip};
         let brush = KritaBrush {
             name: "Mask".into(),
             tip: KritaTip::Round { hardness: 1.0, roundness: 1.0 },
@@ -4523,8 +4523,8 @@ mod tests {
             ratio_pressure: None,
             mix_pressure: None,
             size_pressure: Some(vec![
-                procraft_engine::geom::Vec2::new(0.0, 0.0),
-                procraft_engine::geom::Vec2::new(1.0, 1.0),
+                menrva_engine::geom::Vec2::new(0.0, 0.0),
+                menrva_engine::geom::Vec2::new(1.0, 1.0),
             ]),
             opacity_pressure: None,
             flow_pressure: None,
@@ -4592,7 +4592,7 @@ mod tests {
             panic!("no grain")
         };
         assert_eq!(a.id, b.id);
-        assert!(procraft_engine::brush::Pixels::same(&a.pixels, &b.pixels));
+        assert!(menrva_engine::brush::Pixels::same(&a.pixels, &b.pixels));
         // a file's own white picture is white too, and its metalness and roughness on the blank
         // image stay the amount all over
         let white = Texture::Image { bytes: crate::project::rgba_png(8, 8, &[255; 256]), inverted: false };
@@ -4680,9 +4680,9 @@ mod tests {
     fn a_sub_tools_texture_becomes_its_grain() {
         let px: Vec<u8> = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, 0, 0, 255]).collect();
         let paper = crate::project::rgba_png(64, 64, &px);
-        let c = procraft_engine::csp::CspBrush {
+        let c = menrva_engine::csp::CspBrush {
             name: "Pencil".into(),
-            texture: Some(procraft_engine::csp::CspTexture {
+            texture: Some(menrva_engine::csp::CspTexture {
                 pngs: vec![b"not a picture".to_vec(), crate::project::rgba_png(8, 8, &[0; 256]), paper],
                 density: Some(0.6),
                 scale: Some(2.0),
@@ -4695,13 +4695,13 @@ mod tests {
         assert!(b.grain.source.is_some() && b.grain.image.is_none());
         assert_eq!((b.grain.depth, b.grain.scale), (0.6, 128.0));
         // none: no grain
-        let plain = csp_brush(&procraft_engine::csp::CspBrush { texture: None, ..c });
+        let plain = csp_brush(&menrva_engine::csp::CspBrush { texture: None, ..c });
         assert!(plain.grain.source.is_none());
     }
 
     #[test]
     fn a_sub_tools_texture_comes_at_its_pictures_own_size_with_its_settings() {
-        use procraft_engine::csp::{CspBrush, CspTexture, TextureMode};
+        use menrva_engine::csp::{CspBrush, CspTexture, TextureMode};
         let shown = |b: &Brush, key: &str| (b.setting(key) * 100.0).round() / 100.0;
         // a thumbnail 100 px wide of a picture 600 px wide, black dots on clear
         let dots: Vec<u8> = (0..100 * 100).flat_map(|i| [0, 0, 0, if i % 7 == 0 { 255 } else { 0 }]).collect();
@@ -4720,7 +4720,7 @@ mod tests {
         let b = csp_brush(&c);
         // tiled at half the picture's 600 px, fixed to the canvas, 30 % deep, taking paint away
         assert_eq!((b.grain.scale, b.grain.mode, b.grain.depth), (300.0, GrainMode::Texturized, 0.3));
-        assert_eq!(b.setting("grain_blend") as u32, procraft_engine::document::BlendMode::Subtract.id());
+        assert_eq!(b.setting("grain_blend") as u32, menrva_engine::document::BlendMode::Subtract.id());
         // lighter is less ink; three quarters round is a quarter back; smooth, not a pixel pattern
         let kept = ["grain_brightness", "grain_contrast", "grain_turn", "grain_filtering"].map(|k| shown(&b, k));
         assert_eq!(kept, [-0.4, -0.2, -0.5, 2.0]);
@@ -4739,7 +4739,7 @@ mod tests {
 
     #[test]
     fn a_large_sampled_tip_keeps_its_own_detail_beside_the_small_square() {
-        use procraft_engine::abr::AbrTip;
+        use menrva_engine::abr::AbrTip;
         // a tip twice as wide as tall, solid across its top half and shading off left to right below
         let tip = |w: u32, h: u32| AbrTip {
             name: "Tip".into(),
@@ -4767,8 +4767,8 @@ mod tests {
 
     #[test]
     fn a_sprayed_sub_tool_lays_its_particles_about_each_place() {
-        use procraft_engine::csp::{CspBrush, CspSpray};
-        use procraft_engine::stroke::JITTER_FILE_SCALE;
+        use menrva_engine::csp::{CspBrush, CspSpray};
+        use menrva_engine::stroke::JITTER_FILE_SCALE;
         let spray = CspSpray {
             particle: 10.0,
             density: 24,
@@ -4811,20 +4811,20 @@ mod tests {
         let gathered = csp_brush(&CspBrush { spray: Some(CspSpray { bias: 1.0, ..spray.clone() }), ..c.clone() });
         assert!((reach(&gathered) - 0.25).abs() < 1e-3, "{}", reach(&gathered));
         // fewer with less pressure, down to a fifth, and some at random
-        let by = procraft_engine::csp::CspDynamics {
-            pressure: Some(procraft_engine::csp::CspCurve { points: vec![(0.0, 0.0), (1.0, 1.0)], least: 0.2 }),
+        let by = menrva_engine::csp::CspDynamics {
+            pressure: Some(menrva_engine::csp::CspCurve { points: vec![(0.0, 0.0), (1.0, 1.0)], least: 0.2 }),
             random: Some(0.6),
             ..Default::default()
         };
         let pressed = csp_brush(&CspBrush { spray: Some(CspSpray { density_by: Some(by), ..spray }), ..c });
-        let curve = pressed.pressure_curves.get(procraft_engine::brush::PressureCurve::Count).unwrap();
+        let curve = pressed.pressure_curves.get(menrva_engine::brush::PressureCurve::Count).unwrap();
         assert!((curve.eval(0.0) - 0.2).abs() < 0.02 && (curve.eval(1.0) - 1.0).abs() < 0.02);
         assert!((pressed.setting("count_jitter") - 0.4).abs() < 1e-5);
     }
 
     #[test]
     fn a_sub_tools_tip_turns_as_it_says_and_a_ribbon_lays_its_pictures_end_to_end() {
-        use procraft_engine::csp::CspBrush;
+        use menrva_engine::csp::CspBrush;
         use std::f32::consts::FRAC_PI_2;
         // a picture twice as wide as it is tall
         let wide: Vec<u8> = (0..40 * 20).flat_map(|_| [0, 0, 0, 255]).collect();
@@ -4863,8 +4863,8 @@ mod tests {
 
     #[test]
     fn a_sub_tools_pen_dynamics_and_its_start_and_end_become_ours() {
-        use procraft_engine::brush::PressureCurve;
-        use procraft_engine::csp::{CspBrush, CspCurve, CspDynamics, CspPen, CspTaper, CspTexture};
+        use menrva_engine::brush::PressureCurve;
+        use menrva_engine::csp::{CspBrush, CspCurve, CspDynamics, CspPen, CspTaper, CspTexture};
         let near = |a: f32, b: f32| (a - b).abs() < 5e-3;
         let straight = || CspCurve { least: 0.0, points: vec![(0.0, 0.0), (1.0, 1.0)] };
         let bent = CspCurve { least: 0.3, points: vec![(0.0, 0.0), (0.75, 0.25), (1.0, 1.0)] };
@@ -4904,7 +4904,7 @@ mod tests {
         // speed, a little under its root (see `by_pace`)
         assert_eq!(b.pressure_opacity, 0.0);
         let kept = ["tilt_opacity", "speed_opacity", "jitter_opacity"].map(|k| b.setting(k));
-        let root = |v: f32| 1.0 - v.powf(1.0 / procraft_engine::brush::FLOW_POWER);
+        let root = |v: f32| 1.0 - v.powf(1.0 / menrva_engine::brush::FLOW_POWER);
         assert!(near(kept[0], root(0.2)) && (0.15..root(0.5)).contains(&kept[1]) && near(kept[2], 0.1), "{kept:?}");
         // pressure on the opacity: a stamp lays what the curve says once eased
         let pressed = csp_brush(&CspBrush {
@@ -4914,7 +4914,7 @@ mod tests {
             },
             ..Default::default()
         });
-        let laid = |p: f32| pressed.pressure_factors(p).1.powf(procraft_engine::brush::FLOW_POWER);
+        let laid = |p: f32| pressed.pressure_factors(p).1.powf(menrva_engine::brush::FLOW_POWER);
         assert!(near(laid(0.0), 0.3) && near(laid(1.0), 1.0), "{} {}", laid(0.0), laid(1.0));
         // and between, not only at its ends
         let want = csp_curve(&bent.points, 0.3).eval(0.5);
@@ -4942,9 +4942,9 @@ mod tests {
     /// The size and the opacity of a stamp well into a straight pen stroke of `b`, at the largest its
     /// slider goes, drawn at `pace` screen points a second.
     fn stamp_at(b: &Brush, pace: f32) -> (f32, f32) {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::input::{Pointer, Sample};
-        use procraft_engine::stroke::StrokeBuilder;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::input::{Pointer, Sample};
+        use menrva_engine::stroke::StrokeBuilder;
         let along = |i: i32| 20.0 + pace / 240.0 * i as f32;
         let samples: Vec<Sample> =
             (0..=60).map(|i| Sample::at(Vec2::new(along(i), 50.0), 1.0, f64::from(i) * 1000.0 / 240.0)).collect();
@@ -4965,7 +4965,7 @@ mod tests {
     /// about, if its curve is turned round), by as much at each pace of a hand as there.
     #[test]
     fn a_sub_tool_thins_and_fades_by_the_pens_speed_as_clip_studio_does() {
-        use procraft_engine::csp::{CspBrush, CspCurve, CspDynamics, CspPen};
+        use menrva_engine::csp::{CspBrush, CspCurve, CspDynamics, CspPen};
         let falling = [(0.0, 1.0), (1.0, 0.0)];
         let rising = [(0.0, 0.0), (1.0, 1.0)];
         let tool = |speed: Option<(f32, [(f32, f32); 2])>| {
@@ -4999,8 +4999,8 @@ mod tests {
     /// Krita's speed sensor: straight up to 30 pixels a millisecond, along the preset's own curve.
     #[test]
     fn a_krita_brush_thins_or_widens_by_the_hands_speed_as_its_sensor_says() {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::krita::{KritaBrush, KritaSpeed, KritaTip};
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::krita::{KritaBrush, KritaSpeed, KritaTip};
         let line = |a: (f32, f32), b: (f32, f32)| Some(vec![Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)]);
         let read = |speed: KritaSpeed| {
             krita_brush(&KritaBrush {
@@ -5059,7 +5059,7 @@ mod tests {
 
     #[test]
     fn a_sub_tools_curve_is_joined_without_swinging_past_its_points() {
-        use procraft_engine::geom::Vec2;
+        use menrva_engine::geom::Vec2;
         // a real pen's flow: from 30 % up to 75 %, steeply in its last few hundredths (a natural
         // spline through the three swings below nothing in the middle)
         let flow = [(0.0, 0.301), (0.967, 0.62), (1.0, 0.748)];
@@ -5083,7 +5083,7 @@ mod tests {
 
     #[test]
     fn a_sub_tools_pictures_lay_their_dark_ink_or_else_their_coverage() {
-        use procraft_engine::csp::{CspBrush, CspTexture};
+        use menrva_engine::csp::{CspBrush, CspTexture};
         let picture = |f: &dyn Fn(usize, usize) -> [u8; 4]| {
             let px: Vec<u8> = (0..16 * 16).flat_map(|i| f(i % 16, i / 16)).collect();
             crate::project::rgba_png(16, 16, &px)
@@ -5126,7 +5126,7 @@ mod tests {
 
     #[test]
     fn a_photoshop_preset_comes_in_at_its_size_with_its_dynamics() {
-        use procraft_engine::abr::{AbrBrush, AbrDynamics, AbrTip};
+        use menrva_engine::abr::{AbrBrush, AbrDynamics, AbrTip};
         let shown = |b: &Brush, key: &str| (b.setting(key) * 100.0).round();
         // a computed 10 px round, pressure on its size (down to 87%) and opacity
         let round = AbrBrush {
@@ -5191,7 +5191,7 @@ mod tests {
         // mode (its least depth only for a texture on each tip)
         let paper = (0..64 * 64).map(|i| (i * 7 % 251) as u8).collect();
         let kyle = abr_brush(&AbrBrush {
-            texture: Some(procraft_engine::abr::AbrTexture {
+            texture: Some(menrva_engine::abr::AbrTexture {
                 name: "Grainy".into(),
                 width: 64,
                 height: 64,
@@ -5200,7 +5200,7 @@ mod tests {
                 depth: Some(0.32),
                 invert: false,
                 min_depth: Some(0.17),
-                depth_control: procraft_engine::abr::BY_TILT,
+                depth_control: menrva_engine::abr::BY_TILT,
                 depth_jitter: 0.0,
                 brightness: 30,
                 contrast: 20,
@@ -5226,7 +5226,7 @@ mod tests {
         );
         assert_eq!((shown(&kyle, "pressure_size"), shown(&kyle, "tilt_size")), (50.0, 100.0));
         assert_eq!((shown(&kyle, "jitter_size"), shown(&kyle, "jitter_opacity")), (9.0, 10.0));
-        assert_eq!(kyle.setting("grain_blend") as u32, procraft_engine::document::BlendMode::Multiply.id());
+        assert_eq!(kyle.setting("grain_blend") as u32, menrva_engine::document::BlendMode::Multiply.id());
         assert_eq!((shown(&kyle, "grain_brightness"), shown(&kyle, "grain_contrast")), (12.0, 20.0));
         assert_eq!((shown(&kyle, "grain_depth_min"), kyle.setting("grain_behavior")), (0.0, 1.0));
         assert!(!kyle.grain_each_stamp());
@@ -5234,8 +5234,8 @@ mod tests {
 
     #[test]
     fn a_photoshop_texture_on_each_tip_stays_on_the_canvas_and_textures_each_stamp() {
-        use procraft_engine::abr::{AbrBrush, AbrTexture, AbrTip, BY_PRESSURE};
-        use procraft_engine::brush::{GRAIN_HEIGHT, GrainMode, PressureCurve};
+        use menrva_engine::abr::{AbrBrush, AbrTexture, AbrTip, BY_PRESSURE};
+        use menrva_engine::brush::{GRAIN_HEIGHT, GrainMode, PressureCurve};
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         let tip = AbrTip { name: "Tip".into(), spacing: None, width: 40, height: 40, pixels: vec![255; 40 * 40] };
         let paper: Vec<u8> = (0..64 * 64).map(|i| (i * 7 % 251) as u8).collect();
@@ -5283,7 +5283,7 @@ mod tests {
         let whole = brush(AbrTexture { each_tip: false, ..texture.clone() });
         assert_eq!(whole.grain.mode, GrainMode::Texturized);
         assert!(!whole.grain_each_stamp() && whole.pressure_curves.get(PressureCurve::GrainDepth).is_none());
-        assert_eq!(whole.setting("grain_blend") as u32, procraft_engine::document::BlendMode::Multiply.id());
+        assert_eq!(whole.setting("grain_blend") as u32, menrva_engine::document::BlendMode::Multiply.id());
         assert!(near(whole.grain.depth, 0.17));
         // lightened before it is inverted: an inverted one darkened as far
         assert!(near(b.setting("grain_brightness"), 50.0 / 255.0));
@@ -5291,14 +5291,14 @@ mod tests {
         assert!(near(inverted.setting("grain_brightness"), -50.0 / 255.0));
         // another mode as it says, as deep as it says
         let burnt = brush(AbrTexture { blend: Some("CBrn".into()), ..texture });
-        assert_eq!(burnt.setting("grain_blend") as u32, procraft_engine::document::BlendMode::ColorBurn.id());
+        assert_eq!(burnt.setting("grain_blend") as u32, menrva_engine::document::BlendMode::ColorBurn.id());
         assert!(near(burnt.grain.depth, 0.17));
     }
 
     #[test]
     fn a_photoshop_dual_brush_becomes_the_second_at_its_share_of_the_size() {
-        use procraft_engine::abr::{AbrBrush, AbrScatter, AbrTip};
-        use procraft_engine::document::BlendMode;
+        use menrva_engine::abr::{AbrBrush, AbrScatter, AbrTip};
+        use menrva_engine::document::BlendMode;
         let spatter = AbrTip { name: "Spatter".into(), spacing: None, width: 30, height: 30, pixels: vec![200; 900] };
         let dual = AbrBrush {
             name: "Spatter".into(),
@@ -5336,7 +5336,7 @@ mod tests {
         let mode = |name: &str| {
             abr_brush(&AbrBrush { dual_mode: Some(name.into()), ..main.clone() }).setting("dual_blend") as u32
         };
-        assert_eq!(mode("linearHeight"), procraft_engine::brush::GRAIN_LINEAR_HEIGHT);
+        assert_eq!(mode("linearHeight"), menrva_engine::brush::GRAIN_LINEAR_HEIGHT);
         assert_eq!(mode("hardMix"), BlendMode::HardMix.id());
         // grit: a dual tip a sixtieth of the first's, thrown across the first's stroke (its
         // scatter by the first's size) farther than our jitter throws a stamp of its size: a spray,
@@ -5370,8 +5370,8 @@ mod tests {
 
     #[test]
     fn a_photoshop_presets_scatter_and_jitters_come_with_it() {
-        use procraft_engine::abr::{AbrBrush, AbrColor, AbrDynamics, AbrScatter, BY_PRESSURE};
-        use procraft_engine::brush::PressureCurve;
+        use menrva_engine::abr::{AbrBrush, AbrColor, AbrDynamics, AbrScatter, BY_PRESSURE};
+        use menrva_engine::brush::PressureCurve;
         let a = AbrBrush {
             name: "Leaves".into(),
             hardness: Some(0.5),
@@ -5424,7 +5424,7 @@ mod tests {
 
     #[test]
     fn a_photoshop_presets_noise_speckles_its_soft_parts_where_no_texture_has_the_grain() {
-        use procraft_engine::abr::AbrBrush;
+        use menrva_engine::abr::AbrBrush;
         let a = AbrBrush {
             name: "Soft".into(),
             hardness: Some(0.0),
@@ -5434,7 +5434,7 @@ mod tests {
         };
         let b = abr_brush(&a);
         assert!(b.grain_each_stamp());
-        assert_eq!(b.setting("grain_blend") as u32, procraft_engine::brush::GRAIN_HEIGHT);
+        assert_eq!(b.setting("grain_blend") as u32, menrva_engine::brush::GRAIN_HEIGHT);
         // white noise: as many dark texels as light
         let pixels = &b.grain.source.as_ref().unwrap().pixels;
         let dark = pixels.iter().filter(|&&v| v < 128).count() as f32 / pixels.len() as f32;
@@ -5444,7 +5444,7 @@ mod tests {
 
     #[test]
     fn a_mirrored_photoshop_tip_comes_in_mirrored() {
-        use procraft_engine::abr::AbrTip;
+        use menrva_engine::abr::AbrTip;
         let t = AbrTip { name: String::new(), spacing: None, width: 3, height: 2, pixels: vec![1, 2, 3, 4, 5, 6] };
         assert_eq!(mirrored(&t, (true, false)).pixels, [3, 2, 1, 6, 5, 4]);
         assert_eq!(mirrored(&t, (false, true)).pixels, [4, 5, 6, 1, 2, 3]);
@@ -5489,7 +5489,7 @@ mod tests {
                 b.grain.image = None;
                 b.grain.source = Some(source);
                 b.grain.depth = depth.clamp(0.0, 1.0);
-                b.set_setting("grain_scale", width as f32 * scale / procraft_engine::studio::MAX_GRAIN_SCALE);
+                b.set_setting("grain_scale", width as f32 * scale / menrva_engine::studio::MAX_GRAIN_SCALE);
             }
         }
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
@@ -5600,16 +5600,16 @@ mod tests {
     /// it takes, and how much of that is the previews (drawn a piece at a time, each waited for, so
     /// a weak GPU's driver never stops one), the other pictures and the file: writing the file adds
     /// little to making the pictures. Absolute numbers:
-    /// `cargo test -p procraft-core --lib brush_library_export_time -- --ignored --nocapture`.
+    /// `cargo test -p menrva-core --lib brush_library_export_time -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn brush_library_export_time() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 200);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 200);
-            st.view = Some(procraft_engine::view::View::fit((200, 200), (200, 200)));
+            st.view = Some(menrva_engine::view::View::fit((200, 200), (200, 200)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -5670,16 +5670,16 @@ mod tests {
     /// so it is written quicker than with none shown (its other pictures take the rest of the
     /// time). Prints both times and what the kept strokes hold. Bounds: nine in ten of the kept
     /// strokes taken, and quicker than with none shown.
-    /// `cargo test -p procraft-core --lib brush_library_export_after_its_previews_were_shown -- --ignored --nocapture`.
+    /// `cargo test -p menrva-core --lib brush_library_export_after_its_previews_were_shown -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn brush_library_export_after_its_previews_were_shown() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 200);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 200);
-            st.view = Some(procraft_engine::view::View::fit((200, 200), (200, 200)));
+            st.view = Some(menrva_engine::view::View::fit((200, 200), (200, 200)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -5735,8 +5735,8 @@ mod tests {
     /// their own, a soft tip, a low flow in a glaze that builds up, tapers that fade, wet mix and
     /// opacity jitter).
     fn soft_brush_file() -> Vec<u8> {
-        use procraft_engine::keyed::Builder;
-        use procraft_engine::plist::Value;
+        use menrva_engine::keyed::Builder;
+        use menrva_engine::plist::Value;
         let mut b = Builder::new();
         let root = b.reserve();
         let curve = |b: &mut Builder, points: &[(f32, f32)]| {
@@ -5788,14 +5788,14 @@ mod tests {
             ("taperVersion", Value::Int(1)),
         ]);
         b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], fields);
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("Brush.archive", &b.finish(root));
         zip.finish()
     }
 
     #[test]
     fn a_soft_brush_file_s_softening_keys_read_as_what_they_say() {
-        use procraft_engine::brush::{PressureCurve, Rendering};
+        use menrva_engine::brush::{PressureCurve, Rendering};
         let b = brush_from(&brushfile::read(&soft_brush_file()).unwrap());
         for (key, want) in [
             ("pressure_opacity", 1.0),
@@ -5844,7 +5844,7 @@ mod tests {
     /// taking away along its opacity curve) through the opacity range, held to 0.01..1, to the
     /// power 2.5, times what the transfer lets through (its amount taking away along its curve).
     fn reference_stamp_alpha(b: &Brush, p: f32) -> f32 {
-        use procraft_engine::brush::PressureCurve;
+        use menrva_engine::brush::PressureCurve;
         let amount = b.setting("pressure_opacity");
         let c = b.opacity_curve.eval(p);
         let pressed = if amount >= 0.0 { 1.0 - amount * (1.0 - c) } else { 1.0 + amount * c };
@@ -5856,16 +5856,16 @@ mod tests {
 
     /// `brush`'s stamps along a line from x 50 to 450, the pen pressing as `pressure` says at each
     /// share of the way, taken as it comes (no lag, no speed).
-    fn pressed_line(brush: &Brush, pressure: impl Fn(f32) -> f32) -> Vec<procraft_engine::stroke::Stamp> {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::input::{Pointer, Sample};
+    fn pressed_line(brush: &Brush, pressure: impl Fn(f32) -> f32) -> Vec<menrva_engine::stroke::Stamp> {
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::input::{Pointer, Sample};
         let samples: Vec<Sample> = (0..=200)
             .map(|i| {
                 let t = i as f32 / 200.0;
                 Sample::at(Vec2::new(50.0 + 400.0 * t, 100.0), pressure(t), f64::from(i) * 4.0)
             })
             .collect();
-        let mut s = procraft_engine::stroke::StrokeBuilder::new(brush.clone(), 40.0, Pointer::Stylus).steady();
+        let mut s = menrva_engine::stroke::StrokeBuilder::new(brush.clone(), 40.0, Pointer::Stylus).steady();
         s.add(&samples);
         s.finish()
     }
@@ -6073,11 +6073,11 @@ mod tests {
     const IBIS_NAMELESS: &str = "SVBCWgACIuBjZGBiYmBgDGAAkgwM6oJAQsdxAQOD0wcGBvsGCLZRvs4Fwk5bGBjsfM6ctZecOWuFAgNILVyNPQMCgPikAnQ9UL7AUxNfPwaxxK9n197YFt2kHQQSW+rP4LjyYTQrv+qR5I+3SzxBCv8DAcgNtkD3OSzAagVWfbgBEwrPLrPiKkwQ5mdkhWhiQPf8WwEA";
 
     fn ibis_code(base64: &str) -> Vec<u8> {
-        procraft_engine::base64::decode(base64).unwrap()
+        menrva_engine::base64::decode(base64).unwrap()
     }
 
     fn ibis(base64: &str) -> Brush {
-        ibis_brush(&procraft_engine::ibis::read_code(&ibis_code(base64)).unwrap())
+        ibis_brush(&menrva_engine::ibis::read_code(&ibis_code(base64)).unwrap())
     }
 
     /// A picture of `codes` side by side, each 4 pixels a module, black on a white ground with room
@@ -6262,9 +6262,9 @@ mod tests {
     /// where they are switched on.
     #[test]
     fn an_ibis_brush_thins_and_fades_by_pressure_as_its_app_does() {
-        use procraft_engine::brush::FLOW_POWER;
-        use procraft_engine::geom::Vec2;
-        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        use menrva_engine::brush::FLOW_POWER;
+        use menrva_engine::geom::Vec2;
+        let mut i = menrva_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
         i.pattern_opacity = 1.0;
         let bent = vec![Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.2), Vec2::new(1.0, 1.0)];
         for (curves, on) in [(false, 0), (true, 0), (true, IBIS_THICKNESS_CURVE | IBIS_OPACITY_CURVE)] {
@@ -6310,7 +6310,7 @@ mod tests {
     /// its app's settings go; and a brush whose size slider starts where it stands thins below that.
     #[test]
     fn an_ibis_brush_fades_by_speed_and_thins_below_its_slider_s_least() {
-        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        let mut i = menrva_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
         (i.speed_thickness, i.speed_opacity) = (0.0, -1.04);
         let b = ibis_brush(&i);
         assert!((b.setting("speed_opacity") - 1.04).abs() < 1e-4, "{}", b.setting("speed_opacity"));
@@ -6332,9 +6332,9 @@ mod tests {
     /// pictures (stamps laid by this test).
     #[test]
     fn an_ibis_brush_s_quick_zigzag_thins_and_fades_where_the_hand_is_quick() {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::input::{Pointer, Sample};
-        use procraft_engine::stroke::StrokeBuilder;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::input::{Pointer, Sample};
+        use menrva_engine::stroke::StrokeBuilder;
         let corners = [(40.0_f32, 40.0_f32), (252.0, 252.0), (120.0, 60.0), (332.0, 272.0)];
         // its app at the middle of the middle leg, where the hand is at its quickest there: the
         // leg's length times pi over twice its time, and g = (that - 500) / 2000
@@ -6342,7 +6342,7 @@ mod tests {
         let g = (quickest - 500.0) / 2000.0;
         let mut off = Vec::new();
         for across in [8.0_f32, 1.0] {
-            let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+            let mut i = menrva_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
             (i.thickness, i.min_thickness, i.opacity, i.pattern_opacity) = (across, 1.0, 1.0, 1.0);
             (i.speed_thickness, i.speed_opacity, i.pressure_thickness, i.pressure_opacity) = (-0.5, -1.0, 0.0, 0.0);
             let b = ibis_brush(&i);
@@ -6507,10 +6507,10 @@ mod tests {
 
     #[test]
     fn what_an_ibis_brush_uses_that_our_engine_leaves_out_is_said_once_for_a_picture() {
-        use procraft_engine::ibis::IbisKind;
-        let plain = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        use menrva_engine::ibis::IbisKind;
+        let plain = menrva_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
         assert_eq!(ibis_left_out(&plain), Vec::<&str>::new());
-        let moved = |f: &dyn Fn(&mut procraft_engine::ibis::IbisBrush)| {
+        let moved = |f: &dyn Fn(&mut menrva_engine::ibis::IbisBrush)| {
             let mut i = plain.clone();
             f(&mut i);
             ibis_left_out(&i)
@@ -6569,20 +6569,20 @@ mod tests {
         );
         assert_eq!(reading.notice_title().as_deref(), Some("Drawn by the built-in reader"));
         // two plain ones
-        let plain = procraft_engine::ibis::read_code(&xd).unwrap();
+        let plain = menrva_engine::ibis::read_code(&xd).unwrap();
         assert!(ibis_note(&[plain.clone(), plain]).is_some_and(|n| n.starts_with(
             "The built-in reader drew these brushes on a round tip of its own. Turn on ibisPaint brushes"
         )));
         assert_eq!(ibis_note(&[]), None);
     }
 
-    /// With `IBIS_KNOWN=<folder>` (see `procraft_engine::ibis`'s known exports test), each export of
+    /// With `IBIS_KNOWN=<folder>` (see `menrva_engine::ibis`'s known exports test), each export of
     /// the series made a brush of ours: what changed from the one before, where it lands in our
     /// brush, and the note for what it uses that we leave out, printed; each control the built-in
     /// reader draws must move its place in our brush, and each it leaves out must be in the note.
     #[test]
     fn known_exports_land_where_our_brush_keeps_each_or_in_the_note() {
-        use procraft_engine::ibis::IbisBrush;
+        use menrva_engine::ibis::IbisBrush;
         let Some(dir) = std::env::var_os("IBIS_KNOWN").map(std::path::PathBuf::from) else { return };
         let ours = |b: &Brush| -> Vec<(&'static str, String)> {
             let settings =
@@ -6649,7 +6649,7 @@ mod tests {
         for line in log.lines() {
             let tag = line.split_whitespace().next().unwrap_or_default();
             let Ok(bytes) = std::fs::read(dir.join("bin").join(format!("{tag}.bin"))) else { continue };
-            let i = procraft_engine::ibis::read_code(&bytes).unwrap_or_else(|| panic!("{tag} doesn't read"));
+            let i = menrva_engine::ibis::read_code(&bytes).unwrap_or_else(|| panic!("{tag} doesn't read"));
             let b = ibis_brush(&i);
             if let Some((was_i, was_b)) = &last {
                 let (before, after) = (ours(was_b), ours(&b));
@@ -6671,7 +6671,7 @@ mod tests {
     #[test]
     fn an_ibis_brush_of_known_settings_comes_in_with_each_where_it_belongs() {
         // the numbers of an export with every control moved, each in the field it was read into
-        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        let mut i = menrva_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
         i.opacity = 0.5;
         i.pattern_opacity = 0.41;
         (i.pressure_thickness, i.pressure_opacity) = (-1.53, 0.8);

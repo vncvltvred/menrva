@@ -1,7 +1,7 @@
 //! Hypothetical virtual-film experiments. No CanvasSession, layer, brush,
 //! pigment identity, document or file owner is reachable from this panel.
 use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     paint_film_lab::{self as lab, Film, LabError, MediumState},
     tr,
 };

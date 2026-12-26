@@ -5,7 +5,7 @@ use egui::{
     Color32, ColorImage, Context, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     UiBuilder, Vec2, pos2, vec2,
 };
-use procraft_core::{
+use menrva_core::{
     CanvasSession, ScientificSnapshot, ScientificSnapshotError, ScientificSource,
     scientific_analysis::{
         self as analysis, AlphaPolicy, AnalysisOptions, Encoding, Level, Region, RegionContrast, Report,
@@ -338,7 +338,7 @@ pub(crate) struct Atelier {
     pigment: crate::scientific_pigment_panel::PigmentPanel,
     pigment_preview_allowed: bool,
     pigment_preview: Option<u32>,
-    region_palette: Option<(RegionBox, procraft_core::ScientificRegionPalette)>,
+    region_palette: Option<(RegionBox, menrva_core::ScientificRegionPalette)>,
     region_palette_status: String,
 }
 impl Default for Atelier {
@@ -536,7 +536,7 @@ impl Atelier {
 
     /// Exact immutable local draft only. A separate native owner must
     /// explicitly admit it on a fresh material layer; no automatic binding.
-    pub(crate) fn prepared_spectral_palette(&self) -> Option<Arc<procraft_core::spectral_palette::Palette>> {
+    pub(crate) fn prepared_spectral_palette(&self) -> Option<Arc<menrva_core::spectral_palette::Palette>> {
         self.pigment.prepared_palette()
     }
     #[cfg(test)]
@@ -560,7 +560,7 @@ impl Atelier {
         &mut self,
         ctx: &Context,
         session: &Arc<CanvasSession>,
-        palettes: Option<&procraft_core::Palettes>,
+        palettes: Option<&menrva_core::Palettes>,
     ) -> bool {
         self.read(ctx, session);
         let screen = ctx.content_rect();
@@ -823,7 +823,7 @@ impl Atelier {
             picture(ui, img, 600., 250., Sense::hover());
         }
     }
-    fn region_page(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, palettes: Option<&procraft_core::Palettes>) {
+    fn region_page(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, palettes: Option<&menrva_core::Palettes>) {
         let Some(ready) = &self.ready else {
             return;
         };
@@ -942,7 +942,7 @@ impl Atelier {
             }
             if let Some((_, draft)) = &self.region_palette {
                 for entry in draft.entries() {
-                    if let Some(c) = procraft_core::munsell::chips().get(entry.nearest) {
+                    if let Some(c) = menrva_core::munsell::chips().get(entry.nearest) {
                         ui.horizontal_wrapped(|ui| {
                             for rgb in [entry.rgb, c.rgb] {
                                 let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
@@ -956,7 +956,7 @@ impl Atelier {
                                 "#{:06X} · w{} → {} #{:06X} · ΔE00 {:.3}",
                                 entry.rgb,
                                 entry.weight,
-                                procraft_core::munsell::notation(c),
+                                menrva_core::munsell::notation(c),
                                 c.rgb,
                                 entry.delta_e00
                             ));

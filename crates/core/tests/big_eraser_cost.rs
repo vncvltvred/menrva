@@ -13,9 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_core::{CanvasSession, PenSample, PointerKind, ToolKind, TouchMove};
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::{CanvasSession, PenSample, PointerKind, ToolKind, TouchMove};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 const SIDE: (u32, u32) = (1080, 2400);
 const BIG_MOST: f64 = 4.0;

@@ -1,4 +1,4 @@
-//! The iPad app's sliders laid out by hand (`ios/ProCraft`): a `ZStack(alignment: .leading)` whose
+//! The iPad app's sliders laid out by hand (`ios/Menrva`): a `ZStack(alignment: .leading)` whose
 //! parts are placed by `.offset(x:)` from its leading edge, framed to the row's width. A stack is
 //! only as wide as its widest part, and a frame centres what it holds unless told otherwise: where
 //! no part spans the row (a track drawn short of its ends, the blue and grey halves of a slider
@@ -61,7 +61,7 @@ fn swift_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn the_ipad_s_sliders_laid_out_by_offsets_start_at_their_row_s_edge() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ios/ProCraft");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ios/Menrva");
     let mut files = Vec::new();
     swift_files(&root, &mut files);
     files.sort();

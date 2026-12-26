@@ -4,7 +4,7 @@
 //! face), the design sliders and the attributes. As the Android app's (ui/TextUi.kt); the core
 //! lays the text out and draws it.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Key, KeyboardShortcut, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke,
     TextureHandle, TextureOptions, UiBuilder, Vec2, pos2, vec2,
 };
-use procraft_core::{
+use menrva_core::{
     CanvasSession, TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextRunInfo, TextSide, TextStyleChange,
 };
 
@@ -86,17 +86,17 @@ pub(crate) fn fonts_ready() {
     static READY: OnceLock<()> = OnceLock::new();
     READY.get_or_init(|| {
         for &(_, bytes) in &crate::look::INTER_FACES {
-            procraft_core::add_text_font(bytes.to_vec());
+            menrva_core::add_text_font(bytes.to_vec());
         }
         // the generic families pointed at the system's own as they are read
-        procraft_core::add_system_text_fonts();
-        procraft_core::set_text_font_folder(fonts_dir().to_string_lossy().into_owned());
+        menrva_core::add_system_text_fonts();
+        menrva_core::set_text_font_folder(fonts_dir().to_string_lossy().into_owned());
     });
 }
 
 /// Every typeface on offer: the core's, those imported among them.
 fn families() -> Vec<Family> {
-    procraft_core::text_typefaces().into_iter().map(|t| Family { name: t.name, family: t.family }).collect()
+    menrva_core::text_typefaces().into_iter().map(|t| Family { name: t.name, family: t.family }).collect()
 }
 
 /// What the editor says to the app.
@@ -484,10 +484,10 @@ impl TextEditor {
         self.rasterize.ask(Asking {
             title: tr("Rasterize this text layer?").into(),
             message: tr("Its text can't be edited afterwards; you can paint on it.").into(),
-            action: procraft_core::tr("Edit Text").into(),
+            action: menrva_core::tr("Edit Text").into(),
             icon: None,
             destructive: false,
-            extra: Some(procraft_core::tr("Rasterize").into()),
+            extra: Some(menrva_core::tr("Rasterize").into()),
             first: None,
             alone: false,
         });
@@ -576,11 +576,11 @@ impl TextEditor {
         let (start, end) = (self.chosen.0.min(self.chosen.1), self.chosen.0.max(self.chosen.1));
         let key = (info.clone(), (start, end));
         if self.geometry.as_ref().is_none_or(|g| g.key != key) {
-            let b = procraft_core::text_box(info.clone());
+            let b = menrva_core::text_box(info.clone());
             let bounds = [0, 1, 2, 3].map(|i| b.get(i).copied().unwrap_or(0.0));
-            let start_at = procraft_core::text_caret(info.clone(), start as u32);
+            let start_at = menrva_core::text_caret(info.clone(), start as u32);
             let end_at =
-                if end == start { start_at.clone() } else { procraft_core::text_caret(info.clone(), end as u32) };
+                if end == start { start_at.clone() } else { menrva_core::text_caret(info.clone(), end as u32) };
             self.geometry = Some(Geometry { key: key.clone(), bounds, start: start_at, end: end_at });
         }
         let g = self.geometry.as_ref()?;
@@ -594,7 +594,7 @@ impl TextEditor {
         let (from, to) = (caret(&g.start), caret(&g.end));
         if start != end && self.ring.as_ref().is_none_or(|(k, _)| *k != key) {
             let max = ctx.input(|i| i.max_texture_side) as u32;
-            let picture = procraft_core::draw_chosen_text(info.clone(), start as u32, end as u32, BOX_LINE)
+            let picture = menrva_core::draw_chosen_text(info.clone(), start as u32, end as u32, BOX_LINE)
                 .filter(|p| p.width <= max && p.height <= max)
                 .map(|p| {
                     let image =
@@ -1053,7 +1053,7 @@ impl TextEditor {
         corners: CornerRadius,
     ) {
         let inside = Self::card(ui, rect, "Style", corners);
-        let rows: Vec<(String, String, String, bool)> = procraft_core::text_styles()
+        let rows: Vec<(String, String, String, bool)> = menrva_core::text_styles()
             .into_iter()
             .map(|s| (s.clone(), info.font.clone(), s.clone(), s == info.style))
             .collect();
@@ -1154,12 +1154,12 @@ impl TextEditor {
                 width: 0.0,
                 runs: Vec::new(),
             };
-            let b = procraft_core::text_box(info.clone());
+            let b = menrva_core::text_box(info.clone());
             let (w, h) = (
                 b.get(2).copied().unwrap_or(1.0).ceil().clamp(1.0, 4096.0),
                 b.get(3).copied().unwrap_or(1.0).ceil().clamp(1.0, 1024.0),
             );
-            let rgba = procraft_core::draw_text(info, w as u32, h as u32);
+            let rgba = menrva_core::draw_text(info, w as u32, h as u32);
             let image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
             Some((ctx.load_texture(format!("face {name}"), image, TextureOptions::LINEAR), vec2(w, h) / ppp))
         });
@@ -1374,7 +1374,7 @@ impl TextEditor {
         // kept in the fonts folder by the core (a file that isn't a font is dropped)
         let mut kept = picked.iter().filter_map(|from| {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            procraft_core::import_text_font(std::fs::read(from).ok()?, name)
+            menrva_core::import_text_font(std::fs::read(from).ok()?, name)
         });
         let first = kept.next()?;
         let more = kept.count() > 0;

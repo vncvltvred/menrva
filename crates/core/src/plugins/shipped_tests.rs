@@ -25,7 +25,7 @@ fn file(id: &str, name: &str, version: &str) -> Vec<u8> {
         r#"(func (export "procraft_start") (result i32) i32.const 0)
         (func (export "procraft_message") (param i32 i32) (result i32) i32.const 0)"#,
     );
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, &module);
     zip.finish()

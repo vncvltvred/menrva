@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 
 use crate::CanvasSession;
 use crate::tests::sample;
@@ -100,8 +100,8 @@ fn opened_bare(dir: &Path) -> std::sync::Arc<CanvasSession> {
 }
 
 /// A window's picture, `w` × `h`, for frames to be drawn into.
-fn window(gpu: &Gpu, w: u32, h: u32) -> procraft_gpu::wgpu::TextureView {
-    use procraft_gpu::wgpu;
+fn window(gpu: &Gpu, w: u32, h: u32) -> menrva_gpu::wgpu::TextureView {
+    use menrva_gpu::wgpu;
     gpu.device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("window"),
@@ -146,9 +146,9 @@ fn open_once(dir: &Path, brushes: &Path, gpu: &Gpu, ahead: bool) -> [f64; 5] {
     while s.frames_drawn() == 0 && frames < 500 {
         s.draw(
             &view,
-            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
             (1600, 2560),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             Instant::now(),
         );
         gpu.flush();
@@ -159,7 +159,7 @@ fn open_once(dir: &Path, brushes: &Path, gpu: &Gpu, ahead: bool) -> [f64; 5] {
     [read, brushed, made, first, f64::from(frames)]
 }
 
-/// `cargo test -p procraft-core --lib --release opening_an_artwork_costs -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib --release opening_an_artwork_costs -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn opening_an_artwork_costs() {
@@ -215,7 +215,7 @@ fn opening_an_artwork_costs() {
 
 /// One 3000 × 4000 layer's opening, step by step, as the readers' threads take it: its file decoded,
 /// hashed, its painted rectangle found, its compressed copy made; and its history's text read.
-/// `cargo test -p procraft-core --lib --release a_layer_s_opening_costs -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib --release a_layer_s_opening_costs -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn a_layer_s_opening_costs() {
@@ -238,18 +238,18 @@ fn a_layer_s_opening_costs() {
     let painted = best(&|| {
         std::hint::black_box(crate::layer_ops::painted_rect(&px, w));
     });
-    let copy = best(&|| drop(procraft_gpu::ReadyToPark::of(&px, w, h)));
+    let copy = best(&|| drop(menrva_gpu::ReadyToPark::of(&px, w, h)));
     println!(
         "a {w}x{h} layer ({} KB as a file): decoded {decode:.0} ms, hashed {hash:.0} ms, painted rectangle {painted:.0} ms, \
          compressed copy {copy:.0} ms",
         png.len() >> 10
     );
     let bytes: Vec<u8> = (0..16usize << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    let text = procraft_engine::base64::encode(&bytes);
+    let text = menrva_engine::base64::encode(&bytes);
     let crc = best(&|| {
-        std::hint::black_box(procraft_engine::zip::crc32(&bytes));
+        std::hint::black_box(menrva_engine::zip::crc32(&bytes));
     });
-    let unbase = best(&|| drop(procraft_engine::base64::decode(&text)));
+    let unbase = best(&|| drop(menrva_engine::base64::decode(&text)));
     println!("16 MB of history: its checksum {crc:.0} ms, its text decoded {unbase:.0} ms");
 }
 
@@ -269,7 +269,7 @@ fn a_layer_going_up_with_its_copy_is_looked_through_for_where_it_is_painted_once
         ("all over", vec![200u8; (w * h * 4) as usize]),
         ("nowhere", vec![0u8; (w * h * 4) as usize]),
     ] {
-        let copy = procraft_gpu::ReadyToPark::of(&px, w, h);
+        let copy = menrva_gpu::ReadyToPark::of(&px, w, h);
         assert_eq!(copy.painted(), crate::layer_ops::painted_rect(&px, w), "{name}");
     }
     // timed on a big layer: what taking it from the copy spares
@@ -287,7 +287,7 @@ fn a_layer_going_up_with_its_copy_is_looked_through_for_where_it_is_painted_once
     let looked = best(&|| {
         std::hint::black_box(crate::layer_ops::painted_rect(&big, bw));
     });
-    let copied = best(&|| drop(std::hint::black_box(procraft_gpu::ReadyToPark::of(&big, bw, bh))));
+    let copied = best(&|| drop(std::hint::black_box(menrva_gpu::ReadyToPark::of(&big, bw, bh))));
     println!("a {bw}x{bh} layer: its compressed copy {copied:.0} ms; looking it through again {looked:.0} ms, spared");
     // opened with copies, every layer up: none is looked through apart from its copy
     let Ok(gpu) = Gpu::headless() else { return };
@@ -403,7 +403,7 @@ pub(crate) fn brushes_brought_in(name: &str, count: usize, side: usize) -> PathB
 /// brushes brought in (their files a week old) and a time-lapse of thousands of frames: the
 /// brushes opened (as each opening opens them), the library's lists the canvas's screen reads
 /// first, and the time-lapse's count.
-/// `cargo test -p procraft-core --lib --release opening_costs_beside_the_canvas -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib --release opening_costs_beside_the_canvas -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn opening_costs_beside_the_canvas() {

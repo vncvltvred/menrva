@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use procraft_core::{DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect, Plugins};
+use menrva_core::{DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect, Plugins};
 
 use crate::look::{Look, Weight, argb, pc, text};
 use crate::panel::{self, PANEL_TITLE};
@@ -44,7 +44,7 @@ impl Drawn {
         };
         self.gone = None;
         let screen = ctx.content_rect();
-        let k = panel::part_scale(ctx, procraft_core::InterfacePart::Floating);
+        let k = panel::part_scale(ctx, menrva_core::InterfacePart::Floating);
         let top = screen.top() + panel::bar_shown(ctx) + MARGIN;
         // as big as it asked, kept to the window; the plugin draws for the size it shows at
         let most =
@@ -69,7 +69,7 @@ impl Drawn {
                 &painter,
                 done_at,
                 Align2::RIGHT_CENTER,
-                procraft_core::tr("Done"),
+                menrva_core::tr("Done"),
                 17.0,
                 Weight::Regular,
                 argb(pc::ACCENT),
@@ -212,7 +212,7 @@ pub fn web_card(
         return false;
     };
     let screen = ctx.content_rect();
-    let k = panel::part_scale(ctx, procraft_core::InterfacePart::Floating);
+    let k = panel::part_scale(ctx, menrva_core::InterfacePart::Floating);
     let top = screen.top() + panel::bar_shown(ctx) + MARGIN;
     // its page in the system's web view, under the panel's bar, where one starts
     let page = vec2(web.width.clamp(80.0, 1200.0), web.height.clamp(60.0, 1200.0));
@@ -244,7 +244,7 @@ pub fn web_card(
             &painter,
             done_at,
             Align2::RIGHT_CENTER,
-            procraft_core::tr("Done"),
+            menrva_core::tr("Done"),
             17.0,
             Weight::Regular,
             argb(pc::ACCENT),
@@ -254,7 +254,7 @@ pub fn web_card(
         }
         if !viewed {
             let said_at = pos2(rect.left() + 24.0, rect.top() + BAR + 22.0);
-            let said = procraft_core::tr("This panel needs a web view");
+            let said = menrva_core::tr("This panel needs a web view");
             text(&painter, said_at, Align2::LEFT_CENTER, said, 17.0, Weight::Regular, argb(PANEL_TITLE));
         }
     });

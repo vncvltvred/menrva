@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::Shared;
 use crate::frame::{configure, configure_with, screen_profile};
@@ -32,7 +32,7 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             // told if no canvas was made (a device lost again and again as one was)
             let mut st = shared.lock();
             if st.canvas.is_none() && st.error.is_none() {
-                st.error = Some(procraft_gpu::GpuError::Lost.to_string());
+                st.error = Some(menrva_gpu::GpuError::Lost.to_string());
             }
             while !st.stop {
                 shared.wake.wait(&mut st);
@@ -53,7 +53,7 @@ enum Ended {
     Lost,
     /// The canvas couldn't be made on the device (as the error says), and the app isn't told yet:
     /// Vulkan's, made on OpenGL ES instead where it can be (see `device::lost::canvas_failed`).
-    Failed(procraft_gpu::GpuError),
+    Failed(menrva_gpu::GpuError),
 }
 
 impl From<crate::frame_loop::Ended> for Ended {
@@ -62,7 +62,7 @@ impl From<crate::frame_loop::Ended> for Ended {
             crate::frame_loop::Ended::Stopped => Ended::Stopped,
             crate::frame_loop::Ended::Lost => Ended::Lost,
             crate::frame_loop::Ended::Unshown => {
-                Ended::Failed(procraft_gpu::GpuError::Failed(crate::frame_loop::UNSHOWN.to_owned()))
+                Ended::Failed(menrva_gpu::GpuError::Failed(crate::frame_loop::UNSHOWN.to_owned()))
             }
         }
     }
@@ -70,7 +70,7 @@ impl From<crate::frame_loop::Ended> for Ended {
 
 /// The canvas couldn't be made (`e`), and nothing else is to be tried: the app is told. False (the
 /// window draws nothing again).
-fn told(shared: &Shared, e: &procraft_gpu::GpuError) -> bool {
+fn told(shared: &Shared, e: &menrva_gpu::GpuError) -> bool {
     shared.tell_canvas_failed(e);
     false
 }
@@ -197,7 +197,7 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         // waited for, and what went wrong there taken as if it went wrong here
         match shared.canvas_for_window() {
             Ok(()) => {}
-            Err(procraft_gpu::GpuError::Lost) => return Ended::Lost,
+            Err(menrva_gpu::GpuError::Lost) => return Ended::Lost,
             Err(e) => {
                 let retried = shared.lock().gpu.as_ref().is_some_and(|gpu| crate::device::canvas_retried(gpu, &e));
                 if retried {
@@ -249,14 +249,14 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
 /// refreshes as the system tells them.
 struct WindowScreen {
     surface: wgpu::Surface<'static>,
-    queue: procraft_gpu::Queue,
+    queue: menrva_gpu::Queue,
     gpu: Gpu,
     caps: Option<wgpu::SurfaceCapabilities>,
     config: Option<wgpu::SurfaceConfiguration>,
     /// The work sent up to the frames shown, until the GPU is through it (see
     /// [`crate::frame_loop::Screen::behind`]): on OpenGL ES, and on weak GPUs, a frame is drawn while
     /// the GPU is still at the last one, where that laid light work (see [`crate::frame_loop::InFlight`]).
-    in_flight: crate::frame_loop::InFlight<procraft_gpu::Sent>,
+    in_flight: crate::frame_loop::InFlight<menrva_gpu::Sent>,
     #[cfg(target_os = "android")]
     refreshes: Option<crate::window::Refreshes>,
     /// The screen's refreshes as the iPad app's display link tells them (see `told_refreshes.rs`).

@@ -1127,13 +1127,13 @@ fn unreadable_said(count: usize, folder: &Path) -> String {
     let at = folder.display();
     if count == 1 {
         format!(
-            "An artwork can't be read by this version of ProCraft, so the gallery doesn't show it. It may \
+            "An artwork can't be read by this version of Menrva, so the gallery doesn't show it. It may \
              have been saved by a newer version, or be damaged. Nothing in it has been changed: it is kept \
              as it is, in {at}."
         )
     } else {
         format!(
-            "{count} artworks can't be read by this version of ProCraft, so the gallery doesn't show them. \
+            "{count} artworks can't be read by this version of Menrva, so the gallery doesn't show them. \
              They may have been saved by a newer version, or be damaged. Nothing in them has been changed: \
              they are kept as they are, in {at}."
         )
@@ -1906,11 +1906,11 @@ pub enum ZipKind {
 
 #[uniffi::export]
 pub fn zip_file_kind(path: String) -> ZipKind {
-    let Some(names) = procraft_engine::zip::names_in_file(Path::new(&path)) else { return ZipKind::NotZip };
+    let Some(names) = menrva_engine::zip::names_in_file(Path::new(&path)) else { return ZipKind::NotZip };
     let names = || names.iter().map(String::as_str);
     if crate::brush_files::brush_names(names()) {
         ZipKind::Brushes
-    } else if names().any(|n| n.rsplit('/').next() == Some(procraft_engine::palette::SWATCHES_ENTRY)) {
+    } else if names().any(|n| n.rsplit('/').next() == Some(menrva_engine::palette::SWATCHES_ENTRY)) {
         ZipKind::Swatches
     } else if crate::scene3d::is_model_artwork(names()) {
         ZipKind::ModelArtwork
@@ -1945,7 +1945,7 @@ fn artwork_file_entry(name: &str) -> bool {
 /// kept in `dir`). Still read; artworks are shared as packages now.
 #[uniffi::export]
 pub fn unpack_artwork_file(path: String, dir: String) -> bool {
-    let Some(zip) = procraft_engine::zip::ZipReader::open(Path::new(&path)) else { return false };
+    let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&path)) else { return false };
     if !zip.names().any(|n| n == ARTWORK_FILE) {
         return false;
     }
@@ -1987,7 +1987,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = |name: &str, entries: &[(&str, &str)]| {
-            let mut w = procraft_engine::zip::ZipWriter::new();
+            let mut w = menrva_engine::zip::ZipWriter::new();
             for (n, b) in entries {
                 w.add(n, b.as_bytes());
             }
@@ -2041,7 +2041,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("procraft-zip-kind-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let zip = |file: &str, entries: &[&str]| {
-            let mut w = procraft_engine::zip::ZipWriter::new();
+            let mut w = menrva_engine::zip::ZipWriter::new();
             for e in entries {
                 w.add(e, b"x");
             }

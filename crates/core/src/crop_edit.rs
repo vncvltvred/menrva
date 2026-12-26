@@ -7,9 +7,9 @@
 //! background's colour, the canvas as it would grow. The app draws those, the frame, the guides it
 //! snapped onto and the settings; Done crops (crop.rs).
 
-use procraft_engine::document::{LayerKind, canvas_edge_most};
-use procraft_engine::geom::Vec2;
-use procraft_engine::view::View;
+use menrva_engine::document::{LayerKind, canvas_edge_most};
+use menrva_engine::geom::Vec2;
+use menrva_engine::view::View;
 
 use crate::editor_steps::{Change, EditorSteps, going, once};
 use crate::{CanvasSession, State};
@@ -574,7 +574,7 @@ impl State {
     /// Turns the view by `by` radians on the screen about canvas point `about`, which keeps its
     /// place there; and so where a move of the view under way goes, and goes from.
     fn turn_view_about(&mut self, about: Vec2, by: f32) {
-        let turn = |v: &mut procraft_engine::view::View| {
+        let turn = |v: &mut menrva_engine::view::View| {
             let pivot = v.to_screen().apply(about);
             v.gesture(pivot, Vec2::ZERO, 1.0, by);
         };
@@ -1165,8 +1165,8 @@ mod tests {
 
     #[test]
     fn the_frame_snaps_within_25_points_whatever_the_zoom_and_shows_its_guides() {
-        use procraft_engine::geom::Affine;
-        use procraft_engine::view::View;
+        use menrva_engine::geom::Affine;
+        use menrva_engine::view::View;
         // (window pixels a point, window pixels a canvas pixel)
         for (display, zoom) in [(2.0, 1.0), (2.0, 0.25), (3.0, 0.5)] {
             let s = CanvasSession::new(2048, 2048);
@@ -1213,8 +1213,8 @@ mod tests {
     /// A session cropping a 400 x 300 canvas shown at `zoom` with its top left corner at window
     /// point (`x`, `y`), in a 1000 x 800 window.
     fn cropping(zoom: f32, x: f32, y: f32) -> std::sync::Arc<CanvasSession> {
-        use procraft_engine::geom::Affine;
-        use procraft_engine::view::View;
+        use menrva_engine::geom::Affine;
+        use menrva_engine::view::View;
         let s = CanvasSession::new(400, 300);
         s.crop_begin();
         let mut st = s.shared.lock();
@@ -1332,7 +1332,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.view_motion = None;
-            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::translate(
+            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::translate(
                 Vec2::new(300.0, 250.0),
             )));
             st.doc.background_visible = true;

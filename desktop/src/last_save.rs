@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
-use procraft_core::CanvasSession;
+use menrva_core::CanvasSession;
 
 /// The artwork open and its folder, as the window's loop last saw it.
 static OPEN: Mutex<Option<(Weak<CanvasSession>, String)>> = Mutex::new(None);
@@ -58,7 +58,7 @@ mod tests {
     /// there is nothing to save, and a save that can't be made says so rather than failing itself.
     #[test]
     fn the_artwork_open_is_saved_as_the_app_ends() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")) else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")) else { return };
         let dir = std::env::temp_dir().join(format!("procraft-last-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let folder = dir.to_string_lossy().into_owned();

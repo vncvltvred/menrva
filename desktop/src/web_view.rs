@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use procraft_core::{Plugins, WebPanel};
+use menrva_core::{Plugins, WebPanel};
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // its tests alone, off Linux
@@ -121,7 +121,7 @@ mod shown {
     use std::borrow::Cow;
     use std::sync::{Arc, Mutex};
 
-    use procraft_core::{Plugins, WebAnswer, WebPanel};
+    use menrva_core::{Plugins, WebAnswer, WebPanel};
     use wry::http::{Request, Response, header};
 
     use super::{DESKTOP_BRIDGE, SCHEME, WINDOW, core_url, shown_url};
@@ -241,7 +241,7 @@ mod in_library {
     use std::ffi::{c_ulong, c_void};
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use procraft_core::{Plugins, WebAnswer, WebPanel};
+    use menrva_core::{Plugins, WebAnswer, WebPanel};
 
     use super::loader::{Library, abi};
     use super::{DESKTOP_BRIDGE, SCHEME, core_url, shown_url};
@@ -470,7 +470,7 @@ mod tests {
         let (plugins, panel) = (Plugins::new(), panel());
         let key = key_of(&panel);
         // WebKitGTK not installed: the library didn't load, and the reason is passed on
-        let places = loader::places(Some(std::path::Path::new("/nowhere/bin/procraft")), None);
+        let places = loader::places(Some(std::path::Path::new("/nowhere/bin/menrva")), None);
         let Err(missing) = loader::find(&places) else { panic!("a library loaded from nowhere") };
         let Err(why) = in_library::Shown::make_in(Err(missing), Ok(1), &plugins, &panel, [0.0; 4], key.clone()) else {
             panic!("a view without its library")

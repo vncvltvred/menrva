@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Packages the desktop app for Linux into $DIST (default dist/), <arch> being this machine's:
 #
-#   procraft-<version>-linux-<arch>.AppImage   any distro with glibc as new as the build host's
-#   procraft-<version>-linux-<arch>.AppImage.zsync  eligible public tagged latest-channel releases only
-#   procraft-<version>-linux-<arch>.deb        Debian, Ubuntu, Mint, Pop!_OS, ...
-#   procraft-<version>-linux-<arch>.tar.gz     the plain tree (bin/, lib/, share/)
+#   menrva-<version>-linux-<arch>.AppImage   any distro with glibc as new as the build host's
+#   menrva-<version>-linux-<arch>.AppImage.zsync  eligible public tagged latest-channel releases only
+#   menrva-<version>-linux-<arch>.deb        Debian, Ubuntu, Mint, Pop!_OS, ...
+#   menrva-<version>-linux-<arch>.tar.gz     the plain tree (bin/, lib/, share/)
 #
 # Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb tar"]
 #
@@ -42,7 +42,7 @@ case "$ARCH" in
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-BASENAME="procraft-$VERSION-linux-$ARCH"
+BASENAME="menrva-$VERSION-linux-$ARCH"
 has() { case " $FORMATS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 if has appimage; then
   # Exact release identity is already resolved once by the workflow;
@@ -53,12 +53,12 @@ if has appimage; then
     command -v zsyncmake >/dev/null || { echo "error: eligible AppImage release needs zsyncmake (zsync package)" >&2; exit 1; }
   fi
 fi
-echo "==> ProCraft $VERSION for Linux $ARCH ($FORMATS)"
+echo "==> Menrva $VERSION for Linux $ARCH ($FORMATS)"
 
 if [ "$SKIP_BUILD" = 0 ]; then
   pkg-config --exists webkit2gtk-4.1 || { echo "error: WebKitGTK's headers missing (libwebkit2gtk-4.1-dev)" >&2; exit 1; }
   start=$SECONDS
-  (cd "$ROOT" && cargo build --release --locked -p procraft-desktop -p procraft-web-view)
+  (cd "$ROOT" && cargo build --release --locked -p menrva-desktop -p menrva-web-view)
   echo "==> Linux Cargo build: $((SECONDS-start))s"
 fi
 
@@ -66,8 +66,10 @@ fi
 WORK="$TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
-install -Dm755 "$TARGET_DIR/release/procraft" "$STAGE/usr/bin/procraft"
-strip "$STAGE/usr/bin/procraft" 2>/dev/null || true
+install -Dm755 "$TARGET_DIR/release/menrva" "$STAGE/usr/bin/menrva"
+strip "$STAGE/usr/bin/menrva" 2>/dev/null || true
+# A tiny owned compatibility launcher, not a second application binary.
+install -Dm755 "$HERE/procraft-launch" "$STAGE/usr/bin/procraft"
 # a plugin's web panel, loaded from ../lib/procraft/ beside the app where WebKitGTK is installed
 install -Dm644 "$TARGET_DIR/release/libprocraft_web_view.so" "$STAGE/usr/lib/procraft/libprocraft_web_view.so"
 strip --strip-unneeded "$STAGE/usr/lib/procraft/libprocraft_web_view.so" 2>/dev/null || true
@@ -75,14 +77,20 @@ install -Dm644 "$HERE/procraft.desktop" "$STAGE/usr/share/applications/procraft.
 install -Dm644 "$HERE/procraft.xml" "$STAGE/usr/share/mime/packages/procraft.xml"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
+# The new icon ID is primary; old desktop caches still resolve the same icon.
+for icon in "$STAGE"/usr/share/icons/hicolor/*/apps/menrva.png; do
+  [ -f "$icon" ] || { echo "error: missing Menrva app icon" >&2; exit 1; }
+  cp "$icon" "$(dirname "$icon")/procraft.png"
+done
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   install -Dm644 "$ROOT/$f" "$STAGE/usr/share/doc/procraft/$f"
 done
 # Execute the exact staged binary, not an unstripped Cargo sibling.
 # Both the desktop and its linked core must report this tag. No GUI or
 # user configuration is opened by this command.
-"$STAGE/usr/bin/procraft" --verify-release "$VERSION"
-if "$STAGE/usr/bin/procraft" --verify-release "$VERSION-mismatch"; then
+"$STAGE/usr/bin/menrva" --verify-release "$VERSION"
+"$STAGE/usr/bin/procraft" --verify-release "$VERSION"  # exact same sibling via compatibility launcher
+if "$STAGE/usr/bin/menrva" --verify-release "$VERSION-mismatch"; then
   echo "error: release identity check accepted wrong version" >&2; exit 1
 else
   status=$?; [ "$status" = 78 ] || { echo "error: release mismatch crashed or exited $status" >&2; exit 1; }
@@ -114,7 +122,7 @@ fi
 
 # ---- AppImage ------------------------------------------------------------------------------------
 if has appimage; then
-  APPDIR="$WORK/ProCraft.AppDir"
+  APPDIR="$WORK/Menrva.AppDir"
   # AppImage is last: all formats needing the shared tree are complete.
   # Transfer its ownership, rather than retaining a second large copy.
   mv "$STAGE" "$APPDIR"
@@ -127,8 +135,8 @@ if has appimage; then
   # Only the AppImage entry gets these keys; deb and tar remain unchanged.
   python3 "$HERE/appimage-update.py" desktop "$VERSION" "$ARCH" >>"$APPDIR/procraft.desktop"
   desktop-file-validate "$APPDIR/procraft.desktop"
-  cp "$ROOT/assets/app-icon/hicolor/256x256/apps/procraft.png" "$APPDIR/procraft.png"
-  ln -s procraft.png "$APPDIR/.DirIcon"
+  cp "$ROOT/assets/app-icon/hicolor/256x256/apps/menrva.png" "$APPDIR/menrva.png"
+  ln -s menrva.png "$APPDIR/.DirIcon"
   TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
   if [ -z "$TOOL" ]; then
     TOOL="$TARGET_DIR/appimagetool-$ARCH.AppImage"

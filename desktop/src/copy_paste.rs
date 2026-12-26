@@ -2,7 +2,7 @@
 //! down: Cut, Copy, Copy All, Duplicate, Cut & Paste and Paste, a little below the middle of the
 //! window; a tap off it or its ✕ closes it.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Id, Order, Rect, Sense, pos2, vec2};
 

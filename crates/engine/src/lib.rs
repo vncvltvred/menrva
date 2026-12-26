@@ -1,5 +1,5 @@
 //! ProCraft's painting engine: the document model, brushes and stroke geometry, and the canvas
-//! view. No GPU and no platform code: `procraft-gpu` draws what this crate describes, and the app
+//! view. No GPU and no platform code: `menrva-gpu` draws what this crate describes, and the app
 //! feeds it input.
 
 /// Marks fallback text kept in a table or passed to the app for display.

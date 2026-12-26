@@ -2,7 +2,7 @@
 //! never edits a brush or artwork.
 use std::{sync::{Arc,mpsc},time::Duration};
 use egui::{Color32,Id,Pos2,Rect,Sense,TextureHandle,pos2,vec2};
-use procraft_core::{CanvasSession,tr,stroke_lab::{self,Report,Scenario,Side}};
+use menrva_core::{CanvasSession,tr,stroke_lab::{self,Report,Scenario,Side}};
 
 pub(super) struct Panel{
     open:bool,scenario:Scenario,diameter:u8,

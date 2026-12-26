@@ -5,9 +5,9 @@
 //! allocation the program makes.)
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use procraft_core::{BrushFileReading, ReadBrushes, read_brushes_from};
-use procraft_engine::brush::Brush;
-use procraft_engine::brushfile::{Pictures, write_set};
+use menrva_core::{BrushFileReading, ReadBrushes, read_brushes_from};
+use menrva_engine::brush::Brush;
+use menrva_engine::brushfile::{Pictures, write_set};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -55,7 +55,7 @@ fn strands_png(side: u32) -> Vec<u8> {
 
 /// A Krita bundle of `presets` presets with a round tip, each textured by one pattern, `png`.
 fn krita_bundle(presets: usize, png: &[u8]) -> Vec<u8> {
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add("mimetype", b"application/x-krita-resourcebundle");
     zip.add("patterns/fur.png", png);
     let chunk = |kind: &[u8], data: &[u8]| {
@@ -85,16 +85,16 @@ fn krita_bundle(presets: usize, png: &[u8]) -> Vec<u8> {
 /// memory to [`HELD_TO`], and the heap at its fullest meanwhile.
 fn read_counted(path: &std::path::Path, name: &str) -> (Vec<Brush>, usize) {
     let counting = COUNTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    procraft_engine::par::hold_threads_to(BRUSHES);
-    procraft_engine::par::hold_memory_to(HELD_TO);
+    menrva_engine::par::hold_threads_to(BRUSHES);
+    menrva_engine::par::hold_memory_to(HELD_TO);
     let profiler = dhat::Profiler::builder().testing().build();
     let started = std::time::Instant::now();
     let read = read_brushes_from(path, Some(name.into()), &BrushFileReading::default());
     let held = dhat::HeapStats::get().max_bytes;
     let took = started.elapsed().as_secs_f32();
     drop(profiler);
-    procraft_engine::par::hold_threads_to(0);
-    procraft_engine::par::hold_memory_to(0);
+    menrva_engine::par::hold_threads_to(0);
+    menrva_engine::par::hold_memory_to(0);
     drop(counting);
     let file = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
     eprintln!("{name}: file {} MB, heap at its fullest {} MB, in {took:.1} s", file / MB, held / MB);

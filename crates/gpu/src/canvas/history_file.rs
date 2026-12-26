@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use procraft_engine::canvas_history as file;
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::IRect;
+use menrva_engine::canvas_history as file;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::IRect;
 
 use crate::{Gpu, GpuError};
 
@@ -63,7 +63,7 @@ pub struct StepNow {
     pub needs: Vec<(LayerId, u64)>,
     /// Arc-backed binding refs in this exact step's store snapshots.
     /// The durable index writes each chosen unique body once.
-    pub material_bindings:Vec<procraft_engine::material_binding::MaterialBinding>,
+    pub material_bindings:Vec<menrva_engine::material_binding::MaterialBinding>,
 }
 
 /// A canvas's history as it is now, its pixels left out (see the module). In each stack the last
@@ -511,8 +511,8 @@ impl Canvas {
             .chain(steps().flat_map(|step|step.stores.iter().filter_map(|(id,s)|s.as_ref().map(|s|(*id,s)))));
         let mut groups:Vec<(LayerId,Vec<LayerId>)>=Vec::new();
         let mut roles:std::collections::HashMap<LayerId,(LayerId,usize)>=std::collections::HashMap::new();
-        let mut binding_ids:HashMap<Vec<LayerId>,(u32,Option<procraft_engine::material_binding::BlobId>)>=HashMap::new();
-        let mut binding_budget=procraft_engine::material_binding::BlobTable::default();
+        let mut binding_ids:HashMap<Vec<LayerId>,(u32,Option<menrva_engine::material_binding::BlobId>)>=HashMap::new();
+        let mut binding_budget=menrva_engine::material_binding::BlobTable::default();
         for (owner,s) in stores_with_owner().filter(|(_,s)|material_kind(s.kind)){
             let palette=if s.kind==super::STORE_OIL_BOUND{
                 let b=s.material.as_ref().ok_or_else(invalid)?;

@@ -56,10 +56,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils
           python3 packaging/linux/desktop-integration-test.py
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
-      - run: cargo clippy --workspace --exclude procraft-web-view --all-targets -- -D warnings
+      - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter
-        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
-      - run: cargo test --workspace --exclude procraft-web-view
+        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - run: cargo test --workspace --exclude menrva-web-view
 
   web-view:
     name: Linux WebKit view
@@ -78,15 +78,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth
-      - run: cargo clippy -p procraft-web-view --all-targets -- -D warnings
+      - run: cargo clippy -p menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter
-        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
-      - run: cargo test -p procraft-web-view
+        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - run: cargo test -p menrva-web-view
       # the web view library on a virtual display: a page opened, served, loaded and posting back
       - name: Web view on a virtual display
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
-        run: xvfb-run -a cargo test -p procraft-web-view
+        run: xvfb-run -a cargo test -p menrva-web-view
 
   plugin-undo:
     name: Linux plugin undo (software Vulkan)
@@ -105,12 +105,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Report headless graphics adapter
-        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
       - name: Plugin undo with software Vulkan
         env:
           PROCRAFT_TEST_PLUGIN_UNDO: "1"
         run: >-
-          cargo test -p procraft-core --lib -- --exact
+          cargo test -p menrva-core --lib -- --exact
           plugins::v2_tests::the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events
           plugins::v2_tests::a_plugin_calls_the_app_s_own_methods_by_name
           plugins::v2_tests::a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the_brush_and_the_view
@@ -131,8 +131,8 @@ jobs:
           targets: aarch64-apple-darwin, aarch64-apple-ios
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --target aarch64-apple-darwin -p procraft-desktop -- -D warnings
-      - run: cargo clippy --target aarch64-apple-ios -p procraft-core --lib -- -D warnings
+      - run: cargo clippy --target aarch64-apple-darwin -p menrva-desktop -- -D warnings
+      - run: cargo clippy --target aarch64-apple-ios -p menrva-core --lib -- -D warnings
 
   android:
     name: Android (clippy, lint, unit tests, release APK)
@@ -158,7 +158,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       # the code only Android builds (the surface and the render thread)
       - name: Clippy for Android
-        run: cargo ndk -t arm64-v8a --platform 26 clippy -p procraft-core --lib -- -D warnings
+        run: cargo ndk -t arm64-v8a --platform 26 clippy -p menrva-core --lib -- -D warnings
       - uses: gradle/actions/setup-gradle@v4
       - name: Release APK and lint
         working-directory: android

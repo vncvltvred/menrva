@@ -263,7 +263,7 @@ mod tests {
     /// The iPad app's floating windows, as its source has them: each window's body, from its
     /// `struct` to the next one.
     fn ipad_window(name: &str) -> String {
-        let source = include_str!("../../../ios/ProCraft/FloatingPanels.swift");
+        let source = include_str!("../../../ios/Menrva/FloatingPanels.swift");
         let start = source.find(&format!("struct {name}: View")).unwrap_or_else(|| panic!("{name} is gone"));
         let rest = &source[start..];
         let end = ["\nstruct ", "\nprivate struct "]

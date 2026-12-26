@@ -2,13 +2,13 @@
 # Builds the core (crates/core) for the iPad app as a static library, with its Swift bindings and
 # the app's icon, into ios/Generated:
 #
-#   lib/<platform>/libprocraft_core.a     the core for the iPad (iphoneos) or the simulator
+#   lib/<platform>/libmenrva_core.a     the core for the iPad (iphoneos) or the simulator
 #                                         (iphonesimulator), always optimized (a debug engine is too
 #                                         slow to paint with)
-#   ProCraftCore.swift                    the bindings, compiled into the app
-#   include/ProCraftCoreFFI.h             their C half, a module on the Swift import path
+#   MenrvaCore.swift                    the bindings, compiled into the app
+#   include/MenrvaCoreFFI.h             their C half, a module on the Swift import path
 #   include/module.modulemap
-#   Assets.xcassets                       the app icon (assets/app-icon/procraft-1024.png)
+#   Assets.xcassets                       the app icon (assets/app-icon/menrva-1024.png)
 #
 # Usage: ios/build-rust.sh [iphoneos | iphonesimulator]
 #
@@ -41,12 +41,12 @@ TARGET_DIR="$(mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET
 export CARGO_TARGET_DIR="$TARGET_DIR"
 echo "==> the core for $PLATFORM ($TARGET)"
 start=$SECONDS
-cargo rustc --locked --release --target "$TARGET" -p procraft-core --lib --crate-type staticlib
+cargo rustc --locked --release --target "$TARGET" -p menrva-core --lib --crate-type staticlib
 echo "==> iOS Cargo build: $((SECONDS-start))s"
 
 mkdir -p "$OUT/lib/$PLATFORM" "$OUT/include"
-LIB="$OUT/lib/$PLATFORM/libprocraft_core.a"
-SOURCE_LIB="$TARGET_DIR/$TARGET/release/libprocraft_core.a"
+LIB="$OUT/lib/$PLATFORM/libmenrva_core.a"
+SOURCE_LIB="$TARGET_DIR/$TARGET/release/libmenrva_core.a"
 [ -s "$SOURCE_LIB" ] || { echo "error: Cargo's static library is missing" >&2; exit 1; }
 # Same bytes mean same inputs to Xcode's linker; keep the old output's mtime.
 # Changed files must still acquire a new mtime, as the original cp did.
@@ -62,8 +62,8 @@ fi
 # cannot substitute for one another. Run one Xcode build per checkout.
 SCRATCH="$(mktemp -d "$OUT/.rust-build.XXXXXX")"
 trap 'rm -rf "$SCRATCH"' EXIT
-SWIFT="$OUT/ProCraftCore.swift"
-HEADER="$OUT/include/ProCraftCoreFFI.h"
+SWIFT="$OUT/MenrvaCore.swift"
+HEADER="$OUT/include/MenrvaCoreFFI.h"
 MODULEMAP="$OUT/include/module.modulemap"
 RECEIPT="$OUT/.swift-bindings-receipt"
 binding_outputs() {
@@ -77,7 +77,7 @@ CACHEABLE=0
 # target/debug path. If the optional parser/hash tools are absent, the
 # original uncached generator runs, with exactly the same options.
 if command -v python3 >/dev/null && command -v shasum >/dev/null; then
-  if BINDGEN_EXE="$(cargo build --quiet --locked -p procraft-bindgen --bin uniffi-bindgen \
+  if BINDGEN_EXE="$(cargo build --quiet --locked -p menrva-bindgen --bin uniffi-bindgen \
       --message-format=json-render-diagnostics | python3 -c '
 import json, sys
 paths = set()
@@ -114,14 +114,14 @@ if [ "$CACHEABLE" = 1 ] && [ -s "$RECEIPT" ] &&
 else
   BINDINGS="$SCRATCH/bindings"
   # Keep cargo run's own environment/loader handling for the actual generator.
-  cargo run --quiet --locked -p procraft-bindgen -- generate "$LIB" \
+  cargo run --quiet --locked -p menrva-bindgen -- generate "$LIB" \
     --language swift --out-dir "$BINDINGS" --no-format
-  for file in ProCraftCore.swift ProCraftCoreFFI.h ProCraftCoreFFI.modulemap; do
+  for file in MenrvaCore.swift MenrvaCoreFFI.h MenrvaCoreFFI.modulemap; do
     [ -s "$BINDINGS/$file" ] || { echo "error: incomplete Swift bindings ($file)" >&2; exit 1; }
   done
-  update "$BINDINGS/ProCraftCore.swift" "$SWIFT"
-  update "$BINDINGS/ProCraftCoreFFI.h" "$HEADER"
-  update "$BINDINGS/ProCraftCoreFFI.modulemap" "$MODULEMAP"
+  update "$BINDINGS/MenrvaCore.swift" "$SWIFT"
+  update "$BINDINGS/MenrvaCoreFFI.h" "$HEADER"
+  update "$BINDINGS/MenrvaCoreFFI.modulemap" "$MODULEMAP"
   # Publish only after the real generator and all three outputs succeeded.
   if [ "$CACHEABLE" = 1 ]; then
     { printf '%s\n' "$KEY"; binding_outputs; } >"$SCRATCH/receipt"
@@ -145,4 +145,4 @@ cat >"$SCRATCH/icon.json" <<'JSON'
 JSON
 update "$SCRATCH/assets.json" "$OUT/Assets.xcassets/Contents.json"
 update "$SCRATCH/icon.json" "$ICON/Contents.json"
-update "$ROOT/assets/app-icon/procraft-1024.png" "$ICON/AppIcon.png"
+update "$ROOT/assets/app-icon/menrva-1024.png" "$ICON/AppIcon.png"

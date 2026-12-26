@@ -4,17 +4,17 @@
 use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, live_oil::{self,OilReliefPreset},
     oil_transport::{self as t,BrushLoad,Film,Rates,Stock},oil_transport_planes as planes,
     oil_native_path as path,oil_render::Renderer};
-use procraft_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
-use procraft_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
-use procraft_engine::material_binding::MaterialBinding;
+use menrva_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
+use menrva_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
+use menrva_engine::material_binding::MaterialBinding;
 mod bound;
 pub use bound::{BoundWetInfo,CureSettings,WetCohortReceipt};
 pub(crate) use bound::{InfoCache,Preparation};
-use procraft_engine::oil_bristle_continuous::{self as continuous,Footprint};
+use menrva_engine::oil_bristle_continuous::{self as continuous,Footprint};
 impl planes::AnalyticContact for Footprint{
     fn raster(&self,center:[f64;2],radius:f64,rect:planes::Rect)->Result<Vec<f32>,planes::Error>{
         let(x,y,w,h)=rect.xywh();
-        Footprint::raster(self,center,radius/procraft_engine::oil_bristle::MASK_RADIUS_SCALE,
+        Footprint::raster(self,center,radius/menrva_engine::oil_bristle::MASK_RADIUS_SCALE,
             continuous::Rect{origin:[x as i32,y as i32],size:[w as usize,h as usize]})
             .map(|r|r.coverage).map_err(|_|planes::Error::Contact)
     }
@@ -167,21 +167,21 @@ pub(crate) struct Pending {
     preparation:Option<Preparation>,binding:Option<MaterialBinding>,
     paper:Option<path::paper::PaperContact>,
     pointer:Pointer,diameter:f32,opacity:f32,scale:f32,rotation:f32,turns:u8,input:InputSettings,
-    samples:Vec<Sample>,refused:bool,view:Option<procraft_engine::view::View>,travel:f32,
+    samples:Vec<Sample>,refused:bool,view:Option<menrva_engine::view::View>,travel:f32,
 }
 /// Actual store kind, rather than a UI mode, chooses the renderer. A fresh
 /// layer still requires the independent native blank/authority checks, and
 /// the caller must verify the pen-down identity and current binding before
 /// staging or publishing. This helper cannot create or replace that owner.
 pub(crate) fn select_native_renderer<'a>(
-    cache:&'a mut Option<Renderer>,canvas:&procraft_gpu::Canvas,layer:LayerId,
+    cache:&'a mut Option<Renderer>,canvas:&menrva_gpu::Canvas,layer:LayerId,
     requested:Option<std::sync::Arc<crate::spectral_palette::Palette>>,
 )->Result<&'a mut Renderer,String>{
     use crate::oil_render::Owner;
     let source=match canvas.store(layer){
         None=>Owner::Fresh,
         Some(s) if s.kind==STORE_OIL_MATERIAL&&s.material.is_none()=>Owner::Legacy,
-        Some(s) if s.kind==procraft_gpu::STORE_OIL_BOUND=>{
+        Some(s) if s.kind==menrva_gpu::STORE_OIL_BOUND=>{
             let binding=s.material.as_ref().ok_or_else(||"A bound material layer has no palette receipt.".to_owned())?;
             binding.validate().map_err(|e|e.to_string())?;
             let wire=binding.palette().bytes().ok_or_else(||"The current material palette is unresolved.".to_owned())?;
@@ -202,11 +202,11 @@ fn optical_path_notice(label:&str,err:path::Error)->String{
 fn native_rect(r:planes::Rect)->IRect{
     let (x,y,w,h)=r.xywh();IRect::new(x as i32,y as i32,(x+w) as i32,(y+h) as i32)
 }
-fn capture(canvas:&procraft_gpu::Canvas,gpu:&procraft_gpu::Gpu,layer:LayerId,r:planes::Rect)
-    ->Result<(planes::Region,Option<procraft_gpu::OilMaterialRead>),String>{
+fn capture(canvas:&menrva_gpu::Canvas,gpu:&menrva_gpu::Gpu,layer:LayerId,r:planes::Rect)
+    ->Result<(planes::Region,Option<menrva_gpu::OilMaterialRead>),String>{
     if let Some(s)=canvas.store(layer){
         if s.planes.len()!=planes::PLANES {return Err("Incompatible material store.".into());}
-        let receipt=if s.kind==procraft_gpu::STORE_OIL_BOUND{
+        let receipt=if s.kind==menrva_gpu::STORE_OIL_BOUND{
             let b=s.material.as_ref().ok_or_else(||"Missing actual bound material receipt.".to_owned())?;
             b.validate().map_err(|e|e.to_string())?;
             canvas.read_bound_oil_material_region(gpu,layer,native_rect(r),b)
@@ -241,7 +241,7 @@ impl State {
         let layer=self.doc.current();
         if self.doc.is_assisted(layer)||self.force_assist{return Some("Wet Material does not yet admit drawing assist.")}
         if self.doc.is_locked(layer)||self.doc.unseen(layer).is_some()
-            ||self.doc.layer(layer).is_none_or(|l|l.kind!=procraft_engine::document::LayerKind::Paint||l.drawn_from_data()||l.alpha_lock)
+            ||self.doc.layer(layer).is_none_or(|l|l.kind!=menrva_engine::document::LayerKind::Paint||l.drawn_from_data()||l.alpha_lock)
         {return Some("Choose an unlocked visible ordinary paint layer without alpha lock.")}
         let Some(canvas)=self.canvas.as_ref().filter(|_|self.gpu.is_some())else{return Some("Wait until your canvas is ready.")};
         if canvas.has_selection(){return Some("Clear the selection; partial material authority is not yet admitted.")}
@@ -257,7 +257,7 @@ impl State {
         if let Some(p)=prepared{
             if p.layer!=layer{return Some("Select the prepared material layer again, or explicitly choose a new bound mode.");}
             if let Some(s)=canvas.store(layer){
-                if s.kind!=procraft_gpu::STORE_OIL_BOUND||s.planes.len()!=planes::PLANES{
+                if s.kind!=menrva_gpu::STORE_OIL_BOUND||s.planes.len()!=planes::PLANES{
                     return Some("A bound palette or age cannot be inferred from an existing different material.");
                 }
                 let Some(b)=s.material.as_ref()else{return Some("Missing bound material receipt.");};
@@ -364,7 +364,7 @@ impl State {
             Some(preset.contact_bank().ok_or_else(||"No admitted bristle bank.".to_owned())?.1)
         };
         let parameters=preset.bristle_parameters().ok_or_else(||"No admitted bristle parameters.".to_owned())?;
-        let model=procraft_engine::oil_bristle::BrushContact::new(parameters).map_err(|e|format!("{e:?}"))?;
+        let model=menrva_engine::oil_bristle::BrushContact::new(parameters).map_err(|e|format!("{e:?}"))?;
         let mut brush=live_oil::brush(preset);
         // Path-follow retroactively turns early Placed stamps. Continuous geometry
         // already has canvas axes; use fixed ferrule orientation with real drag.
@@ -447,7 +447,7 @@ impl CanvasSession{
         let extent=planes::Extent::new(st.doc.width(),st.doc.height()).ok()?;
         let preset=p.settings.bristle.preset();
         let parameters=preset.bristle_parameters()?;
-        let model=procraft_engine::oil_bristle::BrushContact::new(parameters).ok()?;
+        let model=menrva_engine::oil_bristle::BrushContact::new(parameters).ok()?;
         let mut brush=live_oil::brush(preset);brush.shape.follow=0.;
         let mut builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
             .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns)
@@ -519,7 +519,7 @@ impl CanvasSession {
             let layer=st.doc.current();
             let canvas=st.canvas.as_mut().ok_or_else(||"No canvas.".to_owned())?;
             let gpu=st.gpu.as_ref().ok_or_else(||"No GPU.".to_owned())?;
-            if canvas.store(layer).is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND){
+            if canvas.store(layer).is_some_and(|s|s.kind==menrva_gpu::STORE_OIL_BOUND){
                 let prior=bound::owner_binding(canvas,layer)?.ok_or_else(||"Missing bound material.".to_owned())?;
                 if prior.cohorts().is_some(){return Err("Use explicit model time on age-tracked material; this sample target cannot replace its history.".into());}
                 let renderer=select_native_renderer(&mut st.wet_renderer,canvas,layer,None)?;

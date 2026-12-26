@@ -3,7 +3,7 @@
 //! canvas + egui renderer. No real user file, profile or workspace store.
 use super::*;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
-use procraft_gpu::wgpu;
+use menrva_gpu::wgpu;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ fn grain(x: u32, y: u32) -> f32 {
 fn layer(session: &CanvasSession, name: &str, pixels: image::RgbaImage) {
     let (width, height) = pixels.dimensions();
     let id = session
-        .insert_image(procraft_core::ThumbnailImage { width, height, rgba: pixels.into_raw() }, false)
+        .insert_image(menrva_core::ThumbnailImage { width, height, rgba: pixels.into_raw() }, false)
         .expect("actual native imported study layer");
     assert!(session.rename_layer(id, name.to_owned()));
 }
@@ -77,7 +77,7 @@ fn study(session: &CanvasSession) {
     layer(session, "Water and foreground", water);
 }
 struct Shot {
-    gpu: procraft_gpu::Gpu,
+    gpu: menrva_gpu::Gpu,
     ctx: egui::Context,
     ui: Interface,
     input: Input,
@@ -88,7 +88,7 @@ struct Shot {
 }
 impl Shot {
     fn new() -> Self {
-        let gpu = procraft_gpu::Gpu::headless().expect("actual headless renderer for workspace screenshot");
+        let gpu = menrva_gpu::Gpu::headless().expect("actual headless renderer for workspace screenshot");
         let session = CanvasSession::new(ART.0, ART.1);
         session.set_display_scale(1.0);
         session.use_gpu(gpu.clone());
@@ -133,7 +133,7 @@ impl Shot {
         }
         let free = std::mem::take(&mut output.textures_delta.free);
         let view = self.target.create_view(&Default::default());
-        self.session.draw(&view, FORMAT, SIZE, procraft_engine::profile::Profile::Srgb, Instant::now());
+        self.session.draw(&view, FORMAT, SIZE, menrva_engine::profile::Profile::Srgb, Instant::now());
         self.gpu.flush();
         let jobs = self.ctx.tessellate(output.shapes, 1.0);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [SIZE.0, SIZE.1], pixels_per_point: 1.0 };
@@ -189,8 +189,7 @@ impl Shot {
         self.settle();
     }
     fn capture(&self, dir: &Path, name: &str) -> image::RgbaImage {
-        let rgba =
-            procraft_gpu::read_texture(&self.gpu, &self.target, SIZE.0, SIZE.1).expect("actual GPU RGBA readback");
+        let rgba = menrva_gpu::read_texture(&self.gpu, &self.target, SIZE.0, SIZE.1).expect("actual GPU RGBA readback");
         let image = image::RgbaImage::from_raw(SIZE.0, SIZE.1, rgba).unwrap();
         // Artwork is genuinely present; do not accept a blank interface.
         let chromatic = image
@@ -224,15 +223,15 @@ fn native_workspace_actual_studio_focus_color_screenshots() {
     let original = shot.session.copy_canvas().expect("actual native study artwork");
     let edits = shot.session.edits();
     shot.choose(Preset::Studio);
-    assert!(shot.ui.floating.layout.shown(procraft_core::LayoutPiece::Layers).is_some());
+    assert!(shot.ui.floating.layout.shown(menrva_core::LayoutPiece::Layers).is_some());
     assert!(shot.ui.floating.layout.canvas_insets().right > 0.);
     let studio = shot.capture(&out, "procraft-studio-1360x830.png");
     shot.choose(Preset::CanvasFocus);
     assert!(!shot.ui.side_bar_shown);
-    assert_eq!(shot.ui.floating.layout.canvas_insets(), procraft_core::LayoutInsets::default());
+    assert_eq!(shot.ui.floating.layout.canvas_insets(), menrva_core::LayoutInsets::default());
     let focus = shot.capture(&out, "procraft-canvas-focus-1360x830.png");
     shot.choose(Preset::Color);
-    assert!(shot.ui.floating.layout.shown(procraft_core::LayoutPiece::Colours).is_some());
+    assert!(shot.ui.floating.layout.shown(menrva_core::LayoutPiece::Colours).is_some());
     let color = shot.capture(&out, "procraft-color-1360x830.png");
     assert_ne!(studio, focus);
     assert_ne!(focus, color);

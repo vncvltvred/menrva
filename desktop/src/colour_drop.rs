@@ -8,13 +8,13 @@
 //! colour button that lets go and follows as a ball. Its fill spreads in (the core's
 //! `pour_drop`).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use procraft_core::{BlobShape, CanvasSession, ColourBlob, ColourDrag, ColourPress, DragStep, Fill, PressTurn};
+use menrva_core::{BlobShape, CanvasSession, ColourBlob, ColourDrag, ColourPress, DragStep, Fill, PressTurn};
 
 use crate::colours::{of_hex, srgb};
 use crate::look::{Themed, Weight, argb, pc, text};
@@ -430,7 +430,7 @@ impl ColourDrop {
                     let row = Rect::from_min_size(pos2(window.left(), below), vec2(window.width(), ROW_HEIGHT));
                     ui.painter().rect_filled(row, 0, argb(ROW_FILL));
                     let reading =
-                        procraft_core::trf("Threshold {0}%", &[("0", &((self.threshold * 100.0).round() as i32))]);
+                        menrva_core::trf("Threshold {0}%", &[("0", &((self.threshold * 100.0).round() as i32))]);
                     text(ui.painter(), row.center(), Align2::CENTER_CENTER, &reading, 14.4, Weight::Regular, ink);
                     below = row.bottom();
                 }

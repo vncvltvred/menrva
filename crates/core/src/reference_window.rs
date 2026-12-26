@@ -5,7 +5,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use procraft_engine::reference_window::{ReferenceKind, ReferenceWindow};
+use menrva_engine::reference_window::{ReferenceKind, ReferenceWindow};
 
 use crate::{CanvasSession, ReferenceView};
 
@@ -155,14 +155,14 @@ pub struct ReferencePictureSize {
 /// the actual ICC Arc to prevent pointer reuse and stale proof attribution.
 #[derive(Clone)]
 pub(crate) struct ReferenceCanvasProfile {
-    builtin: procraft_engine::profile::Profile,
-    icc: Option<Arc<procraft_engine::cms::IccProfile>>,
+    builtin: menrva_engine::profile::Profile,
+    icc: Option<Arc<menrva_engine::cms::IccProfile>>,
 }
 impl ReferenceCanvasProfile {
-    fn of(doc:&procraft_engine::document::Document)->Self{
+    fn of(doc:&menrva_engine::document::Document)->Self{
         Self{builtin:doc.profile,icc:doc.icc.as_ref().map(|icc|icc.0.clone())}
     }
-    fn matches(&self,doc:&procraft_engine::document::Document)->bool{
+    fn matches(&self,doc:&menrva_engine::document::Document)->bool{
         self.builtin==doc.profile&&match (&self.icc,&doc.icc){
             (None,None)=>true,
             (Some(a),Some(b))=>Arc::ptr_eq(a,&b.0),
@@ -174,14 +174,14 @@ impl ReferenceCanvasProfile {
 /// How many times the canvas's composite has been drawn: a stroke under way draws it again as it
 /// goes.
 fn composites(st: &crate::State) -> u64 {
-    st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::composites)
+    st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::composites)
 }
 
 /// The table showing a CMYK canvas's colours as its press prints them, in the canvas's own colours
 /// (Display P3), as the canvas shows them; none on an RGB canvas. Made once for each press (the
 /// window reads the canvas many times a second while it is drawn on).
-fn proof_table(doc: &procraft_engine::document::Document) -> Option<Arc<procraft_engine::cms::Lut>> {
-    type Made = Option<(Arc<procraft_engine::cms::IccProfile>, Arc<procraft_engine::cms::Lut>)>;
+fn proof_table(doc: &menrva_engine::document::Document) -> Option<Arc<menrva_engine::cms::Lut>> {
+    type Made = Option<(Arc<menrva_engine::cms::IccProfile>, Arc<menrva_engine::cms::Lut>)>;
     static MADE: std::sync::Mutex<Made> = std::sync::Mutex::new(None);
     let press = doc.press()?;
     let mut made = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -245,7 +245,7 @@ pub struct ReferenceSize {
 #[uniffi::export]
 pub fn reference_window_size(width: f32, height: f32, screen_width: f32, screen_height: f32) -> ReferenceSize {
     let [width, height] =
-        procraft_engine::reference_window::fitted_size([width, height], [screen_width, screen_height]);
+        menrva_engine::reference_window::fitted_size([width, height], [screen_width, screen_height]);
     ReferenceSize { width, height }
 }
 
@@ -255,7 +255,7 @@ pub fn reference_window_size(width: f32, height: f32, screen_width: f32, screen_
 /// points, as [`reference_window_size`] takes them.
 #[uniffi::export]
 pub fn reference_window_first_size(canvas_width: u32, canvas_height: u32) -> ReferenceSize {
-    let [width, height] = procraft_engine::reference_window::first_size([canvas_width, canvas_height]);
+    let [width, height] = menrva_engine::reference_window::first_size([canvas_width, canvas_height]);
     ReferenceSize { width, height }
 }
 
@@ -504,7 +504,7 @@ impl ScientificRoute {
 /// profile and local edit counts. Keep identity and unambiguous layer versions.
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct ModelAlbedoOwner {
-    set:u32,canvas:u64,versions:Vec<(procraft_engine::document::LayerId,u64)>,
+    set:u32,canvas:u64,versions:Vec<(menrva_engine::document::LayerId,u64)>,
 }
 /// Transient receipt, only meaningful with this currently held session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,7 +605,7 @@ fn scientific_reference(st: &crate::State, index: u32) -> Option<Arc<Vec<u8>>> {
 }
 
 fn scientific_stamp(st: &crate::State, source: ScientificSource) -> Result<ScientificStamp, ScientificSnapshotError> {
-    use procraft_engine::profile::Profile;
+    use menrva_engine::profile::Profile;
     use ScientificSnapshotError as E;
     let model=if source==ScientificSource::ModelAlbedo{
         let set=st.scientific_albedo_set()?;
@@ -787,7 +787,7 @@ impl CanvasSession {
     /// Reference cache/as-laid owner for canvas; bounded actual stored
     /// proxy for an image. A changed generation refuses, not relabels.
     pub fn scientific_snapshot(&self,source:ScientificSource)->Result<ScientificSnapshot,ScientificSnapshotError>{
-        use procraft_engine::profile::Profile;
+        use menrva_engine::profile::Profile;
         use crate::scientific_analysis::Encoding;
         use ScientificSnapshotError as E;
         let before=self.scientific_stamp(source)?;
@@ -864,7 +864,7 @@ mod tests {
         assert!(scientific_cached_canvas(&st,&stamp,&pixels));
         let wrong=crate::ThumbnailImage{width:1,height:1,rgba:vec![7,9,12,255]};
         assert!(!scientific_cached_canvas(&st,&stamp,&wrong));
-        st.doc.profile=procraft_engine::profile::Profile::DisplayP3;
+        st.doc.profile=menrva_engine::profile::Profile::DisplayP3;
         assert!(!scientific_cached_canvas(&st,&stamp,&pixels));
         st.reference_canvas=None;
     }
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn a_package_s_window_and_picture_come_in_upright() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let mut png = Cursor::new(Vec::new());
         let two = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
         image::DynamicImage::ImageRgba8(two).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -1099,7 +1099,7 @@ mod tests {
             ..ReferenceWindow::default()
         };
         let doc = Document::new(64, 48);
-        let bytes = procraft_engine::native::write(&procraft_engine::native::Export {
+        let bytes = menrva_engine::native::write(&menrva_engine::native::Export {
             document: &doc,
             pixels: &std::collections::HashMap::new(),
             composite: &[255; 64 * 48 * 4],
@@ -1174,10 +1174,10 @@ mod tests {
 
     #[test]
     fn a_package_keeps_the_model_shown_as_its_3d_flag() {
-        use procraft_engine::document::Document;
+        use menrva_engine::document::Document;
         let window = ReferenceWindow { shown: true, three_d: true, ..ReferenceWindow::default() };
         let doc = Document::new(64, 48);
-        let bytes = procraft_engine::native::write(&procraft_engine::native::Export {
+        let bytes = menrva_engine::native::write(&menrva_engine::native::Export {
             document: &doc,
             pixels: &std::collections::HashMap::new(),
             composite: &[255; 64 * 48 * 4],

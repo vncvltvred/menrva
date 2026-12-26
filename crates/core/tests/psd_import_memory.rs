@@ -9,9 +9,9 @@
 
 use std::path::PathBuf;
 
-use procraft_core::{CanvasSession, PsdOutcome, import_psd, set_layer_budget};
-use procraft_engine::document::BlendMode;
-use procraft_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
+use menrva_core::{CanvasSession, PsdOutcome, import_psd, set_layer_budget};
+use menrva_engine::document::BlendMode;
+use menrva_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -88,7 +88,7 @@ fn a_psd_of_113_layers_comes_in_a_few_layers_at_a_time_and_one_too_big_is_turned
     write_file(&path);
     let size = std::fs::metadata(&path).unwrap().len();
     // a tablet: two layers worked on side by side (what its memory for such work holds of these)
-    procraft_engine::par::hold_threads_to(2);
+    menrva_engine::par::hold_threads_to(2);
 
     // the report's device: about 2.8 GB, so layers take 1.4 GB, which holds 34 at this size
     set_layer_budget(1_400_000_000);
@@ -123,6 +123,6 @@ fn a_psd_of_113_layers_comes_in_a_few_layers_at_a_time_and_one_too_big_is_turned
     let s = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
     assert_eq!(s.layers().len(), LAYERS);
     drop(s);
-    procraft_engine::par::hold_threads_to(0);
+    menrva_engine::par::hold_threads_to(0);
     let _ = std::fs::remove_dir_all(&root);
 }

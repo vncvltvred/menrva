@@ -2,7 +2,7 @@
 //! [`crate::hooks::Hooks::pressure`]): each sample asked once, in the order they come, before
 //! anything else takes it; predicted input never asked, taking the last pressure given.
 
-use procraft_engine::stroke::StrokeBuilder;
+use menrva_engine::stroke::StrokeBuilder;
 
 use crate::plugin_run::PressureAsked;
 use crate::{PenSample, PointerKind, State};
@@ -65,7 +65,7 @@ pub fn pen_pressure(force: f64, most: f64) -> f32 {
 }
 
 /// How far a pen's pressure reaches for the strokes (see
-/// [`procraft_engine::stroke::InputSettings::pressure_scale`]), from the most force it can sense
+/// [`menrva_engine::stroke::InputSettings::pressure_scale`]), from the most force it can sense
 /// in its platform's units: on an iPad, where an ordinary press is a force of 1, a Pencil's most
 /// (about 4.17), so an ordinary press is full and a harder one presses past it. Never under 1 (a
 /// touch that senses no force, or a pen whose pressure is already its share of full, is 1).
@@ -198,7 +198,7 @@ mod tests {
     }
 
     /// A stock brush, by its set and name.
-    fn stock(set: &str, name: &str) -> procraft_engine::brush::Brush {
+    fn stock(set: &str, name: &str) -> menrva_engine::brush::Brush {
         let sets = crate::stock_library::shipped();
         let found = sets.iter().filter(|s| s.name == set).flat_map(|s| &s.brushes).find(|b| b.name == name);
         found.unwrap_or_else(|| panic!("{name} in {set}")).clone()
@@ -208,13 +208,13 @@ mod tests {
     /// for two seconds), the pen's pressure reaching `scale` times its share of its most force:
     /// those of its middle third, past where any taper or the following of the pressure reaches.
     fn pressed_with(
-        brush: &procraft_engine::brush::Brush,
+        brush: &menrva_engine::brush::Brush,
         force: f64,
         scale: f32,
-    ) -> Vec<procraft_engine::stroke::Stamp> {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::input::{Pointer, Sample};
-        use procraft_engine::stroke::InputSettings;
+    ) -> Vec<menrva_engine::stroke::Stamp> {
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::input::{Pointer, Sample};
+        use menrva_engine::stroke::InputSettings;
         let pressure = pen_pressure(force, PENCIL_MOST);
         let samples: Vec<Sample> = (0..480)
             .map(|i| Sample::at(Vec2::new(100.0 + 0.5 * i as f32, 300.0), pressure, f64::from(i) * 1000.0 / 240.0))
@@ -232,14 +232,14 @@ mod tests {
     /// curve, straight as it ships), the brush's curve and its opacity curve, then times the
     /// most force; the brush's opacity amount `a` takes `1 - a + a·p` of it, the flow and its
     /// opacity range take that, held to 0.01..1, and the stamp is that to the power 2.5.
-    fn reference_opacity(brush: &procraft_engine::brush::Brush, force: f64) -> f32 {
+    fn reference_opacity(brush: &menrva_engine::brush::Brush, force: f64) -> f32 {
         let share = (force / PENCIL_MOST).clamp(0.0, 1.0) as f32;
         let pressed = brush.opacity_curve.eval(brush.pressure_curve.eval(share)) * (25.0 / 6.0);
         let a = brush.pressure_opacity;
         let factor = if a >= 0.0 { 1.0 - a + a * pressed } else { 1.0 + a * pressed };
-        let control = brush.flow.powf(1.0 / procraft_engine::brush::FLOW_POWER) * factor;
+        let control = brush.flow.powf(1.0 / menrva_engine::brush::FLOW_POWER) * factor;
         let ranged = (brush.min_opacity + (brush.max_opacity - brush.min_opacity) * control).clamp(0.01, 1.0);
-        ranged.powf(procraft_engine::brush::FLOW_POWER)
+        ranged.powf(menrva_engine::brush::FLOW_POWER)
     }
 
     #[test]
@@ -253,7 +253,7 @@ mod tests {
                 "{name}: force, the stamps' opacity (pressure not reaching past its share, then reaching as the reference's), the reference's"
             );
             for force in [0.1, 0.25, 0.5, 1.0, 1.5, 2.0, PENCIL_MOST] {
-                let mean = |stamps: &[procraft_engine::stroke::Stamp]| {
+                let mean = |stamps: &[menrva_engine::stroke::Stamp]| {
                     stamps.iter().map(|s| s.alpha).sum::<f32>() / stamps.len().max(1) as f32
                 };
                 let (before, now) =
@@ -278,13 +278,13 @@ mod tests {
     /// size curve, then times the most force; the brush's size amount `a` leaves `1 - a + a·p` of
     /// the slider's size above the brush's least (`1 + a·p` for one that thins as it is pressed),
     /// and a stamp grows no bigger than the brush's most.
-    fn reference_width(brush: &procraft_engine::brush::Brush, slider: f32, force: f64) -> f32 {
+    fn reference_width(brush: &menrva_engine::brush::Brush, slider: f32, force: f64) -> f32 {
         width_for_force(brush, slider, force, PENCIL_MOST)
     }
 
     /// [`reference_width`] for a pen whose most force is `most` (a pen sensing no more than 1 has
     /// its pressure reach no further than its share).
-    fn width_for_force(brush: &procraft_engine::brush::Brush, slider: f32, force: f64, most: f64) -> f32 {
+    fn width_for_force(brush: &menrva_engine::brush::Brush, slider: f32, force: f64, most: f64) -> f32 {
         let share = (force / most).clamp(0.0, 1.0) as f32;
         let pressed = brush.size_curve.eval(brush.pressure_curve.eval(share)) * most.max(1.0) as f32;
         let a = brush.pressure_size.clamp(-1.0, 1.0);
@@ -301,7 +301,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.window_size = (side, side);
-            st.view = Some(procraft_engine::view::View::fit((side, side), (side, side)));
+            st.view = Some(menrva_engine::view::View::fit((side, side), (side, side)));
         }
         s
     }
@@ -315,8 +315,8 @@ mod tests {
         index: u32,
         slider: f32,
         plain: bool,
-    ) -> procraft_engine::brush::Brush {
-        use procraft_engine::brush::Taper;
+    ) -> menrva_engine::brush::Brush {
+        use menrva_engine::brush::Taper;
         assert!(s.select_brush(set_at, index));
         let brush = {
             let mut st = s.shared.lock();
@@ -344,14 +344,14 @@ mod tests {
     /// it as the Pencil comes down. The stroke is made as the session makes one (its brush and
     /// diameter at the slider, its input settings, the samples taken onto the canvas), without
     /// the canvas a GPU would give it to lay them on. Those of the line's middle third.
-    fn pencil_line(s: &crate::CanvasSession, force: f64, scale: f32) -> Vec<procraft_engine::stroke::Stamp> {
+    fn pencil_line(s: &crate::CanvasSession, force: f64, scale: f32) -> Vec<menrva_engine::stroke::Stamp> {
         pen_line(s, pen_pressure(force, PENCIL_MOST), scale)
     }
 
     /// [`pencil_line`] for a pen whose samples say `pressure`.
-    fn pen_line(s: &crate::CanvasSession, pressure: f32, scale: f32) -> Vec<procraft_engine::stroke::Stamp> {
-        use procraft_engine::input::Pointer;
-        use procraft_engine::stroke::StrokeBuilder;
+    fn pen_line(s: &crate::CanvasSession, pressure: f32, scale: f32) -> Vec<menrva_engine::stroke::Stamp> {
+        use menrva_engine::input::Pointer;
+        use menrva_engine::stroke::StrokeBuilder;
         s.set_pen_pressure_scale(scale);
         let samples: Vec<crate::PenSample> = (0..1200u32)
             .map(|i| crate::PenSample {
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn an_ordinary_pencil_press_lays_stock_brushes_as_wide_as_the_reference_does_at_40_percent() {
-        use procraft_engine::brush::SIZE_CURVE;
+        use menrva_engine::brush::SIZE_CURVE;
         // the side slider where its panel reads 40%
         let slider = 0.4f32.powf(1.0 / SIZE_CURVE);
         assert_eq!(crate::side_slider_shown_percent(true, slider), 40);
@@ -410,7 +410,7 @@ mod tests {
             let before = pencil_line(&s, force, 1.0);
             let now = pencil_line(&s, force, pen_pressure_scale(PENCIL_MOST));
             let want = reference_width(&drawn, slider, force);
-            let mean = |stamps: &[procraft_engine::stroke::Stamp]| {
+            let mean = |stamps: &[menrva_engine::stroke::Stamp]| {
                 stamps.iter().map(|s| 2.0 * s.radius).sum::<f32>() / stamps.len().max(1) as f32
             };
             let (was, is) = (mean(&before), mean(&now));
@@ -441,7 +441,7 @@ mod tests {
     /// side slider at 40%.
     #[test]
     fn an_android_pens_light_press_thins_the_stock_inks_as_a_pen_of_most_force_1() {
-        use procraft_engine::brush::SIZE_CURVE;
+        use menrva_engine::brush::SIZE_CURVE;
         let slider = 0.4f32.powf(1.0 / SIZE_CURVE);
         let s = pencil_session();
         let wanted: Vec<(u32, u32, String)> = {
@@ -459,7 +459,7 @@ mod tests {
                 })
                 .collect()
         };
-        let mean = |stamps: &[procraft_engine::stroke::Stamp]| {
+        let mean = |stamps: &[menrva_engine::stroke::Stamp]| {
             stamps.iter().map(|s| 2.0 * s.radius).sum::<f32>() / stamps.len().max(1) as f32
         };
         let mut checked = 0;
@@ -491,7 +491,7 @@ mod tests {
     /// What of a stamp a lean may change, but where it lies (a leaning Pencil moves every stamp a
     /// little towards its top, as the reference's does): its size, opacity, roundness, grain,
     /// colour, shading and wet attack.
-    fn look(s: &procraft_engine::stroke::Stamp) -> [f32; 15] {
+    fn look(s: &menrva_engine::stroke::Stamp) -> [f32; 15] {
         let t = s.tint;
         [
             s.radius,
@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// Whether two runs of stamps look alike, but where they lie.
-    fn look_alike(a: &[procraft_engine::stroke::Stamp], b: &[procraft_engine::stroke::Stamp]) -> bool {
+    fn look_alike(a: &[menrva_engine::stroke::Stamp], b: &[menrva_engine::stroke::Stamp]) -> bool {
         a.len() == b.len()
             && a.iter()
                 .zip(b)
@@ -531,12 +531,12 @@ mod tests {
         // samples it, held at `altitude` above the glass (its tilt a quarter turn less), its top
         // leaning up the screen, across the line (such a brush grows only so); the side slider at
         // 40%: the stamps of the line's middle third
-        let line = |brush: &procraft_engine::brush::Brush, altitude: f32| {
-            use procraft_engine::geom::Vec2;
-            use procraft_engine::input::{Pointer, Sample};
-            use procraft_engine::stroke::{InputSettings, StrokeBuilder};
+        let line = |brush: &menrva_engine::brush::Brush, altitude: f32| {
+            use menrva_engine::geom::Vec2;
+            use menrva_engine::input::{Pointer, Sample};
+            use menrva_engine::stroke::{InputSettings, StrokeBuilder};
             let input = InputSettings { pressure_scale: pen_pressure_scale(PENCIL_MOST), ..InputSettings::default() };
-            let diameter = brush.diameter(0.4f32.powf(1.0 / procraft_engine::brush::SIZE_CURVE));
+            let diameter = brush.diameter(0.4f32.powf(1.0 / menrva_engine::brush::SIZE_CURVE));
             let mut b = StrokeBuilder::with_seed(brush.clone(), diameter, Pointer::Stylus, 7).with_input(input);
             let samples: Vec<Sample> = (0..300)
                 .map(|i| Sample {
@@ -555,7 +555,7 @@ mod tests {
             b.stamps()
                 .into_iter()
                 .filter(|st| (300.0..600.0).contains(&st.distance))
-                .collect::<Vec<procraft_engine::stroke::Stamp>>()
+                .collect::<Vec<menrva_engine::stroke::Stamp>>()
         };
         for set in crate::stock_library::shipped().iter() {
             for b in set.brushes.iter().filter(|b| b.secondary.is_none() && b.engine.is_none()) {
@@ -593,7 +593,7 @@ mod tests {
                     // reference's ramp has it (nothing until the altitude's share of a quarter turn
                     // is down to 0.382 + 0.618 of the control's angle)
                     let start = |theta: f32| 90.0 * (0.38198 + 0.61802 * theta);
-                    let wide = |stamps: &[procraft_engine::stroke::Stamp]| {
+                    let wide = |stamps: &[menrva_engine::stroke::Stamp]| {
                         stamps.iter().map(|s| 2.0 * s.radius).sum::<f32>() / stamps.len().max(1) as f32
                     };
                     with_tilt.push(format!(
@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn with_nothing_given_a_builder_is_left_as_it_was() {
-        use procraft_engine::{brush::Brush, input::Pointer};
+        use menrva_engine::{brush::Brush, input::Pointer};
         let plain = || StrokeBuilder::new(Brush::round_pen(), 10.0, Pointer::Finger);
         assert_eq!(Pressing::default().applied(plain(), 1.0).pressing(), (false, [0.0; 2]));
         let given = Pressing { given: true, tapers: [10.0, 20.0], ..Pressing::default() };

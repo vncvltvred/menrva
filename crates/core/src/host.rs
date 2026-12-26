@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::CanvasSession;
 
@@ -55,13 +55,13 @@ impl CanvasSession {
         // (the stroke's lag: this frame shows what the stroke took in, once the caller presents it;
         // see `stroke_lag.rs`)
         self.shared.stroke_lag.lock().gathered(Instant::now());
-        let waited = procraft_gpu::gpu_waited_here();
+        let waited = menrva_gpu::gpu_waited_here();
         // (what it sends waits for none of the GPU's work before it with the canvas held: below)
-        let waits_for_none = procraft_gpu::waits_for_none();
+        let waits_for_none = menrva_gpu::waits_for_none();
         st.draw_frame(view, format, size, screen, started);
         drop(waits_for_none);
         let sent_to = st.gpu.clone();
-        let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
+        let waited = menrva_gpu::gpu_waited_here().saturating_sub(waited);
         // (when it shows on the screen isn't told here: see `stroke_lag.rs`)
         let ended = {
             let mut lag = self.shared.stroke_lag.lock();

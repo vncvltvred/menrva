@@ -5,7 +5,7 @@
 //! [`Misses`] says what the app does next: let go of what it keeps and draw again, or, frame after
 //! frame missed, start again as it does on a device lost.
 
-use procraft_gpu::{Gpu, wgpu};
+use menrva_gpu::{Gpu, wgpu};
 
 /// Records the interface's `jobs` into `encoder`, over `view` (`load` saying what is there first),
 /// and gives the uploads to send before it; none if they couldn't be made (nothing is recorded
@@ -32,7 +32,7 @@ pub fn record(
             log::warn!(
                 "the interface's frame couldn't go up to the GPU (lost {}): {}",
                 gpu.is_lost(),
-                procraft_gpu::panic_message(panic.as_ref())
+                menrva_gpu::panic_message(panic.as_ref())
             );
             return None;
         }
@@ -57,7 +57,7 @@ pub fn record(
 }
 
 /// Sends egui's change `delta` to texture `id` up to the GPU. Where new textures start stale
-/// (Intel's GPUs on Direct3D 12, see `procraft_gpu::StaleTextures`), each clear texel goes up as
+/// (Intel's GPUs on Direct3D 12, see `menrva_gpu::StaleTextures`), each clear texel goes up as
 /// black of the least alpha there is: the driver leaves out of a copy the blocks of 4 by 4 texels
 /// it would write all zero, and egui's textures are copies the whole of them, so those blocks
 /// showed what the memory last held, boxes of red and other colours in the icons and the layers'
@@ -192,17 +192,17 @@ mod tests {
         assert!(without_clear_texels(&opaque).is_none(), "nothing clear, nothing to change");
         // the interface drawn on a GPU as a stale one: as on any other
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
-        gpu.emulate_stale_textures(procraft_gpu::StaleTextures::Cleared);
+        gpu.emulate_stale_textures(menrva_gpu::StaleTextures::Cleared);
         let ctx = egui::Context::default();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
         let (target, commands) = drawn(&gpu, &mut renderer, &ctx).unwrap();
         gpu.queue.submit(commands);
-        let pixels = procraft_gpu::read_texture(&gpu, &target, 64, 64).unwrap();
+        let pixels = menrva_gpu::read_texture(&gpu, &target, 64, 64).unwrap();
         let at = |x: usize, y: usize| pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
         assert_eq!(at(32, 32), [255, 255, 255, 255]);
         assert_eq!(at(4, 4), [0, 0, 0, 255]);
-        gpu.emulate_stale_textures(procraft_gpu::StaleTextures::Fresh);
+        gpu.emulate_stale_textures(menrva_gpu::StaleTextures::Fresh);
         assert_eq!(gpu.errors(), 0);
     }
 
@@ -215,7 +215,7 @@ mod tests {
         // drawn: the square white, the rest black
         let (target, commands) = drawn(&gpu, &mut renderer, &ctx).unwrap();
         gpu.queue.submit(commands);
-        let pixels = procraft_gpu::read_texture(&gpu, &target, 64, 64).unwrap();
+        let pixels = menrva_gpu::read_texture(&gpu, &target, 64, 64).unwrap();
         let at = |x: usize, y: usize| pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
         assert_eq!(at(32, 32), [255, 255, 255, 255]);
         assert_eq!(at(4, 4), [0, 0, 0, 255]);

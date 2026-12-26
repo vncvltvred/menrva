@@ -1,14 +1,14 @@
 //! The interface over the canvas: the bars (see [`crate::chrome`]), the popovers hanging from
 //! the top bar, and the keyboard's shortcuts.
 
-use procraft_core::{message, tr, trf};
+use menrva_core::{message, tr, trf};
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Color32, Key, Modifiers, Rect, Stroke, Ui, vec2};
-use procraft_core::{
+use menrva_core::{
     Blocked, CanvasInfo, CanvasSession, GesturePurpose, KeyCombo, KeyShortcut, ModeButton, ModeSwitch, Modes,
     ModifyTap, QuickAction, ToolKind, TouchCommand, Trigger, mode_switch, mode_switch_deselects,
 };
@@ -43,22 +43,22 @@ fn is_picture(path: &std::path::Path) -> bool {
 }
 
 /// Why layer or group `name`, which would hide a change, takes none, by what hides it (`by`).
-fn hidden_message(name: &str, by: Option<procraft_core::HiddenBy>) -> String {
-    use procraft_core::HiddenBy as H;
+fn hidden_message(name: &str, by: Option<menrva_core::HiddenBy>) -> String {
+    use menrva_core::HiddenBy as H;
     let message = match by {
         Some(H::MaskLayer) => {
-            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while its layer is hidden.")
+            menrva_core::message!("\u{201c}{0}\u{201d} can't be changed while its layer is hidden.")
         }
-        Some(H::Group) => procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while its group is hidden."),
+        Some(H::Group) => menrva_core::message!("\u{201c}{0}\u{201d} can't be changed while its group is hidden."),
         Some(H::Inside) => {
-            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while a layer in it is hidden.")
+            menrva_core::message!("\u{201c}{0}\u{201d} can't be changed while a layer in it is hidden.")
         }
         Some(H::Solo) => {
-            procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while another layer is shown alone.")
+            menrva_core::message!("\u{201c}{0}\u{201d} can't be changed while another layer is shown alone.")
         }
-        Some(H::Itself) | None => procraft_core::message!("\u{201c}{0}\u{201d} can't be changed while it is hidden."),
+        Some(H::Itself) | None => menrva_core::message!("\u{201c}{0}\u{201d} can't be changed while it is hidden."),
     };
-    procraft_core::trf(message, &[("0", &name)])
+    menrva_core::trf(message, &[("0", &name)])
 }
 /// A video's frames come in at the animation's frame rate, or this one; this many at most.
 const VIDEO_FPS: u32 = 15;
@@ -178,13 +178,13 @@ pub struct Interface {
     floating: crate::floating_panels::Floating,
     /// The interface's bars as Edit layout moves them (the core's), and whether it is on (their
     /// handles show).
-    bars: Arc<procraft_core::BarLayout>,
+    bars: Arc<menrva_core::BarLayout>,
     editing_layout: bool,
     /// How far each bar is into its side (Collapse to edge; 0 showing, 1 gone), in
-    /// [`procraft_core::LayoutBar`]'s order, as the last frame had it.
+    /// [`menrva_core::LayoutBar`]'s order, as the last frame had it.
     bar_slides: [f32; 4],
     /// Edit layout's named layouts (the core's), kept with the preferences.
-    named_layouts: Arc<procraft_core::NamedLayouts>,
+    named_layouts: Arc<menrva_core::NamedLayouts>,
     workspaces: crate::workspace::Workspaces,
     workspace_requested: bool,
     legacy_workspace: Option<crate::workspace::Snapshot>,
@@ -196,7 +196,7 @@ pub struct Interface {
     auto_hid_bars: bool,
     last_laid: f64,
     /// A layer copied or cut, to paste.
-    clipboard: Option<procraft_core::ThumbnailImage>,
+    clipboard: Option<menrva_core::ThumbnailImage>,
     /// The system's clipboard: what is copied here goes on it for other apps, and what they copy
     /// Paste takes once it is the newer.
     system_clipboard: SystemClipboard,
@@ -238,7 +238,7 @@ pub struct Interface {
     /// Selection: its toolbar and what shows while selecting, while open.
     selection: crate::selection::Selection,
     /// The gesture settings (kept between runs), and their page while it is open.
-    gestures: std::sync::Arc<procraft_core::GestureSettings>,
+    gestures: std::sync::Arc<menrva_core::GestureSettings>,
     gesture_controls: crate::gesture_controls::GestureControls,
     /// Canvas information, while it is open.
     canvas_info: Option<crate::canvas_info::CanvasInfo>,
@@ -265,7 +265,7 @@ pub struct Interface {
     pen_held: [bool; 2],
     /// An open adjustment's bar, panel and tap menu; Gradient Map's library (kept between runs).
     adjustments: crate::adjustments::Adjustments,
-    gradients: std::sync::Arc<procraft_core::Gradients>,
+    gradients: std::sync::Arc<menrva_core::Gradients>,
     styled: bool,
     /// The current layer turned a change away: why, and the alert saying so (offering to unlock or
     /// show it, or open Layers).
@@ -377,7 +377,7 @@ impl Interface {
             floating: crate::floating_panels::Floating::kept(prefs.panel_layout.as_deref(), prefs.floating),
             bars: crate::edit_layout::kept_bars(prefs.bar_layout.as_deref()),
             named_layouts: {
-                let named = procraft_core::NamedLayouts::new();
+                let named = menrva_core::NamedLayouts::new();
                 if let Some(kept) = &prefs.named_layouts {
                     named.read_kept(kept.clone());
                 }
@@ -416,7 +416,7 @@ impl Interface {
             side_bar: SideBar::default(),
             transform: crate::transform::Transform::default(),
             selection: crate::selection::Selection::with_color_fill(prefs.selection_color_fill),
-            gestures: procraft_core::GestureSettings::new(crate::files::kept_gestures()),
+            gestures: menrva_core::GestureSettings::new(crate::files::kept_gestures()),
             gesture_controls: crate::gesture_controls::GestureControls::default(),
             canvas_info: None,
             scientific_atelier: None,
@@ -431,7 +431,7 @@ impl Interface {
             pen_picking: false,
             pen_held: [false; 2],
             adjustments: crate::adjustments::Adjustments::default(),
-            gradients: procraft_core::Gradients::open(
+            gradients: menrva_core::Gradients::open(
                 crate::files::app_dir().join("gradients.json").to_string_lossy().into_owned(),
             ),
             styled: false,
@@ -643,12 +643,12 @@ impl Interface {
     }
 
     /// The plugins, which say how big the interface shows.
-    pub fn plugins(&self) -> &procraft_core::Plugins {
+    pub fn plugins(&self) -> &menrva_core::Plugins {
         &self.prefs.plugins
     }
 
     /// The plugins, to keep: what opens a plugin's artwork holds them.
-    pub fn plugins_shared(&self) -> Arc<procraft_core::Plugins> {
+    pub fn plugins_shared(&self) -> Arc<menrva_core::Plugins> {
         Arc::clone(&self.prefs.plugins)
     }
 
@@ -679,11 +679,11 @@ impl Interface {
             session.set_fit_insets(0.0, 0.0, 0.0, 0.0);
             return;
         }
-        let part = |p: procraft_core::InterfacePart| self.prefs.plugins.interface_part_scale(p);
-        let side_bar = pc::SIDE_BAR_WIDTH * part(procraft_core::InterfacePart::SideBar);
+        let part = |p: menrva_core::InterfacePart| self.prefs.plugins.interface_part_scale(p);
+        let side_bar = pc::SIDE_BAR_WIDTH * part(menrva_core::InterfacePart::SideBar);
         let side = if self.side_bar_shown { (side_bar + crate::panel::POPOVER_GAP) * scale } else { 0.0 };
         let (left, right) = if self.prefs.right_handed { (0.0, side) } else { (side, 0.0) };
-        let bar = pc::BAR_HEIGHT * part(procraft_core::InterfacePart::TopBar);
+        let bar = pc::BAR_HEIGHT * part(menrva_core::InterfacePart::TopBar);
         session.set_fit_insets(left, bar * scale, right, 0.0);
     }
 
@@ -853,7 +853,7 @@ impl Interface {
         // notice shows over (the brush studio, a replay...): told unseen there, it was never told
         // again, and hours went unsaved; it waits for the page to close
         let seen = self.canvas_shown() || self.editor_open();
-        if seen && let Some(said) = session.take_save_failure().and_then(procraft_core::save_failure_to_tell) {
+        if seen && let Some(said) = session.take_save_failure().and_then(menrva_core::save_failure_to_tell) {
             self.overlays.notice(said, true);
         }
         if seen && let Some((message, warning)) = session.take_live_oil_notice() {
@@ -878,7 +878,7 @@ impl Interface {
             self.overlays.notice(tr("The palettes couldn't be kept."), true);
         }
         // a mask current paints with masks' own colour
-        let on_mask = session.layers().iter().any(|l| l.current && l.kind == procraft_core::LayerType::Mask);
+        let on_mask = session.layers().iter().any(|l| l.current && l.kind == menrva_core::LayerType::Mask);
         self.colours.follow_mask(session, on_mask);
         let paste_shown = (self.open == Some(Popover::Actions) || self.copy_paste) && ctx.input(|i| i.focused);
         if paste_shown && !self.paste_shown {
@@ -954,8 +954,8 @@ impl Interface {
         input.turns_model = self.model && !session.model_flat();
         session.set_touch_companion(match self.companion.mode {
             crate::companion::Mode::None => None,
-            crate::companion::Mode::Zoom => Some(procraft_core::CompanionMode::Zoom),
-            crate::companion::Mode::Move => Some(procraft_core::CompanionMode::Move),
+            crate::companion::Mode::Zoom => Some(menrva_core::CompanionMode::Zoom),
+            crate::companion::Mode::Move => Some(menrva_core::CompanionMode::Move),
         });
         self.recolor_frame(&ctx, session);
         if let Some(opacity) = session.touch_layer_opacity().filter(|_| !self.bars_hidden) {
@@ -1112,17 +1112,17 @@ impl Interface {
         let mut halves_glass = Vec::new();
         // (each square only on its sides against the window's edges)
         let edges = |bar| self.bars.touching(bar).unwrap_or_default();
-        let half_edges = [edges(procraft_core::LayoutBar::TopLeft), edges(procraft_core::LayoutBar::TopRight)];
+        let half_edges = [edges(menrva_core::LayoutBar::TopLeft), edges(menrva_core::LayoutBar::TopRight)];
         // the side bar sliding into its side or out: drawn where it is on the way
         let side_home = moved.side_bar.is_none();
         if let Some((offset, _)) = side_slide.filter(|(_, gone)| !gone)
-            && let Some(r) = self.bars.rect(procraft_core::LayoutBar::SideBar)
+            && let Some(r) = self.bars.rect(menrva_core::LayoutBar::SideBar)
             && offset != egui::Vec2::ZERO
         {
             moved.side_bar = Some(egui::pos2(r.x, r.y) + offset);
         }
         let side_gone = side_slide.is_some_and(|(_, gone)| gone);
-        let side_edges = moved.side_bar.map(|_| edges(procraft_core::LayoutBar::SideBar));
+        let side_edges = moved.side_bar.map(|_| edges(menrva_core::LayoutBar::SideBar));
         let bar = match moved.halves {
             Some(places) => crate::chrome::top_bar_halves(
                 &ctx,
@@ -1135,7 +1135,7 @@ impl Interface {
                     let [left, right] = places;
                     [(left, left_slide), (right, right_slide)].map(|(p, slide)| {
                         let off = slide.map_or(egui::Vec2::ZERO, |(o, _)| o);
-                        procraft_core::BarPlace { x: p.x + off.x, y: p.y + off.y, ..p }
+                        menrva_core::BarPlace { x: p.x + off.x, y: p.y + off.y, ..p }
                     })
                 },
                 half_edges,
@@ -1247,7 +1247,7 @@ impl Interface {
         crate::panel::side_bar_at(&ctx, self.side_bar_shown && at_edge, self.prefs.right_handed, side_bar_centre);
         let taps = if side_bar {
             let modify_lit =
-                procraft_core::modify_lit(self.gestures.modify_tap(), session.pick_next(), session.guide().assisted);
+                menrva_core::modify_lit(self.gestures.modify_tap(), session.pick_next(), session.guide().assisted);
             let right = self.prefs.right_handed;
             // its tracks as the plugins have them look
             self.side_bar.slider_look = self.prefs.plugins.slider_look();
@@ -1328,7 +1328,7 @@ impl Interface {
             self.popover(&ctx, session, open, anchor(open), &mut backdrops);
         }
         // its rows not showing, held layers find none to drop on
-        let layers_floating = self.floating.shown(procraft_core::FloatingPanel::Layers).is_some();
+        let layers_floating = self.floating.shown(menrva_core::FloatingPanel::Layers).is_some();
         if (self.open != Some(Popover::Layers) || self.background_pick.is_some()) && !layers_floating {
             self.layers.closed(session);
         }
@@ -1424,7 +1424,7 @@ impl Interface {
         }
         crate::panel::drawing_bottom(
             &ctx,
-            Some((procraft_core::LayoutPiece::Transform, self.bottom_at(&ctx, procraft_core::LayoutPiece::Transform))),
+            Some((menrva_core::LayoutPiece::Transform, self.bottom_at(&ctx, menrva_core::LayoutPiece::Transform))),
         );
         // ended by something else done to the artwork, which kept it: its box and bar go
         if self.transform.on && !session.transform_open() {
@@ -1475,7 +1475,7 @@ impl Interface {
         let bar_bottom = crate::panel::bar_shown(&ctx);
         crate::panel::drawing_bottom(
             &ctx,
-            Some((procraft_core::LayoutPiece::Selection, self.bottom_at(&ctx, procraft_core::LayoutPiece::Selection))),
+            Some((menrva_core::LayoutPiece::Selection, self.bottom_at(&ctx, menrva_core::LayoutPiece::Selection))),
         );
         let selection = self.selection.show(&ctx, &mut self.look, session, bar_bottom, self.model);
         crate::panel::drawing_bottom(&ctx, None);
@@ -1489,10 +1489,10 @@ impl Interface {
             self.prefs.keep();
         }
         // Liquify's panel a piece of its own, the other adjustments' controls another
-        let adjusting = if session.adjustment_shown().adjustment == Some(procraft_core::Adjustment::Liquify) {
-            procraft_core::LayoutPiece::Liquify
+        let adjusting = if session.adjustment_shown().adjustment == Some(menrva_core::Adjustment::Liquify) {
+            menrva_core::LayoutPiece::Liquify
         } else {
-            procraft_core::LayoutPiece::Adjusting
+            menrva_core::LayoutPiece::Adjusting
         };
         crate::panel::drawing_bottom(&ctx, Some((adjusting, self.bottom_at(&ctx, adjusting))));
         let asked = self.adjustments.show(
@@ -1538,7 +1538,7 @@ impl Interface {
         // a full-screen page covers the timeline, as it covers the canvas
         if self.canvas_info.is_none() && !self.gesture_controls.open {
             self.animation.tweens = self.prefs.plugins.tweens();
-            self.animation.frame_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Frame);
+            self.animation.frame_actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Frame);
             let said = self.animation.show(&ctx, &mut self.look, session, &self.colours.palettes, self.colours.harmony);
             if let Some(key) = self.animation.run_action.take() {
                 self.run_plugin_action(&ctx, session, key);
@@ -1652,7 +1652,7 @@ impl Interface {
     /// Layer Opacity on for the current layer (a paint layer or a group): a drag across the canvas
     /// changes its opacity, read in the band under the top bar. The other modes end.
     fn start_layer_opacity(&mut self, session: &CanvasSession) {
-        use procraft_core::LayerType;
+        use menrva_core::LayerType;
         let Some(layer) = session.layers().into_iter().find(|l| l.current) else { return };
         if !matches!(layer.kind, LayerType::Paint | LayerType::Group) {
             return;
@@ -1689,8 +1689,8 @@ impl Interface {
         }
         crate::recolor::reticle(ctx, session, rgb);
         // Recolor's toolbar floats as an adjustment's controls do
-        let at = self.bottom_at(ctx, procraft_core::LayoutPiece::Adjusting);
-        crate::panel::drawing_bottom(ctx, Some((procraft_core::LayoutPiece::Adjusting, at)));
+        let at = self.bottom_at(ctx, menrva_core::LayoutPiece::Adjusting);
+        crate::panel::drawing_bottom(ctx, Some((menrva_core::LayoutPiece::Adjusting, at)));
         let threshold = if self.bars_hidden { None } else { crate::adjust_panels::recolor_toolbar(ctx, threshold) };
         crate::panel::drawing_bottom(ctx, None);
         if let Some(t) = threshold {
@@ -1755,7 +1755,7 @@ impl Interface {
         }
         let since = at.elapsed();
         if since >= GAP {
-            self.overlays.notice(procraft_core::colour_name(now.rgb), false);
+            self.overlays.notice(menrva_core::colour_name(now.rgb), false);
             self.named = Some((now, Instant::now()));
         } else {
             ctx.request_repaint_after(GAP - since);
@@ -1839,13 +1839,13 @@ impl Interface {
             self.canvas_rect.contains(at) && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
         };
         // Liquify's brush shows as a ring of its reach, hovering and pressed
-        if let (Some(procraft_core::Adjustment::Liquify), Some(&size)) = (shown.adjustment, shown.liquify.first()) {
+        if let (Some(menrva_core::Adjustment::Liquify), Some(&size)) = (shown.adjustment, shown.liquify.first()) {
             let ppp = ctx.pixels_per_point();
             input.hover_shown = true;
             let at = input.hovering().map(|(x, y)| egui::pos2(x, y) / ppp).or_else(|| ctx.pointer_latest_pos());
             if let Some(at) = at.filter(|at| on_canvas(*at)) {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
-                hover_ring(ctx, at, procraft_core::liquify_reach(size) * info.zoom / ppp);
+                hover_ring(ctx, at, menrva_core::liquify_reach(size) * info.zoom / ppp);
             }
             return;
         }
@@ -2058,7 +2058,7 @@ impl Interface {
                 TouchCommand::ToolChanged => self.library.tool_changed(),
                 TouchCommand::StrokeTool { .. } => {}
                 TouchCommand::StrokeTurned { purpose, pen } => {
-                    self.overlays.notice_to_page(procraft_core::stroke_turned_notice(purpose, pen), purpose);
+                    self.overlays.notice_to_page(menrva_core::stroke_turned_notice(purpose, pen), purpose);
                 }
                 // the guide editor: a touch on the canvas closes its options; the guide is read each frame
                 TouchCommand::GuideTouched => self.guide_editor.touched(),
@@ -2088,8 +2088,8 @@ impl Interface {
     }
 
     /// A stroke snapped to a shape: its bar shows, and the notice says what it is.
-    fn snapped(&mut self, info: procraft_core::QuickShapeInfo) {
-        self.overlays.done(procraft_core::quickshape_snapped_notice(info.kind), false);
+    fn snapped(&mut self, info: menrva_core::QuickShapeInfo) {
+        self.overlays.done(menrva_core::quickshape_snapped_notice(info.kind), false);
         self.overlays.shape = Some(info);
         self.overlays.shape_editing = false;
     }
@@ -2108,7 +2108,7 @@ impl Interface {
         }
         // transforming, the transform's last change goes back, the box with it
         if self.transform.on {
-            self.transform.moved(session.transform_apply(procraft_core::TransformAction::Undo));
+            self.transform.moved(session.transform_apply(menrva_core::TransformAction::Undo));
             return;
         }
         // a finished text's step goes back to editing that text first, as a step of its own
@@ -2244,7 +2244,7 @@ impl Interface {
         action: QuickAction,
         at: egui::Pos2,
     ) {
-        let command = procraft_core::AppCommand::Quick { action, x: at.x, y: at.y };
+        let command = menrva_core::AppCommand::Quick { action, x: at.x, y: at.y };
         if self.prefs.plugins.dispatch(command.clone()) {
             self.run_quick(ctx, session, action, at);
             self.prefs.plugins.command_done(command);
@@ -2254,7 +2254,7 @@ impl Interface {
     /// Undo as a person asked for it (a two-finger tap, a button): through the plugins stepping in
     /// on the app's commands, as Undo's QuickMenu button.
     fn undo_by_person(&mut self, session: &CanvasSession) {
-        let command = procraft_core::AppCommand::Quick { action: QuickAction::Undo, x: 0.0, y: 0.0 };
+        let command = menrva_core::AppCommand::Quick { action: QuickAction::Undo, x: 0.0, y: 0.0 };
         if self.prefs.plugins.dispatch(command.clone()) {
             self.undo(session);
             self.prefs.plugins.command_done(command);
@@ -2263,7 +2263,7 @@ impl Interface {
 
     /// Redo as a person asked for it (a three-finger tap, a button), as Undo is.
     fn redo_by_person(&mut self, session: &CanvasSession) {
-        let command = procraft_core::AppCommand::Quick { action: QuickAction::Redo, x: 0.0, y: 0.0 };
+        let command = menrva_core::AppCommand::Quick { action: QuickAction::Redo, x: 0.0, y: 0.0 };
         if self.prefs.plugins.dispatch(command.clone()) {
             self.redo(session);
             self.prefs.plugins.command_done(command);
@@ -2274,18 +2274,18 @@ impl Interface {
     fn run_quick(&mut self, ctx: &egui::Context, session: &CanvasSession, action: QuickAction, at: egui::Pos2) {
         let current = session.layers().into_iter().find(|l| l.current);
         let id = current.as_ref().map(|l| l.id);
-        if let Some(a) = procraft_core::quick_action_adjustment(action) {
+        if let Some(a) = menrva_core::quick_action_adjustment(action) {
             self.start_adjustment(session, a);
             return;
         }
-        use procraft_core::GuideType;
+        use menrva_core::GuideType;
         let companion = |mode: crate::companion::Mode, now: crate::companion::Mode| {
             if now == mode { crate::companion::Mode::None } else { mode }
         };
         match action {
             QuickAction::Adjustments => self.adjustments_pressed(session),
-            QuickAction::Liquify => self.start_adjustment(session, procraft_core::Adjustment::Liquify),
-            QuickAction::Clone => self.start_adjustment(session, procraft_core::Adjustment::Clone),
+            QuickAction::Liquify => self.start_adjustment(session, menrva_core::Adjustment::Liquify),
+            QuickAction::Clone => self.start_adjustment(session, menrva_core::Adjustment::Clone),
             QuickAction::Guide2d => toggle_guide_kind(session, GuideType::Grid),
             QuickAction::GuideIsometric => toggle_guide_kind(session, GuideType::Isometric),
             QuickAction::GuidePerspective => toggle_guide_kind(session, GuideType::Perspective),
@@ -2654,9 +2654,9 @@ impl Interface {
             return;
         }
         let place = match self.layers.drop_at(session, None, at) {
-            Some(place) => procraft_core::LayerDrop::Row { place },
-            None if same => procraft_core::LayerDrop::Top,
-            None => procraft_core::LayerDrop::AboveCurrent,
+            Some(place) => menrva_core::LayerDrop::Row { place },
+            None if same => menrva_core::LayerDrop::Top,
+            None => menrva_core::LayerDrop::AboveCurrent,
         };
         if self.transform.on {
             self.transform.end(session, true);
@@ -2671,10 +2671,10 @@ impl Interface {
             let name = held.bundle.name();
             let card = self
                 .export_card
-                .start_importing(|| 1.0, Box::new(move || Some((procraft_core::tr("Importing"), name.clone()))));
+                .start_importing(|| 1.0, Box::new(move || Some((menrva_core::tr("Importing"), name.clone()))));
             card.ended(true);
         }
-        if place == procraft_core::LayerDrop::AboveCurrent && held.items == 1 {
+        if place == menrva_core::LayerDrop::AboveCurrent && held.items == 1 {
             self.toggle_transform(session);
         }
     }
@@ -2696,7 +2696,7 @@ impl Interface {
     }
 
     /// Opens adjustment `a` on the current layer (anything else open ends first).
-    fn start_adjustment(&mut self, session: &CanvasSession, a: procraft_core::Adjustment) {
+    fn start_adjustment(&mut self, session: &CanvasSession, a: menrva_core::Adjustment) {
         let why = session.why_not_adjusted(a);
         if !self.say_blocked(session, why) {
             return;
@@ -2750,7 +2750,7 @@ impl Interface {
             .rows
             .iter()
             .flat_map(|row| match row {
-                procraft_core::PanelRow::Brushes { brushes, .. } => brushes.as_slice(),
+                menrva_core::PanelRow::Brushes { brushes, .. } => brushes.as_slice(),
                 _ => &[],
             })
             .map(|b| ((b.set, b.index), b.name.clone()))
@@ -2911,7 +2911,7 @@ impl Interface {
     }
 
     /// The current layer (or what is selected of it) cut; none if nothing was.
-    fn layer_cut(&mut self, session: &CanvasSession) -> Option<procraft_core::ThumbnailImage> {
+    fn layer_cut(&mut self, session: &CanvasSession) -> Option<menrva_core::ThumbnailImage> {
         self.open = None;
         // one layer at a time: a group current or several chosen say so
         let why = session.why_not_copied(true);
@@ -2931,7 +2931,7 @@ impl Interface {
     }
 
     /// The current layer (or what is selected of it) copied; none if nothing was.
-    fn layer_copied(&mut self, session: &CanvasSession) -> Option<procraft_core::ThumbnailImage> {
+    fn layer_copied(&mut self, session: &CanvasSession) -> Option<menrva_core::ThumbnailImage> {
         self.open = None;
         // one layer at a time: a group current or several chosen say so
         let why = session.why_not_copied(false);
@@ -2954,7 +2954,7 @@ impl Interface {
 
     /// What was cut or copied (`copy`), kept to paste in place of what was before: here as it is,
     /// and on the system's clipboard as a picture for other apps.
-    fn keep_copy(&mut self, session: &CanvasSession, copy: procraft_core::ThumbnailImage) {
+    fn keep_copy(&mut self, session: &CanvasSession, copy: menrva_core::ThumbnailImage) {
         self.system_clipboard.copied_here(&copy, session.copy_profile());
         self.clipboard = Some(copy);
     }
@@ -3025,7 +3025,7 @@ impl Interface {
 
     /// A copy of what is selected (`image`) put back at once as a new layer named for it (Cut &
     /// Paste, Duplicate), placed where it was.
-    fn paste_selection(&mut self, session: &CanvasSession, image: procraft_core::ThumbnailImage) {
+    fn paste_selection(&mut self, session: &CanvasSession, image: menrva_core::ThumbnailImage) {
         self.open = None;
         if self.model && !session.model_flat() {
             if !session.model_picture_begin(image, false) {
@@ -3151,7 +3151,7 @@ impl Interface {
     /// until the answer comes. What can't be imported says why.
     pub fn offer_plugin_file(&mut self, path: &std::path::Path) {
         let cant = tr("Can't import this plugin");
-        let Some(bytes) = procraft_core::read_plugin_file(path) else {
+        let Some(bytes) = menrva_core::read_plugin_file(path) else {
             self.plugin_alert.tell(cant, tr("This file can't be read."), None);
             return;
         };
@@ -3245,8 +3245,8 @@ impl Interface {
         for (plugin, request) in crate::plugin_platform::take_folder_asks() {
             let name = self.prefs.plugins.plugins().into_iter().find(|p| p.id == plugin).map(|p| p.name);
             let title = name.map_or_else(
-                || procraft_core::tr("Choose a Folder").to_owned(),
-                |n| procraft_core::trf("Choose a Folder for {0}", &[("0", &n)]),
+                || menrva_core::tr("Choose a Folder").to_owned(),
+                |n| menrva_core::trf("Choose a Folder for {0}", &[("0", &n)]),
             );
             let (location, label) =
                 crate::files::pick_plugin_folder(&title).map_or((None, String::new()), |(l, n)| (Some(l), n));
@@ -3272,13 +3272,13 @@ impl Interface {
             && let Some(offer) = self.prefs.plugins.safe_mode_offer()
         {
             self.safe_alert.ask(Asking {
-                title: procraft_core::tr("Start with plugins off?").to_owned(),
+                title: menrva_core::tr("Start with plugins off?").to_owned(),
                 message: offer.message,
-                action: procraft_core::tr("Turn Them Off").to_owned(),
+                action: menrva_core::tr("Turn Them Off").to_owned(),
                 icon: None,
                 destructive: false,
                 extra: None,
-                first: Some(procraft_core::tr("Keep Them On").to_owned()),
+                first: Some(menrva_core::tr("Keep Them On").to_owned()),
                 alone: false,
             });
         }
@@ -3304,10 +3304,10 @@ impl Interface {
         let info = session.info();
         for command in commands {
             match command {
-                procraft_core::AppCommand::Quick { action, x, y } => {
+                menrva_core::AppCommand::Quick { action, x, y } => {
                     self.run_quick(ctx, session, action, egui::pos2(x, y))
                 }
-                procraft_core::AppCommand::Key { shortcut } => self.key_shortcut(ctx, session, &info, shortcut),
+                menrva_core::AppCommand::Key { shortcut } => self.key_shortcut(ctx, session, &info, shortcut),
             }
         }
         ctx.request_repaint();
@@ -3319,7 +3319,7 @@ impl Interface {
         if warnings.is_empty() {
             return;
         }
-        let names: Vec<String> = warnings.into_iter().map(procraft_core::model_warning_name).collect();
+        let names: Vec<String> = warnings.into_iter().map(menrva_core::model_warning_name).collect();
         self.model_warning_alert.ask(Asking {
             title: tr("Unsupported model features").into(),
             message: trf("Painting on this model may not go as expected because of:\n{0}", &[("0", &names.join("\n"))]),
@@ -3432,9 +3432,9 @@ impl Interface {
 
     /// Automatic Full Screen, each frame: while a stroke is laid the bars step aside if they cover
     /// any of the canvas; once none has been laid for the delay set they come back (the shared core
-    /// decides: [`procraft_core::auto_bars_step`]).
+    /// decides: [`menrva_core::auto_bars_step`]).
     fn follow_auto_bars(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        use procraft_core::{BarsStep, GesturePurpose};
+        use menrva_core::{BarsStep, GesturePurpose};
         if !self.bars_hidden {
             self.auto_hid_bars = false;
         }
@@ -3450,8 +3450,7 @@ impl Interface {
         let delay = f64::from(self.gestures.delay(GesturePurpose::FullScreen));
         let shown = !self.bars_hidden;
         let cover = painting && shown && bars_cover_canvas(ctx, session);
-        match procraft_core::auto_bars_step(on, painting, shown, self.auto_hid_bars, cover, now - self.last_laid, delay)
-        {
+        match menrva_core::auto_bars_step(on, painting, shown, self.auto_hid_bars, cover, now - self.last_laid, delay) {
             BarsStep::Hide => {
                 self.bars_hidden = true;
                 self.auto_hid_bars = true;
@@ -3489,7 +3488,7 @@ impl Interface {
     /// the panels closing as it changes.
     fn pick_takes_tool(&mut self, session: &CanvasSession) {
         let tool = session.info().tool;
-        let next = procraft_core::tool_after_pick(tool, true);
+        let next = menrva_core::tool_after_pick(tool, true);
         if next != tool {
             self.open = None;
             self.end_recolor(session);
@@ -3507,10 +3506,10 @@ impl Interface {
         }
         // a panel's button with its window hidden shows the window again
         let piece = match popover {
-            Popover::Layers => Some(procraft_core::LayoutPiece::Layers),
-            Popover::Brushes => Some(procraft_core::LayoutPiece::Brushes),
-            Popover::Actions => Some(procraft_core::LayoutPiece::Actions),
-            Popover::Adjustments => Some(procraft_core::LayoutPiece::Adjustments),
+            Popover::Layers => Some(menrva_core::LayoutPiece::Layers),
+            Popover::Brushes => Some(menrva_core::LayoutPiece::Brushes),
+            Popover::Actions => Some(menrva_core::LayoutPiece::Actions),
+            Popover::Adjustments => Some(menrva_core::LayoutPiece::Adjustments),
             Popover::Colour => None,
         };
         let layout = &self.floating.layout;
@@ -3656,20 +3655,20 @@ impl Interface {
         let modal = self.modal(which);
         // laid out in the panels' own space, hanging from where the button shows, and shown at the
         // size a plugin gives the panels
-        let k = crate::panel::part_scale(ctx, procraft_core::InterfacePart::Panels);
+        let k = crate::panel::part_scale(ctx, menrva_core::InterfacePart::Panels);
         let space = crate::panel::PanelSpace::new(ctx.content_rect(), crate::panel::bar_shown(ctx), k);
         crate::panel::drawing_panel(ctx, Some(space));
         // from a button of a half of the top bar Edit layout moved: under it, over it or beside it
         let half = match which {
-            Popover::Actions | Popover::Adjustments => procraft_core::LayoutBar::TopLeft,
-            _ => procraft_core::LayoutBar::TopRight,
+            Popover::Actions | Popover::Adjustments => menrva_core::LayoutBar::TopLeft,
+            _ => menrva_core::LayoutBar::TopRight,
         };
         let moved = self.floating.layout.look().edit && self.bars.is_moved(half);
         crate::panel::hang_from(ctx, moved.then(|| (Arc::clone(&self.bars), half, button.center())));
         // the Actions panel and the Adjustments menu tear off by a grabber, while a plugin lets them float
         let tearing = match which {
-            Popover::Actions => Some(procraft_core::LayoutPiece::Actions),
-            Popover::Adjustments => Some(procraft_core::LayoutPiece::Adjustments),
+            Popover::Actions => Some(menrva_core::LayoutPiece::Actions),
+            Popover::Adjustments => Some(menrva_core::LayoutPiece::Adjustments),
             _ => None,
         }
         .filter(|&piece| self.floating.layout.may_float(piece));
@@ -3677,14 +3676,14 @@ impl Interface {
         let (on_window, button) = (button, space.to_window.inverse().mul_rect(button));
         let shown = match which {
             Popover::Brushes => {
-                self.library.floats = self.floating.allowed(procraft_core::FloatingPanel::Brushes);
+                self.library.floats = self.floating.allowed(menrva_core::FloatingPanel::Brushes);
                 let shown =
                     self.library.show(ctx, &mut self.look, session, crate::panel::Hang::Button(button), backdrops);
                 // what was done in the library is kept
                 self.keep_changed_brushes();
                 // its grabber dragged out: it floats instead
                 if let Some((from, to)) = self.library.undock.take()
-                    && self.floating.undock(procraft_core::FloatingPanel::Brushes, from, to)
+                    && self.floating.undock(menrva_core::FloatingPanel::Brushes, from, to)
                 {
                     self.open = None;
                 }
@@ -3692,24 +3691,24 @@ impl Interface {
             }
             Popover::Layers if self.background_pick.is_some() => self.background_panel(ctx, session, button, backdrops),
             Popover::Layers => {
-                self.layers.plugin_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layer);
-                self.layers.panel_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layers);
+                self.layers.plugin_actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Layer);
+                self.layers.panel_actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Layers);
                 self.layers.layer_kinds = self.prefs.plugins.layer_kinds();
                 self.layers.layer_filters = self.prefs.plugins.layer_filters();
-                self.layers.floats = self.floating.allowed(procraft_core::FloatingPanel::Layers);
+                self.layers.floats = self.floating.allowed(menrva_core::FloatingPanel::Layers);
                 let hang = crate::panel::Hang::Button(button);
                 let shown = self.layers.show(ctx, &mut self.look, session, &mut self.colours, hang, backdrops);
                 self.layers_asked(ctx, session);
                 // its grabber dragged out: it floats instead
                 if let Some((from, to)) = self.layers.undock.take()
-                    && self.floating.undock(procraft_core::FloatingPanel::Layers, from, to)
+                    && self.floating.undock(menrva_core::FloatingPanel::Layers, from, to)
                 {
                     self.open = None;
                 }
                 shown
             }
             Popover::Colour => {
-                self.colours.set_classic_menu(self.prefs.plugins.menu_choices(procraft_core::PluginMenuPlace::Classic));
+                self.colours.set_classic_menu(self.prefs.plugins.menu_choices(menrva_core::PluginMenuPlace::Classic));
                 self.colours.set_triangle(self.prefs.plugins.colour_triangle());
                 self.colours.steps = self.prefs.plugins.colour_steps();
                 self.colours.before_shown = self.prefs.plugins.colour_before();
@@ -3803,7 +3802,7 @@ impl Interface {
     /// moves it and its corner sizes it, with the pointer until let go; its Close closes it.
     fn floating_panels(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, backdrops: &mut Vec<f32>) {
         use crate::floating_panels::Floating;
-        use procraft_core::{FloatingPanel, LayoutPiece};
+        use menrva_core::{FloatingPanel, LayoutPiece};
         self.floating.follow_pointer(ctx);
         let (now, still) = (Instant::now(), crate::colour_drop::reduce_motion());
         let smoothly = self.fades.switched(self.prefs.plugins.generation()) && !still;
@@ -3822,7 +3821,7 @@ impl Interface {
             let window = match self.window_slide(ctx, piece) {
                 Some((_, true)) => continue,
                 Some((offset, false)) => {
-                    procraft_core::PieceShown { x: window.x + offset.x, y: window.y + offset.y, ..window }
+                    menrva_core::PieceShown { x: window.x + offset.x, y: window.y + offset.y, ..window }
                 }
                 None => window,
             };
@@ -3855,7 +3854,7 @@ impl Interface {
             let chrome = match panel {
                 None => {
                     // its own panel drawn as the window (see crate::panel::floating_in)
-                    let sizable = procraft_core::piece_sizes(piece).sizable;
+                    let sizable = menrva_core::piece_sizes(piece).sizable;
                     crate::panel::floating_in(ctx, Some((rect, sizable)));
                     if piece == LayoutPiece::Actions {
                         self.actions_menu(ctx, session, rect, backdrops);
@@ -3874,8 +3873,8 @@ impl Interface {
                     chrome
                 }
                 Some(FloatingPanel::Layers) => {
-                    self.layers.plugin_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layer);
-                    self.layers.panel_actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Layers);
+                    self.layers.plugin_actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Layer);
+                    self.layers.panel_actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Layers);
                     self.layers.layer_kinds = self.prefs.plugins.layer_kinds();
                     self.layers.layer_filters = self.prefs.plugins.layer_filters();
                     self.layers.show(ctx, &mut self.look, session, &mut self.colours, hang, backdrops);
@@ -3933,7 +3932,7 @@ impl Interface {
     ) -> Rect {
         use crate::adjustments::MenuRow;
         let filters = self.prefs.plugins.filters();
-        let actions = self.prefs.plugins.actions_in(procraft_core::PluginPlace::Adjustments);
+        let actions = self.prefs.plugins.actions_in(menrva_core::PluginPlace::Adjustments);
         let turned = self.adjustments.showing_filters && (!filters.is_empty() || !actions.is_empty());
         let (shown, tapped) =
             crate::adjustments::menu(ctx, &mut self.look, button, backdrops, &filters, &actions, turned);
@@ -3972,7 +3971,7 @@ impl Interface {
                 self.prefs.keep();
             }
         }
-        let picks = (&*self.colours.palettes, self.colours.harmony, procraft_core::colours_in_p3(session.profile()));
+        let picks = (&*self.colours.palettes, self.colours.harmony, menrva_core::colours_in_p3(session.profile()));
         if self.actions_panel.colour_wheel(ctx, &mut self.look, &mut self.prefs, picks) {
             self.prefs.apply(session);
             self.prefs.keep();
@@ -4000,8 +3999,8 @@ impl Interface {
             paint_through: self.model && session.paint_through(),
             svg: session.exports_svg(),
             plugin_exports: session.plugin_exports().into_iter().map(|e| e.label).collect(),
-            plugin_controls: self.prefs.plugins.controls_in(procraft_core::PluginPlace::Canvas),
-            plugin_actions: self.prefs.plugins.actions_in(procraft_core::PluginPlace::Canvas),
+            plugin_controls: self.prefs.plugins.controls_in(menrva_core::PluginPlace::Canvas),
+            plugin_actions: self.prefs.plugins.actions_in(menrva_core::PluginPlace::Canvas),
             edit_layout: self.floating.layout.look().edit,
         }
     }
@@ -4124,7 +4123,7 @@ impl Interface {
                 self.crop.begin(session);
             }
             Some(Act::Study(mode)) => {
-                if session.set_view_study(mode) && mode == procraft_core::ViewStudy::Off {
+                if session.set_view_study(mode) && mode == menrva_core::ViewStudy::Off {
                     session.set_grey_view(false);
                 }
             }
@@ -4167,7 +4166,7 @@ impl Interface {
     fn window_chrome(
         &mut self,
         ctx: &egui::Context,
-        piece: procraft_core::LayoutPiece,
+        piece: menrva_core::LayoutPiece,
         chrome: crate::panel::FloatingChrome,
     ) {
         use crate::panel::WindowAct;
@@ -4220,7 +4219,7 @@ impl Interface {
     /// How far each bar is into its side this frame (Collapse to edge), kept for the next: for each,
     /// while it can go in, how far it is moved on its way and whether it is gone (all the way in).
     fn bar_slides(&mut self, ctx: &egui::Context) -> [Option<(egui::Vec2, bool)>; 4] {
-        use procraft_core::LayoutBar;
+        use menrva_core::LayoutBar;
         let bars = [LayoutBar::TopLeft, LayoutBar::TopRight, LayoutBar::SideBar, LayoutBar::Belt];
         let mut slides = [None; 4];
         for (i, bar) in bars.into_iter().enumerate() {
@@ -4240,7 +4239,7 @@ impl Interface {
 
     /// How far `piece`'s window is into its side this frame (Collapse to edge): how far it is moved
     /// on its way and whether it is gone; none while it can't go in.
-    fn window_slide(&self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) -> Option<(egui::Vec2, bool)> {
+    fn window_slide(&self, ctx: &egui::Context, piece: menrva_core::LayoutPiece) -> Option<(egui::Vec2, bool)> {
         let layout = &self.floating.layout;
         let collapsed = layout.piece_collapsed(piece).is_some();
         let slid = crate::collapse::slid(ctx, egui::Id::unique("window slide").with(piece), collapsed);
@@ -4267,7 +4266,7 @@ impl Interface {
     /// Layout moves them), and the tab of each bar and window collapsed into a side; a tap on a tab, or
     /// a drag out of the side, brings it back.
     fn collapse_tabs(&mut self, ctx: &egui::Context) {
-        use procraft_core::{LayoutBar, LayoutPiece};
+        use menrva_core::{LayoutBar, LayoutPiece};
         if !self.floating.layout.look().collapse {
             return;
         }
@@ -4324,7 +4323,7 @@ impl Interface {
 
     /// Where `piece` (a toolbar or an adjustment's controls) shows while it floats, for it to be drawn
     /// there: its top-left under its strip (the window's points). The layout is told how big it is.
-    fn bottom_at(&self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) -> Option<egui::Pos2> {
+    fn bottom_at(&self, ctx: &egui::Context, piece: menrva_core::LayoutPiece) -> Option<egui::Pos2> {
         let shown = self.floating.layout.shown(piece)?;
         if let Some(home) = crate::panel::bottom_home(ctx, piece) {
             let k = shown.scale;
@@ -4336,7 +4335,7 @@ impl Interface {
     /// `piece`'s strip over it while it floats (its grabber, menu, fold and Close), or, where it
     /// always is, its grabber over it while a plugin lets it float; folded, its tab. Only while it
     /// was drawn this frame.
-    fn bottom_chrome(&mut self, ctx: &egui::Context, piece: procraft_core::LayoutPiece) {
+    fn bottom_chrome(&mut self, ctx: &egui::Context, piece: menrva_core::LayoutPiece) {
         let Some(home) = crate::panel::bottom_home(ctx, piece) else { return };
         let layout = Arc::clone(&self.floating.layout);
         match layout.shown(piece) {
@@ -4411,19 +4410,19 @@ impl Interface {
         let k = belt.scale;
         // where it shows: moved in Edit Layout (a bar), upright against a side; told to the layout
         let (length, thickness) = (belt.width * k, belt.height * k);
-        let own = procraft_core::BarPlace { x: belt.x, y: belt.y, vertical: false };
-        self.bars.set_bar(procraft_core::LayoutBar::Belt, own, length, thickness);
-        let place = self.bars.shown(procraft_core::LayoutBar::Belt).unwrap_or(own);
+        let own = menrva_core::BarPlace { x: belt.x, y: belt.y, vertical: false };
+        self.bars.set_bar(menrva_core::LayoutBar::Belt, own, length, thickness);
+        let place = self.bars.shown(menrva_core::LayoutBar::Belt).unwrap_or(own);
         // sliding into its side or out (Collapse to edge); gone, its tab instead
         let slide = self.bar_slides.get(3).copied().unwrap_or(0.0);
-        let into = self.bars.collapse_place(procraft_core::LayoutBar::Belt);
-        let gone = slide >= 1.0 && self.bars.collapsed(procraft_core::LayoutBar::Belt).is_some();
+        let into = self.bars.collapse_place(menrva_core::LayoutBar::Belt);
+        let gone = slide >= 1.0 && self.bars.collapsed(menrva_core::LayoutBar::Belt).is_some();
         let off = into.map_or(egui::Vec2::ZERO, |c| crate::collapse::offset(&c, slide));
-        let place = procraft_core::BarPlace { x: place.x + off.x, y: place.y + off.y, ..place };
+        let place = menrva_core::BarPlace { x: place.x + off.x, y: place.y + off.y, ..place };
         let upright = place.vertical;
         let size = if upright { egui::vec2(thickness, length) } else { egui::vec2(length, thickness) };
         let rect = egui::Rect::from_min_size(egui::pos2(place.x, place.y), size);
-        layout.set_belt_place(Some(procraft_core::LayoutRect {
+        layout.set_belt_place(Some(menrva_core::LayoutRect {
             x: rect.left() - off.x,
             y: rect.top() - off.y,
             width: rect.width(),
@@ -4435,7 +4434,7 @@ impl Interface {
         let id = egui::Id::unique("tool belt"); // i18n: literal
         egui::Area::new(id).fixed_pos(rect.min).order(egui::Order::Middle).show(ctx, |ui| {
             // round, but square on its sides against the window's edges
-            let sides = self.bars.touching(procraft_core::LayoutBar::Belt).unwrap_or_default();
+            let sides = self.bars.touching(menrva_core::LayoutBar::Belt).unwrap_or_default();
             let corners = crate::chrome::bar_corners(ctx, egui::Id::unique("tool belt corners"), sides, 18.0 * k);
             ui.painter().rect_filled(
                 rect,
@@ -4637,15 +4636,15 @@ impl Interface {
             && self.overlays.shape.is_none()
             && session.editing_text().is_none()
             && !session.has_selection()
-            && session.info().tool == procraft_core::ToolKind::Paint
+            && session.info().tool == menrva_core::ToolKind::Paint
             && session.wet_material_settings().is_none()
             && self.colours.accepts_pigment_preview()
             && session
-                .scientific_stamp(procraft_core::ScientificSource::Canvas)
-                .is_ok_and(|s| s.route == procraft_core::ScientificRoute::BuiltinSrgb)
+                .scientific_stamp(menrva_core::ScientificSource::Canvas)
+                .is_ok_and(|s| s.route == menrva_core::ScientificRoute::BuiltinSrgb)
             && session.layers().iter().any(|l| {
                 l.current
-                    && l.kind == procraft_core::LayerType::Paint
+                    && l.kind == menrva_core::LayerType::Paint
                     && l.visible
                     && !l.locked
                     && !l.text
@@ -4787,8 +4786,8 @@ impl Interface {
                 "s" => self.actions.push(if press.shift { Action::SaveAs } else { Action::Save }),
                 "n" => self.actions.push(Action::New),
                 "o" => self.actions.push(Action::Open),
-                "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, procraft_core::KEY_ZOOM, 0.0),
-                "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / procraft_core::KEY_ZOOM, 0.0),
+                "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, menrva_core::KEY_ZOOM, 0.0),
+                "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / menrva_core::KEY_ZOOM, 0.0),
                 "0" => session.settle_to_fit(),
                 _ => {
                     return self.canvas_press(ctx, session, info, press);
@@ -4812,7 +4811,7 @@ impl Interface {
         if !editing && self.prefs.plugins.plugin_press_first(press.clone()) {
             return self.plugin_press(ctx, session, press);
         }
-        let shortcut = procraft_core::key_shortcut(
+        let shortcut = menrva_core::key_shortcut(
             press.key.clone(),
             press.command,
             press.shift,
@@ -4823,7 +4822,7 @@ impl Interface {
             return shortcut.is_some();
         }
         let Some(shortcut) = shortcut else { return self.plugin_press(ctx, session, press) };
-        let command = procraft_core::AppCommand::Key { shortcut };
+        let command = menrva_core::AppCommand::Key { shortcut };
         if self.prefs.plugins.dispatch(command.clone()) {
             self.key_shortcut(ctx, session, info, shortcut);
             self.prefs.plugins.command_done(command);
@@ -4835,12 +4834,12 @@ impl Interface {
     /// kept as the card keeps it) or actions (run as its row runs it); false if no plugin's.
     fn plugin_press(&mut self, ctx: &egui::Context, session: &CanvasSession, press: &KeyCombo) -> bool {
         match self.prefs.plugins.plugin_press(press.clone()) {
-            Some(procraft_core::PluginPressed::Switched { .. }) => {
+            Some(menrva_core::PluginPressed::Switched { .. }) => {
                 self.prefs.apply(session);
                 self.prefs.keep();
                 true
             }
-            Some(procraft_core::PluginPressed::Action { key }) => {
+            Some(menrva_core::PluginPressed::Action { key }) => {
                 // run where the frame has the artwork to hand it
                 self.pressed_action = Some(key);
                 ctx.request_repaint();
@@ -4864,7 +4863,7 @@ impl Interface {
             KeyShortcut::Eyedropper => session.set_pick_next(!session.pick_next()),
             KeyShortcut::Selection => self.toggle_selection(session),
             KeyShortcut::Transform => self.toggle_transform(session),
-            KeyShortcut::HueSaturationBrightness => self.start_adjustment(session, procraft_core::Adjustment::Hsb),
+            KeyShortcut::HueSaturationBrightness => self.start_adjustment(session, menrva_core::Adjustment::Hsb),
             KeyShortcut::Colours => self.toggle(session, Popover::Colour),
             KeyShortcut::Actions => self.toggle(session, Popover::Actions),
             KeyShortcut::Layers => self.toggle(session, Popover::Layers),
@@ -5003,7 +5002,7 @@ fn key_name(key: Key) -> Option<&'static str> {
 }
 
 /// The drawing guide on as `kind`, or off if it already is that.
-fn toggle_guide_kind(session: &CanvasSession, kind: procraft_core::GuideType) {
+fn toggle_guide_kind(session: &CanvasSession, kind: menrva_core::GuideType) {
     let g = session.guide();
     if g.on && g.kind == kind {
         session.set_guide_on(false);
@@ -5063,7 +5062,7 @@ fn hover_ring(ctx: &egui::Context, at: egui::Pos2, radius: f32) {
 /// The selection tool's mark at `at`: four short bars round a gap, as the core lays them out, a
 /// thin dark line over a light edge so it shows on any colour.
 fn select_mark(painter: &egui::Painter, at: egui::Pos2) {
-    let bars = procraft_core::select_mark_segments();
+    let bars = menrva_core::select_mark_segments();
     for (width, colour) in [(2.5, Color32::from_white_alpha(140)), (1.0, Color32::from_black_alpha(140))] {
         for bar in bars.as_chunks::<4>().0 {
             let [x0, y0, x1, y1] = *bar;
@@ -5103,7 +5102,7 @@ fn repeats(press: &KeyCombo) -> bool {
     if press.command && matches!(press.key.as_str(), "=" | "plus" | "-") {
         return true;
     }
-    let shortcut = procraft_core::key_shortcut(press.key.clone(), press.command, press.shift, press.alt, true);
+    let shortcut = menrva_core::key_shortcut(press.key.clone(), press.command, press.shift, press.alt, true);
     matches!(
         shortcut,
         Some(
@@ -5144,7 +5143,7 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
             // nearer it than the next one's take it
             let at = at - *start.get_or_insert(at);
             while !full && added < MOST_VIDEO_FRAMES && at + 0.5 / fps + 1e-3 >= f64::from(added) / fps {
-                let image = procraft_core::ThumbnailImage { width, height, rgba: rgba.to_vec() };
+                let image = menrva_core::ThumbnailImage { width, height, rgba: rgba.to_vec() };
                 if session.insert_frame(image, private).is_some() {
                     added += 1;
                 } else {
@@ -5167,11 +5166,11 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
         }
         return Inserted::Frames { added: done.added, full: done.full, assist: false };
     }
-    match procraft_core::read_upright(&bytes) {
+    match menrva_core::read_upright(&bytes) {
         Ok(picture) => {
             let rgba = picture.to_rgba8();
             let image =
-                procraft_core::ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
+                menrva_core::ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
             let on_model = session.model_info().is_some() && !session.model_flat();
             Inserted::Picture(if on_model {
                 session.model_picture_begin(image, true)
@@ -5202,12 +5201,12 @@ fn bars_cover_canvas(ctx: &egui::Context, session: &CanvasSession) -> bool {
     let side = crate::panel::side_bar_shown_at(ctx)
         .map(|r| vec![r.left(), r.top(), r.right(), r.bottom()])
         .unwrap_or_default();
-    procraft_core::bars_cover_canvas(canvas, top, side)
+    menrva_core::bars_cover_canvas(canvas, top, side)
 }
 
 /// The window `piece` floats in, for one that has a window of its own.
-fn window_id(piece: procraft_core::LayoutPiece) -> Option<egui::Id> {
-    use procraft_core::LayoutPiece;
+fn window_id(piece: menrva_core::LayoutPiece) -> Option<egui::Id> {
+    use menrva_core::LayoutPiece;
     Some(match piece {
         LayoutPiece::Layers => egui::Id::unique("floating layers"),
         LayoutPiece::Brushes => egui::Id::unique("floating brush library"),
@@ -5217,8 +5216,8 @@ fn window_id(piece: procraft_core::LayoutPiece) -> Option<egui::Id> {
     })
 }
 
-fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
-    use procraft_core::LayoutPiece;
+fn piece_title(piece: menrva_core::LayoutPiece) -> &'static str {
+    use menrva_core::LayoutPiece;
     match piece {
         LayoutPiece::Layers => tr("Layers"),
         LayoutPiece::Brushes => tr("Brush library"),
@@ -5266,8 +5265,8 @@ mod tests {
         pointer_touch: Option<u64>,
         /// The GPU, and the picture the canvas is drawn into after each frame once
         /// [`Window::draw_canvas`] asks it to be, as the app's window draws it.
-        gpu: procraft_gpu::Gpu,
-        drawn: Option<procraft_gpu::wgpu::Texture>,
+        gpu: menrva_gpu::Gpu,
+        drawn: Option<menrva_gpu::wgpu::Texture>,
         /// What the interface drew in the last frame.
         shapes: Vec<egui::epaint::ClippedShape>,
     }
@@ -5286,7 +5285,7 @@ mod tests {
 
         /// As [`Window::open_with`], the canvas `canvas` pixels.
         fn open_canvas(size: egui::Vec2, canvas: (u32, u32), prefs: crate::prefs::Prefs) -> Option<Window> {
-            let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
+            let gpu = menrva_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
             let session = CanvasSession::new(canvas.0, canvas.1);
             session.set_display_scale(1.0);
             session.use_gpu(gpu.clone());
@@ -5332,10 +5331,10 @@ mod tests {
             // then the canvas, as the app's window draws it after the interface's pass
             if let Some(target) = &self.drawn {
                 let view = target.create_view(&Default::default());
-                let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
                 let size = (self.size.x as u32, self.size.y as u32);
                 let started = std::time::Instant::now();
-                self.session.draw(&view, format, size, procraft_engine::profile::Profile::Srgb, started);
+                self.session.draw(&view, format, size, menrva_engine::profile::Profile::Srgb, started);
                 self.gpu.flush();
             }
         }
@@ -5343,7 +5342,7 @@ mod tests {
         /// From now on each frame draws the canvas too, as the app's window does: the frames lay
         /// what they lay (a stroke's end), and the Reference window reads the canvas after them.
         fn draw_canvas(&mut self) {
-            use procraft_gpu::wgpu;
+            use menrva_gpu::wgpu;
             self.drawn = Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("window"),
                 size: wgpu::Extent3d {
@@ -5635,11 +5634,11 @@ mod tests {
     /// The app's plugins in a folder of their own, the Interface plugin sizing each part of the
     /// interface separately: `scales` in the parts' order (floating panels, menus, the side bar, the
     /// top bar, the panels).
-    fn parts_sized(name: &str, scales: [f32; 5]) -> (Arc<procraft_core::Plugins>, PathBuf) {
+    fn parts_sized(name: &str, scales: [f32; 5]) -> (Arc<menrva_core::Plugins>, PathBuf) {
         const INTERFACE: &str = "io.github.artcraftandroid.interface-look";
         let dir = std::env::temp_dir().join(format!("procraft-parts-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
         assert!(plugins.set_on(INTERFACE.to_owned(), true));
         assert!(plugins.set_switch(format!("{INTERFACE}.interface"), true));
         assert!(plugins.set_switch(format!("{INTERFACE}.size_on"), true));
@@ -5813,7 +5812,7 @@ mod tests {
             for _ in 0..3 {
                 w.stroke();
             }
-            w.session.select_shape(false, 100.0, 100.0, 500.0, 500.0, procraft_core::SelectionJoin::Add);
+            w.session.select_shape(false, 100.0, 100.0, 500.0, 500.0, menrva_core::SelectionJoin::Add);
             w.frame();
             let seen = |w: &Window| {
                 let names: Vec<String> = w.session.layers().iter().map(|l| l.name.clone()).collect();
@@ -6036,7 +6035,7 @@ mod tests {
     fn a_drag_that_sizes_the_brush_shows_it_where_it_began() {
         let dir = std::env::temp_dir().join(format!("procraft-drag-size-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
         let id = plugins.plugins().into_iter().find(|p| p.id.ends_with(".keyboard-shortcuts")).unwrap().id;
         assert!(plugins.set_on(id, true));
         let style = crate::prefs::CursorStyle::Contrast;
@@ -6161,8 +6160,8 @@ mod tests {
     #[test]
     fn a_pen_set_to_erase_says_so_with_the_way_to_its_page() {
         let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
-        let gestures = procraft_core::GestureSettings::new(procraft_core::KeptGestures::default());
-        gestures.set(procraft_core::GesturePurpose::Erase, "PEN".to_owned(), true);
+        let gestures = menrva_core::GestureSettings::new(menrva_core::KeptGestures::default());
+        gestures.set(menrva_core::GesturePurpose::Erase, "PEN".to_owned(), true);
         w.ui.gestures = gestures;
         w.session.set_touch_settings(w.ui.prefs.touch_settings(&w.ui.gestures));
         let (from, to) = (pos2(540.0, 400.0), pos2(660.0, 400.0));
@@ -6256,10 +6255,10 @@ mod tests {
         assert_eq!(key_name(Key::Tab), None);
         assert_eq!(key_name(Key::F13), None);
         // with no plugin rebinding keys, each press goes as it is (its key as the core names it)
-        let plugins = procraft_core::Plugins::new();
+        let plugins = menrva_core::Plugins::new();
         let press = KeyCombo { key: "Z".into(), command: true, shift: false, alt: false };
         assert_eq!(plugins.key_press(press).map(|p| (p.key, p.command)), Some(("z".to_owned(), true)));
-        assert_eq!(plugins.key_shortcut_list(true, false), procraft_core::key_shortcut_list(true, false));
+        assert_eq!(plugins.key_shortcut_list(true, false), menrva_core::key_shortcut_list(true, false));
     }
 
     #[test]
@@ -6349,8 +6348,8 @@ mod tests {
                 w.frame();
                 assert_eq!(w.painted(), painted, "a stroke on the window's picture paints nothing");
                 let state = w.session.reference_window_at(0).expect("the artwork's window");
-                let shows = procraft_core::ReferenceShows::Image;
-                w.session.set_reference_window_at(0, procraft_core::ReferenceWindowState { shows, ..state });
+                let shows = menrva_core::ReferenceShows::Image;
+                w.session.set_reference_window_at(0, menrva_core::ReferenceWindowState { shows, ..state });
                 w.ui.reference.restore(&w.session);
                 assert!(w.ui.reference.on);
                 w.frame();
@@ -6431,16 +6430,16 @@ mod tests {
     }
 
     /// The app's plugins in a folder of their own, Edit layout on with every panel floating.
-    fn edit_layout_on(name: &str) -> (Arc<procraft_core::Plugins>, PathBuf) {
+    fn edit_layout_on(name: &str) -> (Arc<menrva_core::Plugins>, PathBuf) {
         edit_layout_with(name, &[])
     }
 
     /// As [`edit_layout_on`], its `more` features on too.
-    fn edit_layout_with(name: &str, more: &[&str]) -> (Arc<procraft_core::Plugins>, PathBuf) {
+    fn edit_layout_with(name: &str, more: &[&str]) -> (Arc<menrva_core::Plugins>, PathBuf) {
         const EDIT: &str = "io.github.artcraftandroid.edit-layout";
         let dir = std::env::temp_dir().join(format!("procraft-edit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
         assert!(plugins.set_on(EDIT.to_owned(), true));
         for feature in ["movable_panels", "all_panels", "edit_layout"].iter().chain(more) {
             assert!(plugins.set_switch(format!("{EDIT}.{feature}"), true), "{feature}");
@@ -6452,7 +6451,7 @@ mod tests {
     /// its room back, and a tap on the tab left there brings it back out; neither press paints.
     #[test]
     fn a_bar_s_collapse_button_slides_it_into_its_side_and_its_tab_brings_it_back() {
-        use procraft_core::LayoutBar;
+        use menrva_core::LayoutBar;
         let (plugins, dir) = edit_layout_with("collapse", &["collapse_edge"]);
         let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
         let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (2000, 1500), prefs) else { return };
@@ -6667,13 +6666,13 @@ mod tests {
         };
         choose(&mut w, Selection::Builtin(Preset::Studio));
         let layout = &w.ui.floating.layout;
-        assert!(layout.look().edit && layout.may_float(procraft_core::LayoutPiece::Layers));
-        assert!(layout.shown(procraft_core::LayoutPiece::Layers).is_some());
+        assert!(layout.look().edit && layout.may_float(menrva_core::LayoutPiece::Layers));
+        assert!(layout.shown(menrva_core::LayoutPiece::Layers).is_some());
         assert!(layout.canvas_insets().right > 0.);
         assert!(w.ui.side_bar_shown);
         choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
         assert!(!w.ui.side_bar_shown);
-        assert_eq!(w.ui.floating.layout.canvas_insets(), procraft_core::LayoutInsets::default());
+        assert_eq!(w.ui.floating.layout.canvas_insets(), menrva_core::LayoutInsets::default());
         assert!(w.ui.canvas_shown());
         choose(&mut w, Selection::Legacy);
         assert_eq!(w.ui.workspace_snapshot(), legacy);
@@ -6782,12 +6781,12 @@ mod tests {
         }
         workspace_menu(&mut w);
         choose(&mut w, Selection::Builtin(Preset::Studio));
-        assert!(w.ui.floating.layout.shown(procraft_core::LayoutPiece::Layers).is_some());
+        assert!(w.ui.floating.layout.shown(menrva_core::LayoutPiece::Layers).is_some());
         assert!(w.ui.floating.layout.canvas_insets().right > 0.);
         workspace_menu(&mut w);
         choose(&mut w, Selection::Builtin(Preset::CanvasFocus));
         assert!(!w.ui.side_bar_shown);
-        assert_eq!(w.ui.floating.layout.canvas_insets(), procraft_core::LayoutInsets::default());
+        assert_eq!(w.ui.floating.layout.canvas_insets(), menrva_core::LayoutInsets::default());
 
         visible_commands(&mut w);
         search(&mut w, "workspace layouts");
@@ -6852,7 +6851,7 @@ mod tests {
     /// nothing out, so they measured no bigger than a point.)
     #[test]
     fn presses_on_moved_bars_edit_layout_s_row_and_window_strips_never_reach_the_canvas() {
-        use procraft_core::{LayoutBar, LayoutPiece};
+        use menrva_core::{LayoutBar, LayoutPiece};
         let (plugins, dir) = edit_layout_on("presses");
         let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
         let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (2000, 1500), prefs) else { return };
@@ -6925,7 +6924,7 @@ mod tests {
     /// apart.)
     #[test]
     fn a_tab_dragged_out_of_a_window_of_four_takes_only_itself() {
-        use procraft_core::LayoutPiece;
+        use menrva_core::LayoutPiece;
         let (plugins, dir) = edit_layout_on("tabs");
         let prefs = crate::prefs::Prefs { plugins, ..Default::default() };
         // (tall enough for the Adjustments menu's rows)
@@ -6962,7 +6961,7 @@ mod tests {
     #[test]
     fn a_picture_still_being_brought_in_is_kept_with_the_artwork_left() {
         let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
-        let dir = std::env::temp_dir().join(format!("procraft-desktop-inserting-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-desktop-inserting-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a folder");
         // (big, so that it is still being read below)
         let picture = dir.join("picture.png");
@@ -6976,7 +6975,7 @@ mod tests {
         w.ui.closing(&session);
         assert!(!w.ui.inserting());
         let saved = dir.join("left").to_string_lossy().into_owned();
-        assert_eq!(Arc::clone(&session).save_to_leave(saved.clone()), procraft_core::Leaving::Left);
+        assert_eq!(Arc::clone(&session).save_to_leave(saved.clone()), menrva_core::Leaving::Left);
         assert_eq!(CanvasSession::open(saved).expect("saved").layers().len(), layers + 1, "the picture is lost");
         let next = CanvasSession::new(400, 300);
         next.set_display_scale(1.0);
@@ -7001,7 +7000,7 @@ mod tests {
     #[test]
     fn an_artwork_left_is_held_by_nothing_in_the_interface() {
         let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
-        let dir = std::env::temp_dir().join(format!("procraft-desktop-left-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-desktop-left-{}", std::process::id()));
         for round in 0..20 {
             w.stroke();
             for open in [Popover::Colour, Popover::Brushes, Popover::Layers, Popover::Actions] {
@@ -7016,7 +7015,7 @@ mod tests {
             let left = Arc::downgrade(&w.session);
             w.ui.closing(&w.session);
             let saved = dir.join(round.to_string()).to_string_lossy().into_owned();
-            assert_eq!(Arc::clone(&w.session).save_to_leave(saved), procraft_core::Leaving::Left);
+            assert_eq!(Arc::clone(&w.session).save_to_leave(saved), menrva_core::Leaving::Left);
             let next = CanvasSession::new(400, 300);
             next.set_display_scale(1.0);
             next.use_gpu(w.gpu.clone());
@@ -7049,7 +7048,7 @@ mod tests {
                 rgba[(y * 400 + x) * 4..][..4].copy_from_slice(&[200, 0, 0, 255]);
             }
         }
-        let red = other.paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba }).unwrap();
+        let red = other.paste(menrva_core::ThumbnailImage { width: 400, height: 300, rgba }).unwrap();
         assert!(other.rename_layer(red, "Red block".to_owned()));
         let mid = w.ui.canvas_rect.center();
         let held = |id| {
@@ -7077,7 +7076,7 @@ mod tests {
         assert!(!w.ui.export_card.busy(), "the import card went");
         // two layers at once: the move under way is kept, and they land without Transform
         let blue = other
-            .paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba: [0, 0, 200, 255].repeat(400 * 300) })
+            .paste(menrva_core::ThumbnailImage { width: 400, height: 300, rgba: [0, 0, 200, 255].repeat(400 * 300) })
             .unwrap();
         assert!(other.select_layer(blue) && other.pick_layer(red));
         let two = held(blue);
@@ -7123,7 +7122,7 @@ mod tests {
     /// all text asks to rasterize, only once the pen lifts (it asked as the pen landed, wherever).
     #[test]
     fn a_tap_on_text_edits_it_and_one_off_it_asks_to_rasterize_as_it_lifts() {
-        let text = |words: &str, y: f32| procraft_core::TextInfo {
+        let text = |words: &str, y: f32| menrva_core::TextInfo {
             text: words.to_owned(),
             font: "inter".to_owned(),
             style: "Regular".to_owned(),
@@ -7133,7 +7132,7 @@ mod tests {
             leading: 0.0,
             baseline: 0.0,
             opacity: 1.0,
-            align: procraft_core::TextAlignment::Left,
+            align: menrva_core::TextAlignment::Left,
             underline: false,
             outline: false,
             vertical: false,
@@ -7161,7 +7160,7 @@ mod tests {
             pos2(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
         };
         let middle = |w: &Window, id: u64| {
-            let b = procraft_core::text_box(w.session.layer_text(id).unwrap());
+            let b = menrva_core::text_box(w.session.layer_text(id).unwrap());
             screen(w, b[0] + b[2] / 2.0, b[1] + b[3] / 2.0)
         };
         let current = |w: &Window| w.session.layers().into_iter().find(|l| l.current).map(|l| l.id);
@@ -7290,7 +7289,7 @@ mod tests {
         let blocked = std::env::temp_dir().join(format!("procraft-ui-blocked-{}", std::process::id()));
         std::fs::write(&blocked, b"not a folder").unwrap();
         let palettes = blocked.join("palettes.json").to_string_lossy().into_owned();
-        w.ui.colours.palettes = procraft_core::Palettes::open(palettes);
+        w.ui.colours.palettes = menrva_core::Palettes::open(palettes);
         let ctx = w.ctx.clone();
         w.ui.studio.begin(&ctx, &w.session, None);
         w.frame();
@@ -7300,7 +7299,7 @@ mod tests {
         // palettes that couldn't be read as the app started
         let damaged = std::env::temp_dir().join(format!("procraft-ui-damaged-{}.json", std::process::id()));
         std::fs::write(&damaged, b"{\0\0\0").unwrap();
-        let unread = procraft_core::Palettes::open(damaged.to_string_lossy().into_owned());
+        let unread = menrva_core::Palettes::open(damaged.to_string_lossy().into_owned());
         let _ = std::fs::remove_file(damaged.with_extension("json.unreadable"));
         w.ui.colours.palettes = unread;
         w.frame();
@@ -7356,7 +7355,7 @@ mod tests {
         w.frame();
         assert_eq!(w.session.color(), initial, "non-sRGB native profile refuses the exact candidate");
         assert!(w.session.set_new_profile("sRGB IEC61966-2.1".into()));
-        assert!(w.session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Body)));
+        assert!(w.session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::Body)));
         for _ in 0..3 {
             w.frame();
         }
@@ -7561,7 +7560,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
-        w.ui.colours.palettes = procraft_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
+        w.ui.colours.palettes = menrva_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
         w.session.set_color(0.29, 0.57, 0.12);
         w.stroke();
         for _ in 0..3 {
@@ -7612,11 +7611,11 @@ mod tests {
 
     #[test]
     fn actual_model_region_palettes_reopened_native_swatch_paint_and_one_undo() {
-        use procraft_core::{
+        use menrva_core::{
             ScientificRoute, ScientificSnapshotError, ScientificSource,
             scientific_analysis::{AnalysisOptions, Region},
         };
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let mut w = Window::open(vec2(1200., 1200.), false).expect("actual native GPU required");
         let dir = std::env::temp_dir().join(format!(
             "procraft-model-region-palette-paint-{}-{}",
@@ -7625,7 +7624,7 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("palettes.json").to_string_lossy().into_owned();
-        let owner = procraft_core::Palettes::open(file.clone());
+        let owner = menrva_core::Palettes::open(file.clone());
         let count = owner.list().len();
         let active = owner.default_palette();
 
@@ -7660,7 +7659,7 @@ mod tests {
                     &view,
                     wgpu::TextureFormat::Rgba8Unorm,
                     (400, 300),
-                    procraft_engine::profile::Profile::Srgb,
+                    menrva_engine::profile::Profile::Srgb,
                     std::time::Instant::now(),
                 );
                 model_gpu.flush();
@@ -7679,8 +7678,8 @@ mod tests {
         let original = (model.edits(), model.color(), model.layers(), model.current_brush());
         let opts = AnalysisOptions::new(Region { x: 5, y: 7, width: 11, height: 13 });
         let draft = model.prepare_scientific_region_palette(&snap, &opts).unwrap();
-        let nearest = procraft_core::munsell::nearest(source_rgb).unwrap();
-        let expected = procraft_core::munsell::chips().get(nearest.0).unwrap().rgb;
+        let nearest = menrva_core::munsell::nearest(source_rgb).unwrap();
+        let expected = menrva_core::munsell::chips().get(nearest.0).unwrap().rgb;
         assert_eq!(draft.entries().len(), 1);
         assert_eq!(draft.entries().first().unwrap().rgb, source_rgb);
         assert_eq!(draft.entries().first().unwrap().nearest, nearest.0);
@@ -7698,7 +7697,7 @@ mod tests {
         // Open the exact real palette file as the ordinary application's
         // native palette owner. The Munsell RGB is an ordinary saved color,
         // not a prescription for a spectral/chemical paint material.
-        let reopened = procraft_core::Palettes::open(file);
+        let reopened = menrva_core::Palettes::open(file);
         assert!(reopened.take_unread().is_none());
         assert_eq!(reopened.list(), saved);
         assert_eq!(reopened.default_palette(), active);
@@ -7850,7 +7849,7 @@ mod tests {
         let enable = w.text_at(tr("Activate / apply draft")).expect("actual material-mode control");
         w.click(enable);
         w.frame();
-        let expected = procraft_core::wet_material::WetSettings::default().with_oil_study(2, false).unwrap();
+        let expected = menrva_core::wet_material::WetSettings::default().with_oil_study(2, false).unwrap();
         assert_eq!(w.session.wet_material_settings(), Some(expected));
         assert_eq!(w.session.current_brush(), original);
         assert_eq!(w.session.edits(), before);
@@ -8015,7 +8014,7 @@ mod tests {
             assert_eq!(info(&w).text, "one two three");
             // where the caret at `i` shows: its line's top and foot
             let line = |w: &Window, i: u32| {
-                let (c, m) = (procraft_core::text_caret(info(w), i), w.session.view_matrix());
+                let (c, m) = (menrva_core::text_caret(info(w), i), w.session.view_matrix());
                 let on = |y: f32| pos2(m[0] * c[0] + m[2] * y + m[4], m[1] * c[0] + m[3] * y + m[5]);
                 (on(c[1]), on(c[2]))
             };
@@ -8116,7 +8115,7 @@ mod tests {
         for held in [false, true] {
             w.ui.toggle_transform(&w.session);
             w.frame();
-            w.session.transform_apply(procraft_core::TransformAction::FitToCanvas);
+            w.session.transform_apply(menrva_core::TransformAction::FitToCanvas);
             w.frame();
             if held {
                 hold_words(&mut w, "Reset");

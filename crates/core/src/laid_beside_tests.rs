@@ -8,9 +8,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_engine::document::LayerId;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, SlowModel, WorkHere, wgpu, work_here};
+use menrva_engine::document::LayerId;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, SlowModel, WorkHere, wgpu, work_here};
 
 use crate::slow_gpu_hold_tests::SlowScreen;
 use crate::tests::sample;
@@ -174,14 +174,14 @@ impl Drawing {
     }
 
     fn pixels(&self) -> Vec<u8> {
-        procraft_gpu::model_slow(&self.gpu.device, None);
+        menrva_gpu::model_slow(&self.gpu.device, None);
         self.s.shared.lock().layer_pixels(LayerId(self.layer)).unwrap()
     }
 
     /// The GPU as slow as a phone's, and the frames counted from now on.
     fn slow(&self) {
         self.s.shared.lock().laid_beside.frames = Some(Vec::new());
-        procraft_gpu::model_slow_by_piece(&self.gpu.device, phone());
+        menrva_gpu::model_slow_by_piece(&self.gpu.device, phone());
     }
 
     /// What the frames did since last asked, each the most of its kind in any one of them, and all
@@ -227,7 +227,7 @@ fn as_laid(got: &[u8], want: &[u8], what: &str) {
 
 impl Drop for Drawing {
     fn drop(&mut self) {
-        procraft_gpu::model_slow(&self.gpu.device, None);
+        menrva_gpu::model_slow(&self.gpu.device, None);
         self.s.shared.lock().stop = true;
         self.s.shared.wake.notify_all();
         if let Some(render) = self.render.take() {
@@ -266,7 +266,7 @@ fn a_transform_of_a_full_vector_layer_never_holds_the_app() {
         // laid beside, the GPU unpaced
         let mut quick = Drawing::new(brush, n, "quick").unwrap();
         quick.shown();
-        procraft_gpu::model_slow(&quick.gpu.device, None);
+        menrva_gpu::model_slow(&quick.gpu.device, None);
         quick.transformed(20.0);
         quick.laid();
         as_laid(&quick.pixels(), &once, &format!("{brush}: as laid at once"));
@@ -326,7 +326,7 @@ fn a_transform_of_a_full_vector_layer_never_holds_the_app() {
 fn a_weak_gpu_s_frames_lay_a_share_beside_and_no_more() {
     let Some(mut d) = Drawing::new("Dunlin", 40, "weak") else { return eprintln!("skipped: no GPU") };
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     d.laid();
     let (most, _) = d.frames("a weak GPU");
@@ -453,7 +453,7 @@ impl Drawing {
 fn an_autosave_comes_while_a_turned_layer_is_drawn_on() {
     let Some(mut d) = Drawing::new("Dunlin", 40, "autosave") else { return eprintln!("skipped: no GPU") };
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     let path = format!("{}/art", d.dir);
     d.s.save(path.clone()).unwrap();
     // (none of it laid before the drawing begins, however long this thread is kept from going on)
@@ -516,7 +516,7 @@ fn the_laying_makes_way_for_a_save_the_pen_waits_for() {
 fn an_autosave_comes_with_a_transform_open_on_the_turned_layer() {
     let Some(mut d) = Drawing::new("Dunlin", 40, "held") else { return eprintln!("skipped: no GPU") };
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     let path = format!("{}/art", d.dir);
     d.s.save(path.clone()).unwrap();
     // (there before the change, as in the app: it saves what changes from then on)
@@ -542,7 +542,7 @@ fn a_layer_saved_as_turned_is_laid_once_opened() {
     let once = whole.pixels();
     let mut d = Drawing::new("Dunlin", 40, "killed").unwrap();
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     d.stroke(3, 40, Duration::ZERO);
     let (path, killed) = (format!("{}/art", d.dir), format!("{}/killed", d.dir));
@@ -550,7 +550,7 @@ fn a_layer_saved_as_turned_is_laid_once_opened() {
     d.s.save(path.clone()).unwrap();
     println!("saved in {:.1?}", t.elapsed());
     copied(path.as_ref(), killed.as_ref());
-    procraft_gpu::model_slow(&d.gpu.device, None);
+    menrva_gpu::model_slow(&d.gpu.device, None);
     let (rough, changes) = said(&killed);
     assert_eq!(rough, [d.layer], "the save says which layer is rough");
     let layer = LayerId(d.layer);
@@ -607,12 +607,12 @@ fn the_history_and_the_mark_agree_after_opening() {
     let once = whole.pixels();
     let mut d = Drawing::new("Dunlin", 40, "agree").unwrap();
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     d.transformed(-35.0);
     let path = format!("{}/art", d.dir);
     d.s.save(path.clone()).unwrap();
-    procraft_gpu::model_slow(&d.gpu.device, None);
+    menrva_gpu::model_slow(&d.gpu.device, None);
     assert_eq!(said(&path).0, [d.layer]);
     d.laid();
     let twice = d.pixels();
@@ -645,7 +645,7 @@ fn another_layer_chosen_after_a_transform_waits_for_none_of_the_laying() {
     let other = d.s.add_layer();
     assert!(d.s.select_layer(d.layer));
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     let before = work_here();
     assert!(d.s.select_layer(other));
@@ -664,7 +664,7 @@ fn a_turned_layer_deleted_and_brought_back_is_laid() {
     let Some(once) = turned_at_once(24) else { return eprintln!("skipped: no GPU") };
     let mut d = Drawing::new("Dunlin", 24, "deleted").unwrap();
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     assert!(d.s.delete_layer(d.layer));
     assert!(!d.s.shared.lock().lays_left(), "a layer that isn't there can't be laid");
@@ -718,7 +718,7 @@ fn a_transform_cancelled_over_a_turned_layer_leaves_it_to_be_laid() {
     let Some(once) = turned_at_once(40) else { return eprintln!("skipped: no GPU") };
     let mut d = Drawing::new("Dunlin", 40, "cancelled").unwrap();
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     assert!(d.s.transform_begin().is_some());
     d.s.transform_nudge(50.0, 10.0);
@@ -739,7 +739,7 @@ fn a_turned_layer_is_laid_while_a_transform_is_open_on_another() {
     d.stroke(0, 24, Duration::ZERO);
     assert!(d.s.select_layer(d.layer));
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     assert!(d.s.select_layer(other));
     assert!(d.s.transform_begin().is_some());
@@ -778,7 +778,7 @@ fn a_lost_device_ends_the_laying_and_leaves_the_layer_rough() {
     d.gpu.device.destroy();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.gpu.wait()));
     wait_for("the device lost", || {
-        let _ = procraft_gpu::poll(&d.gpu.device, wgpu::PollType::Poll);
+        let _ = menrva_gpu::poll(&d.gpu.device, wgpu::PollType::Poll);
         d.gpu.is_lost()
     });
     let t = Instant::now();
@@ -794,11 +794,11 @@ fn a_step_read_back_says_which_layers_it_gives_back_only_turned() {
     let Some(once) = turned_at_once(24) else { return eprintln!("skipped: no GPU") };
     let mut d = Drawing::new("Dunlin", 24, "history").unwrap();
     d.shown();
-    procraft_gpu::model_slow_by_piece(&d.gpu.device, weak());
+    menrva_gpu::model_slow_by_piece(&d.gpu.device, weak());
     d.transformed(20.0);
     assert!(d.s.shared.lock().laid_beside.waiting(), "still being laid");
     d.transformed(-35.0);
-    procraft_gpu::model_slow(&d.gpu.device, None);
+    menrva_gpu::model_slow(&d.gpu.device, None);
     d.laid();
     let path = format!("{}/art", d.dir);
     d.s.save(path.clone()).unwrap();
@@ -819,7 +819,7 @@ fn a_hundred_transforms_keep_the_memory_bounded() {
         canvas.set_resident_budget(1146 << 20);
     }
     d.shown();
-    procraft_gpu::model_slow(&d.gpu.device, None);
+    menrva_gpu::model_slow(&d.gpu.device, None);
     let (mut gpu, mut packed) = (0, 0);
     for k in 0..100 {
         d.transformed(if k % 2 == 0 { 3.0 } else { -3.0 });

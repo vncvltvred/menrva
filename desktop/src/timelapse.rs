@@ -2,7 +2,7 @@
 //! a frame recorded after each change (the core keeps them), the replay over everything, and the
 //! video made of it (full length or 30 seconds) with the system's encoder.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, TextureHandle, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasSession, TIME_LAPSE_FPS, ThumbnailImage, TimeLapse, TimeLapseClip, time_lapse_bits_per_pixel,
     time_lapse_intro, time_lapse_picks, time_lapse_side,
 };
@@ -80,7 +80,7 @@ impl TimeLapseUi {
     }
 
     /// The video's size, quality and codec, kept with the artwork.
-    pub fn settings(&self) -> procraft_core::TimeLapseSettings {
+    pub fn settings(&self) -> menrva_core::TimeLapseSettings {
         self.lapse.as_ref().map(|(_, t)| t.settings()).unwrap_or_default()
     }
 
@@ -141,7 +141,7 @@ It can't be brought back.")
             pack_if_due(&lapse);
             // one that couldn't be kept is told once, from the window's thread
             if let Some(text) = lapse.take_problem() {
-                let title = if text == tr(procraft_core::NO_ROOM) {
+                let title = if text == tr(menrva_core::NO_ROOM) {
                     tr("Storage full")
                 } else {
                     tr("Can't keep the time-lapse")
@@ -186,7 +186,7 @@ It can't be brought back.")
         ctx: &egui::Context,
         look: &mut Look,
         name: &str,
-        plugins: &procraft_core::Plugins,
+        plugins: &menrva_core::Plugins,
     ) -> Option<&'static str> {
         if let Some(replay) = self.replay.as_mut() {
             let lapse = self.lapse.as_ref().map(|(_, t)| t);
@@ -342,7 +342,7 @@ It can't be brought back.")
                     },
                 )?;
                 if missed.get() > 0 {
-                    let text = procraft_core::trf(
+                    let text = menrva_core::trf(
                         "{0} frames of the time-lapse can't be read on this computer: the one before each shows in its place.",
                         &[("0", &missed.get())],
                     );
@@ -360,7 +360,7 @@ It can't be brought back.")
 
 /// The time-lapse of the artwork in folder `dir` as a package keeps it, its frames made into
 /// videos first (only those since the last share, when the videos made then still hold).
-pub fn for_package(dir: &str) -> procraft_core::PackageTimeLapse {
+pub fn for_package(dir: &str) -> menrva_core::PackageTimeLapse {
     let lapse = TimeLapse::new(dir.to_owned());
     // the only maker meanwhile: one in the background stops for it, and this makes what it left
     WAITING.fetch_add(1, Ordering::Relaxed);
@@ -576,10 +576,10 @@ fn read_in_order(lapse: Arc<TimeLapse>, wanted: Vec<u32>, stop: Arc<AtomicBool>)
 /// `plan`'s frames as a video, fitted on white; one added to those before comes out their size.
 fn make_segment(
     lapse: &TimeLapse,
-    plan: &procraft_core::SegmentPlan,
+    plan: &menrva_core::SegmentPlan,
     going: &dyn Fn() -> bool,
 ) -> Result<(u32, u32), String> {
-    let settings = procraft_core::TimeLapseSettings { hevc: plan.hevc, ..lapse.settings() };
+    let settings = menrva_core::TimeLapseSettings { hevc: plan.hevc, ..lapse.settings() };
     // the first frame that can be read (one that can't, the next)
     let first = plan.frames.iter().find_map(|&i| lapse.frame(i).map(|f| (i, f))).ok_or("no frame can be read")?;
     let (width, height, side) = if plan.width > 0 && plan.height > 0 {
@@ -637,7 +637,7 @@ fn make_segment(
 pub fn take_package(package: &std::path::Path, dir: &str) {
     let temp = std::env::temp_dir().join(format!("procraft-segments-{}", std::process::id()));
     let taken =
-        procraft_core::package_time_lapse(package.to_string_lossy().into_owned(), temp.to_string_lossy().into_owned());
+        menrva_core::package_time_lapse(package.to_string_lossy().into_owned(), temp.to_string_lossy().into_owned());
     let t = match taken {
         Ok(Some(t)) => t,
         Ok(None) => return,
@@ -680,7 +680,7 @@ fn dissolved(finished: &[u8], first: &[u8], mix: f32) -> Vec<u8> {
         .collect()
 }
 
-fn on_white(frame: &procraft_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
+fn on_white(frame: &menrva_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
     let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
     if let Some(picture) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()) {
         let k = (w as f32 / frame.width.max(1) as f32).min(h as f32 / frame.height.max(1) as f32);

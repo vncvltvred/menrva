@@ -2,11 +2,11 @@
 //! on a real GPU (skipped where the machine has none).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::brush::Rendering;
-use procraft_engine::document::{BlendMode, Document, LayerId};
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool, WindowFault, Windows};
+use menrva_engine::brush::Rendering;
+use menrva_engine::document::{BlendMode, Document, LayerId};
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool, WindowFault, Windows};
 
 const W: u32 = 96;
 const H: u32 = 64;

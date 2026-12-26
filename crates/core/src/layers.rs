@@ -1,7 +1,7 @@
 //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
-use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
+use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
 
 use crate::CanvasSession;
 
@@ -267,7 +267,7 @@ pub(crate) fn place_drop(rows: &[DropRow], y: f32, over_own: bool, held: Option<
 
 /// What locking (`on`) or unlocking layer `id` is called (see [`CanvasSession::lock_said`]).
 fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
-    let by_group = |l: &procraft_engine::document::Layer| !on && !l.locked && !d.locked_groups(id).is_empty();
+    let by_group = |l: &menrva_engine::document::Layer| !on && !l.locked && !d.locked_groups(id).is_empty();
     let group = d.layer(id).is_some_and(|l| l.kind == LayerKind::Group || by_group(l));
     match (on, group) {
         (true, false) => crate::message!("Lock layer"),
@@ -382,14 +382,14 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
 /// The memory layers may take on this device, bytes: it sets how many layers a canvas holds.
 #[uniffi::export]
 pub fn set_layer_budget(bytes: u64) {
-    procraft_engine::document::set_layer_budget(bytes);
+    menrva_engine::document::set_layer_budget(bytes);
 }
 
 /// How many layers a canvas `width` × `height` holds on this device (Custom Canvas's Maximum
 /// Layers).
 #[uniffi::export]
 pub fn layers_for(width: u32, height: u32) -> u32 {
-    u32::try_from(procraft_engine::document::layer_cap_for(width, height)).unwrap_or(u32::MAX)
+    u32::try_from(menrva_engine::document::layer_cap_for(width, height)).unwrap_or(u32::MAX)
 }
 
 /// What the layers' textures may take on this device, bytes: past it, layers not worked on are
@@ -449,7 +449,7 @@ pub(crate) fn opening_budget(width: u32, height: u32, layers: usize) -> u64 {
     let per = (u64::from(width) * u64::from(height) * 4).max(1);
     let Some(spare) = crate::device::memory_to_spare().filter(|_| budget > 0) else { return budget };
     let room = spare.saturating_sub(CANVAS_LAYERS * per).max(per);
-    let fit = |b: u64| layers.min(procraft_gpu::most_resident(b, width, height));
+    let fit = |b: u64| layers.min(menrva_gpu::most_resident(b, width, height));
     if fit(room) < fit(budget) {
         log::info!(
             "the layers' textures kept to {} MB for the memory free now ({} MB past what is left to \
@@ -480,7 +480,7 @@ pub struct LayerStats {
 /// The sRGB colour profile (ICC), as palette files carry it with their colours.
 #[uniffi::export]
 pub fn srgb_profile() -> Vec<u8> {
-    procraft_engine::icc::icc(procraft_engine::profile::Profile::Srgb)
+    menrva_engine::icc::icc(menrva_engine::profile::Profile::Srgb)
 }
 
 /// The layer blend modes in the order the panel lists them.
@@ -492,19 +492,19 @@ pub fn blend_modes() -> Vec<BlendModeInfo> {
 /// The modes a brush and its burnt edges blend by, in the order the studio lists them.
 #[uniffi::export]
 pub fn brush_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::brush_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
+    menrva_engine::brush::brush_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a dual brush's two strokes combine by, in the order the studio lists them.
 #[uniffi::export]
 pub fn combine_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::combine_modes().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
+    menrva_engine::brush::combine_modes().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a brush's grain blends by, in the order the studio lists them.
 #[uniffi::export]
 pub fn grain_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::grain_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
+    menrva_engine::brush::grain_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 #[uniffi::export]
@@ -670,7 +670,7 @@ impl CanvasSession {
             }
             d.set_current(frame);
             let id = d.add_layer();
-            let n = procraft_engine::animation::frames(d).len();
+            let n = menrva_engine::animation::frames(d).len();
             d.rename(id, &format!("{} {n}", if pages { "Page" } else { "Frame" }));
             Some(id.0)
         })
@@ -1097,7 +1097,7 @@ impl CanvasSession {
         // (none at all for an empty one), not a copy of the whole of it; a filter layer, painted
         // nowhere, changes it wherever it is, all of it kept
         let filter = st.doc.layer(upper).is_some_and(|l| l.filter.is_some());
-        let within = (!filter).then(|| st.painted_box(upper).unwrap_or(procraft_engine::geom::IRect::new(0, 0, 0, 0)));
+        let within = (!filter).then(|| st.painted_box(upper).unwrap_or(menrva_engine::geom::IRect::new(0, 0, 0, 0)));
         if let Some(canvas) = st.canvas.as_mut() {
             // each mask applied to its layer first, as one step; a hidden layer below gives up
             // what it holds (the merge keeps what showed)
@@ -1463,8 +1463,8 @@ impl CanvasSession {
         }
         // each read started under the lock and waited for once it is let go, so touches and
         // frames go on meanwhile (thumbnails are read after every change while Layers is open)
-        let no_canvas = || procraft_gpu::GpuError::Readback("no canvas".into());
-        let read = || -> Result<Option<procraft_gpu::Thumbnail>, procraft_gpu::GpuError> {
+        let no_canvas = || menrva_gpu::GpuError::Readback("no canvas".into());
+        let read = || -> Result<Option<menrva_gpu::Thumbnail>, menrva_gpu::GpuError> {
             // (beside the frames, once they have laid a heavy stroke's end rather than all the rest
             // of it at once; still laying it after a while, none: the layer is part laid, perhaps
             // half laid again, a picture that never showed, and the app keeps the one it has)
@@ -1478,8 +1478,8 @@ impl CanvasSession {
                 canvas.start_layer_thumbnail(gpu, &mut st.doc, id, max_side)?
             };
             let (coarse, mask) = match first {
-                procraft_gpu::LayerThumbnailStep::Ready(t) => return Ok(Some(t)),
-                procraft_gpu::LayerThumbnailStep::Coarse { pending, mask } => (pending.pixels()?, mask),
+                menrva_gpu::LayerThumbnailStep::Ready(t) => return Ok(Some(t)),
+                menrva_gpu::LayerThumbnailStep::Coarse { pending, mask } => (pending.pixels()?, mask),
             };
             let fine = {
                 let mut guard = self.shared.lock();
@@ -1504,7 +1504,7 @@ impl CanvasSession {
 }
 
 /// Whether layer `id` exists and `differs` holds for it.
-fn changed(d: &Document, id: u64, differs: impl FnOnce(&procraft_engine::document::Layer) -> bool) -> bool {
+fn changed(d: &Document, id: u64, differs: impl FnOnce(&menrva_engine::document::Layer) -> bool) -> bool {
     d.layer(LayerId(id)).is_some_and(differs)
 }
 
@@ -1642,7 +1642,7 @@ impl CanvasSession {
             (Some(canvas), Some(gpu)) => canvas
                 .painted_boxes_or_why(gpu, &painted)
                 .into_iter()
-                .try_fold(procraft_engine::geom::IRect::new(0, 0, 0, 0), |all, b| {
+                .try_fold(menrva_engine::geom::IRect::new(0, 0, 0, 0), |all, b| {
                     b.ok().map(|b| b.map_or(all, |b| if all.is_empty() { b } else { all.union(b) }))
                 }),
             _ => None,
@@ -1816,7 +1816,7 @@ impl crate::State {
     /// those in).
     pub(crate) fn edited_layers_but(&self, also: impl Fn(LayerId) -> bool) -> Vec<LayerId> {
         let doc = &self.doc;
-        let changes = |l: &procraft_engine::document::Layer| {
+        let changes = |l: &menrva_engine::document::Layer| {
             (!doc.is_locked(l.id) && l.visible && !l.drawn_from_data()) || also(l.id)
         };
         let chosen = doc.chosen();
@@ -2028,7 +2028,7 @@ mod tests {
     use super::RowDrop::{Above, Below, Bottom, Onto, Stays};
     use super::{DropRow, LayerType, ShownRow, layer_row_opens, only_chosen, place_drop};
     use crate::CanvasSession;
-    use procraft_engine::document::Document;
+    use menrva_engine::document::Document;
 
     /// Another layer chosen, or one picked, is a change of what is chosen alone (the composite's
     /// caches are kept: #484); one hidden, renamed or added is not, nor one chosen with it.

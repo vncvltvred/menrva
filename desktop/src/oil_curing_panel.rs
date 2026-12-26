@@ -4,7 +4,7 @@
 //! artistic target, not proof that a selected painted layer has this history.
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     tr,
     oil_curing::{Advance, DEPTH_CELLS, Environment, Error, Film, Formulation,
         Inventory, MAX_DEPTH, MAX_TEMPERATURE_C, MIN_DEPTH, MIN_TEMPERATURE_C,

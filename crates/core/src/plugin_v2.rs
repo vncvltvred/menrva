@@ -30,7 +30,7 @@ pub(crate) const APP_VERSION: &str = env!("PROCRAFT_VERSION");
 
 /// This app, as the plugin host knows it.
 pub(crate) fn app() -> App {
-    App::new("procraft", "ProCraft", APP_VERSION)
+    App::new("procraft", "Menrva", APP_VERSION)
 }
 
 impl From<craft_plugin_host::package::Refusal> for Refusal {

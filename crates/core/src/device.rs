@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use procraft_gpu::Gpu;
+use menrva_gpu::Gpu;
 
 mod driver_crashes;
 pub(crate) mod lost;
@@ -167,7 +167,7 @@ pub fn warm_gpu() {
             gpu.check_in_place_ahead();
         }
         Ok(Err(e)) => log::error!("making the GPU device: {e}"),
-        Err(panic) => log::error!("making the GPU device panicked: {}", procraft_gpu::panic_message(panic.as_ref())),
+        Err(panic) => log::error!("making the GPU device panicked: {}", menrva_gpu::panic_message(panic.as_ref())),
     }
 }
 
@@ -180,10 +180,10 @@ pub fn warm_gpu() {
 pub fn set_gpu_record_folder(dir: String, build: String) {
     start_log();
     // the canvases' pipelines kept there between runs as well, where the GPU can, for this build
-    procraft_gpu::keep_pipelines_for(PathBuf::from(&dir), &build);
-    procraft_gpu::tell_pipelines(making_pipeline);
+    menrva_gpu::keep_pipelines_for(PathBuf::from(&dir), &build);
+    menrva_gpu::tell_pipelines(making_pipeline);
     // the GPU refusing memory lowers what the layers' textures may take (see `memory_ceiling`)
-    procraft_gpu::tell_out_of_memory(crate::memory_ceiling::gpu_refused);
+    menrva_gpu::tell_out_of_memory(crate::memory_ceiling::gpu_refused);
     *RECORD_FOLDER.lock().unwrap_or_else(PoisonError::into_inner) = Some((PathBuf::from(dir), build));
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn start_log() {
             std::panic::set_hook(Box::new(move |info| {
                 // (a poll of a device its driver lost panics in wgpu, caught and taken for the
                 // loss it is: no crash, so not told as one)
-                if procraft_gpu::panic_caught_here() {
+                if menrva_gpu::panic_caught_here() {
                     log::warn!("a wait on the GPU gave up, caught (no crash): {info}");
                     return;
                 }
@@ -232,7 +232,7 @@ pub(crate) fn first_backend() -> usize {
     if let Some(opengl) = lost::left_vulkan(&order) {
         return opengl;
     }
-    let known = procraft_gpu::vulkan_known_to_lose();
+    let known = menrva_gpu::vulkan_known_to_lose();
     start_by_record(record().as_ref(), &crate::app_log::build_commit(), &order, known.as_deref(), Gpu::backends_named())
 }
 
@@ -245,7 +245,7 @@ pub(crate) fn first_backend() -> usize {
 fn start_by_record(
     record: Option<&(PathBuf, String)>,
     commit: &str,
-    order: &[procraft_gpu::wgpu::Backends],
+    order: &[menrva_gpu::wgpu::Backends],
     known: Option<&str>,
     named: bool,
 ) -> usize {
@@ -259,7 +259,7 @@ fn start_by_record(
     // (on OpenGL ES with the GPU known to lose Vulkan's device: noted for the build, so that a later
     // build no longer knowing it tries Vulkan again)
     if let (Some((dir, build)), Some(_), false) = (record, known, named)
-        && order.get(start) == Some(&procraft_gpu::wgpu::Backends::GL)
+        && order.get(start) == Some(&menrva_gpu::wgpu::Backends::GL)
     {
         lost::left_known(dir, build);
     }
@@ -373,12 +373,12 @@ fn noted_for(
     dir: &Path,
     build: &str,
     commit: &str,
-    order: &[procraft_gpu::wgpu::Backends],
+    order: &[menrva_gpu::wgpu::Backends],
     backend: usize,
     stage: Stage,
 ) {
     note_in(dir, build, backend, stage);
-    if order.get(backend) != Some(&procraft_gpu::wgpu::Backends::VULKAN) {
+    if order.get(backend) != Some(&menrva_gpu::wgpu::Backends::VULKAN) {
         return;
     }
     match stage {
@@ -503,8 +503,8 @@ fn write_record(path: &Path, first: &str, build: &str, rest: &str) {
 /// crashed the app (and wasn't settled on as the one crashing less, see [`driver_crashes`]), the
 /// GPU is told so, and a start the record leaves on Vulkan, there after OpenGL ES failed with an
 /// error, is on OpenGL ES (a try that never finished still moves on).
-fn start_in(dir: &Path, order: &[procraft_gpu::wgpu::Backends]) -> usize {
-    use procraft_gpu::wgpu::Backends;
+fn start_in(dir: &Path, order: &[menrva_gpu::wgpu::Backends]) -> usize {
+    use menrva_gpu::wgpu::Backends;
     let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap_or_default();
     let mut start = next_start(&saved, order.len());
     let recorded = read(&saved);
@@ -520,7 +520,7 @@ fn start_in(dir: &Path, order: &[procraft_gpu::wgpu::Backends]) -> usize {
         }
     }
     let crashed = driver_crashes::vulkan_crashed(&saved);
-    procraft_gpu::vulkan_crashed(crashed);
+    menrva_gpu::vulkan_crashed(crashed);
     let opengl = order.iter().position(|b| *b == Backends::GL);
     if crashed
         && !matches!(recorded, Some((_, Stage::Trying)))
@@ -566,7 +566,7 @@ fn next_start(saved: &str, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_gpu::wgpu::Backends;
+    use menrva_gpu::wgpu::Backends;
 
     /// The core's sources (`folder` and below), each with its text.
     fn sources(folder: &Path, found: &mut Vec<(PathBuf, String)>) {
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn the_record_follows_the_tries_and_keeps_a_backend_that_drew() {
-        let dir = std::env::temp_dir().join(format!("procraft-gpu-record-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-gpu-record-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join(RECORD));
         assert_eq!(start_in(&dir, &TWO), 0);
@@ -696,7 +696,7 @@ mod tests {
     /// one says which. And naming one is cheap enough to do for every pipeline.
     #[test]
     fn a_try_names_the_pipeline_it_is_making_in_the_record() {
-        let dir = std::env::temp_dir().join(format!("procraft-gpu-record-making-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-gpu-record-making-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join(RECORD));
         let crashes =
@@ -758,13 +758,13 @@ mod tests {
         // the try's end writes the record whole again, without it
         note_in(&dir, "b", 0, Stage::Made);
         assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), format!("0 made\nb\n{crashes}"));
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_backend_that_drew_is_tried_again_once_the_app_or_the_system_is_updated() {
-        let dir = std::env::temp_dir().join(format!("procraft-gpu-record-build-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-gpu-record-build-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join(RECORD));
         let before = "100 brand/tablet:15/A/1:user/release-keys";

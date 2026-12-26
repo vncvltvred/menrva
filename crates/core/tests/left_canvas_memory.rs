@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::{
+use menrva_core::{
     ArtworkStore, CanvasSession, ColourHistory, Leaving, PenSample, Plugins, PointerKind, TimeLapse, live_sessions,
 };
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -64,7 +64,7 @@ impl App {
                 return None;
             }
         };
-        procraft_core::keep_device(&gpu);
+        menrva_core::keep_device(&gpu);
         let root = std::env::temp_dir().join(format!("procraft-left-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("brushes")).unwrap();

@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     shutil.copyfile(HERE / "procraft.desktop", stage / "procraft.desktop")
     shutil.copyfile(HERE / "procraft.xml", stage / "usr/share/mime/packages/procraft.xml")
     # Native source icon existence and byte preservation. Use actual repo asset.
-    icon = HERE.parent.parent / "assets/app-icon/hicolor/32x32/apps/procraft.png"
+    icon = HERE.parent.parent / "assets/app-icon/hicolor/32x32/apps/menrva.png"
+    shutil.copyfile(icon, stage / "usr/share/icons/hicolor/32x32/apps/menrva.png")
     shutil.copyfile(icon, stage / "usr/share/icons/hicolor/32x32/apps/procraft.png")
     home = t / "home"; home.mkdir()
     data = t / "data"; data.mkdir()
@@ -34,10 +35,12 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data),
                XDG_CONFIG_HOME=str(config), LC_ALL="C.UTF-8", PROCRAFT_TEST_DIRECT=str(direct),
                PROCRAFT_TEST_LAUNCH=str(launched))
-    stage_exe = stage / "usr/bin/procraft"
+    stage_exe = stage / "usr/bin/menrva"
     stage_exe.write_text("#!/usr/bin/env python3\nimport os,sys,pathlib\npathlib.Path(os.environ['PROCRAFT_TEST_DIRECT']).write_bytes(b'\\0'.join(os.fsencode(v) for v in sys.argv[1:]))\n")
     stage_exe.chmod(0o755)
-    appimage = t / "ProCraft & | quote\" ' \\ $ BACKTICK %% %f Ω.AppImage"
+    compatibility = stage / "usr/bin/procraft"
+    shutil.copyfile(HERE / "procraft-launch", compatibility); compatibility.chmod(0o755)
+    appimage = t / "Menrva & | quote\" ' \\ $ BACKTICK %% %f Ω.AppImage"
     # Literal backtick separate for readability in this source.
     appimage = appimage.with_name(appimage.name.replace("BACKTICK", chr(96)))
     appimage.write_text("#!/usr/bin/env python3\nimport os,sys,pathlib\npathlib.Path(os.environ['PROCRAFT_TEST_LAUNCH']).write_bytes(b'\\0'.join(os.fsencode(v) for v in sys.argv[1:]))\n")
@@ -53,10 +56,19 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
         subprocess.run(["bash", str(stage / "AppRun"), *args], env=dict(env, APPIMAGE=str(path)), check=True, timeout=20)
     run_app(appimage, str(artwork))
     assert direct.read_bytes() == os.fsencode(artwork)
+    # Historical executable name, including through an external symlink,
+    # resolves the real package-owned sibling with exact quoting.
+    legacy = t / "legacy command"; legacy.symlink_to(compatibility)
+    for command in (compatibility, legacy):
+        direct.unlink()
+        subprocess.run([str(command), str(artwork), str(artwork2)], env=env, check=True, timeout=10)
+        assert direct.read_bytes() == b"\0".join(map(os.fsencode, [artwork, artwork2]))
     menu = data / "applications/procraft.desktop"
     mime = data / "mime/packages/procraft.xml"
     assert mime.read_bytes() == (HERE / "procraft.xml").read_bytes()
-    assert (data / "icons/hicolor/32x32/apps/procraft.png").read_bytes() == icon.read_bytes()
+    assert "Name=Menrva" in menu.read_text().splitlines(), "brand display, unchanged desktop/MIME identity"
+    for installed_icon in ("menrva.png", "procraft.png"):
+        assert (data / "icons/hicolor/32x32/apps" / installed_icon).read_bytes() == icon.read_bytes()
     assert existing.read_bytes() == chosen
     defaults = subprocess.check_output(["gio", "mime", "application/x-procraft"], env=env, text=True)
     assert "Default application for “application/x-procraft”: other-painter.desktop" in defaults or (

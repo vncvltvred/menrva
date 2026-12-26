@@ -1,13 +1,13 @@
 //! The brush libraries in the library panel: the title's menu, every library's card and its
 //! menu, and a library with no sets yet.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{BrushLibraryInfo, CanvasSession};
+use menrva_core::{BrushLibraryInfo, CanvasSession};
 
 use super::{Deleting, Library, SET_CELL, one_line};
 use crate::icons;
@@ -289,13 +289,13 @@ impl Library {
     ) {
         let ink = menu::INK;
         let entries: Vec<Entry> = if self.showing_libraries {
-            vec![Entry::Item(&icons::MENU_RESTORE, procraft_core::message!("Restore default library"), ink)]
+            vec![Entry::Item(&icons::MENU_RESTORE, menrva_core::message!("Restore default library"), ink)]
         } else {
             vec![
-                Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
-                Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
+                Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Rename"), ink),
+                Entry::Item(&icons::MENU_SHARE, menrva_core::message!("Share"), ink),
                 Entry::Rule(11.0),
-                Entry::Item(&icons::MENU_LIBRARIES, procraft_core::message!("Back to libraries"), ink),
+                Entry::Item(&icons::MENU_LIBRARIES, menrva_core::message!("Back to libraries"), ink),
             ]
         };
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
@@ -338,8 +338,8 @@ impl Library {
         backdrops: &mut Vec<f32>,
     ) {
         let entries = [
-            Entry::Item(&icons::MENU_NEW_LIBRARY, procraft_core::message!("Create new library"), menu::INK),
-            Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), menu::INK),
+            Entry::Item(&icons::MENU_NEW_LIBRARY, menrva_core::message!("Create new library"), menu::INK),
+            Entry::Item(&icons::MENU_FOLDER, menrva_core::message!("Import from Files"), menu::INK),
         ];
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(plus.right() - size.x, plus.bottom()), size);
@@ -386,12 +386,12 @@ impl Library {
         let Some(card) = self.card_rects.iter().find(|(c, _)| *c == i).map(|(_, r)| *r) else { return };
         let ink = menu::INK;
         let mut entries = vec![
-            Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
-            Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
+            Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Rename"), ink),
+            Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), ink),
         ];
         if libraries.len() > 1 {
             entries.push(menu::DIVIDER);
-            entries.push(Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER));
+            entries.push(Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER));
         }
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(card.center().x - size.x / 2.0, card.top() + card.height() / 4.0), size);

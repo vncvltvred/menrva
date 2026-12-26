@@ -45,7 +45,7 @@ fn v2_package(id: &str, module: &[u8]) -> Vec<u8> {
         "id": id, "name": "A version 2 plugin", "version": "1.0.0", "minAppVersion": "0.0.1", "api": 1,
         "author": "Jane Doe", "description": "A plugin of the tests."
     });
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     zip.finish()
@@ -372,11 +372,11 @@ fn a_file_using_the_id_of_a_plugin_the_app_comes_with_is_held_by_restricted_mode
         "id": id, "name": "View tools", "version": "9.0.0", "minAppVersion": "0.0.1", "api": 1,
         "author": "Someone", "description": "Uses the id of a plugin the app comes with."
     });
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, &quiet_v2());
     let offer = plugins.inspect(zip.finish());
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, &quiet_v2());
     let installed = plugins.install(zip.finish());
@@ -459,8 +459,8 @@ fn a_version_1_plugin_for_a_newer_app_is_refused_with_words_and_nothing_else_cha
     manifest["compat"]["procraft"]["interface"] = json!(99);
     let file = crate::plugin_file::tests::pack(&manifest, &[(crate::plugin_run::MODULE, module.as_slice())]);
     let offer = plugins.inspect(file.clone());
-    assert_eq!(offer.refused.as_deref(), Some("This plugin needs a newer ProCraft."));
-    assert_eq!(plugins.install(file).as_deref(), Some("This plugin needs a newer ProCraft."));
+    assert_eq!(offer.refused.as_deref(), Some("This plugin needs a newer Menrva."));
+    assert_eq!(plugins.install(file).as_deref(), Some("This plugin needs a newer Menrva."));
     // and one that was kept by a newer app, already in the folder: passed over, left as it is
     let package = crate::plugin_file::tests::pack(
         &crate::plugin_file::tests::coded("org.example.kept", &module),
@@ -509,7 +509,7 @@ fn a_plugin_changing_the_artwork_while_a_stroke_is_drawn_waits_for_the_pen_to_li
     s.stroke_begin(crate::PointerKind::Stylus, vec![sample(6.0, 48.0, 0.0)]);
     // (begun inside one of its steps, it starts as that ends; that step's change is not counted)
     until("the stroke began", || s.shared.lock().stroke.is_some());
-    s.shared.lock().doc.rename(procraft_engine::document::LayerId(layer), "Not yet");
+    s.shared.lock().doc.rename(menrva_engine::document::LayerId(layer), "Not yet");
     let mut changed_during = 0;
     for i in 1..=20 {
         std::thread::sleep(Duration::from_millis(8));
@@ -523,7 +523,7 @@ fn a_plugin_changing_the_artwork_while_a_stroke_is_drawn_waits_for_the_pen_to_li
     // (the layer's own pixels: the canvas shows its white background everywhere)
     let shown = |s: &crate::CanvasSession, x: usize| {
         let _ = crate::tests::pixel(s, 0, 0);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         px[(48 * 96 + x) * 4 + 3]
     };
     let along = [10, 30, 50, 70, 86].map(|x| shown(&s, x));
@@ -573,7 +573,7 @@ fn a_plugin_changing_the_artwork_while_a_stroke_is_drawn_waits_for_the_pen_to_li
     until("no dab waits", || s.shared.lock().held_pen.is_empty());
     println!("the longest a dab waited for the plugin: {:?}", s.shared.lock().held_pen.longest);
     let _ = crate::tests::pixel(&s, 0, 0);
-    let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(dabs)).unwrap();
+    let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(dabs)).unwrap();
     let lost = spots.iter().filter(|(x, y)| px[((*y as usize) * 96 + *x as usize) * 4 + 3] == 0).count();
     println!("dabs lost while a plugin ticks every 10 ms: {lost} of {}", spots.len());
     assert_eq!(lost, 0, "dabs lost");
@@ -605,7 +605,7 @@ fn a_plugin_reading_a_layer_while_a_stroke_is_drawn_waits_for_the_pen_to_lift() 
     s.stroke_add(vec![sample(30.0, 48.0, 40.0)]);
     let reading = std::thread::spawn({
         let plugins = Arc::clone(&plugins);
-        move || reaching(&plugins).read_layer(layer, procraft_engine::geom::IRect::from_size(96, 96))
+        move || reaching(&plugins).read_layer(layer, menrva_engine::geom::IRect::from_size(96, 96))
     });
     std::thread::sleep(Duration::from_millis(100));
     assert!(s.shared.lock().stroke.is_some(), "the read ended the stroke");
@@ -627,7 +627,7 @@ fn a_plugin_reading_a_layer_leaves_the_transform_and_the_adjustment_open() {
     let plugins = Plugins::new();
     s.use_plugins(Arc::clone(&plugins));
     let layer = s.layers().into_iter().find(|l| l.current).unwrap().id;
-    let read = || reaching(&plugins).read_layer(layer, procraft_engine::geom::IRect::from_size(100, 100)).unwrap();
+    let read = || reaching(&plugins).read_layer(layer, menrva_engine::geom::IRect::from_size(100, 100)).unwrap();
     assert!(s.transform_begin().is_some());
     s.transform_grab(TransformHandle::Move, 30.0, 30.0);
     s.transform_drag(50.0, 50.0);
@@ -668,7 +668,7 @@ fn what_a_plugin_writes_on_the_layer_being_transformed_stays_and_undo_gives_the_
     drag(70.0, 70.0);
     // a plugin at work since before writes a corner of it
     let step = s.plugin_step();
-    assert!(s.plugin_write(layer, procraft_engine::geom::IRect::new(0, 0, 10, 10), RED.repeat(100)));
+    assert!(s.plugin_write(layer, menrva_engine::geom::IRect::new(0, 0, 10, 10), RED.repeat(100)));
     drop(step);
     assert_eq!([pixel(&s, 5, 5), pixel(&s, 70, 70), pixel(&s, 30, 30)], [RED, BLACK, WHITE]);
     // the hand goes on dragging, and the tool is closed: what the plugin wrote is still there
@@ -688,7 +688,7 @@ fn a_plugin_writes_on_no_text_layer_whose_letters_are_drawn_again_over_it() {
     let paint = s.layers().into_iter().find(|l| l.current).unwrap().id;
     let text = s.text_begin(None, crate::tests::text_info("Hi")).expect("a text layer");
     s.text_end(true);
-    let corner = procraft_engine::geom::IRect::new(0, 0, 10, 10);
+    let corner = menrva_engine::geom::IRect::new(0, 0, 10, 10);
     assert!(!s.plugin_write(text, corner, [255, 0, 0, 255].repeat(100)));
     assert!(s.plugin_write(paint, corner, [255, 0, 0, 255].repeat(100)));
 }
@@ -781,7 +781,7 @@ fn a_plugin_long_at_its_change_gives_way_to_the_pen_and_goes_on_after_it() {
     assert!(!went_on(), "changed while the pen was down");
     s.stroke_end(vec![sample(88.0, 48.0, 168.0)]);
     let _ = crate::tests::pixel(&s, 0, 0);
-    let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+    let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
     let along = [10, 30, 50, 70, 86].map(|x| px[(48 * 96 + x) * 4 + 3]);
     assert!(along.iter().all(|&a| a > 0), "the stroke was cut short: {along:?}");
     until("it went on", went_on);
@@ -794,7 +794,7 @@ fn layer_sums(s: &crate::CanvasSession) -> Vec<(String, String)> {
     s.layers()
         .into_iter()
         .map(|l| {
-            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(l.id)).unwrap_or_default();
+            let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(l.id)).unwrap_or_default();
             (l.name, crate::plugin_file::sha256(&px)[..12].to_owned())
         })
         .collect()
@@ -880,7 +880,7 @@ fn saving_and_opening_artworks_with_plugins_of_both_versions_on_keeps_them_whole
     {
         let mut st = opened.shared.lock();
         st.window_size = (64, 64);
-        st.view = Some(procraft_engine::view::View::fit((64, 64), (64, 64)));
+        st.view = Some(menrva_engine::view::View::fit((64, 64), (64, 64)));
         st.ensure_canvas();
     }
     opened.use_plugins(Arc::clone(&plugins));

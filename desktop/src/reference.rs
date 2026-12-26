@@ -4,13 +4,13 @@
 //! picture, and a click on it slides them away and back. Each artwork keeps its own window (the
 //! core saves it with the artwork): shown, what it shows, its size and place, and its picture.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasSession, ReferenceShows, ReferenceSizes, ReferenceView, ReferenceWindowState, ThumbnailImage,
     reference_canvas_side, reference_picture_point, reference_picture_rect, reference_picture_size,
     reference_view_pinched, reference_window_first_size, reference_window_fitted, reference_window_size,
@@ -477,7 +477,7 @@ impl Reference {
         else {
             return;
         };
-        match procraft_core::open_upright(&path) {
+        match menrva_core::open_upright(&path) {
             Ok(picture) => {
                 let picture = kept_picture(picture);
                 self.take_picture(ctx, &picture);

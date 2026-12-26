@@ -1,16 +1,17 @@
 <p align="center">
-  <img src="assets/app-icon/procraft-1024.png" alt="ProCraft's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
+  <img src="assets/app-icon/menrva-1024.png" alt="Menrva's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
 </p>
 
-<h1 align="center">ProCraft</h1>
+<h1 align="center">Menrva</h1>
 
 <p align="center">
   <b>An open-source painting app for Android tablets, Windows and Linux, with its own Rust engine and GPU renderer: a Kotlin/Jetpack Compose UI on Android, the same interface in egui on the desktop.</b><br>
   Pressure-sensitive brushes, layers with blend modes, adjustments, selection and transform, animation and 3D painting, written from scratch.
 </p>
 
-## Fork deviations
-Fork pretty much features a [Munsell Colour system](https://en.wikipedia.org/wiki/Munsell_color_system) and small changes based on Colour Theory and Perception. May get PR'ed. Separated from main repo incase I would like to add more features; don't want CI to bother them!
+## About Menrva
+
+Menrva is an independent fork of [ProCraft by BearCraft Studios](https://github.com/bearcraft-studios/procraft), building on the original painting engine with Munsell colour science, scientific painting tools, and a deeply configurable studio. Original authorship and license notices remain in [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ### Scientific painting and colour (desktop fork)
 
@@ -46,13 +47,13 @@ The [native interoperability notes](docs/readme-interoperability.md) describe
 current file/brush behavior and the boundaries of platform qualification.
 
 <p align="center">
-  <a href="https://github.com/bearcraft-studios/procraft/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/bearcraft-studios/procraft"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>
-  <a href="https://discord.gg/AbYsjXU8rj"><img src="docs/images/discord-badge.svg" alt="Join us on Discord" height="60"></a>
+  <a href="https://github.com/vncvltvred/procraft-munsell/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/vncvltvred/procraft-munsell"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>
+  <a href="https://discord.gg/AbYsjXU8rj"><img src="docs/images/discord-badge.svg" alt="Join the upstream ProCraft community on Discord" height="60"></a>
 </p>
 
 <p align="center">
-  <a href="https://discord.gg/AbYsjXU8rj"><img alt="Discord: join the community" src="https://img.shields.io/badge/Discord-join%20the%20community-5865F2?style=flat&logo=discord&logoColor=white"></a>
+  <a href="https://discord.gg/AbYsjXU8rj"><img alt="Discord: upstream community" src="https://img.shields.io/badge/Discord-join%20the%20community-5865F2?style=flat&logo=discord&logoColor=white"></a>
   <img alt="Rust engine" src="https://img.shields.io/badge/engine-Rust-lightblue?style=flat&logo=rust&logoColor=white">
   <img alt="GPU renderer: wgpu" src="https://img.shields.io/badge/renderer-wgpu-lightblue?style=flat">
   <img alt="Kotlin and Jetpack Compose" src="https://img.shields.io/badge/UI-Kotlin%20%C2%B7%20Jetpack%20Compose-blue?style=flat">
@@ -64,12 +65,12 @@ current file/brush behavior and the boundaries of platform qualification.
 </p>
 
 <p align="center">
-  <sub>From <a href="https://github.com/bearcraft-studios/procraft/releases">Releases</a>: Android tablets take the <code>arm64.apk</code> (the <code>legacy-armeabi-v7a.apk</code> is only for older 32-bit tablets, the <code>x86_64.apk</code> for Chromebooks with an Intel or AMD chip), or Obtainium, for updates; Windows the <code>windows-x64</code> <code>.msi</code> installer or portable <code>.zip</code> (the <code>windows-arm64</code> ones are only for ARM laptops, such as Snapdragon ones: any other PC says "This app can't run on your PC"); Linux the <code>.AppImage</code>, the <code>.deb</code> or the <code>.tar.gz</code> (videos and PDFs there use the system's <code>ffmpeg</code> and <code>poppler-utils</code>), or on NixOS <a href="#installing-on-nixos">its own package</a>; iPads the <code>ipados-unsigned.ipa</code>, with a sideloading tool (<a href="#installing-on-an-ipad">how</a>).</sub>
+  <sub>From <a href="https://github.com/vncvltvred/procraft-munsell/releases">Releases</a>: Android tablets take the <code>arm64.apk</code> (the <code>legacy-armeabi-v7a.apk</code> is only for older 32-bit tablets, the <code>x86_64.apk</code> for Chromebooks with an Intel or AMD chip), or Obtainium, for updates; Windows the <code>windows-x64</code> <code>.msi</code> installer or portable <code>.zip</code> (the <code>windows-arm64</code> ones are only for ARM laptops, such as Snapdragon ones: any other PC says "This app can't run on your PC"); Linux the <code>.AppImage</code>, the <code>.deb</code> or the <code>.tar.gz</code> (videos and PDFs there use the system's <code>ffmpeg</code> and <code>poppler-utils</code>), or on NixOS <a href="#installing-on-nixos">its own package</a>; iPads the <code>ipados-unsigned.ipa</code>, with a sideloading tool (<a href="#installing-on-an-ipad">how</a>).</sub>
 </p>
 
 <p align="center">
-  <img src="assets/app-icon/procraft-pocket-256.png" alt="ProCraft Pocket's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
-  <b>ProCraft Pocket</b>
+  <img src="assets/app-icon/menrva-pocket-256.png" alt="Menrva Pocket's app icon: the same paintbrush in a black outline on a dark cream tile" width="56" align="absmiddle">&nbsp;&nbsp;
+  <b>Menrva Pocket</b>
 </p>
 
 <p align="center">
@@ -88,7 +89,7 @@ current file/brush behavior and the boundaries of platform qualification.
 <br>
 
 <p align="center">
-  <img src="docs/images/demo.webp" alt="Dusk painted in ProCraft from a blank canvas, at a person's pace: the Soft Airbrush picked in the brush library and its size set; colours picked on the Classic square; the sky filled indigo by dragging the colour onto the canvas and airbrushed in bands of purple, magenta, orange and gold; a new layer for a glow and one for the sun, a circle that snaps round and is filled; two ranges of hills outlined and filled; pines and birds inked; stars airbrushed and made to glow with Bloom; the Layers panel opened on its seven layers" width="100%">
+  <img src="docs/images/demo.webp" alt="Dusk painted in upstream ProCraft before the Menrva rebrand, from a blank canvas, at a person's pace: the Soft Airbrush picked in the brush library and its size set; colours picked on the Classic square; the sky filled indigo by dragging the colour onto the canvas and airbrushed in bands of purple, magenta, orange and gold; a new layer for a glow and one for the sun, a circle that snaps round and is filled; two ranges of hills outlined and filled; pines and birds inked; stars airbrushed and made to glow with Bloom; the Layers panel opened on its seven layers" width="100%">
   <br>
   <sub><b>Dusk</b>, painted from a blank canvas on a Lenovo Legion Tab: the brush library, the colour picker, the layers, a sun snapped round and filled, hills filled the same way, pines, stars with Bloom. About 1:20; the <a href="docs/images/demo.mp4">full video</a> (MP4, 2:21) shows every menu at close to real speed. Every stroke is a pen stroke with pressure, eased in and out, played by the <a href="tools/showcase">demo script</a>.</sub>
 </p>
@@ -116,20 +117,20 @@ current file/brush behavior and the boundaries of platform qualification.
 
 ## Brush files
 
-Brushes come in from a file manager (open with ProCraft) or from the brush library's **+ › Add from File**.
+Brushes come in from a file manager (open with Menrva) or from the brush library's **+ › Add from File**.
 
 | File Type | Parsing Method | Plugin Engine Support |
 |---|---|---|
 | `.brush`, `.brushset`, `.brushlibrary` | read as they are, every setting kept; edited in the Brush Studio | not needed |
-| `.abr` (Photoshop) | tips, textures and dynamics made into ProCraft brushes | not yet |
+| `.abr` (Photoshop) | tips, textures and dynamics made into Menrva brushes | not yet |
 | `.gbr`, `.vbr` (GIMP) | native tip import, including generated brush shape | no separate full GIMP engine |
 | `.gih` (GIMP) | individual static tips remain available | optional bundled Krita-style animated pipe for admitted one-dimensional incremental, random or pressure-selected files; other files retain native static fallback |
-| `.kpp`, `.bundle` (Krita) | made into ProCraft brushes | bundled **Krita tools** plugin: supported brush engines and its own studio; not exact parity for all Krita presets |
+| `.kpp`, `.bundle` (Krita) | made into Menrva brushes | bundled **Krita tools** plugin: supported brush engines and its own studio; not exact parity for all Krita presets |
 | `.myb` (MyPaint) | strict admitted standalone JSON source | bundled Krita tools plugin required; no guessed ordinary fallback |
-| `.sut`, `.sutg` (Clip Studio Paint) | made into ProCraft brushes; textures it keeps encrypted come in as their previews | not yet |
+| `.sut`, `.sutg` (Clip Studio Paint) | made into Menrva brushes; textures it keeps encrypted come in as their previews | not yet |
 | A picture (`.png`, `.jpg`) of ibisPaint brush QR codes, through **Add from File** | compatible code settings can be converted into native brushes; codes do not contain arbitrary image assets | bundled **ibis brushes** engine and its own studio for admitted QR settings; unavailable assets cannot be reconstructed |
 
-<sub>A brush made from another app's file keeps its look as closely as ProCraft's engine allows; a plugin engine draws it the way that app does. Plugins are off until you turn them on in Actions › Plugins.</sub>
+<sub>A brush made from another app's file keeps its look as closely as Menrva's engine allows; a plugin engine draws it the way that app does. Plugins are off until you turn them on in Actions › Plugins.</sub>
 
 <br>
 
@@ -167,7 +168,7 @@ Brushes come in from a file manager (open with ProCraft) or from the brush libra
 
 ## Planned features
 
-ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and on the iPad.
+Menrva is in beta, on Android tablets, on the desktop (Windows and Linux) and on the iPad.
 
 | Area | Status |
 |---|---|
@@ -187,7 +188,7 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 | More for plugins: buttons that change the artwork (asking permission first), panels of their own, the colour picker drawn their way, kinds of artwork and of layer of their own, such as Vector layers | ✅ |
 | Brush engines in plugins: supported Krita/MyPaint material and GIMP animated pipe imports, ibis QR engine with its own studio | 🚧 native supported subsets; unsupported resources, parameters and full foreign-app parity remain explicit limitations |
 | Reference pictures on the canvas and round it, never part of the artwork, with Krita's sets of them (`.krf`): the Krita tools plugin (on the iPad they show, without its pickers yet) | ✅ |
-| Phones: ProCraft Pocket, the Pocket UI, in both downloads and switched in Prefs › Interface (alpha) | 🚧 |
+| Phones: Menrva Pocket, the Pocket UI, in both downloads and switched in Prefs › Interface (alpha) | 🚧 |
 
 <sub>✅ works today · 🚧 in progress · ⬜ not started · 🚫 not planned</sub>
 
@@ -195,7 +196,7 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 
 ## Installing on an iPad
 
-Apps don't install on an iPad straight from the web, so the iPad app (`procraft-<version>-ipados-unsigned.ipa` from [Releases](https://github.com/bearcraft-studios/procraft/releases)) goes on with a sideloading tool, which signs it with your own Apple ID:
+Apps don't install on an iPad straight from the web, so the iPad app (`menrva-<version>-ipados-unsigned.ipa` from [Releases](https://github.com/vncvltvred/procraft-munsell/releases)) goes on with a sideloading tool, which signs it with your own Apple ID:
 
 * **AltStore** (with a Windows PC or a Mac): install AltServer on the computer and, through it, AltStore on the iPad, then in AltStore's My Apps tap **+** and pick the .ipa.
 * **SideStore** (no computer once it is set up): install it as its own guide says, then in its My Apps tap **+** and pick the .ipa.
@@ -207,13 +208,15 @@ The first time, iPadOS asks you to trust your Apple ID (Settings › General ›
 
 ## Installing on NixOS
 
+The checked-in pin still references an exact historical upstream package until a Menrva release is published and pinned. The updater verifies both architecture checksums, and the old package attribute remains a compatibility alias.
+
 The AppImage and the `.deb` look for their libraries where NixOS doesn't keep them, so this repository is also a flake, for x86_64 and aarch64, which packages the latest release with all it needs (flakes turned on: `experimental-features = nix-command flakes`):
 
-* **Run it**: `nix run github:bearcraft-studios/procraft`
-* **Add it to your configuration**: `procraft.url = "github:bearcraft-studios/procraft";` among your flake's inputs, then `nixpkgs.overlays = [ procraft.overlays.default ];` and `environment.systemPackages = [ pkgs.procraft ];`
-* Or run the AppImage with nixpkgs' `appimage-run`: `appimage-run procraft-<version>-linux-x86_64.AppImage`
+* **Run it**: `nix run github:vncvltvred/procraft-munsell`
+* **Add it to your configuration**: `menrva.url = "github:vncvltvred/procraft-munsell";` among your flake's inputs, then `nixpkgs.overlays = [ menrva.overlays.default ];` and `environment.systemPackages = [ pkgs.menrva ];`
+* Or run the AppImage with nixpkgs' `appimage-run`: `appimage-run menrva-<version>-linux-x86_64.AppImage`
 
-Public pushed release tags in the existing GitHub latest channel (including non-nightly beta/RC releases under the current release policy) also build a matching architecture-specific `.AppImage.zsync` beside the AppImage. The embedded locator targets the repository that built it, not a hardcoded upstream. The build verifies that locator in the final native runtime and checks the companion's exact filename, length and digest. External compatible AppImage update tools can use the companion for delta updates after release publication. Manual, nightly and nonpublic builds do not advertise this channel. No updater runs from ProCraft, and the companion is not an application or a signature.
+Public pushed release tags in the existing GitHub latest channel (including non-nightly beta/RC releases under the current release policy) also build a matching architecture-specific `.AppImage.zsync` beside the AppImage. The embedded locator targets the repository that built it, not a hardcoded upstream. The build verifies that locator in the final native runtime and checks the companion's exact filename, length and digest. External compatible AppImage update tools can use the companion for delta updates after release publication. Manual, nightly and nonpublic builds do not advertise this channel. No updater runs from Menrva, and the companion is not an application or a signature.
 
 <br>
 
@@ -222,8 +225,8 @@ Public pushed release tags in the existing GitHub latest channel (including non-
 
 * Clone this repository
 * Make sure you have at least 6 GB of free disk space
-* enter `android` and run `./gradlew assembleFullRelease -Pprocraft.abis=arm64-v8a` (`assemblePocketRelease` for ProCraft Pocket), or open that folder in Android Studio and press Run.
-* the desktop app: `cargo run --release -p procraft-desktop` from the repository's root; its installer and packages with `packaging/windows/package.ps1` (WiX v5) and `packaging/linux/package.sh` (nfpm, appimagetool).
+* enter `android` and run `./gradlew assembleFullRelease -Pprocraft.abis=arm64-v8a` (`assemblePocketRelease` for Menrva Pocket), or open that folder in Android Studio and press Run.
+* the desktop app: `cargo run --release -p menrva-desktop` from the repository's root; its installer and packages with `packaging/windows/package.ps1` (WiX v5) and `packaging/linux/package.sh` (nfpm, appimagetool).
   The desktop Colors panel also includes the [Munsell colour atlas](docs/munsell-colour-atlas.md), with all 40 hue leaves, a neutral axis and gamut-aware HEX inspection.
 * the iPad app, on a Mac with Xcode and XcodeGen: `ios/build-ipa.sh` makes the unsigned .ipa.
 
@@ -273,7 +276,7 @@ in `crates/core/src/i18n.rs` using language tags such as `pt-BR`. Missing entrie
 use the parent language or English.
 The app follows the system language unless one is picked under Help › Advanced
 settings › Language (System is the default). On Android the pick is the app's own
-language, the same as Settings › Apps › ProCraft › Language from Android 13 (AppCompat
+language, the same as Settings › Apps › Menrva › Language from Android 13 (AppCompat
 keeps it before); the tablet and Pocket interfaces share it. The desktop keeps it in
 its settings file. The iPad uses iOS's own language setting for the app, in the
 Settings app. Set `PROCRAFT_LANGUAGE` to start the desktop app in a language for one

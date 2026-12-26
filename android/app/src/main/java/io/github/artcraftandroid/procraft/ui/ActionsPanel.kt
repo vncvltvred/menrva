@@ -1,6 +1,9 @@
 package io.github.artcraftandroid.procraft.ui
 
 import io.github.artcraftandroid.procraft.InterfaceSwitch
+import io.github.artcraftandroid.procraft.APP_BRAND
+import io.github.artcraftandroid.procraft.brandFormatLabel
+import io.github.artcraftandroid.procraft.brandText
 import io.github.artcraftandroid.procraft.tr
 import android.content.Context
 import android.content.Intent
@@ -335,7 +338,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
             listOfNotNull(
                 Heading(tr("Share Image")),
                 // ours first, then the same package named for the other app
-                Act(CanvasViewModel.OWN_LABEL) { sharePackage(CanvasViewModel.OWN_EXTENSION) },
+                Act(brandFormatLabel(CanvasViewModel.OWN_LABEL)) { sharePackage(CanvasViewModel.OWN_EXTENSION) },
                 Act(CanvasViewModel.PACKAGE_LABEL) { sharePackage(CanvasViewModel.PACKAGE_EXTENSION) },
                 Act(tr("PSD")) { share(CanvasViewModel.Export.PSD) },
                 Act(tr("PDF")) { pdfAsking = CanvasViewModel.Export.PDF },
@@ -404,7 +407,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         PLUGINS_TAB -> emptyList()
         else -> listOf(
             listOf(
-                Act(tr("About ProCraft")) { dialog = tr("ProCraft") to tr("Version {0}", versionName(context)) },
+                Act(brandText("About Menrva")) { dialog = APP_BRAND to tr("Version {0}", versionName(context)) },
                 Act(tr("Licences")) { dialog = tr("Licences") to licences(context) },
             ),
             listOf(
@@ -604,7 +607,7 @@ private fun modelGroups(
         listOf(
             Heading(tr("Share Model")),
             // ours comes back whole in another copy of the app; the other package holds no model yet
-            Act(CanvasViewModel.OWN_LABEL) { share(CanvasViewModel.Export.MODEL_ARTWORK, 100) },
+            Act(brandFormatLabel(CanvasViewModel.OWN_LABEL)) { share(CanvasViewModel.Export.MODEL_ARTWORK, 100) },
             Act(CanvasViewModel.PACKAGE_LABEL),
             Act(tr("USDZ")) { share(CanvasViewModel.Export.MODEL_USDZ, 100) },
             Act(tr("OBJ")) { share(CanvasViewModel.Export.MODEL_OBJ, 100) },
@@ -1351,7 +1354,7 @@ fun WrongBuildAlert(vm: CanvasViewModel) {
         Unit.takeIf { vm.wrongBuildNotice },
         title = { tr("Use the 64-bit version") },
         message = {
-            tr("This is ProCraft's 32-bit version, for older tablets. This tablet runs the 64-bit one, which newer Android expects: install the file ending in arm64.apk over this one, and your artworks stay.")
+            brandText("This is Menrva's 32-bit version, for older tablets. This tablet runs the 64-bit one, which newer Android expects: install the file ending in arm64.apk over this one, and your artworks stay.")
         },
         action = tr("Releases"),
         cancel = "Later",

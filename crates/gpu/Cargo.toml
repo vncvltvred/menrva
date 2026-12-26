@@ -1,5 +1,5 @@
 [package]
-name = "procraft-gpu"
+name = "menrva-gpu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ description = "ProCraft's GPU renderer (wgpu): layer pixels, stroke rendering, c
 workspace = true
 
 [dependencies]
-procraft-engine = { workspace = true }
+menrva-engine = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 pollster = { workspace = true }

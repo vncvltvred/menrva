@@ -9,9 +9,9 @@
 use std::io::Write;
 use std::time::Instant;
 
-use procraft_engine::brush::{Brush, GrainMode, Rendering};
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::brush::{Brush, GrainMode, Rendering};
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
@@ -201,8 +201,8 @@ fn grain_side(b: &Brush) -> u32 {
 /// pictures brushes hold (`held`), or none.
 fn read_side(full: Option<u64>, own: u32, held: bool) -> u32 {
     match (full, held) {
-        (Some(_), _) => own.max(procraft_engine::textures::TEXTURE_SIZE as u32),
-        (None, true) => procraft_engine::textures::TEXTURE_SIZE as u32,
+        (Some(_), _) => own.max(menrva_engine::textures::TEXTURE_SIZE as u32),
+        (None, true) => menrva_engine::textures::TEXTURE_SIZE as u32,
         (None, false) => 0,
     }
 }
@@ -366,7 +366,7 @@ impl Bench {
                 &self.target,
                 format,
                 (self.width, self.height),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 self.started,
             );
             st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
@@ -639,8 +639,8 @@ fn brush_cost_audit() {
 #[test]
 #[ignore]
 fn brush_tip_cpu() {
-    use procraft_engine::input::Pointer;
-    use procraft_engine::stroke::StrokeBuilder;
+    use menrva_engine::input::Pointer;
+    use menrva_engine::stroke::StrokeBuilder;
     let frames: usize = env("AUDIT_FRAMES", "120").parse().unwrap_or(120);
     let side: u32 = env("AUDIT_CANVAS", "2048").parse().unwrap_or(2048);
     let diameter: f32 = env("AUDIT_DIAMETER", "100").parse().unwrap_or(100.0);
@@ -733,8 +733,8 @@ fn brush_tip_cpu() {
 #[test]
 #[ignore]
 fn brush_stamp_digests() {
-    use procraft_engine::input::Pointer;
-    use procraft_engine::stroke::{Stamp, StrokeBuilder};
+    use menrva_engine::input::Pointer;
+    use menrva_engine::stroke::{Stamp, StrokeBuilder};
     let frames: usize = env("AUDIT_FRAMES", "120").parse().unwrap_or(120);
     let side: u32 = env("AUDIT_CANVAS", "2048").parse().unwrap_or(2048);
     let diameter: f32 = env("AUDIT_DIAMETER", "100").parse().unwrap_or(100.0);
@@ -841,7 +841,7 @@ enum EndHold {
 /// cheapest of `rounds` strokes, and the layer the last left: each on a canvas of its own, as the
 /// strokes' scatter goes on from stroke to stroke.
 fn dual_tip_costs(thinning: bool, hold: EndHold, rounds: usize) -> Option<(Run, Vec<u8>)> {
-    use procraft_engine::brush::Taper;
+    use menrva_engine::brush::Taper;
     let bench = Bench::new((2048, 2048))?;
     let (set, index) = {
         let st = bench.s.shared.lock();
@@ -882,7 +882,7 @@ fn dual_tip_costs(thinning: bool, hold: EndHold, rounds: usize) -> Option<(Run, 
         }
         let run = bench.stroke(120);
         let current = bench.s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-        layer = bench.s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current))?;
+        layer = bench.s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current))?;
         bench.s.undo();
         bench.frame();
         if best.is_none_or(|b| run.gpu < b.gpu) {

@@ -6,8 +6,8 @@
 //! Looked at throughout: no frame black or with a value that isn't a number, no GPU error; the
 //! layers unchanged where neither the stroke nor the shape reaches, and as they were after undo.
 
-use procraft_engine::geom::Vec2;
-use procraft_gpu::wgpu;
+use menrva_engine::geom::Vec2;
+use menrva_gpu::wgpu;
 
 use crate::{CanvasSession, PenSample, PointerKind, TouchCommand};
 
@@ -53,7 +53,7 @@ impl Window {
             &self.view,
             wgpu::TextureFormat::Rgba8Unorm,
             (WINDOW, WINDOW),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             self.started,
         );
     }
@@ -65,7 +65,7 @@ impl Window {
                 let st = s.shared.lock();
                 st.needs_frame
                     || s.shared.touch_input_kept()
-                    || st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::busy)
+                    || st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::busy)
                     || st.shape.as_ref().is_some_and(|e| e.moves_behind() > 0)
             };
             if !more {
@@ -77,7 +77,7 @@ impl Window {
 
     fn shown(&self, s: &CanvasSession) -> Vec<u8> {
         let gpu = s.shared.lock().gpu.clone().unwrap();
-        procraft_gpu::read_texture(&gpu, &self.texture, WINDOW, WINDOW).unwrap()
+        menrva_gpu::read_texture(&gpu, &self.texture, WINDOW, WINDOW).unwrap()
     }
 }
 
@@ -96,13 +96,13 @@ impl Wrong {
 }
 
 /// Every layer's pixels, by id, the open stroke kept first.
-fn layers(s: &CanvasSession) -> Vec<(procraft_engine::document::LayerId, Vec<u8>)> {
+fn layers(s: &CanvasSession) -> Vec<(menrva_engine::document::LayerId, Vec<u8>)> {
     let mut st = s.shared.lock();
     let ids: Vec<_> = st
         .doc
         .layers()
         .iter()
-        .filter(|l| l.kind != procraft_engine::document::LayerKind::Group)
+        .filter(|l| l.kind != menrva_engine::document::LayerKind::Group)
         .map(|l| l.id)
         .collect();
     ids.into_iter().filter_map(|id| Some((id, st.layer_pixels(id)?))).collect()
@@ -167,8 +167,8 @@ impl Kind {
     const ALL: [Kind; 7] =
         [Kind::Dry, Kind::WetWithSecond, Kind::Glaze, Kind::InPlace, Kind::Dual, Kind::Smudge, Kind::Eraser];
 
-    fn wants(self, b: &procraft_engine::brush::Brush) -> bool {
-        use procraft_engine::brush::Rendering;
+    fn wants(self, b: &menrva_engine::brush::Brush) -> bool {
+        use menrva_engine::brush::Rendering;
         let rule = matches!(b.rendering, Rendering::Gradual | Rendering::Capped);
         match self {
             Kind::Dry | Kind::Smudge | Kind::Eraser => {
@@ -529,14 +529,14 @@ fn perfect_form_on_a_selection_alpha_lock_clipping_mask_or_large_canvas_never_er
 /// What showing a moving shape's stroke from a smaller canvas takes of the GPU's memory where a
 /// canvas pixel is about a screen pixel or more (k = 1: the "smaller" canvas the canvas's size),
 /// beside the canvas's own: for a reporter's log to be read against.
-/// `cargo test -p procraft-core --lib a_moving_shape_s_canvas_memory -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib a_moving_shape_s_canvas_memory -- --ignored --nocapture`
 #[test]
 #[ignore = "a measure: run alone"]
 fn a_moving_shape_s_canvas_memory() {
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     for (w, h) in [(2048, 2732), (3000, 4000), (4096, 4096)] {
-        let mut doc = procraft_engine::document::Document::new(w, h);
-        let Ok(mut small) = procraft_gpu::Canvas::new(&gpu, &doc) else { continue };
+        let mut doc = menrva_engine::document::Document::new(w, h);
+        let Ok(mut small) = menrva_gpu::Canvas::new(&gpu, &doc) else { continue };
         small.render(&gpu, &mut doc, None);
         let layer = u64::from(w) * u64::from(h) * 4;
         // its canvas, and the layer as it was at the canvas's size and the small canvas's

@@ -2,14 +2,14 @@
 //! action buttons, the tools, Layers and the colour) and the side bar (brush size, the modify
 //! button, opacity, undo and redo, and a slider's panel).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::sync::Arc;
 
 use egui::emath::TSTransform;
 use egui::layers::{PaintList, ShapeIdx};
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasInfo, CanvasSession, InterfacePart, SideBarDrag, SideBarDragState, SideBarShown, SideSliderTap, ToolKind,
     side_slider_drag_share, side_slider_drags, side_slider_land, side_slider_lift, side_slider_shown_percent,
     side_thumb_shadow,
@@ -225,7 +225,7 @@ const BAR_CORNER_TIME: f32 = 0.15;
 /// A bar's corners as Edit layout leaves it: `radius` round all round, but square on each side of it
 /// against the window's edges (`sides`), each easing over as the bar is dragged so none snaps (under
 /// `id`). Top-left, top-right, bottom-right, bottom-left.
-pub fn bar_corners(ctx: &egui::Context, id: Id, sides: procraft_core::BarSides, radius: f32) -> [f32; 4] {
+pub fn bar_corners(ctx: &egui::Context, id: Id, sides: menrva_core::BarSides, radius: f32) -> [f32; 4] {
     let square =
         [sides.left || sides.top, sides.top || sides.right, sides.right || sides.bottom, sides.bottom || sides.left];
     let mut corners = [0.0; 4];
@@ -243,7 +243,7 @@ pub fn corner_radius(corners: [f32; 4]) -> egui::CornerRadius {
 
 /// `rect` reaching `past` further out on each of `sides` (those against the window's edges): its
 /// frost, so those corners go off the window and only the free ones round.
-pub fn past_edges(rect: Rect, sides: procraft_core::BarSides, past: f32) -> Rect {
+pub fn past_edges(rect: Rect, sides: menrva_core::BarSides, past: f32) -> Rect {
     let by = |on: bool| if on { past } else { 0.0 };
     Rect::from_min_max(
         rect.min - vec2(by(sides.left), by(sides.top)),
@@ -276,8 +276,8 @@ pub fn top_bar_halves(
     colour: Color32,
     brightness: f32,
     lit: &Lit,
-    places: [procraft_core::BarPlace; 2],
-    edges: [procraft_core::BarSides; 2],
+    places: [menrva_core::BarPlace; 2],
+    edges: [menrva_core::BarSides; 2],
     gone: [bool; 2],
     glass: &mut Vec<f32>,
 ) -> Bar {
@@ -461,8 +461,8 @@ impl SideBarFit {
 /// `bar_bottom` down, shown `scale` times as big as the rest, its centre kept at `centre` (a share
 /// of the window's height): fitted to the window as it measures the window at its own size.
 pub fn fit_side_bar(window: Rect, right: bool, scale: f32, bar_bottom: f32, centre: f32) -> SideBarFit {
-    let procraft_core::SideBarFit { top, track, .. } =
-        procraft_core::side_bar_fit(window.height() / scale, bar_bottom / scale, centre);
+    let menrva_core::SideBarFit { top, track, .. } =
+        menrva_core::side_bar_fit(window.height() / scale, bar_bottom / scale, centre);
     // shorter tracks bring what is under each up with them
     let shorter = pc::SLIDER_HEIGHT - track;
     let left = if right { window.right() - pc::SIDE_BAR_WIDTH * scale } else { window.left() };
@@ -508,14 +508,14 @@ pub struct SideBar {
     fading: Option<f64>,
     changed: bool,
     /// How its slider tracks look as a plugin says (interface 11).
-    pub slider_look: procraft_core::SliderLook,
+    pub slider_look: menrva_core::SliderLook,
     modify: Option<ModifyDrag>,
     settle: Option<Settle>,
     /// Where Edit layout moved it (its top-left in the window), standing upright there; none while
     /// it is against its edge.
     pub moved: Option<Pos2>,
     /// Moved, its sides against the window's edges (square; the rest round).
-    pub edges: Option<procraft_core::BarSides>,
+    pub edges: Option<menrva_core::BarSides>,
 }
 
 /// The modify button pressed: the bar's drag, and where the bar shows as it goes.
@@ -1127,7 +1127,7 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
 /// hold), so its taps on the side bar's undo and redo were lost.
 /// A button at `rect` that goes on while held (the side bar's Undo and Redo): how many times it is
 /// done this frame. A press let go soon inside it is done once as it is let go; held, it is done
-/// again as often as the shared core times it ([`procraft_core::button_repeats`]) until let go.
+/// again as often as the shared core times it ([`menrva_core::button_repeats`]) until let go.
 fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
     // (a drag too, so a press that slides stays down until it is let go: a pen's tap may slide a
     // few points, and one slid off is none)
@@ -1138,7 +1138,7 @@ fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
     let down = response.is_pointer_button_down_on();
     match held {
         Some((since, done)) if down => {
-            let due = procraft_core::button_repeats(now - since);
+            let due = menrva_core::button_repeats(now - since);
             ui.data_mut(|d| d.insert_temp(key, (since, due)));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             due.saturating_sub(done)
@@ -1152,7 +1152,7 @@ fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
             ui.data_mut(|d| d.remove::<(f64, u32)>(key));
             let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
             let inside = at.is_some_and(|at| rect.contains(to_local * at));
-            u32::from(inside && procraft_core::button_tapped(now - since))
+            u32::from(inside && menrva_core::button_tapped(now - since))
         }
         // pressed and let go between two frames
         None => u32::from(response.clicked()),
@@ -1192,7 +1192,7 @@ mod tests {
 
     use egui::emath::TSTransform;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
-    use procraft_core::CanvasSession;
+    use menrva_core::CanvasSession;
 
     use super::{
         HOLD, SIZE_TRACK_TOP, SLIDER_LEFT, SLIDER_PANEL_GAP, SLIDER_PANEL_RISE, SideBar, SideTaps, Slider,
@@ -1223,7 +1223,7 @@ mod tests {
                 side: SideBar::default(),
                 session,
                 time: 0.0,
-                centre: procraft_core::side_bar_first_centre(),
+                centre: menrva_core::side_bar_first_centre(),
                 taps: Vec::new(),
             };
             hand.frame(Vec::new());
@@ -1344,7 +1344,7 @@ mod tests {
         assert_eq!(super::track_colour(None, None), crate::look::argb(pc::SLIDER_TRACK));
         // frosted: the bar's frost goes on under them, and no thin glass
         hand.side.slider_look =
-            procraft_core::SliderLook { track_opacity: Some(0.25), frosted: Some(true), track_colour: None };
+            menrva_core::SliderLook { track_opacity: Some(0.25), frosted: Some(true), track_colour: None };
         let (frost, windows) = hand.glass();
         assert_eq!((frost.len(), windows.len()), (6, 0));
         // see-through as it says, the colour kept
@@ -1411,7 +1411,7 @@ mod tests {
         let travel = fit.track - pc::THUMB_HEIGHT - pc::THUMB_INSET * 2.0;
         let moved = h.size() - jumped;
         assert!(
-            moved > 0.0 && (moved * travel - 30.0 * procraft_core::side_slider_drag_share(0.0)).abs() < 1.0,
+            moved > 0.0 && (moved * travel - 30.0 * menrva_core::side_slider_drag_share(0.0)).abs() < 1.0,
             "{moved}"
         );
         // let go after the drag, its panel fades away (#546)
@@ -1583,10 +1583,9 @@ mod tests {
     fn the_side_bar_as_big_as_the_rest_is_where_it_was_measured() {
         for (height, right) in [(1133.0, false), (744.0, true), (500.0, false), (500.0, true)] {
             let window = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, height));
-            let centre = procraft_core::side_bar_first_centre();
+            let centre = menrva_core::side_bar_first_centre();
             let fit = fit_side_bar(window, right, 1.0, pc::BAR_HEIGHT, centre);
-            let procraft_core::SideBarFit { top, track, .. } =
-                procraft_core::side_bar_fit(height, pc::BAR_HEIGHT, centre);
+            let menrva_core::SideBarFit { top, track, .. } = menrva_core::side_bar_fit(height, pc::BAR_HEIGHT, centre);
             let left = if right { 1000.0 - pc::SIDE_BAR_WIDTH } else { 0.0 };
             let tall = pc::SIDE_BAR_HEIGHT - (pc::SLIDER_HEIGHT - track) * 2.0;
             let measured = Rect::from_min_size(pos2(left, top), vec2(pc::SIDE_BAR_WIDTH, tall));

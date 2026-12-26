@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use procraft_engine::brush::Brush;
+use menrva_engine::brush::Brush;
 
 use crate::brush_library::{LibrarySet, Slot, library_writes, next_number, stamp};
 use crate::layers::ThumbnailImage;
@@ -69,7 +69,7 @@ struct CardNames {
 }
 
 impl CardSet {
-    fn of_set(set: &LibrarySet, shipped: &[procraft_engine::library::BrushSet], chosen: Option<u32>) -> CardSet {
+    fn of_set(set: &LibrarySet, shipped: &[menrva_engine::library::BrushSet], chosen: Option<u32>) -> CardSet {
         let brushes = set
             .brushes
             .iter()
@@ -85,7 +85,7 @@ impl CardSet {
         }
     }
 
-    fn info(&self, s: usize, shipped: &[procraft_engine::library::BrushSet], stock: bool) -> BrushSetInfo {
+    fn info(&self, s: usize, shipped: &[menrva_engine::library::BrushSet], stock: bool) -> BrushSetInfo {
         let old_sources = || {
             shipped.iter().enumerate().filter(|(index, source)| {
                 stock
@@ -885,12 +885,12 @@ impl CanvasSession {
             if stands_in {
                 st.libraries.unread = Some(sets.clone());
                 st.libraries.said = Some(tr(
-                    "The brush library can't be read right now, so the one ProCraft comes with is shown. \
+                    "The brush library can't be read right now, so the one Menrva comes with is shown. \
                      Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
                 ));
             } else if why == Unread::Damaged {
                 st.libraries.said =
-                    Some(tr("The brush library couldn't be read, so the one ProCraft comes with is in its place."));
+                    Some(tr("The brush library couldn't be read, so the one Menrva comes with is in its place."));
             }
         }
         (sets, choices, read.is_ok())

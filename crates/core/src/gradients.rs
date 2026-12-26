@@ -67,9 +67,9 @@ fn colour_at_sorted(stops:&[GradientStop], interpolation:u32, p:f32)->u32 {
             let t = if b.position > a.position { (p - a.position) / (b.position - a.position) } else { 1.0 };
             if interpolation != 0 {
                 let rgb = |v: u32| [16, 8, 0].map(|shift| ((v >> shift) & 255) as f32 / 255.);
-                let mode = procraft_engine::tone::GradientInterpolation::from_code(interpolation);
-                if mode != procraft_engine::tone::GradientInterpolation::Encoded {
-                    let [r, g, b] = procraft_engine::tone::gradient_mix(rgb(a.rgb), rgb(b.rgb), t, mode)
+                let mode = menrva_engine::tone::GradientInterpolation::from_code(interpolation);
+                if mode != menrva_engine::tone::GradientInterpolation::Encoded {
+                    let [r, g, b] = menrva_engine::tone::gradient_mix(rgb(a.rgb), rgb(b.rgb), t, mode)
                         .map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
                     return (r << 16) | (g << 8) | b;
                 }
@@ -122,7 +122,7 @@ fn read(text: &str) -> Option<Vec<GradientInfo>> {
                 .get("interpolation")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u32::try_from(v).ok())
-                .map_or(0, |v| procraft_engine::tone::GradientInterpolation::from_code(v).code());
+                .map_or(0, |v| menrva_engine::tone::GradientInterpolation::from_code(v).code());
             (stops.len() >= 2).then_some(GradientInfo { name, stops, interpolation })
         })
         .collect();

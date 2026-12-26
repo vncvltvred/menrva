@@ -1625,7 +1625,7 @@ impl CanvasSession {
                 }
                 None => p.tile,
             };
-            Some(procraft_gpu::CanvasPaper {
+            Some(menrva_gpu::CanvasPaper {
                 tile,
                 strength: p.strength,
                 scale: p.scale,
@@ -1701,8 +1701,8 @@ impl CanvasSession {
             Some((_, _, _, program)) => program,
             None => {
                 let code = match &keys {
-                    Some(keys) => procraft_gpu::read_picture_given(&text, keys),
-                    None => procraft_gpu::read_picture(&text),
+                    Some(keys) => menrva_gpu::read_picture_given(&text, keys),
+                    None => menrva_gpu::read_picture(&text),
                 };
                 let code = code.map_err(|why| log::warn!("a picture was refused: {why}"));
                 let made = code.ok().and_then(|code| gpu.make_picture(code).ok());
@@ -1717,8 +1717,8 @@ impl CanvasSession {
         match gpu.draw_picture(&program, hue, side, &values) {
             Ok(rgba) => Some(rgba),
             // asked bigger than it can be drawn, or the device gone: not the plugin's doing
-            Err(procraft_gpu::PictureStop::TooBig | procraft_gpu::PictureStop::Lost) => None,
-            Err(procraft_gpu::PictureStop::Spent | procraft_gpu::PictureStop::Cut) => {
+            Err(menrva_gpu::PictureStop::TooBig | menrva_gpu::PictureStop::Lost) => None,
+            Err(menrva_gpu::PictureStop::Spent | menrva_gpu::PictureStop::Cut) => {
                 hooks.stopped(&id, Stop::TooSlow);
                 None
             }
@@ -1747,8 +1747,8 @@ impl CanvasSession {
 pub(crate) mod tests {
     use std::time::Instant;
 
-    use procraft_engine::view::View;
-    use procraft_gpu::Gpu;
+    use menrva_engine::view::View;
+    use menrva_gpu::Gpu;
     use serde_json::{Value, json};
 
     use super::*;
@@ -2263,7 +2263,7 @@ pub(crate) mod tests {
         assert!(plugins.hooks().paper().is_none());
         // the app's grains by their number in the Source Library, the plugin's pictures below 0;
         // past either end, none
-        let most = procraft_engine::textures::GRAIN_COUNT as i32;
+        let most = menrva_engine::textures::GRAIN_COUNT as i32;
         assert_eq!(plugins.set_texture(key.clone(), most), Some(most));
         assert_eq!(plugins.set_texture(key.clone(), -2), Some(-2));
         assert_eq!(plugins.set_texture(key.clone(), -3), Some(0));
@@ -2273,7 +2273,7 @@ pub(crate) mod tests {
         assert_eq!(plugins.set_texture(key.clone(), 19), Some(19));
         assert_eq!(texture(), 19);
         let (_, paper) = plugins.hooks().paper().unwrap();
-        assert_eq!(paper.tile, procraft_engine::textures::grain_at(18, crate::plugin_run::PAPER_SIDE).unwrap());
+        assert_eq!(paper.tile, menrva_engine::textures::grain_at(18, crate::plugin_run::PAPER_SIDE).unwrap());
         // its panel shows the control by its key, as its card does; a touch there is the card's
         s.use_plugins(Arc::clone(&plugins));
         assert!(plugins.run_action(format!("{ID}.open"), Arc::clone(&s)));
@@ -3345,7 +3345,7 @@ pub(crate) mod tests {
         s.stroke_end(vec![sample(160.0, 100.0, 248.0)]);
         let alpha_on = |s: &CanvasSession, layer: u64| {
             let mut st = s.shared.lock();
-            st.layer_pixels(procraft_engine::document::LayerId(layer)).unwrap()[(100 * 200 + 100) * 4 + 3]
+            st.layer_pixels(menrva_engine::document::LayerId(layer)).unwrap()[(100 * 200 + 100) * 4 + 3]
         };
         assert_eq!(alpha_on(&s, art_layer), 255, "drawn on the plugin's layer");
         assert_eq!(alpha_on(&s, added), 0, "not on the layer added");
@@ -3744,7 +3744,7 @@ pub(crate) mod tests {
             (rows[0].key.as_str(), rows[0].choices.len()),
             ("plugin:io.github.artcraftandroid.brush-sounds:sound", 8)
         );
-        let mut brush = procraft_engine::brush::Brush::round_pen();
+        let mut brush = menrva_engine::brush::Brush::round_pen();
         brush.set_setting(&rows[0].key, 5.0);
         assert_eq!(brush.setting(&rows[0].key), 5.0);
         brush.set_setting(&rows[0].key, 300.0);
@@ -4420,7 +4420,7 @@ pub(crate) mod tests {
         for y in 60..120 {
             mask[y * 200..(y + 1) * 200].fill(255);
         }
-        s.shared.lock().selection = Some(procraft_engine::selection::Mask { width: 200, height: 200, data: mask });
+        s.shared.lock().selection = Some(menrva_engine::selection::Mask { width: 200, height: 200, data: mask });
         pour_at(&s, 30.0, 80.0);
         assert!(red_at(&s, 30, 80), "in the selection, this side of the cut");
         assert!(!red_at(&s, 30, 30), "out of the selection");
@@ -4576,7 +4576,7 @@ pub(crate) mod tests {
                 data[y * side + side / 2..y * side + side / 2 + 6].fill(0);
             }
             let filled = data.iter().filter(|&&v| v > 0).count();
-            let mask = procraft_engine::selection::Mask { width: side as u32, height: side as u32, data };
+            let mask = menrva_engine::selection::Mask { width: side as u32, height: side as u32, data };
             let start = Instant::now();
             let closed = crate::pour::closed_by(&hooks, mask, (side as u32 / 4, side as u32 / 4));
             let took = start.elapsed().as_secs_f64() * 1e3;
@@ -4766,7 +4766,7 @@ pub(crate) mod tests {
                 .view
                 .and_then(|v| v.to_screen().inverse())
                 .unwrap()
-                .apply(procraft_engine::geom::Vec2::new(10.0, 20.0));
+                .apply(menrva_engine::geom::Vec2::new(10.0, 20.0));
             assert_eq!(at[0].pos, plain, "the sample goes through unchanged");
         }
         assert_eq!(
@@ -5666,7 +5666,7 @@ pub(crate) mod tests {
     /// files of the plugins they were made of (`finger-pressure`, `touch-offset` and `brush-sounds`,
     /// `.procraft-plugin` each), those are timed the same way in the same run, and the merged one may
     /// cost a sample a tenth more at most (and a microsecond, for noise). Run alone:
-    /// `cargo test -p procraft-core sample_hooks_cost -- --ignored --nocapture`
+    /// `cargo test -p menrva-core sample_hooks_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn sample_hooks_cost() {

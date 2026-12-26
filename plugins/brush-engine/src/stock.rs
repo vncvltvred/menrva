@@ -7,9 +7,9 @@
 //!
 //! Kept as ProCraft's code is, line for line, so that the two choose alike: change both together.
 
-use procraft_engine::brush::Source;
-use procraft_engine::brushfile::{Pick, StandIn};
-use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
+use menrva_engine::brush::Source;
+use menrva_engine::brushfile::{Pick, StandIn};
+use menrva_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 /// A preview (PNG) as RGBA (its alpha all [`preview_look`] reads), with its width and height.
 fn thumbnail_pixels(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -477,7 +477,7 @@ type DrawnKey = (u8, u64, bool, [u32; 4]);
 /// The stand-ins made already, while a brush holds them: brushes standing in for the same stock
 /// image share its pixels, drawn once, rather than each drawing and holding its own.
 static DRAWN: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DrawnKey, procraft_engine::brush::WeakPixels>>,
+    std::sync::Mutex<std::collections::HashMap<DrawnKey, menrva_engine::brush::WeakPixels>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`TEXTURE_SIZE`
@@ -504,13 +504,13 @@ fn drawn(
         .flat_map(u64::to_le_bytes)
         .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     let mut map = DRAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pixels = match map.get(&key).and_then(procraft_engine::brush::WeakPixels::upgrade) {
+    let pixels = match map.get(&key).and_then(menrva_engine::brush::WeakPixels::upgrade) {
         Some(pixels) => pixels,
         None => {
             if map.len() >= 1024 {
                 map.retain(|_, pixels| pixels.upgrade().is_some());
             }
-            let pixels = procraft_engine::brush::Pixels::later_at(most, draw);
+            let pixels = menrva_engine::brush::Pixels::later_at(most, draw);
             map.insert(key, pixels.downgrade());
             pixels
         }

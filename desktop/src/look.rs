@@ -252,7 +252,7 @@ pub static INTER_FACES: [(Weight, &[u8]); 4] = [
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts(Vec::new()));
     let ctx = ctx.clone();
-    let language = procraft_core::app_language();
+    let language = menrva_core::app_language();
     std::thread::spawn(move || {
         let system = system_fonts(language);
         if !system.is_empty() {
@@ -461,7 +461,7 @@ fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
 /// As above on Linux, from wherever the system keeps its fonts.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
-    linux_fonts(&procraft_core::linux_font_files(), language)
+    linux_fonts(&menrva_core::linux_font_files(), language)
 }
 
 /// Those of `files`, a Linux system's fonts, that are for the scripts Inter and egui's own lack:
@@ -971,7 +971,7 @@ pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
                 FontFamily::Name(name) if name.as_ref() == Weight::Bold.name() => 700,
                 _ => 400,
             };
-            procraft_core::InterfaceRun {
+            menrva_core::InterfaceRun {
                 text: &job.text[section.byte_range.start.0..section.byte_range.end.0],
                 size,
                 line_height: format.line_height.unwrap_or(size * 1.2),
@@ -982,7 +982,7 @@ pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
         .collect::<Vec<_>>();
     let centered = job.halign == egui::Align::Center;
     let width = job.wrap.max_width.is_finite().then_some(job.wrap.max_width);
-    let Some(drawn) = procraft_core::draw_interface_text(&runs, scale, width, centered, job.wrap.max_rows) else {
+    let Some(drawn) = menrva_core::draw_interface_text(&runs, scale, width, centered, job.wrap.max_rows) else {
         return TextLayout::Galley(painter.layout_job(job));
     };
     let image = egui::ColorImage::from_rgba_premultiplied(drawn.pixels, &drawn.rgba);
@@ -1010,7 +1010,7 @@ thread_local! {
 /// Where the ink of shaped text `drawn` at `scale` pixels a point is in its picture (points from
 /// its corner).
 #[cfg(test)]
-fn shaped_ink(drawn: &procraft_core::InterfaceText, scale: f32) -> Rect {
+fn shaped_ink(drawn: &menrva_core::InterfaceText, scale: f32) -> Rect {
     let [w, _] = drawn.pixels;
     let mut ink = Rect::NOTHING;
     for (i, px) in drawn.rgba.as_chunks::<4>().0.iter().enumerate() {
@@ -1032,7 +1032,7 @@ pub fn shaped_words(texture: egui::TextureId) -> Option<(String, Rect)> {
 /// [`install_fonts`] puts in on a thread of its own).
 #[cfg(test)]
 pub fn install_fonts_now(ctx: &egui::Context) {
-    ctx.set_fonts(fonts(system_fonts(procraft_core::app_language())));
+    ctx.set_fonts(fonts(system_fonts(menrva_core::app_language())));
 }
 
 pub fn draw_layout(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32) {

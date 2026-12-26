@@ -4,14 +4,14 @@
 //! click chooses one; a right click on one of the plugin's pictures offers to delete it (its file
 //! control cleared).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::sync::OnceLock;
 
 use egui::epaint::RectShape;
 use egui::{Align2, Color32, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{PluginControl, PluginTexture, Plugins};
+use menrva_core::{PluginControl, PluginTexture, Plugins};
 
 use crate::look::{Themed, Weight, argb, pc, text};
 
@@ -31,7 +31,7 @@ const THUMBNAIL: u32 = 256;
 /// The app's grains' names, by their number in the Source Library (its Blank first), made once.
 fn grain_names() -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| procraft_core::source_library(true).into_iter().map(|image| image.name).collect())
+    NAMES.get_or_init(|| menrva_core::source_library(true).into_iter().map(|image| image.name).collect())
 }
 
 /// The texture control kept under `key`, among `plugins`' controls.
@@ -78,7 +78,7 @@ impl Textures {
     /// The sheet for the texture control kept under `key`; none if there is none.
     pub fn open(ctx: &egui::Context, plugins: &Plugins, key: &str) -> Option<Textures> {
         let control = texture_of(plugins, key)?;
-        let grains = procraft_core::source_library(true)
+        let grains = menrva_core::source_library(true)
             .into_iter()
             .filter_map(|image| Some((image.name, grey(ctx, &image.pixels)?)))
             .collect();

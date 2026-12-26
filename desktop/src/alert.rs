@@ -3,7 +3,7 @@
 //! Cancel beside the action, red when it destroys (an extra choice, blue, can sit between them,
 //! the panel widening for it). A tap beside the panel cancels.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::time::Instant;
 

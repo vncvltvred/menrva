@@ -4,10 +4,10 @@
 //! sliders over the way (its list in a popover), Adjust and Reset. Adjust's popover takes back
 //! some of what it did. The touches liquify (touch.rs); the values are the core's (adjusting.rs).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, Ui, pos2, vec2};
-use procraft_core::{AdjustShown, CanvasSession, LiquifyKind};
+use menrva_core::{AdjustShown, CanvasSession, LiquifyKind};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Shade, Themed, Weight, argb, pc, text};
@@ -26,20 +26,20 @@ const WIDE: (f32, f32) = (1093.0, 162.0);
 const UPRIGHT: (f32, f32) = (654.0, 200.0);
 
 const KINDS: [(LiquifyKind, &str, &Icon); 8] = [
-    (LiquifyKind::Push, procraft_core::message!("Push"), &icons::LIQUIFY_PUSH),
-    (LiquifyKind::TwirlRight, procraft_core::message!("Twirl Right"), &icons::LIQUIFY_TWIRL_RIGHT),
-    (LiquifyKind::TwirlLeft, procraft_core::message!("Twirl Left"), &icons::LIQUIFY_TWIRL_LEFT),
-    (LiquifyKind::Pinch, procraft_core::message!("Pinch"), &icons::LIQUIFY_PINCH),
-    (LiquifyKind::Expand, procraft_core::message!("Expand"), &icons::LIQUIFY_EXPAND),
-    (LiquifyKind::Crystals, procraft_core::message!("Crystals"), &icons::LIQUIFY_CRYSTALS),
-    (LiquifyKind::Edge, procraft_core::message!("Edge"), &icons::LIQUIFY_EDGE),
-    (LiquifyKind::Reconstruct, procraft_core::message!("Reconstruct"), &icons::LIQUIFY_RECONSTRUCT),
+    (LiquifyKind::Push, menrva_core::message!("Push"), &icons::LIQUIFY_PUSH),
+    (LiquifyKind::TwirlRight, menrva_core::message!("Twirl Right"), &icons::LIQUIFY_TWIRL_RIGHT),
+    (LiquifyKind::TwirlLeft, menrva_core::message!("Twirl Left"), &icons::LIQUIFY_TWIRL_LEFT),
+    (LiquifyKind::Pinch, menrva_core::message!("Pinch"), &icons::LIQUIFY_PINCH),
+    (LiquifyKind::Expand, menrva_core::message!("Expand"), &icons::LIQUIFY_EXPAND),
+    (LiquifyKind::Crystals, menrva_core::message!("Crystals"), &icons::LIQUIFY_CRYSTALS),
+    (LiquifyKind::Edge, menrva_core::message!("Edge"), &icons::LIQUIFY_EDGE),
+    (LiquifyKind::Reconstruct, menrva_core::message!("Reconstruct"), &icons::LIQUIFY_RECONSTRUCT),
 ];
 const SLIDERS: [(&str, Option<&str>); 4] = [
-    (procraft_core::message!("Size"), None),
-    (procraft_core::message!("Pressure"), None),
-    (procraft_core::message!("Distortion"), Some(procraft_core::message!("None"))),
-    (procraft_core::message!("Momentum"), Some(procraft_core::message!("None"))),
+    (menrva_core::message!("Size"), None),
+    (menrva_core::message!("Pressure"), None),
+    (menrva_core::message!("Distortion"), Some(menrva_core::message!("None"))),
+    (menrva_core::message!("Momentum"), Some(menrva_core::message!("None"))),
 ];
 
 /// A slider's value as shown: Max at all, `none` (if any) at nothing, else a percentage.

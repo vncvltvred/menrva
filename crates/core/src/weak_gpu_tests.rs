@@ -6,7 +6,7 @@
 //! is printed with the frames' longest hold of the canvas and what the renders after the lift laid,
 //! to fit the model to the log and to find what keeps a stroke from catching up.
 //!
-//! Run alone: `cargo test -p procraft-core --lib a_weak_tablet_s_strokes_measured -- --ignored
+//! Run alone: `cargo test -p menrva-core --lib a_weak_tablet_s_strokes_measured -- --ignored
 //! --nocapture --test-threads=1`. From the environment: `WEAK_GPU_MODELS`
 //! (`name:in place a ms:dry a ms:a frame's own ms:pixels a ms through a rule's passes (0: free):the
 //! queue's ms (0: never blocks)[:the whiles its frames take in turn, ms, apart by `/`, in place of the
@@ -26,9 +26,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_engine::geom::Vec2;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, SlowModel, wgpu};
+use menrva_engine::geom::Vec2;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, SlowModel, wgpu};
 
 use crate::slow_gpu_hold_tests::SlowScreen;
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -104,7 +104,7 @@ fn laying(s: &CanvasSession) -> bool {
 }
 
 /// What a render's share of a stroke's textures' stamps went by, said short.
-fn said(s: &procraft_gpu::ShareSaid) -> String {
+fn said(s: &menrva_gpu::ShareSaid) -> String {
     let m = |w: u64| if w == u64::MAX { "all".to_owned() } else { format!("{:.2}M", w as f64 / 1e6) };
     format!(
         "share {} (least {}, kept up {}, kept beside {}; waiting {}, left {}; rate {:.0}k, beside {:.0}k{}; {} seen, \
@@ -196,13 +196,13 @@ fn measure(name: &str, model: SlowModel, own: &[f64]) {
     let span = std::env::var("WEAK_GPU_SPAN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
     let to_screen = s.shared.lock().view.unwrap().to_screen();
     for (i, (brush, across)) in strokes().into_iter().enumerate() {
-        procraft_gpu::model_slow(&gpu.device, None);
+        menrva_gpu::model_slow(&gpu.device, None);
         choose(&s, &brush, across);
         crate::tests::settled(&s);
-        procraft_gpu::model_slow_by_piece(&gpu.device, model);
-        procraft_gpu::model_own_whiles(&gpu.device, own);
+        menrva_gpu::model_slow_by_piece(&gpu.device, model);
+        menrva_gpu::model_own_whiles(&gpu.device, own);
         let _ =
-            (crate::frame_loop::holds::take(), procraft_gpu::take_most_behind(&gpu.device), gpu.take_flight_notes());
+            (crate::frame_loop::holds::take(), menrva_gpu::take_most_behind(&gpu.device), gpu.take_flight_notes());
         let before = s.activity();
         let (w, h) = (CANVAS.0 as f32, CANVAS.1 as f32);
         let sample = |k: usize| {
@@ -241,7 +241,7 @@ fn measure(name: &str, model: SlowModel, own: &[f64]) {
         }
         let lifted = Instant::now();
         // what each render after the lift laid, as the log's line of a held frame says it
-        let mut notes: Vec<(f64, procraft_gpu::RenderNote, procraft_gpu::ShareSaid)> = Vec::new();
+        let mut notes: Vec<(f64, menrva_gpu::RenderNote, menrva_gpu::ShareSaid)> = Vec::new();
         let deadline = lifted + Duration::from_secs(40);
         while Instant::now() < deadline {
             let now = s.shared.lock().canvas.as_deref().map(|c| (c.last_render(), c.dry_share_said()));
@@ -280,7 +280,7 @@ fn measure(name: &str, model: SlowModel, own: &[f64]) {
             work.0 as f64 / 1e6,
             work.1 as f64 / 1e6
         );
-        let behind = procraft_gpu::take_most_behind(&gpu.device);
+        let behind = menrva_gpu::take_most_behind(&gpu.device);
         let own_ms = if own.is_empty() { model.render_ms } else { own.iter().sum::<f64>() / own.len() as f64 };
         let rates = (model.in_place_rate, model.dry_rate);
         let pen_ms = SAMPLES as f64 * 1000.0 / PEN_HZ;
@@ -303,7 +303,7 @@ fn measure(name: &str, model: SlowModel, own: &[f64]) {
             }
         }
     }
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     {
         let mut st = s.shared.lock();
         st.stop = true;

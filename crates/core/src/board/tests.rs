@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_gpu::wgpu;
+use menrva_gpu::wgpu;
 use serde_json::{Value, json};
 
 use super::*;
@@ -56,7 +56,7 @@ impl Stage {
         // a window pixel to a point, so what is taken by hand is as far off as the tests say
         s.set_display_scale(1.0);
         // twice as big, 100 window pixels round it
-        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(Affine {
+        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(Affine {
             a: 2.0,
             b: 0.0,
             c: 0.0,
@@ -149,7 +149,7 @@ fn second_display(s: &CanvasSession) -> Vec<u8> {
     let view = texture.create_view(&Default::default());
     s.shared.lock().draw_fitted(&view, wgpu::TextureFormat::Rgba8Unorm, (WINDOW, WINDOW), Profile::Srgb);
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
-    procraft_gpu::read_texture(&gpu, &texture, WINDOW, WINDOW).unwrap()
+    menrva_gpu::read_texture(&gpu, &texture, WINDOW, WINDOW).unwrap()
 }
 
 /// The window as it shows, once every picture has been read.
@@ -170,7 +170,7 @@ fn window(s: &CanvasSession) -> Vec<u8> {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
-    procraft_gpu::read_texture(&gpu, &texture, WINDOW, WINDOW).unwrap()
+    menrva_gpu::read_texture(&gpu, &texture, WINDOW, WINDOW).unwrap()
 }
 
 fn at(px: &[u8], x: u32, y: u32) -> [u8; 4] {
@@ -730,7 +730,7 @@ fn a_picked_photo_is_laid_at_the_size_it_came_with_and_bad_calls_are_refused() {
     }
     // as many as an artwork may have, and no more
     let data = base64(&png(1, 1, RED));
-    for _ in 1..procraft_engine::board::MOST_PICTURES {
+    for _ in 1..menrva_engine::board::MOST_PICTURES {
         assert!(stage.call("pictures.add", json!({ "data": data }))["id"].is_u64());
     }
     assert_eq!(stage.call("pictures.add", json!({ "data": data }))["error"], "refused");

@@ -3,10 +3,10 @@
 //! wheel over it scale and turn it; off it, the model turns as ever. The core carries it onto the
 //! surface as it goes.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Color32, Id, LayerId, Order, Stroke, pos2};
-use procraft_core::CanvasSession;
+use menrva_core::CanvasSession;
 
 use crate::icons;
 use crate::look::Look;

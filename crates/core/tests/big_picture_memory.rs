@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
+use menrva_core::CanvasSession;
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -42,10 +42,10 @@ fn held() -> (u64, u64) {
 /// Waits for the big pictures a brush just chosen asks for to be made.
 fn settle() {
     let asked = Instant::now();
-    while procraft_core::big_pictures_left() == 0 && asked.elapsed() < Duration::from_secs(1) {
+    while menrva_core::big_pictures_left() == 0 && asked.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(procraft_core::wait_for_big_pictures(Duration::from_secs(900)), "the big pictures weren't made");
+    assert!(menrva_core::wait_for_big_pictures(Duration::from_secs(900)), "the big pictures weren't made");
 }
 
 #[test]

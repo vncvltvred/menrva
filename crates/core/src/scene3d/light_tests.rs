@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_engine::environment::{irradiance, read_hdr};
-use procraft_gpu::Orbit;
+use menrva_engine::environment::{irradiance, read_hdr};
+use menrva_gpu::Orbit;
 
 use super::package::tests::{Folder, frame, look_from, shown};
 use super::{ModelFile, ModelLight};

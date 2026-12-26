@@ -876,8 +876,8 @@ mod tests {
     /// a fifth less, within the lowered budget, and the pixels are the same.
     #[test]
     fn an_artwork_opened_under_a_lowered_ceiling_keeps_more_layers_off_the_gpu_and_the_same_pixels() {
-        use procraft_engine::document::LayerId;
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        use menrva_engine::document::LayerId;
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let (w, h, count) = (256u32, 256u32, 40usize);
         let per = u64::from(w) * u64::from(h) * 4;
         let dir = std::env::temp_dir().join(format!("procraft-memory-ceiling-art-{}", std::process::id()));

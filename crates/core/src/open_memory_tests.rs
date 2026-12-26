@@ -7,9 +7,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 
 use crate::CanvasSession;
 use crate::layers::{CANVAS_LAYERS, TEST_RESIDENT_BUDGET};
@@ -95,7 +95,7 @@ fn saved_as_it_opens(dir: &Path, gpu: &Gpu, leave: bool) -> (std::sync::Arc<Canv
     let seen: Rc<RefCell<Option<Midway>>> = Rc::new(RefCell::new(None));
     let (saver, noted, path) = (s.clone(), seen.clone(), dir.to_string_lossy().into_owned());
     crate::AFTER_LAYER_PUT.with(|a| {
-        *a.borrow_mut() = Some(Box::new(move |i: usize, making: &procraft_gpu::Canvas| {
+        *a.borrow_mut() = Some(Box::new(move |i: usize, making: &menrva_gpu::Canvas| {
             if i != 2 {
                 return;
             }
@@ -217,7 +217,7 @@ fn an_artwork_opened_short_of_memory_keeps_its_canvas_within_what_is_free() {
 fn the_reporter_s_artwork_opens_with_the_layers_the_memory_free_holds() {
     let (w, h, n) = (4000u32, 4000u32, 20usize);
     let per = u64::from(w) * u64::from(h) * 4;
-    let fit = |budget: u64| n.min(procraft_gpu::most_resident(budget, w, h));
+    let fit = |budget: u64| n.min(menrva_gpu::most_resident(budget, w, h));
     TEST_RESIDENT_BUDGET.with(|b| b.set(Some(5_900_000_000 / 4 / 4 * 3)));
     let before = fit(crate::layers::opening_budget(w, h, n));
     let mut lines = Vec::new();

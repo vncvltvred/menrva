@@ -761,7 +761,7 @@ mod tests {
     }
     #[test]
     fn distinct_actual_embedded_profiles_same_encoded_pixel_values() {
-        use procraft_engine::{icc::icc, profile::Profile};
+        use menrva_engine::{icc::icc, profile::Profile};
         fn tagged(profile: &[u8]) -> Vec<u8> {
             let mut bytes = Vec::new();
             let mut info = png::Info::with_size(2, 1);

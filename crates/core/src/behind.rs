@@ -1,8 +1,8 @@
 //! What shows through a frosted panel, read back: what is lifted off the panel (a slider held) is
 //! drawn on it, to go on looking as it does on the panel wherever that goes meanwhile.
 
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_gpu::{Backdrop, Target, start_reading, wgpu};
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_gpu::{Backdrop, Target, start_reading, wgpu};
 
 use crate::frame::colours_to;
 use crate::{BACKDROP_SIGMA_PT, CanvasSession, WINDOW_SIGMA_PT};
@@ -89,7 +89,7 @@ impl CanvasSession {
                     lut,
                     crisp_from,
                     look: None,
-                    study: procraft_gpu::ViewStudy::Off,
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -105,9 +105,9 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::profile::Profile;
-    use procraft_engine::view::View;
-    use procraft_gpu::Gpu;
+    use menrva_engine::profile::Profile;
+    use menrva_engine::view::View;
+    use menrva_gpu::Gpu;
 
     use super::*;
     use crate::{PenSample, PointerKind};

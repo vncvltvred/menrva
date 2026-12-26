@@ -2,9 +2,10 @@
 //! values are not captured from the canvas or a camera. No color commit,
 //! palette, profile, adaptation, pigment or sensor owner is modified.
 mod spectra;
+
 use crate::colours::{of_hex, srgb};
 use egui::{ComboBox, Sense, TextEdit, Ui, vec2};
-use procraft_core::munsell::{
+use menrva_core::munsell::{
     chips,
     measurement::{
         AtlasMatch, Backing, Basis, Condition, Error, Geometry, Illuminant, Input, Measurement, Method, Observer,
@@ -399,7 +400,7 @@ fn atlas_text(hit: AtlasMatch) -> String {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
-    use procraft_core::munsell::lookup_notation;
+    use menrva_core::munsell::lookup_notation;
     fn pointer(p: Pos2, pressed: bool) -> Vec<Event> {
         vec![
             Event::PointerMoved(p),
@@ -447,6 +448,7 @@ mod tests {
         assert!(shown.iter().any(|p| heading(&p.shape, "Measurement Lab")));
         assert!(s.slots.iter().all(|slot| slot.record.is_none()));
     }
+
     #[test]
     fn munsell_native_measurement_lab_actual_record_demo_buttons_stale_and_no_condition_guess() {
         let ctx = Context::default();

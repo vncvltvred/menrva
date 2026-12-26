@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use procraft_gpu::Gpu;
+use menrva_gpu::Gpu;
 
 use super::undo_whole::{Look, copied, history_bytes, saved_without, show, text, trail, undo_all};
 use super::{VECTOR_KIND, layer_rgba, stroke_across, vector_items, vector_session};

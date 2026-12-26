@@ -6,7 +6,7 @@
 //! - Opening an artwork whose opening ended the app last time: Open Anyway, or Share Log, which
 //!   shares the logs as Help's does (that run's among them) and asks again, or Cancel.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::alert::{Alert, Answer, Asking};
 use crate::look::Look;
@@ -111,7 +111,7 @@ impl<T> OpenAnyway<T> {
 /// ended, as its log tells: a crash, or not known); Share Log beside Open Anyway.
 fn open_anyway_asking(said: String) -> Asking {
     Asking {
-        title: procraft_core::opening_ended_app_title(),
+        title: menrva_core::opening_ended_app_title(),
         message: said,
         action: tr("Open Anyway").into(),
         icon: None,
@@ -233,7 +233,7 @@ pub(crate) mod tests {
     fn opening_anyway_is_asked_with_its_own_buttons_and_share_log_asks_again() {
         let mut window = Window::new();
         let mut question = OpenAnyway::default();
-        question.ask("artwork-1".to_owned(), procraft_core::opening_ended_app_said(false));
+        question.ask("artwork-1".to_owned(), menrva_core::opening_ended_app_said(false));
         let buttons = ["Open Anyway", "Share Log", "Cancel", "Yes", "No"];
         let mut shared = 0;
         let shown = |window: &mut Window, events, question: &mut OpenAnyway<String>, shared: &mut i32| {
@@ -257,7 +257,7 @@ pub(crate) mod tests {
         // Open Anyway: that artwork opens
         assert_eq!(tap(drawn[0].unwrap(), &mut question, &mut shared), Some(Some("artwork-1".to_owned())));
         // asked again and cancelled: none
-        question.ask("artwork-2".to_owned(), procraft_core::opening_ended_app_said(false));
+        question.ask("artwork-2".to_owned(), menrva_core::opening_ended_app_said(false));
         std::thread::sleep(std::time::Duration::from_millis(350));
         assert_eq!(tap(drawn[2].unwrap(), &mut question, &mut shared), Some(None));
         assert_eq!(shared, 1);

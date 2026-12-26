@@ -1,11 +1,11 @@
 //! Transform: the current layer's content moved, scaled, rotated or distorted as a whole through
 //! the box around it, shown live and kept as one undo step.
 
-use procraft_engine::document::{Document, Layer, LayerId, LayerKind};
-use procraft_engine::geom::{Affine, Homography, IRect, Vec2};
-use procraft_engine::transform::{Guides, Handle, Transform, TransformMode, convex_hull};
-use procraft_engine::warp;
-use procraft_gpu::{OutsideTransform, Resample};
+use menrva_engine::document::{Document, Layer, LayerId, LayerKind};
+use menrva_engine::geom::{Affine, Homography, IRect, Vec2};
+use menrva_engine::transform::{Guides, Handle, Transform, TransformMode, convex_hull};
+use menrva_engine::warp;
+use menrva_gpu::{OutsideTransform, Resample};
 
 use crate::{CanvasSession, State};
 
@@ -197,10 +197,10 @@ fn shape_of_rows(rows: impl Iterator<Item = Option<(usize, usize)>>) -> Option<(
 /// Where `targets` hold what a transform takes: the box around what they hold (the whole canvas,
 /// `size`, where the GPU can't tell), within the box around what `selection` takes.
 pub(crate) fn transform_area(
-    canvas: &procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
-    selection: Option<&procraft_engine::selection::Mask>,
+    selection: Option<&menrva_engine::selection::Mask>,
     (width, height): (u32, u32),
 ) -> IRect {
     // only where they are painted (and the selection takes) is read; all of them where the GPU
@@ -222,11 +222,11 @@ pub(crate) fn transform_area(
 /// far as `selection` takes it (see [`content_shape`]), measured from `area`'s corner: found on the
 /// GPU, each row's ends sent back, not the pixels, where it can; else read back.
 fn targets_shape(
-    canvas: &procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
     area: IRect,
-    selection: Option<&procraft_engine::selection::Mask>,
+    selection: Option<&menrva_engine::selection::Mask>,
 ) -> Option<([f32; 4], Vec<Vec2>)> {
     match shape_on_gpu(canvas, gpu, targets, area, selection) {
         Some(found) => found,
@@ -234,14 +234,14 @@ fn targets_shape(
     }
 }
 
-/// [`targets_shape`] found on the GPU (see [`procraft_gpu::Canvas::row_ends`]): none if it can't
+/// [`targets_shape`] found on the GPU (see [`menrva_gpu::Canvas::row_ends`]): none if it can't
 /// be (a layer parked, or the GPU didn't say), else the shape if there is one.
 pub(crate) fn shape_on_gpu(
-    canvas: &procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
     area: IRect,
-    selection: Option<&procraft_engine::selection::Mask>,
+    selection: Option<&menrva_engine::selection::Mask>,
 ) -> Option<Option<([f32; 4], Vec<Vec2>)>> {
     // (the GPU's selection is the one painting keeps to: the state's own, unless they differ)
     if selection.is_some() != canvas.has_selection() {
@@ -256,11 +256,11 @@ pub(crate) fn shape_on_gpu(
 
 /// [`targets_shape`] found from the pixels, read back.
 pub(crate) fn shape_read_back(
-    canvas: &procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
     area: IRect,
-    selection: Option<&procraft_engine::selection::Mask>,
+    selection: Option<&menrva_engine::selection::Mask>,
 ) -> Option<([f32; 4], Vec<Vec2>)> {
     let (left, top) = (area.x0.max(0).cast_unsigned(), area.y0.max(0).cast_unsigned());
     // what all of them hold together there
@@ -299,8 +299,8 @@ const MAX_SNAP_LAYERS: usize = 16;
 /// first, for a moved box to snap onto: found on the GPU, every one of them read.
 fn snap_bounds(
     doc: &Document,
-    canvas: &procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
 ) -> Vec<[f32; 4]> {
     let others: Vec<_> = doc
@@ -387,13 +387,13 @@ impl State {
             // with frames drawn, the layer keeps the turned picture as the step, and its items are
             // laid again beside the canvas (see `laid_beside.rs`)
             let beside = moved.is_some() && (t.warp().is_some() || t.placed() != t.source()) && self.lays_beside();
-            let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let steps = self.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
             let name = match self.transform_mode {
-                procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                procraft_engine::transform::TransformMode::Distort if moved.is_some_and(|m| !kept_flat(&t, m)) => {
+                menrva_engine::transform::TransformMode::Uniform => "uniform transform",
+                menrva_engine::transform::TransformMode::Distort if moved.is_some_and(|m| !kept_flat(&t, m)) => {
                     "distort transform"
                 }
-                procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
+                menrva_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
                 _ => "non-uniform transform",
             };
             if let Some(canvas) = self.canvas.as_mut() {
@@ -414,7 +414,7 @@ impl State {
                     .canvas
                     .as_deref()
                     .filter(|c| beside && c.steps_made() > steps)
-                    .and_then(procraft_gpu::Canvas::undo_step);
+                    .and_then(menrva_gpu::Canvas::undo_step);
                 let turned = self.laid_beside.turned.is_some();
                 if kept_flat(&t, moved) {
                     self.move_taken_items(layer, Some(&ids), moved, name);
@@ -508,10 +508,10 @@ impl State {
             }
             if commit {
                 canvas.name_next_step(match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Freeform => crate::message!("non-uniform transform"),
-                    procraft_engine::transform::TransformMode::Uniform => crate::message!("uniform transform"),
-                    procraft_engine::transform::TransformMode::Distort => crate::message!("distort transform"),
-                    procraft_engine::transform::TransformMode::Warp => crate::message!("warp transform"),
+                    menrva_engine::transform::TransformMode::Freeform => crate::message!("non-uniform transform"),
+                    menrva_engine::transform::TransformMode::Uniform => crate::message!("uniform transform"),
+                    menrva_engine::transform::TransformMode::Distort => crate::message!("distort transform"),
+                    menrva_engine::transform::TransformMode::Warp => crate::message!("warp transform"),
                 });
             }
             match (within, text_before) {
@@ -992,13 +992,13 @@ impl CanvasSession {
             let (shown, all) = crate::log_notes::layers_shown(&st.doc);
             crate::trail::note(crate::trail::Act::TransformEnded, [i64::from(commit), shown as i64, all as i64]);
             st.flush();
-            let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let steps = |st: &State| st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
             let before = steps(st);
             st.end_transform(commit);
             st.flush();
             if commit && st.selection.is_some() {
                 let made =
-                    st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(st) > before);
+                    st.canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step).filter(|_| steps(st) > before);
                 st.drop_selection_with_step(made);
             }
             st.revision += 1;
@@ -1029,7 +1029,7 @@ impl CanvasSession {
         let window = (width.max(1), height.max(1));
         let view = st.view.unwrap_or_else(|| {
             let canvas = (st.doc.width(), st.doc.height());
-            procraft_engine::view::View::fit_turned(canvas, window, st.kept_clear(), i32::from(st.turns))
+            menrva_engine::view::View::fit_turned(canvas, window, st.kept_clear(), i32::from(st.turns))
         });
         let m = view.to_screen();
         vec![m.a, m.b, m.c, m.d, m.e, m.f]
@@ -1271,19 +1271,19 @@ mod handles {
     /// A layer's 8 × 8 pixels at 18..26 on a 64 × 64 canvas with a GPU, shown; moved across by
     /// `mov`, read by `pixels`, and the paint its layer keeps off the canvas.
     struct OffCanvas {
-        gpu: procraft_gpu::Gpu,
+        gpu: menrva_gpu::Gpu,
         side: u32,
     }
 
     impl OffCanvas {
         fn new() -> Option<Self> {
-            Some(Self { gpu: procraft_gpu::Gpu::headless().ok()?, side: 64 })
+            Some(Self { gpu: menrva_gpu::Gpu::headless().ok()?, side: 64 })
         }
 
         fn show(&self, s: &CanvasSession) {
             let mut st = s.shared.lock();
             st.window_size = (self.side, self.side);
-            st.view = Some(procraft_engine::view::View::fit((self.side, self.side), (self.side, self.side)));
+            st.view = Some(menrva_engine::view::View::fit((self.side, self.side), (self.side, self.side)));
             st.gpu = Some(self.gpu.clone());
             st.ensure_canvas();
         }

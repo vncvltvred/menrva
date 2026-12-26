@@ -88,7 +88,7 @@ struct Keeping {
 
 #[derive(Default)]
 struct KeepQueue {
-    pictures: std::collections::VecDeque<(Arc<TimeLapse>, procraft_gpu::PendingThumbnail)>,
+    pictures: std::collections::VecDeque<(Arc<TimeLapse>, menrva_gpu::PendingThumbnail)>,
     /// The thread is keeping them (one it took from the queue, it may be).
     running: bool,
     /// The next this many pictures panic as they are kept: for tests.
@@ -106,7 +106,7 @@ impl FrameKeeper {
     /// coming back from the GPU in a buffer of its own, and taken faster than they were kept (a
     /// frame each while a layer's opacity was dragged) hundreds piled up, more than a tablet's GPU
     /// had memory for, and its device was lost.
-    pub(crate) fn keep(&self, lapse: Arc<TimeLapse>, picture: procraft_gpu::PendingThumbnail) {
+    pub(crate) fn keep(&self, lapse: Arc<TimeLapse>, picture: menrva_gpu::PendingThumbnail) {
         let mut queue = self.inner.queue.lock();
         while queue.pictures.len() >= WAITING_MOST {
             queue.pictures.pop_front();
@@ -171,13 +171,13 @@ impl Keeping {
             }
             let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.keep_one(&lapse, picture)));
             if let Err(panic) = kept {
-                log::error!("a time-lapse frame couldn't be kept: {}", procraft_gpu::panic_message(panic.as_ref()));
+                log::error!("a time-lapse frame couldn't be kept: {}", menrva_gpu::panic_message(panic.as_ref()));
             }
         }
     }
 
     /// `picture` waited for and kept as `lapse`'s next frame.
-    fn keep_one(&self, lapse: &TimeLapse, picture: procraft_gpu::PendingThumbnail) {
+    fn keep_one(&self, lapse: &TimeLapse, picture: menrva_gpu::PendingThumbnail) {
         #[cfg(test)]
         self.panic_if_asked();
         match picture.pixels() {

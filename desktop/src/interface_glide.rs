@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const GLIDE: Duration = Duration::from_millis(300);
 
 /// How big all of the interface shows, and each part of it next to the rest (in
-/// [`procraft_core::InterfacePart`]'s order).
+/// [`menrva_core::InterfacePart`]'s order).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
     pub all: f32,

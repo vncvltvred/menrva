@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use procraft_engine::palette::{self, Palette};
+use menrva_engine::palette::{self, Palette};
 
 use crate::storage::{self, Unread};
 use crate::two_runs::merged_lists;
@@ -140,9 +140,9 @@ impl Palettes {
     /// What to tell, once, of palettes that couldn't be read as they were opened: the ones the app comes
     /// with are in their place (theirs set aside beside them). None if they were read.
     pub fn take_unread(&self) -> Option<String> {
-        self.replaced.swap(false, Relaxed).then(|| {
-            tr("The palettes couldn't be read, so the ones ProCraft comes with are in their place.").to_owned()
-        })
+        self.replaced
+            .swap(false, Relaxed)
+            .then(|| tr("The palettes couldn't be read, so the ones Menrva comes with are in their place.").to_owned())
     }
 
     pub fn list(&self) -> Vec<PaletteInfo> {
@@ -431,25 +431,47 @@ impl Palettes {
         })
     }
 
-    pub(crate) fn add_scientific_region_palette(&self,entries:&[crate::scientific_analysis::RegionSwatch],
-        note:&str,atlas:bool)->Option<MunsellPaletteReceipt>{
-        let note=format!("{}
-{}",if atlas{"Atlas display matches"}else{"Interpreted source RGB"},note);
-        if entries.is_empty()||entries.len()>8||!palette::valid_note(&note){return None;}
-        let mut colors=Vec::with_capacity(entries.len());
-        for e in entries{
-            let c=crate::munsell::chips().get(e.nearest)?;
-            if !c.in_gamut{return None;}
-            colors.push(Some(if atlas{c.rgb}else{e.rgb}));
+    pub(crate) fn add_scientific_region_palette(
+        &self,
+        entries: &[crate::scientific_analysis::RegionSwatch],
+        note: &str,
+        atlas: bool,
+    ) -> Option<MunsellPaletteReceipt> {
+        let note = format!(
+            "{}
+{}",
+            if atlas { "Atlas display matches" } else { "Interpreted source RGB" },
+            note
+        );
+        if entries.is_empty() || entries.len() > 8 || !palette::valid_note(&note) {
+            return None;
         }
-        let mut p=Palette::new(if atlas{"Scientific region · Munsell"}else{"Scientific region · source RGB"},colors);
-        p.note=Some(note);
-        let mut added=false;
-        self.change_if(|list,_|{
-            if list.contains(&p){return false;}
-            list.push(p);added=true;true
+        let mut colors = Vec::with_capacity(entries.len());
+        for e in entries {
+            let c = crate::munsell::chips().get(e.nearest)?;
+            if !c.in_gamut {
+                return None;
+            }
+            colors.push(Some(if atlas { c.rgb } else { e.rgb }));
+        }
+        let mut p =
+            Palette::new(if atlas { "Scientific region · Munsell" } else { "Scientific region · source RGB" }, colors);
+        p.note = Some(note);
+        let mut added = false;
+        self.change_if(|list, _| {
+            if list.contains(&p) {
+                return false;
+            }
+            list.push(p);
+            added = true;
+            true
         });
-        Some(MunsellPaletteReceipt{added,swatches:entries.len(),excluded_out_of_gamut:0,palettes_added:usize::from(added)})
+        Some(MunsellPaletteReceipt {
+            added,
+            swatches: entries.len(),
+            excluded_out_of_gamut: 0,
+            palettes_added: usize::from(added),
+        })
     }
 
     /// Notes remain native-local metadata, not interoperable swatches.

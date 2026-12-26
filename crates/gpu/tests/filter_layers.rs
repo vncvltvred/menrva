@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use procraft_engine::document::{BlendMode, Document, LayerFilter, LayerId};
-use procraft_gpu::{
+use menrva_engine::document::{BlendMode, Document, LayerFilter, LayerId};
+use menrva_gpu::{
     Canvas, FilterReach, FilterTable, Gpu, LayerFilterProgram, read_layer_filter, read_layer_table_filter,
 };
 
@@ -331,7 +331,7 @@ fn a_filter_layers_filter_is_tried_before_it_is_used() {
     let Some(gpu) = gpu() else { return };
     let (canvas, ..) = over(&gpu, 16, [10, 20, 30], "t.grey");
     let grey = made(&gpu, GREY, &[], FilterReach::Within(0.0));
-    assert!(matches!(canvas.try_layer_filter(&gpu, &grey.program), procraft_gpu::FilterRun::Drew(_)));
+    assert!(matches!(canvas.try_layer_filter(&gpu, &grey.program), menrva_gpu::FilterRun::Drew(_)));
     // one that never ends runs out of its budget on the pixels tried
     let endless = "fn pixel(colour: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
         var c = colour;
@@ -339,7 +339,7 @@ fn a_filter_layers_filter_is_tried_before_it_is_used() {
         return c;
     }";
     let endless = made(&gpu, endless, &[], FilterReach::Within(0.0));
-    assert_eq!(canvas.try_layer_filter(&gpu, &endless.program), procraft_gpu::FilterRun::Spent);
+    assert_eq!(canvas.try_layer_filter(&gpu, &endless.program), menrva_gpu::FilterRun::Spent);
 }
 
 /// How long the canvas takes drawn whole with three filter layers over a painted layer, and a
@@ -391,9 +391,9 @@ fn filter_layers_cost() {
 /// apart; under half the pixels, but where a filter reads around.
 #[test]
 fn a_growing_fill_composited_in_its_parts_shows_as_in_the_rectangle_about_them() {
-    use procraft_engine::geom::{IRect, Vec2};
-    use procraft_engine::view::View;
-    use procraft_gpu::{StrokeStyle, StrokeTool, Target, read_texture, wgpu};
+    use menrva_engine::geom::{IRect, Vec2};
+    use menrva_engine::view::View;
+    use menrva_gpu::{StrokeStyle, StrokeTool, Target, read_texture, wgpu};
     const SIDE: u32 = 640;
     const WINDOW: u32 = 160;
     let Some(gpu) = gpu() else { return };
@@ -484,7 +484,7 @@ fn a_growing_fill_composited_in_its_parts_shows_as_in_the_rectangle_about_them()
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
-                    study: procraft_gpu::ViewStudy::Off,
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 };
                 canvas.render(&gpu, &mut doc, Some(target));
@@ -548,8 +548,8 @@ fn a_growing_fill_composited_in_its_parts_shows_as_in_the_rectangle_about_them()
 /// Printed: the layers. Bounds: no validation error, and the picture the same as composited whole.
 #[test]
 fn a_fill_growing_over_many_layers_is_drawn_whole() {
-    use procraft_engine::geom::IRect;
-    use procraft_gpu::{StrokeStyle, StrokeTool};
+    use menrva_engine::geom::IRect;
+    use menrva_gpu::{StrokeStyle, StrokeTool};
     const SIDE: u32 = 256;
     let Some(gpu) = gpu() else { return };
     let ready = filters_after_a_canvas(&gpu);

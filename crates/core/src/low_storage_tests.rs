@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_engine::view::View;
+use menrva_engine::view::View;
 
 use crate::storage::{FullDisk, NO_ROOM, simulated};
 use crate::tests::{pixel, sample, session};

@@ -177,7 +177,7 @@ fn version_2(more: &Value, rows: Option<Value>) -> Vec<u8> {
     if let (Some(manifest), Some(more)) = (manifest.as_object_mut(), more.as_object()) {
         manifest.extend(more.clone());
     }
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(MODULE, &code);
     zip.finish()

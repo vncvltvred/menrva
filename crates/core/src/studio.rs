@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
-use procraft_engine::brush::{
+use menrva_engine::brush::{
     Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, MaterialSource, ResetPoint, ShapeFile, Source, StockImage,
 };
-use procraft_engine::brushfile::Texture;
-use procraft_engine::curve::Curve;
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_engine::studio::{MAX_GRAIN_SCALE, SliderCurve};
-use procraft_engine::textures;
-use procraft_gpu::{SphereLook, SpherePreview, wgpu};
+use menrva_engine::brushfile::Texture;
+use menrva_engine::curve::Curve;
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_engine::studio::{MAX_GRAIN_SCALE, SliderCurve};
+use menrva_engine::textures;
+use menrva_gpu::{SphereLook, SpherePreview, wgpu};
 
 use crate::stock_images;
 use crate::studio_desk::Bench;
@@ -178,7 +178,7 @@ pub fn source_from_copy(image: crate::layers::ThumbnailImage) -> Vec<u8> {
 }
 
 /// The settings Randomise asks a plugin about, in the order the plugin interface lists them: each
-/// control's key (as [`procraft_engine::studio`] has them), its least and most, and whether it
+/// control's key (as [`menrva_engine::studio`] has them), its least and most, and whether it
 /// holds whole numbers (a choice or a switch).
 pub(crate) const RANDOMISED: &[(&str, f32, f32, bool)] = &[
     ("spacing", 0.0, 1.0, false),
@@ -250,7 +250,7 @@ pub struct SliderExtrasInfo {
 /// The keypad extras of the slider for studio control `key`.
 #[uniffi::export]
 pub fn slider_extras(key: String) -> SliderExtrasInfo {
-    let e = procraft_engine::studio::slider_extras(&key);
+    let e = menrva_engine::studio::slider_extras(&key);
     SliderExtrasInfo {
         pressure: e.curve.is_some(),
         tilt: e.tilt.is_some(),
@@ -515,7 +515,7 @@ impl CanvasSession {
         });
     }
 
-    /// The values the controls `keys` show (see `procraft_engine::studio`).
+    /// The values the controls `keys` show (see `menrva_engine::studio`).
     pub fn studio_settings(&self, keys: Vec<String>) -> Vec<f32> {
         let values = self.shared.studio_read(|b| {
             let brush = b.part()?;
@@ -674,7 +674,7 @@ impl CanvasSession {
     pub fn studio_slider_curve(&self, key: String) -> Vec<f32> {
         let points = self.shared.studio_read(|b| {
             let brush = b.part()?;
-            let curve = match procraft_engine::studio::slider_extras(&key).curve {
+            let curve = match menrva_engine::studio::slider_extras(&key).curve {
                 Some(SliderCurve::Own(kind)) => brush.pressure_curves.get(kind),
                 // the size's and opacity's own responses: on unless straight
                 Some(SliderCurve::Size) => Some(&brush.size_curve).filter(|c| **c != Curve::linear()),
@@ -696,7 +696,7 @@ impl CanvasSession {
         self.shared.studio_edit(move |b| {
             let Some(brush) = b.change() else { return };
             let curve = curve.clone();
-            match procraft_engine::studio::slider_extras(&key).curve {
+            match menrva_engine::studio::slider_extras(&key).curve {
                 Some(SliderCurve::Own(kind)) => brush.pressure_curves.set(kind, curve),
                 Some(SliderCurve::Size) => brush.size_curve = curve.unwrap_or_else(Curve::linear),
                 Some(SliderCurve::Opacity) => brush.opacity_curve = curve.unwrap_or_else(Curve::linear),
@@ -742,7 +742,7 @@ impl CanvasSession {
         let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         let pts: Vec<Vec2> = curve.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(unit(x), unit(y))).collect();
         self.shared.set_soon(move |st| {
-            st.input = procraft_engine::stroke::InputSettings {
+            st.input = menrva_engine::stroke::InputSettings {
                 stabilization: unit(stabilization),
                 motion_filtering: unit(motion_filtering),
                 motion_expression: unit(motion_expression),
@@ -913,7 +913,7 @@ impl CanvasSession {
                     Ok(false) => break,
                     Err(panic) => panic,
                 };
-                log::error!("the drawing pad's redraw stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
+                log::error!("the drawing pad's redraw stopped: {}", menrva_gpu::panic_message(panic.as_ref()));
                 // its second picture is as the panic left it: let go (that too asks the GPU), and
                 // made anew by the next redraw
                 let left = twin.take();
@@ -1145,7 +1145,7 @@ impl CanvasSession {
     /// once no pen or finger is on it, and let go while that is laid: a stroke drawn on the pad
     /// meanwhile is kept after those there were, and laid on the second picture in its turn.
     ///
-    /// The second picture is `paced` ([`procraft_gpu::Canvas::pace`]), as a brush's sample stroke
+    /// The second picture is `paced` ([`menrva_gpu::Canvas::pace`]), as a brush's sample stroke
     /// is: its work goes to the GPU in short pieces, each waited for on this thread, so the
     /// window's frames (the slider's knob and value among them) never queue behind more than two
     /// of them. Laid as a frame lays a stroke, a share of up to 150 ms of the GPU's time went at
@@ -1158,7 +1158,7 @@ impl CanvasSession {
     /// seconds to show a step of a slider, and a drag showed on it only when it was over (#562).
     /// On OpenGL too, where they were still laid a share a frame: there a wait for the GPU kept every
     /// other thread from it, so the canvas now waits for its pieces by looks that leave it free
-    /// (see [`procraft_gpu::poll_by_looks`]), and the frame between two shares only stood in for
+    /// (see [`menrva_gpu::poll_by_looks`]), and the frame between two shares only stood in for
     /// that (`apart`: otherwise for tests, see [`Apart`]).
     fn draw_again_beside(
         &self,
@@ -1273,7 +1273,7 @@ impl CanvasSession {
     /// while, as the frames lay the pad's own, where given), the pad let go; none of it while a pen
     /// or finger draws on the pad (its stroke's work comes first on the GPU). False if a newer ask
     /// has waited [`PAD_REST`] with some of it still to lay: the redraw is given up for that one.
-    fn lay_twin(&self, twin: &mut PadTwin, gpu: &procraft_gpu::Gpu, every: Option<std::time::Duration>) -> bool {
+    fn lay_twin(&self, twin: &mut PadTwin, gpu: &menrva_gpu::Gpu, every: Option<std::time::Duration>) -> bool {
         let began = std::time::Instant::now();
         loop {
             let drawing = self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire);
@@ -1384,7 +1384,7 @@ impl CanvasSession {
         if st.pad_strokes.is_none() {
             return false;
         }
-        let most = procraft_engine::document::canvas_edge_most();
+        let most = menrva_engine::document::canvas_edge_most();
         let (w, h) = (st.window_size.0.min(most), st.window_size.1.min(most));
         if (st.doc.width(), st.doc.height()) == (w, h) {
             return false;
@@ -1439,7 +1439,7 @@ impl CanvasSession {
 fn clear_pad_pixels(st:&mut State) {
     let id=st.doc.current();
     let scratch=st.pad_strokes.is_some() && st.doc.layer(id).is_some_and(|l|
-        l.kind==procraft_engine::document::LayerKind::Paint && !l.drawn_from_data() && l.outside.is_none());
+        l.kind==menrva_engine::document::LayerKind::Paint && !l.drawn_from_data() && l.outside.is_none());
     if let Some(canvas)=st.canvas.as_mut(){
         if scratch && canvas.store(id).is_none(){canvas.wipe_layer(id);}
         else{canvas.clear_layer(id);}
@@ -1452,8 +1452,8 @@ mod pad_scratch_work_tests {
 
     #[test]
     fn native_hidden_pad_target_keeps_full_pixels_without_minified_copies() {
-        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
-        let doc=procraft_engine::document::Document::new(512,640);
+        let gpu=menrva_gpu::Gpu::headless().expect("native GPU required");
+        let doc=menrva_engine::document::Document::new(512,640);
         let id=doc.current();
         let mut before=PadTwin::made(&gpu,doc.clone(),0).unwrap();
         let mut after=PadTwin::made(&gpu,doc,0).unwrap();
@@ -1464,7 +1464,7 @@ mod pad_scratch_work_tests {
             t.canvas.pace(true);
             t.canvas.fill_layer(id,[170,30,210]);
         }
-        let old=procraft_engine::view::View::fit((512,640),(PAD_UNSEEN_SIDE,PAD_UNSEEN_SIDE)).to_screen();
+        let old=menrva_engine::view::View::fit((512,640),(PAD_UNSEEN_SIDE,PAD_UNSEEN_SIDE)).to_screen();
         let begun=std::time::Instant::now();
         while before.lay_share_at(&gpu,old){assert!(begun.elapsed()<std::time::Duration::from_secs(30));}
         let begun=std::time::Instant::now();
@@ -1556,8 +1556,8 @@ enum Redrawn {
 /// [`CanvasSession::sync_pad`]).
 pub(crate) struct PadTwin {
     /// The pad's document as it was when the redraw began, for the renders that lay it.
-    doc: procraft_engine::document::Document,
-    pub(crate) canvas: Box<procraft_gpu::Canvas>,
+    doc: menrva_engine::document::Document,
+    pub(crate) canvas: Box<menrva_gpu::Canvas>,
     /// What those renders draw to.
     unseen: wgpu::Texture,
     /// The pad's [`State::pad_epoch`] when it was made: one made before the pad's strokes were
@@ -1568,7 +1568,7 @@ pub(crate) struct PadTwin {
 impl PadTwin {
     /// A second picture for a pad whose document is `doc`, at its [`State::pad_epoch`] `epoch`; none
     /// where its canvas can't be made.
-    fn made(gpu: &procraft_gpu::Gpu, doc: procraft_engine::document::Document, epoch: u64) -> Option<PadTwin> {
+    fn made(gpu: &menrva_gpu::Gpu, doc: menrva_engine::document::Document, epoch: u64) -> Option<PadTwin> {
         let (canvas, _, _) = crate::canvas_of_opened(gpu, &doc, &[], crate::Making::SHOWN, |_| None, |_, _| {}).ok()?;
         let unseen = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("pad unseen"),
@@ -1587,20 +1587,20 @@ impl PadTwin {
     /// render that draws the canvas does; one that draws nothing lays all there is at once, and
     /// seconds of a weak GPU's work with it, the pad's frames waiting behind that); whether more
     /// is left.
-    fn lay_share(&mut self, gpu: &procraft_gpu::Gpu) -> bool {
+    fn lay_share(&mut self, gpu: &menrva_gpu::Gpu) -> bool {
         // This 16px target is never displayed. A 1:1 crop avoids manufacturing full
         // minified composite copies during each hidden share. The actual whole canvas
         // is still rendered/paced; the visible pad chooses its own display view upon swap.
         self.lay_share_at(gpu,Affine::IDENTITY)
     }
 
-    fn lay_share_at(&mut self,gpu:&procraft_gpu::Gpu,to_screen:Affine)->bool {
+    fn lay_share_at(&mut self,gpu:&menrva_gpu::Gpu,to_screen:Affine)->bool {
         let view = self.unseen.create_view(&wgpu::TextureViewDescriptor::default());
         let size = (PAD_UNSEEN_SIDE, PAD_UNSEEN_SIDE);
         self.canvas.render(
             gpu,
             &mut self.doc,
-            Some(procraft_gpu::Target {
+            Some(menrva_gpu::Target {
                 view: &view,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 size,
@@ -1613,7 +1613,7 @@ impl PadTwin {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -1654,7 +1654,7 @@ impl State {
     fn twin_ready(
         &mut self,
         twin: &mut Option<PadTwin>,
-    ) -> Option<(procraft_gpu::Gpu, Option<(procraft_engine::document::Document, u64)>)> {
+    ) -> Option<(menrva_gpu::Gpu, Option<(menrva_engine::document::Document, u64)>)> {
         let gpu = self.gpu.clone()?;
         let size = self.canvas.as_ref()?.size();
         if self.pad_strokes.is_none() || self.sphere.is_some() || self.lost_device() {
@@ -1733,7 +1733,7 @@ fn pad_brush(other: &CanvasSession) -> Option<Brush> {
 
 /// The size slider's place for the size a pad draws `brush` at.
 fn pad_slider_size(brush: &Brush) -> f32 {
-    procraft_engine::preview::pad_size_share(brush).powf(1.0 / procraft_engine::brush::SIZE_CURVE)
+    menrva_engine::preview::pad_size_share(brush).powf(1.0 / menrva_engine::brush::SIZE_CURVE)
 }
 
 impl State {

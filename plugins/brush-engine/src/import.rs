@@ -3,9 +3,9 @@
 //! data and its preview. A brush's data is its own `.brush` file: its settings, its pictures and its
 //! dual brush's second, as the file holds them, so that loading it reads it as ProCraft does.
 
-use procraft_engine::brushfile;
-use procraft_engine::brushlibrary;
-use procraft_engine::zip::{Ready, ZipReader, ZipWriter};
+use menrva_engine::brushfile;
+use menrva_engine::brushlibrary;
+use menrva_engine::zip::{Ready, ZipReader, ZipWriter};
 
 use crate::rec::Record;
 
@@ -91,7 +91,7 @@ fn folder_as_brush(zip: &ZipReader<'_>, names: &[String], folder: &str) -> Optio
 mod tests {
     use super::*;
 
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
 
     fn brush_file(name: &str) -> Vec<u8> {
         let brush = Brush { name: name.into(), ..Brush::round_pen() };

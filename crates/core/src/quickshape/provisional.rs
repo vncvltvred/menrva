@@ -1,7 +1,7 @@
 //! A heavy shape's stroke (wet paint, paint laid in place, a second) shown while it is moved about:
 //! laid whole each frame, wet mixing and second and all, on a canvas a k-th of the canvas's size, k
 //! about as many canvas pixels as a screen pixel shows, over its layer as it was, and shown in the
-//! layer from there (see `procraft_gpu`'s `provisional.rs`); the canvas's own stroke let go of
+//! layer from there (see `menrva_gpu`'s `provisional.rs`); the canvas's own stroke let go of
 //! meanwhile. Laid again at each move at the canvas's resolution, such a shape trailed its handle
 //! (a big wet ellipse by seventy pixels on a tablet, a move shown every 30 ms); at a k-th of the
 //! pixels every frame shows the latest move. Once it stops moving it shows so until the stroke made
@@ -18,11 +18,11 @@
 
 use std::time::Instant;
 
-use procraft_engine::brush::Brush;
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::IRect;
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{Canvas, Gpu, ProvisionalRoom, SecondStroke, StrokeStyle};
+use menrva_engine::brush::Brush;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::IRect;
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{Canvas, Gpu, ProvisionalRoom, SecondStroke, StrokeStyle};
 
 use super::{Made, ShapePlots};
 use crate::{Shared, State};
@@ -183,7 +183,7 @@ impl State {
     /// How many canvas pixels a pixel of the smaller canvas covers each way: about as many as a
     /// screen pixel shows (none fewer than one, nor more than [`MOST_K`]).
     fn provisional_k(&self) -> u32 {
-        let fit = procraft_engine::view::View::fit((self.doc.width(), self.doc.height()), self.window_size).zoom();
+        let fit = menrva_engine::view::View::fit((self.doc.width(), self.doc.height()), self.window_size).zoom();
         let zoom = self.view.map_or(fit, |v| v.zoom());
         if zoom > 0.0 && zoom.is_finite() { ((1.0 / zoom).round() as u32).clamp(1, MOST_K) } else { 1 }
     }

@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use procraft_gpu::wgpu;
+use menrva_gpu::wgpu;
 
 use super::{RECORD, Stage, driver_crashes, read, write_record, writing};
 
@@ -132,7 +132,7 @@ mod tests {
     const UPDATED: &str = "google/shiba/shiba:15/AP4A.250305.002/13000000:user/release-keys";
 
     fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("procraft-gpu-start-crash-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-gpu-start-crash-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

@@ -57,7 +57,7 @@ The files are written by a test that is skipped unless asked for, which needs a 
 previews:
 
 ```
-cargo test -p procraft-core --lib write_legacy_brushes -- --ignored
+cargo test -p menrva-core --lib write_legacy_brushes -- --ignored
 ```
 
 Each file comes out the same every time, apart from the previews, which another GPU may draw a

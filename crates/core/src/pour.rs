@@ -7,10 +7,10 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
-use procraft_engine::document::LayerId;
-use procraft_engine::fill::{self, Flood};
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::selection::Mask;
+use menrva_engine::document::LayerId;
+use menrva_engine::fill::{self, Flood};
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::selection::Mask;
 
 use crate::hooks::Hooks;
 use crate::plugin_run::MOST_FILL;
@@ -282,7 +282,7 @@ impl Pour {
     /// The pour as it now is, put on its layer in `canvas` where it changed (`same_flood`: only
     /// its threshold changed since it was last shown). Outgrown, and nothing shown, where its
     /// flood comes near the edge of the part of the canvas read.
-    fn show(&mut self, canvas: Option<&mut procraft_gpu::Canvas>, same_flood: bool) -> Result<(), Outgrown> {
+    fn show(&mut self, canvas: Option<&mut menrva_gpu::Canvas>, same_flood: bool) -> Result<(), Outgrown> {
         let threshold = self.shown as f32 / 1000.0;
         let Some(([x, y, w, h], pixels)) = self.pour_region(threshold, same_flood)? else { return Ok(()) };
         if let Some(canvas) = canvas {
@@ -609,7 +609,7 @@ fn layer_target(st: &State) -> PourTarget {
 pub(crate) struct LandsOn(parking_lot::Mutex<Option<Seen>>);
 
 /// The view the artwork was last seen through, its size, and what its current layer is to a fill.
-type Seen = (procraft_engine::view::View, (u32, u32), PourTarget);
+type Seen = (menrva_engine::view::View, (u32, u32), PourTarget);
 
 impl LandsOn {
     /// Notes where the artwork is as `st` has it.

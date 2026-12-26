@@ -125,7 +125,7 @@ private val Groups: List<Pair<String, List<Setting>>> get() = listOf(
         Amount(CanvasViewModel.SPEED_DISTANCE, tr("How far the pen moves before a brush's speed dynamics count it as fast."), 0.25f, 1f, 1f),
     ),
     tr("Drag and Drop export") to listOf(
-        Choice(CanvasViewModel.DRAG_FORMAT, tr("Preferred file format"), CanvasViewModel.DRAG_FORMATS, 0),
+        Choice(CanvasViewModel.DRAG_FORMAT, tr("Preferred file format"), CanvasViewModel.DRAG_FORMATS.map(::brandFormatLabel), 0),
         Choice(CanvasViewModel.DRAG_IMAGE_FORMAT, tr("Preferred image format"), CanvasViewModel.DRAG_IMAGE_FORMATS, 0),
     ),
     tr("Accessibility") to listOf(
@@ -153,7 +153,7 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () 
     Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().kineticVerticalScroll(rememberScrollState()).padding(24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("ProCraft"), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(APP_BRAND, color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Text(tr("Done"), color = Blue, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
             }
             for ((heading, rows) in Groups) {

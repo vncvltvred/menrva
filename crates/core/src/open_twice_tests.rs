@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use procraft_engine::document::{Document, LayerId};
-use procraft_gpu::Gpu;
+use menrva_engine::document::{Document, LayerId};
+use menrva_gpu::Gpu;
 
 use crate::CanvasSession;
 use crate::canvas_turns::{self, For, Turns};
@@ -110,7 +110,7 @@ fn preview(
     canvas_turns::use_on_this_thread(turns);
     TEST_RESIDENT_BUDGET.with(|b| b.set(Some(budget)));
     crate::AFTER_LAYER_PUT.with(|a| {
-        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &procraft_gpu::Canvas| {
+        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &menrva_gpu::Canvas| {
             if i == 2 {
                 after();
             }
@@ -214,7 +214,7 @@ fn an_artwork_left_as_it_opens_makes_way_for_the_next() {
         canvas_turns::LEFT_GOES_ON.with(|g| g.set(goes_on));
         TEST_RESIDENT_BUDGET.with(|b| b.set(Some(budget)));
         crate::AFTER_LAYER_PUT.with(|a| {
-            *a.borrow_mut() = Some(Box::new(move |i: usize, _: &procraft_gpu::Canvas| {
+            *a.borrow_mut() = Some(Box::new(move |i: usize, _: &menrva_gpu::Canvas| {
                 if i == 2 {
                     third();
                 }
@@ -312,7 +312,7 @@ fn an_artwork_left_as_it_opens_makes_way_for_the_next() {
 
 /// What a canvas held at the most as it was made and first composited: its textures, those of its layers
 /// at their most, bytes; and that many layers.
-fn held_at_most(c: &procraft_gpu::Canvas) -> (u64, usize) {
+fn held_at_most(c: &menrva_gpu::Canvas) -> (u64, usize) {
     let (w, h) = c.size();
     let per = u64::from(w) * u64::from(h) * 4;
     let most = c.most_layers_held();
@@ -392,7 +392,7 @@ fn an_artwork_in_groups_opens_within_its_means() {
 }
 
 /// [`an_artwork_in_groups_opens_within_its_means`] at the log's own size:
-/// `cargo test -p procraft-core --lib the_log_s_artwork_opens -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib the_log_s_artwork_opens -- --ignored --nocapture`
 #[test]
 #[ignore = "2 GB of the GPU's memory"]
 fn the_log_s_artwork_opens_within_its_means() {
@@ -448,7 +448,7 @@ fn a_folder_s_package_makes_way_for_an_artwork_opening() {
     let opens = Arc::new(std::sync::Mutex::new(None));
     let (at, thread) = (Arc::clone(&turns), Arc::clone(&opens));
     crate::AFTER_LAYER_PUT.with(|a| {
-        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &procraft_gpu::Canvas| {
+        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &menrva_gpu::Canvas| {
             if i == 2 {
                 let opening = Arc::clone(&at);
                 *thread.lock().unwrap() = Some(std::thread::spawn(move || {
@@ -489,7 +489,7 @@ fn a_cancel_stops_an_export_s_opening() {
     let (cancels, up) = (Arc::clone(&s), Arc::new(AtomicU64::new(0)));
     let seen = Arc::clone(&up);
     crate::AFTER_LAYER_PUT.with(|a| {
-        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &procraft_gpu::Canvas| {
+        *a.borrow_mut() = Some(Box::new(move |i: usize, _: &menrva_gpu::Canvas| {
             seen.store(i as u64, Ordering::Release);
             if i == 2 {
                 cancels.cancel_export();

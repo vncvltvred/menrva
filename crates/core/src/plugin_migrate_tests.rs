@@ -569,7 +569,7 @@ pub(crate) fn undo_all(s: &crate::CanvasSession) {
 
 /// Layer `id`'s pixels as the canvas has them.
 pub(crate) fn layer_pixels(s: &crate::CanvasSession, id: u64) -> Vec<u8> {
-    s.shared.lock().layer_pixels(procraft_engine::document::LayerId(id)).unwrap_or_default()
+    s.shared.lock().layer_pixels(menrva_engine::document::LayerId(id)).unwrap_or_default()
 }
 
 /// The digest of every layer's pixels and the composite, and of the frame the window shows.

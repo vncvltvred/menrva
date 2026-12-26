@@ -4,11 +4,11 @@
 use super::{label,tile};
 use crate::colours::{of_hex,srgb};
 use egui::{Rect,Sense,Ui,pos2,vec2};
-use procraft_core::{optical_study::{
+use menrva_core::{optical_study::{
     self as optics,Cell,Fraction,Pattern,Scale,
 },tr};
 #[cfg(test)]
-use procraft_core::optical_study::{AreaAverage,Counts,PlaneOrder};
+use menrva_core::optical_study::{AreaAverage,Counts,PlaneOrder};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Study{#[default] Context,Spatial,Planes}

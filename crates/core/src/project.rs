@@ -18,8 +18,8 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
-use procraft_engine::formats::{self, PsdKind, PsdLayer};
+use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind};
+use menrva_engine::formats::{self, PsdKind, PsdLayer};
 
 use crate::{CanvasSession, MobileError};
 
@@ -168,13 +168,13 @@ impl CanvasSession {
         let stop = || self.shared.exports.called_off();
         let started = std::time::Instant::now();
         // (a lost one can't draw: made again, else one of its own)
-        if crate::device::kept().as_ref().is_some_and(procraft_gpu::Gpu::is_lost) {
+        if crate::device::kept().as_ref().is_some_and(menrva_gpu::Gpu::is_lost) {
             crate::device::warm_gpu();
         }
         let app = crate::device::kept().clone().filter(|g| !g.is_lost());
         let mut st = self.shared.lock();
         if st.gpu.is_none() {
-            match app.map_or_else(procraft_gpu::Gpu::headless, Ok) {
+            match app.map_or_else(menrva_gpu::Gpu::headless, Ok) {
                 Ok(gpu) => st.gpu = Some(gpu),
                 Err(e) => {
                     log::error!("exporting offscreen: {e}");
@@ -265,31 +265,31 @@ struct ArtworkFile {
     /// Earlier versions open it as ever, without that paint.
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     outside: Vec<(LayerId, u64)>,
     /// Read as kept, or its default if it can't be (as are the document's own settings).
-    #[serde(default, deserialize_with = "procraft_engine::document::or_default")]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default")]
     info: ArtworkInfo,
     /// How the gallery shows it: turned this many quarter turns clockwise (1 to 3), as its canvas
     /// was left; none, upright. Its thumbnail is kept turned so.
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Option::is_none"
     )]
     turns: Option<u8>,
     /// The view it was left with, as versions before `turns` kept it instead: read only for the
     /// quarter turn it gives a file without `turns`, never written.
-    #[serde(default, deserialize_with = "procraft_engine::document::or_default", skip_serializing)]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing)]
     view: Option<LeftView>,
     /// The plugins' layers whose pixels are as a transform turned them, their items not laid again yet
     /// (see `laid_beside.rs`): laid once it is opened. Earlier versions open it as ever, those layers a
     /// little soft.
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     rough: Vec<LayerId>,
@@ -299,18 +299,18 @@ struct ArtworkFile {
     /// The Reference window as it was left, if it was ever used (its picture beside the layers).
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    reference: Option<procraft_engine::reference_window::ReferenceWindow>,
+    reference: Option<menrva_engine::reference_window::ReferenceWindow>,
     /// The Reference windows opened besides its own, as they were left (each picture beside the
     /// layers, `reference-2.png` and on).
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
-    references: Vec<procraft_engine::reference_window::ReferenceWindow>,
+    references: Vec<menrva_engine::reference_window::ReferenceWindow>,
     /// The kind of artwork it is, if a plugin makes it (`<id>.<key>`): the plugin's data is beside
     /// it in `plugin-data.bin`, and the layers are what it drew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,7 +322,7 @@ struct ArtworkFile {
     /// their keys (`<id>.<key>`), a switch 1 or 0.
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     plugin_values: std::collections::BTreeMap<String, f32>,
@@ -330,17 +330,17 @@ struct ArtworkFile {
     /// counted on from what it opened with: a save that changed nothing of it (the time spent on
     /// it, the turn it was left at) counts none. Plugins' folders tell by it whether it changed
     /// since it was last written there or brought in from there (interface 22).
-    #[serde(default, deserialize_with = "procraft_engine::document::or_default")]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default")]
     pub(crate) changes: u64,
     /// The save its undo history was written with, in its folder beside it (see `history_file.rs`).
     #[serde(
         default,
-        deserialize_with = "procraft_engine::document::or_default",
+        deserialize_with = "menrva_engine::document::or_default",
         skip_serializing_if = "Option::is_none"
     )]
     undo_history: Option<String>,
     /// The same, as versions up to 0.0.9 wrote both ([`history_file::OLD_FILE`]): read, never written.
-    #[serde(default, deserialize_with = "procraft_engine::document::or_default", skip_serializing)]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing)]
     history: Option<String>,
 }
 
@@ -439,17 +439,17 @@ pub(crate) struct SaveSnapshot {
     file: ArtworkFile,
     layers: Vec<(LayerId, u64, Vec<u8>)>,
     /// Layers on their way back from the GPU, to be checked against the folder once here.
-    reading: Vec<(LayerId, procraft_gpu::Readback)>,
+    reading: Vec<(LayerId, menrva_gpu::Readback)>,
     /// Layers still the PNG files they were opened from (not shown yet), written as they are.
     files: Vec<(LayerId, Vec<u8>)>,
     /// The picture for the gallery, made small on the GPU (only it comes back, not the canvas).
-    composite: Option<procraft_gpu::PendingThumbnail>,
+    composite: Option<menrva_gpu::PendingThumbnail>,
     /// Not shown yet, with no thumbnail in the folder: one made from its top picture, for the
     /// gallery until the canvas draws its own.
     unshown: Option<(u32, u32, Vec<u8>)>,
     model: Option<crate::scene3d::ModelSnapshot>,
     /// The device read from, to tell whether it was lost meanwhile.
-    gpu: Option<procraft_gpu::Gpu>,
+    gpu: Option<menrva_gpu::Gpu>,
     /// The Reference window's picture, if it has one.
     reference_picture: Option<Arc<Vec<u8>>>,
     /// The pictures of the windows opened besides it, each if it has one.
@@ -464,7 +464,7 @@ pub(crate) struct SaveSnapshot {
     layer_data: Vec<(LayerId, Arc<Vec<u8>>)>,
     /// The layers' stores (see `layer_store.rs`): those changed, their kind and their planes on
     /// their way back from the GPU; and those whose files there stay as they are.
-    stores: Vec<(LayerId, u32, Option<procraft_engine::material_binding::MaterialBinding>,Vec<procraft_gpu::Readback>)>,
+    stores: Vec<(LayerId, u32, Option<menrva_engine::material_binding::MaterialBinding>,Vec<menrva_gpu::Readback>)>,
     stores_kept: Vec<LayerId>,
     /// Stores still the files they were opened from (not shown yet), written as they are.
     store_files: Vec<(LayerId, Vec<u8>)>,
@@ -522,7 +522,7 @@ pub(crate) struct LayersAhead {
 
 /// A layer read ahead (see [`LayersAhead`]).
 struct ReadLayer {
-    /// The canvas it was read on ([`procraft_gpu::Canvas::id`]): another's layers (the canvas across
+    /// The canvas it was read on ([`menrva_gpu::Canvas::id`]): another's layers (the canvas across
     /// a crop, put back by undo while a save reads) number their versions alike.
     canvas: u64,
     version: u64,
@@ -828,7 +828,7 @@ impl crate::State {
             (Some(_), _) => return Ok(None),
         };
         if self.canvas.as_ref().is_some_and(|canvas|aside.iter().any(|id|
-            canvas.store(*id).is_some_and(|s|procraft_gpu::is_material_kind(s.kind)))){
+            canvas.store(*id).is_some_and(|s|menrva_gpu::is_material_kind(s.kind)))){
             return Err(file_error(crate::message!("saving a layer's store"),"Finish the held material-layer edit before saving."));
         }
         // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
@@ -949,7 +949,7 @@ impl crate::State {
                         layers.extend(rgba.map(|rgba| (id, hash, rgba)));
                         continue;
                     }
-                    let after: usize = reading.iter().map(|(_, r): &(LayerId, procraft_gpu::Readback)| r.bytes()).sum();
+                    let after: usize = reading.iter().map(|(_, r): &(LayerId, menrva_gpu::Readback)| r.bytes()).sum();
                     let read = canvas
                         .start_reading_layer_set_aside(gpu, id)
                         .map_err(|e| file_error(crate::message!("reading a layer"), e))?;
@@ -984,7 +984,7 @@ impl crate::State {
                     store.planes.iter().map(|p| canvas.start_reading_layer(gpu, *p)).collect();
                 match reads {
                     Ok(reads) => stores.push((id, store.kind,store.material.clone(),reads)),
-                    Err(e) if procraft_gpu::is_material_kind(store.kind) => {
+                    Err(e) if menrva_gpu::is_material_kind(store.kind) => {
                         canvas.mark_changed(changed_ids);
                         return Err(file_error(crate::message!("reading a layer's store"),e));
                     }
@@ -1826,11 +1826,11 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
     }
     let composite = composite
-        .map(procraft_gpu::PendingThumbnail::pixels)
+        .map(menrva_gpu::PendingThumbnail::pixels)
         .transpose()
         .map_err(|e| file_error(crate::message!("reading the picture"), e))?;
     // a device lost meanwhile read back nothing true: the last save is kept as it is
-    if gpu.as_ref().is_some_and(procraft_gpu::Gpu::is_lost) {
+    if gpu.as_ref().is_some_and(menrva_gpu::Gpu::is_lost) {
         return Err(file_error(crate::message!("reading the layers"), crate::tr("the graphics device was lost")));
     }
     if saved.dir != dir {
@@ -1871,7 +1871,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // rows directly (no canvas-sized expanded RGBA allocation). Retain the previous
         // conservative parallel budget: packed input and encoder buffers may still be large.
         let each = w as usize * h as usize * 4 * 2;
-        let results = procraft_engine::par::side_by_side_within(&layers, each, |(id, hash, rgba)| {
+        let results = menrva_engine::par::side_by_side_within(&layers, each, |(id, hash, rgba)| {
             stage_beside(&layer_path(dir, *id), |p| write_layer_checked(p, w, h, rgba, *hash))
         });
         // every one written kept track of, so a failure among them leaves none of them beside
@@ -1890,7 +1890,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // can't be made is no reason to lose the save, but no older one stays to show instead
         let masks: Vec<LayerId> =
             file.document.layers().iter().filter(|l| l.kind == LayerKind::Mask).map(|l| l.id).collect();
-        let thumbnails = procraft_engine::par::side_by_side_within(&layers, each / 8, |(id, _, rgba)| {
+        let thumbnails = menrva_engine::par::side_by_side_within(&layers, each / 8, |(id, _, rgba)| {
             let (tw, th, small) = layer_thumbnail_of(rgba, w, h, masks.contains(id), LAYER_THUMBNAIL_SIDE);
             stage_beside(&layer_thumbnail_path(dir, *id), |p| write_png(p, tw, th, &small, &[]))
         });
@@ -1995,7 +1995,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let layer_hash =
                 layers.iter().find(|(l, ..)| *l == id).map(|(_, h, _)| *h).or(saved.layers.get(&id).copied());
             let Some(layer_hash) = layer_hash else {
-                if procraft_gpu::is_material_kind(kind) {
+                if menrva_gpu::is_material_kind(kind) {
                     return Err(file_error(crate::message!("saving a layer's store"),"missing material owner pixel receipt"));
                 }
                 continue
@@ -2005,7 +2005,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 .map(|r| r.pixels().map_err(|e| file_error(crate::message!("reading a layer's store"), e)))
                 .collect::<Result<Vec<_>, _>>()?;
             let bytes=if let Some(binding)=binding.as_ref(){
-                if kind!=procraft_gpu::STORE_OIL_BOUND{return Err(file_error(crate::message!("saving a layer's store"),"unexpected material binding"))}
+                if kind!=menrva_gpu::STORE_OIL_BOUND{return Err(file_error(crate::message!("saving a layer's store"),"unexpected material binding"))}
                 crate::layer_store::encode_bound(id,(w,h),layer_hash,&planes,binding)?
             }else{
                 crate::layer_store::encode(kind,(w,h),layer_hash,&planes)?
@@ -2204,7 +2204,7 @@ impl CanvasSession {
         background_visible: bool,
         name: String,
     ) -> Arc<CanvasSession> {
-        let most = procraft_engine::document::canvas_edge_most();
+        let most = menrva_engine::document::canvas_edge_most();
         let mut doc = Document::new(width.clamp(1, most), height.clamp(1, most));
         doc.dpi = dpi;
         if let [r, g, b] = background[..] {
@@ -2232,21 +2232,21 @@ impl CanvasSession {
                 *c = ((u16::from(*c) * a + 127) / 255) as u8;
             }
         }
-        let most = procraft_engine::document::canvas_edge_most();
+        let most = menrva_engine::document::canvas_edge_most();
         let (w, h) = if sw.max(sh) > most {
             let k = most as f32 / sw.max(sh) as f32;
             let side = |v: u32| ((v as f32 * k).round() as u32).clamp(1, most);
             let (w, h) = (side(sw), side(sh));
-            let to_old = procraft_engine::geom::Affine {
+            let to_old = menrva_engine::geom::Affine {
                 a: sw as f32 / w as f32,
                 d: sh as f32 / h as f32,
-                ..procraft_engine::geom::Affine::IDENTITY
+                ..menrva_engine::geom::Affine::IDENTITY
             };
-            pixels = procraft_engine::crop::resample(
+            pixels = menrva_engine::crop::resample(
                 &pixels,
                 sw,
                 sh,
-                &procraft_engine::crop::Crop { width: w, height: h, to_old },
+                &menrva_engine::crop::Crop { width: w, height: h, to_old },
             );
             (w, h)
         } else {
@@ -2311,7 +2311,7 @@ impl CanvasSession {
         // the quarter turn it is kept at (before its parts are taken)
         let turns = file.kept_turns();
         let mut doc = file.document.repaired();
-        let bounds = procraft_engine::geom::IRect::from_size(doc.width(), doc.height());
+        let bounds = menrva_engine::geom::IRect::from_size(doc.width(), doc.height());
         // paint kept off the canvas: one gone or damaged costs that paint only, never the artwork
         for (id, hash) in file.outside {
             if doc.layer(id).is_none() {
@@ -2620,7 +2620,7 @@ impl CanvasSession {
             run.stage("encoding", "")?;
             let rgb = onto_white(&straight)?;
             drop(straight);
-            let bytes = procraft_engine::jpeg::encode_tagged(&rgb, w, h, JPEG_QUALITY, &icc);
+            let bytes = menrva_engine::jpeg::encode_tagged(&rgb, w, h, JPEG_QUALITY, &icc);
             self.exported(0.95);
             run.stage("writing", "")?;
             write_atomically(Path::new(&path), |p| {
@@ -2636,9 +2636,9 @@ impl CanvasSession {
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
         let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
-        let imported = match procraft_engine::native::read(&bytes) {
+        let imported = match menrva_engine::native::read(&bytes) {
             // a 3D artwork: its file read again a piece at a time
-            Err(procraft_engine::native::ReadError::Model) => {
+            Err(menrva_engine::native::ReadError::Model) => {
                 drop(bytes);
                 return crate::scene3d::package::open(Path::new(&path));
             }
@@ -2670,7 +2670,7 @@ impl CanvasSession {
     pub(crate) fn keep_about(
         &self,
         (strokes, seconds, author): (u64, f64, String),
-        reference: procraft_engine::reference_window::ReferenceWindow,
+        reference: menrva_engine::reference_window::ReferenceWindow,
         picture: Option<(Vec<u8>, i64)>,
     ) {
         let mut st = self.shared.lock();
@@ -2804,7 +2804,7 @@ impl CanvasSession {
                 for s in &t.segments {
                     segments.push(fs::read(s).map_err(|e| file_error(crate::message!("reading the time-lapse"), e))?);
                 }
-                Some(procraft_engine::native::TimeLapse {
+                Some(menrva_engine::native::TimeLapse {
                     recording: t.recording,
                     quality: t.quality,
                     resolution: t.resolution,
@@ -2866,7 +2866,7 @@ impl CanvasSession {
         let count = doc.layers().iter().filter(|l| l.kind != LayerKind::Group).count();
         let mut pixels = ExportLayers::new(self, run, edits, count, (0.1, 0.9));
         pixels.tells = !idle_only;
-        let export = procraft_engine::native::Export {
+        let export = menrva_engine::native::Export {
             document: &doc,
             pixels: &pixels,
             composite: &composite,
@@ -2882,7 +2882,7 @@ impl CanvasSession {
             turns: u32::from(turns),
         };
         run.stage("writing the file", "")?;
-        write_file_atomically(Path::new(path), |out| procraft_engine::native::write_to(&export, out).map(|_| ()))?;
+        write_file_atomically(Path::new(path), |out| menrva_engine::native::write_to(&export, out).map(|_| ()))?;
         if !idle_only {
             self.exported(1.0);
         }
@@ -3190,18 +3190,18 @@ pub fn write_photo(dir: String, bytes: Vec<u8>) -> Result<(), MobileError> {
 
 /// The table showing a CMYK canvas's colours as its press prints them (in Display P3, as its
 /// pictures carry), if it is one.
-pub(crate) fn proof_table(doc: &Document) -> Option<procraft_engine::cms::Lut> {
-    use procraft_engine::cms::{Lut, builtin};
+pub(crate) fn proof_table(doc: &Document) -> Option<menrva_engine::cms::Lut> {
+    use menrva_engine::cms::{Lut, builtin};
     let press = doc.press()?;
-    Some(Lut::build(&doc.rgb_profile(), &builtin(procraft_engine::profile::Profile::DisplayP3), Some(&press), 33))
+    Some(Lut::build(&doc.rgb_profile(), &builtin(menrva_engine::profile::Profile::DisplayP3), Some(&press), 33))
 }
 
 /// What a layered or print file of the canvas carries: the profile, and for a CMYK canvas the
 /// table to its press's inks.
-fn file_colours(doc: &Document) -> (Vec<u8>, Option<procraft_engine::cms::Lut>) {
+fn file_colours(doc: &Document) -> (Vec<u8>, Option<menrva_engine::cms::Lut>) {
     match doc.press() {
         Some(press) => {
-            let inks = procraft_engine::cms::Lut::build(&doc.rgb_profile(), &press, None, 33);
+            let inks = menrva_engine::cms::Lut::build(&doc.rgb_profile(), &press, None, 33);
             (press.bytes.to_vec(), Some(inks))
         }
         None => (doc.picture_icc(), None),
@@ -3234,7 +3234,7 @@ impl CanvasSession {
         let mut paths = Vec::new();
         let mut used = std::collections::HashSet::new();
         // each read and written in turn
-        let chosen: Vec<&procraft_engine::document::Layer> =
+        let chosen: Vec<&menrva_engine::document::Layer> =
             p.doc.layers().iter().filter(|l| l.kind == LayerKind::Paint && wanted(&p.doc, l.id)).collect();
         let reader = ExportLayers::new(self, run, edits, chosen.len(), (0.1, 1.0));
         for l in chosen {
@@ -3437,11 +3437,11 @@ impl<'a> ExportLayers<'a> {
     /// Mask `id`'s grey, a byte a pixel.
     fn grey(&self, id: LayerId) -> Result<Vec<u8>, MobileError> {
         let rgba = self.premultiplied(id)?;
-        Ok(rgba.as_chunks::<4>().0.iter().map(|&p| procraft_engine::document::mask_grey(p)).collect())
+        Ok(rgba.as_chunks::<4>().0.iter().map(|&p| menrva_engine::document::mask_grey(p)).collect())
     }
 }
 
-impl procraft_engine::native::LayerPixels for ExportLayers<'_> {
+impl menrva_engine::native::LayerPixels for ExportLayers<'_> {
     fn pixels(&self, id: LayerId) -> std::io::Result<Option<std::borrow::Cow<'_, [u8]>>> {
         Ok(Some(std::borrow::Cow::Owned(self.premultiplied(id)?)))
     }
@@ -3494,11 +3494,11 @@ fn read_outside(
     dir: &Path,
     id: LayerId,
     hash: u64,
-    bounds: procraft_engine::geom::IRect,
-) -> Result<procraft_engine::outside::Paint, String> {
+    bounds: menrva_engine::geom::IRect,
+) -> Result<menrva_engine::outside::Paint, String> {
     let bytes = fs::read(outside_path(dir, id, hash)).map_err(|e| e.to_string())?;
     (pixels_hash(&bytes) == hash)
-        .then(|| procraft_engine::outside::Paint::decode(&bytes, bounds, hash))
+        .then(|| menrva_engine::outside::Paint::decode(&bytes, bounds, hash))
         .flatten()
         .ok_or_else(|| "the file is damaged".to_owned())
 }
@@ -4379,7 +4379,7 @@ pub(crate) fn onto_white(rgba: &[u8]) -> Result<Vec<u8>, MobileError> {
 
 /// [`straight_alpha`] in place, in pieces made side by side.
 pub(crate) fn straighten(rgba: &mut [u8]) {
-    procraft_engine::par::each_part(rgba, 1 << 20, |piece| {
+    menrva_engine::par::each_part(rgba, 1 << 20, |piece| {
         for px in piece.as_chunks_mut::<4>().0 {
             let [r, g, b, a] = *px;
             let alpha = u32::from(a);
@@ -4392,7 +4392,7 @@ pub(crate) fn straighten(rgba: &mut [u8]) {
 pub(crate) fn straight_alpha(rgba: &[u8]) -> Vec<u8> {
     // in pieces made side by side
     let pieces: Vec<&[u8]> = rgba.chunks(1 << 20).collect();
-    let made = procraft_engine::par::side_by_side(&pieces, |piece| straight_piece(piece));
+    let made = menrva_engine::par::side_by_side(&pieces, |piece| straight_piece(piece));
     let mut out = Vec::with_capacity(rgba.len());
     for (piece, made) in pieces.iter().zip(made) {
         out.extend_from_slice(&made.unwrap_or_else(|| straight_piece(piece)));
@@ -4437,8 +4437,8 @@ pub fn import_pages(
     dir: String,
     name: String,
 ) -> PagesOutcome {
-    use procraft_engine::document::Layer;
-    let most = procraft_engine::document::canvas_edge_most();
+    use menrva_engine::document::Layer;
+    let most = menrva_engine::document::canvas_edge_most();
     let (w, h) = (width.clamp(1, most), height.clamp(1, most));
     let most = Document::new(w, h).layer_cap();
     if count as usize > most {
@@ -4481,7 +4481,7 @@ pub fn import_pages(
     if dpi.is_finite() && dpi > 0.0 {
         doc.dpi = dpi.clamp(1.0, 9999.0);
     }
-    doc.animation = Some(procraft_engine::animation::Animation { pages: true, ..Default::default() });
+    doc.animation = Some(menrva_engine::animation::Animation { pages: true, ..Default::default() });
     let name =
         if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name.trim().chars().take(256).collect() };
     // the first page is the gallery's thumbnail until the artwork is opened
@@ -4523,7 +4523,7 @@ pub enum PsdOutcome {
 #[uniffi::export]
 pub fn package_time_lapse(path: String, dir: String) -> Result<Option<PackageTimeLapse>, MobileError> {
     let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
-    let Some(t) = procraft_engine::native::read_time_lapse(&bytes)
+    let Some(t) = menrva_engine::native::read_time_lapse(&bytes)
         .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?
     else {
         return Ok(None);
@@ -4556,7 +4556,7 @@ pub fn package_time_lapse(path: String, dir: String) -> Result<Option<PackageTim
 /// saved; false if it brings none (or it can't be kept).
 #[uniffi::export]
 pub fn keep_package_thumbnail(path: String, dir: String) -> bool {
-    let Some(png) = procraft_engine::zip::ZipReader::open(Path::new(&path)).and_then(|zip| zip.read(PACKAGE_PREVIEW))
+    let Some(png) = menrva_engine::zip::ZipReader::open(Path::new(&path)).and_then(|zip| zip.read(PACKAGE_PREVIEW))
     else {
         return false;
     };
@@ -4579,7 +4579,7 @@ const PACKAGE_PREVIEW: &str = "QuickLook/Thumbnail.png";
 /// document goes last, so an import cut short (the app stopped) leaves no artwork in the gallery.
 #[uniffi::export]
 pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
-    use procraft_engine::psd::{self, FileSource, PsdError};
+    use menrva_engine::psd::{self, FileSource, PsdError};
     let file = match FileSource::open(Path::new(&path)) {
         Ok(f) => f,
         Err(e) => {
@@ -4626,8 +4626,8 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
 /// as it is read (a few side by side, as many as the memory work side by side may hold takes: each
 /// holds its pixels, what they are read from, and its file), none for a clear one; the thumbnail;
 /// the document last.
-fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
-    art: &procraft_engine::psd::PsdArtwork<'_, S>,
+fn write_psd_artwork<S: menrva_engine::psd::Source + ?Sized>(
+    art: &menrva_engine::psd::PsdArtwork<'_, S>,
     dir: &Path,
     name: String,
 ) -> Result<(), MobileError> {
@@ -4635,7 +4635,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
     fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
     let ids = art.layers_with_pixels();
     let each = w as usize * h as usize * 4 * 3;
-    let written = procraft_engine::par::side_by_side_within(&ids, each, |&id| -> Result<bool, MobileError> {
+    let written = menrva_engine::par::side_by_side_within(&ids, each, |&id| -> Result<bool, MobileError> {
         let Some(rgba) = art.pixels(id) else { return Ok(false) };
         write_atomically(&layer_path(dir, id), |p| write_layer_file(p, w, h, &rgba))?;
         Ok(true)
@@ -4666,7 +4666,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
 /// A picture (`width` x `height`, RGBA) turned `turns` quarter turns clockwise.
 fn turned(width: u32, height: u32, rgba: Vec<u8>, turns: u8) -> (u32, u32, Vec<u8>) {
     let turns = u32::from(turns % 4);
-    let rgba = procraft_engine::native::orient(rgba, width as usize, height as usize, 4, turns, false, false);
+    let rgba = menrva_engine::native::orient(rgba, width as usize, height as usize, 4, turns, false, false);
     if turns % 2 == 1 { (height, width, rgba) } else { (width, height, rgba) }
 }
 
@@ -4682,7 +4682,7 @@ pub(crate) fn thumbnail(rgba: &[u8], width: u32, height: u32, side: u32) -> (u32
     }
     // each row averaged on its own, side by side
     let rows: Vec<u32> = (0..th).collect();
-    let made = procraft_engine::par::side_by_side(&rows, |&ty| thumbnail_row(rgba, width, height, tw, th, ty));
+    let made = menrva_engine::par::side_by_side(&rows, |&ty| thumbnail_row(rgba, width, height, tw, th, ty));
     let mut out = Vec::with_capacity(tw as usize * th as usize * 4);
     for (&ty, row) in rows.iter().zip(made) {
         out.extend_from_slice(&row.unwrap_or_else(|| thumbnail_row(rgba, width, height, tw, th, ty)));
@@ -4782,12 +4782,12 @@ mod signature_tests {
         fs::create_dir_all(&root).unwrap();
         let preview: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
         let with = root.join("with.procreate");
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("Document.archive", b"plist");
         zip.add(PACKAGE_PREVIEW, &preview);
         fs::write(&with, zip.finish()).unwrap();
         let without = root.join("without.procreate");
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("Document.archive", b"plist");
         fs::write(&without, zip.finish()).unwrap();
         let dir = root.join("artwork");

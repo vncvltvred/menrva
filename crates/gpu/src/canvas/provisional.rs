@@ -7,8 +7,8 @@
 //! kept: the layer as it was is put back as it ends, and the stroke is then laid here once. The
 //! textures it was shown by are kept for the next (see [`ProvisionalRoom`]).
 
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::IRect;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::IRect;
 
 use super::{Canvas, LAYER_FORMAT, copy_at, extent, render_pass, scissor, texture};
 use crate::Gpu;

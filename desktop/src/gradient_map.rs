@@ -4,13 +4,13 @@
 //! on the bar adds a stop, a stop drags along it, a tap on one opens the compact colour picker
 //! over it, a hold offers Delete). The library is the core's (gradients.rs), kept between runs.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{AdjustShown, CanvasSession, GradientInfo, Gradients};
+use menrva_core::{AdjustShown, CanvasSession, GradientInfo, Gradients};
 
 use crate::compact_colours::{CompactColours, Picked};
 use crate::icons;
@@ -58,7 +58,7 @@ pub struct GradientMap {
 
 /// A gradient's colour at `t` (0..1).
 fn colour_at(g: &GradientInfo, t: f32) -> Color32 {
-    let c = procraft_core::gradient_colour_at(g, t);
+    let c = menrva_core::gradient_colour_at(g, t);
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 fn interpolation_label(mode: u32) -> &'static str {
@@ -183,7 +183,7 @@ impl GradientMap {
             let left = (tip.x - size.x / 2.0).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
             let top = (tip.y - size.y).clamp(screen.top(), (screen.bottom() - size.y).max(screen.top()));
             let rect = Rect::from_min_size(pos2(left, top), size);
-            let p3 = procraft_core::colours_in_p3(session.profile());
+            let p3 = menrva_core::colours_in_p3(session.profile());
             match pick.show(ctx, look, rect, tip.x, &colours.palettes, colours.harmony, p3) {
                 Some(Picked::Colour(rgb)) => {
                     gradients.set_stop_colour(*index, *stop, rgb);
@@ -393,10 +393,10 @@ impl GradientMap {
         let Some((what, over)) = self.menu_for else { return };
         let entries: Vec<Entry> = match what {
             Pressed::Card(_) => vec![
-                Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER),
-                Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), menu::INK),
+                Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER),
+                Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), menu::INK),
             ],
-            Pressed::Stop(_) => vec![Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER)],
+            Pressed::Stop(_) => vec![Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER)],
         };
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(over.center().x - size.x / 2.0, over.top() - size.y), size);
@@ -442,8 +442,8 @@ mod interpolation_tests {
             name: "Graphite".into(),
             interpolation: 0,
             stops: vec![
-                procraft_core::GradientStop { position: 0., rgb: 0 },
-                procraft_core::GradientStop { position: 1., rgb: 0xFFFFFF },
+                menrva_core::GradientStop { position: 0., rgb: 0 },
+                menrva_core::GradientStop { position: 1., rgb: 0xFFFFFF },
             ],
         };
         let button = |pressed| egui::Event::PointerButton {

@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{
+use menrva_engine::document::Document;
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{
     BoardMark, BoardQuad, BoardShown, BoardTexture, Canvas, GREY_LOOK, Gpu, StrokeStyle, StrokeTool, Target,
     read_texture, wgpu,
 };
@@ -44,8 +44,8 @@ struct Shown {
     view: wgpu::TextureView,
     to_screen: Affine,
     crisp_from: f32,
-    look: Option<procraft_gpu::ViewLook>,
-    study: procraft_gpu::ViewStudy,
+    look: Option<menrva_gpu::ViewLook>,
+    study: menrva_gpu::ViewStudy,
 }
 
 const SIZE: (u32, u32) = (300, 200);
@@ -85,7 +85,7 @@ impl Shown {
             to_screen,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
         })
     }
 
@@ -339,12 +339,12 @@ fn a_stroke_s_frame_with_twenty_pictures_sends_the_gpu_no_more_than_without() {
         stroke(&mut s.canvas, &s.doc, 20.0, 20.0);
         s.frame();
         s.frame();
-        let before = (procraft_gpu::work_sent_here(), s.canvas.composites());
+        let before = (menrva_gpu::work_sent_here(), s.canvas.composites());
         for i in 0..10 {
             s.canvas.add_stamps(&[Stamp::round(Vec2::new(20.0 + i as f32, 20.0), 8.0, 1.0)]);
             s.frame();
         }
-        let after = (procraft_gpu::work_sent_here(), s.canvas.composites());
+        let after = (menrva_gpu::work_sent_here(), s.canvas.composites());
         s.canvas.end_stroke();
         s.frame();
         (after.0 - before.0, after.1 - before.1)
@@ -360,7 +360,7 @@ fn a_stroke_s_frame_with_twenty_pictures_sends_the_gpu_no_more_than_without() {
 
 /// What a stroke's frame takes with no pictures and with 20, on a window as big as a tablet's: the
 /// GPU waited for after each, the middle of many. Run alone, in release:
-/// `cargo test --release -p procraft-gpu --test board frame_time -- --ignored --nocapture`.
+/// `cargo test --release -p menrva-gpu --test board frame_time -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement"]
 fn frame_time_with_no_pictures_and_with_twenty() {
@@ -411,7 +411,7 @@ fn frame_time_with_no_pictures_and_with_twenty() {
                 lut: None,
                 crisp_from: 2.0,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: true,
             };
             canvas.render(&gpu, &mut doc, Some(target));
@@ -434,7 +434,7 @@ fn frame_time_with_no_pictures_and_with_twenty() {
 
 #[test]
 fn view_study_actual_reference_board_render_and_transparency_only() {
-    use procraft_gpu::ViewStudy;
+    use menrva_gpu::ViewStudy;
     let Some(mut s) = Shown::new() else {
         return;
     };

@@ -3,8 +3,8 @@
 //! An edit is one undo step, back to the text and the pixels as it began. Inside an edit, each
 //! drag of a side of its box (its width) is a step of its own while the edit lasts.
 
-use procraft_engine::document::{Document, LayerId, LayerText, TextAlign, TextRun};
-use procraft_engine::geom::{Affine, IRect, Vec2};
+use menrva_engine::document::{Document, LayerId, LayerText, TextAlign, TextRun};
+use menrva_engine::geom::{Affine, IRect, Vec2};
 
 use crate::text_runs::{self, TextStyleChange, Typing};
 use crate::{CanvasSession, State};
@@ -175,7 +175,7 @@ impl From<TextInfo> for LayerText {
             width: t.width,
             runs: t.runs.into_iter().map(TextRun::from).collect(),
             // (where a transform has the text is its layer's: kept by those changing it)
-            transform: procraft_engine::document::TEXT_UNMOVED,
+            transform: menrva_engine::document::TEXT_UNMOVED,
         }
     }
 }
@@ -976,11 +976,11 @@ impl CanvasSession {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use procraft_engine::geom::{Affine, IRect, Vec2};
-    use procraft_engine::view::View;
-    use procraft_gpu::Gpu;
+    use menrva_engine::geom::{Affine, IRect, Vec2};
+    use menrva_engine::view::View;
+    use menrva_gpu::Gpu;
 
-    use procraft_engine::document::{LayerText, TextRun};
+    use menrva_engine::document::{LayerText, TextRun};
 
     use super::{TextAlignment, TextInfo, TextPress, TextSide};
     use crate::CanvasSession;
@@ -1586,7 +1586,7 @@ pub(crate) mod tests {
         let mut st = s.shared.lock();
         st.flush();
         let gpu = st.gpu.clone().unwrap();
-        st.canvas.as_ref().unwrap().read_layer(&gpu, procraft_engine::document::LayerId(id)).unwrap()
+        st.canvas.as_ref().unwrap().read_layer(&gpu, menrva_engine::document::LayerId(id)).unwrap()
     }
 
     /// `text` on a layer of its own, drawn and kept.
@@ -1679,7 +1679,7 @@ pub(crate) mod tests {
         // out otherwise (here far bigger, whatever typeface stands in for it)
         {
             let mut st = s.shared.lock();
-            let layer = procraft_engine::document::LayerId(id);
+            let layer = menrva_engine::document::LayerId(id);
             let mut t = st.doc.layer(layer).unwrap().text.clone().unwrap();
             t.font = "file:/data/fonts/A Font Not Here 91.ttf".to_owned();
             t.size = 120.0;

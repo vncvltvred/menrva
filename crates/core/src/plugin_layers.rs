@@ -3,7 +3,7 @@
 //! stroke on it is painted live as on any layer, by the app's own brush engine, and then recorded as
 //! an item (its samples, its brush, colour, size and opacity, and its tool) and handed to the plugin
 //! that adds the kind, which keeps the layer's items in its data, in its own format. The app holds
-//! that data in the document (see [`procraft_engine::document::PluginLayer`]), saves it beside the
+//! that data in the document (see [`menrva_engine::document::PluginLayer`]), saves it beside the
 //! layer's pixels in `layers/<id>.layerdata`, and ties each change of it to the canvas step that changed
 //! the pixels: undo and redo put back both together, between other layers' steps. When the plugin
 //! changes items already drawn (the eraser taking whole strokes away, say), the app clears the layer
@@ -40,14 +40,14 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use procraft_engine::brush::Brush;
-use procraft_engine::curve::Curve;
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::{Affine, IRect, Vec2};
-use procraft_engine::guide::{Guide, GuideKind, SymmetryKind};
-use procraft_engine::input::Sample;
-use procraft_engine::selection::Mask;
-use procraft_engine::stroke::{InputSettings, StrokeBuilder};
+use menrva_engine::brush::Brush;
+use menrva_engine::curve::Curve;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::{Affine, IRect, Vec2};
+use menrva_engine::guide::{Guide, GuideKind, SymmetryKind};
+use menrva_engine::input::Sample;
+use menrva_engine::selection::Mask;
+use menrva_engine::stroke::{InputSettings, StrokeBuilder};
 
 use crate::plugin_run::LayerAdded;
 use crate::{CanvasSession, PointerKind, Sliders, State, ToolKind};
@@ -149,7 +149,7 @@ pub(crate) mod field {
     /// to nothing at the end (canvas pixels, before its transform).
     pub(crate) const PRESSURE: u16 = 27;
     /// 32-bit float: how far the pen's pressure reached (see
-    /// [`procraft_engine::stroke::InputSettings::pressure_scale`]); none, 1.
+    /// [`menrva_engine::stroke::InputSettings::pressure_scale`]); none, 1.
     pub(crate) const PRESSURE_SCALE: u16 = 28;
     /// The first id of a plugin's own fields.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1091,7 +1091,7 @@ impl Recording {
 /// A change to a plugin's layer's data, made by a canvas step: put back as the step is undone, and
 /// again as it's redone.
 pub(crate) struct LayerStep {
-    /// The canvas the step is one of ([`procraft_gpu::Canvas::id`]): the canvases either side of a
+    /// The canvas the step is one of ([`menrva_gpu::Canvas::id`]): the canvases either side of a
     /// crop number theirs alike.
     canvas: u64,
     made: u64,
@@ -1333,7 +1333,7 @@ impl State {
                 crate::close_stroke(canvas, builder, second, &guide);
                 self.flush();
                 // laid where it is laid now, after the rest
-                let ended = self.canvas.as_deref().and_then(procraft_gpu::Canvas::last_stroke);
+                let ended = self.canvas.as_deref().and_then(menrva_gpu::Canvas::last_stroke);
                 if let Some(list) = drawn_before {
                     laid_before = self.measured(layer, &read_drawn(&list));
                 }
@@ -1379,7 +1379,7 @@ impl State {
             }
         };
         self.flush();
-        let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step);
+        let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(menrva_gpu::Canvas::undo_step);
         let after = Some(Arc::new(after));
         self.doc.set_plugin_data(layer, after.clone());
         if let Some(made) = made {
@@ -1701,8 +1701,8 @@ impl State {
             start_diameter: brush.diameter(crate::starting_sliders_of(&brush, item.tool).size),
             opacity: item.opacity.clamp(0.0, 1.0),
             tool: match item.tool.stroke_tool() {
-                procraft_gpu::StrokeTool::Erase => 1,
-                procraft_gpu::StrokeTool::Smudge => 2,
+                menrva_gpu::StrokeTool::Erase => 1,
+                menrva_gpu::StrokeTool::Smudge => 2,
                 _ => 0,
             },
             pointer: match item.pointer {
@@ -1782,7 +1782,7 @@ impl State {
         let t = item.transform.unwrap_or(Affine::IDENTITY);
         let to = self.lay_to.map_or(t, |to| t.then(to));
         let (width, height) = (self.doc.width(), self.doc.height());
-        let measuring = self.canvas.as_deref().is_some_and(procraft_gpu::Canvas::measuring);
+        let measuring = self.canvas.as_deref().is_some_and(menrva_gpu::Canvas::measuring);
         let Some((rect, coverage)) = region.coverage(to, width, height) else { return (IRect::EMPTY, false) };
         if !measuring && let Some(canvas) = self.canvas.as_mut() {
             let [r, g, b] = item.colour.map(|c| c.clamp(0.0, 1.0));
@@ -1822,9 +1822,9 @@ impl State {
         self.flush();
         let laid_before = self.laid_items(layer);
         self.laid.remove(&layer);
-        let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let steps = self.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
         self.lay_items_again(layer, &read_drawn(&list), "Redraw layer");
-        let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step);
+        let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(menrva_gpu::Canvas::undo_step);
         if let Some(made) = made {
             let laid = laid_before.zip(self.laid_items(layer));
             self.note_layer_step(made, layer, data.clone(), data, laid);
@@ -2150,7 +2150,7 @@ impl State {
         after: Vec<u8>,
         list: &[u8],
     ) {
-        let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let steps = self.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
         self.flush();
         let laid_before = self.laid_items(layer);
         let items = read_drawn(list);
@@ -2164,7 +2164,7 @@ impl State {
             self.lay_items_again(layer, &items, name);
         }
         let made = turned.or_else(|| {
-            self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step)
+            self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(menrva_gpu::Canvas::undo_step)
         });
         let after = Arc::new(after);
         // what it draws of its data now, known without asking again
@@ -2350,7 +2350,7 @@ impl State {
     /// pixels with it): those whose plugin can't change their items become ordinary layers in
     /// `doc`, the others' data from then on given in it. The layers moved, and their data before and
     /// after.
-    pub(crate) fn move_all_items(&self, t: Affine, doc: &mut procraft_engine::document::Document) -> Vec<MovedData> {
+    pub(crate) fn move_all_items(&self, t: Affine, doc: &mut menrva_engine::document::Document) -> Vec<MovedData> {
         let plugin_layers: Vec<LayerId> =
             self.doc.layers().iter().filter(|l| l.plugin.is_some()).map(|l| l.id).collect();
         let mut moved = Vec::new();

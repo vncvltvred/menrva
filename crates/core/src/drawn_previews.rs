@@ -12,8 +12,8 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use procraft_engine::brush::Brush;
-use procraft_engine::zip::ZipReader;
+use menrva_engine::brush::Brush;
+use menrva_engine::zip::ZipReader;
 
 /// The stock brushes' pictures bundled with the build: a release draws them from its own code
 /// before it is built (the `stock_quick_looks` example), so they are this build's. The archive kept
@@ -245,7 +245,7 @@ pub(crate) const DISK_BYTES: u64 = 128 << 20;
 
 /// The key a stroke is kept on disk under: the look its brush has (see [`look_key`]) drawn by the
 /// GPU at hand (a driver or GPU that draws it differently keeps its own).
-pub(crate) fn disk_key(look: u64, gpu: &procraft_gpu::Gpu) -> u64 {
+pub(crate) fn disk_key(look: u64, gpu: &menrva_gpu::Gpu) -> u64 {
     let info = gpu.adapter.get_info();
     let drawn_on = format!(
         "{:?} {} {} {} {} {}",
@@ -613,9 +613,9 @@ mod tests {
         assert_ne!(look_key(&dual), key);
         assert_eq!(look_key(&named), look_key(&dual));
         // a picture drawn the first time it is read looks the same before as after
-        let source = procraft_engine::brush::Source::drawn_later(
+        let source = menrva_engine::brush::Source::drawn_later(
             7,
-            procraft_engine::brush::Pixels::later(|| Some(vec![9; procraft_engine::textures::TEXTURE_SIZE.pow(2)])),
+            menrva_engine::brush::Pixels::later(|| Some(vec![9; menrva_engine::textures::TEXTURE_SIZE.pow(2)])),
         );
         let mut shaped = pen.clone();
         shaped.shape.source = Some(source.clone());

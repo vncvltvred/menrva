@@ -32,7 +32,7 @@ pub(super) fn acts(plugin: &PluginInfo) -> bool {
 pub(super) struct Folds {
     open: std::collections::HashSet<String>,
     /// What came under each feature while it was last on, by its switch's key: shown as it folds.
-    under: std::collections::HashMap<String, procraft_core::PluginFeature>,
+    under: std::collections::HashMap<String, menrva_core::PluginFeature>,
     /// The system asks for less motion: folded and unfolded at once.
     still: bool,
 }
@@ -95,8 +95,8 @@ impl Folds {
     pub(super) fn under(
         &self,
         ctx: &egui::Context,
-        feature: &procraft_core::PluginFeature,
-    ) -> (f32, procraft_core::PluginFeature) {
+        feature: &menrva_core::PluginFeature,
+    ) -> (f32, menrva_core::PluginFeature) {
         let on = feature.control.on;
         let shown = self.along(ctx, &feature.control.key, on);
         let last = (!on).then(|| self.under.get(&feature.control.key)).flatten();

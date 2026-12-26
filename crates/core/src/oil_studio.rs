@@ -2,9 +2,9 @@
 //! native brush/stamp/color-mix owner, not a pigment or oil rheology simulation.
 //! Future material priors are never copied into Brush.extra or a rendering stamp.
 
-use procraft_engine::brush::{Brush, GrainMode, Taper};
-use procraft_engine::curve::Curve;
-use procraft_engine::geom::Vec2;
+use menrva_engine::brush::{Brush, GrainMode, Taper};
+use menrva_engine::curve::Curve;
+use menrva_engine::geom::Vec2;
 
 pub const CATALOGUE_VERSION: u8 = 1;
 pub const PRESET_COUNT: usize = 100;
@@ -325,10 +325,10 @@ impl crate::CanvasSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_engine::input::{Pointer, Sample};
-    use procraft_engine::stroke::StrokeBuilder;
-    use procraft_engine::textures;
-    use procraft_gpu::{StrokeStyle, StrokeTool};
+    use menrva_engine::input::{Pointer, Sample};
+    use menrva_engine::stroke::StrokeBuilder;
+    use menrva_engine::textures;
+    use menrva_gpu::{StrokeStyle, StrokeTool};
     use std::collections::HashSet;
 
     fn q(v: f32) -> i32 {
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(a.size_curve, b.size_curve);
         assert_eq!(a.opacity_curve, b.opacity_curve);
         assert_eq!(a.pressure_curves, b.pressure_curves);
-        for k in procraft_engine::studio::DRAWN.into_iter().chain(a.extra.keys().map(String::as_str)) {
+        for k in menrva_engine::studio::DRAWN.into_iter().chain(a.extra.keys().map(String::as_str)) {
             assert!(
                 (a.setting(k) - b.setting(k)).abs() < 1e-5,
                 "{} control {k}: {} != {}",

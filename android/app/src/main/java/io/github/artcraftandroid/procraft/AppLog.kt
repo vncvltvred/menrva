@@ -248,7 +248,7 @@ object AppLog {
         val abi = File(context.applicationInfo.nativeLibraryDir ?: "").name
         fun gb(bytes: Long) = "%.1f GB".format(java.util.Locale.ROOT, bytes / 1e9)
         return buildString {
-            appendLine("ProCraft ${info?.versionName ?: "?"} (version code ${info?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: "?"}, commit ${runCatching { io.github.artcraftandroid.procraft.core.buildCommit() }.getOrDefault("?")}), started ${java.time.Instant.now()}")
+            appendLine("$APP_BRAND ${info?.versionName ?: "?"} (version code ${info?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: "?"}, commit ${runCatching { io.github.artcraftandroid.procraft.core.buildCommit() }.getOrDefault("?")}), started ${java.time.Instant.now()}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}), build ${Build.FINGERPRINT}")
             appendLine("Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ABIs ${Build.SUPPORTED_ABIS.joinToString()}; the app's library: $abi")
             appendLine(

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use procraft_core::{CanvasSession, PenSample, PointerKind};
+use menrva_core::{CanvasSession, PenSample, PointerKind};
 
 /// The number of the brush at `set`, `index`.
 fn number(s: &CanvasSession, set: u32, index: u32) -> u64 {

@@ -6,9 +6,9 @@
 // (measured values, some of which only look like constants)
 #![allow(clippy::approx_constant)]
 
-use procraft_engine::brush::PressureCurve as C;
-use procraft_engine::brushfile::Pick::*;
-use procraft_engine::brushfile::StandIn as S;
+use menrva_engine::brush::PressureCurve as C;
+use menrva_engine::brushfile::Pick::*;
+use menrva_engine::brushfile::StandIn as S;
 
 use crate::stock_library::{StockBrush as B, StockSet};
 

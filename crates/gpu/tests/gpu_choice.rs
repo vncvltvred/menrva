@@ -3,7 +3,7 @@
 //! whole process's.)
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_gpu::{Gpu, GpuMemory, wgpu};
+use menrva_gpu::{Gpu, GpuMemory, wgpu};
 
 #[test]
 #[ignore = "adapter report for CI"]
@@ -33,7 +33,7 @@ fn card_and_integrated() -> Option<(wgpu::AdapterInfo, wgpu::AdapterInfo)> {
 /// The card told to have `memory` of its own, the integrated GPU 128 MB: the GPU a device is made
 /// on, and whether it counts as a weak one.
 fn made_on(card: &wgpu::AdapterInfo, integrated: &wgpu::AdapterInfo, memory: u64) -> (String, bool) {
-    procraft_gpu::know_gpu_memory(vec![
+    menrva_gpu::know_gpu_memory(vec![
         GpuMemory { vendor: card.vendor, device: card.device, dedicated: memory },
         GpuMemory { vendor: integrated.vendor, device: integrated.device, dedicated: 128 << 20 },
     ]);
@@ -57,25 +57,25 @@ fn a_card_with_an_entry_level_card_s_memory_gives_way_to_the_integrated_gpu() {
     const GB: u64 = 1 << 30;
     let weak_card = made_on(&card, &integrated, GB);
     let capable_card = made_on(&card, &integrated, 8 * GB);
-    procraft_gpu::prefer_gpu(Some((card.vendor, card.device)));
+    menrva_gpu::prefer_gpu(Some((card.vendor, card.device)));
     let picked = made_on(&card, &integrated, GB);
-    procraft_gpu::prefer_gpu(None);
+    menrva_gpu::prefer_gpu(None);
     println!("card {}, integrated {}", card.name, integrated.name);
     println!("1 GB card: {weak_card:?}; 8 GB card: {capable_card:?}; 1 GB card picked: {picked:?}");
     assert_eq!(weak_card, (integrated.name.clone(), false));
     assert_eq!(capable_card, (card.name.clone(), false));
     assert_eq!(picked, (card.name.clone(), true));
     // the integrated GPU's device paints: a stamp over the whole layer, read back
-    procraft_gpu::know_gpu_memory(vec![GpuMemory { vendor: card.vendor, device: card.device, dedicated: GB }]);
+    menrva_gpu::know_gpu_memory(vec![GpuMemory { vendor: card.vendor, device: card.device, dedicated: GB }]);
     let gpu = Gpu::headless().unwrap();
     assert_eq!(gpu.adapter.get_info().name, integrated.name);
-    let mut doc = procraft_engine::document::Document::new(64, 64);
-    let mut canvas = procraft_gpu::Canvas::new(&gpu, &doc).unwrap();
+    let mut doc = menrva_engine::document::Document::new(64, 64);
+    let mut canvas = menrva_gpu::Canvas::new(&gpu, &doc).unwrap();
     let layer = doc.current();
-    let style = procraft_gpu::StrokeStyle::new(procraft_gpu::StrokeTool::Paint, [1.0, 0.5, 0.0], 1.0);
+    let style = menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.5, 0.0], 1.0);
     canvas.begin_stroke(layer, style);
-    let middle = procraft_engine::geom::Vec2::new(32.0, 32.0);
-    canvas.add_stamps(&[procraft_engine::stroke::Stamp::round(middle, 100.0, 1.0)]);
+    let middle = menrva_engine::geom::Vec2::new(32.0, 32.0);
+    canvas.add_stamps(&[menrva_engine::stroke::Stamp::round(middle, 100.0, 1.0)]);
     canvas.end_stroke();
     canvas.render(&gpu, &mut doc, None);
     let back = canvas.read_layer(&gpu, layer).unwrap();

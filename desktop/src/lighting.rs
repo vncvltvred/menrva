@@ -5,11 +5,11 @@
 //! environment shows, the exposure, and which environment lights the model. Also the environments
 //! themselves (our own panoramas, bundled with the Android app) a model is lit by.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{CanvasSession, ModelLight};
+use menrva_core::{CanvasSession, ModelLight};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Weight, argb, dragged_by, pc, text};
@@ -57,17 +57,17 @@ macro_rules! environment {
 
 /// The environments as the studio lists them: their names, assets, pictures and panoramas.
 const ENVIRONMENTS: [(&str, &str, &Icon, &[u8]); 11] = [
-    environment!(procraft_core::message!("Studio"), "studio", icons::ENV_STUDIO),
-    environment!(procraft_core::message!("Coast"), "coast", icons::ENV_COAST),
-    environment!(procraft_core::message!("Auditorium"), "auditorium", icons::ENV_AUDITORIUM),
-    environment!(procraft_core::message!("City"), "city", icons::ENV_CITY),
-    environment!(procraft_core::message!("Nightlife"), "nightlife", icons::ENV_NIGHTLIFE),
-    environment!(procraft_core::message!("Portside"), "portside", icons::ENV_PORTSIDE),
-    environment!(procraft_core::message!("Industrial"), "industrial", icons::ENV_INDUSTRIAL),
-    environment!(procraft_core::message!("Sunrise"), "sunrise", icons::ENV_SUNRISE),
-    environment!(procraft_core::message!("Beach"), "beach", icons::ENV_BEACH),
-    environment!(procraft_core::message!("Mountain"), "mountain", icons::ENV_MOUNTAIN),
-    environment!(procraft_core::message!("Daytime"), "daytime", icons::ENV_DAYTIME),
+    environment!(menrva_core::message!("Studio"), "studio", icons::ENV_STUDIO),
+    environment!(menrva_core::message!("Coast"), "coast", icons::ENV_COAST),
+    environment!(menrva_core::message!("Auditorium"), "auditorium", icons::ENV_AUDITORIUM),
+    environment!(menrva_core::message!("City"), "city", icons::ENV_CITY),
+    environment!(menrva_core::message!("Nightlife"), "nightlife", icons::ENV_NIGHTLIFE),
+    environment!(menrva_core::message!("Portside"), "portside", icons::ENV_PORTSIDE),
+    environment!(menrva_core::message!("Industrial"), "industrial", icons::ENV_INDUSTRIAL),
+    environment!(menrva_core::message!("Sunrise"), "sunrise", icons::ENV_SUNRISE),
+    environment!(menrva_core::message!("Beach"), "beach", icons::ENV_BEACH),
+    environment!(menrva_core::message!("Mountain"), "mountain", icons::ENV_MOUNTAIN),
+    environment!(menrva_core::message!("Daytime"), "daytime", icons::ENV_DAYTIME),
 ];
 
 /// Lights the model by environment `name`; false if there's no such one.
@@ -250,7 +250,7 @@ impl LightingStudio {
                 ui.painter().rect_filled(pill, 21.5, argb(PILL_FILL));
                 ui.painter().rect_stroke(pill, 21.5, Stroke::new(1.0, argb(PILL_EDGE)), egui::StrokeKind::Inside);
                 let mut x = pill.left();
-                use procraft_core::message;
+                use menrva_core::message;
                 for (label, width) in
                     [(message!("Cancel"), 73.0), (message!("Add Light"), 92.0), (message!("Environment"), 113.0)]
                 {

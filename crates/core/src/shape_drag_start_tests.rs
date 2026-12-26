@@ -14,9 +14,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_engine::profile::Profile;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, TouchCommand};
 
@@ -320,7 +320,7 @@ fn a_kept_aside_shows_and_keeps_the_next_shape_as_a_fresh_one() {
         t += 700.0;
         assert!(s.touch_tick(t).contains(&TouchCommand::ShapeSnapped));
         window.frame(&s, &gpu);
-        let layer = procraft_engine::document::LayerId(s.layers().iter().find(|l| l.current)?.id);
+        let layer = menrva_engine::document::LayerId(s.layers().iter().find(|l| l.current)?.id);
         let mut shown = [Vec::new(), Vec::new()];
         for k in 1..=8 {
             t += 16.0;

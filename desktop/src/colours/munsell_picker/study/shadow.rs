@@ -2,7 +2,7 @@
 //! palette edit. Inputs are actual selected atlas references; the preview is
 //! a hypothetical signal, not a newly admitted Munsell chip.
 use egui::{Color32, Rect, Sense, Ui, vec2};
-use procraft_core::{
+use menrva_core::{
     munsell::{chips, lookup_notation, notation, shadow},
     tr,
 };
@@ -274,7 +274,7 @@ impl ShadowState {
             "V {:.2} / C {:.2} ({})",
             h.target_value,
             h.target_chroma,
-            h.hue.map_or("N", procraft_core::munsell::hue_label)
+            h.hue.map_or("N", menrva_core::munsell::hue_label)
         ));
         hvc_match(ui, tr("Nearest actual row (V first, C second)"), h.closest);
         hvc_match(ui, tr("Nearest actual in-sRGB row"), h.closest_in_gamut);

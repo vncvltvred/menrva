@@ -14,11 +14,11 @@ use std::path::PathBuf;
 use craft_plugin_host::brushes::{self as host, BrushCalls};
 use craft_plugin_host::doors::{DoorCopy, Limits, MOST_CALLS_DEEP, Owner};
 use craft_plugin_host::runtime::{Config, Engine as Runner, EngineKind, compiler_built_in};
-use procraft_engine::brush::{Brush, Rendering};
-use procraft_engine::brushfile;
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::{Pointer, Sample};
-use procraft_engine::stroke::{Stamp, StrokeBuilder, Tint};
+use menrva_engine::brush::{Brush, Rendering};
+use menrva_engine::brushfile;
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::{Pointer, Sample};
+use menrva_engine::stroke::{Stamp, StrokeBuilder, Tint};
 
 use super::{Build, stamp_of};
 
@@ -122,7 +122,7 @@ struct Native {
 }
 
 fn native(brush: Brush, diameter: f32, seed: u32, samples: &[Sample]) -> Native {
-    use procraft_engine::brush::GrainMode;
+    use menrva_engine::brush::GrainMode;
     let has = (brush.grain.image.is_some() || brush.grain.source.is_some()) && brush.grain.depth > 0.0;
     let grain = has.then(|| {
         let fixed = brush.grain.mode == GrainMode::Texturized && !brush.grain_each_stamp();

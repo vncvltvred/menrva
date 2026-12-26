@@ -207,13 +207,13 @@ pub fn side_thumb_shadow() -> Vec<ShadowStep> {
 }
 
 /// The percent a side slider's panel shows for its value (0..1): the size slider's share of the
-/// brush's size range, which goes as the slider to the power [`procraft_engine::brush::SIZE_CURVE`]
+/// brush's size range, which goes as the slider to the power [`menrva_engine::brush::SIZE_CURVE`]
 /// (its middle 22%), the opacity slider's value as it is. (It showed the slider's place, so a size
 /// read "35%" painted a tenth of the range, and the low sizes read alike.)
 #[uniffi::export]
 pub fn side_slider_shown_percent(size: bool, value: f32) -> i32 {
     let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
-    let shown = if size { v.powf(procraft_engine::brush::SIZE_CURVE) } else { v };
+    let shown = if size { v.powf(menrva_engine::brush::SIZE_CURVE) } else { v };
     (shown * 100.0).round() as i32
 }
 

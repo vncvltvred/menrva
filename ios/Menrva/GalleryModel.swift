@@ -79,8 +79,17 @@ final class GalleryModel {
     /// export, and closes back to the gallery after.
     static let animatedFormats: [AnimatedFormat] = [.gif, .png, .mp4, .hevc]
 
+    /// The native package selector is also the historical Settings dragFormat value. Its identity
+    /// stays stable so an existing choice and the 3D package route do not change with the app's name.
+    static let nativePackageFormat = "ProCraft"
+
     /// What Share offers, in order.
-    static let shareFormats = ["ProCraft", "Procreate", "PSD", "PDF", "JPEG", "PNG", "TIFF"] + animatedFormats.map(\.title)
+    static let shareFormats = [nativePackageFormat, "Procreate", "PSD", "PDF", "JPEG", "PNG", "TIFF"] + animatedFormats.map(\.title)
+
+    /// The current name on screen, independent of the persisted format selector.
+    static func formatTitle(_ format: String) -> String {
+        format == nativePackageFormat ? tr("Menrva") : format
+    }
 
     /// Several artworks shared as one PDF are named this, unless they are a stack's.
     static let groupName = tr("Artworks")
@@ -1016,7 +1025,7 @@ final class GalleryModel {
         cancelled = true
         shareRuns += 1
         openToExport.cancel()
-        AppLog.info("ProCraft", "a share from the gallery was cancelled: its card went at once")
+        AppLog.info("Menrva", "a share from the gallery was cancelled: its card went at once")
         exportShown = nil
     }
 
@@ -1080,18 +1089,18 @@ final class GalleryModel {
         let session: CanvasSession
         do {
             // (a model's artwork whole, as sharing it open does: a package would leave the model out)
-            if format == "ProCraft", try shareModelArtwork(dir: a.dir, path: url.path) {
+            if format == nativePackageFormat, try shareModelArtwork(dir: a.dir, path: url.path) {
                 return true
             }
             session = try CanvasSession.open(dir: a.dir)
         } catch {
-            AppLog.warn("ProCraft", "an artwork couldn't be opened to be written as \(format): \(error)")
+            AppLog.warn("Menrva", "an artwork couldn't be opened to be written as \(format): \(error)")
             return false
         }
         open.opened(session)
         defer { open.opened(nil) }
         guard session.prepareOffscreen() else {
-            AppLog.warn("ProCraft", "an artwork's canvas couldn't be made to write it as \(format) (the line before says why)")
+            AppLog.warn("Menrva", "an artwork's canvas couldn't be made to write it as \(format) (the line before says why)")
             return false
         }
         do {
@@ -1103,10 +1112,10 @@ final class GalleryModel {
             case "JPEG": try session.exportJpeg(path: url.path)
             default: try session.exportPackage(path: url.path, seed: UInt64.random(in: 0 ... UInt64.max), timeLapse: ArtworkTimeLapse(dir: a.dir).forPackage())
             }
-            AppLog.info("ProCraft", "an artwork written as \(format) from the gallery in \(Int(Date().timeIntervalSince(began) * 1000)) ms")
+            AppLog.info("Menrva", "an artwork written as \(format) from the gallery in \(Int(Date().timeIntervalSince(began) * 1000)) ms")
             return true
         } catch {
-            AppLog.warn("ProCraft", "an artwork couldn't be written as \(format): \(error)")
+            AppLog.warn("Menrva", "an artwork couldn't be written as \(format): \(error)")
             return false
         }
     }
@@ -1136,7 +1145,7 @@ final class GalleryModel {
                     guard session.prepareOffscreen() else { throw CocoaError(.fileReadUnknown) }
                     try book.add(session: session)
                 } catch {
-                    AppLog.warn("ProCraft", "page \(i + 1) of \(list.count) of a PDF left out: \(error)")
+                    AppLog.warn("Menrva", "page \(i + 1) of \(list.count) of a PDF left out: \(error)")
                 }
                 openToExport.opened(nil)
             }

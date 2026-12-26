@@ -292,7 +292,7 @@ fn shared_log(dir: &Path) -> String {
     let run_before = before.as_deref().and_then(|b| process_of(b.as_bytes()));
     let crashed = read(CRASHED_LOG).filter(|c| process_of(c.as_bytes()) != run_before);
     let record = read(crate::device::RECORD).map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
-    let mut out = String::from("ProCraft's log\n\n");
+    let mut out = String::from("Menrva's log\n\n");
     // "<backend> trying|made|drew", on a second line the build it was kept for, and after it what
     // the GPU's drivers' crashes came to and the pipeline a try is making
     let record = match record {
@@ -302,7 +302,7 @@ fn shared_log(dir: &Path) -> String {
             let build = lines.next().map(str::trim).filter(|b| !b.is_empty());
             let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
             let shown = match first.split_whitespace().next().and_then(|b| b.parse::<usize>().ok()) {
-                Some(backend) => format!("{first} (backend {backend} is {})", procraft_gpu::Gpu::backend_name(backend)),
+                Some(backend) => format!("{first} (backend {backend} is {})", menrva_gpu::Gpu::backend_name(backend)),
                 None => first,
             };
             let shown = match build {
@@ -1197,7 +1197,7 @@ mod tests {
             f.extend(bytes(4, function.as_bytes()));
             f.extend(number(5, 40));
         }
-        f.extend(bytes(6, b"/data/app/~~a==/io.github.artcraftandroid.procraft-b==/lib/arm64/libprocraft_core.so"));
+        f.extend(bytes(6, b"/data/app/~~a==/io.github.artcraftandroid.procraft-b==/lib/arm64/libmenrva_core.so"));
         f.extend(bytes(8, b"0123abcd"));
         f
     }
@@ -1265,7 +1265,7 @@ mod tests {
             "the process had run 95 s\n",
             "cause: null pointer dereference\n",
             "    x0  0000000000000000  x1  0000000000000010  pc  0000000070001234  sp  000000007fff0000\n    lr  0000000070001000\n",
-            "    #00 pc 0000000000001234  /data/app/~~a==/io.github.artcraftandroid.procraft-b==/lib/arm64/libprocraft_core.so \
+            "    #00 pc 0000000000001234  /data/app/~~a==/io.github.artcraftandroid.procraft-b==/lib/arm64/libmenrva_core.so \
              (wgpu_hal::vulkan::Queue::submit+40) (BuildId: 0123abcd)\n",
             "    #02 pc 0000000000001254  /data/app/",
             // the others' first frames only
@@ -1329,7 +1329,7 @@ mod tests {
         let tombstone = "pid: 1, tid: 2, name: procraft-render  >>> io.github.artcraftandroid.procraft <<<\n\
                          backtrace:\n      #00 pc 0000000000001234  /vendor/lib64/egl/libGLESv2_mtk.so (BuildId: 0a)\n      \
                          #01 pc 0000000000005678  /system/lib64/libGLESv2.so (glDrawArrays+28)\n      \
-                         #02 pc 0000000000009abc  /data/app/x/base.apk!libprocraft_core.so (offset 0x1000) \
+                         #02 pc 0000000000009abc  /data/app/x/base.apk!libmenrva_core.so (offset 0x1000) \
                          (std::ops::Add::operator+(int)+8) (BuildId: 0c)\n\nmemory near x0:\n";
         let told: Vec<(String, String)> =
             crashed_frames(tombstone.as_bytes()).into_iter().map(|f| (f.file, f.function)).collect();
@@ -1338,7 +1338,7 @@ mod tests {
             [
                 ("/vendor/lib64/egl/libGLESv2_mtk.so".to_owned(), String::new()),
                 ("/system/lib64/libGLESv2.so".to_owned(), "glDrawArrays".to_owned()),
-                ("/data/app/x/base.apk!libprocraft_core.so".to_owned(), "std::ops::Add::operator+(int)".to_owned()),
+                ("/data/app/x/base.apk!libmenrva_core.so".to_owned(), "std::ops::Add::operator+(int)".to_owned()),
             ]
         );
         // no thread that crashed, or neither form
@@ -1371,11 +1371,11 @@ mod tests {
         let dir = folder("share");
         let mut log = LogFile::begin(&dir).unwrap();
         log.write(
-            "the run before\n[     20 ms INFO  procraft_gpu] GPU: Adreno 750 (Vulkan, driver 1.3), chosen in 3 ms\n",
+            "the run before\n[     20 ms INFO  menrva_gpu] GPU: Adreno 750 (Vulkan, driver 1.3), chosen in 3 ms\n",
         );
         drop(log);
         let mut log = LogFile::begin(&dir).unwrap();
-        log.write("this run\n[     21 ms INFO  procraft_gpu] GPU: Adreno 750 (Gl, driver 3.2), chosen in 4 ms\n");
+        log.write("this run\n[     21 ms INFO  menrva_gpu] GPU: Adreno 750 (Gl, driver 3.2), chosen in 4 ms\n");
         drop(log);
         fs::write(dir.join(crate::device::RECORD), "1 drew").unwrap();
         crate::device::lost::left_known(&dir, "1797956103162 Motorola/XT2575-1");
@@ -1389,21 +1389,21 @@ mod tests {
         let to = dir.parent().unwrap().join("shared").join("procraft-log.txt");
         assert!(write_log_to_share(dir.display().to_string(), to.display().to_string()));
         let text = fs::read_to_string(&to).unwrap();
-        let backend = procraft_gpu::Gpu::backend_name(1);
+        let backend = menrva_gpu::Gpu::backend_name(1);
         assert_eq!(
             text,
             format!(
-                "ProCraft's log\n\n\
+                "Menrva's log\n\n\
                  GPU start record (gpu-start.txt): 1 drew (backend 1 is {backend})\n\
                  Vulkan here (gpu-lost.txt, gpu-start-crash.txt): never tried, the GPU's driver known to lose the \
                  app's device, in the build 1797956103162 Motorola/XT2575-1\n\
                  GPU, this run: Adreno 750 (Gl, driver 3.2), chosen in 4 ms\n\
                  GPU, the run before: Adreno 750 (Vulkan, driver 1.3), chosen in 3 ms\n\
                  \n===== This run (procraft.log) =====\n\
-                 this run\n[     21 ms INFO  procraft_gpu] GPU: Adreno 750 (Gl, driver 3.2), chosen in 4 ms\n\
+                 this run\n[     21 ms INFO  menrva_gpu] GPU: Adreno 750 (Gl, driver 3.2), chosen in 4 ms\n\
                  opening <storage>/....psd\n\
                  \n===== The run before (procraft-previous.log) =====\n\
-                 the run before\n[     20 ms INFO  procraft_gpu] GPU: Adreno 750 (Vulkan, driver 1.3), chosen in 3 ms\n"
+                 the run before\n[     20 ms INFO  menrva_gpu] GPU: Adreno 750 (Vulkan, driver 1.3), chosen in 3 ms\n"
             )
         );
         // nothing yet: said so

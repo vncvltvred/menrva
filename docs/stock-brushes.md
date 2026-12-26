@@ -1,6 +1,6 @@
 # The stock brush library
 
-ProCraft comes with 394 stock brushes in 37 sets, and with the brushes of its earlier versions in a
+Menrva inherits from upstream ProCraft 394 stock brushes in 37 sets, and with the brushes of its earlier versions in a
 set of their own, Legacy, after them.
 
 ## How the stock brushes are made
@@ -21,7 +21,7 @@ set of their own, Legacy, after them.
 - **Previews.** The library draws each brush's preview with ProCraft's own engine, from the brush's
   own settings.
 
-No brush file, shape or grain picture, preview or text from elsewhere is in ProCraft.
+The upstream stock library retains its original provenance.
 
 The settings live in `crates/core/src/stock_brushes.rs`, written by `write_stock_brushes` in
 `crates/core/src/stock_library.rs`, which builds the brushes from them.

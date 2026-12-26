@@ -3,10 +3,10 @@
 //! side by side where the window is wide, stacked where it is narrow. Their kinds switch along the
 //! top; their sliders change the adjustment at once (adjusting.rs).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use procraft_core::{AdjustShown, CanvasSession, ChromaticKind, GlitchKind, HalftoneKind, NoiseKind, PerspectiveKind};
+use menrva_core::{AdjustShown, CanvasSession, ChromaticKind, GlitchKind, HalftoneKind, NoiseKind, PerspectiveKind};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Shade, Themed, Weight, argb, pc, text};
@@ -37,36 +37,36 @@ const CURVE_NODE: u32 = 0xFF0171EA;
 /// The Delete pill over a tapped curve point.
 const CURVE_MENU_FILL: Themed = Themed(0xFF262626, 0xFFF0F0F0);
 const BALANCE_PAIRS: [(&str, &str, [u32; 3]); 3] = [
-    (procraft_core::message!("Cyan"), procraft_core::message!("Red"), [0xFF00FFFF, 0xFF808080, 0xFFFF0000]),
-    (procraft_core::message!("Magenta"), procraft_core::message!("Green"), [0xFFFF00FF, 0xFF808080, 0xFF00FF00]),
-    (procraft_core::message!("Yellow"), procraft_core::message!("Blue"), [0xFFFFFF00, 0xFF808080, 0xFF0000FF]),
+    (menrva_core::message!("Cyan"), menrva_core::message!("Red"), [0xFF00FFFF, 0xFF808080, 0xFFFF0000]),
+    (menrva_core::message!("Magenta"), menrva_core::message!("Green"), [0xFFFF00FF, 0xFF808080, 0xFF00FF00]),
+    (menrva_core::message!("Yellow"), menrva_core::message!("Blue"), [0xFFFFFF00, 0xFF808080, 0xFF0000FF]),
 ];
 const BALANCE_TONES: [&str; 3] =
-    [procraft_core::message!("Shadows"), procraft_core::message!("Midtones"), procraft_core::message!("Highlights")];
+    [menrva_core::message!("Shadows"), menrva_core::message!("Midtones"), menrva_core::message!("Highlights")];
 
 const GLITCH_KINDS: [(GlitchKind, &str, f32, &Icon); 4] = [
-    (GlitchKind::Artifact, procraft_core::message!("Artifact"), 111.0, &icons::GLITCH_ARTIFACT),
-    (GlitchKind::Wave, procraft_core::message!("Wave"), 99.0, &icons::GLITCH_WAVE),
-    (GlitchKind::Signal, procraft_core::message!("Signal"), 104.0, &icons::GLITCH_SIGNAL),
-    (GlitchKind::Diverge, procraft_core::message!("Diverge"), 113.0, &icons::GLITCH_DIVERGE),
+    (GlitchKind::Artifact, menrva_core::message!("Artifact"), 111.0, &icons::GLITCH_ARTIFACT),
+    (GlitchKind::Wave, menrva_core::message!("Wave"), 99.0, &icons::GLITCH_WAVE),
+    (GlitchKind::Signal, menrva_core::message!("Signal"), 104.0, &icons::GLITCH_SIGNAL),
+    (GlitchKind::Diverge, menrva_core::message!("Diverge"), 113.0, &icons::GLITCH_DIVERGE),
 ];
 const NOISE_KINDS: [(NoiseKind, &str, f32, &Icon); 3] = [
-    (NoiseKind::Clouds, procraft_core::message!("Clouds"), 149.0, &icons::NOISE_CLOUDS),
-    (NoiseKind::Billows, procraft_core::message!("Billows"), 149.0, &icons::NOISE_BILLOWS),
-    (NoiseKind::Ridges, procraft_core::message!("Ridges"), 148.0, &icons::NOISE_RIDGES),
+    (NoiseKind::Clouds, menrva_core::message!("Clouds"), 149.0, &icons::NOISE_CLOUDS),
+    (NoiseKind::Billows, menrva_core::message!("Billows"), 149.0, &icons::NOISE_BILLOWS),
+    (NoiseKind::Ridges, menrva_core::message!("Ridges"), 148.0, &icons::NOISE_RIDGES),
 ];
 const HALFTONE_KINDS: [(HalftoneKind, &str, f32, &Icon); 3] = [
-    (HalftoneKind::FullColor, procraft_core::message!("Full Color"), 140.0, &icons::HALFTONE_FULL),
-    (HalftoneKind::ScreenPrint, procraft_core::message!("Screen Print"), 157.0, &icons::HALFTONE_SCREEN),
-    (HalftoneKind::Newspaper, procraft_core::message!("Newspaper"), 151.0, &icons::HALFTONE_NEWS),
+    (HalftoneKind::FullColor, menrva_core::message!("Full Color"), 140.0, &icons::HALFTONE_FULL),
+    (HalftoneKind::ScreenPrint, menrva_core::message!("Screen Print"), 157.0, &icons::HALFTONE_SCREEN),
+    (HalftoneKind::Newspaper, menrva_core::message!("Newspaper"), 151.0, &icons::HALFTONE_NEWS),
 ];
 const CHROMA_KINDS: [(ChromaticKind, &str, f32, &Icon); 2] = [
-    (ChromaticKind::Perspective, procraft_core::message!("Perspective"), 204.0, &icons::CHROMA_PERSPECTIVE),
-    (ChromaticKind::Displace, procraft_core::message!("Displace"), 204.0, &icons::CHROMA_DISPLACE),
+    (ChromaticKind::Perspective, menrva_core::message!("Perspective"), 204.0, &icons::CHROMA_PERSPECTIVE),
+    (ChromaticKind::Displace, menrva_core::message!("Displace"), 204.0, &icons::CHROMA_DISPLACE),
 ];
 const PERSPECTIVE_KINDS: [(PerspectiveKind, &str, f32, &Icon); 2] = [
-    (PerspectiveKind::Positional, procraft_core::message!("Positional"), 205.0, &icons::PERSPECTIVE_POSITIONAL),
-    (PerspectiveKind::Directional, procraft_core::message!("Directional"), 211.5, &icons::PERSPECTIVE_DIRECTIONAL),
+    (PerspectiveKind::Positional, menrva_core::message!("Positional"), 205.0, &icons::PERSPECTIVE_POSITIONAL),
+    (PerspectiveKind::Directional, menrva_core::message!("Directional"), 211.5, &icons::PERSPECTIVE_DIRECTIONAL),
 ];
 
 /// A slider's value as shown: None at nothing, Max at all (`max`), else a percentage.
@@ -239,27 +239,27 @@ impl Toolbars {
         look: &mut Look,
         session: &CanvasSession,
         shown: &AdjustShown,
-        gradients: &procraft_core::Gradients,
+        gradients: &menrva_core::Gradients,
         colours: &crate::colours::Colours,
         backdrops: &mut Vec<f32>,
     ) {
         let screen = ctx.content_rect();
         let wide = screen.width() > screen.height();
-        if shown.adjustment != Some(procraft_core::Adjustment::GradientMap) {
+        if shown.adjustment != Some(menrva_core::Adjustment::GradientMap) {
             self.gradient_map.shut();
         }
         match shown.adjustment {
-            Some(procraft_core::Adjustment::Glitch) => glitch(ctx, look, session, shown, screen, wide),
-            Some(procraft_core::Adjustment::Noise) => self.noise(ctx, look, session, shown, screen, wide),
-            Some(procraft_core::Adjustment::Bloom) => bloom(ctx, session, shown, screen, wide),
-            Some(procraft_core::Adjustment::Halftone) => halftone(ctx, look, session, shown, screen),
-            Some(procraft_core::Adjustment::ChromaticAberration) => chromatic(ctx, look, session, shown, screen),
-            Some(procraft_core::Adjustment::PerspectiveBlur) => perspective(ctx, look, session, shown, screen),
-            Some(procraft_core::Adjustment::ColorBalance) => self.balance(ctx, look, session, shown, screen, wide),
-            Some(procraft_core::Adjustment::Curves) => self.curves(ctx, session, shown, screen),
-            Some(procraft_core::Adjustment::Liquify) => self.liquify.show(ctx, look, session, shown),
-            Some(procraft_core::Adjustment::Plugin) => plugin_filter(ctx, session, shown, screen),
-            Some(procraft_core::Adjustment::GradientMap) => {
+            Some(menrva_core::Adjustment::Glitch) => glitch(ctx, look, session, shown, screen, wide),
+            Some(menrva_core::Adjustment::Noise) => self.noise(ctx, look, session, shown, screen, wide),
+            Some(menrva_core::Adjustment::Bloom) => bloom(ctx, session, shown, screen, wide),
+            Some(menrva_core::Adjustment::Halftone) => halftone(ctx, look, session, shown, screen),
+            Some(menrva_core::Adjustment::ChromaticAberration) => chromatic(ctx, look, session, shown, screen),
+            Some(menrva_core::Adjustment::PerspectiveBlur) => perspective(ctx, look, session, shown, screen),
+            Some(menrva_core::Adjustment::ColorBalance) => self.balance(ctx, look, session, shown, screen, wide),
+            Some(menrva_core::Adjustment::Curves) => self.curves(ctx, session, shown, screen),
+            Some(menrva_core::Adjustment::Liquify) => self.liquify.show(ctx, look, session, shown),
+            Some(menrva_core::Adjustment::Plugin) => plugin_filter(ctx, session, shown, screen),
+            Some(menrva_core::Adjustment::GradientMap) => {
                 self.gradient_map.show(ctx, look, session, shown, gradients, colours, backdrops);
             }
             _ => {
@@ -803,7 +803,7 @@ fn bloom(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, scre
 
 /// A plugin's filter's toolbar: one for all of them, its controls as the file lists them.
 fn plugin_filter(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect) {
-    use procraft_core::{PluginControl, plugin_slider_along, plugin_slider_at, plugin_slider_shown};
+    use menrva_core::{PluginControl, plugin_slider_along, plugin_slider_at, plugin_slider_shown};
     let Some(filter) = &shown.plugin else { return };
     let rows = filter.controls.len().max(1) as f32;
     let rect = panel_rect(ctx, screen, 532.0, 41.0 + 54.0 * rows + 8.5 * (rows - 1.0));

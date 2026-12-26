@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages the desktop app for macOS into $DIST (default dist/):
 #
-#   procraft-<version>-macos-universal.dmg   ProCraft.app for Apple silicon and Intel Macs (macOS 11+),
+#   menrva-<version>-macos-universal.dmg   Menrva.app for Apple silicon and Intel Macs (macOS 11+),
 #                                            beside a link to Applications to drag it onto
 #
 # Usage: packaging/macos/package.sh [--skip-build]
@@ -39,35 +39,37 @@ DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="$(cd "$ROOT" && mkdir -p "${CARGO_TARGET_DIR:-$ROOT/target}" && cd "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd)"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
-DMG="$DIST/procraft-$VERSION-macos-universal.dmg"
-echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for macOS, universal"
+DMG="$DIST/menrva-$VERSION-macos-universal.dmg"
+echo "==> Menrva $VERSION ($SHORT, build $BUILD) for macOS, universal"
 
 # the oldest macOS the app runs on, as Info.plist says
 export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ "$SKIP_BUILD" = 0 ]; then
   for target in $TARGETS; do
     start=$SECONDS
-    (cd "$ROOT" && cargo build --release --locked -p procraft-desktop --target "$target")
+    (cd "$ROOT" && cargo build --release --locked -p menrva-desktop --target "$target")
     echo "==> $target Cargo build: $((SECONDS-start))s"
   done
 fi
 
-# ---- ProCraft.app --------------------------------------------------------------------------------
+# ---- Menrva.app --------------------------------------------------------------------------------
 WORK="$TARGET_DIR/macos-package"
-APP="$WORK/ProCraft.app"
+APP="$WORK/Menrva.app"
 rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 slices=()
-for target in $TARGETS; do slices+=("$TARGET_DIR/$target/release/procraft"); done
+for target in $TARGETS; do slices+=("$TARGET_DIR/$target/release/menrva"); done
 # one binary for both kinds of Mac
-lipo -create -output "$APP/Contents/MacOS/procraft" "${slices[@]}"
-strip -x "$APP/Contents/MacOS/procraft"
-lipo -info "$APP/Contents/MacOS/procraft"
-lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/procraft"
+lipo -create -output "$APP/Contents/MacOS/menrva" "${slices[@]}"
+strip -x "$APP/Contents/MacOS/menrva"
+lipo -info "$APP/Contents/MacOS/menrva"
+lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/menrva"
+# Internal historical launch name only, contained in the signed bundle.
+ln -s menrva "$APP/Contents/MacOS/procraft"
 sed -e "s|@VERSION@|$SHORT|g" -e "s|@BUILD@|$BUILD|g" "$HERE/Info.plist" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-python3 "$HERE/icns.py" "$ROOT/assets/app-icon/procraft-1024.png" "$APP/Contents/Resources/procraft.icns"
+python3 "$HERE/icns.py" "$ROOT/assets/app-icon/menrva-1024.png" "$APP/Contents/Resources/menrva.icns"
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   cp "$ROOT/$f" "$APP/Contents/Resources/$f"
 done
@@ -87,8 +89,9 @@ fi
 codesign --verify --strict --verbose=2 "$APP"
 # Native host slice of the signed universal app (lipo above verifies both
 # slices). This is an exact version/loader smoke, not a GUI or ARM runtime test.
+"$APP/Contents/MacOS/menrva" --verify-release "$VERSION"
 "$APP/Contents/MacOS/procraft" --verify-release "$VERSION"
-if "$APP/Contents/MacOS/procraft" --verify-release "$VERSION-mismatch"; then
+if "$APP/Contents/MacOS/menrva" --verify-release "$VERSION-mismatch"; then
   echo "error: release identity check accepted wrong version" >&2; exit 1
 else
   status=$?; [ "$status" = 78 ] || { echo "error: release mismatch crashed or exited $status" >&2; exit 1; }
@@ -99,8 +102,8 @@ STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
 # Same-volume rename keeps the signed bundle's contents and metadata intact.
 # Restore its original working path after hdiutil (no duplicate app tree).
-mv "$APP" "$STAGE/ProCraft.app"
-codesign --verify --strict "$STAGE/ProCraft.app"
+mv "$APP" "$STAGE/Menrva.app"
+codesign --verify --strict "$STAGE/Menrva.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 # hdiutil's own guess at the image's size can fall short of a large app (no space left on the
@@ -109,11 +112,11 @@ STAGE_MB=$(du -sm "$STAGE" | cut -f1)
 DMG_MB=$((STAGE_MB + STAGE_MB / 5 + 20))
 # hdiutil now and then finds its disk busy: tried again
 for try in 1 2 3; do
-  if hdiutil create -size "${DMG_MB}m" -volname ProCraft -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then break; fi
+  if hdiutil create -size "${DMG_MB}m" -volname Menrva -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then break; fi
   [ "$try" = 3 ] && { echo "error: hdiutil failed" >&2; exit 1; }
   sleep 5
 done
-mv "$STAGE/ProCraft.app" "$APP"
+mv "$STAGE/Menrva.app" "$APP"
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$DMG"
   signing_mode=developer-id

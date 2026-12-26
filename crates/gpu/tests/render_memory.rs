@@ -1,11 +1,11 @@
 //! What one render holds on the GPU while it lays a lot of queued work at once.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::brush::Rendering;
-use procraft_engine::document::Document;
-use procraft_engine::geom::Vec2;
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{Canvas, Gpu, SecondStroke, StrokeStyle, StrokeTool};
+use menrva_engine::brush::Rendering;
+use menrva_engine::document::Document;
+use menrva_engine::geom::Vec2;
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{Canvas, Gpu, SecondStroke, StrokeStyle, StrokeTool};
 
 const MB: u64 = 1 << 20;
 

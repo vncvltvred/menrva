@@ -19,7 +19,7 @@ import org.gradle.api.tasks.OutputDirectory;
 import org.gradle.api.tasks.TaskAction;
 import org.gradle.process.ExecOperations;
 
-/** Builds {@code libprocraft_core.so} (release profile) for each ABI with cargo-ndk. */
+/** Builds {@code libmenrva_core.so} (release profile) for each ABI with cargo-ndk. */
 public abstract class CargoNdkBuild extends DefaultTask {
     @Inject
     public abstract ExecOperations getExecOperations();
@@ -71,7 +71,7 @@ public abstract class CargoNdkBuild extends DefaultTask {
             command.add(abi);
         }
         command.addAll(List.of(
-            "--platform", getApiLevel().get().toString(), "-o", out, "build", "--release", "--locked", "-p", "procraft-core", "--lib"));
+            "--platform", getApiLevel().get().toString(), "-o", out, "build", "--release", "--locked", "-p", "menrva-core", "--lib"));
         getExecOperations().exec(spec -> {
             spec.setWorkingDir(getWorkspaceDir().get());
             spec.environment("ANDROID_NDK_HOME", getNdkDir().get());
@@ -85,7 +85,7 @@ public abstract class CargoNdkBuild extends DefaultTask {
         // only the app's library ships (cargo-ndk copies any other shared library cargo left)
         try (Stream<Path> files = Files.walk(Path.of(out))) {
             files.filter(Files::isRegularFile)
-                .filter(p -> !p.getFileName().toString().equals("libprocraft_core.so"))
+                .filter(p -> !p.getFileName().toString().equals("libmenrva_core.so"))
                 .forEach(p -> p.toFile().delete());
         } catch (IOException e) {
             throw new UncheckedIOException(e);

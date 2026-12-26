@@ -6,10 +6,10 @@
 //! view, as the wheel and a trackpad's pinch do; a handle tapped shows its menu (a point's Delete,
 //! a centre's Reset). The guide itself is the core's (guide.rs).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use procraft_core::{CanvasSession, GuideInfo, GuideType, GuideUnit, SymmetryType};
+use menrva_core::{CanvasSession, GuideInfo, GuideType, GuideUnit, SymmetryType};
 
 use crate::adjust_panels::{kinds_switch, option_slider, options_choices, options_menu, panel, panel_rect, shown};
 use crate::icons;

@@ -37,7 +37,7 @@ fn package_with(id: &str, module: &[u8], more: Value) -> Vec<u8> {
     if let (Some(manifest), Some(more)) = (manifest.as_object_mut(), more.as_object()) {
         manifest.extend(more.clone());
     }
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     zip.finish()
@@ -467,7 +467,7 @@ fn a_krita_bundle_brought_in_as_the_plugin_starts_is_drawn_by_its_engine() {
     let s = crate::CanvasSession::new(64, 64);
     s.use_plugins(Arc::clone(&plugins));
     assert!(!plugins.hooks().listens(Hook::Brushes), "the plugin is still starting");
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add("mimetype", b"application/x-krita-resourcebundle");
     let preset = crate::plugin_brushes::tests::square_preset();
     zip.add("paintoppresets/Square_One.kpp", &preset);

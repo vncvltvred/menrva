@@ -167,8 +167,8 @@ fn the_libraries_index_is_left_while_it_cant_be_read_and_set_aside_damaged() {
 /// version doesn't know, it is set aside whole, the pictures it names kept.
 #[test]
 fn a_newer_versions_library_opens_or_is_set_aside_whole() {
-    use procraft_engine::brush::Source;
-    use procraft_engine::textures::TEXTURE_SIZE;
+    use menrva_engine::brush::Source;
+    use menrva_engine::textures::TEXTURE_SIZE;
     let dir = folder("newer");
     let file = dir.join("library.json");
     let s = CanvasSession::new(32, 32);

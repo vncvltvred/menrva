@@ -5,7 +5,7 @@ use crate::look::{Weight, text_in};
 use crate::workspace_geometry::{Accent, Mood, tokens};
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Context, Id, Pos2, Rect, Sense, Stroke, Ui, vec2};
-use procraft_core::tr;
+use menrva_core::tr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Skin {
@@ -470,7 +470,7 @@ mod tests {
                     bar = Some(crate::chrome::top_bar(
                         ui,
                         &mut look,
-                        procraft_core::ToolKind::Paint,
+                        menrva_core::ToolKind::Paint,
                         swatch,
                         0.6,
                         &crate::chrome::Lit::default(),

@@ -5,9 +5,9 @@
 
 use std::time::Instant;
 
-use procraft_engine::profile::Profile;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::profile::Profile;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 

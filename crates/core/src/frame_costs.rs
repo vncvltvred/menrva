@@ -1,6 +1,6 @@
 //! What took a slow frame's time besides its own drawing, told at the end of its line in the log:
 //! the filters its renders ran (an adjustment, a plugin's filter, liquify, a filter layer: see
-//! procraft-gpu's `filter_times`), and the plugins' calls that ran while it was drawn (a hook, a
+//! menrva-gpu's `filter_times`), and the plugins' calls that ran while it was drawn (a hook, a
 //! plugin's code starting).
 //!
 //! The calls are kept in a ring of [`CALLS_KEPT`] as they end: those under [`CALL_LEAST`] are
@@ -106,7 +106,7 @@ fn gathered<'a>(times: impl Iterator<Item = (String, Duration)> + 'a) -> Vec<(St
 }
 
 /// What a slow frame's line says of the filters its renders ran (`times`, see
-/// `procraft_gpu::take_filter_times`): `; filters run: adjustment Blur 45 ms, ...`; nothing for
+/// `menrva_gpu::take_filter_times`): `; filters run: adjustment Blur 45 ms, ...`; nothing for
 /// none.
 pub(crate) fn filters_said(times: &[(String, Duration)]) -> String {
     if times.is_empty() {

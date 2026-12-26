@@ -5,7 +5,7 @@
 //! The style sheet shows the first chosen character's look, underline and outline on only when
 //! every chosen one has them.
 
-use procraft_engine::document::{LayerText, TextRun};
+use menrva_engine::document::{LayerText, TextRun};
 
 /// A change to the look of characters (see [`crate::CanvasSession::text_restyle`]): the typeface,
 /// the style, the size (canvas pixels), the kerning, tracking and baseline (fractions of the size,

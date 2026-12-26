@@ -7,7 +7,7 @@
 //! groups only. It does not infer compatibility by a blend's display name.
 
 use super::{CanvasSession,ExportLayers,MobileError,file_error,file_said,thumbnail,write_file_atomically};
-use procraft_engine::{document::{BlendMode,Document,Layer,LayerId,LayerKind},profile::Profile,zip::{ZipReader,ZipWriter}};
+use menrva_engine::{document::{BlendMode,Document,Layer,LayerId,LayerKind},profile::Profile,zip::{ZipReader,ZipWriter}};
 use roxmltree::Node;
 use std::{collections::BTreeSet,path::Path,sync::Arc,io::Cursor};
 
@@ -193,7 +193,7 @@ fn png_tags(bytes:&[u8])->Result<Tags>{
         let kind=bytes.get(at+4..start).ok_or_else(invalid)?;
         let data=bytes.get(start..end).ok_or_else(invalid)?;
         let checksum=bytes.get(end..end.checked_add(4).ok_or_else(invalid)?).ok_or_else(invalid)?;
-        if procraft_engine::zip::crc32(bytes.get(at+4..end).ok_or_else(invalid)?)!=be32(checksum)?{
+        if menrva_engine::zip::crc32(bytes.get(at+4..end).ok_or_else(invalid)?)!=be32(checksum)?{
             return Err(invalid());
         }
         if count==1&&(kind!=b"IHDR"||n!=13){return Err(invalid());}
@@ -209,7 +209,7 @@ fn png_tags(bytes:&[u8])->Result<Tags>{
                 // Reuse the native tagged-PNG exact bounded zlib owner;
                 // no second decoder inflation or profile-name guessing.
                 let profile=crate::tagged_png::iccp(data).map_err(|_|invalid())?;
-                if profile!=procraft_engine::icc::icc(Profile::Srgb){return Err(unsupported());}
+                if profile!=menrva_engine::icc::icc(Profile::Srgb){return Err(unsupported());}
                 tags.icc=true;
             }
             b"gAMA" if !idat&&!tags.gamma&&be32(data)?==45455=>tags.gamma=true,
@@ -447,12 +447,12 @@ fn export_stack(doc:&Document)->Result<(String,Vec<RenderLayer>)>{
     let mut seen=BTreeSet::new();let mut sources=Vec::new();
     xml_tree(doc,None,1,&mut seen,&mut xml,&mut sources)?;
     if seen.len()!=doc.layers().len()||sources.is_empty(){return Err(unsupported());}
-    // A shown ProCraft canvas background is actual picture content.
+    // A shown Menrva canvas background is actual picture content.
     // Make it an explicitly named bottom raster rather than quietly
     // changing the composite or pretending ORA has its native owner.
     if doc.background_visible{
         let path="data/canvas-background.png".to_owned();
-        let _=writeln!(xml,"<layer name=\"ProCraft canvas background\" src=\"{path}\" opacity=\"1\" visibility=\"visible\" composite-op=\"svg:src-over\"/>");
+        let _=writeln!(xml,"<layer name=\"Menrva canvas background\" src=\"{path}\" opacity=\"1\" visibility=\"visible\" composite-op=\"svg:src-over\"/>");
         sources.push(RenderLayer{path,id:None});
     }
     xml.push_str("</stack>\n</image>\n");
@@ -628,7 +628,7 @@ mod tests{
         let bg_session=open(&bg,"background").unwrap();show(&bg_session,&gpu);
         let back=snapshot(&bg_session);
         let new_bottom=back.0.layers().first().unwrap();
-        assert_eq!(new_bottom.name,"ProCraft canvas background");
+        assert_eq!(new_bottom.name,"Menrva canvas background");
         let raw=back.1.iter().find(|(id,_)|*id==new_bottom.id).unwrap();
         assert!(raw.1.as_chunks::<4>().0.iter().all(|p|*p==[51,102,153,255]));
         assert_eq!(back.2,snapshot(&s).2);
@@ -704,7 +704,7 @@ mod tests{
                     let mut chunk=Vec::new();
                     chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
                     chunk.extend_from_slice(kind);chunk.extend_from_slice(body);
-                    let crc=procraft_engine::zip::crc32(&chunk[4..]);
+                    let crc=menrva_engine::zip::crc32(&chunk[4..]);
                     chunk.extend_from_slice(&crc.to_be_bytes());
                     let mut out=png[..i].to_vec();out.extend_from_slice(&chunk);out.extend_from_slice(&png[i+n+12..]);
                     return out;
@@ -756,7 +756,7 @@ mod tests{
                 bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
                 let from=bytes.len();
                 bytes.extend_from_slice(b"IDAT");bytes.extend_from_slice(body);
-                let crc=procraft_engine::zip::crc32(&bytes[from..]);
+                let crc=menrva_engine::zip::crc32(&bytes[from..]);
                 bytes.extend_from_slice(&crc.to_be_bytes());
                 bytes.extend_from_slice(&good[at+12+len..]);bytes
             };
@@ -815,7 +815,7 @@ mod tests{
         let mut bytes=png(1,1,&[1,2,3,255]);let mut chunk=Vec::new();
         chunk.extend_from_slice(&4u32.to_be_bytes());chunk.extend_from_slice(b"gAMA");
         chunk.extend_from_slice(&50000u32.to_be_bytes());
-        chunk.extend_from_slice(&procraft_engine::zip::crc32(&chunk[4..]).to_be_bytes());
+        chunk.extend_from_slice(&menrva_engine::zip::crc32(&chunk[4..]).to_be_bytes());
         bytes.splice(33..33,chunk);
         assert!(decode_png(&bytes).is_err());
         assert!(decode_png(&bytes[..bytes.len()-7]).is_err());

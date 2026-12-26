@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use egui::{Color32,ComboBox,Pos2,Rect,Sense,Stroke,TextEdit,Ui,pos2,vec2};
 #[cfg(test)] use egui::RawInput;
-use procraft_core::munsell::{
+use menrva_core::munsell::{
     measurement::{Backing,Geometry,Method,Origin,Uv},
     spectral::{Error,Illuminant,Observer,Official,PairResult,Reflectance,N,compare_pair,read_file},
 };
@@ -266,7 +266,7 @@ fn plot(ui:&mut Ui,r:Rect,values:&[f64;N],max:f64,c:Color32){
 #[cfg(test)]
 mod tests{
     use super::*;
-    use procraft_core::munsell::spectral::wavelengths;
+    use menrva_core::munsell::spectral::wavelengths;
     use egui::{Context,Event,Modifiers,PointerButton};
     fn pointer(p:Pos2,pressed:bool)->Vec<Event>{vec![
         Event::PointerMoved(p),Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}

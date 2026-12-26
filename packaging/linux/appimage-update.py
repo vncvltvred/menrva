@@ -35,7 +35,7 @@ def require(ok, message):
 def artifact(version, arch):
     require(arch in ARCHES and NAME.fullmatch(version) is not None,
             "unsafe AppImage version or architecture")
-    return f"procraft-{version}-linux-{arch}.AppImage"
+    return f"menrva-{version}-linux-{arch}.AppImage"
 
 
 def repo_parts(environment):
@@ -63,12 +63,12 @@ def locator(version, arch, environment):
             and environment.get("GITHUB_REF") == "refs/tags/v" + version,
             "public latest-channel AppImage version does not match the actual tag")
     owner, repo = repo_parts(environment)
-    return f"gh-releases-zsync|{owner}|{repo}|latest|procraft-*-linux-{arch}.AppImage.zsync"
+    return f"gh-releases-zsync|{owner}|{repo}|latest|menrva-*-linux-{arch}.AppImage.zsync"
 
 
 def desktop_fields(version, arch, environment):
     update = locator(version, arch, environment)
-    lines = ["X-AppImage-Name=ProCraft", f"X-AppImage-Version={version}",
+    lines = ["X-AppImage-Name=Menrva", f"X-AppImage-Version={version}",
              f"X-AppImage-Arch={arch}"]
     if update:
         owner, repo = repo_parts(environment)
@@ -196,10 +196,10 @@ def self_test():
             return
         raise AssertionError("unexpected admission")
     for arch in ARCHES:
-        expected = base + f"procraft-*-linux-{arch}.AppImage.zsync"
+        expected = base + f"menrva-*-linux-{arch}.AppImage.zsync"
         assert locator("1.2.3", arch, environment) == expected
         fields = desktop_fields("1.2.3", arch, environment)
-        assert fields == (f"X-AppImage-Name=ProCraft\nX-AppImage-Version=1.2.3\nX-AppImage-Arch={arch}\n"
+        assert fields == (f"X-AppImage-Name=Menrva\nX-AppImage-Version=1.2.3\nX-AppImage-Arch={arch}\n"
                           "X-AppImage-Homepage=https://github.com/actual-owner/fork_name.repo\n"
                           "X-AppImage-UpdateURL=https://github.com/actual-owner/fork_name.repo")
         for changes in ({PUBLIC: "false"}, {PUBLIC: ""}, {"GITHUB_ACTIONS": ""},
@@ -250,7 +250,7 @@ def self_test():
 
 def zsync_tool_test():
     require(shutil.which("zsyncmake") is not None, "zsyncmake missing")
-    with tempfile.TemporaryDirectory(prefix="procraft-zsync-") as temp:
+    with tempfile.TemporaryDirectory(prefix="menrva-zsync-") as temp:
         dist = Path(temp)
         version, arch = "1.2.3", "x86_64"
         fresh(dist, version, arch)

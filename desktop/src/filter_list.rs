@@ -2,11 +2,11 @@
 //! as the Textures sheet is, with the filters the plugins on offer under their headings, in the
 //! order they list them. A click picks one; Cancel, or a click off the sheet, closes it.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use egui::{Align2, Rect, Sense, Ui, UiBuilder, pos2, vec2};
-use procraft_core::PluginLayerFilter;
+use menrva_core::PluginLayerFilter;
 
 use crate::look::{Themed, Weight, argb, text};
 

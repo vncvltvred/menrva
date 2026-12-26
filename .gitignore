@@ -10,6 +10,8 @@ replay_pid*.log
 # (XcodeGen)
 /ios/Generated/
 /ios/ProCraft.xcodeproj/
+/ios/Menrva.xcodeproj/
+/ios/Menrva.xcodeproj/
 # Python bytecode from the tools
 __pycache__/
 docs/release-workflow.md

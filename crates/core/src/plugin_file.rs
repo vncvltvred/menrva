@@ -84,7 +84,7 @@ const MOST_FILTERS: usize = 8;
 /// How many filter layers a plugin can offer (interface 17), how many values each keeps, and the
 /// longest heading one is listed under.
 const MOST_LAYER_FILTERS: usize = 64;
-const MOST_LAYER_FILTER_VALUES: usize = procraft_gpu::MOST_LAYER_FILTER_VALUES;
+const MOST_LAYER_FILTER_VALUES: usize = menrva_gpu::MOST_LAYER_FILTER_VALUES;
 const MOST_GROUP: usize = 24;
 const MOST_REPLACES: usize = 16;
 /// The most features a plugin takes from others that stay.
@@ -145,17 +145,17 @@ pub(crate) enum Refusal {
 impl Refusal {
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Refusal::NotAPlugin => crate::tr("This isn't a ProCraft plugin."),
+            Refusal::NotAPlugin => crate::tr("This isn't a Menrva plugin."),
             Refusal::TooBig => crate::tr("This plugin is too big to import."),
             Refusal::Unsafe => crate::tr("This plugin file isn't safe to open."),
             Refusal::Mismatch => crate::tr("This plugin's files don't match its list."),
             Refusal::Damaged => crate::tr("This plugin file is damaged."),
             Refusal::Described => crate::tr("This plugin describes itself wrongly."),
-            Refusal::Permissions => crate::tr("This plugin asks for permissions ProCraft doesn't give."),
-            Refusal::Code => crate::tr("This plugin's code can't run in ProCraft."),
-            Refusal::FilterCode => crate::tr("This filter's code can't run in ProCraft."),
-            Refusal::Newer => crate::tr("This plugin needs a newer ProCraft."),
-            Refusal::OtherApp => crate::tr("This plugin isn't for ProCraft."),
+            Refusal::Permissions => crate::tr("This plugin asks for permissions Menrva doesn't give."),
+            Refusal::Code => crate::tr("This plugin's code can't run in Menrva."),
+            Refusal::FilterCode => crate::tr("This filter's code can't run in Menrva."),
+            Refusal::Newer => crate::tr("This plugin needs a newer Menrva."),
+            Refusal::OtherApp => crate::tr("This plugin isn't for Menrva."),
             Refusal::NewerInstalled => crate::tr("A newer version of this plugin is already imported."),
             Refusal::Clash => crate::tr("Another plugin already holds a setting this one needs."),
             Refusal::Replaced => crate::tr("A plugin already here takes this one's place."),
@@ -363,7 +363,7 @@ pub(crate) struct LayerShape {
     pub values: Vec<PluginControl>,
     /// Validated value indices which start from document DPI (new layer only).
     pub dpi_starts: Vec<usize>,
-    pub reach: procraft_gpu::FilterReach,
+    pub reach: menrva_gpu::FilterReach,
     pub group: String,
     /// What a touch on the canvas sets while its settings are open.
     pub touch: Option<crate::filter_layers::FilterTouch>,
@@ -515,7 +515,7 @@ impl Package {
         if self.manifest.api == 0 {
             return self.repack_v1(manifest);
         }
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
         for (path, data) in &self.files {
             zip.add(path, data);
@@ -695,8 +695,8 @@ struct RawFilter {
 
 /// How far a filter layer's filter reads (interface 17): canvas pixels, `"whole"` for anywhere, or
 /// `{ "value": <a slider's key>, "times": .., "plus": .. }` by one of its values.
-fn reach_of(raw: Option<&Value>, values: &[PluginControl]) -> Result<procraft_gpu::FilterReach, Refusal> {
-    use procraft_gpu::FilterReach;
+fn reach_of(raw: Option<&Value>, values: &[PluginControl]) -> Result<menrva_gpu::FilterReach, Refusal> {
+    use menrva_gpu::FilterReach;
     let number = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|n| n.is_finite() && n.abs() <= 1e6);
     match raw {
         None => Ok(FilterReach::Within(0.0)),
@@ -1188,7 +1188,7 @@ fn checked_control(id: &str, raw: RawControl) -> Result<PluginControl, Refusal> 
                 _ if raw.keeps.is_some() => return Err(Refusal::Described),
                 None => 0,
                 Some(Value::Number(n)) => match n.as_i64() {
-                    Some(n) if (0..=i64::from(procraft_engine::textures::GRAIN_COUNT)).contains(&n) => n as i32,
+                    Some(n) if (0..=i64::from(menrva_engine::textures::GRAIN_COUNT)).contains(&n) => n as i32,
                     _ => return Err(Refusal::Described),
                 },
                 Some(_) => return Err(Refusal::Described),
@@ -1903,12 +1903,12 @@ pub(crate) fn value_names(controls: &[PluginControl]) -> Vec<String> {
 pub(crate) fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Option<Refusal> {
     // a set of brushes: a set file that reads, of a few brushes
     if manifest.holds.contains(&PluginPart::Brushes) && path == BRUSH_SET {
-        let count = procraft_engine::brushfile::read_set(data).map_or(0, |(_, brushes)| brushes.len());
+        let count = menrva_engine::brushfile::read_set(data).map_or(0, |(_, brushes)| brushes.len());
         return (!(1..=MOST_SET_BRUSHES).contains(&count)).then_some(Refusal::Brushes);
     }
     if manifest.holds.contains(&PluginPart::Filter) && path == FILTER_CODE {
         let text = std::str::from_utf8(data).map_err(|e| e.to_string());
-        let read = text.and_then(|text| procraft_gpu::read_filter(text, &value_names(&manifest.controls)));
+        let read = text.and_then(|text| menrva_gpu::read_filter(text, &value_names(&manifest.controls)));
         let refused = read.map_err(|why| log::warn!("a filter's code was refused: {why}")).is_err();
         return refused.then_some(Refusal::FilterCode);
     }
@@ -1919,9 +1919,9 @@ pub(crate) fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Opti
             listed.controls.iter().filter_map(|&at| manifest.controls.get(at).cloned()).collect();
         let text = std::str::from_utf8(data).map_err(|e| e.to_string());
         let read = text.and_then(|text| match &listed.layer {
-            Some(layer) if layer.editor.is_some() => procraft_gpu::read_layer_table_filter(text, &layer.code_keys()),
-            Some(layer) => procraft_gpu::read_layer_filter(text, &layer.code_keys()),
-            None => procraft_gpu::read_filter(text, &value_names(&controls)),
+            Some(layer) if layer.editor.is_some() => menrva_gpu::read_layer_table_filter(text, &layer.code_keys()),
+            Some(layer) => menrva_gpu::read_layer_filter(text, &layer.code_keys()),
+            None => menrva_gpu::read_filter(text, &value_names(&controls)),
         });
         let refused = read.map_err(|why| log::warn!("a filter's code was refused: {why}")).is_err();
         return refused.then_some(Refusal::FilterCode);
@@ -1929,8 +1929,8 @@ pub(crate) fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Opti
     if (manifest.api > 0 || manifest.hooks.contains(&Hook::Picker)) && path == PICTURE_CODE {
         let text = std::str::from_utf8(data).map_err(|e| e.to_string());
         let read = text.and_then(|text| match picture_keys(manifest) {
-            Some(keys) => procraft_gpu::read_picture_given(text, &keys).map(|_| ()),
-            None => procraft_gpu::read_picture(text).map(|_| ()),
+            Some(keys) => menrva_gpu::read_picture_given(text, &keys).map(|_| ()),
+            None => menrva_gpu::read_picture(text).map(|_| ()),
         });
         let refused = read.map_err(|why| log::warn!("a picture's code was refused: {why}")).is_err();
         return refused.then_some(Refusal::Code);
@@ -2570,7 +2570,7 @@ fn beside_versions(name: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use procraft_engine::zip::ZipWriter;
+    use menrva_engine::zip::ZipWriter;
     use serde_json::json;
 
     use super::*;
@@ -3066,9 +3066,9 @@ pub(crate) mod tests {
     /// filling what it goes round (its Fill row on, shown as it's drawn), at one size, unsmoothed,
     /// plain or with one of the app's own grains fixed to the canvas (a tile so many canvas pixels
     /// across), some started at a place of their own each stroke, the scratches multiplied.
-    pub(crate) fn fill_brushes() -> Vec<procraft_engine::brush::Brush> {
-        use procraft_engine::brush::{Brush, Grain, GrainMode};
-        use procraft_engine::textures::grain;
+    pub(crate) fn fill_brushes() -> Vec<menrva_engine::brush::Brush> {
+        use menrva_engine::brush::{Brush, Grain, GrainMode};
+        use menrva_engine::textures::grain;
         let fill = |name: &str, grain: Option<(u32, f32)>, jitter: bool, multiply: bool| {
             let grain = grain.map_or_else(Grain::default, |(image, scale)| Grain {
                 image: Some(image),
@@ -3091,7 +3091,7 @@ pub(crate) mod tests {
                 brush.set_setting("grain_offset_jitter", 1.0);
             }
             if multiply {
-                brush.set_setting("blend_mode", procraft_engine::document::BlendMode::Multiply.id() as f32);
+                brush.set_setting("blend_mode", menrva_engine::document::BlendMode::Multiply.id() as f32);
             }
             brush
         };
@@ -3133,7 +3133,7 @@ pub(crate) mod tests {
     }
 
     /// Writes Infinite Plugins' `brushes.brushset` once [`fill_brushes`] changes (then pack the
-    /// plugin again): `cargo test -p procraft-core write_the_fill_brushes -- --ignored`.
+    /// plugin again): `cargo test -p menrva-core write_the_fill_brushes -- --ignored`.
     #[test]
     #[ignore]
     fn write_the_fill_brushes() {
@@ -3146,7 +3146,7 @@ pub(crate) mod tests {
         assert!(made == fill_brushes_file(), "a set file is written the same each time");
         let kept = std::fs::read(fill_brushes_path()).unwrap();
         assert!(kept == made, "plugins/infinite-plugins/{BRUSH_SET} is old: write_the_fill_brushes, then pack it");
-        let (name, brushes) = procraft_engine::brushfile::read_set(&kept).unwrap();
+        let (name, brushes) = menrva_engine::brushfile::read_set(&kept).unwrap();
         assert_eq!((name.as_str(), brushes.len()), ("Fills", 6));
     }
 
@@ -3200,7 +3200,7 @@ pub(crate) mod tests {
         assert!(pictures(json!([]), 15, json!(0), card.clone()).is_ok(), "the app's grains alone");
         // before interface 15; offering a sound, a picture not there or one twice; starting past the
         // grains or below none; or shown in the Canvas tab: refused
-        let most = procraft_engine::textures::GRAIN_COUNT;
+        let most = menrva_engine::textures::GRAIN_COUNT;
         for (own, interface, starts, place) in [
             (json!(["first"]), 14, json!(0), card.clone()),
             (json!(["sound"]), 15, json!(0), card.clone()),
@@ -4025,7 +4025,7 @@ pub(crate) mod tests {
     #[test]
     fn a_plugin_can_offer_filter_layers_each_with_values_of_its_own_and_how_far_it_reads() {
         use crate::filter_layers::FilterTouch;
-        use procraft_gpu::FilterReach;
+        use menrva_gpu::FilterReach;
         let (manifest, file) = two_filter_layers("org.example.layers");
         let package = read_package(&file).unwrap();
         let filters = &package.manifest.shape.filters;

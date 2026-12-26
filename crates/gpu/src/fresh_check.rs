@@ -269,9 +269,9 @@ fn keep(file: &Path, key: &str) -> std::io::Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use procraft_engine::document::{Document, LayerId};
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::stroke::Stamp;
+    use menrva_engine::document::{Document, LayerId};
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::stroke::Stamp;
 
     use super::{EACH, KEPT_FILE, SIDE, kept_key};
     use crate::{Canvas, Gpu, STALE, StaleTextures, StrokeStyle, StrokeTool};

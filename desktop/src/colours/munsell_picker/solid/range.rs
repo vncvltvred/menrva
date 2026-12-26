@@ -7,7 +7,7 @@ use super::{Action, FOOTER, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 use egui::{Align2, Color32, Id, Key as Keyboard, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     Palettes,
     munsell::{
         chips, hue_label, notation,
@@ -106,15 +106,20 @@ impl RangeState {
                 }
                 Filter::Outside => tr("Actual key-qualified outside-sRGB sample count."),
             };
-            if control(ui, button(5), base.with("match source"), tr("Match"), self.pane == Pane::Match, true)
-                .on_hover_text(tr(
-                    "Find distinct displayable alternatives inside your current key with exact H/V/C locks.",
-                ))
-                .clicked()
+            if control(
+                ui,
+                button(i),
+                base.with(("range metric", i)),
+                label,
+                self.pane == Pane::Map && self.filter == filter,
+                true,
+            )
+            .on_hover_text(hint)
+            .clicked()
             {
-                self.pane = Pane::Match;
+                self.filter = filter;
+                self.pane = Pane::Map;
                 self.status = None;
-                self.substitute.begin(candidate);
             }
         }
         if control(ui, button(3), base.with("key edit"), tr("Key"), self.pane == Pane::Key, true).clicked() {
@@ -136,6 +141,14 @@ impl RangeState {
         {
             self.pane = Pane::Pins;
             self.status = None;
+        }
+        if control(ui, button(5), base.with("match source"), tr("Match"), self.pane == Pane::Match, true)
+            .on_hover_text(tr("Find distinct displayable alternatives inside your current key with exact H/V/C locks."))
+            .clicked()
+        {
+            self.pane = Pane::Match;
+            self.status = None;
+            self.substitute.begin(candidate);
         }
         let body = Rect::from_min_max(
             pos2(rect.left() + 2., rect.top() + 54.),
@@ -807,8 +820,8 @@ mod tests {
         click(&mut picker, at, &mut run);
         assert_eq!((picker.solid.range.hue, picker.solid.range.value), (1, 50));
         assert_eq!(picker.candidate, staged_before, "selecting a numeric ray does not stage or apply a color");
-        let c2 = procraft_core::munsell::lookup_notation("5R 5/2").unwrap();
-        let c4 = procraft_core::munsell::lookup_notation("5R 5/4").unwrap();
+        let c2 = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let c4 = menrva_core::munsell::lookup_notation("5R 5/4").unwrap();
         let at = strip_rect(picker.solid.range.strip, 2).center();
         click(&mut picker, at, &mut run);
         assert_eq!(picker.candidate, Some(c2));
@@ -872,7 +885,7 @@ mod tests {
         );
         click(&mut picker, at, &mut run);
         assert_eq!(palettes.list(), after);
-        let oog = procraft_core::munsell::lookup_notation("7.5PB 1/38").unwrap();
+        let oog = menrva_core::munsell::lookup_notation("7.5PB 1/38").unwrap();
         assert!(!picker.solid.range.pin_sample(oog));
         let _ = std::fs::remove_file(path);
     }

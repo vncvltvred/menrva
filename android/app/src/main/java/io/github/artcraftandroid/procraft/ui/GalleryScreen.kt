@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.APP_BRAND
+import io.github.artcraftandroid.procraft.brandFormatLabel
 import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
@@ -207,7 +209,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val dropCell = cellSize(screenWidth, columns)
         // the title row laid out for the window (the shared core's rules): the buttons that fit,
         // the rest under More, and the title on one line, shrunk to fit beside them
-        val titleText = vm.openStack?.name ?: tr("ProCraft")
+        val titleText = vm.openStack?.name ?: APP_BRAND
         val titleStyle = androidx.compose.material3.LocalTextStyle.current.merge(androidx.compose.ui.text.TextStyle(fontSize = 36.sp, fontWeight = FontWeight.Bold))
         val titleMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
         val titleSize = remember(titleText, titleStyle) { titleMeasurer.measure(titleText, titleStyle, softWrap = false, maxLines = 1).size }
@@ -258,7 +260,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             if (selecting) {
                 val pick = picked()
                 SelectHeader(
-                    title = vm.openStack?.name ?: "ProCraft",
+                    title = vm.openStack?.name ?: APP_BRAND,
                     fit = fit,
                     titleHeight = titleHeight,
                     count = pick.entries.size,
@@ -964,7 +966,7 @@ private fun GalleryHeader(
                 // as wide as there is room beside the capsule, the name on one line in it
                 Box(Modifier.padding(start = 32.dp, top = 11.dp).size(fit.titleRoom.dp, titleHeight), contentAlignment = Alignment.CenterStart) {
                     GalleryTitle(
-                        "ProCraft",
+                        APP_BRAND,
                         Pc.GalleryTitle,
                         fit,
                         Modifier.clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = onAbout),
@@ -1483,7 +1485,7 @@ private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, off: 
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
                 Box(Modifier.fillMaxWidth().height(FormatsRow).clickable(enabled = format != off) { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text(format, color = if (format == off) Pc.ActionsDisabled else Pc.PanelTitle, fontSize = 17.sp)
+                    Text(brandFormatLabel(format), color = if (format == off) Pc.ActionsDisabled else Pc.PanelTitle, fontSize = 17.sp)
                 }
             }
         }
@@ -2052,7 +2054,7 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
                     modifier = Modifier.requiredSize(450.dp),
                 )
             }
-            Text(tr("ProCraft"), color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
+            Text(APP_BRAND, color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
             Text(
                 version,
                 color = AboutInk,

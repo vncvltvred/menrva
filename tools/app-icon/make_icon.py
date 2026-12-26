@@ -1,16 +1,16 @@
-"""Draws ProCraft's app icon, a paintbrush in a warm-to-cool blend, in a black outline, on black, and writes every size
+"""Draws Menrva's app icon, a paintbrush in a warm-to-cool blend, in a black outline, on black, and writes every size
 the app and the repository use. Needs Pillow. Run from anywhere:
 
     python tools/app-icon/make_icon.py
 
 Writes:
-- assets/app-icon/procraft-1024.png, procraft-512.png, procraft-256.png: the icon on its rounded
+- assets/app-icon/menrva-1024.png, menrva-512.png, menrva-256.png: the icon on its rounded
   tile (the desktop app's window and Linux menus use the 256 and 512 ones).
-- assets/app-icon/procraft-pocket-1024.png, procraft-pocket-512.png, procraft-pocket-256.png: ProCraft
-  Pocket's icon, the same brush in a black outline on a dark cream tile (the README shows it small, under ProCraft's links).
-- assets/app-icon/procraft.ico: the tile at every size Windows shows (the desktop app's .exe and
+- assets/app-icon/menrva-pocket-1024.png, menrva-pocket-512.png, menrva-pocket-256.png: Menrva
+  Pocket's icon, the same brush in a black outline on a dark cream tile (the README shows it small, under Menrva's links).
+- assets/app-icon/menrva.ico: the tile at every size Windows shows (the desktop app's .exe and
   its installer).
-- assets/app-icon/hicolor/<n>x<n>/apps/procraft.png: the tile at the sizes Linux desktops look up
+- assets/app-icon/hicolor/<n>x<n>/apps/menrva.png: the tile at the sizes Linux desktops look up
   for the app's menu entry and window (copied as it is into the packages' share/icons/).
 - the Android adaptive icon's layers (108 dp, the tile its middle 72 dp): the brush, its outline and its glow
   (drawable-*dpi/ic_launcher_foreground.png), the brush alone in white for themed icons
@@ -28,7 +28,7 @@ RES = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'res')
 
 S = 2048  # the 512-unit tile, drawn at 4x
 INK = (11, 11, 12)
-CREAM = (202, 182, 138)  # ProCraft Pocket's tile, a dark cream
+CREAM = (202, 182, 138)  # Menrva Pocket's tile, a dark cream
 PAPER = (239, 233, 220)
 METAL = (196, 198, 206)
 METAL_LINE = (120, 122, 130)
@@ -140,10 +140,10 @@ def outlined(turned, width):
 
 
 def pocket(turned):
-    """ProCraft Pocket's icon: the same brush in a black outline on a dark cream tile."""
+    """Menrva Pocket's icon: the same brush in a black outline on a dark cream tile."""
     tile = on_tile(outlined(turned, 15), CREAM)
     for size in (1024, 512, 256):
-        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'procraft-pocket-{size}.png'), size)
+        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'menrva-pocket-{size}.png'), size)
 
 
 def main():
@@ -152,12 +152,12 @@ def main():
 
     tile = on_tile(picture, INK)
     for size in (1024, 512, 256):
-        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'procraft-{size}.png'), size)
+        save(tile, os.path.join(ROOT, 'assets', 'app-icon', f'menrva-{size}.png'), size)
     pocket(turned)
     sizes = [(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
-    tile.resize((256, 256), Image.LANCZOS).save(os.path.join(ROOT, 'assets', 'app-icon', 'procraft.ico'), sizes=sizes)
+    tile.resize((256, 256), Image.LANCZOS).save(os.path.join(ROOT, 'assets', 'app-icon', 'menrva.ico'), sizes=sizes)
     for size in (16, 24, 32, 48, 64, 128, 256, 512):
-        save(tile, os.path.join(ROOT, 'assets', 'app-icon', 'hicolor', f'{size}x{size}', 'apps', 'procraft.png'), size)
+        save(tile, os.path.join(ROOT, 'assets', 'app-icon', 'hicolor', f'{size}x{size}', 'apps', 'menrva.png'), size)
 
     foreground = adaptive(picture)
     mono = Image.new('RGBA', turned.size, (255, 255, 255, 0))

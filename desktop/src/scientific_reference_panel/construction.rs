@@ -2,7 +2,7 @@
 //! preview. It consumes the same bounded clicked upright pixel coordinates.
 use super::Draft;
 use egui::{Color32, Pos2, Rect, Stroke, Ui};
-use procraft_core::{projective_study as ps, scientific_reference as sr, tr};
+use menrva_core::{projective_study as ps, scientific_reference as sr, tr};
 
 pub(super) struct Construction {
     grid: bool,

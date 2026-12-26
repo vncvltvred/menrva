@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_core::{PickedFile, PluginPick, PluginPickFrom, Plugins};
+use menrva_core::{PickedFile, PluginPick, PluginPickFrom, Plugins};
 
 /// The pictures a dialog offers.
 const PICTURES: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "jfif"];
@@ -56,7 +56,7 @@ fn handed(paths: &[PathBuf], most_side: Option<u32>, passing: &Passing) -> Vec<P
     for (i, path) in paths.iter().enumerate() {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let to = passing.0.join(i.to_string());
-        let smaller = most_side.and_then(|most| procraft_core::picture_made_smaller(path, &to, most));
+        let smaller = most_side.and_then(|most| menrva_core::picture_made_smaller(path, &to, most));
         let (path, (width, height)) = match smaller {
             Some(size) => (to, size),
             None => (path.clone(), (0, 0)),
@@ -115,13 +115,13 @@ fn saved(from: &Path, to: &Path) -> bool {
 /// app's own copy, unless another app's took its place) written in `passing`.
 fn clipboard_files(passing: &Passing) -> Vec<PathBuf> {
     let picture = match crate::system_clipboard::own_copy_unless_replaced() {
-        Some(own) => Some(procraft_core::copy_straight(&own)),
+        Some(own) => Some(menrva_core::copy_straight(&own)),
         None => match crate::system_clipboard::held_pictures(is_picture) {
             (Some(picture), _) => Some(picture),
             (None, files) => return files,
         },
     };
-    let Some(png) = picture.and_then(|p| procraft_core::picture_png(&p, &[])) else { return Vec::new() };
+    let Some(png) = picture.and_then(|p| menrva_core::picture_png(&p, &[])) else { return Vec::new() };
     let path = passing.0.join("clipboard.png");
     if std::fs::write(&path, png).is_ok() { vec![path] } else { Vec::new() }
 }
@@ -152,7 +152,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let picture = |w: u32, h: u32| {
             let rgba = vec![200_u8; (w * h * 4) as usize];
-            procraft_core::picture_png(&procraft_core::ThumbnailImage { width: w, height: h, rgba }, &[]).unwrap()
+            menrva_core::picture_png(&menrva_core::ThumbnailImage { width: w, height: h, rgba }, &[]).unwrap()
         };
         std::fs::write(dir.join("big.png"), picture(300, 100)).unwrap();
         std::fs::write(dir.join("small.png"), picture(30, 10)).unwrap();

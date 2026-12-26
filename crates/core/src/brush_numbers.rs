@@ -673,7 +673,7 @@ mod tests {
             written.map(|out| out.0)
         };
         let file = write(|s| _ = s.new_brush_set()).unwrap();
-        let (name, brushes) = procraft_engine::brushfile::read_set(&file).unwrap();
+        let (name, brushes) = menrva_engine::brushfile::read_set(&file).unwrap();
         assert_eq!(name, "Set 1");
         assert_eq!(brushes.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["B 1.0", "B 1.1", "B 1.2", "B 1.3"]);
         assert!(write(|s| assert!(s.delete_brush(1, 3))).is_err());

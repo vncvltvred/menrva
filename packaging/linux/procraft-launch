@@ -1,0 +1,6 @@
+#!/bin/sh
+# The historical command invokes this package's exact Menrva executable.
+# Resolve even external symlinks to this launcher; never search PATH for Menrva.
+set -eu
+self="$(readlink -f -- "$0")"
+exec "${self%/*}/menrva" "$@"

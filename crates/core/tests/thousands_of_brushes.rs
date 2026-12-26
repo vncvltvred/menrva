@@ -18,9 +18,9 @@
 
 use std::time::Instant;
 
-use procraft_core::{CanvasSession, read_brushes_file};
-use procraft_engine::brush::Brush;
-use procraft_engine::brushfile::{Pictures, write_set};
+use menrva_core::{CanvasSession, read_brushes_file};
+use menrva_engine::brush::Brush;
+use menrva_engine::brushfile::{Pictures, write_set};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -107,7 +107,7 @@ fn set_file() -> Vec<u8> {
 fn opened_again(folder: &str) {
     let profiler = dhat::Profiler::builder().testing().build();
     let t = Instant::now();
-    procraft_core::prepare_brushes(folder.to_owned());
+    menrva_core::prepare_brushes(folder.to_owned());
     let ahead_ms = t.elapsed().as_secs_f64() * 1000.0;
     let t = Instant::now();
     let s = CanvasSession::new(64, 64);
@@ -140,7 +140,7 @@ fn thousands_of_brushes_from_one_file_come_in_and_open_in_bounded_memory_and_tim
     let brushes_dir = dir.join("brushes");
     let folder = brushes_dir.to_string_lossy().into_owned();
     // what the brushes' pictures take drawn (a shape and a grain each, as brushes hold them)
-    let side = procraft_engine::textures::TEXTURE_SIZE;
+    let side = menrva_engine::textures::TEXTURE_SIZE;
     let pictures_bytes = BRUSHES * 2 * side * side;
 
     let profiler = dhat::Profiler::builder().testing().build();

@@ -50,22 +50,22 @@ def inventory(version, pocket, allowed, zsync):
     require(VERSION.fullmatch(version) and VERSION.fullmatch(pocket),
             "missing/unsafe release or verified Pocket version")
     expected = {
-        "release-apk": {f"procraft-{edition}-android-{abi}.apk"
+        "release-apk": {f"menrva-{edition}-android-{abi}.apk"
                         for edition in (version, f"pocket-{pocket}")
                         for abi in ("arm64", "legacy-armeabi-v7a", "x86_64")},
-        "release-desktop-macos-universal": {f"procraft-{version}-macos-universal.dmg"},
-        "release-ipados": {f"procraft-{version}-ipados-unsigned.ipa"},
+        "release-desktop-macos-universal": {f"menrva-{version}-macos-universal.dmg"},
+        "release-ipados": {f"menrva-{version}-ipados-unsigned.ipa"},
     }
     for arch in ("x64", "arm64"):
         expected[f"release-desktop-windows-{arch}"] = {
-            f"procraft-{version}-windows-{arch}{suffix}"
+            f"menrva-{version}-windows-{arch}{suffix}"
             for suffix in (".msi", "-portable.zip")}
     for arch in LINUX_ARCHES:
         suffixes = [".AppImage", ".deb", ".tar.gz"]
         if arch in zsync:
             suffixes.append(".AppImage.zsync")
         expected[f"release-desktop-linux-{arch}"] = {
-            f"procraft-{version}-linux-{arch}{suffix}" for suffix in suffixes}
+            f"menrva-{version}-linux-{arch}{suffix}" for suffix in suffixes}
     return {name: files for name, files in expected.items() if name in allowed}
 
 
@@ -117,29 +117,29 @@ def self_test(locator):
     def fixture(root, v, p, zsync, optional):
         dirs = {
             "release-apk": [
-                f"procraft-{v}-android-arm64.apk", f"procraft-{v}-android-legacy-armeabi-v7a.apk",
-                f"procraft-{v}-android-x86_64.apk", f"procraft-pocket-{p}-android-arm64.apk",
-                f"procraft-pocket-{p}-android-legacy-armeabi-v7a.apk",
-                f"procraft-pocket-{p}-android-x86_64.apk"],
+                f"menrva-{v}-android-arm64.apk", f"menrva-{v}-android-legacy-armeabi-v7a.apk",
+                f"menrva-{v}-android-x86_64.apk", f"menrva-pocket-{p}-android-arm64.apk",
+                f"menrva-pocket-{p}-android-legacy-armeabi-v7a.apk",
+                f"menrva-pocket-{p}-android-x86_64.apk"],
             "release-desktop-windows-x64": [
-                f"procraft-{v}-windows-x64.msi", f"procraft-{v}-windows-x64-portable.zip"],
+                f"menrva-{v}-windows-x64.msi", f"menrva-{v}-windows-x64-portable.zip"],
             "release-desktop-linux-x86_64": [
-                f"procraft-{v}-linux-x86_64.AppImage", f"procraft-{v}-linux-x86_64.deb",
-                f"procraft-{v}-linux-x86_64.tar.gz"],
+                f"menrva-{v}-linux-x86_64.AppImage", f"menrva-{v}-linux-x86_64.deb",
+                f"menrva-{v}-linux-x86_64.tar.gz"],
         }
         if optional:
             dirs.update({
                 "release-desktop-windows-arm64": [
-                    f"procraft-{v}-windows-arm64.msi", f"procraft-{v}-windows-arm64-portable.zip"],
+                    f"menrva-{v}-windows-arm64.msi", f"menrva-{v}-windows-arm64-portable.zip"],
                 "release-desktop-linux-aarch64": [
-                    f"procraft-{v}-linux-aarch64.AppImage", f"procraft-{v}-linux-aarch64.deb",
-                    f"procraft-{v}-linux-aarch64.tar.gz"],
-                "release-desktop-macos-universal": [f"procraft-{v}-macos-universal.dmg"],
-                "release-ipados": [f"procraft-{v}-ipados-unsigned.ipa"],
+                    f"menrva-{v}-linux-aarch64.AppImage", f"menrva-{v}-linux-aarch64.deb",
+                    f"menrva-{v}-linux-aarch64.tar.gz"],
+                "release-desktop-macos-universal": [f"menrva-{v}-macos-universal.dmg"],
+                "release-ipados": [f"menrva-{v}-ipados-unsigned.ipa"],
             })
         if zsync:
             for arch in LINUX_ARCHES if optional else ("x86_64",):
-                dirs[f"release-desktop-linux-{arch}"].append(f"procraft-{v}-linux-{arch}.AppImage.zsync")
+                dirs[f"release-desktop-linux-{arch}"].append(f"menrva-{v}-linux-{arch}.AppImage.zsync")
         root.mkdir()
         payload = {}
         for producer, names in dirs.items():
@@ -165,7 +165,7 @@ def self_test(locator):
         allowed, zsync = policy(config(version, public, optional), version, locator)
         return inventory(version, p, allowed, zsync)
 
-    with tempfile.TemporaryDirectory(prefix="procraft-release-inventory-") as temp:
+    with tempfile.TemporaryDirectory(prefix="menrva-release-inventory-") as temp:
         base = Path(temp)
         valid = (
             (stable, pocket, True, True, True, 20),
@@ -186,21 +186,22 @@ def self_test(locator):
         arm = "release-desktop-linux-aarch64"
         mac = "release-desktop-macos-universal"
         ipad = "release-ipados"
-        full_name = f"procraft-{stable}-android-arm64.apk"
-        side = f"procraft-{stable}-linux-x86_64.AppImage.zsync"
-        dmg = f"procraft-{stable}-macos-universal.dmg"
-        ipa = f"procraft-{stable}-ipados-unsigned.ipa"
+        full_name = f"menrva-{stable}-android-arm64.apk"
+        side = f"menrva-{stable}-linux-x86_64.AppImage.zsync"
+        dmg = f"menrva-{stable}-macos-universal.dmg"
+        ipa = f"menrva-{stable}-ipados-unsigned.ipa"
         negative = (
             ("missing producer", lambda r: shutil.rmtree(r / win), "missing producers"),
             ("collision", lambda r: (r / win / full_name).write_bytes(b"collision"), "duplicate asset"),
             ("missing mandatory", lambda r: (r / apk / full_name).unlink(), "inventory mismatch"),
-            ("stale version", lambda r: (r / apk / full_name).rename(r / apk / "procraft-0.0.9-android-arm64.apk"), "inventory mismatch"),
-            ("wrong Pocket", lambda r: (r / apk / f"procraft-pocket-{pocket}-android-arm64.apk").rename(r / apk / "procraft-pocket-1.2.3-android-arm64.apk"), "inventory mismatch"),
+            ("stale version", lambda r: (r / apk / full_name).rename(r / apk / "menrva-0.0.9-android-arm64.apk"), "inventory mismatch"),
+            ("legacy asset stem", lambda r: (r / apk / full_name).rename(r / apk / full_name.replace("menrva-", "procraft-", 1)), "inventory mismatch"),
+            ("wrong Pocket", lambda r: (r / apk / f"menrva-pocket-{pocket}-android-arm64.apk").rename(r / apk / "menrva-pocket-1.2.3-android-arm64.apk"), "inventory mismatch"),
             ("swapped producer", lambda r: (r / apk / full_name).rename(r / win / full_name), "inventory mismatch"),
             ("missing eligible sidecar", lambda r: (r / lin / side).unlink(), "inventory mismatch"),
-            ("ARM sidecar misplaced", lambda r: (r / arm / f"procraft-{stable}-linux-aarch64.AppImage.zsync").rename(r / lin / f"procraft-{stable}-linux-aarch64.AppImage.zsync"), "inventory mismatch"),
+            ("ARM sidecar misplaced", lambda r: (r / arm / f"menrva-{stable}-linux-aarch64.AppImage.zsync").rename(r / lin / f"menrva-{stable}-linux-aarch64.AppImage.zsync"), "inventory mismatch"),
             ("empty DMG", lambda r: (r / mac / dmg).write_bytes(b""), "nonempty regular file"),
-            ("signed IPA", lambda r: (r / ipad / ipa).rename(r / ipad / f"procraft-{stable}-ipados.ipa"), "inventory mismatch"),
+            ("signed IPA", lambda r: (r / ipad / ipa).rename(r / ipad / f"menrva-{stable}-ipados.ipa"), "inventory mismatch"),
             ("nested entry", lambda r: (r / apk / "nested").mkdir(), "nonempty regular file"),
             ("symlink asset", lambda r: (r / apk / "alias").symlink_to(r / apk / full_name), "nonempty regular file"),
             ("missing symlink", lambda r: (r / apk / "dangling").symlink_to(r / "absent"), "nonempty regular file"),
@@ -222,7 +223,7 @@ def self_test(locator):
 
         for i, (v, p, public, enabled, corrupt, reason) in enumerate((
             (nightly, pocket + "-nightly.20261225.1", True, True,
-             lambda r: (r / lin / f"procraft-{nightly}-linux-x86_64.AppImage.zsync").write_bytes(b"foreign"), "inventory mismatch"),
+             lambda r: (r / lin / f"menrva-{nightly}-linux-x86_64.AppImage.zsync").write_bytes(b"foreign"), "inventory mismatch"),
             (stable, pocket, False, False,
              lambda r: (r / lin / side).write_bytes(b"foreign"), "inventory mismatch"),
             (stable, pocket, True, False,

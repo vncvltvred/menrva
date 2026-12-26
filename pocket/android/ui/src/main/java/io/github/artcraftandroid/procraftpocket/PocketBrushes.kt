@@ -1,6 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
 import io.github.artcraftandroid.procraft.localized
+import io.github.artcraftandroid.procraft.APP_BRAND
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1156,7 +1157,7 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
                 else Icon(PcIcons.Brush, null, Modifier.size(52.dp), tint = c.glyph)
             }
             Text(
-                tr("Made by {0}", about.author.takeIf { it.isNotBlank() } ?: "ProCraft"), Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = a.MadeByBaseline).padding(horizontal = 12.dp),
+                tr("Made by {0}", about.author.takeIf { it.isNotBlank() } ?: APP_BRAND), Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = a.MadeByBaseline).padding(horizontal = 12.dp),
                 color = maker, fontSize = 22.sp, maxLines = 1,
             )
             signature?.let {

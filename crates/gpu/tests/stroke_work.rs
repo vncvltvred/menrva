@@ -2,10 +2,10 @@
 //! `Canvas::take_stroke_work`): counted as the work is recorded, on any device.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::Vec2;
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
+use menrva_engine::document::Document;
+use menrva_engine::geom::Vec2;
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
 
 /// The stamps a stamp pass draws are counted with the pixels of their quads on the canvas, the
 /// passes and submissions they went in, and nothing twice: forty round stamps 100 px across count

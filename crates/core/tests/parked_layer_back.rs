@@ -6,7 +6,7 @@
 //! read as copying it does, and checked against what was painted. Each step's time is printed,
 //! with what the canvas's log says it spent bringing layers back. A bench, run by hand in a
 //! release build:
-//! `cargo test --release -p procraft-core --test parked_layer_back -- --ignored --nocapture`.
+//! `cargo test --release -p menrva-core --test parked_layer_back -- --ignored --nocapture`.
 
 // (the helpers too are the test's)
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
@@ -15,9 +15,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
-use procraft_engine::document::Document;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::CanvasSession;
+use menrva_engine::document::Document;
+use menrva_gpu::{Gpu, wgpu};
 
 const SIDE: u32 = 4096;
 const LAYERS: usize = 3;
@@ -145,7 +145,7 @@ fn show(s: &CanvasSession, gpu: &Gpu, view: &wgpu::TextureView) {
             view,
             wgpu::TextureFormat::Rgba8Unorm,
             SCREEN,
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             Instant::now(),
         );
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
@@ -174,11 +174,11 @@ fn a_parked_layer_comes_back() {
             return;
         }
     };
-    procraft_core::keep_device(&gpu);
+    menrva_core::keep_device(&gpu);
     // room for the canvas's own textures (seven layers' worth) and one layer
     let per = u64::from(SIDE) * u64::from(SIDE) * 4;
-    procraft_core::set_layer_budget(8 << 30);
-    procraft_core::set_resident_budget(8 * per);
+    menrva_core::set_layer_budget(8 << 30);
+    menrva_core::set_resident_budget(8 * per);
     let dir = std::env::temp_dir().join(format!("procraft-parked-layer-back-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let painted = write_artwork(&dir);

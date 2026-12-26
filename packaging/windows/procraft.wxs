@@ -1,25 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  ProCraft's Windows installer (WiX v5 with its UI and Util extensions), built by package.ps1:
+  Menrva's Windows installer (WiX v5 with its UI and Util extensions), built by package.ps1:
 
     wix build procraft.wxs -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
       -d Version=0.0.3 -d DisplayVersion=0.0.3-beta -d BinDir=... -d IconPath=... -o out.msi
 
   For every user of the machine, with a wizard: Welcome, the install folder (Program Files\ProCraft
   at first, then wherever the last version went), Ready, progress, and Finish with a ticked
-  "Launch ProCraft". It installs ProCraft.exe, Microsoft's DirectX Shader Compiler beside it
+  "Launch Menrva". It installs Menrva.exe plus the legacy ProCraft.exe keypath,
+  and Microsoft's DirectX Shader Compiler beside them
   (dxcompiler.dll and dxil.dll, with their licences), the licence files and a Start menu shortcut.
   A newer version takes an older one's place. Modelled on SolidCraft's (tangency-labs/solidcraft).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <!-- Never change the UpgradeCode: it is what lets a new installer replace an earlier one. -->
-  <Package Name="ProCraft" Manufacturer="ArtCraft Team" Version="$(var.Version)"
+  <Package Name="Menrva" Manufacturer="ArtCraft Team" Version="$(var.Version)"
            UpgradeCode="EC507040-DA02-41B4-AB27-7FE1AA22F2E5" Scope="perMachine" Compressed="yes"
            Language="1033">
-    <SummaryInformation Description="ProCraft: paint, draw and sketch" Manufacturer="ArtCraft Team" />
+    <SummaryInformation Description="Menrva: paint, draw and sketch" Manufacturer="ArtCraft Team" />
     <!-- the same numbers again: one beta after another of a version replaces the last -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
-                  DowngradeErrorMessage="A newer version of ProCraft is already installed." />
+                  DowngradeErrorMessage="A newer version of Menrva is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- an advertised shortcut to an .exe takes an icon whose id ends in .exe (ICE50) -->
@@ -39,7 +40,7 @@
       <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\ProCraft" Name="InstallDir" Type="raw" />
     </Property>
 
-    <Feature Id="Main" Title="ProCraft" Level="1">
+    <Feature Id="Main" Title="Menrva" Level="1">
       <ComponentGroupRef Id="ProCraftFiles" />
     </Feature>
 
@@ -51,10 +52,10 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchProCraft"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
     </UI>
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="ProCraft $(var.DisplayVersion) is installed. You can start it any time from the Start menu." />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch ProCraft" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Menrva $(var.DisplayVersion) is installed. You can start it any time from the Start menu." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Menrva" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
-    <Property Id="WixShellExecTarget" Value="[#ProCraftExe]" />
+    <Property Id="WixShellExecTarget" Value="[#MenrvaExe]" />
     <!-- in the wizard's own (unelevated) process, so the app starts as the user -->
     <CustomAction Id="LaunchProCraft" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec"
                   Impersonate="yes" Return="ignore" />
@@ -62,22 +63,28 @@
 
   <Fragment>
     <ComponentGroup Id="ProCraftFiles" Directory="INSTALLFOLDER">
+      <!-- Keep the previous component's keypath and advertised shortcut
+           intact for upgrades. Both application files come from the same
+           validated primary image; a new component owns Menrva.exe. -->
       <Component Id="App" Guid="ACC6EA13-1460-4C60-8E6A-0479BAD6FEB4">
-        <File Id="ProCraftExe" Source="$(var.BinDir)\ProCraft.exe" KeyPath="yes">
-          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="ProCraft"
+        <File Id="ProCraftExe" Source="$(var.BinDir)\Menrva.exe" Name="ProCraft.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Menrva"
                     Description="Paint, draw and sketch" WorkingDirectory="INSTALLFOLDER" Advertise="yes"
                     Icon="ProCraftIcon.exe" IconIndex="0" />
         </File>
         <RegistryValue Root="HKLM" Key="Software\ProCraft" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+      </Component>
+      <Component Id="MenrvaExecutable" Guid="20A57764-23C5-5602-B117-3667EB6E720E">
+        <File Id="MenrvaExe" Source="$(var.BinDir)\Menrva.exe" Name="Menrva.exe" KeyPath="yes" />
       </Component>
       <!-- Open With candidate for the native artwork only. Do not set
            .procraft's default value or any per-user UserChoice. WiX removes
            these specific registry values on uninstall, not other handlers. -->
       <Component Id="ArtworkOpenWith" Guid="367060B0-0EB2-5800-8947-87BA2888E880">
         <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Type="string"
-                       Value="ProCraft Artwork" KeyPath="yes" />
+                       Value="Menrva Artwork" KeyPath="yes" />
         <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Name="FriendlyTypeName" Type="string"
-                       Value="ProCraft Artwork" />
+                       Value="Menrva Artwork" />
         <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1" Name="AllowSilentDefaultTakeOver"
                        Type="string" Value="" />
         <RegistryValue Root="HKLM" Key="Software\Classes\ProCraft.Artwork.1\DefaultIcon" Type="string"
@@ -91,7 +98,7 @@
       <Component Id="LicenseApache"><File Source="$(var.BinDir)\LICENSE-APACHE" /></Component>
       <Component Id="Notice"><File Source="$(var.BinDir)\NOTICE" /></Component>
       <Component Id="Attribution"><File Source="$(var.BinDir)\ATTRIBUTION.md" /></Component>
-      <!-- Direct3D 12 makes the shaders with these where they are beside ProCraft.exe -->
+      <!-- Direct3D 12 makes the shaders with these where they are beside both launch names -->
       <Component Id="DxCompiler"><File Source="$(var.BinDir)\dxcompiler.dll" /></Component>
       <Component Id="Dxil"><File Source="$(var.BinDir)\dxil.dll" /></Component>
       <Component Id="DxcLicenseLlvm"><File Source="$(var.BinDir)\DXC-LICENSE-LLVM.txt" /></Component>

@@ -24,7 +24,7 @@
 //! Rows go to `census.tsv` and `timed.tsv` as they are measured (in `LAG_TABLE_OUT`, else the
 //! system's folder for temporary files), a summary to `summary.txt` and the test's output.
 //!
-//! Run alone: `cargo test -p procraft-core --lib the_lag_table -- --ignored --nocapture
+//! Run alone: `cargo test -p menrva-core --lib the_lag_table -- --ignored --nocapture
 //! --test-threads=1`. What it takes from the environment:
 //! `LAG_TABLE_BRUSHES` (names, or parts of them, apart by commas: only those),
 //! `LAG_TABLE_EVERY` (every nth brush), `LAG_TABLE_SIZES` (pixels across, apart by commas),
@@ -47,12 +47,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_engine::brush::{Brush, Taper};
-use procraft_engine::geom::{Affine, IRect, Vec2};
-use procraft_engine::profile::Profile;
-use procraft_engine::stroke::Stamp;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, PASSES, SlowModel, wgpu};
+use menrva_engine::brush::{Brush, Taper};
+use menrva_engine::geom::{Affine, IRect, Vec2};
+use menrva_engine::profile::Profile;
+use menrva_engine::stroke::Stamp;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, PASSES, SlowModel, wgpu};
 
 use crate::frame_loop::{Acquired, InFlight, Screen};
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
@@ -419,7 +419,7 @@ fn laying(s: &CanvasSession) -> bool {
 fn laid_once(s: &CanvasSession) -> (Vec<Stamp>, Vec<Stamp>) {
     let st = s.shared.lock();
     let Some(last) = st.last_stroke.as_deref() else { return (Vec::new(), Vec::new()) };
-    let whole = |fresh: &procraft_engine::stroke::StrokeBuilder| {
+    let whole = |fresh: &menrva_engine::stroke::StrokeBuilder| {
         let mut builder = fresh.clone();
         let _ = builder.add(&last.samples);
         builder.finish()
@@ -611,7 +611,7 @@ fn ink_shares(brush: &Brush) -> Option<(f32, f32)> {
     let pixels: Vec<u8> = match (&brush.shape.source, brush.shape.image) {
         _ if brush.shape_file_now().is_some() => return None,
         (Some(source), _) => source.pixels.to_vec(),
-        (None, Some(image)) => procraft_engine::textures::shape_image(image)?.pixels,
+        (None, Some(image)) => menrva_engine::textures::shape_image(image)?.pixels,
         _ => return None,
     };
     let side = pixels.len().isqrt();
@@ -1003,10 +1003,10 @@ struct Framed {
 struct Window {
     texture: wgpu::Texture,
     gpu: Gpu,
-    in_flight: InFlight<procraft_gpu::Sent>,
+    in_flight: InFlight<menrva_gpu::Sent>,
     shared: Arc<crate::Shared>,
     began: Instant,
-    frames: std::sync::mpsc::Sender<(Framed, procraft_gpu::Sent)>,
+    frames: std::sync::mpsc::Sender<(Framed, menrva_gpu::Sent)>,
 }
 
 impl Screen for Window {
@@ -1030,7 +1030,7 @@ impl Screen for Window {
             let c = st.canvas.as_deref();
             let part = |second: bool| c.map_or((0, 0), |c| c.part_stamps_queued(second));
             let ((q1, g1), (q2, g2)) = (part(false), part(true));
-            let note = c.map(procraft_gpu::Canvas::last_render).unwrap_or_default();
+            let note = c.map(menrva_gpu::Canvas::last_render).unwrap_or_default();
             let left = c.is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying());
             Framed {
                 sent: note.sent,
@@ -1079,7 +1079,7 @@ impl Bench {
         let s = open(&gpu);
         s.shared.set_touch_mail_on(true);
         let began = Instant::now();
-        let (tx, rx) = std::sync::mpsc::channel::<(Framed, procraft_gpu::Sent)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Framed, menrva_gpu::Sent)>();
         let frames = Arc::new(Mutex::new(Vec::new()));
         // the GPU's end of each frame shown, looked for in turn
         let ends = {
@@ -1190,7 +1190,7 @@ impl Bench {
 
     /// The GPU as it is again, what is left laid, the last stroke taken back.
     fn take_back(&self) {
-        procraft_gpu::model_slow(&self.gpu.device, None);
+        menrva_gpu::model_slow(&self.gpu.device, None);
         let _ = self.wait_laid(Duration::from_secs(60));
         let _ = self.s.undo();
         let _ = self.wait_laid(Duration::from_secs(30));
@@ -1207,7 +1207,7 @@ impl Bench {
         let _ = self.wait_laid(Duration::from_secs(30));
         let n = (STROKE_S * PEN_HZ) as usize;
         // the short stroke before it
-        procraft_gpu::model_slow_by_piece(&self.gpu.device, model);
+        menrva_gpu::model_slow_by_piece(&self.gpu.device, model);
         let warm = self.pen(n * 3 / 10, n, next_t0());
         let warmed = self.wait_laid(WARM_MOST);
         let warm_ms = self.now_ms() - warm.last().copied().unwrap_or(0.0);
@@ -1235,7 +1235,7 @@ impl Bench {
         // the stroke
         self.frames.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.lines.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        procraft_gpu::model_slow_by_piece(&self.gpu.device, model);
+        menrva_gpu::model_slow_by_piece(&self.gpu.device, model);
         let t0 = next_t0();
         let arrived = self.pen(n, n, t0);
         let lift_ms = arrived.last().copied().unwrap_or(0.0);
@@ -1288,7 +1288,7 @@ impl Bench {
 
     /// Ends its threads.
     fn close(mut self) -> u64 {
-        procraft_gpu::model_slow(&self.gpu.device, None);
+        menrva_gpu::model_slow(&self.gpu.device, None);
         {
             let mut st = self.s.shared.lock();
             st.stop = true;

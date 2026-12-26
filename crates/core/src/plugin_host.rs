@@ -642,9 +642,9 @@ impl HostState {
     /// Layer `layer`'s pixels inside `rect`, read once the pen has lifted: a layer is read with no
     /// stroke open, so reading it any sooner would cut the one being drawn short (and the wait isn't
     /// counted against the plugin's time). None if there are none, or the pen never lifted.
-    pub(crate) fn read_layer(&mut self, layer: u64, rect: procraft_engine::geom::IRect) -> Option<Vec<u8>> {
+    pub(crate) fn read_layer(&mut self, layer: u64, rect: menrva_engine::geom::IRect) -> Option<Vec<u8>> {
         let session = self.reading()?;
-        let layer = procraft_engine::document::LayerId(layer);
+        let layer = menrva_engine::document::LayerId(layer);
         // (inside the message's own step the pen waits for it already)
         if self.step.get_mut().is_some() {
             return session.shared.lock().layer_part_shown(layer, rect);
@@ -716,7 +716,7 @@ fn write_bytes(caller: &mut Caller<'_, HostState>, at: i32, bytes: &[u8]) -> boo
 
 /// The rectangle (`x`, `y`, `w` × `h`) if it is wholly on a canvas `size` big and not too many
 /// pixels; with its pixel count.
-fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(procraft_engine::geom::IRect, usize)> {
+fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(menrva_engine::geom::IRect, usize)> {
     let (rect, bytes) = crate::plugin_commands::rect_on(size, x, y, w, h)?;
     (u64::try_from(bytes / 4).ok()? <= MOST_PIXELS).then_some((rect, bytes / 4))
 }

@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, PixelRates, SlowModel, wgpu};
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, PixelRates, SlowModel, wgpu};
 
 use crate::hooks::Hooks;
 use crate::plugin_run::{Hook, Running};
@@ -142,7 +142,7 @@ fn settle(s: &CanvasSession, window: &wgpu::Texture) {
     let view = window.create_view(&Default::default());
     for _ in 0..500 {
         let mut st = s.shared.lock();
-        let colours = procraft_engine::profile::Profile::Srgb;
+        let colours = menrva_engine::profile::Profile::Srgb;
         st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, colours, Instant::now());
         st.gpu.as_ref().unwrap().wait().unwrap();
         if !st.canvas.as_ref().unwrap().wants_render() {
@@ -223,7 +223,7 @@ fn drawn(s: &CanvasSession, window: &wgpu::Texture, (n, secs): (usize, f64), fra
         let (parts, shown) = {
             let mut st = s.shared.lock();
             st.wait_for_fill();
-            let colours = procraft_engine::profile::Profile::Srgb;
+            let colours = menrva_engine::profile::Profile::Srgb;
             st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, colours, Instant::now());
             let gpu = st.gpu.as_ref().unwrap();
             gpu.wait().unwrap();
@@ -409,7 +409,7 @@ static STROKES_LIVED: AtomicU64 = AtomicU64::new(1);
 fn lived(s: &CanvasSession, gpu: &Gpu, shown: &Mutex<Vec<(Instant, Vec2)>>, (n, secs): (usize, f64)) -> Lived {
     let path = path(n);
     let every = secs / n as f64;
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     crate::tests::settled(s);
     let model = SlowModel {
         in_place_rate: f64::INFINITY,
@@ -418,8 +418,8 @@ fn lived(s: &CanvasSession, gpu: &Gpu, shown: &Mutex<Vec<(Instant, Vec2)>>, (n, 
         pass_rate: f64::INFINITY,
         queue_ms: None,
     };
-    procraft_gpu::model_slow(&gpu.device, Some(model));
-    procraft_gpu::model_pixels(&gpu.device, Some(RATES));
+    menrva_gpu::model_slow(&gpu.device, Some(model));
+    menrva_gpu::model_pixels(&gpu.device, Some(RATES));
     shown.lock().unwrap_or_else(PoisonError::into_inner).clear();
     let before = pixels(s);
     let from = 20_000.0 * STROKES_LIVED.fetch_add(1, Ordering::Relaxed) as f64;
@@ -454,8 +454,8 @@ fn lived(s: &CanvasSession, gpu: &Gpu, shown: &Mutex<Vec<(Instant, Vec2)>>, (n, 
     }
     let after = lifted.elapsed().as_secs_f64() * 1e3;
     let frames: Vec<(Instant, Vec2)> = std::mem::take(&mut *shown.lock().unwrap_or_else(PoisonError::into_inner));
-    procraft_gpu::model_pixels(&gpu.device, None);
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_pixels(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let apart: Vec<f64> = frames.windows(2).map(|w| ms(w[1].0.saturating_duration_since(w[0].0))).collect();
     let done: Vec<(f64, f64)> = frames
@@ -501,7 +501,7 @@ fn a_fill_keeps_up_with_the_pen_on_a_weak_tablet() {
                     let pen = shared.lock().fill_shown_to().and_then(|(pen, _)| pen);
                     let mut shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
                     // (seen once the GPU is done with it)
-                    let done = Instant::now() + Duration::from_secs_f64(procraft_gpu::take_most_behind(&device) / 1e3);
+                    let done = Instant::now() + Duration::from_secs_f64(menrva_gpu::take_most_behind(&device) / 1e3);
                     shown.extend(pen.map(|p| (done, p)));
                 });
             })

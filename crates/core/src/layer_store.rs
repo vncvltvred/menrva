@@ -9,8 +9,8 @@
 //! or kind, a plane that can't be read) or that was saved with other pixels than the layer has now
 //! (a save cut short between the two) is no store, and the layer's paint has dried as it shows.
 
-use procraft_engine::document::LayerId;
-use procraft_engine::material_binding::{MaterialBinding,BlobRef,BlobKind};
+use menrva_engine::document::LayerId;
+use menrva_engine::material_binding::{MaterialBinding,BlobRef,BlobKind};
 use std::sync::Arc;
 use sha2::{Digest,Sha256};
 
@@ -44,7 +44,7 @@ pub(crate) fn encode(
     encode_inner(kind,size,layer_hash,planes,None)
 }
 pub(crate) fn encode_bound(owner:LayerId,size:(u32,u32),layer_hash:u64,planes:&[Vec<u8>],binding:&MaterialBinding)->Result<Vec<u8>,MobileError>{
-    encode_inner(procraft_gpu::STORE_OIL_BOUND,size,layer_hash,planes,Some((owner,binding)))
+    encode_inner(menrva_gpu::STORE_OIL_BOUND,size,layer_hash,planes,Some((owner,binding)))
 }
 fn bound_error()->MobileError{
     crate::project::file_error(crate::message!("saving a layer's store"),"invalid or unsupported bound material receipt")
@@ -64,10 +64,10 @@ fn typed_binding(owner:LayerId,size:(u32,u32),binding:&MaterialBinding,planes:&[
     typed_palette(binding)&&typed_cohort(owner,size,binding,planes)
 }
 fn encode_inner(kind:u32,(width,height):(u32,u32),layer_hash:u64,planes:&[Vec<u8>],bound:Option<(LayerId,&MaterialBinding)>)->Result<Vec<u8>,MobileError>{
-    let material=procraft_gpu::is_material_kind(kind);
-    let is_bound=kind==procraft_gpu::STORE_OIL_BOUND;
+    let material=menrva_gpu::is_material_kind(kind);
+    let is_bound=kind==menrva_gpu::STORE_OIL_BOUND;
     if is_bound!=bound.is_some() || bound.is_some_and(|(owner,b)|!typed_binding(owner,(width,height),b,planes)){return Err(bound_error());}
-    if material && material_extent(width,height).is_none_or(|pixels|!procraft_gpu::valid_oil_material_planes(planes,pixels)){
+    if material && material_extent(width,height).is_none_or(|pixels|!menrva_gpu::valid_oil_material_planes(planes,pixels)){
         return Err(crate::project::file_error(crate::message!("saving a layer's store"),"invalid material plane payload"));
     }
     let mut out = Vec::new();
@@ -115,13 +115,13 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         Some(u32::from_le_bytes(*w))
     };
     let (version, kind, w, h) = (word()?, word()?, word()?, word()?);
-    let material=procraft_gpu::is_material_kind(kind);
-    let is_bound=kind==procraft_gpu::STORE_OIL_BOUND;
+    let material=menrva_gpu::is_material_kind(kind);
+    let is_bound=kind==menrva_gpu::STORE_OIL_BOUND;
     if version != (if is_bound{BOUND_VERSION}else if material{MATERIAL_VERSION}else{VERSION}) || (w, h) != (width, height) {
         return None;
     }
     if material && (material_extent(w,h).is_none()||bytes.len()>MATERIAL_MAX_FILE) {return None;}
-    let count = procraft_gpu::LayerStore::planes_of(kind);
+    let count = menrva_gpu::LayerStore::planes_of(kind);
     let (hash, rest) = at.split_first_chunk::<8>()?;
     at = rest;
     let layer_hash = u64::from_le_bytes(*hash);
@@ -144,7 +144,7 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         let rest=rest.get(len..)?;
         let (cohort_len,rest)=rest.split_first_chunk::<4>()?;
         let n=u32::from_le_bytes(*cohort_len) as usize;
-        if n>procraft_engine::material_binding::COHORTS_MAX{return None}
+        if n>menrva_engine::material_binding::COHORTS_MAX{return None}
         let (cohorts,rest)=if n==0{(None,rest)}else{
             let (digest,rest)=rest.split_first_chunk::<32>()?;
             let raw=rest.get(..n)?;let rest=rest.get(n..)?;
@@ -178,8 +178,8 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
         }else{crate::project::png_pixels(png, width, height).ok()?};
         planes.push(pixels);
     }
-    if material && (!at.is_empty()||!procraft_gpu::valid_oil_material_planes(&planes,material_extent(w,h)?)) {return None;}
-    if kind == procraft_gpu::STORE_OIL_RELIEF {
+    if material && (!at.is_empty()||!menrva_gpu::valid_oil_material_planes(&planes,material_extent(w,h)?)) {return None;}
+    if kind == menrva_gpu::STORE_OIL_RELIEF {
         if !at.is_empty() || u64::from(width)*u64::from(height)>2048*2048
             || planes.get(1).is_none_or(|p| p.chunks_exact(4).any(|q| {
                 let [r,g,b,a]=q else {return true;}; r!=a || g!=a || b!=a
@@ -213,17 +213,17 @@ fn material_png(bytes:&[u8],w:u32,h:u32)->Option<Vec<u8>> {
     Some(pixels)
 }
 
-pub(crate) fn oil_encoding(doc: &procraft_engine::document::Document) -> bool {
-    doc.profile == procraft_engine::profile::Profile::Srgb && doc.icc.is_none()
+pub(crate) fn oil_encoding(doc: &menrva_engine::document::Document) -> bool {
+    doc.profile == menrva_engine::profile::Profile::Srgb && doc.icc.is_none()
 }
 pub(crate) fn is_material_header(bytes:&[u8])->bool{
     bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
-        .and_then(|p|<[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(procraft_gpu::is_material_kind)
+        .and_then(|p|<[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(menrva_gpu::is_material_kind)
 }
 /// Cheap conservative header check before a pending store is decoded.
 pub(crate) fn is_oil_header(bytes:&[u8])->bool {
     bytes.strip_prefix(MAGIC.as_slice()).and_then(|p|p.get(4..8))
-        .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(procraft_gpu::is_oil_kind)
+        .and_then(|p| <[u8;4]>::try_from(p).ok()).map(u32::from_le_bytes).is_some_and(menrva_gpu::is_oil_kind)
 }
 impl crate::State {
     /// Oil's encoding requirement belongs to every durable carrier, including material
@@ -272,7 +272,7 @@ pub(crate) fn store_path(dir: &std::path::Path, id: LayerId) -> std::path::PathB
 mod tests {
     use super::*;
     use crate::CanvasSession;
-    use procraft_engine::view::View;
+    use menrva_engine::view::View;
 
     #[test]
     fn compatible_export_disclosure_only_reads_current_oil_store_headers(){
@@ -283,11 +283,11 @@ mod tests {
         let header=|kind:u32|{
             let mut b=MAGIC.to_vec();b.extend_from_slice(&VERSION.to_le_bytes());b.extend_from_slice(&kind.to_le_bytes());b
         };
-        std::fs::write(layers.join("unrelated.store"),header(procraft_gpu::STORE_LIT)).unwrap();
+        std::fs::write(layers.join("unrelated.store"),header(menrva_gpu::STORE_LIT)).unwrap();
         std::fs::write(layers.join("truncated.store"),MAGIC).unwrap();
-        std::fs::write(layers.join("not-a-store.png"),header(procraft_gpu::STORE_OIL_MATERIAL)).unwrap();
+        std::fs::write(layers.join("not-a-store.png"),header(menrva_gpu::STORE_OIL_MATERIAL)).unwrap();
         assert!(!saved_artwork_has_oil_store(&path));
-        for kind in [procraft_gpu::STORE_OIL_RELIEF,procraft_gpu::STORE_OIL_MATERIAL,procraft_gpu::STORE_OIL_BOUND]{
+        for kind in [menrva_gpu::STORE_OIL_RELIEF,menrva_gpu::STORE_OIL_MATERIAL,menrva_gpu::STORE_OIL_BOUND]{
             // Header-only fixture proves conservative warning eligibility;
             // it is deliberately NOT a valid restorable artistic store.
             let oil=layers.join("oil.store");std::fs::write(&oil,header(kind)).unwrap();
@@ -300,7 +300,7 @@ mod tests {
     }
 
     /// A session `side` pixels a side shown on a GPU, as the app shows one.
-    fn shown(s: &CanvasSession, gpu: &procraft_gpu::Gpu, side: u32) {
+    fn shown(s: &CanvasSession, gpu: &menrva_gpu::Gpu, side: u32) {
         let mut st = s.shared.lock();
         st.window_size = (side, side);
         st.view = Some(View::fit((side, side), (side, side)));
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_layer_s_store_is_saved_with_it_and_opened_again_while_its_pixels_are_as_saved() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let side = 32;
         let s = CanvasSession::new(side, side);
         shown(&s, &gpu, side);
@@ -332,7 +332,7 @@ mod tests {
             let mut guard = s.shared.lock();
             let st = &mut *guard;
             let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
-            assert!(canvas.put_store(gpu, layer, procraft_gpu::STORE_LIT, &planes));
+            assert!(canvas.put_store(gpu, layer, menrva_gpu::STORE_LIT, &planes));
         }
         let dir = std::env::temp_dir().join(format!("procraft-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -348,7 +348,7 @@ mod tests {
             } else {
                 opened.shared.lock().ensure_canvas();
             }
-            assert_eq!(store_of(&opened, layer), Some((procraft_gpu::STORE_LIT, planes.clone())), "{threaded}");
+            assert_eq!(store_of(&opened, layer), Some((menrva_gpu::STORE_LIT, planes.clone())), "{threaded}");
         }
         // saved again unchanged, its file stays as it is
         let before = std::fs::metadata(store_path(&dir, layer)).and_then(|m| m.modified()).unwrap();
@@ -368,7 +368,7 @@ mod tests {
         s.save(folder.clone()).unwrap();
         assert!(!store_path(&dir, layer).exists());
         s.undo();
-        assert_eq!(store_of(&s, layer).map(|(k, _)| k), Some(procraft_gpu::STORE_LIT));
+        assert_eq!(store_of(&s, layer).map(|(k, _)| k), Some(menrva_gpu::STORE_LIT));
         s.save(folder).unwrap();
         assert!(store_path(&dir, layer).exists());
         let _ = std::fs::remove_dir_all(&dir);

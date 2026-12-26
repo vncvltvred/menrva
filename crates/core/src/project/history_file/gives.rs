@@ -17,10 +17,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::IRect;
-use procraft_engine::outside::Paint;
-use procraft_gpu::{HistoryKept, HistoryNow, StepNow};
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::IRect;
+use menrva_engine::outside::Paint;
+use menrva_gpu::{HistoryKept, HistoryNow, StepNow};
 use serde::{Deserialize, Serialize};
 
 use super::super::pixels_hash;
@@ -462,7 +462,7 @@ pub(super) fn resolve(
     let plugins_of =
         |doc: &Document| doc.layers().iter().filter(|l| l.plugin.is_some()).map(|l| l.id).collect::<HashSet<_>>();
     // (how long each layer's data in effect is)
-    let length_of = |l: &procraft_engine::document::Layer| {
+    let length_of = |l: &menrva_engine::document::Layer| {
         Some((l.id, l.plugin.as_ref()?.data.as_ref().map(|data| data.len() as u64)))
     };
     let top: HashMap<LayerId, Option<u64>> = doc.layers().iter().filter_map(length_of).collect();

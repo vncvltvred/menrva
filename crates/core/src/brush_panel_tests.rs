@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_gpu::Gpu;
+use menrva_gpu::Gpu;
 
 use crate::tests::{LoopRunning, READY, run_loop, sample};
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -672,8 +672,8 @@ const PAD_FRAME_WAIT_LESS: f64 = 2.0;
 /// A slow tablet's GPU: a stroke's stamps half as fast as a phone's of the logs. A frame's own while
 /// counts for nothing: what is judged is the strokes' work ahead of the window's frames, not how many
 /// of the pad's own a busy computer let queue up.
-fn slow_tablet() -> procraft_gpu::SlowModel {
-    procraft_gpu::SlowModel {
+fn slow_tablet() -> menrva_gpu::SlowModel {
+    menrva_gpu::SlowModel {
         in_place_rate: 5_000_000.0,
         dry_rate: 500_000.0,
         render_ms: 0.0,
@@ -686,7 +686,7 @@ fn slow_tablet() -> procraft_gpu::SlowModel {
 /// submission of its own to `gpu`, waited for, which the GPU gets to only once it is through what
 /// was sent before it. The longest any waited, and how many were sent.
 fn frames_beside(gpu: &Gpu, work: impl FnOnce()) -> (Duration, usize) {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let frames = scope.spawn(|| {
@@ -696,7 +696,7 @@ fn frames_beside(gpu: &Gpu, work: impl FnOnce()) -> (Duration, usize) {
                 let sent = gpu.queue.submit(std::iter::empty());
                 let wait =
                     wgpu::PollType::Wait { submission_index: Some(sent), timeout: Some(Duration::from_secs(30)) };
-                procraft_gpu::poll(&gpu.device, wait).unwrap();
+                menrva_gpu::poll(&gpu.device, wait).unwrap();
                 longest = longest.max(t.elapsed());
                 count += 1;
                 std::thread::sleep(Duration::from_millis(16));
@@ -749,12 +749,12 @@ fn a_studio_slider_dragged_with_strokes_on_the_pad_never_keeps_the_window_s_fram
     pad_await_drawn(&pad, "on its second picture");
     let key = "pressure_flow".to_owned();
     let start = s.studio_settings(vec![key.clone()])[0];
-    procraft_gpu::model_slow_by_piece(&gpu.device, slow_tablet());
+    menrva_gpu::model_slow_by_piece(&gpu.device, slow_tablet());
     let drag = |unpaced: bool| {
         pad.shared.pad_sync.lock().unwrap().unpaced = unpaced;
         // (what the drag before left the GPU is none of this one's)
         gpu.wait().unwrap();
-        let _ = procraft_gpu::take_most_behind(&gpu.device);
+        let _ = menrva_gpu::take_most_behind(&gpu.device);
         for k in 0..120 {
             let at = (start + 0.4 * (k as f32 / 12.0).sin()).clamp(0.0, 1.0);
             s.set_studio_setting(key.clone(), at);
@@ -762,11 +762,11 @@ fn a_studio_slider_dragged_with_strokes_on_the_pad_never_keeps_the_window_s_fram
             std::thread::sleep(Duration::from_millis(16));
         }
         pad_await_drawn(&pad, "after the drag");
-        procraft_gpu::take_most_behind(&gpu.device)
+        menrva_gpu::take_most_behind(&gpu.device)
     };
     let was = drag(true);
     let now = drag(false);
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     drop(running);
     println!(
         "a frame would have waited {now:.1} ms at most behind the pad, its second picture unpaced (as it was) {was:.1}"
@@ -829,7 +829,7 @@ fn pad_ink(pad: &CanvasSession) -> Option<[usize; 5]> {
 /// Both of `pad`'s canvases (its own, and its second picture's if it has one) pace their work as
 /// on a tablet's GPU on OpenGL ES that lays `rate` work a millisecond.
 fn pad_paced(pad: &CanvasSession, rate: f64) {
-    fn pace(canvas: &mut procraft_gpu::Canvas, rate: f64) {
+    fn pace(canvas: &mut menrva_gpu::Canvas, rate: f64) {
         canvas.pace_as_on_gl(true);
         canvas.set_in_place_rate(Some(rate));
         canvas.set_dry_paced(true, Some(rate));

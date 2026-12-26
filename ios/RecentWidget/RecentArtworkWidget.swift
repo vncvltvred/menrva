@@ -4,7 +4,7 @@ import WidgetKit
 
 // The home screen's Recent artwork widget: the picture of the artwork worked on last filling it
 // (the app's mark while there is none); a tap opens the app at that artwork. The app keeps the
-// picture in the folder it shares with the widget (ProCraft/RecentArtwork.swift) and asks the
+// picture in the folder it shares with the widget (Menrva/RecentArtwork.swift) and asks the
 // widget to show it again whenever it changes. Built only with PROCRAFT_WIDGET=YES (ios/widget.yml).
 
 /// The app group the app and the widget share: as the app's `RecentArtwork.group`.
@@ -12,7 +12,7 @@ private let appGroup = "group.io.github.artcraftandroid.procraft"
 /// The picture's file in that group's folder: as the app's `RecentArtwork.pictureName`.
 private let pictureName = "recent.png"
 /// What a tap on the widget opens the app with: as the app's `RecentArtwork.isOpenRecent`.
-private let openRecent = URL(string: "procraft://recent")
+private let openRecent = URL(string: "menrva://recent")
 /// Behind the picture, and the mark: the gallery's own dark.
 private let backdrop = Color(red: 0x21 / 255.0, green: 0x21 / 255.0, blue: 0x21 / 255.0)
 
@@ -79,7 +79,7 @@ struct RecentArtworkWidget: Widget {
             RecentArtworkWidgetView(entry: entry)
         }
         .configurationDisplayName(LocalizedStringKey("Recent artwork"))
-        .description(LocalizedStringKey("Opens ProCraft at the artwork you worked on last."))
+        .description(LocalizedStringKey("Opens Menrva at the artwork you worked on last."))
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()
     }

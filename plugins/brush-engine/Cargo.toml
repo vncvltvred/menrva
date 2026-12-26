@@ -18,7 +18,7 @@ craft = ["procraft-plugin/craft"]
 procraft-plugin = { path = "../../sdk/procraft-plugin" }
 # ProCraft's own engine: the brush files, the brush settings and the stroke builder, the same code
 # the app draws with.
-procraft-engine = { path = "../../crates/engine" }
+menrva-engine = { path = "../../crates/engine" }
 
 # In the app, the app decodes pictures (its utilities); built for anything else, this does.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

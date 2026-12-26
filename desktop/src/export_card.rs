@@ -3,7 +3,7 @@
 //! how far it has come, and Cancel; once made the pie is full and a check is drawn in it, then the
 //! card goes. It comes and goes as an alert does, the window dimmed, nothing under it touched.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

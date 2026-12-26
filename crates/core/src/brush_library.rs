@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use procraft_engine::brush::{
+use menrva_engine::brush::{
     Author, Brush, FullGrain, GrainFile, Notches, PressureCurves, ResetPoint, ShapeFile, Source, StockImage,
     StockImages,
 };
-use procraft_engine::brushfile::{self, Texture};
-use procraft_engine::curve::Curve;
-use procraft_engine::geom::Vec2;
-use procraft_engine::library::{BrushSet, SHELF};
+use menrva_engine::brushfile::{self, Texture};
+use menrva_engine::curve::Curve;
+use menrva_engine::geom::Vec2;
+use menrva_engine::library::{BrushSet, SHELF};
 
 use crate::stock_library::{LEGACY_SET, LEGACY_SETS};
 use crate::storage::Unread;
@@ -205,7 +205,7 @@ pub(crate) static BUNDLED_BRUSH_NAMES: LazyLock<BTreeMap<String, BundledBrushNam
     crate::bundled::BUNDLED
         .iter()
         .filter_map(|&(_, bytes)| {
-            let zip = procraft_engine::zip::ZipReader::new(bytes)?;
+            let zip = menrva_engine::zip::ZipReader::new(bytes)?;
             let (set, brushes) = brushfile::read_set(&zip.read(crate::plugin_file::BRUSH_SET)?)?;
             let manifest = crate::plugin_file::read_manifest(&zip.read(crate::plugin_file::MANIFEST)?).ok()?;
             let id = manifest.shape.brushes_id(&manifest.id).to_owned();
@@ -474,7 +474,7 @@ impl Images<'_> {
     /// Bytes kept with a brush (a preview, a picture).
     fn bytes(self, bytes: &std::sync::Arc<[u8]>) -> String {
         match self {
-            Images::Whole => procraft_engine::base64::encode(bytes),
+            Images::Whole => menrva_engine::base64::encode(bytes),
             Images::Told => format!("{:016x}:{}", crate::project::pixels_hash(bytes), bytes.len()),
             Images::Filed(list) => {
                 let name = crate::brush_pictures::bytes_name(bytes);
@@ -1503,7 +1503,7 @@ impl State {
         brush.thumbnail = png(&b.thumbnail);
         brush.engine = b.engine.as_ref().and_then(|(engine, text)| {
             let data = picture(text)?;
-            Some(procraft_engine::brush::OutsideBrush { engine: engine.clone(), data })
+            Some(menrva_engine::brush::OutsideBrush { engine: engine.clone(), data })
         });
         if let Some(h) = b.hardness.filter(|h| h.is_finite()) {
             brush.hardness = h.clamp(0.0, 1.0);
@@ -2386,7 +2386,7 @@ impl CanvasSession {
     /// The set of the name of plugin `id`'s (its file `set`) marked as that plugin's, if the library
     /// has one not marked as anyone's: one it gave before sets were marked. False if none was.
     fn mark_plugin_set(&self, id: &str, set: &[u8]) -> bool {
-        let Some((name, _)) = procraft_engine::zip::ZipReader::new(set).and_then(|zip| brushfile::set_folders(&zip))
+        let Some((name, _)) = menrva_engine::zip::ZipReader::new(set).and_then(|zip| brushfile::set_folders(&zip))
         else {
             return false;
         };
@@ -3152,8 +3152,8 @@ mod keeping {
 
     #[test]
     fn a_librarys_pictures_are_kept_once_in_files_beside_it_and_come_back() {
-        use procraft_engine::brush::{ResetPoint, Source};
-        use procraft_engine::textures::TEXTURE_SIZE;
+        use menrva_engine::brush::{ResetPoint, Source};
+        use menrva_engine::textures::TEXTURE_SIZE;
         let dir = std::env::temp_dir().join(format!(
             "procraft-brushes-pictures-{}-{}",
             std::process::id(),
@@ -3451,14 +3451,14 @@ mod keeping {
 
     /// A brush file of another app's kind holding `strings` beside its name, and no pictures.
     fn other_apps_brush(name: &str, strings: &[(&str, &str)]) -> Vec<u8> {
-        let mut b = procraft_engine::keyed::Builder::new();
+        let mut b = menrva_engine::keyed::Builder::new();
         let root = b.reserve();
         let mut all = vec![("name", b.string(name))];
         for &(key, value) in strings {
             all.push((key, b.string(value)));
         }
         b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], all);
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("Brush.archive", &b.finish(root));
         zip.finish()
     }
@@ -3613,8 +3613,8 @@ mod keeping {
 
     #[test]
     fn a_seconds_own_shape_keeps_its_sizes_through_a_restart() {
-        use procraft_engine::brush::{Brush, Source};
-        use procraft_engine::textures::TEXTURE_SIZE;
+        use menrva_engine::brush::{Brush, Source};
+        use menrva_engine::textures::TEXTURE_SIZE;
         let s = CanvasSession::new(32, 32);
         let round = Brush::round_pen();
         // a second with a shape of its own, its sizes where the round pen's controls sit (so
@@ -3871,7 +3871,7 @@ mod stock {
         assert!(back.changes_from(was).is_empty(), "{:?}", back.changes_from(was));
         assert_eq!(back.secondary.is_some(), was.secondary.is_some());
         let (was, back) = (was.shape.source.as_ref().unwrap(), back.shape.source.as_ref().unwrap());
-        assert!(procraft_engine::brush::Pixels::same(&was.pixels, &back.pixels), "the shipped stand-in, shared");
+        assert!(menrva_engine::brush::Pixels::same(&was.pixels, &back.pixels), "the shipped stand-in, shared");
         assert_eq!(back.stand_in_for, was.stand_in_for);
         // a dual brush's second comes back as its origin's second, sharing its stand-ins too
         let (ds, di) = a
@@ -3889,7 +3889,7 @@ mod stock {
         assert_eq!(back.name, was.name);
         assert!(back.changes_from(was).is_empty(), "{:?}", back.changes_from(was));
         let (was, back) = (was.shape.source.as_ref().unwrap(), back.shape.source.as_ref().unwrap());
-        assert!(procraft_engine::brush::Pixels::same(&was.pixels, &back.pixels));
+        assert!(menrva_engine::brush::Pixels::same(&was.pixels, &back.pixels));
     }
 
     #[test]

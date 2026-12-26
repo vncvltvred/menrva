@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::rewind::{GIVEN_MOST, MARK_EVERY_MS, MARKS_MOST, MARKS_REACH_MS, same};
 use super::smudge::{tile_rect, tiles_of};
-use procraft_engine::geom::IRect;
+use menrva_engine::geom::IRect;
 
 use super::{Canvas, Op, Paced, PacedStamp, StampInstance, copy_at, extent, quad_reach, texture, texture_among};
 

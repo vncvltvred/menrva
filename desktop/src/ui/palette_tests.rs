@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::{PanelRow, Plugins};
+use menrva_core::{PanelRow, Plugins};
 
 use super::reference_tests::Shot;
 

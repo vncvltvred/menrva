@@ -68,9 +68,10 @@ integrate() {
   menu="$DATA/applications/procraft.desktop"
   atomic_entry "$menu" menu_entry "$escaped"
   atomic_entry "$mime" cat -- "$HERE/usr/share/mime/packages/procraft.xml"
-  for icon in "$HERE"/usr/share/icons/hicolor/*/apps/procraft.png; do
+  for icon in "$HERE"/usr/share/icons/hicolor/*/apps/menrva.png; do
     [[ -f "$icon" ]] || continue
     size="$(basename "$(dirname "$(dirname "$icon")")")"
+    atomic_entry "$DATA/icons/hicolor/$size/apps/menrva.png" cat -- "$icon"
     atomic_entry "$DATA/icons/hicolor/$size/apps/procraft.png" cat -- "$icon"
   done
   if [[ -f "$mime" && "$mime" -nt "$DATA/mime/mime.cache" ]] && command -v update-mime-database >/dev/null; then
@@ -81,4 +82,4 @@ integrate() {
   fi
 }
 integrate 2>/dev/null || true
-exec "$HERE/usr/bin/procraft" "$@"
+exec "$HERE/usr/bin/menrva" "$@"

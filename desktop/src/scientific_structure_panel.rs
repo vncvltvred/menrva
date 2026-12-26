@@ -2,7 +2,7 @@
 //! A controlled ROI, alpha rule and existing linear-Y interval list are
 //! retained with each result. No invented semantics/attention or document edits.
 use egui::{Color32, ColorImage, Context, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     ScientificSnapshot, ScientificStamp,
     scientific_analysis::{
         AnalysisOptions, Region,
@@ -426,10 +426,10 @@ fn axis(ui: &mut Ui, label: &str, a: Axis) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procraft_core::scientific_analysis::Encoding;
+    use menrva_core::scientific_analysis::Encoding;
     #[test]
     fn scientific_structure_panel_real_reference_worker_rejects_changed_source() {
-        use procraft_core::{CanvasSession, ScientificSource};
+        use menrva_core::{CanvasSession, ScientificSource};
         use std::io::Cursor;
         let session = CanvasSession::new(4, 1);
         let put = |rgba: Vec<u8>| {

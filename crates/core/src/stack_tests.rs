@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use procraft_engine::document::BlendMode;
-use procraft_engine::formats::{PsdKind, PsdLayer, psd};
+use menrva_engine::document::BlendMode;
+use menrva_engine::formats::{PsdKind, PsdLayer, psd};
 
 use crate::{CanvasSession, PsdOutcome, State, ThumbnailImage, import_psd, prepare_brushes};
 
@@ -58,7 +58,7 @@ fn the_sessions_state_is_small_enough_to_move() {
     let state = std::mem::size_of::<State>();
     let shared = std::mem::size_of::<crate::Shared>();
     // (it holds two brushes by value, the studio's and the one for an empty library)
-    let brush = std::mem::size_of::<procraft_engine::brush::Brush>();
+    let brush = std::mem::size_of::<menrva_engine::brush::Brush>();
     println!(
         "the session's state: {state} bytes ({:.1} KB), a brush {brush} of them twice; all it shares: {shared} bytes",
         state as f64 / 1024.0

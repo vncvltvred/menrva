@@ -7,7 +7,7 @@ use super::{HarmonyKind, MODEL_BUTTON, of_hex, srgb};
 use crate::look::{Weight, argb, pc, text_in};
 use crate::panel::PANEL_TITLE;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, vec2};
-use procraft_core::{
+use menrva_core::{
     colour_education::{HarmonyPattern, HarmonyTarget, LayerComparison, compare_over, harmony_targets},
     munsell::{chips, nearest, notation},
     tr,
@@ -358,7 +358,7 @@ mod tests {
     use super::*;
     use crate::colours::{Colours, Mode, to_hex};
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, pos2};
-    use procraft_core::CanvasSession;
+    use menrva_core::CanvasSession;
     fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
         vec![
             Event::PointerMoved(at),
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn colour_education_native_optics_docked_tab_and_pin_leave_the_actual_document_unchanged(){
         use crate::colours::{Colours,Mode,to_hex};
-        use procraft_core::optical_study::{self as optics,Pattern,Fraction};
+        use menrva_core::optical_study::{self as optics,Pattern,Fraction};
         let ctx=Context::default();crate::look::install_fonts(&ctx);
         let(mut look,mut drop)=(crate::look::Look::default(),crate::colour_drop::ColourDrop::default());
         let session=CanvasSession::new(64,64);let mut colours=Colours::default();
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn colour_education_native_optics_real_cells_pattern_fraction_planes_and_missing_inputs(){
-        use procraft_core::optical_study::{self as optics,Fraction,Pattern,Scale};
+        use menrva_core::optical_study::{self as optics,Fraction,Pattern,Scale};
         use egui::epaint::ClippedShape;
         let ctx=Context::default();crate::look::install_fonts(&ctx);let mut lab=ReferenceLab::default();lab.open=true;
         // Same native ReferenceLab used by all picker placements. A

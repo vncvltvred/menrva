@@ -3,7 +3,7 @@
 //! pad, a canvas of its own painting with the brush as it is being edited. Cancel puts the brush
 //! back as it was; Done keeps the edits.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 #[path="stroke_lab.rs"]
 mod stroke_lab;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use egui::{
     Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, TextureId, Ui, UiBuilder, pos2, vec2,
 };
-use procraft_core::{CanvasSession, PenSample, PointerKind, SourceKind, slider_extras};
+use menrva_core::{CanvasSession, PenSample, PointerKind, SourceKind, slider_extras};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text, text_in};
@@ -138,7 +138,7 @@ static PLUGIN_ROW: Control = Control::Choice("", &[]);
 
 /// The rows the plugins that are on add to the brush studio's Properties, kept with each brush:
 /// each one's label, key and choices.
-pub fn plugin_rows(plugins: &procraft_core::Plugins) -> Vec<(String, String, Vec<String>)> {
+pub fn plugin_rows(plugins: &menrva_core::Plugins) -> Vec<(String, String, Vec<String>)> {
     let on = plugins.plugins().into_iter().filter(|p| p.on && p.problem.is_none());
     on.flat_map(|p| p.brush_controls).map(|c| (c.label, c.key, c.choices)).collect()
 }
@@ -164,9 +164,9 @@ const fn toggle(key: &'static str, label: &'static str) -> Control {
 }
 
 const FILTERING: &[&str] = &[
-    procraft_core::message!("No filtering"),
-    procraft_core::message!("Classic filtering"),
-    procraft_core::message!("Improved filtering"),
+    menrva_core::message!("No filtering"),
+    menrva_core::message!("Classic filtering"),
+    menrva_core::message!("Improved filtering"),
 ];
 
 /// The pages a dual brush's second has: the first alone has the rest, which go for the pair.
@@ -193,211 +193,211 @@ const CALLOUT_INK: u32 = 0xFF1C1C1C;
 
 const PAGES: &[Page] = &[
     Page {
-        name: procraft_core::message!("Stroke path"),
+        name: menrva_core::message!("Stroke path"),
         icon: &icons::STUDIO_STROKE,
         icon_size: 33.0,
         sections: &[Section {
-            title: Some(procraft_core::message!("Stroke properties")),
+            title: Some(menrva_core::message!("Stroke properties")),
             controls: &[
-                slider("spacing", procraft_core::message!("Spacing")),
-                slider("spacing_jitter", procraft_core::message!("Spacing Jitter")),
-                slider("jitter_lateral", procraft_core::message!("Jitter Lateral")),
-                slider("jitter_linear", procraft_core::message!("Jitter Linear")),
-                slider("falloff", procraft_core::message!("Fall off")),
+                slider("spacing", menrva_core::message!("Spacing")),
+                slider("spacing_jitter", menrva_core::message!("Spacing Jitter")),
+                slider("jitter_lateral", menrva_core::message!("Jitter Lateral")),
+                slider("jitter_linear", menrva_core::message!("Jitter Linear")),
+                slider("falloff", menrva_core::message!("Fall off")),
             ],
         }],
     },
     Page {
-        name: procraft_core::message!("Stabilization"),
+        name: menrva_core::message!("Stabilization"),
         icon: &icons::STUDIO_STABILIZE,
         icon_size: 45.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("StreamLine")),
+                title: Some(menrva_core::message!("StreamLine")),
                 controls: &[
-                    slider("streamline", procraft_core::message!("Amount")),
-                    slider("streamline_pressure", procraft_core::message!("Pressure")),
+                    slider("streamline", menrva_core::message!("Amount")),
+                    slider("streamline_pressure", menrva_core::message!("Pressure")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Stabilization")),
-                controls: &[slider("stabilization", procraft_core::message!("Amount"))],
+                title: Some(menrva_core::message!("Stabilization")),
+                controls: &[slider("stabilization", menrva_core::message!("Amount"))],
             },
             Section {
-                title: Some(procraft_core::message!("Motion filtering")),
+                title: Some(menrva_core::message!("Motion filtering")),
                 controls: &[
-                    slider("motion_filtering", procraft_core::message!("Amount")),
-                    slider("motion_expression", procraft_core::message!("Expression")),
+                    slider("motion_filtering", menrva_core::message!("Amount")),
+                    slider("motion_expression", menrva_core::message!("Expression")),
                 ],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Taper"),
+        name: menrva_core::message!("Taper"),
         icon: &icons::STUDIO_TAPER,
         icon_size: 41.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Pressure taper")),
+                title: Some(menrva_core::message!("Pressure taper")),
                 controls: &[
                     Control::TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"),
-                    slider("pen_taper_size", procraft_core::message!("Size")),
-                    slider("pen_taper_opacity", procraft_core::message!("Opacity")),
-                    slider("pen_taper_pressure", procraft_core::message!("Pressure")),
-                    shown("pen_taper_tip", procraft_core::message!("Tip"), Shown::Tip),
-                    toggle("pen_tip_animation", procraft_core::message!("Tip animation")),
+                    slider("pen_taper_size", menrva_core::message!("Size")),
+                    slider("pen_taper_opacity", menrva_core::message!("Opacity")),
+                    slider("pen_taper_pressure", menrva_core::message!("Pressure")),
+                    shown("pen_taper_tip", menrva_core::message!("Tip"), Shown::Tip),
+                    toggle("pen_tip_animation", menrva_core::message!("Tip animation")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Touch taper")),
+                title: Some(menrva_core::message!("Touch taper")),
                 controls: &[
                     Control::TaperBar("touch_taper_start", "touch_taper_end", "touch_taper_link"),
-                    slider("touch_taper_size", procraft_core::message!("Size")),
-                    slider("touch_taper_opacity", procraft_core::message!("Opacity")),
-                    shown("touch_taper_tip", procraft_core::message!("Tip"), Shown::Tip),
+                    slider("touch_taper_size", menrva_core::message!("Size")),
+                    slider("touch_taper_opacity", menrva_core::message!("Opacity")),
+                    shown("touch_taper_tip", menrva_core::message!("Tip"), Shown::Tip),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Taper properties")),
-                controls: &[toggle("classic_taper", procraft_core::message!("Classic taper"))],
+                title: Some(menrva_core::message!("Taper properties")),
+                controls: &[toggle("classic_taper", menrva_core::message!("Classic taper"))],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Shape"),
+        name: menrva_core::message!("Shape"),
         icon: &icons::STUDIO_SHAPE,
         icon_size: 45.0,
         sections: &[
             Section {
                 title: None,
-                controls: &[Control::Source(procraft_core::message!("Shape Source"), SourceKind::Shape)],
+                controls: &[Control::Source(menrva_core::message!("Shape Source"), SourceKind::Shape)],
             },
             Section {
-                title: Some(procraft_core::message!("Input style")),
+                title: Some(menrva_core::message!("Input style")),
                 controls: &[
                     Control::Choice(
                         "input_style",
                         &[
-                            procraft_core::message!("Touch only"),
-                            procraft_core::message!("Azimuth"),
-                            procraft_core::message!("Azimuth and barrel roll"),
+                            menrva_core::message!("Touch only"),
+                            menrva_core::message!("Azimuth"),
+                            menrva_core::message!("Azimuth and barrel roll"),
                         ],
                     ),
                     // only with the barrel roll to follow
                     Control::Toggle(
                         "relative_to_stroke",
-                        procraft_core::message!("Relative to stroke"),
+                        menrva_core::message!("Relative to stroke"),
                         Some(("input_style", 2)),
                     ),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Touch properties")),
-                controls: &[shown("shape_rotation", procraft_core::message!("Rotation"), Shown::Follow)],
+                title: Some(menrva_core::message!("Touch properties")),
+                controls: &[shown("shape_rotation", menrva_core::message!("Rotation"), Shown::Follow)],
             },
             Section {
-                title: Some(procraft_core::message!("Shape properties")),
+                title: Some(menrva_core::message!("Shape properties")),
                 controls: &[
-                    shown("scatter", procraft_core::message!("Scatter"), Shown::Twice),
-                    shown("count", procraft_core::message!("Count"), Shown::Count),
-                    slider("count_jitter", procraft_core::message!("Count jitter")),
-                    toggle("randomized", procraft_core::message!("Randomized")),
-                    toggle("flip_x", procraft_core::message!("Flip X")),
-                    toggle("flip_y", procraft_core::message!("Flip Y")),
+                    shown("scatter", menrva_core::message!("Scatter"), Shown::Twice),
+                    shown("count", menrva_core::message!("Count"), Shown::Count),
+                    slider("count_jitter", menrva_core::message!("Count jitter")),
+                    toggle("randomized", menrva_core::message!("Randomized")),
+                    toggle("flip_x", menrva_core::message!("Flip X")),
+                    toggle("flip_y", menrva_core::message!("Flip Y")),
                     Control::Roundness,
-                    shown("pressure_roundness", procraft_core::message!("Pressure Roundness"), Shown::Both),
-                    shown("tilt_roundness", procraft_core::message!("Tilt roundness"), Shown::Both),
-                    slider("roundness_jitter_y", procraft_core::message!("Roundness Vertical Jitter")),
-                    slider("roundness_jitter_x", procraft_core::message!("Roundness Horizontal Jitter")),
+                    shown("pressure_roundness", menrva_core::message!("Pressure Roundness"), Shown::Both),
+                    shown("tilt_roundness", menrva_core::message!("Tilt roundness"), Shown::Both),
+                    slider("roundness_jitter_y", menrva_core::message!("Roundness Vertical Jitter")),
+                    slider("roundness_jitter_x", menrva_core::message!("Roundness Horizontal Jitter")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Shape filtering")),
+                title: Some(menrva_core::message!("Shape filtering")),
                 controls: &[Control::Choice("shape_filtering", FILTERING)],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Grain"),
+        name: menrva_core::message!("Grain"),
         icon: &icons::STUDIO_GRAIN,
         icon_size: 45.0,
         sections: &[
             Section {
                 title: None,
-                controls: &[Control::Source(procraft_core::message!("Grain Source"), SourceKind::Grain)],
+                controls: &[Control::Source(menrva_core::message!("Grain Source"), SourceKind::Grain)],
             },
             Section {
-                title: Some(procraft_core::message!("Grain behavior")),
+                title: Some(menrva_core::message!("Grain behavior")),
                 controls: &[
                     Control::Kinds(
                         "grain_behavior",
                         &[
-                            (&icons::GRAIN_MOVING, procraft_core::message!("Moving")),
-                            (&icons::GRAIN_TEXTURIZED, procraft_core::message!("Texturized")),
+                            (&icons::GRAIN_MOVING, menrva_core::message!("Moving")),
+                            (&icons::GRAIN_TEXTURIZED, menrva_core::message!("Texturized")),
                         ],
                     ),
-                    shown("grain_movement", procraft_core::message!("Movement"), Shown::Movement),
-                    slider("grain_scale", procraft_core::message!("Scale")),
-                    shown("grain_zoom", procraft_core::message!("Zoom"), Shown::Zoom),
-                    shown("grain_rotation", procraft_core::message!("Rotation"), Shown::Follow),
-                    slider("grain_depth", procraft_core::message!("Depth")),
-                    slider("grain_depth_min", procraft_core::message!("Depth minimum")),
-                    slider("grain_depth_jitter", procraft_core::message!("Depth jitter")),
-                    toggle("grain_offset_jitter", procraft_core::message!("Offset jitter")),
-                    Control::Picker("grain_blend", procraft_core::message!("Blend mode")),
-                    shown("grain_brightness", procraft_core::message!("Brightness"), Shown::Both),
-                    shown("grain_contrast", procraft_core::message!("Contrast"), Shown::Both),
+                    shown("grain_movement", menrva_core::message!("Movement"), Shown::Movement),
+                    slider("grain_scale", menrva_core::message!("Scale")),
+                    shown("grain_zoom", menrva_core::message!("Zoom"), Shown::Zoom),
+                    shown("grain_rotation", menrva_core::message!("Rotation"), Shown::Follow),
+                    slider("grain_depth", menrva_core::message!("Depth")),
+                    slider("grain_depth_min", menrva_core::message!("Depth minimum")),
+                    slider("grain_depth_jitter", menrva_core::message!("Depth jitter")),
+                    toggle("grain_offset_jitter", menrva_core::message!("Offset jitter")),
+                    Control::Picker("grain_blend", menrva_core::message!("Blend mode")),
+                    shown("grain_brightness", menrva_core::message!("Brightness"), Shown::Both),
+                    shown("grain_contrast", menrva_core::message!("Contrast"), Shown::Both),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Grain filtering")),
+                title: Some(menrva_core::message!("Grain filtering")),
                 controls: &[Control::Choice("grain_filtering", FILTERING)],
             },
             Section {
-                title: Some(procraft_core::message!("3D grain behaviour")),
-                controls: &[toggle("grain_follows_camera", procraft_core::message!("Grain follows camera"))],
+                title: Some(menrva_core::message!("3D grain behaviour")),
+                controls: &[toggle("grain_follows_camera", menrva_core::message!("Grain follows camera"))],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Rendering"),
+        name: menrva_core::message!("Rendering"),
         icon: &icons::STUDIO_RENDERING,
         icon_size: 37.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Rendering mode")),
+                title: Some(menrva_core::message!("Rendering mode")),
                 controls: &[Control::Choice(
                     "rendering_mode",
                     &[
-                        procraft_core::message!("Light Glaze"),
-                        procraft_core::message!("Uniformed Glaze"),
-                        procraft_core::message!("Intense Glaze"),
-                        procraft_core::message!("Heavy Glaze"),
-                        procraft_core::message!("Uniform Blending"),
-                        procraft_core::message!("Intense Blending"),
+                        menrva_core::message!("Light Glaze"),
+                        menrva_core::message!("Uniformed Glaze"),
+                        menrva_core::message!("Intense Glaze"),
+                        menrva_core::message!("Heavy Glaze"),
+                        menrva_core::message!("Uniform Blending"),
+                        menrva_core::message!("Intense Blending"),
                     ],
                 )],
             },
             Section {
-                title: Some(procraft_core::message!("Blending")),
+                title: Some(menrva_core::message!("Blending")),
                 controls: &[
-                    slider("flow", procraft_core::message!("Flow")),
-                    slider("wet_edges", procraft_core::message!("Wet edges")),
-                    slider("burnt_edges", procraft_core::message!("Burnt edges")),
-                    Control::Picker("burnt_blend", procraft_core::message!("Burnt edges mode")),
-                    Control::Picker("blend_mode", procraft_core::message!("Blend mode")),
-                    toggle("luminance_blending", procraft_core::message!("Luminance blending")),
-                    toggle("alpha_threshold", procraft_core::message!("Alpha Threshold")),
+                    slider("flow", menrva_core::message!("Flow")),
+                    slider("wet_edges", menrva_core::message!("Wet edges")),
+                    slider("burnt_edges", menrva_core::message!("Burnt edges")),
+                    Control::Picker("burnt_blend", menrva_core::message!("Burnt edges mode")),
+                    Control::Picker("blend_mode", menrva_core::message!("Blend mode")),
+                    toggle("luminance_blending", menrva_core::message!("Luminance blending")),
+                    toggle("alpha_threshold", menrva_core::message!("Alpha Threshold")),
                     Control::Slider(
                         "alpha_threshold_amount",
-                        procraft_core::message!("Threshold Amount"),
+                        menrva_core::message!("Threshold Amount"),
                         Shown::Percent,
                         Some(("alpha_threshold", 1)),
                     ),
                     // only for a brush paired with another, which none are yet
                     Control::Toggle(
                         "classic_combine",
-                        procraft_core::message!("Classic Normal Combine mode"),
+                        menrva_core::message!("Classic Normal Combine mode"),
                         Some(("dual_brush", 1)),
                     ),
                 ],
@@ -405,232 +405,232 @@ const PAGES: &[Page] = &[
         ],
     },
     Page {
-        name: procraft_core::message!("Wet Mix"),
+        name: menrva_core::message!("Wet Mix"),
         icon: &icons::STUDIO_WET,
         icon_size: 45.0,
         sections: &[Section {
-            title: Some(procraft_core::message!("Wet mix")),
+            title: Some(menrva_core::message!("Wet mix")),
             controls: &[
-                slider("wet_dilution", procraft_core::message!("Dilution")),
-                shown("wet_charge", procraft_core::message!("Charge"), Shown::Charge),
-                slider("wet_attack", procraft_core::message!("Attack")),
-                slider("wet_pull", procraft_core::message!("Pull")),
-                shown("wet_grade", procraft_core::message!("Grade"), Shown::Grade),
-                slider("wet_blur", procraft_core::message!("Blur")),
-                slider("wet_blur_jitter", procraft_core::message!("Blur jitter")),
-                slider("wet_jitter", procraft_core::message!("Wetness jitter")),
+                slider("wet_dilution", menrva_core::message!("Dilution")),
+                shown("wet_charge", menrva_core::message!("Charge"), Shown::Charge),
+                slider("wet_attack", menrva_core::message!("Attack")),
+                slider("wet_pull", menrva_core::message!("Pull")),
+                shown("wet_grade", menrva_core::message!("Grade"), Shown::Grade),
+                slider("wet_blur", menrva_core::message!("Blur")),
+                slider("wet_blur_jitter", menrva_core::message!("Blur jitter")),
+                slider("wet_jitter", menrva_core::message!("Wetness jitter")),
             ],
         }],
     },
     Page {
-        name: procraft_core::message!("Color dynamics"),
+        name: menrva_core::message!("Color dynamics"),
         icon: &icons::STUDIO_COLOR,
         icon_size: 41.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Stamp color jitter")),
+                title: Some(menrva_core::message!("Stamp color jitter")),
                 controls: &[
-                    slider("stamp_hue", procraft_core::message!("Hue")),
-                    slider("stamp_saturation", procraft_core::message!("Saturation")),
-                    slider("stamp_lightness", procraft_core::message!("Lightness")),
-                    slider("stamp_darkness", procraft_core::message!("Darkness")),
-                    slider("stamp_secondary", procraft_core::message!("Secondary color")),
+                    slider("stamp_hue", menrva_core::message!("Hue")),
+                    slider("stamp_saturation", menrva_core::message!("Saturation")),
+                    slider("stamp_lightness", menrva_core::message!("Lightness")),
+                    slider("stamp_darkness", menrva_core::message!("Darkness")),
+                    slider("stamp_secondary", menrva_core::message!("Secondary color")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Stroke color jitter")),
+                title: Some(menrva_core::message!("Stroke color jitter")),
                 controls: &[
-                    slider("stroke_hue", procraft_core::message!("Hue")),
-                    slider("stroke_saturation", procraft_core::message!("Saturation")),
-                    slider("stroke_lightness", procraft_core::message!("Lightness")),
-                    slider("stroke_darkness", procraft_core::message!("Darkness")),
-                    slider("stroke_secondary", procraft_core::message!("Secondary color")),
+                    slider("stroke_hue", menrva_core::message!("Hue")),
+                    slider("stroke_saturation", menrva_core::message!("Saturation")),
+                    slider("stroke_lightness", menrva_core::message!("Lightness")),
+                    slider("stroke_darkness", menrva_core::message!("Darkness")),
+                    slider("stroke_secondary", menrva_core::message!("Secondary color")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Color pressure")),
+                title: Some(menrva_core::message!("Color pressure")),
                 controls: &[
-                    shown("pressure_hue", procraft_core::message!("Hue"), Shown::Both),
-                    shown("pressure_saturation", procraft_core::message!("Saturation"), Shown::Both),
-                    shown("pressure_brightness", procraft_core::message!("Brightness"), Shown::Both),
-                    slider("pressure_secondary", procraft_core::message!("Secondary Color")),
+                    shown("pressure_hue", menrva_core::message!("Hue"), Shown::Both),
+                    shown("pressure_saturation", menrva_core::message!("Saturation"), Shown::Both),
+                    shown("pressure_brightness", menrva_core::message!("Brightness"), Shown::Both),
+                    slider("pressure_secondary", menrva_core::message!("Secondary Color")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Color tilt")),
+                title: Some(menrva_core::message!("Color tilt")),
                 controls: &[
-                    shown("tilt_hue", procraft_core::message!("Hue"), Shown::Both),
-                    shown("tilt_saturation", procraft_core::message!("Saturation"), Shown::Both),
-                    shown("tilt_brightness", procraft_core::message!("Brightness"), Shown::Both),
-                    slider("tilt_secondary", procraft_core::message!("Secondary Color")),
+                    shown("tilt_hue", menrva_core::message!("Hue"), Shown::Both),
+                    shown("tilt_saturation", menrva_core::message!("Saturation"), Shown::Both),
+                    shown("tilt_brightness", menrva_core::message!("Brightness"), Shown::Both),
+                    slider("tilt_secondary", menrva_core::message!("Secondary Color")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Color barrel roll")),
+                title: Some(menrva_core::message!("Color barrel roll")),
                 controls: &[
-                    slider("roll_hue", procraft_core::message!("Hue")),
-                    slider("roll_saturation", procraft_core::message!("Saturation")),
-                    slider("roll_brightness", procraft_core::message!("Brightness")),
-                    slider("roll_secondary", procraft_core::message!("Secondary Color")),
+                    slider("roll_hue", menrva_core::message!("Hue")),
+                    slider("roll_saturation", menrva_core::message!("Saturation")),
+                    slider("roll_brightness", menrva_core::message!("Brightness")),
+                    slider("roll_secondary", menrva_core::message!("Secondary Color")),
                 ],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Dynamics"),
+        name: menrva_core::message!("Dynamics"),
         icon: &icons::STUDIO_DYNAMICS,
         icon_size: 37.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Speed")),
+                title: Some(menrva_core::message!("Speed")),
                 controls: &[
-                    shown("speed_size", procraft_core::message!("Size"), Shown::Both),
-                    shown("speed_opacity", procraft_core::message!("Opacity"), Shown::Both),
-                    slider("speed_spacing", procraft_core::message!("Spacing")),
+                    shown("speed_size", menrva_core::message!("Size"), Shown::Both),
+                    shown("speed_opacity", menrva_core::message!("Opacity"), Shown::Both),
+                    slider("speed_spacing", menrva_core::message!("Spacing")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Jitter")),
+                title: Some(menrva_core::message!("Jitter")),
                 controls: &[
-                    slider("jitter_size", procraft_core::message!("Size")),
-                    slider("jitter_opacity", procraft_core::message!("Opacity")),
+                    slider("jitter_size", menrva_core::message!("Size")),
+                    slider("jitter_opacity", menrva_core::message!("Opacity")),
                 ],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Stylus"),
+        name: menrva_core::message!("Stylus"),
         icon: &icons::STUDIO_STYLUS,
         icon_size: 43.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Pressure")),
+                title: Some(menrva_core::message!("Pressure")),
                 controls: &[
                     Control::PressureCurve,
-                    shown("pressure_size", procraft_core::message!("Size"), Shown::Both),
-                    slider("pressure_flow", procraft_core::message!("Opacity")),
-                    shown("pressure_opacity", procraft_core::message!("Flow"), Shown::Both),
-                    slider("pressure_bleed", procraft_core::message!("Bleed")),
-                    toggle("pressure_bleed_preserve", procraft_core::message!("Protect full pressure")),
+                    shown("pressure_size", menrva_core::message!("Size"), Shown::Both),
+                    slider("pressure_flow", menrva_core::message!("Opacity")),
+                    shown("pressure_opacity", menrva_core::message!("Flow"), Shown::Both),
+                    slider("pressure_bleed", menrva_core::message!("Bleed")),
+                    toggle("pressure_bleed_preserve", menrva_core::message!("Protect full pressure")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Tilt")),
+                title: Some(menrva_core::message!("Tilt")),
                 controls: &[
                     Control::TiltAngle,
-                    slider("tilt_opacity", procraft_core::message!("Opacity")),
-                    slider("tilt_gradation", procraft_core::message!("Gradation")),
-                    slider("tilt_bleed", procraft_core::message!("Bleed")),
-                    slider("tilt_size", procraft_core::message!("Size")),
-                    toggle("tilt_size_compression", procraft_core::message!("Size compression")),
+                    slider("tilt_opacity", menrva_core::message!("Opacity")),
+                    slider("tilt_gradation", menrva_core::message!("Gradation")),
+                    slider("tilt_bleed", menrva_core::message!("Bleed")),
+                    slider("tilt_size", menrva_core::message!("Size")),
+                    toggle("tilt_size_compression", menrva_core::message!("Size compression")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Barrel roll")),
+                title: Some(menrva_core::message!("Barrel roll")),
                 controls: &[
-                    shown("roll_size", procraft_core::message!("Size"), Shown::Both),
-                    slider("roll_opacity", procraft_core::message!("Opacity")),
-                    slider("roll_bleed", procraft_core::message!("Bleed")),
+                    shown("roll_size", menrva_core::message!("Size"), Shown::Both),
+                    slider("roll_opacity", menrva_core::message!("Opacity")),
+                    slider("roll_bleed", menrva_core::message!("Bleed")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Cursor outline")),
+                title: Some(menrva_core::message!("Cursor outline")),
                 controls: &[Control::Choice(
                     "cursor_outline",
                     &[
-                        procraft_core::message!("None"),
-                        procraft_core::message!("Contrast"),
-                        procraft_core::message!("Active color"),
+                        menrva_core::message!("None"),
+                        menrva_core::message!("Contrast"),
+                        menrva_core::message!("Active color"),
                     ],
                 )],
             },
             Section {
-                title: Some(procraft_core::message!("Hover")),
-                controls: &[slider("hover_pressure", procraft_core::message!("Estimated pressure"))],
+                title: Some(menrva_core::message!("Hover")),
+                controls: &[slider("hover_pressure", menrva_core::message!("Estimated pressure"))],
             },
             Section {
-                title: Some(procraft_core::message!("Hover fill")),
+                title: Some(menrva_core::message!("Hover fill")),
                 controls: &[Control::Choice(
                     "hover_fill",
                     &[
-                        procraft_core::message!("None"),
-                        procraft_core::message!("Shape"),
-                        procraft_core::message!("All"),
+                        menrva_core::message!("None"),
+                        menrva_core::message!("Shape"),
+                        menrva_core::message!("All"),
                     ],
                 )],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Properties"),
+        name: menrva_core::message!("Properties"),
         icon: &icons::STUDIO_PROPERTIES,
         icon_size: 49.0,
         sections: &[
             Section {
-                title: Some(procraft_core::message!("Brush properties")),
+                title: Some(menrva_core::message!("Brush properties")),
                 controls: &[
-                    toggle("orient_to_screen", procraft_core::message!("Orient to screen")),
-                    slider("smudge_pull", procraft_core::message!("Smudge Pull")),
+                    toggle("orient_to_screen", menrva_core::message!("Orient to screen")),
+                    slider("smudge_pull", menrva_core::message!("Smudge Pull")),
                 ],
             },
             Section {
-                title: Some(procraft_core::message!("Brush behavior")),
+                title: Some(menrva_core::message!("Brush behavior")),
                 controls: &[
-                    shown("max_size", procraft_core::message!("Maximum size"), Shown::Size),
-                    shown("min_size", procraft_core::message!("Minimum size"), Shown::Size),
-                    slider("max_opacity", procraft_core::message!("Maximum opacity")),
-                    slider("min_opacity", procraft_core::message!("Minimum opacity")),
+                    shown("max_size", menrva_core::message!("Maximum size"), Shown::Size),
+                    shown("min_size", menrva_core::message!("Minimum size"), Shown::Size),
+                    slider("max_opacity", menrva_core::message!("Maximum opacity")),
+                    slider("min_opacity", menrva_core::message!("Minimum opacity")),
                 ],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("Materials"),
+        name: menrva_core::message!("Materials"),
         icon: &icons::STUDIO_MATERIALS,
         icon_size: 29.0,
         sections: &[Section {
             title: Some("3D Materials"),
             controls: &[
                 Control::Disclosure(
-                    procraft_core::message!("Metallic"),
+                    menrva_core::message!("Metallic"),
                     &[
-                        shown("metallic_amount", procraft_core::message!("Amount"), Shown::Metal),
-                        Control::Source(procraft_core::message!("Metallic Source"), SourceKind::Metallic),
-                        slider("metallic_scale", procraft_core::message!("Scale")),
+                        shown("metallic_amount", menrva_core::message!("Amount"), Shown::Metal),
+                        Control::Source(menrva_core::message!("Metallic Source"), SourceKind::Metallic),
+                        slider("metallic_scale", menrva_core::message!("Scale")),
                     ],
                 ),
                 Control::Disclosure(
-                    procraft_core::message!("Roughness"),
+                    menrva_core::message!("Roughness"),
                     &[
-                        shown("roughness_amount", procraft_core::message!("Amount"), Shown::Gloss),
-                        Control::Source(procraft_core::message!("Roughness Source"), SourceKind::Roughness),
-                        slider("roughness_scale", procraft_core::message!("Scale")),
+                        shown("roughness_amount", menrva_core::message!("Amount"), Shown::Gloss),
+                        Control::Source(menrva_core::message!("Roughness Source"), SourceKind::Roughness),
+                        slider("roughness_scale", menrva_core::message!("Scale")),
                     ],
                 ),
             ],
         }],
     },
     Page {
-        name: procraft_core::message!("Preview"),
+        name: menrva_core::message!("Preview"),
         icon: &icons::STUDIO_PREVIEW,
         icon_size: 45.0,
         sections: &[
-            Section { title: Some(procraft_core::message!("Preview render")), controls: &[Control::PreviewCard,Control::StrokeLab] },
+            Section { title: Some(menrva_core::message!("Preview render")), controls: &[Control::PreviewCard,Control::StrokeLab] },
             Section {
-                title: Some(procraft_core::message!("Preview properties")),
+                title: Some(menrva_core::message!("Preview properties")),
                 controls: &[
-                    toggle("preview_stamp", procraft_core::message!("Use stamp preview")),
-                    slider("preview_size", procraft_core::message!("Size")),
-                    slider("preview_pressure_min", procraft_core::message!("Pressure Minimum")),
-                    shown("preview_pressure_scale", procraft_core::message!("Pressure Scale"), Shown::Double),
-                    toggle("preview_wet_mix", procraft_core::message!("Wet Mix")),
-                    shown("preview_tilt_offset", procraft_core::message!("Tilt angle"), Shown::Both),
+                    toggle("preview_stamp", menrva_core::message!("Use stamp preview")),
+                    slider("preview_size", menrva_core::message!("Size")),
+                    slider("preview_pressure_min", menrva_core::message!("Pressure Minimum")),
+                    shown("preview_pressure_scale", menrva_core::message!("Pressure Scale"), Shown::Double),
+                    toggle("preview_wet_mix", menrva_core::message!("Wet Mix")),
+                    shown("preview_tilt_offset", menrva_core::message!("Tilt angle"), Shown::Both),
                 ],
             },
         ],
     },
     Page {
-        name: procraft_core::message!("About this brush"),
+        name: menrva_core::message!("About this brush"),
         icon: &icons::STUDIO_ABOUT,
         icon_size: 45.0,
         sections: &[Section { title: None, controls: &[Control::About] }],
@@ -1001,7 +1001,7 @@ impl Studio {
         let screen=ctx.content_rect();
         let combined=PAGES.get(self.tab).is_some_and(|p|p.name=="Preview");
         let parts=self.parts_stale && self.dual && (self.part_cards.is_some() ||
-            side_by_side(screen.width(),screen.height()) || procraft_core::studio_pages_named(screen.width()));
+            side_by_side(screen.width(),screen.height()) || menrva_core::studio_pages_named(screen.width()));
         let due=combined.then_some(self.preview_due).flatten();
         if due.is_none()&&!parts{return;}
         // Keep at most one sample job per studio, even across Close/Begin. A held
@@ -1107,7 +1107,7 @@ impl Studio {
                 }
             }
             let mode = session.studio_combine_mode();
-            let name = procraft_core::combine_blend_modes()
+            let name = menrva_core::combine_blend_modes()
                 .into_iter()
                 .find(|m| m.id == mode)
                 .map_or_else(String::new, |m| m.label);
@@ -1273,7 +1273,7 @@ impl Studio {
             ui.allocate_rect(screen, Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0, argb(BACK));
             // a wide window upright lists the pages by name, as side by side
-            let named = wide || procraft_core::studio_pages_named(screen.width());
+            let named = wide || menrva_core::studio_pages_named(screen.width());
             let (pages, settings, pad) = if wide {
                 let card = Rect::from_min_max(
                     screen.min + vec2(10.0, 10.0),
@@ -1618,7 +1618,7 @@ impl Studio {
                     let hit = Rect::from_min_size(at, vec2(63.0, 28.0));
                     let response=ui.interact(hit, ui.scope_id().with(("toggle", key)), Sense::click());
                     let response=if *key=="pressure_bleed_preserve" {
-                        response.on_hover_text(tr(procraft_core::message!("Off keeps Reference bleed. On retains full-pressure coverage and soft rims in ordinary native Paint/Erase, including wet paint. Does not change Smudge, plugin brushes or separate material transport.")))
+                        response.on_hover_text(tr(menrva_core::message!("Off keeps Reference bleed. On retains full-pressure coverage and soft rims in ordinary native Paint/Erase, including wet paint. Does not change Smudge, plugin brushes or separate material transport.")))
                     } else {response};
                     if response.clicked() {
                         self.set(session, key, if on { 0.0 } else { 1.0 });
@@ -2171,8 +2171,8 @@ impl Studio {
             Some(t) => circle_image(ui, t.id(), face, 48.0),
             None => look.icon(ui, &icons::BRUSH, face, 56.0, argb(DIM)),
         }
-        let author = if about.author.trim().is_empty() { tr("ProCraft") } else { about.author.trim() };
-        let name = procraft_core::trf("Made by {0}", &[("0", &author)]);
+        let author = if about.author.trim().is_empty() { tr("Menrva") } else { about.author.trim() };
+        let name = menrva_core::trf("Made by {0}", &[("0", &author)]);
         let at = pos2(card.center().x, face.y + 48.0 + 21.0 + 12.0);
         let room = card.width() - 32.0;
         text_in(ui.painter(), at, Align2::CENTER_CENTER, &name, 20.0, Weight::Regular, argb(ABOUT_NAME), room);
@@ -2224,7 +2224,7 @@ impl Studio {
                 ui.painter(),
                 at,
                 Align2::LEFT_CENTER,
-                &procraft_core::trf("Last reset point: {0}", &[("0", &day)]),
+                &menrva_core::trf("Last reset point: {0}", &[("0", &day)]),
                 13.0,
                 Weight::Regular,
                 argb(ABOUT_ROW_INK),
@@ -2332,11 +2332,11 @@ fn part_previews(session:&Arc<CanvasSession>)->Option<std::sync::mpsc::Receiver<
 /// leaves out).
 fn blend_name(key: &str, value: f32) -> String {
     let modes =
-        if key == "grain_blend" { procraft_core::grain_blend_modes() } else { procraft_core::brush_blend_modes() };
+        if key == "grain_blend" { menrva_core::grain_blend_modes() } else { menrva_core::brush_blend_modes() };
     let n = value.round() as u32;
     modes
         .into_iter()
-        .chain(procraft_core::blend_modes())
+        .chain(menrva_core::blend_modes())
         .find(|m| m.id == n)
         .map_or_else(|| tr("Normal").to_owned(), |m| m.label)
 }
@@ -2431,8 +2431,8 @@ struct SliderHit {
 
 /// The taper bars' switch linking their ends.
 static LINK_TIPS: [Control; 2] = [
-    Control::Toggle("pen_taper_link", procraft_core::message!("Link tip sizes"), None),
-    Control::Toggle("touch_taper_link", procraft_core::message!("Link tip sizes"), None),
+    Control::Toggle("pen_taper_link", menrva_core::message!("Link tip sizes"), None),
+    Control::Toggle("touch_taper_link", menrva_core::message!("Link tip sizes"), None),
 ];
 
 /// How far in from the row's ends the taper handles stop: where the sliders' knobs do.
@@ -2926,9 +2926,9 @@ impl Studio {
         let Some((key, centre, fresh)) = self.blend_list else { return };
         let combining = key == COMBINE_MODE;
         let modes = match key {
-            "grain_blend" => procraft_core::grain_blend_modes(),
-            COMBINE_MODE => procraft_core::combine_blend_modes(),
-            _ => procraft_core::brush_blend_modes(),
+            "grain_blend" => menrva_core::grain_blend_modes(),
+            COMBINE_MODE => menrva_core::combine_blend_modes(),
+            _ => menrva_core::brush_blend_modes(),
         };
         let current = if combining { session.studio_combine_mode() } else { self.value(key).round() as u32 };
         let chosen = modes.iter().position(|m| m.id == current).unwrap_or(0);
@@ -3120,7 +3120,7 @@ mod tests {
     #[test]
     fn actual_studio_spacing_drag_draws_the_confirmed_value_in_that_frame() {
         let session=CanvasSession::new(64,64);
-        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
+        let gpu=menrva_gpu::Gpu::headless().expect("native GPU required");
         session.use_gpu(gpu.clone());
         let plain=session.brush_library().into_iter().flat_map(|s|s.brushes)
             .find(|b|b.name=="Round Pen").expect("actual stock Round Pen");
@@ -3265,7 +3265,7 @@ mod tests {
 
     #[test]
     fn native_studio_sample_workers_only_visible_and_stale_generation_never_published(){
-        let gpu=procraft_gpu::Gpu::headless().expect("native GPU required");
+        let gpu=menrva_gpu::Gpu::headless().expect("native GPU required");
         let session=CanvasSession::new(64,64);
         session.use_gpu(gpu.clone());
         let plain=session.brush_library().into_iter().flat_map(|s|s.brushes).find(|b|b.name=="Round Pen").expect("actual ordinary stock brush");

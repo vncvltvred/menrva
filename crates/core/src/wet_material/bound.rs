@@ -6,8 +6,8 @@ use crate::oil_curing::{self as chemistry, Environment, Formulation};
 use crate::oil_curing_cohorts::{self as age, Layer as Book};
 use crate::spectral_palette::{self as spectral, Palette};
 use crate::oil_render::{self,Renderer};
-use procraft_engine::{document::Document,material_binding::{BlobKind,BlobRef,MaterialBinding}};
-use procraft_gpu::{Canvas,Gpu,STORE_OIL_BOUND};
+use menrva_engine::{document::Document,material_binding::{BlobKind,BlobRef,MaterialBinding}};
+use menrva_gpu::{Canvas,Gpu,STORE_OIL_BOUND};
 use std::{collections::HashSet,sync::Arc};
 
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -119,7 +119,7 @@ fn make_binding(layer:LayerId,palette:&Palette,prior:Option<&MaterialBinding>,bo
     Ok(next)
 }
 fn read_full(canvas:&Canvas,gpu:&Gpu,layer:LayerId,expected:&MaterialBinding)
-    ->Result<procraft_gpu::OilMaterialRead,String>{
+    ->Result<menrva_gpu::OilMaterialRead,String>{
     let(w,h)=canvas.size();
     // Borrow the seven actual full planes from this exact single capture for
     // book validation and ROI extraction. No second full CPU copy and no new

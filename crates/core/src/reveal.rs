@@ -8,8 +8,8 @@ use std::f32::consts::PI;
 use std::time::Duration;
 use std::time::Instant;
 
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::view::View;
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::view::View;
 
 /// The hole at first: a circle this many points round the point the colour landed on.
 const START: f32 = 10.0;
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn each_frame_tests_few_of_the_veil_s_pixels_against_the_hole() {
-        use procraft_gpu::{VeilCell, VeilCells};
+        use menrva_gpu::{VeilCell, VeilCells};
         let (view, _, drop) = fitted();
         // a target pixel in canvas pixels: the hole's edge is smoothed over that
         let margin = 1.0 / view.to_screen().scale_factor();

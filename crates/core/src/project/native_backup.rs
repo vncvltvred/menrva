@@ -8,7 +8,7 @@
 //! admission before a fresh Gallery project can become visible.
 
 use super::{ArtworkFile,CanvasSession,FORMAT,VERSION,history_file,pixels_hash};
-use procraft_engine::{document::{Document,LayerId},zip::{ZipReader,ZipWriter}};
+use menrva_engine::{document::{Document,LayerId},zip::{ZipReader,ZipWriter}};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeSet,HashMap},fs,io::{Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
@@ -259,7 +259,7 @@ mod strict_png_tests{
             out.extend_from_slice(&(body.len()as u32).to_be_bytes());
             let from=out.len();
             out.extend_from_slice(b"IDAT");out.extend_from_slice(body);
-            let crc=procraft_engine::zip::crc32(&out[from..]);
+            let crc=menrva_engine::zip::crc32(&out[from..]);
             out.extend_from_slice(&crc.to_be_bytes());
             out.extend_from_slice(&good[at+12+len..]);out
         };
@@ -352,7 +352,7 @@ fn plan_from(root:&Path,history_root:&Path,cancelled:&dyn Fn()->bool)->Result<Pl
         if let Some(path)=store{
             let bytes=read_exact_file(&path,MAX_ENTRY)?;
             let opened=crate::layer_store::decode(&bytes,size).ok_or_else(||invalid("invalid current private material store"))?;
-            if !procraft_gpu::is_material_kind(opened.kind)||!crate::layer_store::oil_encoding(doc)
+            if !menrva_gpu::is_material_kind(opened.kind)||!crate::layer_store::oil_encoding(doc)
                 ||opened.bound_owner.is_some_and(|owner|owner!=id)||hashes.get(&id)!=Some(&opened.layer_hash){
                 return Err(invalid("private store does not match its actual pixel/owner/profile"));
             }

@@ -11,7 +11,7 @@ use crate::Gpu;
 use crate::stale::ClearedTogether;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use procraft_engine::geom::IRect;
+use menrva_engine::geom::IRect;
 
 use super::smudge::{Tile, tile_rect, tiles_of};
 use super::{
@@ -367,7 +367,7 @@ impl Canvas {
 
     /// Whether the open stroke painting in place into `target` keeps what its tip laid in place
     /// writes (see [`Canvas::save_in_place_tip`]): the tip's stamps are laid only then.
-    pub(super) fn keeps_in_place_tip(&self, target: procraft_engine::document::LayerId) -> bool {
+    pub(super) fn keeps_in_place_tip(&self, target: menrva_engine::document::LayerId) -> bool {
         self.smudge.as_ref().is_some_and(|s| s.layer == target && s.rewind.as_ref().is_some_and(|r| r.tip.is_some()))
     }
 

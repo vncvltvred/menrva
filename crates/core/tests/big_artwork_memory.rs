@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_core::CanvasSession;
-use procraft_engine::document::Document;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::CanvasSession;
+use menrva_engine::document::Document;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -247,7 +247,7 @@ fn show(art: &Art, s: &CanvasSession, gpu: &Gpu) {
             &view,
             wgpu::TextureFormat::Rgba8Unorm,
             art.screen,
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             Instant::now(),
         );
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
@@ -307,7 +307,7 @@ fn measured_gpu() -> Option<Gpu> {
         eprintln!("skipped: the GPU's memory can't be told");
         return None;
     }
-    procraft_core::keep_device(&gpu);
+    menrva_core::keep_device(&gpu);
     Some(gpu)
 }
 
@@ -328,8 +328,8 @@ fn prepared(art: &Art) -> (PathBuf, PathBuf, PathBuf) {
     let out = root.join(format!("{} out", art.name));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
-    procraft_core::set_layer_budget(art.ram / 2);
-    procraft_core::set_resident_budget(art.ram / 4);
+    menrva_core::set_layer_budget(art.ram / 2);
+    menrva_core::set_resident_budget(art.ram / 4);
     eprintln!("budgets: layers {:.0} MB, their textures {:.0} MB", mb(art.ram / 2), mb(art.ram / 4));
     (root, dir, out)
 }
@@ -380,7 +380,7 @@ fn a_big_artwork_opens_and_exports_within_its_budget() {
     }
 
     // with no budget (every layer on the GPU), for the files as they should be
-    procraft_core::set_resident_budget(0);
+    menrva_core::set_resident_budget(0);
     let s = CanvasSession::open(art_path.clone()).unwrap();
     s.use_gpu(gpu.clone());
     show(&A4, &s, &gpu);
@@ -397,7 +397,7 @@ fn a_big_artwork_opens_and_exports_within_its_budget() {
         }
     }
     drop(s);
-    procraft_core::set_resident_budget(A4.ram / 4);
+    menrva_core::set_resident_budget(A4.ram / 4);
     if std::env::var_os("BIG_ARTWORK_DIR").is_none() {
         let _ = std::fs::remove_dir_all(&root);
     }

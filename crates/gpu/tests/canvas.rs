@@ -1,16 +1,16 @@
 //! The canvas on a real GPU (skipped where the machine has none).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::brush::{Brush, Rendering, Shape, Source, Taper};
-use procraft_engine::document::Document;
-use procraft_engine::geom::{Homography, Vec2};
-use procraft_engine::input::{Pointer, Sample};
-use procraft_engine::profile::Profile;
-use procraft_engine::stroke::{PickUp, Warp, WarpKind};
-use procraft_engine::stroke::{Stamp, StrokeBuilder, Tint};
-use procraft_engine::textures::TEXTURE_SIZE;
-use procraft_engine::view::View;
-use procraft_gpu::{Backdrop, Canvas, Gpu, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu};
+use menrva_engine::brush::{Brush, Rendering, Shape, Source, Taper};
+use menrva_engine::document::Document;
+use menrva_engine::geom::{Homography, Vec2};
+use menrva_engine::input::{Pointer, Sample};
+use menrva_engine::profile::Profile;
+use menrva_engine::stroke::{PickUp, Warp, WarpKind};
+use menrva_engine::stroke::{Stamp, StrokeBuilder, Tint};
+use menrva_engine::textures::TEXTURE_SIZE;
+use menrva_engine::view::View;
+use menrva_gpu::{Backdrop, Canvas, Gpu, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu};
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {
@@ -109,7 +109,7 @@ fn painting_frames_keep_the_rest_of_the_canvas_visible() {
             canvas.begin_dual_stroke(
                 layer,
                 StrokeStyle { color: red.color, ..long_wet_style() },
-                procraft_gpu::SecondStroke { style: red, mode: 0, threshold: -1.0, classic: false },
+                menrva_gpu::SecondStroke { style: red, mode: 0, threshold: -1.0, classic: false },
             );
         }
         let stamps: Vec<_> =
@@ -463,7 +463,7 @@ fn draws_to_a_target_through_the_view() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -514,7 +514,7 @@ fn zoomed_in_to_its_mark_the_canvas_shows_each_pixel_as_a_square() {
                 lut: None,
                 crisp_from,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -577,7 +577,7 @@ fn zoomed_out_the_canvas_averages_its_pixels() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -637,7 +637,7 @@ fn shown_zoomed_from(
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
-                    study: procraft_gpu::ViewStudy::Off,
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -896,7 +896,7 @@ fn shown_through(
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -991,7 +991,7 @@ fn copies_that_come_out_wrong_are_left_for_the_composite() {
         let out = shown_through(&gpu, &mut canvas, &mut doc, &target, size, &zoomed(2.56));
         let read = canvas.last_copies_read();
         println!("copies {copies}, blank {blank}: the check found {:?}, read {read:?}", canvas.display_check());
-        assert_eq!(canvas.display_check(), Some(procraft_gpu::DisplayCheck::Shows), "the canvas shows");
+        assert_eq!(canvas.display_check(), Some(menrva_gpu::DisplayCheck::Shows), "the canvas shows");
         (whole, out, canvas.shows_from_copies(), read)
     };
     let (whole, out, _, none) = shown(false, false);
@@ -1044,7 +1044,7 @@ fn from_copies_zoomed_out_cost() {
         lut: None,
         crisp_from: f32::INFINITY,
         look: None,
-        study: procraft_gpu::ViewStudy::Off,
+        study: menrva_gpu::ViewStudy::Off,
         traced: false,
     };
     // a frame's cost at `span`: of ten sent and waited for at once, the middle of 12 tries
@@ -1174,7 +1174,7 @@ fn zoomed_out_cost() {
                         lut: None,
                         crisp_from: f32::INFINITY,
                         look: None,
-                        study: procraft_gpu::ViewStudy::Off,
+                        study: menrva_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -1249,7 +1249,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1285,7 +1285,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1306,7 +1306,7 @@ fn the_surround_grid_is_fixed_to_the_target() {
 /// nothing is drawn there.
 #[test]
 fn a_line_round_the_canvas_shows_just_outside_its_edge() {
-    use procraft_engine::geom::Affine;
+    use menrva_engine::geom::Affine;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(10, 10);
@@ -1325,7 +1325,7 @@ fn a_line_round_the_canvas_shows_just_outside_its_edge() {
     });
     let view = target.create_view(&Default::default());
     // the canvas 40 pixels square from (30, 30) (from `left` across), no grid lines anywhere
-    let mut draw = |left: f32, border: Option<procraft_gpu::CanvasBorder>| {
+    let mut draw = |left: f32, border: Option<menrva_gpu::CanvasBorder>| {
         let to_screen = Affine { a: 4.0, b: 0.0, c: 0.0, d: 4.0, e: left, f: 30.0 };
         let grid =
             SurroundGrid { spacing: 1000.0, origin: [500.0, 500.0], width: 0.0, border, ..SurroundGrid::default() };
@@ -1345,13 +1345,13 @@ fn a_line_round_the_canvas_shows_just_outside_its_edge() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
         read(&gpu, &target, 100, 100)
     };
-    let red = Some(procraft_gpu::CanvasBorder { color: [1.0, 0.0, 0.0], width: 2.0 });
+    let red = Some(menrva_gpu::CanvasBorder { color: [1.0, 0.0, 0.0], width: 2.0 });
     let px = draw(30.0, red);
     let surround = [51, 51, 51, 255];
     // two pixels wide outside each side, the canvas inside showing the surround through it
@@ -1421,7 +1421,7 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1485,7 +1485,7 @@ fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -1576,7 +1576,7 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1633,7 +1633,7 @@ fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f
             view: &view,
             format,
             size: (400, 200),
-            to_screen: procraft_engine::geom::Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 200.0, f: 0.0 },
+            to_screen: menrva_engine::geom::Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 200.0, f: 0.0 },
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
@@ -1647,7 +1647,7 @@ fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1713,7 +1713,7 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
     });
     let view = target.create_view(&Default::default());
     let turned =
-        View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
+        View::centred(menrva_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
     let window = [[0.0, 0.0, 400.0, 200.0, 0.0, 1.0]];
     canvas.render(
         &gpu,
@@ -1731,7 +1731,7 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1779,7 +1779,7 @@ fn shown_on_black(gpu: &Gpu, view: &View) -> Vec<u8> {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1793,7 +1793,7 @@ fn a_turned_canvas_s_sides_are_smooth_and_an_upright_one_s_stay_sharp() {
     // turned 30 degrees: along each row its left side crosses, a pixel there is partly covered
     // (drawn all or nothing before: steps along the side)
     let turned =
-        View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
+        View::centred(menrva_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
     let px = shown_on_black(&gpu, &turned);
     let red = |x: u32, y: u32| pixel(&px, 400, x, y)[0];
     let mut rows = 0;
@@ -1809,7 +1809,7 @@ fn a_turned_canvas_s_sides_are_smooth_and_an_upright_one_s_stay_sharp() {
     assert_eq!(red(200, 100), 255);
     assert_eq!(red(5, 5), 0);
     // upright, a whole pixel to a canvas pixel, on whole pixels: as sharp as ever
-    let upright = View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.0, 0.0, (400, 200)).unwrap();
+    let upright = View::centred(menrva_engine::geom::Vec2::new(50.0, 50.0), 1.0, 0.0, (400, 200)).unwrap();
     let px = shown_on_black(&gpu, &upright);
     assert!(px.chunks(4).all(|p| p[0] == 0 || p[0] == 255), "an upright canvas's edge stays hard");
     assert_eq!(pixel(&px, 400, 150, 50)[0], 255);
@@ -1830,7 +1830,7 @@ fn a_turned_canvas_covers_its_area_in_target_pixels_with_its_edge_smoothed_from_
     let area = 100.0 * 100.0 * 1.2f64 * 1.2;
     for degrees in [0.0f32, 7.0, 30.0, 45.0, 90.0, 133.0] {
         let view =
-            View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.2, degrees.to_radians(), (400, 200)).unwrap();
+            View::centred(menrva_engine::geom::Vec2::new(50.0, 50.0), 1.2, degrees.to_radians(), (400, 200)).unwrap();
         let px = shown_on_black(&gpu, &view);
         let covered: f64 = px.chunks(4).map(|p| f64::from(p[0]) / 255.0).sum();
         let off = (covered / area - 1.0).abs();
@@ -1887,7 +1887,7 @@ fn glass_cost() {
                         lut: None,
                         crisp_from: f32::INFINITY,
                         look: None,
-                        study: procraft_gpu::ViewStudy::Off,
+                        study: menrva_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -1947,7 +1947,7 @@ fn the_canvas_is_shown_in_the_targets_colour_space() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -1986,7 +1986,7 @@ fn a_colour_table_moves_the_canvas_colours() {
             }
         }
     }
-    let lut = canvas.display_lut(&gpu, &procraft_engine::cms::Lut { grid, outputs: 3, values });
+    let lut = canvas.display_lut(&gpu, &menrva_engine::cms::Lut { grid, outputs: 3, values });
     canvas.render(
         &gpu,
         &mut doc,
@@ -2003,7 +2003,7 @@ fn a_colour_table_moves_the_canvas_colours() {
             lut: Some(&lut),
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -2020,7 +2020,7 @@ fn a_colour_table_moves_the_canvas_colours() {
 /// draw nothing is found blank, which sends a Vulkan run to OpenGL ES (the core's frame loop).
 #[test]
 fn the_canvas_s_display_is_checked_before_it_is_first_shown() {
-    use procraft_gpu::DisplayCheck;
+    use menrva_gpu::DisplayCheck;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let side = 64u32;
@@ -2041,7 +2041,7 @@ fn the_canvas_s_display_is_checked_before_it_is_first_shown() {
             let mut canvas = Canvas::new(&gpu, &doc).unwrap();
             let lut = table.then(|| {
                 let values = (0..8).flat_map(|i| [(i >> 2) & 1, (i >> 1) & 1, i & 1].map(|c| c as f32)).collect();
-                canvas.display_lut(&gpu, &procraft_engine::cms::Lut { grid: 2, outputs: 3, values })
+                canvas.display_lut(&gpu, &menrva_engine::cms::Lut { grid: 2, outputs: 3, values })
             });
             let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -2072,7 +2072,7 @@ fn the_canvas_s_display_is_checked_before_it_is_first_shown() {
                         lut: lut.as_ref(),
                         crisp_from: f32::INFINITY,
                         look: None,
-                        study: procraft_gpu::ViewStudy::Off,
+                        study: menrva_gpu::ViewStudy::Off,
                         traced: false,
                     }),
                 );
@@ -2166,7 +2166,7 @@ fn the_predicted_tail_shows_but_never_paints() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -2228,7 +2228,7 @@ fn a_predicted_tail_shows_a_tiny_stamp_as_strong_as_the_stamp_that_replaces_it()
                     lut: None,
                     crisp_from: f32::INFINITY,
                     look: None,
-                    study: procraft_gpu::ViewStudy::Off,
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -2373,7 +2373,7 @@ fn a_dual_brush_shows_no_tip_its_second_hasnt_reached() {
     canvas.begin_dual_stroke(
         doc.current(),
         paint,
-        procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false },
+        menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false },
     );
     assert!(!canvas.shows_tip());
     canvas.end_stroke();
@@ -2418,7 +2418,7 @@ fn paced_stamps_appear_as_soon_as_they_are_rendered() {
     let size = (620, 320);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let mut doc = Document::new(size.0, size.1);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     canvas.set_dry_paced(true, Some(1.0));
@@ -2458,7 +2458,7 @@ fn paced_stamps_appear_as_soon_as_they_are_rendered() {
 
 /// A stroke of [`frames_after_the_lift`]: its style, its second, how far down it goes, how many stamps
 /// it (and its second) has.
-type Lifted = (StrokeStyle, Option<procraft_gpu::SecondStroke>, f32, usize);
+type Lifted = (StrokeStyle, Option<menrva_gpu::SecondStroke>, f32, usize);
 
 /// What each frame after a stroke's lift shows, its canvas paced as on a slow GPU (a share of its
 /// stamps a frame): over a painted layer, `strokes` drawn one after another (a style, its second, how
@@ -2473,7 +2473,7 @@ fn frames_after_the_lift(
     let size = (640, 480);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let drawn = |paced: bool| {
         let mut doc = Document::new(size.0, size.1);
         let mut canvas = Canvas::new(gpu, &doc).unwrap();
@@ -2563,7 +2563,7 @@ fn a_lifted_stroke_still_being_laid_goes_on_showing() {
     let heavy = paint([0.8, 0.1, 0.1], 1.0, Rendering::Strongest);
     let glaze = paint([0.8, 0.2, 0.1], 0.9, Rendering::Gradual);
     let dual = paint([0.7, 0.1, 0.2], 1.0, Rendering::Capped);
-    let second = procraft_gpu::SecondStroke {
+    let second = menrva_gpu::SecondStroke {
         style: StrokeStyle { hardness: 0.3, ..dual },
         mode: 1,
         threshold: -1.0,
@@ -2790,8 +2790,8 @@ fn a_selection_keeps_paint_inside_and_stripes_the_rest() {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let stripes = procraft_gpu::Stripes { period: 8.0, drift: 0.0, coverage: 0.5 };
-    let to_screen = procraft_engine::geom::Affine::IDENTITY;
+    let stripes = menrva_gpu::Stripes { period: 8.0, drift: 0.0, coverage: 0.5 };
+    let to_screen = menrva_engine::geom::Affine::IDENTITY;
     canvas.render(
         &gpu,
         &mut doc,
@@ -2802,13 +2802,13 @@ fn a_selection_keeps_paint_inside_and_stripes_the_rest() {
             to_screen,
             surround: [0.0; 3],
             grid: None,
-            selection: Some(procraft_gpu::SelectionLook::Stripes(stripes)),
+            selection: Some(menrva_gpu::SelectionLook::Stripes(stripes)),
             backdrop: None,
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -2846,7 +2846,7 @@ fn a_feathered_selection_shows_a_line_where_it_fades_to_a_tenth() {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let shown = |canvas: &mut Canvas, doc: &mut Document, look: Option<procraft_gpu::SelectionLook>| {
+    let shown = |canvas: &mut Canvas, doc: &mut Document, look: Option<menrva_gpu::SelectionLook>| {
         canvas.render(
             &gpu,
             doc,
@@ -2854,7 +2854,7 @@ fn a_feathered_selection_shows_a_line_where_it_fades_to_a_tenth() {
                 view: &view,
                 format,
                 size: (64, 64),
-                to_screen: procraft_engine::geom::Affine::IDENTITY,
+                to_screen: menrva_engine::geom::Affine::IDENTITY,
                 surround: [0.0; 3],
                 grid: None,
                 selection: look,
@@ -2863,7 +2863,7 @@ fn a_feathered_selection_shows_a_line_where_it_fades_to_a_tenth() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -2879,8 +2879,8 @@ fn a_feathered_selection_shows_a_line_where_it_fades_to_a_tenth() {
     let dark: Vec<usize> = (0..64).filter(|&x| row[x] < 100).collect();
     assert_eq!(dark, vec![tenth], "{row:?}");
     // over the bands, there too
-    let stripes = procraft_gpu::Stripes { period: 8.0, drift: 0.0, coverage: 0.5 };
-    let row = shown(&mut canvas, &mut doc, Some(procraft_gpu::SelectionLook::Stripes(stripes)));
+    let stripes = menrva_gpu::Stripes { period: 8.0, drift: 0.0, coverage: 0.5 };
+    let row = shown(&mut canvas, &mut doc, Some(menrva_gpu::SelectionLook::Stripes(stripes)));
     assert!(row[tenth] < 40, "{row:?}");
     // let go: gone
     canvas.set_selection_edge(false);
@@ -2904,12 +2904,12 @@ fn adjustments_redraw_the_layer_and_keep_to_the_selection() {
 
     // no chroma left: the grey of red's luma
     canvas.begin_transform(layer);
-    canvas.set_filter(procraft_gpu::Filter::Hsb { hue: 0.0, saturation: 0.0, brightness: 0.0 });
+    canvas.set_filter(menrva_gpu::Filter::Hsb { hue: 0.0, saturation: 0.0, brightness: 0.0 });
     canvas.render(&gpu, &mut doc, None);
     let [r, g, b, a] = pixel(&canvas.read_layer(&gpu, layer).unwrap(), 64, 32, 32);
     assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1 && r.abs_diff(76) <= 2 && a == 255, "{r} {g} {b}");
     // half a turn: the opposite of red
-    canvas.set_filter(procraft_gpu::Filter::Hsb { hue: std::f32::consts::PI, saturation: 1.0, brightness: 0.0 });
+    canvas.set_filter(menrva_gpu::Filter::Hsb { hue: std::f32::consts::PI, saturation: 1.0, brightness: 0.0 });
     canvas.render(&gpu, &mut doc, None);
     let [r, g, b, _] = pixel(&canvas.read_layer(&gpu, layer).unwrap(), 64, 32, 32);
     assert!(g > r && b > r, "{r} {g} {b}");
@@ -2922,7 +2922,7 @@ fn adjustments_redraw_the_layer_and_keep_to_the_selection() {
     let coverage: Vec<u8> = (0..64 * 64).map(|i| if i % 64 < 32 { 255 } else { 0 }).collect();
     canvas.set_selection(&gpu, Some(&coverage));
     canvas.begin_transform(layer);
-    canvas.set_filter(procraft_gpu::Filter::Blur { sigma: 6.0 });
+    canvas.set_filter(menrva_gpu::Filter::Blur { sigma: 6.0 });
     canvas.render(&gpu, &mut doc, None);
     let px = canvas.read_layer(&gpu, layer).unwrap();
     // the left edge of the disc spreads outwards, the right edge stays sharp (full a pixel inside
@@ -2938,7 +2938,7 @@ fn adjustments_redraw_the_layer_and_keep_to_the_selection() {
     assert_eq!(pixel(&canvas.read_layer(&gpu, layer).unwrap(), 64, 9, 32)[3], 0);
     // a wide blur runs at a smaller size
     canvas.begin_transform(layer);
-    canvas.set_filter(procraft_gpu::Filter::Blur { sigma: 60.0 });
+    canvas.set_filter(menrva_gpu::Filter::Blur { sigma: 60.0 });
     canvas.end_transform(true);
     canvas.render(&gpu, &mut doc, None);
 }
@@ -2991,7 +2991,7 @@ fn a_narrow_blur_is_a_gaussian_of_every_pixel_either_side() {
     };
     for sigma in [0.7, 2.5, 6.0, 7.9] {
         canvas.begin_transform(layer);
-        canvas.set_filter(procraft_gpu::Filter::Blur { sigma });
+        canvas.set_filter(menrva_gpu::Filter::Blur { sigma });
         canvas.render(&gpu, &mut doc, None);
         let blurred = canvas.read_layer(&gpu, layer).unwrap();
         let expected = pass(&pass(&picture, true, sigma), false, sigma);
@@ -3008,7 +3008,7 @@ fn a_narrow_blur_is_a_gaussian_of_every_pixel_either_side() {
 /// pixels, between two levels by `amount`, and the least mixed into the row as it was.
 fn pyramid_row(row: &[f32], amount: f32) -> Vec<f32> {
     let w = row.len();
-    let levels = procraft_gpu::pyramid_levels(w as u32, 1) as usize;
+    let levels = menrva_gpu::pyramid_levels(w as u32, 1) as usize;
     let blur = |src: &[f32], k: usize| -> Vec<f32> {
         let taps = (3 + 2 * k) as f32;
         let (sigma, reach) = (taps / 3.0, taps as i32 - 1);
@@ -3070,7 +3070,7 @@ fn spread(row: &[f32]) -> f32 {
 fn a_gaussian_blur_painted_on_reads_its_pyramid_as_worked_out() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
-    assert_eq!([1, 2, 3, 32, 33, 64, 1024, 4096].map(|s| procraft_gpu::pyramid_levels(s, 1)), [1, 1, 2, 5, 6, 6, 6, 6]);
+    assert_eq!([1, 2, 3, 32, 33, 64, 1024, 4096].map(|s| menrva_gpu::pyramid_levels(s, 1)), [1, 1, 2, 5, 6, 6, 6, 6]);
     let (w, h) = (1024u32, 4u32);
     let mut doc = Document::new(w, h);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -3082,7 +3082,7 @@ fn a_gaussian_blur_painted_on_reads_its_pyramid_as_worked_out() {
     println!("amount  spread (pyramid)  worked out  plain blur's sigma before");
     for amount in [0.0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.6, 0.8, 1.0] {
         canvas.begin_transform(layer);
-        canvas.set_filter(procraft_gpu::Filter::PyramidBlur { amount });
+        canvas.set_filter(menrva_gpu::Filter::PyramidBlur { amount });
         canvas.render(&gpu, &mut doc, None);
         let px = canvas.read_layer(&gpu, layer).unwrap();
         canvas.end_transform(false);
@@ -3094,7 +3094,7 @@ fn a_gaussian_blur_painted_on_reads_its_pyramid_as_worked_out() {
             assert!(most <= 3.0, "{amount}: row {y} off by {most}");
         }
         let got: Vec<f32> = (0..w).map(|x| f32::from(pixel(&px, w, x, 0)[3])).collect();
-        let before = procraft_engine::selection::feather_radius(amount);
+        let before = menrva_engine::selection::feather_radius(amount);
         println!("{amount:6.2} {:14.2} {:11.2} {before:12.2}", spread(&got), spread(&expected));
         if amount == 0.0 {
             assert!(got == row, "nothing at none");
@@ -3110,7 +3110,7 @@ fn a_gaussian_blur_painted_on_reads_its_pyramid_as_worked_out() {
 
 #[test]
 fn every_adjustment_draws_and_changes_the_layer() {
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(64, 64);
@@ -3172,8 +3172,8 @@ fn every_adjustment_draws_and_changes_the_layer() {
 
 /// Noise's sliders as the adjustment gives them to the canvas (see the core's `adjust::noise`):
 /// `amount`, `scale`, `octaves` and `turbulence` 0..1, added to the layer.
-fn noise_filter(kind: u32, amount: f32, scale: f32, octaves: f32, turbulence: f32) -> procraft_gpu::Filter {
-    procraft_gpu::Filter::Noise {
+fn noise_filter(kind: u32, amount: f32, scale: f32, octaves: f32, turbulence: f32) -> menrva_gpu::Filter {
+    menrva_gpu::Filter::Noise {
         amount: amount * 3.0,
         frequency: 0.0000517 + 0.4564 * (scale - 1.0).powi(4),
         octaves: (octaves * 4.0) as u32 + 1,
@@ -3185,7 +3185,7 @@ fn noise_filter(kind: u32, amount: f32, scale: f32, octaves: f32, turbulence: f3
 }
 
 /// A grey layer `side` square through `filter`: its red channel.
-fn noise_picture(gpu: &Gpu, side: u32, filter: procraft_gpu::Filter) -> Vec<f32> {
+fn noise_picture(gpu: &Gpu, side: u32, filter: menrva_gpu::Filter) -> Vec<f32> {
     let mut doc = Document::new(side, side);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     let layer = doc.current();
@@ -3254,7 +3254,7 @@ fn noise_turbulence_swirls_every_kind_without_changing_how_strong_it_is() {
 
 #[test]
 fn a_zoom_blur_with_an_arrow_streaks_only_what_lies_ahead_of_its_centre() {
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(128, 128);
@@ -3296,7 +3296,7 @@ fn a_zoom_blur_with_an_arrow_streaks_only_what_lies_ahead_of_its_centre() {
 
 #[test]
 fn curves_gradient_maps_and_colour_balance_draw() {
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(32, 32);
@@ -3332,12 +3332,12 @@ fn curves_gradient_maps_and_colour_balance_draw() {
 
 /// A stamp of a liquify brush at (`x`, `y`), going right.
 fn liquify_stamp(
-    mode: procraft_gpu::LiquifyMode,
+    mode: menrva_gpu::LiquifyMode,
     [x, y]: [f32; 2],
     radius: f32,
     amount: f32,
-) -> procraft_gpu::LiquifyStamp {
-    procraft_gpu::LiquifyStamp { centre: [x, y], way: [1.0, 0.0], radius, amount, mode }
+) -> menrva_gpu::LiquifyStamp {
+    menrva_gpu::LiquifyStamp { centre: [x, y], way: [1.0, 0.0], radius, amount, mode }
 }
 
 /// Where the paint in row `y` of `px` (`width` across) lies: the middle of each run of it.
@@ -3361,7 +3361,7 @@ fn runs_of_paint(px: &[u8], width: u32, y: u32) -> Vec<f32> {
 
 #[test]
 fn liquify_carries_the_picture_along_with_the_brush_as_measured() {
-    use procraft_gpu::{Filter, LiquifyMode};
+    use menrva_gpu::{Filter, LiquifyMode};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(2048, 256);
@@ -3396,7 +3396,7 @@ fn liquify_carries_the_picture_along_with_the_brush_as_measured() {
 
 #[test]
 fn liquify_twirls_as_long_as_it_works_and_rebuilds_as_fast_as_measured() {
-    use procraft_gpu::{Filter, LiquifyMode};
+    use menrva_gpu::{Filter, LiquifyMode};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(256, 256);
@@ -3433,7 +3433,7 @@ fn liquify_twirls_as_long_as_it_works_and_rebuilds_as_fast_as_measured() {
 
 #[test]
 fn liquify_held_long_goes_on_growing_and_doesnt_fold() {
-    use procraft_gpu::{Filter, LiquifyMode};
+    use menrva_gpu::{Filter, LiquifyMode};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(64, 64);
@@ -3462,7 +3462,7 @@ fn liquify_held_long_goes_on_growing_and_doesnt_fold() {
 
 #[test]
 fn liquify_kept_at_part_of_itself_looks_as_it_did_shown_at_that_part() {
-    use procraft_gpu::{Filter, LiquifyMode};
+    use menrva_gpu::{Filter, LiquifyMode};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(128, 128);
@@ -3493,7 +3493,7 @@ fn liquify_kept_at_part_of_itself_looks_as_it_did_shown_at_that_part() {
 
 #[test]
 fn liquify_steps_undo_and_redo_one_at_a_time_and_survive_the_edit_ending() {
-    use procraft_gpu::{Filter, LiquifyMode};
+    use menrva_gpu::{Filter, LiquifyMode};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(128, 128);
@@ -3571,7 +3571,7 @@ fn liquify_steps_undo_and_redo_one_at_a_time_and_survive_the_edit_ending() {
 
 #[test]
 fn an_adjustment_painted_on_shows_only_where_painted_and_clone_copies() {
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(64, 64);
@@ -3616,7 +3616,7 @@ fn an_adjustment_painted_on_shows_only_where_painted_and_clone_copies() {
 /// taken back as it goes leaves the mask as it was. The edit's end keeps it all as one step.
 #[test]
 fn strokes_painting_an_adjustment_on_share_one_mask_and_step_one_at_a_time() {
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(64, 64);
@@ -3906,7 +3906,7 @@ fn a_dual_brush_s_burnt_edges_burn_where_its_second_took_paint_away() {
         canvas.begin_stroke(doc.current(), orange);
         canvas.add_stamps(&(0..64).map(|y| dot(Vec2::new(32.0, y as f32), 8.0)).collect::<Vec<_>>());
         canvas.end_stroke();
-        let second = procraft_gpu::SecondStroke { style: orange, mode: 0, threshold: -1.0, classic: false };
+        let second = menrva_gpu::SecondStroke { style: orange, mode: 0, threshold: -1.0, classic: false };
         canvas.begin_dual_stroke(doc.current(), StrokeStyle { hardness: 0.3, burnt_edges, ..orange }, second);
         canvas.add_stamps(&[dot(Vec2::new(32.0, 32.0), 20.0)]);
         canvas.add_second_stamps(&[dot(Vec2::new(4.0, 4.0), 2.0)]);
@@ -3946,7 +3946,7 @@ fn an_outline_brush_rings_only_the_clear_layer_and_blends_into_paint_already_the
     canvas.begin_dual_stroke(
         doc.current(),
         white,
-        procraft_gpu::SecondStroke { style: black, mode: 0, threshold: 0.0, classic: false },
+        menrva_gpu::SecondStroke { style: black, mode: 0, threshold: 0.0, classic: false },
     );
     canvas.add_stamps(&(4..=60).map(|x| dot(Vec2::new(x as f32, 32.0), 7.0)).collect::<Vec<_>>());
     canvas.add_second_stamps(&(4..=60).map(|x| dot(Vec2::new(x as f32, 32.0), 12.0)).collect::<Vec<_>>());
@@ -4202,8 +4202,8 @@ fn issue_64_pressure_safe_bleed_native_dry_wet_and_old_backend() {
                 let mut b=Brush::round_pen();
                 b.hardness=0.35;
                 if grained{
-                    b.grain.image=Some(procraft_engine::textures::grain::SAND);
-                    b.grain.mode=procraft_engine::brush::GrainMode::Moving;
+                    b.grain.image=Some(menrva_engine::textures::grain::SAND);
+                    b.grain.mode=menrva_engine::brush::GrainMode::Moving;
                     b.grain.depth=1.0;
                 }
                 b.set_setting("pressure_bleed",bleed);
@@ -4292,7 +4292,7 @@ fn a_grain_s_levels_reach_paint_laid_in_place() {
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let style = StrokeStyle {
             grain: Some(0),
-            grain_mode: procraft_engine::brush::GrainMode::Moving,
+            grain_mode: menrva_engine::brush::GrainMode::Moving,
             grain_depth: 1.0,
             grain_scale: 64.0,
             grain_blend: 1,
@@ -4328,7 +4328,7 @@ fn a_dual_brush_s_paint_laid_in_place_is_cut_by_its_second() {
             laid_in_place: true,
             ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
         };
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
             mode,
             threshold: -1.0,
@@ -4364,7 +4364,7 @@ fn a_dual_brush_s_paint_laid_in_place_is_cut_by_its_second() {
 /// A grain fixed to the canvas, `tile` wide, in `style`: 512 square, its left half white and the
 /// rest black, so that multiplied paint shows only on the left of each tile.
 fn half_grain(canvas: &mut Canvas, gpu: &Gpu, style: &mut StrokeStyle, tile: f32) {
-    style.grain_mode = procraft_engine::brush::GrainMode::Texturized;
+    style.grain_mode = menrva_engine::brush::GrainMode::Texturized;
     style.grain_depth = 1.0;
     style.grain_scale = tile;
     style.grain_blend = 1;
@@ -4407,7 +4407,7 @@ fn a_stroke_reads_a_brush_file_s_grain_at_its_own_size() {
             ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
         };
         half_grain(&mut canvas, &gpu, &mut style, 128.0);
-        style.grain_mode = procraft_engine::brush::GrainMode::Moving;
+        style.grain_mode = menrva_engine::brush::GrainMode::Moving;
         canvas.begin_stroke(doc.current(), style);
         canvas.add_stamps(&[Stamp::round(Vec2::new(64.0, 32.0), 60.0, 1.0)]);
         canvas.end_stroke();
@@ -4446,7 +4446,7 @@ fn a_moving_grain_at_its_own_size_is_read_at_the_level_its_tile_calls_for() {
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let mut style = StrokeStyle {
-            grain_mode: procraft_engine::brush::GrainMode::Moving,
+            grain_mode: menrva_engine::brush::GrainMode::Moving,
             grain_depth: 1.0,
             grain_scale: 256.0,
             grain_blend: 1,
@@ -4504,7 +4504,7 @@ fn a_texturized_grain_on_paint_laid_in_place_goes_by_its_blend_mode() {
             laid_in_place: wet_pull.is_none(),
             rendering: Rendering::Gradual,
             grain: Some(0),
-            grain_mode: procraft_engine::brush::GrainMode::Texturized,
+            grain_mode: menrva_engine::brush::GrainMode::Texturized,
             grain_depth: 1.0,
             grain_scale: 64.0,
             grain_blend,
@@ -4760,8 +4760,8 @@ fn paint_laid_in_place_turns_a_mirrored_stamp_s_shape() {
                 .map(|i| if i % TEXTURE_SIZE < TEXTURE_SIZE / 2 { 255 } else { 0 })
                 .collect();
             let brush = Brush {
-                shape: procraft_engine::brush::Shape {
-                    source: procraft_engine::brush::Source::new(pixels),
+                shape: menrva_engine::brush::Shape {
+                    source: menrva_engine::brush::Source::new(pixels),
                     ..Brush::round_pen().shape
                 },
                 ..Brush::round_pen()
@@ -4796,8 +4796,8 @@ fn a_shape_lies_upright_and_its_angle_turns_it_clockwise_on_the_canvas() {
     let n = TEXTURE_SIZE;
     let pixels: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 && i / n < n / 2 { 255 } else { 0 }).collect();
     let brush = Brush {
-        shape: procraft_engine::brush::Shape {
-            source: procraft_engine::brush::Source::new(pixels),
+        shape: menrva_engine::brush::Shape {
+            source: menrva_engine::brush::Source::new(pixels),
             ..Brush::round_pen().shape
         },
         ..Brush::round_pen()
@@ -5290,7 +5290,7 @@ fn smudge_stamps_worked_out_only_where_they_lay_come_out_the_same() {
         pull: 0.6,
         ..StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0)
     };
-    let picture = StrokeStyle { shape: Some(procraft_engine::textures::shape::SMUDGE), ..round(1.0, false) };
+    let picture = StrokeStyle { shape: Some(menrva_engine::textures::shape::SMUDGE), ..round(1.0, false) };
     let mut worked = 0;
     for (name, style, roundness, angle) in [
         ("hard", round(1.0, false), 1.0, 0.0),
@@ -5516,7 +5516,7 @@ fn a_dual_brush_s_wet_paint_is_cut_by_its_second() {
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let first = StrokeStyle { wet_pull: Some(0.5), ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0) };
     assert!(first.takes_second());
-    let second = procraft_gpu::SecondStroke {
+    let second = menrva_gpu::SecondStroke {
         style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
         mode: 1,
         threshold: -1.0,
@@ -5549,13 +5549,13 @@ fn a_dual_brush_in_a_height_mode_leaves_no_clear_pixel_where_both_painted() {
         let first = StrokeStyle {
             wet_edges: 1.0,
             grain: Some(0),
-            grain_mode: procraft_engine::brush::GrainMode::Texturized,
+            grain_mode: menrva_engine::brush::GrainMode::Texturized,
             grain_depth: 1.0,
             grain_scale: 64.0,
             grain_blend: 27,
             ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
         };
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
             mode,
             threshold: -1.0,
@@ -5594,7 +5594,7 @@ fn a_dual_brush_s_second_adds_nothing_where_the_first_is_not() {
     let shown = |mode: u32| {
         let mut doc = Document::new(64, 32);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
             mode,
             threshold: -1.0,
@@ -5626,7 +5626,7 @@ fn a_dual_brush_s_first_fades_into_its_second_s_colour() {
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let first = StrokeStyle { hardness: 0.1, ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0) };
         if dual {
-            let second = procraft_gpu::SecondStroke {
+            let second = menrva_gpu::SecondStroke {
                 style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
                 mode: 0,
                 threshold: -1.0,
@@ -5673,7 +5673,7 @@ fn a_wet_dual_brush_s_first_fades_into_its_second_s_colour() {
         dilution: 1.0,
         ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0)
     };
-    let second = procraft_gpu::SecondStroke {
+    let second = menrva_gpu::SecondStroke {
         style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
         mode: 0,
         threshold: -1.0,
@@ -5805,7 +5805,7 @@ fn a_dual_brush_s_two_strokes_combine_by_each_mode_s_own_rule() {
             canvas.end_stroke();
             let second_alone = read(&mut canvas, &mut doc)[0];
             for mode in (0..=21).chain([27, 28]) {
-                let second = procraft_gpu::SecondStroke { style: plain, mode, threshold: -1.0, classic: false };
+                let second = menrva_gpu::SecondStroke { style: plain, mode, threshold: -1.0, classic: false };
                 canvas.begin_dual_stroke(doc.current(), first, second);
                 canvas.add_second_stamps(&whole);
                 canvas.add_stamps(&firsts);
@@ -5851,7 +5851,7 @@ fn a_wet_dual_brush_s_second_shows_more_of_its_wash_never_plain_paint() {
             dilution,
             ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
         };
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
             mode,
             threshold: -1.0,
@@ -5946,7 +5946,7 @@ fn a_wet_dual_brush_s_thin_first_raised_by_its_second_shows_its_own_colour_at_fu
         for p in [2.0f32 / 255.0, 3.0 / 255.0, 0.03, 0.2] {
             // Lighten with a whole second: `c` is 1
             let rise = p + (63.75 * p).min(1.0) * (1.0 - p);
-            let second = procraft_gpu::SecondStroke {
+            let second = menrva_gpu::SecondStroke {
                 style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0),
                 mode: 6,
                 threshold: -1.0,
@@ -5999,7 +5999,7 @@ fn a_dual_brush_s_dry_paint_raised_past_what_it_laid_is_its_own_colour_over_any_
         ..StrokeStyle::new(StrokeTool::Paint, [0.0, 1.0, 0.0], 1.0)
     };
     // Lighten by a full second: the first shows whole wherever it laid enough to be raised whole
-    let second = procraft_gpu::SecondStroke {
+    let second = menrva_gpu::SecondStroke {
         style: StrokeStyle::new(StrokeTool::Paint, [0.0, 1.0, 0.0], 1.0),
         mode: 6,
         threshold: -1.0,
@@ -6041,7 +6041,7 @@ fn a_dual_brush_s_second_past_its_first_is_kept_as_it_showed() {
         for laid_again in [false, true] {
             let mut doc = Document::new(96, 32);
             let mut canvas = Canvas::new(&gpu, &doc).unwrap();
-            let second = procraft_gpu::SecondStroke {
+            let second = menrva_gpu::SecondStroke {
                 style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
                 mode: 0,
                 threshold: -1.0,
@@ -6086,7 +6086,7 @@ fn a_classic_normal_combine_keeps_the_first_s_colour_whole_beside_the_second_s_s
         let mut doc = Document::new(64, 32);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let first = StrokeStyle { hardness: 0.1, ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0) };
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
             mode: 0,
             threshold: -1.0,
@@ -6132,7 +6132,7 @@ fn a_wet_classic_normal_combine_adds_the_paint_as_laid_and_the_second_s_share() 
             dilution: 1.0,
             ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0)
         };
-        let second = procraft_gpu::SecondStroke {
+        let second = menrva_gpu::SecondStroke {
             style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
             mode: 0,
             threshold: -1.0,
@@ -6663,7 +6663,7 @@ fn a_wet_dual_shape_drops_obsolete_redraws_and_preserves_the_final_paint() {
     let _check = NoErrors(&gpu);
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
     let wet = StrokeStyle { wet_pull: Some(0.85), wet_from_before: true, dilution: 0.5, load: 0.1, ..paint };
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     let line = |y: f32, radius: f32| -> Vec<Stamp> {
         (0..40)
             .map(|i| Stamp {
@@ -6721,7 +6721,7 @@ fn a_wet_dual_tip_crossing_a_tile_edge_leaves_the_original_stroke_intact() {
     let _check = NoErrors(&gpu);
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
     let wet = StrokeStyle { wet_pull: Some(0.75), dilution: 0.5, ..paint };
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     let draw = |preview: bool| {
         let mut doc = Document::new(536, 100);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -6762,7 +6762,7 @@ fn resident_wet_paint_matches_windows_through_a_tip_redraw_and_undo() {
     let size = (536, 160);
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.15, 0.36, 0.8], 0.85);
     let wet = StrokeStyle { wet_pull: Some(0.72), dilution: 0.54, load: 0.13, ..paint };
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     let stamps = |x: f32, y: f32, start: f64| -> Vec<Stamp> {
         (0..21)
             .map(|i| Stamp {
@@ -6853,7 +6853,7 @@ fn wet_paint_region_grows_on_a_large_canvas_and_can_return_to_windows() {
         canvas.render_finished(&gpu, &mut doc);
         let paint = StrokeStyle::new(StrokeTool::Paint, [0.12, 0.4, 0.8], 0.7);
         let wet = StrokeStyle { wet_pull: Some(0.72), dilution: 0.54, load: 0.13, ..paint };
-        let tip = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+        let tip = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
         canvas.begin_dual_stroke(layer, wet, tip);
         for (phase, (x, y)) in [(4590.0, 1150.0), (2550.0, 860.0), (60.0, 70.0)].into_iter().enumerate() {
             let stamps: Vec<_> = (0..9)
@@ -7597,21 +7597,21 @@ fn the_history_reads_as_it_will_be_once_the_queued_work_is_laid() {
 fn a_strokes_own_brush_images_are_sent_by_the_render_that_lays_it() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
-    assert_eq!(procraft_engine::textures::shapes().len(), procraft_engine::textures::SHAPE_COUNT as usize);
-    assert_eq!(procraft_engine::textures::grains().len(), procraft_engine::textures::GRAIN_COUNT as usize);
+    assert_eq!(menrva_engine::textures::shapes().len(), menrva_engine::textures::SHAPE_COUNT as usize);
+    assert_eq!(menrva_engine::textures::grains().len(), menrva_engine::textures::GRAIN_COUNT as usize);
     let (stripes, mut brush) = striped_shape();
     let n = TEXTURE_SIZE;
     let tooth: Vec<u8> = (0..n * n).map(|i| if (i % n / 3 + i / n / 5).is_multiple_of(2) { 255 } else { 90 }).collect();
-    brush.grain = procraft_engine::brush::Grain { source: Source::new(tooth), ..Brush::round_pen().grain };
-    let levels = procraft_gpu::grey_levels(&stripes, 1024).unwrap();
-    let shared = procraft_gpu::SharedStroke::new(&gpu, 600, 64);
+    brush.grain = menrva_engine::brush::Grain { source: Source::new(tooth), ..Brush::round_pen().grain };
+    let levels = menrva_gpu::grey_levels(&stripes, 1024).unwrap();
+    let shared = menrva_gpu::SharedStroke::new(&gpu, 600, 64);
     let row = |own: bool, made: bool| {
         let mut doc = Document::new(600, 64);
         let mut canvas =
             if made { Canvas::new(&gpu, &doc) } else { Canvas::for_drawn_strokes(&gpu, &doc, &shared) }.unwrap();
         assert_eq!(canvas.has_brush_images(), made);
         let mut style = StrokeStyle { grain: Some(0), ..style(StrokeTool::Paint, 1.0) };
-        let before = procraft_gpu::work_sent_here();
+        let before = menrva_gpu::work_sent_here();
         canvas.use_sources(&gpu, &mut style, &brush);
         if own {
             canvas.use_full_shape(&gpu, &mut style, 7, 1024, &stripes);
@@ -7621,7 +7621,7 @@ fn a_strokes_own_brush_images_are_sent_by_the_render_that_lays_it() {
         canvas.add_stamps(&[Stamp::round(Vec2::new(150.0, 32.0), 120.0, 1.0)]);
         canvas.add_stamps(&[Stamp::round(Vec2::new(450.0, 32.0), 120.0, 1.0)]);
         canvas.end_stroke();
-        let sent = procraft_gpu::work_sent_here() - before;
+        let sent = menrva_gpu::work_sent_here() - before;
         assert_eq!(canvas.full_images_held(), (0, 0), "held before the render");
         canvas.render(&gpu, &mut doc, None);
         assert!(canvas.has_brush_images());
@@ -7718,7 +7718,7 @@ fn a_shape_at_its_own_size_lays_as_the_brush_images_do_where_they_hold_enough() 
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -7810,7 +7810,7 @@ fn a_predicted_tail_shows_a_shape_at_its_own_size() {
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -7938,7 +7938,7 @@ fn a_stroke_behind_goes_under_the_paint() {
     canvas.add_stamps(&(0..64).map(|y| dot(Vec2::new(32.0, y as f32), 8.0)).collect::<Vec<_>>());
     canvas.end_stroke();
     let behind = StrokeStyle {
-        blend: procraft_engine::brush::BRUSH_BEHIND,
+        blend: menrva_engine::brush::BRUSH_BEHIND,
         ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0)
     };
     canvas.begin_stroke(doc.current(), behind);
@@ -8060,7 +8060,7 @@ fn a_moving_grain_raises_a_soft_stamp_s_faint_rim_whole_and_lays_nothing_past_it
     let mut doc = Document::new(64, 64);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let mut style = StrokeStyle {
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 1.0,
         grain_scale: 256.0,
         grain_blend: 0,
@@ -8090,7 +8090,7 @@ fn a_wet_edged_stroke_s_grain_rise_is_held_to_what_its_stamps_laid_not_to_its_po
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let mut style = StrokeStyle {
-            grain_mode: procraft_engine::brush::GrainMode::Texturized,
+            grain_mode: menrva_engine::brush::GrainMode::Texturized,
             grain_depth: 1.0,
             grain_scale: 64.0,
             grain_blend: 0,
@@ -8181,7 +8181,7 @@ fn a_stamp_taller_than_wide_draws_in_full() {
 fn canvases_take_turns_with_a_shared_stroke_and_make_brush_images_when_wanted() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
-    let shared = procraft_gpu::SharedStroke::new(&gpu, 64, 64);
+    let shared = menrva_gpu::SharedStroke::new(&gpu, 64, 64);
     let mut docs = [Document::new(64, 64), Document::new(64, 64)];
     let mut a = Canvas::for_drawn_strokes(&gpu, &docs[0], &shared).unwrap();
     let mut b = Canvas::for_drawn_strokes(&gpu, &docs[1], &shared).unwrap();
@@ -8222,7 +8222,7 @@ fn a_turned_grain_rolling_along_a_stroke_smears_along_it() {
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let style = StrokeStyle {
             grain: Some(3),
-            grain_mode: procraft_engine::brush::GrainMode::Moving,
+            grain_mode: menrva_engine::brush::GrainMode::Moving,
             grain_depth: 1.0,
             grain_scale: 128.0,
             ..style(StrokeTool::Paint, 1.0)
@@ -8343,8 +8343,8 @@ fn the_grey_view_shows_each_colour_as_the_grey_of_its_luminance() {
                     convert: None,
                     lut: None,
                     crisp_from: f32::INFINITY,
-                    look: grey.then_some(procraft_gpu::GREY_LOOK),
-                    study: procraft_gpu::ViewStudy::Off,
+                    look: grey.then_some(menrva_gpu::GREY_LOOK),
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -8385,7 +8385,7 @@ fn a_look_shows_the_canvas_through_its_matrix_on_the_screen_alone() {
     });
     let view = target.create_view(&Default::default());
     let to_screen = View::fit((10, 10), (10, 10)).to_screen();
-    let mut shown = |look: Option<procraft_gpu::ViewLook>| {
+    let mut shown = |look: Option<menrva_gpu::ViewLook>| {
         canvas.render(
             &gpu,
             &mut doc,
@@ -8402,7 +8402,7 @@ fn a_look_shows_the_canvas_through_its_matrix_on_the_screen_alone() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -8428,13 +8428,13 @@ fn a_small_stamp_s_thin_shape_keeps_its_strength() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     // a shape that is an upright line, a sixteenth of its width across
-    let n = procraft_engine::textures::TEXTURE_SIZE;
+    let n = menrva_engine::textures::TEXTURE_SIZE;
     let pixels: Vec<u8> = (0..n * n).map(|i| if (i % n).abs_diff(n / 2) < n / 32 { 255 } else { 0 }).collect();
     let laid = |filtering: f32| {
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let mut brush = Brush::round_pen();
-        brush.shape.source = procraft_engine::brush::Source::new(pixels.clone());
+        brush.shape.source = menrva_engine::brush::Source::new(pixels.clone());
         brush.set_setting("shape_filtering", filtering);
         let mut s = StrokeStyle {
             rendering: Rendering::Strongest,
@@ -8464,12 +8464,12 @@ fn a_shape_fills_the_quad_that_reaches_past_its_stamp() {
     // a full shape on a stamp 2 px across, in the middle of a pixel: the quad reaches 0.71 px past
     // it each way, so pixels 1.5 px off are laid and pixels 2 px off aren't; squashed to a sliver
     // the quad still reaches as far across it, and a shape's stamp too small to see still lays
-    let n = procraft_engine::textures::TEXTURE_SIZE;
+    let n = menrva_engine::textures::TEXTURE_SIZE;
     let laid = |stamp: Stamp| {
         let mut doc = Document::new(16, 16);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let mut brush = Brush::round_pen();
-        brush.shape.source = procraft_engine::brush::Source::new(vec![255; n * n]);
+        brush.shape.source = menrva_engine::brush::Source::new(vec![255; n * n]);
         let mut s = style(StrokeTool::Paint, 1.0);
         canvas.use_sources(&gpu, &mut s, &brush);
         canvas.begin_stroke(doc.current(), s);
@@ -8667,7 +8667,7 @@ fn chalk_on_a_slow_gpu(gpu: &Gpu, style: StrokeStyle, (across, load, held): (f32
     const LASTS: f64 = 1600.0;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(gpu, CHALKED, format);
-    let target = || shown_on(&view, format, CHALKED, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, CHALKED, menrva_engine::geom::Affine::IDENTITY, None);
     let mut doc = Document::new(CHALKED.0, CHALKED.1);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     let erase = style.tool == StrokeTool::Erase;
@@ -8834,7 +8834,7 @@ fn a_stroke_goes_on_as_ever_from_a_tip_laid_thinner() {
     let size = (900u32, 400u32);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let stamps = |from: usize, to: usize| -> Vec<Stamp> {
         (from..to)
             .map(|i| Stamp {
@@ -8924,7 +8924,7 @@ fn a_tip_laid_thinner_looks_much_as_the_whole_one() {
     let size = (1200u32, 500u32);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let style = |rendering, shape| StrokeStyle {
         rendering,
         shape,
@@ -8933,7 +8933,7 @@ fn a_tip_laid_thinner_looks_much_as_the_whole_one() {
     };
     let grained = |rendering| StrokeStyle {
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 1.0,
         opacity: 0.5,
         ..style(rendering, Some(0))
@@ -9164,7 +9164,7 @@ fn a_tip_s_kind_colours_its_stamps_and_a_threshold_makes_them_hard() {
             side as u32,
             &vec![grey; side * side],
         );
-        s.grain_mode = procraft_engine::brush::GrainMode::Moving;
+        s.grain_mode = menrva_engine::brush::GrainMode::Moving;
         s.grain_scale = 32.0;
         s.grain_depth = 1.0;
         s.grain_blend = rule;
@@ -9211,7 +9211,7 @@ fn a_texture_rule_takes_a_dab_s_paint_by_its_strength() {
     let laid = |canvas: &mut Canvas, doc: &mut Document, rule: u32, strength: f32| {
         let mut s = style(StrokeTool::Paint, 1.0);
         canvas.use_full_grain(&gpu, &mut s, 0x7e7 + u64::from(rule), side as u32, &grey);
-        s.grain_mode = procraft_engine::brush::GrainMode::Moving;
+        s.grain_mode = menrva_engine::brush::GrainMode::Moving;
         s.grain_scale = 64.0;
         s.grain_depth = 1.0;
         s.grain_blend = rule;
@@ -9242,7 +9242,7 @@ fn a_paper_takes_paint_in_its_hollows_shows_in_the_background_and_changes_nothin
     // pixel wide, its columns 0 to 127 hollow and 128 to 255 peak
     let n = TEXTURE_SIZE;
     let tile: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 0 } else { 255 }).collect();
-    let paper = |strength: f32, depth: f32, colour: Option<[f32; 3]>| procraft_gpu::CanvasPaper {
+    let paper = |strength: f32, depth: f32, colour: Option<[f32; 3]>| menrva_gpu::CanvasPaper {
         tile: tile.clone(),
         strength,
         scale: 1.0,
@@ -9251,7 +9251,7 @@ fn a_paper_takes_paint_in_its_hollows_shows_in_the_background_and_changes_nothin
         colour,
     };
     // a stroke across the canvas (painted, or erased from black), what it laid and the canvas
-    let laid = |paper: Option<&procraft_gpu::CanvasPaper>, tool: StrokeTool| {
+    let laid = |paper: Option<&menrva_gpu::CanvasPaper>, tool: StrokeTool| {
         let mut doc = Document::new(256, 16);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         if tool == StrokeTool::Erase {
@@ -9308,7 +9308,7 @@ fn wet_paint_takes_the_paper_as_dry_paint_does_and_a_smudge_moves_paint_as_it_di
     // columns 0 to 127 hollow and 128 to 255 peak
     let n = TEXTURE_SIZE;
     let tile: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 0 } else { 255 }).collect();
-    let paper = |strength: f32, tooth: f32| procraft_gpu::CanvasPaper {
+    let paper = |strength: f32, tooth: f32| menrva_gpu::CanvasPaper {
         tile: tile.clone(),
         strength,
         scale: 1.0,
@@ -9318,7 +9318,7 @@ fn wet_paint_takes_the_paper_as_dry_paint_does_and_a_smudge_moves_paint_as_it_di
     };
     // a wet stamp over the hollow (60, 32) and one over the peak (190, 32), as wet as `wetness`:
     // what each laid there
-    let laid = |paper: Option<&procraft_gpu::CanvasPaper>, wetness: f32| {
+    let laid = |paper: Option<&menrva_gpu::CanvasPaper>, wetness: f32| {
         let mut doc = Document::new(256, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         canvas.set_paper(&gpu, paper);
@@ -9349,7 +9349,7 @@ fn wet_paint_takes_the_paper_as_dry_paint_does_and_a_smudge_moves_paint_as_it_di
     let (taken, kept) = laid(Some(&paper(0.5, 1.0)), 1.0);
     assert!(taken <= 2 && kept == peak, "{taken} {kept}");
     // a smudge moves what is there as it did, paper or not
-    let smudged = |paper: Option<&procraft_gpu::CanvasPaper>| {
+    let smudged = |paper: Option<&menrva_gpu::CanvasPaper>| {
         let mut doc = Document::new(256, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         canvas.begin_stroke(doc.current(), style(StrokeTool::Paint, 1.0));
@@ -9373,7 +9373,7 @@ fn a_paper_s_tooth_takes_paint_only_above_its_strength_and_none_leaves_it_as_it_
     // a tile whose left half stands at .3 and right half at .7
     let n = TEXTURE_SIZE;
     let tile: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 77 } else { 179 }).collect();
-    let paper = |tooth: f32| procraft_gpu::CanvasPaper {
+    let paper = |tooth: f32| menrva_gpu::CanvasPaper {
         tile: tile.clone(),
         strength: 0.5,
         scale: 1.0,
@@ -9382,7 +9382,7 @@ fn a_paper_s_tooth_takes_paint_only_above_its_strength_and_none_leaves_it_as_it_
         colour: None,
     };
     // a stroke across the canvas: what it laid, and its alpha over the low half and the high half
-    let laid = |paper: Option<&procraft_gpu::CanvasPaper>| {
+    let laid = |paper: Option<&menrva_gpu::CanvasPaper>| {
         let mut doc = Document::new(256, 16);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         canvas.set_paper(&gpu, paper);
@@ -9418,7 +9418,7 @@ fn a_paper_s_tooth_takes_paint_only_above_its_strength_and_none_leaves_it_as_it_
 /// within two levels); a whole tile, as from none.
 #[test]
 fn a_fill_s_grain_starts_where_its_stroke_says() {
-    use procraft_engine::geom::IRect;
+    use menrva_engine::geom::IRect;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let side = 64u32;
@@ -9426,8 +9426,8 @@ fn a_fill_s_grain_starts_where_its_stroke_says() {
         let mut doc = Document::new(side, side);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
         let style = StrokeStyle {
-            grain: Some(procraft_engine::textures::grain::GRUNGE),
-            grain_mode: procraft_engine::brush::GrainMode::Texturized,
+            grain: Some(menrva_engine::textures::grain::GRUNGE),
+            grain_mode: menrva_engine::brush::GrainMode::Texturized,
             grain_scale: 64.0,
             grain_depth: 1.0,
             grain_start: start,
@@ -9458,7 +9458,7 @@ fn a_fill_s_grain_starts_where_its_stroke_says() {
 
 #[test]
 fn a_fill_stroke_lays_its_region_in_place_of_its_stamps_as_its_paint_one_step_and_takes_the_paper() {
-    use procraft_engine::geom::IRect;
+    use menrva_engine::geom::IRect;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let mut doc = Document::new(64, 64);
@@ -9496,7 +9496,7 @@ fn a_fill_stroke_lays_its_region_in_place_of_its_stamps_as_its_paint_one_step_an
     let tile: Vec<u8> = (0..n * n).map(|i| if i % n < n / 2 { 0 } else { 255 }).collect();
     let mut doc = Document::new(256, 16);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
-    let paper = procraft_gpu::CanvasPaper { tile, strength: 0.75, scale: 1.0, depth: 0.0, tooth: 0.0, colour: None };
+    let paper = menrva_gpu::CanvasPaper { tile, strength: 0.75, scale: 1.0, depth: 0.0, tooth: 0.0, colour: None };
     canvas.set_paper(&gpu, Some(&paper));
     canvas.begin_stroke(doc.current(), style(StrokeTool::Paint, 1.0).as_fill());
     canvas.fill_stroke(IRect::new(0, 0, 256, 16), vec![255; 256 * 16]);
@@ -9512,7 +9512,7 @@ fn a_fill_stroke_lays_its_region_in_place_of_its_stamps_as_its_paint_one_step_an
 /// if laid whole; the same where copies are placed as Direct3D 12 places them.
 #[test]
 fn a_fill_stroke_s_parts_lay_again_only_where_they_are_the_rest_kept() {
-    use procraft_engine::geom::IRect;
+    use menrva_engine::geom::IRect;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     for placed in [false, true] {
@@ -9571,8 +9571,8 @@ fn shown_on<'a>(
     view: &'a wgpu::TextureView,
     format: wgpu::TextureFormat,
     size: (u32, u32),
-    to_screen: procraft_engine::geom::Affine,
-    look: Option<procraft_gpu::ViewLook>,
+    to_screen: menrva_engine::geom::Affine,
+    look: Option<menrva_gpu::ViewLook>,
 ) -> Target<'a> {
     Target {
         view,
@@ -9587,7 +9587,7 @@ fn shown_on<'a>(
         lut: None,
         crisp_from: f32::INFINITY,
         look,
-        study: procraft_gpu::ViewStudy::Off,
+        study: menrva_gpu::ViewStudy::Off,
         traced: true,
     }
 }
@@ -9614,7 +9614,7 @@ fn a_paper_costs_a_frame_little_more_than_none_and_changes_no_pixel_when_off() {
     let (texture, view) = window_target(&gpu, size, format);
     let n = TEXTURE_SIZE;
     let tile: Vec<u8> = (0..n * n).map(|i| ((i * 37 + i / n * 11) % 256) as u8).collect();
-    let paper = |strength: f32, depth: f32, colour: Option<[f32; 3]>| procraft_gpu::CanvasPaper {
+    let paper = |strength: f32, depth: f32, colour: Option<[f32; 3]>| menrva_gpu::CanvasPaper {
         tile: tile.clone(),
         strength,
         scale: 1.5,
@@ -9693,7 +9693,7 @@ fn a_view_look_costs_a_frame_little_more_than_none() {
     doc.background = [0.8, 0.5, 0.2];
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let to_screen = View::fit((2048, 1536), size).to_screen();
-    let looks = [None, Some(procraft_gpu::GREY_LOOK)];
+    let looks = [None, Some(menrva_gpu::GREY_LOOK)];
     let mut times = [Vec::new(), Vec::new()];
     for _ in 0..60 {
         for (look, each) in looks.iter().zip(times.iter_mut()) {
@@ -9933,8 +9933,8 @@ fn wavy_hole(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
 
 #[test]
 fn a_veil_drawn_a_cell_at_a_time_shows_its_hole_as_testing_every_pixel_does() {
-    use procraft_engine::geom::IRect;
-    use procraft_gpu::{VeilCell, VeilCells};
+    use menrva_engine::geom::IRect;
+    use menrva_gpu::{VeilCell, VeilCells};
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let side = 256;
@@ -9988,7 +9988,7 @@ fn a_veil_drawn_a_cell_at_a_time_shows_its_hole_as_testing_every_pixel_does() {
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -10014,7 +10014,7 @@ fn a_veil_drawn_a_cell_at_a_time_shows_its_hole_as_testing_every_pixel_does() {
 /// can't be made turns the carry off as well.
 #[test]
 fn a_gpu_laying_the_carried_rule_pass_wrong_lays_dual_brushes_by_the_plain_pass() {
-    use procraft_gpu::{CarryFault, SecondStroke};
+    use menrva_gpu::{CarryFault, SecondStroke};
     let side = 128u32;
     // a wavy stroke of stamps of all sizes, turns, squashes, alphas and transfers
     let stamps = |n: usize, second: bool| -> Vec<Stamp> {
@@ -10039,7 +10039,7 @@ fn a_gpu_laying_the_carried_rule_pass_wrong_lays_dual_brushes_by_the_plain_pass(
         rendering: Rendering::Gradual,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.8,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, [0.7, 0.25, 0.1], 1.0)
@@ -10140,7 +10140,7 @@ fn a_gpu_laying_the_carried_rule_pass_wrong_lays_dual_brushes_by_the_plain_pass(
 /// pixel for pixel. Without a budget (a tablet of more memory, the desktop) it is carried as before.
 #[test]
 fn a_device_of_little_memory_lays_dual_brushes_without_carrying_them() {
-    use procraft_gpu::SecondStroke;
+    use menrva_gpu::SecondStroke;
     let side = 256u32;
     let stamps = |n: usize, second: bool| -> Vec<Stamp> {
         (0..n)
@@ -10237,14 +10237,14 @@ fn ring(r: f32, size: f32, count: usize) -> Vec<Stamp> {
 }
 
 /// Wet paint laid in place, and a second, for a dual brush's stroke.
-fn wet_dual() -> (StrokeStyle, procraft_gpu::SecondStroke) {
+fn wet_dual() -> (StrokeStyle, menrva_gpu::SecondStroke) {
     let first = StrokeStyle {
         hardness: 0.3,
         wet_pull: Some(0.5),
         dilution: 0.3,
         ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.1, 0.1], 1.0)
     };
-    let second = procraft_gpu::SecondStroke {
+    let second = menrva_gpu::SecondStroke {
         style: StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0),
         mode: 0,
         threshold: -1.0,
@@ -10300,7 +10300,7 @@ fn a_render_that_shows_the_canvas_takes_only_its_share_of_a_long_stroke() {
     let size = (512, 512);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     // a long stroke of big stamps kept strongest (cut anywhere, it comes out the same)
     let stamps: Vec<Stamp> = (0..20_000)
         .map(|i| {
@@ -10356,7 +10356,7 @@ fn a_dual_stroke_laid_again_holds_its_picture_until_both_parts_are_laid() {
     let size = (256, 256);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let (first, second) = wet_dual();
     let mut doc = Document::new(size.0, size.1);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -10395,7 +10395,7 @@ fn a_stroke_replaced_by_its_shape_shows_as_laid_never_as_drawn() {
     let size = (256, 256);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (_screen, view) = window_target(&gpu, size, format);
-    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let target = || shown_on(&view, format, size, menrva_engine::geom::Affine::IDENTITY, None);
     let (first, second) = wet_dual();
     let mut doc = Document::new(size.0, size.1);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -10443,7 +10443,7 @@ fn a_seconds_second_relay_queued_behind_the_first_ends_as_laid_whole() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.7], 1.0);
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     let stamp = |k: usize, radius: f32| Stamp {
         time_ms: k as f64 * 4.0,
         distance: k as f32 * 3.0,
@@ -10470,7 +10470,7 @@ fn a_seconds_second_relay_queued_behind_the_first_ends_as_laid_whole() {
         canvas.add_stamps(&(110..118).map(|k| stamp(k, 10.0)).collect::<Vec<_>>());
         canvas.replace_second_stamps(&tapered(85));
         let (_window, view) = window_target(&gpu, (512, 128), wgpu::TextureFormat::Rgba8Unorm);
-        let identity = procraft_engine::geom::Affine::IDENTITY;
+        let identity = menrva_engine::geom::Affine::IDENTITY;
         canvas.render(
             &gpu,
             &mut doc,
@@ -10505,7 +10505,7 @@ fn a_dual_brush_s_marks_are_cleared_in_one_submission_a_frame() {
         return eprintln!("skipped: new textures aren't cleared as they are made here");
     }
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.7], 1.0);
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     // one in each of the canvas's ten tiles (256 pixels a side) in turn, a little further along
     // each time, those from the `from`th on smaller (an end taper reaching back)
     let stamps = |from: usize| -> Vec<Stamp> {
@@ -10604,7 +10604,7 @@ fn wet_dual_frames(gpu: &Gpu, resident: bool) -> WetDualFrames {
     gpu.wait().unwrap();
     let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
     let wet = StrokeStyle { wet_pull: Some(0.85), wet_from_before: true, dilution: 0.5, load: 0.1, ..paint };
-    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
     let stamp = |at: Vec2, radius: f32, k: usize| Stamp {
         time_ms: k as f64 * 1000.0 / 240.0,
         distance: k as f32 * 12.0,
@@ -10667,7 +10667,7 @@ fn wet_dual_frames(gpu: &Gpu, resident: bool) -> WetDualFrames {
 /// `WET_BENCH_DUMP` set leaves the layer in the temporary folder to compare with another build.
 /// Bounds, each round's medians against the windows' of that round, the middle round of six: the
 /// freehand frame no slower, the shape move at most nine tenths of the windows'.
-/// `cargo test -p procraft-gpu --release --test canvas wet_dual_brush_frames -- --ignored --nocapture`
+/// `cargo test -p menrva-gpu --release --test canvas wet_dual_brush_frames -- --ignored --nocapture`
 #[test]
 #[ignore = "a bench: run alone, in release"]
 fn wet_dual_brush_frames() {
@@ -10908,7 +10908,7 @@ fn a_plain_grain_is_read_as_it_is_even_sharp() {
         let mut brush = Brush::round_pen();
         brush.grain.source = grain.and_then(Source::new);
         let mut s = StrokeStyle {
-            grain_mode: procraft_engine::brush::GrainMode::Moving,
+            grain_mode: menrva_engine::brush::GrainMode::Moving,
             grain_depth: 1.0,
             grain_scale: 40.0,
             grain_blend: 1,
@@ -11103,7 +11103,7 @@ fn outlined(gpu: &Gpu, format: wgpu::TextureFormat, traced: bool, outlines: &[(&
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let to_screen = procraft_engine::geom::Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 10.0 };
+    let to_screen = menrva_engine::geom::Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 10.0 };
     canvas.render(
         gpu,
         &mut doc,
@@ -11120,7 +11120,7 @@ fn outlined(gpu: &Gpu, format: wgpu::TextureFormat, traced: bool, outlines: &[(&
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced,
         }),
     );
@@ -11376,7 +11376,7 @@ fn glaze_dual_laid(gpu: &Gpu, side: u32, mode: u32, near: bool, hues: Hues) -> (
 /// on every tile of the square about it (as they were); and besides, how many stamps the stroke's
 /// pixels went through.
 fn glaze_dual_laid_as(gpu: &Gpu, side: u32, mode: u32, (near, tight): (bool, bool), hues: Hues) -> (Vec<u8>, f64, u64) {
-    use procraft_gpu::SecondStroke;
+    use menrva_gpu::SecondStroke;
     let mut doc = Document::new(side, side);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     canvas.set_passes_near(near);
@@ -11388,7 +11388,7 @@ fn glaze_dual_laid_as(gpu: &Gpu, side: u32, mode: u32, (near, tight): (bool, boo
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
@@ -11604,7 +11604,7 @@ fn stamps_listed_only_on_the_tiles_they_can_paint_lay_the_same_stroke() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let paint = |rendering| StrokeStyle { rendering, ..StrokeStyle::new(StrokeTool::Paint, [0.9, 0.2, 0.1], 1.0) };
-    let moving = procraft_engine::brush::GrainMode::Moving;
+    let moving = menrva_engine::brush::GrainMode::Moving;
     for (name, style, most) in [
         ("the soft round tip", StrokeStyle { hardness: 0.2, ..paint(Rendering::Capped) }, 0.92),
         ("the hard round tip, gradual", StrokeStyle { hardness: 0.95, ..paint(Rendering::Gradual) }, 0.92),
@@ -11770,8 +11770,8 @@ struct FrameCut {
 /// `whole`: the rest of the stroke laid after and its layer read, else the stroke left there (no
 /// layer).
 fn glaze_frame_cut(gpu: &Gpu, across: f32, kept: u64, (proven, about, whole): (bool, bool, bool)) -> FrameCut {
-    use procraft_engine::geom::Affine;
-    use procraft_gpu::SecondStroke;
+    use menrva_engine::geom::Affine;
+    use menrva_gpu::SecondStroke;
     let mut doc = Document::new(2000, 3000);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     canvas.set_pieces_proven(proven);
@@ -11783,7 +11783,7 @@ fn glaze_frame_cut(gpu: &Gpu, across: f32, kept: u64, (proven, about, whole): (b
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
@@ -11809,7 +11809,7 @@ fn glaze_frame_cut(gpu: &Gpu, across: f32, kept: u64, (proven, about, whole): (b
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -11875,7 +11875,7 @@ const GLAZE_FRAMES: [(f32, u64); 2] = [(55.0, 26_700_000), (587.0, 96 << 20)];
 /// byte for byte either way.
 #[test]
 fn the_frame_after_a_light_one_goes_in_a_few_pieces_over_no_more_than_its_stamps_tiles() {
-    use procraft_gpu::RuleOut;
+    use menrva_gpu::RuleOut;
     let Some(gpu) = gpu() else { return };
     // (through a buffer copied into the stroke, whose bytes are counted; and where the GPU lays a
     // part in place, so as well: nothing copied, the same pixels gone through, the same stroke)
@@ -12011,8 +12011,8 @@ fn glaze_shown_by_frames(
     across: f32,
     (within, held, faint): (bool, bool, bool),
 ) -> (Vec<Vec<u8>>, u64, u64) {
-    use procraft_engine::geom::Affine;
-    use procraft_gpu::SecondStroke;
+    use menrva_engine::geom::Affine;
+    use menrva_gpu::SecondStroke;
     let mut doc = Document::new(2000, 3000);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     canvas.set_second_within_first(within);
@@ -12023,7 +12023,7 @@ fn glaze_shown_by_frames(
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
@@ -12049,7 +12049,7 @@ fn glaze_shown_by_frames(
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -12156,7 +12156,7 @@ fn shown_quarter(gpu: &Gpu, canvas: &mut Canvas, doc: &mut Document, screen: &wg
 
 /// [`shown_quarter`], not waited for.
 fn rendered_quarter(gpu: &Gpu, canvas: &mut Canvas, doc: &mut Document, screen: &wgpu::TextureView, size: (u32, u32)) {
-    use procraft_engine::geom::Affine;
+    use menrva_engine::geom::Affine;
     canvas.render(
         gpu,
         doc,
@@ -12173,7 +12173,7 @@ fn rendered_quarter(gpu: &Gpu, canvas: &mut Canvas, doc: &mut Document, screen: 
             lut: None,
             crisp_from: f32::INFINITY,
             look: None,
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: false,
         }),
     );
@@ -12187,7 +12187,7 @@ fn passes_of(
     size: (u32, u32),
     begin: impl FnOnce(&mut Canvas, &Document),
     frames: Vec<(Vec<Stamp>, Vec<Stamp>)>,
-) -> Option<procraft_gpu::PassTimesSaid> {
+) -> Option<menrva_gpu::PassTimesSaid> {
     let mut doc = Document::new(size.0, size.1);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
     // (each frame's stamps laid in that frame, whatever the GPU was seen to keep up with)
@@ -12222,14 +12222,14 @@ fn passes_of(
 
 /// [`passes_of`] the reporter's watercolour dual brush (#554, see [`glaze_dual_frames`]) `across` px
 /// on a canvas 2000 × 3000, its second cutting it by Linear Height, a frame every eight steps.
-fn passes_of_glaze(gpu: &Gpu, across: f32) -> Option<procraft_gpu::PassTimesSaid> {
-    use procraft_gpu::SecondStroke;
+fn passes_of_glaze(gpu: &Gpu, across: f32) -> Option<menrva_gpu::PassTimesSaid> {
+    use menrva_gpu::SecondStroke;
     let colour = [0.9, 0.2, 0.1];
     let first = StrokeStyle {
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
@@ -12250,12 +12250,12 @@ fn passes_of_glaze(gpu: &Gpu, across: f32) -> Option<procraft_gpu::PassTimesSaid
 /// [`passes_of`] a plain brush of a shape and a moving grain `across` px on a canvas 1080 × 2340 (as
 /// a phone reporter's imported chalk brush, 12-18): a stamp every 2% of its size, turned any way,
 /// along a wavering line, a frame every nine.
-fn passes_of_chalk(gpu: &Gpu, across: f32) -> Option<procraft_gpu::PassTimesSaid> {
+fn passes_of_chalk(gpu: &Gpu, across: f32) -> Option<menrva_gpu::PassTimesSaid> {
     let style = StrokeStyle {
         rendering: Rendering::BuildUp,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.6,
         grain_scale: 30.0,
         ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.1, 0.12], 1.0)
@@ -12312,10 +12312,10 @@ fn each_pass_of_a_big_brush_s_frames_timed() {
                 break;
             };
             let out = gpu.rule_out();
-            if buffer && out == procraft_gpu::RuleOut::InPlace {
-                gpu.emulate_rule_out(Some(procraft_gpu::RuleOut::Buffer));
+            if buffer && out == menrva_gpu::RuleOut::InPlace {
+                gpu.emulate_rule_out(Some(menrva_gpu::RuleOut::Buffer));
             }
-            if !buffer && out != procraft_gpu::RuleOut::InPlace {
+            if !buffer && out != menrva_gpu::RuleOut::InPlace {
                 println!("{name}: not laid in place here ({out:?})");
                 continue;
             }
@@ -12352,11 +12352,11 @@ fn each_pass_of_a_big_brush_s_frames_timed() {
 #[test]
 fn the_rule_passes_lay_a_part_in_place_as_through_a_buffer() {
     let Some(now) = gpu() else { return };
-    if now.rule_out() != procraft_gpu::RuleOut::InPlace {
+    if now.rule_out() != menrva_gpu::RuleOut::InPlace {
         return eprintln!("skipped: not laid in place here ({:?})", now.rule_out());
     }
     let Some(was) = gpu() else { return };
-    was.emulate_rule_out(Some(procraft_gpu::RuleOut::Buffer));
+    was.emulate_rule_out(Some(menrva_gpu::RuleOut::Buffer));
     for g in [&was, &now] {
         g.settle_carry(true);
     }
@@ -12403,7 +12403,7 @@ fn a_stroke_laid_by_its_rule_in_parts_is_laid_once_where_they_meet() {
     let Some(now) = gpu() else { return };
     let Some(buffered) = gpu() else { return };
     if !now.is_gl() {
-        buffered.emulate_rule_out(Some(procraft_gpu::RuleOut::Buffer));
+        buffered.emulate_rule_out(Some(menrva_gpu::RuleOut::Buffer));
     }
     let _check = (NoErrors(&now), NoErrors(&buffered));
     // (its stamps reach from some way into a tile of the canvas, so that the first part along it, up to
@@ -12560,7 +12560,7 @@ fn the_rule_passes_lay_a_tile_s_stamps_together_as_each_pixel_did() {
 /// tiles). Printed: the frame's work and its submissions.
 #[test]
 fn a_heavy_frame_before_the_gpu_is_seen_goes_in_few_pieces() {
-    use procraft_gpu::SecondStroke;
+    use menrva_gpu::SecondStroke;
     let Some(gpu) = gpu() else { return };
     let mut doc = Document::new(2000, 3000);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -12574,7 +12574,7 @@ fn a_heavy_frame_before_the_gpu_is_seen_goes_in_few_pieces() {
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
@@ -12613,7 +12613,7 @@ struct SecondWay {
     /// Pixels past all of their tile's stamps pass them over at once (as they do), else each (as
     /// they did).
     tiles: bool,
-    fault: procraft_gpu::WaitsFault,
+    fault: menrva_gpu::WaitsFault,
     /// The work a lot of a part laid whole holds.
     lot: u64,
     /// The most stamps a second keeps (none: as many as it does).
@@ -12626,7 +12626,7 @@ impl SecondWay {
     const EVERYWHERE: SecondWay = SecondWay {
         waits: false,
         tiles: false,
-        fault: procraft_gpu::WaitsFault::None,
+        fault: menrva_gpu::WaitsFault::None,
         lot: 1 << 16,
         kept: None,
         paced: None,
@@ -12651,9 +12651,9 @@ fn dual_strokes_shown(
     gpu: &Gpu,
     way: SecondWay,
     first: StrokeStyle,
-    second: procraft_gpu::SecondStroke,
-) -> (DualLooks, procraft_gpu::SecondWaited) {
-    use procraft_engine::geom::Affine;
+    second: menrva_gpu::SecondStroke,
+) -> (DualLooks, menrva_gpu::SecondWaited) {
+    use menrva_engine::geom::Affine;
     let size = (330u32, 270u32);
     let mut doc = Document::new(size.0, size.1);
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
@@ -12685,7 +12685,7 @@ fn dual_strokes_shown(
                 lut: None,
                 crisp_from: f32::INFINITY,
                 look: None,
-                study: procraft_gpu::ViewStudy::Off,
+                study: menrva_gpu::ViewStudy::Off,
                 traced: false,
             }),
         );
@@ -12894,13 +12894,13 @@ fn looks_apart(a: &DualLooks, b: &DualLooks) -> Vec<(String, usize, f32)> {
 
 /// The dual brushes [`dual_strokes_shown`] is asked for: a soft round brush, its second two dual
 /// modes, then other kinds of both.
-fn dual_brushes() -> Vec<(&'static str, StrokeStyle, procraft_gpu::SecondStroke)> {
-    use procraft_gpu::SecondStroke;
+fn dual_brushes() -> Vec<(&'static str, StrokeStyle, menrva_gpu::SecondStroke)> {
+    use menrva_gpu::SecondStroke;
     let paint = |rendering| StrokeStyle { rendering, ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.25, 0.1], 0.9) };
     let shaped = StrokeStyle {
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..paint(Rendering::Capped)
@@ -12967,7 +12967,7 @@ fn a_second_laid_only_where_its_stroke_has_been_lays_the_same_stroke() {
     let brushes = dual_brushes();
     for mode in 1..=28u32 {
         let (_, first, second) = brushes[mode as usize % 2];
-        let second = procraft_gpu::SecondStroke { mode, ..second };
+        let second = menrva_gpu::SecondStroke { mode, ..second };
         let (was, _) = dual_strokes_shown(&gpu, SecondWay::EVERYWHERE, first, second);
         let (now, waited) = dual_strokes_shown(&gpu, SecondWay::WAITS, first, second);
         let apart = looks_apart(&was, &now);
@@ -12977,7 +12977,7 @@ fn a_second_laid_only_where_its_stroke_has_been_lays_the_same_stroke() {
     // the modes that show the second where the stroke isn't: none waits
     for (mode, classic) in [(0, false), (0, true), (1, true)] {
         let (_, first, second) = brushes[0];
-        let second = procraft_gpu::SecondStroke { mode, classic, ..second };
+        let second = menrva_gpu::SecondStroke { mode, classic, ..second };
         let (was, _) = dual_strokes_shown(&gpu, SecondWay::EVERYWHERE, first, second);
         let (now, waited) = dual_strokes_shown(&gpu, SecondWay::WAITS, first, second);
         assert_eq!((looks_apart(&was, &now).len(), waited.tiles), (0, 0), "mode {mode}, classic {classic}");
@@ -12989,7 +12989,7 @@ fn a_second_laid_only_where_its_stroke_has_been_lays_the_same_stroke() {
 /// without their ends between them: each leaves another stroke.
 #[test]
 fn a_second_caught_up_wrong_is_seen() {
-    use procraft_gpu::WaitsFault;
+    use menrva_gpu::WaitsFault;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     if !gpu.check_carry() {
@@ -13116,20 +13116,20 @@ fn a_second_that_can_wait_no_more_is_laid_in_pieces() {
 
 /// The reporter's watercolour dual brush's two parts' styles (#554), its second cutting it by Linear
 /// Height (see [`glaze_dual_frames`]).
-fn glaze_dual_styles() -> (StrokeStyle, procraft_gpu::SecondStroke) {
+fn glaze_dual_styles() -> (StrokeStyle, menrva_gpu::SecondStroke) {
     let colour = [0.9, 0.2, 0.1];
     let first = StrokeStyle {
         rendering: Rendering::Capped,
         shape: Some(0),
         grain: Some(0),
-        grain_mode: procraft_engine::brush::GrainMode::Moving,
+        grain_mode: menrva_engine::brush::GrainMode::Moving,
         grain_depth: 0.45,
         grain_scale: 40.0,
         ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0)
     };
     let style =
         StrokeStyle { rendering: Rendering::Capped, hardness: 0.3, ..StrokeStyle::new(StrokeTool::Paint, colour, 1.0) };
-    (first, procraft_gpu::SecondStroke { style, mode: 28, threshold: -1.0, classic: false })
+    (first, menrva_gpu::SecondStroke { style, mode: 28, threshold: -1.0, classic: false })
 }
 
 /// What [`glaze_second_counted`] counted of a stroke.
@@ -13145,9 +13145,9 @@ struct SecondCounted {
     frames: u64,
     /// The processor's time at recording and sending them, ms.
     cpu_ms: f64,
-    waited: procraft_gpu::SecondWaited,
+    waited: menrva_gpu::SecondWaited,
     /// The times at its passes on the GPU, where the device tells them.
-    times: Option<procraft_gpu::PassTimesSaid>,
+    times: Option<menrva_gpu::PassTimesSaid>,
     layer: Vec<u8>,
 }
 
@@ -13240,8 +13240,8 @@ fn a_big_dual_brush_s_second_is_far_less_work_laid_only_where_its_stroke_has_bee
             let samples = 584.0 * (f64::from(across) / 250.0) / 5.0;
             let a_sample = |c: &SecondCounted| {
                 c.times.as_ref().map_or_else(String::new, |t| {
-                    let rule = t.of(procraft_gpu::Pass::Rule) / samples;
-                    let second = t.of(procraft_gpu::Pass::RuleSecond) / samples;
+                    let rule = t.of(menrva_gpu::Pass::Rule) / samples;
+                    let second = t.of(menrva_gpu::Pass::RuleSecond) / samples;
                     format!(
                         ", {:.3} ms a sample on the GPU (its own stamps {rule:.3}, its second's {second:.3})",
                         t.total() / samples
@@ -13389,7 +13389,7 @@ fn a_small_second_doesnt_wait_and_takes_no_longer_and_a_big_one_takes_less() {
                     counted[k] = (c.waited.tiles, c.work);
                     let Some(t) = &c.times else { continue };
                     let of = |pass| t.of(pass) / c.frames as f64;
-                    let now = [of(procraft_gpu::Pass::RuleSecond), of(procraft_gpu::Pass::Rule).max(1e-6)];
+                    let now = [of(menrva_gpu::Pass::RuleSecond), of(menrva_gpu::Pass::Rule).max(1e-6)];
                     if now[0] / now[1] < best[k][0] / best[k][1] {
                         best[k] = now;
                     }
@@ -13433,8 +13433,8 @@ fn a_small_second_doesnt_wait_and_takes_no_longer_and_a_big_one_takes_less() {
 
 #[test]
 fn view_study_real_gpu_post_profile_values_and_cvd_keep_source_alpha_and_pixels() {
-    use procraft_engine::geom::Affine;
-    use procraft_gpu::ViewStudy;
+    use menrva_engine::geom::Affine;
+    use menrva_gpu::ViewStudy;
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     let size = (64u32, 8u32);
@@ -13460,9 +13460,9 @@ fn view_study_real_gpu_post_profile_values_and_cvd_keep_source_alpha_and_pixels(
     let draw = |canvas: &mut Canvas,
                 doc: &mut Document,
                 mode: ViewStudy,
-                look: Option<procraft_gpu::ViewLook>,
+                look: Option<menrva_gpu::ViewLook>,
                 convert: Option<[[f32; 3]; 3]>,
-                lut: Option<&procraft_gpu::DisplayLut>| {
+                lut: Option<&menrva_gpu::DisplayLut>| {
         let target = Target { study: mode, convert, lut, ..shown_on(&view, format, size, Affine::IDENTITY, look) };
         canvas.render(&gpu, doc, Some(target));
         read(&gpu, &tex, size.0, size.1)
@@ -13502,10 +13502,10 @@ fn view_study_real_gpu_post_profile_values_and_cvd_keep_source_alpha_and_pixels(
     let converted = draw(&mut canvas, &mut doc, mode, None, Some(swap), None);
     assert!(within(pixel(&converted, size.0, 4, 4), expected, 2));
     let values = (0..8).flat_map(|i| [i & 1, (i >> 1) & 1, (i >> 2) & 1].map(|n| n as f32)).collect();
-    let lut = canvas.display_lut(&gpu, &procraft_engine::cms::Lut { grid: 2, outputs: 3, values });
+    let lut = canvas.display_lut(&gpu, &menrva_engine::cms::Lut { grid: 2, outputs: 3, values });
     let converted = draw(&mut canvas, &mut doc, mode, None, None, Some(&lut));
     assert!(within(pixel(&converted, size.0, 4, 4), expected, 2), "actual post-LUT CVD");
-    let legacy = draw(&mut canvas, &mut doc, ViewStudy::Off, Some(procraft_gpu::GREY_LOOK), None, None);
+    let legacy = draw(&mut canvas, &mut doc, ViewStudy::Off, Some(menrva_gpu::GREY_LOOK), None, None);
     let [r, g, b, _] = pixel(&legacy, size.0, 4, 4);
     assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1 && r > 120 && r < 132);
     assert_eq!(draw(&mut canvas, &mut doc, ViewStudy::Off, None, None, None), normal);

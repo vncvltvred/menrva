@@ -23,12 +23,12 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use procraft_engine::brush::Rendering;
-use procraft_engine::brush::{Brush, OutsideBrush};
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::Sample;
-use procraft_engine::stroke::{OutsideEngine, Stamp, Tint};
-use procraft_gpu::{SecondStroke, StrokeStyle, StrokeTool, TipKind};
+use menrva_engine::brush::Rendering;
+use menrva_engine::brush::{Brush, OutsideBrush};
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::Sample;
+use menrva_engine::stroke::{OutsideEngine, Stamp, Tint};
+use menrva_gpu::{SecondStroke, StrokeStyle, StrokeTool, TipKind};
 
 use crate::CanvasSession;
 use crate::hooks::{Hooks, Shared, at_work};
@@ -309,7 +309,7 @@ fn read_range(value: &[u8]) -> Option<[f32; 2]> {
 
 /// A look's store's kind, as its field says: 0 for none, or for one there isn't.
 fn store_kind(value: &[u8]) -> u32 {
-    value.first().map(|&k| u32::from(k)).filter(|&k| k == procraft_gpu::STORE_LIT).unwrap_or(0)
+    value.first().map(|&k| u32::from(k)).filter(|&k| k == menrva_gpu::STORE_LIT).unwrap_or(0)
 }
 
 /// The most samples a brush engine is handed at once.
@@ -391,7 +391,7 @@ fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
 /// The tips as a set for the GPU: each fitted into a square, all one side (a power of two, as small
 /// as keeps the largest whole, held within what a set may take).
 fn tip_set(tips: &[(u32, u32, Vec<u8>)], id: u64, kind: TipKind) -> Option<TipSet> {
-    let most = procraft_gpu::MOST_TIPS as usize;
+    let most = menrva_gpu::MOST_TIPS as usize;
     if tips.is_empty() || tips.len() > most {
         return None;
     }
@@ -446,7 +446,7 @@ fn fitted_rgba(w: u32, h: u32, pixels: &[u8], side: u32) -> Vec<u8> {
 /// centred: each pixel the average of those it covers, or between the four nearest where it is
 /// drawn larger.
 fn fitted(w: u32, h: u32, pixels: &[u8], side: u32) -> Vec<u8> {
-    let tip = procraft_engine::abr::AbrTip {
+    let tip = menrva_engine::abr::AbrTip {
         name: String::new(),
         spacing: None,
         width: w,
@@ -566,7 +566,7 @@ fn tips_kept(bytes: &[u8], id: u64) -> Option<TipSet> {
     }
     let side = side.filter(|s| s.is_power_of_two() && (16..=MOST_SET_SIDE).contains(s))?;
     let fits = !layers.is_empty()
-        && layers.len() <= procraft_gpu::MOST_TIPS as usize
+        && layers.len() <= menrva_gpu::MOST_TIPS as usize
         && layers.iter().all(|l| l.len() == (side as usize).pow(2) * kind.channels() as usize);
     fits.then_some(TipSet { id, side, kind, layers })
 }
@@ -687,7 +687,7 @@ fn file_record(name: &str, file: &BrushFileBytes, most: usize) -> Result<(Vec<u8
             usize::try_from(std::fs::metadata(path).map_err(|_| false)?.len()).map_err(|_| true)?
         }
         BrushFileBytes::Packed { zip, file } => {
-            procraft_engine::zip::ZipReader::open(zip).and_then(|zip| zip.size(file)).ok_or(false)?
+            menrva_engine::zip::ZipReader::open(zip).and_then(|zip| zip.size(file)).ok_or(false)?
         }
     };
     if len > most || u32::try_from(len).is_err() {
@@ -710,7 +710,7 @@ fn file_record(name: &str, file: &BrushFileBytes, most: usize) -> Result<(Vec<u8
             f.read_to_end(&mut record).map_err(|_| false)?;
         }
         BrushFileBytes::Packed { zip, file } => {
-            let bytes = procraft_engine::zip::ZipReader::open(zip).and_then(|zip| zip.read(file)).ok_or(false)?;
+            let bytes = menrva_engine::zip::ZipReader::open(zip).and_then(|zip| zip.read(file)).ok_or(false)?;
             record.extend_from_slice(&bytes);
         }
     }
@@ -1000,7 +1000,7 @@ pub(crate) struct Starting {
     pub seen_at: Option<f32>,
     /// The layer the stroke is laid on and where it starts (canvas pixels), for an engine that
     /// wants the colours there; none where it isn't a stroke of the pen's.
-    pub under_at: Option<(procraft_engine::document::LayerId, f32, f32)>,
+    pub under_at: Option<(menrva_engine::document::LayerId, f32, f32)>,
 }
 
 /// A look being made on a thread of its own, which those asking for it may wait on.
@@ -1222,7 +1222,7 @@ impl EngineHalf {
 
 /// The colours of `pixels` (premultiplied RGBA8, the canvas's `rect` of them) under `a`, weighed as
 /// it asks, as four f32: premultiplied red, green and blue, and alpha (what lies off them clear).
-fn colours_under(a: &Asked, pixels: &[u8], rect: procraft_engine::geom::IRect) -> [f32; 4] {
+fn colours_under(a: &Asked, pixels: &[u8], rect: menrva_engine::geom::IRect) -> [f32; 4] {
     let r = a.radius.max(0.5);
     let (x0, y0, side) = match a.weighing {
         // the square from its corner, as wide as the disc (whole pixels)
@@ -1277,11 +1277,11 @@ impl crate::State {
         // what is still to be laid laid first
         canvas.render(gpu, &mut self.doc, None);
         let (width, height) = canvas.size();
-        let full = procraft_engine::geom::IRect::from_size(width, height);
+        let full = menrva_engine::geom::IRect::from_size(width, height);
         let reach = |a: &Asked| {
             let r = a.radius.ceil() as i32 + 2;
             let (x, y) = (a.x.floor() as i32, a.y.floor() as i32);
-            procraft_engine::geom::IRect::new(x - r, y - r, x + r + 1, y + r + 1)
+            menrva_engine::geom::IRect::new(x - r, y - r, x + r + 1, y + r + 1)
         };
         // the pixels under all of them at once, unless that is too many (then each its own)
         let all = asked.iter().map(reach).reduce(|a, b| a.union(b)).unwrap_or(full).intersect(full);
@@ -1320,7 +1320,7 @@ struct StrokeCore {
     laid: [VecDeque<Stamp>; 2],
     /// The layer it is laid on, if the colours under its dabs can be read there; the dabs it has
     /// asked about since it was last told, and what it is to be told before its next samples.
-    layer: Option<procraft_engine::document::LayerId>,
+    layer: Option<menrva_engine::document::LayerId>,
     asked: Vec<Asked>,
     told: Vec<u8>,
 }
@@ -1470,7 +1470,7 @@ fn stamp_of(dab: &[u8; DAB_BYTES], colour: [f32; 3], tips: usize, build: Build, 
     s.lightness = unit(lightness, 1.0);
     if flags & MOVES_PAINT != 0 {
         let own = flags & OWN_COLOUR != 0;
-        s.pick_up = Some(procraft_engine::stroke::PickUp {
+        s.pick_up = Some(menrva_engine::stroke::PickUp {
             paint_share: unit(share, 0.0),
             paint: own.then(|| [unit(r, 0.0), unit(g, 0.0), unit(b, 0.0)]),
             dull: (flags & DULLS != 0)
@@ -1504,8 +1504,8 @@ fn stamp_of(dab: &[u8; DAB_BYTES], colour: [f32; 3], tips: usize, build: Build, 
 }
 
 /// A dab's warp: its kind (the low four bits; 16 added for the nearest pixel), amount and shift.
-fn warp_of(kind: u32, amount: f32, shift: [f32; 2]) -> Option<procraft_engine::stroke::Warp> {
-    use procraft_engine::stroke::{Warp, WarpKind};
+fn warp_of(kind: u32, amount: f32, shift: [f32; 2]) -> Option<menrva_engine::stroke::Warp> {
+    use menrva_engine::stroke::{Warp, WarpKind};
     let nearest = kind & 16 != 0;
     let kind = match kind & 15 {
         1 => WarpKind::Scale,
@@ -1610,8 +1610,8 @@ fn look_styles(
     tool: StrokeTool,
     starting: &Starting,
     (alpha_lock, preview): (bool, bool),
-    canvas: &mut procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &mut menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
 ) -> Option<(StrokeStyle, Option<SecondStroke>)> {
     // a brush whose dabs move paint smudges with the paint tool (an erasing one taking paint away
     // as it does), a brush that erases erases with it (its preview showing what it takes away or
@@ -1647,7 +1647,7 @@ fn look_styles(
         style.from_image = look.from_image;
     }
     if let Some(blend) = look.blend {
-        style.blend = blend.min(procraft_engine::brush::BRUSH_BEHIND);
+        style.blend = blend.min(menrva_engine::brush::BRUSH_BEHIND);
     }
     let mut second = look.second.as_ref().map(|s| SecondStroke {
         style: paint(s.build, 1.0).as_second(),
@@ -1663,8 +1663,8 @@ fn look_styles(
         // read by each dab where it lands, as deep as each says; or fixed to the canvas over the
         // whole stroke, as deep as the look says
         style.grain_mode = match t.fixed {
-            Some(_) => procraft_engine::brush::GrainMode::Texturized,
-            None => procraft_engine::brush::GrainMode::Moving,
+            Some(_) => menrva_engine::brush::GrainMode::Texturized,
+            None => menrva_engine::brush::GrainMode::Moving,
         };
         style.grain_scale = t.tile.max(1.0);
         style.grain_depth = t.fixed.unwrap_or(1.0);
@@ -1689,8 +1689,8 @@ pub(crate) fn engine_stroke(
     tool: StrokeTool,
     starting: Starting,
     look: (bool, bool),
-    canvas: &mut procraft_gpu::Canvas,
-    gpu: &procraft_gpu::Gpu,
+    canvas: &mut menrva_gpu::Canvas,
+    gpu: &menrva_gpu::Gpu,
     wait: bool,
 ) -> Option<OutsideStroke> {
     brush.engine.as_ref()?;
@@ -1702,9 +1702,9 @@ pub(crate) fn engine_stroke(
     let under = starting.under_at.filter(|_| brush_look.under_start > 0).and_then(|(layer, x, y)| {
         let side = brush_look.under_start as i32;
         let (x0, y0) = (x.round() as i32 - side / 2, y.round() as i32 - side / 2);
-        let rect = procraft_engine::geom::IRect::new(x0, y0, x0 + side, y0 + side);
+        let rect = menrva_engine::geom::IRect::new(x0, y0, x0 + side, y0 + side);
         let (width, height) = canvas.size();
-        let got = rect.intersect(procraft_engine::geom::IRect::from_size(width, height));
+        let got = rect.intersect(menrva_engine::geom::IRect::from_size(width, height));
         let mut square = vec![0_u8; (side * side * 4) as usize];
         // a stroke starting off the canvas has nothing under it there: clear (none read, and no row
         // of no pixels to go through)
@@ -1736,10 +1736,10 @@ impl crate::State {
     /// the brush is an engine's and that is on (a builder's copy draws as the app reads the brush).
     pub(crate) fn engine_again(
         &mut self,
-        builder: procraft_engine::stroke::StrokeBuilder,
-        layer: procraft_engine::document::LayerId,
+        builder: menrva_engine::stroke::StrokeBuilder,
+        layer: menrva_engine::document::LayerId,
         seed: u32,
-    ) -> procraft_engine::stroke::StrokeBuilder {
+    ) -> menrva_engine::stroke::StrokeBuilder {
         if builder.brush().engine.is_none() || builder.is_outside() {
             return builder;
         }
@@ -1759,7 +1759,7 @@ impl crate::State {
         &mut self,
         brush: &Brush,
         tool: crate::ToolKind,
-        layer: procraft_engine::document::LayerId,
+        layer: menrva_engine::document::LayerId,
         pointer: crate::PointerKind,
         diameter: f32,
         seed: u32,
@@ -1805,7 +1805,7 @@ impl crate::State {
         let plain = self
             .doc
             .layer(layer)
-            .is_some_and(|l| l.kind == procraft_engine::document::LayerKind::Paint && !l.drawn_from_data());
+            .is_some_and(|l| l.kind == menrva_engine::document::LayerKind::Paint && !l.drawn_from_data());
         if let Some(o) = stroke.as_mut().filter(|_| plain) {
             o.style.store = o.store;
         }
@@ -1954,8 +1954,8 @@ pub(crate) mod tests {
         let warp = dab(MOVES_PAINT | WARPS, [f(2.0), f(0.0), f(0.5), 3 + 16]).warp.unwrap();
         assert_eq!(
             warp,
-            procraft_engine::stroke::Warp {
-                kind: procraft_engine::stroke::WarpKind::Shift,
+            menrva_engine::stroke::Warp {
+                kind: menrva_engine::stroke::WarpKind::Shift,
                 amount: 0.5,
                 shift: [2.0, 0.0],
                 nearest: true
@@ -1977,7 +1977,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_colours_under_a_dab_asked_about_are_weighed_as_it_asks() {
-        use procraft_engine::geom::IRect;
+        use menrva_engine::geom::IRect;
         // a 20 x 20 layer, its left half opaque red, its right half clear
         let rect = IRect::new(0, 0, 20, 20);
         let pixels: Vec<u8> =
@@ -2004,12 +2004,12 @@ pub(crate) mod tests {
             Ok(path) => std::fs::read(path).unwrap(),
             Err(_) => crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1.to_vec(),
         };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2044,7 +2044,7 @@ pub(crate) mod tests {
             s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
             s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
             s.stroke_end(vec![]);
-            s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap()
+            s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap()
         };
         let alpha = |rgba: &[u8], x: usize, y: usize| rgba[(y * 200 + x) * 4 + 3];
         let on = draw(&s);
@@ -2068,7 +2068,7 @@ pub(crate) mod tests {
         assert!(s.quickshape_hold().is_some(), "a line");
         s.stroke_end(vec![]);
         s.quickshape_done();
-        let shape = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let shape = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         assert!(alpha(&shape, 20, 60) > 240 && alpha(&shape, 60, 60) > 240, "squares along the shape");
         assert_eq!(alpha(&shape, 40, 60), 0, "spaced as the engine spaces them");
         let preview = s.brush_preview(set, 0, 400, 120).expect("a preview");
@@ -2133,13 +2133,13 @@ pub(crate) mod tests {
     /// smooth a shaky line's path.
     #[test]
     fn a_krita_brush_takes_the_apps_pressure_and_smoothing() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let (w, h) = (400_usize, 160_usize);
         let s = crate::CanvasSession::new(w as u32, h as u32);
         {
             let mut st = s.shared.lock();
             st.window_size = (w as u32, h as u32);
-            st.view = Some(procraft_engine::view::View::fit((w as u32, h as u32), (w as u32, h as u32)));
+            st.view = Some(menrva_engine::view::View::fit((w as u32, h as u32), (w as u32, h as u32)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2177,7 +2177,7 @@ pub(crate) mod tests {
                 s.stroke_add((i..(i + 4).min(107)).map(at).collect());
             }
             s.stroke_end(vec![]);
-            s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap()
+            s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap()
         };
         // a column's ink: how many pixels across, how far its middle lies off the line (none for a
         // column without ink), its darkest
@@ -2238,13 +2238,13 @@ pub(crate) mod tests {
     #[test]
     fn a_krita_eraser_keeps_up_with_its_brush_under_the_stabiliser() {
         use std::time::Instant;
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let (w, h) = (1200_u32, 400_u32);
         let s = crate::CanvasSession::new(w, h);
         {
             let mut st = s.shared.lock();
             st.window_size = (w, h);
-            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.view = Some(menrva_engine::view::View::fit((w, h), (w, h)));
             st.gpu = Some(gpu.clone());
             st.ensure_canvas();
         }
@@ -2290,7 +2290,7 @@ pub(crate) mod tests {
             let st = &mut *st;
             st.draw_ahead();
             st.canvas.as_mut().unwrap().render(&gpu, &mut st.doc, None);
-            drop(gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely()));
+            drop(gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely()));
         };
         // the composite's row along the stroke
         let row = |s: &crate::CanvasSession| {
@@ -2393,12 +2393,12 @@ pub(crate) mod tests {
     /// paints one plain colour.
     #[test]
     fn a_qr_code_brush_draws_through_the_bundled_plugin() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2412,7 +2412,7 @@ pub(crate) mod tests {
         crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // a Double brush users shared ("Tears", 11.2.0): its body white
-        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
         let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
         let (scale, margin) = (4, 16);
         let side = q.width() * scale + 2 * margin;
@@ -2443,7 +2443,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
         s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let pixel = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
         // down the middle of the stroke: black outline, then the white body, then black again
         let column: Vec<&[u8]> = (0..120).map(|y| pixel(100, y)).filter(|p| p[3] > 200).collect();
@@ -2464,12 +2464,12 @@ pub(crate) mod tests {
     /// ends' 40 % makes a sixth of the size.
     #[test]
     fn a_qr_code_pen_of_one_white_pixel_taps_an_upright_square() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2482,7 +2482,7 @@ pub(crate) mod tests {
         assert!(plugins.set_on(id, true));
         crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
-        let code = procraft_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtHxAwMDCNudOXMWhO0bGBhAGARslK9zgdgrFJhEYGLoAJc4PoCux27mzFlASmCpP4PjyofRrPyqR5I/3i7xxCrG7pxflJdaVAzS+B8I7IG0rc+Zsw4LsNqFzVA8gAmnIHLA4BDD4IM9Bw1YiHv/1QMA").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtHxAwMDCNudOXMWhO0bGBhAGARslK9zgdgrFJhEYGLoAJc4PoCux27mzFlASmCpP4PjyofRrPyqR5I/3i7xxCrG7pxflJdaVAzS+B8I7IG0rc+Zsw4LsNqFzVA8gAmnIHLA4BDD4IM9Bw1YiHv/1QMA").unwrap();
         let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
         let (scale, margin) = (4, 16);
         let side = q.width() * scale + 2 * margin;
@@ -2512,7 +2512,7 @@ pub(crate) mod tests {
         };
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(0.0)]);
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let on: Vec<(usize, usize)> =
             (0..200 * 120).filter(|i| px[i * 4 + 3] > 127).map(|i| (i % 200, i / 200)).collect();
         let soft = px.as_chunks::<4>().0.iter().filter(|p| p[3] != 0 && p[3] != 255).count();
@@ -2535,12 +2535,12 @@ pub(crate) mod tests {
         h: u32,
         code: &[u8],
     ) -> Option<(Arc<crate::CanvasSession>, Arc<crate::Plugins>, std::path::PathBuf)> {
-        let gpu = procraft_gpu::Gpu::headless().ok()?;
+        let gpu = menrva_gpu::Gpu::headless().ok()?;
         let s = crate::CanvasSession::new(w, h);
         {
             let mut st = s.shared.lock();
             st.window_size = (w, h);
-            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.view = Some(menrva_engine::view::View::fit((w, h), (w, h)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2583,7 +2583,7 @@ pub(crate) mod tests {
     /// brushes drew as the app reads them), and the plugin stays on.
     #[test]
     fn a_qr_code_pen_at_its_least_spacing_flicked_fast_stays_well_within_what_a_call_may_spend() {
-        let code = procraft_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtEJSDp+YGCwO3PmrL3PmbMOQEEQBgEb5etc9g0MDCsUmGRANAiAaHsGBICJ4wP7jY2N7SVnzsKlx24mWE5gwwtLs8yjt6+0fAlxmPipyg0kttSfwXHlw2hWftUjyR9vl3gysDvnF+WlFhWDNP4HApBjbEEOX4DVbkwD8AImnIJgjzfgFcPggz0HDFgQhrj3Xz0A").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtEJSDp+YGCwO3PmrL3PmbMOQEEQBgEb5etc9g0MDCsUmGRANAiAaHsGBICJ4wP7jY2N7SVnzsKlx24mWE5gwwtLs8yjt6+0fAlxmPipyg0kttSfwXHlw2hWftUjyR9vl3gysDvnF+WlFhWDNP4HApBjbEEOX4DVbkwD8AImnIJgjzfgFcPggz0HDFgQhrj3Xz0A").unwrap();
         let Some((s, plugins, dir)) = qr_session("least-spacing", 1200, 800, &code) else { return };
         let _ = s.add_layer();
         s.set_color(0.0, 0.0, 0.0);
@@ -2621,7 +2621,7 @@ pub(crate) mod tests {
     /// where there is nothing under it to pick up, draws on in; it took the app down (Discord).
     #[test]
     fn a_watercolor_qr_code_brush_started_off_the_canvas_draws_on_in() {
-        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
         let mut body = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
         body[0x0a..0x0c].copy_from_slice(&1_u16.to_be_bytes());
         let code = [&code[..8], &miniz_oxide::deflate::compress_to_vec(&body, 6)[..]].concat();
@@ -2640,7 +2640,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(-60.0)]);
         s.stroke_add((-59..=150).map(|x| at(x as f32)).collect());
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let inked = (0..200).filter(|&x| px[(60 * 200 + x) * 4 + 3] > 0).count();
         assert!(inked > 100, "it drew on into the canvas: {inked} pixels of its row");
@@ -2687,12 +2687,12 @@ pub(crate) mod tests {
     /// the paint over it. None lays black.
     #[test]
     fn a_qr_code_brush_with_a_blend_mode_lays_its_colour_not_black() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2709,7 +2709,7 @@ pub(crate) mod tests {
         // Watercolor (1) brush with blend mode Multiply (2) or Darken (13), built up over its
         // dabs (constant opacity off) and, as a Watercolor, mixing in nothing it picks up, fully
         // opaque and dragging nothing
-        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
         let body = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
         let named = usize::from(u16::from_be_bytes([body[0xc4], body[0xc5]]));
         let blend_at = 0xc6 + named + if named > 0 { 2 } else { 0 };
@@ -2752,9 +2752,9 @@ pub(crate) mod tests {
             let layer = s.add_layer();
             {
                 let mut st = s.shared.lock();
-                let rect = procraft_engine::geom::IRect::new(0, 0, 100, 120);
+                let rect = menrva_engine::geom::IRect::new(0, 0, 100, 120);
                 let pale = [paint[0], paint[1], paint[2], 255];
-                st.rewrite_layer(procraft_engine::document::LayerId(layer), rect, pale.repeat(100 * 120));
+                st.rewrite_layer(menrva_engine::document::LayerId(layer), rect, pale.repeat(100 * 120));
             }
             let [r, g, b] = orange.map(|v| f32::from(v) / 255.0);
             s.set_color(r, g, b);
@@ -2770,7 +2770,7 @@ pub(crate) mod tests {
             s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
             s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
             s.stroke_end(vec![]);
-            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+            let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
             let pixel = |x: usize, y: usize| px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].to_vec();
             let (clear, clear_alpha) = straight(&pixel(140, 60));
             let over = pixel(60, 60);
@@ -2807,12 +2807,12 @@ pub(crate) mod tests {
     /// first's body.
     #[test]
     fn a_double_qr_code_brush_s_body_is_its_own_colour_whatever_the_colours() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2849,7 +2849,7 @@ pub(crate) mod tests {
             s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
             s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
             s.stroke_end(vec![]);
-            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+            let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
             let pixel =
                 |x: usize, y: usize| -> [u8; 4] { px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].try_into().unwrap() };
             let near = |p: [u8; 4], c: [u8; 3]| p[3] >= 252 && (0..3).all(|k| p[k].abs_diff(c[k]) <= 3);
@@ -2878,7 +2878,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![up(110.0)]);
         s.stroke_add((2..110).rev().map(|y| up(y as f32)).collect());
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let pixel =
             |x: usize, y: usize| -> [u8; 4] { px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].try_into().unwrap() };
         let near = |p: [u8; 4], c: [u8; 3]| p[3] >= 252 && (0..3).all(|k| p[k].abs_diff(c[k]) <= 3);
@@ -2897,12 +2897,12 @@ pub(crate) mod tests {
     /// lays the red where there was nothing, whatever the colour; within a selection, only inside it.
     #[test]
     fn a_krita_colour_smudge_moves_the_paint_it_goes_over() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -2936,8 +2936,8 @@ pub(crate) mod tests {
         let layer = s.add_layer();
         {
             let mut st = s.shared.lock();
-            let rect = procraft_engine::geom::IRect::new(0, 0, 100, 120);
-            st.rewrite_layer(procraft_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
+            let rect = menrva_engine::geom::IRect::new(0, 0, 100, 120);
+            st.rewrite_layer(menrva_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
         }
         s.set_color(0.0, 0.0, 1.0);
         let at = |x: f32| crate::PenSample {
@@ -2952,7 +2952,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(60.0)]);
         s.stroke_add((61..=160).map(|x| at(x as f32)).collect());
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let at_x = |x: usize| &px[(60 * 200 + x) * 4..(60 * 200 + x) * 4 + 4];
         assert!(at_x(130)[0] > 128 && at_x(130)[3] > 128 && at_x(130)[2] < 64, "red dragged out: {:?}", at_x(130));
         assert_eq!(at_x(190)[3], 0, "past the stroke, still clear");
@@ -2963,7 +2963,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(60.0)]);
         s.stroke_add((61..=160).map(|x| at(x as f32)).collect());
         s.stroke_end(vec![]);
-        let after = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let after = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let moved = |i: usize| px[i * 4..i * 4 + 4] != after[i * 4..i * 4 + 4];
         assert!(moved(25 * 200 + 110), "dragged inside");
         let outside = (0..200 * 120).filter(|&i| coverage[i] == 0 && moved(i)).count();
@@ -2975,7 +2975,7 @@ pub(crate) mod tests {
     /// and a bundle's MyPaint brushes brought in: one that smudges fully, its dabs hard and close,
     /// and one that only paints. The session, the plugins, the plugin's id, the set and its folder.
     fn mypaint_session(
-        gpu: procraft_gpu::Gpu,
+        gpu: menrva_gpu::Gpu,
         tag: &str,
     ) -> (Arc<crate::CanvasSession>, Arc<crate::Plugins>, String, u32, std::path::PathBuf) {
         let packed = match std::env::var("KRITA_PLUGIN") {
@@ -2986,7 +2986,7 @@ pub(crate) mod tests {
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -3011,7 +3011,7 @@ pub(crate) mod tests {
             }}}}"#
             )
         };
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("mimetype", b"application/x-krita-resourcebundle");
         zip.add("paintoppresets/Wet_Drag.myb", brush(1.0).as_bytes());
         zip.add("paintoppresets/Plain_Ink.myb", brush(0.0).as_bytes());
@@ -3053,20 +3053,20 @@ pub(crate) mod tests {
     /// its blue (picking up the red it laid itself as it goes on).
     #[test]
     fn an_engine_is_told_the_colours_under_the_dabs_it_asks_about() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let (s, plugins, id, set, dir) = mypaint_session(gpu, "told-under");
         choose(&s, set, "Wet Drag");
         // red on the left half
         let layer = s.add_layer();
         {
             let mut st = s.shared.lock();
-            let rect = procraft_engine::geom::IRect::new(0, 0, 100, 120);
-            st.rewrite_layer(procraft_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
+            let rect = menrva_engine::geom::IRect::new(0, 0, 100, 120);
+            st.rewrite_layer(menrva_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
         }
         s.set_color(0.0, 0.0, 1.0);
         drag_across(&s);
         assert!(plugins.plugins().iter().any(|p| p.id == id && p.on && p.problem.is_none()), "the engine still on");
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let at_x = |x: usize| &px[(60 * 200 + x) * 4..(60 * 200 + x) * 4 + 4];
         // just past the red, the red it carries (none of its blue: it smudges fully)
         let [r, _, b, a] = at_x(110).try_into().unwrap();
@@ -3083,12 +3083,12 @@ pub(crate) mod tests {
     /// there), nothing said and the engine still on; one that only paints paints the same.
     #[test]
     fn an_engine_asking_on_an_old_gpu_smudges_as_on_others() {
-        let (Ok(full), Ok(old)) = (procraft_gpu::Gpu::headless(), procraft_gpu::Gpu::headless_old()) else {
+        let (Ok(full), Ok(old)) = (menrva_gpu::Gpu::headless(), menrva_gpu::Gpu::headless_old()) else {
             return eprintln!("skipped: no GPU");
         };
         let laid = [(full, "told-under-full"), (old, "told-under-old")].map(|(gpu, tag)| {
             let (s, plugins, id, set, dir) = mypaint_session(gpu, tag);
-            let layer = procraft_engine::document::LayerId(s.add_layer());
+            let layer = menrva_engine::document::LayerId(s.add_layer());
             s.set_color(0.0, 0.0, 1.0);
             choose(&s, set, "Plain Ink");
             drag_across(&s);
@@ -3119,8 +3119,8 @@ pub(crate) mod tests {
         let mut r = Record::default();
         r.field(field::TIP, &tip(2, 2)).field(field::SMUDGES, &[1]).field(field::STORE, &[1]);
         let look = read_look(&r.bytes(), 9).unwrap();
-        assert_eq!(look.store, procraft_gpu::STORE_LIT);
-        assert_eq!(look_kept_as(&kept_look(&look), 9).map(|l| l.store), Some(procraft_gpu::STORE_LIT));
+        assert_eq!(look.store, menrva_gpu::STORE_LIT);
+        assert_eq!(look_kept_as(&kept_look(&look), 9).map(|l| l.store), Some(menrva_gpu::STORE_LIT));
         // not for dabs that don't move paint, nor a kind there isn't
         let mut still = Record::default();
         still.field(field::TIP, &tip(2, 2)).field(field::STORE, &[1]);
@@ -3153,12 +3153,12 @@ pub(crate) mod tests {
     /// strokes, the layer showing it lit by the tip's grey; undone, the layer keeps nothing.
     #[test]
     fn a_krita_lightness_smudge_keeps_its_paint_with_the_layer_lit_by_its_thickness() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -3183,7 +3183,7 @@ pub(crate) mod tests {
             })
             .collect();
         let png = crate::project::png_of(side as u32, side as u32, &pixels).unwrap();
-        let tip = procraft_engine::base64::encode(&png);
+        let tip = menrva_engine::base64::encode(&png);
         let xml = format!(
             r#"<Preset name="Thick" paintopid="colorsmudge"><resources><resource name="bands" filename="bands.png" type="brushes"><![CDATA[{tip}]]></resource></resources><param name="brush_definition"><![CDATA[<Brush type="png_brush" filename="bands.png" spacing="0.1" BrushVersion="2" brushApplication="2" scale="1" angle="0" useAutoSpacing="0"/>]]></param><param name="PressureSize"><![CDATA[false]]></param><param name="PressureSmudgeRate"><![CDATA[false]]></param><param name="SmudgeRateValue"><![CDATA[1]]></param><param name="SmudgeRateMode"><![CDATA[0]]></param><param name="SmudgeRateUseNewEngine"><![CDATA[true]]></param><param name="PressureColorRate"><![CDATA[true]]></param><param name="ColorRateValue"><![CDATA[1]]></param></Preset>"#
         );
@@ -3202,7 +3202,7 @@ pub(crate) mod tests {
         let set = s.add_brushes_read(read, 0).unwrap();
         assert!(s.select_brush(set, 0));
         s.wait_for_look();
-        let layer = procraft_engine::document::LayerId(s.add_layer());
+        let layer = menrva_engine::document::LayerId(s.add_layer());
         // a mid grey all over: its lightness 0.5 goes lighter and darker as the tip's grey says
         s.set_color(0.5, 0.5, 0.5);
         let at = |x: f32| crate::PenSample {
@@ -3224,7 +3224,7 @@ pub(crate) mod tests {
             canvas.render(gpu, &mut st.doc, None);
             canvas.store(layer).map(|s| s.kind)
         };
-        assert_eq!(store(&s), Some(procraft_gpu::STORE_LIT));
+        assert_eq!(store(&s), Some(menrva_gpu::STORE_LIT));
         let px = s.shared.lock().layer_pixels(layer).unwrap();
         // down the middle of the stroke, the bands of the tip lit light and dark
         let column: Vec<u8> = (48..72).map(|y| px[(y * 200 + 100) * 4]).collect();
@@ -3239,12 +3239,12 @@ pub(crate) mod tests {
     /// bristle brush soaking up its ink paints in the red it starts on, whatever the colour.
     #[test]
     fn an_engine_is_handed_the_colours_under_where_a_stroke_starts() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -3278,8 +3278,8 @@ pub(crate) mod tests {
         let layer = s.add_layer();
         {
             let mut st = s.shared.lock();
-            let rect = procraft_engine::geom::IRect::new(0, 0, 100, 120);
-            st.rewrite_layer(procraft_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
+            let rect = menrva_engine::geom::IRect::new(0, 0, 100, 120);
+            st.rewrite_layer(menrva_engine::document::LayerId(layer), rect, [255, 0, 0, 255].repeat(100 * 120));
         }
         s.set_color(0.0, 0.0, 1.0);
         let at = |x: f32| crate::PenSample {
@@ -3294,7 +3294,7 @@ pub(crate) mod tests {
         s.stroke_begin(crate::PointerKind::Stylus, vec![at(60.0)]);
         s.stroke_add((61..=160).map(|x| at(x as f32)).collect());
         s.stroke_end(vec![]);
-        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let at_x = |x: usize| &px[(60 * 200 + x) * 4..(60 * 200 + x) * 4 + 4];
         // out in the clear, the bristles' red, not the colour's blue
         assert!(at_x(140)[3] > 64 && at_x(140)[0] > 200 && at_x(140)[2] < 64, "soaked up red: {:?}", at_x(140));
@@ -3305,12 +3305,12 @@ pub(crate) mod tests {
     /// the time passes.
     #[test]
     fn an_airbrush_lays_dabs_while_the_pen_holds_still() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -3413,7 +3413,7 @@ pub(crate) mod tests {
 
     /// How long the bundled Krita plugin takes on a real file, in the interpreter: making its
     /// brushes, reading each, and a stroke of each (`KRITA_FILE=x.bundle cargo test -p
-    /// procraft-core krita_timings -- --ignored --nocapture`).
+    /// menrva-core krita_timings -- --ignored --nocapture`).
     #[test]
     #[ignore]
     fn krita_timings() {
@@ -3553,7 +3553,7 @@ pub(crate) mod tests {
     /// scale.
     #[test]
     fn a_pen_s_stroke_is_told_the_views_zoom_over_the_displays_scale() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let (hooks, brush) = numbered_by_field_13();
         let s = crate::CanvasSession::new(200, 120);
         let mut st = s.shared.lock();
@@ -3564,7 +3564,7 @@ pub(crate) mod tests {
         look_of(&hooks, &brush, true).unwrap();
         let layer = st.doc.current();
         let mut told = |zoom: f32, scale: f32| {
-            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::scale(zoom)));
+            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::scale(zoom)));
             st.display_scale = scale;
             let pen = crate::PointerKind::Stylus;
             let o = st.outside_stroke(&brush, crate::ToolKind::Paint, layer, pen, 10.0, 7, None).expect("a stroke");
@@ -3751,12 +3751,12 @@ pub(crate) mod tests {
     /// its left as it goes (never mirrored to its right).
     #[test]
     fn a_krita_tip_turned_by_its_angle_points_where_krita_draws_it() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = crate::CanvasSession::new(200, 200);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 200);
-            st.view = Some(procraft_engine::view::View::fit((200, 200), (200, 200)));
+            st.view = Some(menrva_engine::view::View::fit((200, 200), (200, 200)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -3780,7 +3780,7 @@ pub(crate) mod tests {
             })
             .collect();
         let png = crate::project::png_of(side as u32, side as u32, &pixels).unwrap();
-        let tip = procraft_engine::base64::encode(&png);
+        let tip = menrva_engine::base64::encode(&png);
         let chunk = |kind: &[u8], data: &[u8]| {
             let mut c = (data.len() as u32).to_be_bytes().to_vec();
             c.extend_from_slice(kind);
@@ -3824,7 +3824,7 @@ pub(crate) mod tests {
             };
             s.stroke_begin(crate::PointerKind::Stylus, vec![at]);
             s.stroke_end(vec![]);
-            s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap()
+            s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap()
         };
         let alpha = |rgba: &[u8], x: f32, y: f32| rgba[(y.round() as usize * 200 + x.round() as usize) * 4 + 3];
         for engine in [true, false] {
@@ -4041,7 +4041,7 @@ pub(crate) mod tests {
             (reading.notice_title(), reading.notice().unwrap_or_default())
         };
         // made up: a plain brush whose pattern's digest is 16 bytes no picture has
-        let code = procraft_engine::base64::decode("SVBCWgABhwRjZGBiYmBglGUAkgwM2tJAgsXhAAOD4wIGBvsGVAwCNsrXuUDsFQoCogw4AEwtKQBdjwOELxCFBkBiS/0ZHFc+jGblVz2S/PF2iScDe4SLgk9mXipIx38gsAfStj5nzjoswGoXpgEEwP///24DAA==").unwrap();
+        let code = menrva_engine::base64::decode("SVBCWgABhwRjZGBiYmBglGUAkgwM2tJAgsXhAAOD4wIGBvsGVAwCNsrXuUDsFQoCogw4AEwtKQBdjwOELxCFBkBiS/0ZHFc+jGblVz2S/PF2iScDe4SLgk9mXipIx38gsAfStj5nzjoswGoXpgEEwP///24DAA==").unwrap();
         let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
         let (scale, margin) = (4, 16);
         let side = q.width() * scale + 2 * margin;
@@ -4096,7 +4096,7 @@ pub(crate) mod tests {
                 && crashed.ends_with("Pens is still on.")
         );
         // a pack: a zip
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("a.kpp", b"a");
         assert!(
             said(GROWS, &zip.finish(), limits(64 << 20, minute))
@@ -4210,14 +4210,14 @@ pub(crate) mod tests {
     /// while its look is made; once it is, strokes are the engine's.
     #[test]
     fn a_stroke_never_waits_on_a_look_being_made() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let dir = std::env::temp_dir().join(format!("procraft-slow-look-{}", std::process::id()));
         let (plugins, hooks, _, _, _) = krita_on(&dir);
         let s = crate::CanvasSession::new(200, 120);
         {
             let mut st = s.shared.lock();
             st.window_size = (200, 120);
-            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -4226,7 +4226,7 @@ pub(crate) mod tests {
         for i in 0..200 {
             pipe.extend(colour_gbr(300, 300, i as u8));
         }
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         let tip = r#"<Brush type="gbr_brush" filename="slow.gih" spacing="0.5" scale="1" BrushVersion="2"/>"#;
         zip.add("paintoppresets/Slow.kpp", &preset_named("Slow", tip));
         zip.add("brushes/slow.gih", &pipe);
@@ -4290,7 +4290,7 @@ pub(crate) mod tests {
     fn a_bundle_too_big_for_drawing_s_limits_comes_in_with_an_import_s() {
         let dir = std::env::temp_dir().join(format!("procraft-big-bundle-{}", std::process::id()));
         let (_plugins, hooks, plugin, index, key) = krita_on(&dir);
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         for i in 0..24 {
             let tip = format!(r#"<Brush type="gbr_brush" filename="tip{i}.gbr" spacing="0.5" scale="1"/>"#);
             let preset = preset_named(&format!("Big {i}"), &tip);
@@ -4438,7 +4438,7 @@ pub(crate) mod tests {
         // A plain ZIP of an individual's exported .myb brush, not pretending
         // it is a Krita .bundle. Its existing bounded pack importer must
         // actually hand this named child to the same engine.
-        let mut zip=procraft_engine::zip::ZipWriter::new();zip.add("brushes/Ink_test.myb",bytes);
+        let mut zip=menrva_engine::zip::ZipWriter::new();zip.add("brushes/Ink_test.myb",bytes);
         let packed=zip.finish();
         assert!(crate::is_brush_zip(packed.clone()));
         let packed_brush=load(crate::read_brushes(packed,Some("one.zip".into())).unwrap());
@@ -4461,7 +4461,7 @@ pub(crate) mod tests {
     /// A real Krita bundle through the Krita plugin, with numbers: as drawing's limits would take it,
     /// then with an import's; each brush made then read for its look on the plugin's own code, as
     /// the library's previews read it (`KRITA_FILE=x.bundle [KRITA_PLUGIN=x.procraft-plugin] cargo
-    /// test -p procraft-core krita_bundle_calls -- --ignored --nocapture`).
+    /// test -p menrva-core krita_bundle_calls -- --ignored --nocapture`).
     #[test]
     #[ignore]
     fn krita_bundle_calls() {
@@ -4557,7 +4557,7 @@ pub(crate) mod tests {
         for path in paths.split(';').filter(|p| !p.trim().is_empty()) {
             let path = std::path::Path::new(path.trim());
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let presets = procraft_engine::zip::ZipReader::open(path)
+            let presets = menrva_engine::zip::ZipReader::open(path)
                 .unwrap()
                 .names()
                 .filter(|n| n.starts_with("paintoppresets/") && n.ends_with(".kpp"))

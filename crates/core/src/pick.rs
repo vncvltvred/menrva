@@ -1,8 +1,8 @@
 //! The eyedropper: what is shown around a window point, and the canvas colour under it.
 
-use procraft_engine::geom::{Affine, IRect, Vec2};
-use procraft_engine::view::View;
-use procraft_gpu::{Readback, Target, start_reading, wgpu};
+use menrva_engine::geom::{Affine, IRect, Vec2};
+use menrva_engine::view::View;
+use menrva_gpu::{Readback, Target, start_reading, wgpu};
 
 use crate::CanvasSession;
 
@@ -152,7 +152,7 @@ impl CanvasSession {
                     lut: None,
                     crisp_from,
                     look: None,
-                    study: procraft_gpu::ViewStudy::Off,
+                    study: menrva_gpu::ViewStudy::Off,
                     traced: false,
                 }),
             );
@@ -169,7 +169,7 @@ impl CanvasSession {
                 // the current layer's own pixel (kept premultiplied): its colour, where it isn't clear
                 let colour = at.and_then(|p| {
                     let (px, py) = (p.x as i32, p.y as i32);
-                    let rect = procraft_engine::geom::IRect::new(px, py, px + 1, py + 1);
+                    let rect = menrva_engine::geom::IRect::new(px, py, px + 1, py + 1);
                     canvas.start_reading_layer_part(gpu, st.doc.current(), rect).ok()
                 });
                 // and what the loupe shows around it: that layer alone, over grey
@@ -235,7 +235,7 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
-    use procraft_gpu::Gpu;
+    use menrva_gpu::Gpu;
 
     use super::*;
     use crate::{PenSample, PointerKind, TouchCommand};

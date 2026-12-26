@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_engine::profile::Profile;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_engine::profile::Profile;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
@@ -59,7 +59,7 @@ struct Frame {
     /// The stroke's work the render left for the renders after (paint laid in place, the rest), and
     /// what it laid and how fast it took the GPU to be.
     held: (u64, u64),
-    note: procraft_gpu::RenderNote,
+    note: menrva_gpu::RenderNote,
 }
 
 struct Slot {
@@ -218,9 +218,9 @@ impl Window<'_> {
         let (laid, pending, placed_at, tips) = {
             let st = self.s.shared.lock();
             let c = st.canvas.as_deref();
-            let tips = c.map(procraft_gpu::Canvas::tip_work).unwrap_or_default();
-            held = c.map(procraft_gpu::Canvas::paced_held).unwrap_or_default();
-            note = c.map(procraft_gpu::Canvas::last_render).unwrap_or_default();
+            let tips = c.map(menrva_gpu::Canvas::tip_work).unwrap_or_default();
+            held = c.map(menrva_gpu::Canvas::paced_held).unwrap_or_default();
+            note = c.map(menrva_gpu::Canvas::last_render).unwrap_or_default();
             let laid = c.and_then(|c| c.laid_count());
             let pending = st.needs_frame || c.is_some_and(|c| c.lays_over_frames() || c.catching_up());
             let placed = if std::env::var_os("TRAIL_ENGINE").is_some() {
@@ -946,7 +946,7 @@ const PACED_BRUSHES: [&str; 2] = ["Verbena", "Swallow"];
 
 /// A frame of `s` drawn into `view` at `due` (waited for), and the GPU waited for after it (it
 /// keeps up): the stroke's work the frame left for the frames after (see
-/// `procraft_gpu::Canvas::paced_held`), and whether it began over 60 ms late (the computer too busy
+/// `menrva_gpu::Canvas::paced_held`), and whether it began over 60 ms late (the computer too busy
 /// to tell a GPU that keeps up by).
 fn frame_at(
     s: &CanvasSession,

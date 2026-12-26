@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn a_missing_library_is_told_with_each_place_looked_in() {
-        let app = Path::new("/nowhere/procraft-test/bin/procraft");
+        let app = Path::new("/nowhere/procraft-test/bin/menrva");
         let places = places(Some(app), Some(PathBuf::from("/nowhere/told.so")));
         assert_eq!(places.len(), 3);
         assert!(places[1].ends_with(abi::FILE) && places[2].to_string_lossy().contains("lib/procraft"));

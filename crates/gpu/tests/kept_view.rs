@@ -3,11 +3,11 @@
 //! shown from smaller copies of the canvas (`copies.rs`), as every tablet shows them.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::stroke::Stamp;
-use procraft_engine::view::View;
-use procraft_gpu::{Backdrop, Canvas, GREY_LOOK, Gpu, ShownCost, StrokeStyle, StrokeTool, SurroundGrid, Target, wgpu};
+use menrva_engine::document::Document;
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::stroke::Stamp;
+use menrva_engine::view::View;
+use menrva_gpu::{Backdrop, Canvas, GREY_LOOK, Gpu, ShownCost, StrokeStyle, StrokeTool, SurroundGrid, Target, wgpu};
 
 /// The zooms measured: 100%, and those of the reports and further out.
 const ZOOMS: [f32; 6] = [1.0, 0.78, 0.52, 0.36, 0.24, 0.12];
@@ -128,7 +128,7 @@ fn frame_behind(
             lut: None,
             crisp_from: f32::INFINITY,
             look: shown.grey.then_some(GREY_LOOK),
-            study: procraft_gpu::ViewStudy::Off,
+            study: menrva_gpu::ViewStudy::Off,
             traced: true,
         }),
     );

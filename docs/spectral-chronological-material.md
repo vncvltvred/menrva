@@ -1,6 +1,6 @@
 # Full-spectrum Wet Material and chronological oil
 
-ProCraft has separate native material owners. The original ordinary RGB paint
+Menrva has separate native material owners. The original ordinary RGB paint
 and Live Oil Relief remain independent. Wet Material (increment 02) has a
 finite four-pigment/binder field, a three-band illustrative display proxy and
 the optional sample setting target. Full spectral material adds an immutable

@@ -1,12 +1,12 @@
 //! Artworks on disk: new, open (ProCraft packages, PSDs and PNGs), save as .procraft, export,
 //! and asking before unsaved changes are lost.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_core::{
+use menrva_core::{
     CanvasPreset, CanvasSession, KeptGestures, ModelFile, PagesOutcome, PsdOutcome, ThumbnailImage, export_file_name,
     import_pages, import_psd, preset_height, preset_width,
 };
@@ -47,7 +47,7 @@ pub enum Format {
 impl Format {
     pub fn name(self) -> &'static str {
         match self {
-            Format::Procraft | Format::ModelArtwork => "ProCraft",
+            Format::Procraft | Format::ModelArtwork => "Menrva",
             Format::Package => "Procreate",
             Format::Psd => "PSD",
             Format::Ora => "OpenRaster",
@@ -87,29 +87,89 @@ impl Format {
     }
 }
 
+/// One data root per process. All gallery, preferences, caches and open-artwork locks
+/// must resolve to the same root before any of them are opened.
+static APP_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn candidate_app_dirs() -> (PathBuf, PathBuf) {
+    // Keep exactly the old platform base and fallback; only the fresh install's leaf changes.
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let (base, legacy, current) = if cfg!(windows) {
+        (std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home), "ProCraft", "Menrva")
+    } else if cfg!(target_os = "macos") {
+        (home().join("Library/Application Support"), "ProCraft", "Menrva")
+    } else {
+        (std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".local/share")), "procraft", "menrva")
+    };
+    (base.join(legacy), base.join(current))
+}
+
+/// A dangling link, a file or an inaccessible root is not an absent installation.
+fn existing_data_dir(dir: &Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    let at = |e: Error| Error::new(e.kind(), format!("{}: {e}", dir.display()));
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(at(e)),
+        Ok(_) => (),
+    }
+    if !std::fs::metadata(dir).map_err(at)?.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidData, format!("{} is not a directory", dir.display())));
+    }
+    Ok(true)
+}
+
+/// A brand change is not an artwork move: reuse an existing root in place, preserving
+/// its locks, absolute paths and every file. Never merge or hide two distinct roots.
+fn choose_app_dir(legacy: &Path, current: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    match (existing_data_dir(legacy)?, existing_data_dir(current)?) {
+        (false, _) => Ok(current.to_owned()),
+        (true, false) => Ok(legacy.to_owned()),
+        (true, true) => {
+            if std::fs::canonicalize(legacy)? == std::fs::canonicalize(current)? {
+                // Two names for the same physical root: keep the existing lexical path.
+                return Ok(legacy.to_owned());
+            }
+            Err(Error::new(ErrorKind::AlreadyExists, format!(
+                "Two different application data folders exist:\n{}\n{}\nNeither has been modified. Close other copies of the app and resolve which data folder to retain before starting Menrva.",
+                legacy.display(), current.display()
+            )))
+        }
+    }
+}
+
+/// Run once, before the language preference or startup log is opened. No data is moved,
+/// deleted, copied or created by root selection itself.
+pub(crate) fn init_app_dir() -> std::io::Result<()> {
+    if cfg!(test) || APP_DATA_DIR.get().is_some() {
+        return Ok(());
+    }
+    let (legacy, current) = candidate_app_dirs();
+    let selected = choose_app_dir(&legacy, &current)?;
+    let _ = APP_DATA_DIR.set(selected);
+    Ok(())
+}
+
 /// Where the app keeps what it keeps between runs (palettes and the like): the platform's place
-/// for an app's data.
+/// for an app's data, either the existing compatible root or the fresh Menrva root.
 pub fn app_dir() -> PathBuf {
     // (a test's own: the files of the app installed here are its user's)
     if cfg!(test) {
-        return std::env::temp_dir().join(format!("procraft-desktop-tests-{}", std::process::id()));
+        return std::env::temp_dir().join(format!("menrva-desktop-tests-{}", std::process::id()));
     }
-    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("ProCraft")
-    } else if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/ProCraft")
+    if let Some(root) = APP_DATA_DIR.get() {
+        root.clone()
     } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".local/share"))
-            .join("procraft")
+        eprintln!("Menrva: application data directory has not been selected; refusing to open data");
+        std::process::exit(2)
     }
 }
 
 /// Shows a passing message with an OK button.
 pub fn say(text: &str) {
-    message().set_level(MessageLevel::Info).set_title(tr("ProCraft")).set_description(text).show();
+    message().set_level(MessageLevel::Info).set_title(tr("Menrva")).set_description(text).show();
 }
 
 /// Whether the file at `path` holds brushes, by its name (a zip by what it holds): ours (a brush,
@@ -117,10 +177,10 @@ pub fn say(text: &str) {
 pub fn is_brush_file(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     ["brush", "brushset", "brushlibrary"].contains(&extension.as_str())
-        || procraft_core::OTHER_BRUSH_EXTENSIONS.contains(&extension.as_str())
+        || menrva_core::OTHER_BRUSH_EXTENSIONS.contains(&extension.as_str())
         // a brush or a set sent on as a plain zip (told by its names, not read whole)
         || (extension == "zip"
-            && procraft_core::zip_file_kind(path.to_string_lossy().into_owned()) == procraft_core::ZipKind::Brushes)
+            && menrva_core::zip_file_kind(path.to_string_lossy().into_owned()) == menrva_core::ZipKind::Brushes)
 }
 
 /// Where brush files given while no canvas is open wait for one.
@@ -139,7 +199,7 @@ pub fn keep_pending_brushes(paths: &[PathBuf]) {
         0 => {}
         1 => tell(tr("Can't import"), tr("A file couldn't be imported.")),
         lost => {
-            tell(tr("Can't import"), &procraft_core::trf("{0} files couldn't be imported.", &[("0", &lost)]));
+            tell(tr("Can't import"), &menrva_core::trf("{0} files couldn't be imported.", &[("0", &lost)]));
         }
     }
 }
@@ -248,7 +308,7 @@ pub fn exporting_since() -> Option<std::time::Instant> {
 /// Keeps `session`'s brushes on a thread of their own (a library with many brushes brought in is
 /// tens of megabytes), among the writes the app waits for as it ends: closed meanwhile, the
 /// library is written whole, not cut short and left as it was before.
-pub fn keep_brushes_meanwhile(session: &Arc<procraft_core::CanvasSession>) {
+pub fn keep_brushes_meanwhile(session: &Arc<menrva_core::CanvasSession>) {
     let kept = Arc::clone(session);
     let thread = std::thread::Builder::new().name("procraft-keep-brushes".to_owned());
     match thread.spawn(move || keep_brushes(&kept)) {
@@ -282,14 +342,14 @@ pub fn tell_later(title: &str, text: &str) {
 pub fn open_brushes(session: &CanvasSession) {
     let text = match open_brushes_in(session, Path::new(&brushes_dir())) {
         BrushesRead::Read => return,
-        BrushesRead::Aside(kept) => procraft_core::trf(
-            "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        BrushesRead::Aside(kept) => menrva_core::trf(
+            "The brush library couldn't be read, so the one Menrva comes with is in its place. What was there is kept in {0}.",
             &[("0", &kept.display())],
         ),
         BrushesRead::Empty => {
-            tr("The brush library couldn't be read, so the one ProCraft comes with is in its place.").to_owned()
+            tr("The brush library couldn't be read, so the one Menrva comes with is in its place.").to_owned()
         }
-        BrushesRead::Left => tr("The brush library can't be read right now, so the one ProCraft comes with is shown. \
+        BrushesRead::Left => tr("The brush library can't be read right now, so the one Menrva comes with is shown. \
              Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.")
         .to_owned(),
     };
@@ -341,7 +401,7 @@ fn open_brushes_in(session: &CanvasSession, dir: &Path) -> BrushesRead {
 /// Keeps `session`'s brushes in their folder. One that can't (the disk full, say) is told once,
 /// from the window's thread, and not again until they are kept once more (that those standing in for
 /// the person's own aren't was told as they were opened).
-pub fn keep_brushes(session: &procraft_core::CanvasSession) {
+pub fn keep_brushes(session: &menrva_core::CanvasSession) {
     static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if session.keep_brushes(brushes_dir()) {
         FAILING.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -349,7 +409,7 @@ pub fn keep_brushes(session: &procraft_core::CanvasSession) {
         tell_later(
             tr("Can't keep the brushes"),
             tr("The brush library couldn't be kept. The disk may be full: brushes brought in or changed \
-             since are lost when ProCraft closes, unless some room is made."),
+             since are lost when Menrva closes, unless some room is made."),
         );
     }
 }
@@ -368,7 +428,7 @@ pub fn save_file(bytes: &[u8], name: &str, extension: &str, kind: &str) {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " _-".contains(c) { c } else { '_' }).collect();
     let safe = if safe.trim().is_empty() { "Brush".to_owned() } else { safe };
     let Some(path) = dialog()
-        .set_title(procraft_core::trf("Share {0}", &[("0", &kind)]))
+        .set_title(menrva_core::trf("Share {0}", &[("0", &kind)]))
         .add_filter(kind, &[extension])
         .set_file_name(format!("{safe}.{extension}"))
         .save_file()
@@ -447,7 +507,7 @@ pub fn no_room_later(session: &CanvasSession) {
 }
 
 fn no_room_said(session: &CanvasSession) -> String {
-    procraft_core::trf("This canvas holds at most {0} layers.", &[("0", &session.layer_stats().maximum)])
+    menrva_core::trf("This canvas holds at most {0} layers.", &[("0", &session.layer_stats().maximum)])
 }
 
 /// The brush library as this run has it: held for it, or a copy of another run's.
@@ -471,7 +531,7 @@ pub fn brushes_changed() {
     if brushes_held().copied && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tell_later(
             tr("Can't keep the brushes"),
-            tr("The brush library is open in another ProCraft window. Brushes brought in or changed here are \
+            tr("The brush library is open in another Menrva window. Brushes brought in or changed here are \
                 gone once this window closes."),
         );
     }
@@ -493,7 +553,7 @@ pub fn kept_gestures() -> KeptGestures {
         }
     }
     // (every one of them, those never kept as they come: what is changed here is told by it)
-    let all = procraft_core::GestureSettings::new(kept.clone()).kept();
+    let all = menrva_core::GestureSettings::new(kept.clone()).kept();
     crate::kept_files::hold_lines("gestures", gesture_lines(&all));
     kept
 }
@@ -528,9 +588,9 @@ pub fn keep_quick_menus(saved: &str, active: usize) {
     crate::kept_files::keep("quick_menu_active", &active.to_string());
 }
 
-/// Writes `bytes` to the file `path` whole or not at all (the core's [`procraft_core::write_whole`]).
+/// Writes `bytes` to the file `path` whole or not at all (the core's [`menrva_core::write_whole`]).
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    procraft_core::write_whole(path, bytes)
+    menrva_core::write_whole(path, bytes)
 }
 
 /// The file `from` copied to `to` whole or not at all: beside it first, then renamed over it, so
@@ -553,7 +613,7 @@ pub fn new_from_preset(preset: &CanvasPreset) -> Arc<CanvasSession> {
 
 /// The time-lapse settings `preset` gives a new artwork, kept in its folder `dir` before it opens.
 pub fn keep_preset_time_lapse(preset: &CanvasPreset, dir: &str) {
-    procraft_core::TimeLapse::new(dir.to_owned()).set_settings(procraft_core::TimeLapseSettings {
+    menrva_core::TimeLapse::new(dir.to_owned()).set_settings(menrva_core::TimeLapseSettings {
         resolution: preset.time_lapse_resolution,
         quality: preset.time_lapse_quality,
         hevc: preset.time_lapse_hevc,
@@ -581,7 +641,7 @@ pub fn keep_new_artwork(session: &Arc<CanvasSession>, dir: &str) -> Option<std::
 /// none (said so) if it isn't one.
 pub fn import_profile() -> Option<String> {
     let path = dialog().set_title(tr("Import")).add_filter(tr("Color profiles"), &["icc", "icm"]).pick_file()?;
-    let name = std::fs::read(path).ok().and_then(procraft_core::import_profile);
+    let name = std::fs::read(path).ok().and_then(menrva_core::import_profile);
     if name.is_none() {
         tell(tr("Can't import"), tr("This file isn't a color profile."));
     }
@@ -600,7 +660,7 @@ pub fn is_plugin_file(path: &Path) -> bool {
 
 /// A plugin file the user picks.
 pub fn pick_plugin() -> Option<PathBuf> {
-    dialog().set_title(tr("Import")).add_filter(tr("ProCraft plugins"), &PLUGIN_EXTENSIONS).pick_file()
+    dialog().set_title(tr("Import")).add_filter(tr("Menrva plugins"), &PLUGIN_EXTENSIONS).pick_file()
 }
 
 /// A picture the user picks (PNG, JPEG, WebP, GIF, BMP or TIFF), to make a new artwork of
@@ -616,7 +676,7 @@ pub fn pick_picture() -> Option<PathBuf> {
 /// it can't be read.
 pub fn picture_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let picture = procraft_core::open_upright(path).map_err(|e| e.to_string())?;
+    let picture = menrva_core::open_upright(path).map_err(|e| e.to_string())?;
     let rgba = picture.to_rgba8();
     let image = ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
     Ok(CanvasSession::from_image(image, name))
@@ -632,7 +692,7 @@ const MODEL_EXTENSIONS: [&str; 5] = ["obj", "usdz", "usdc", "usda", "usd"];
 fn model_extension(path:&Path)->Option<String>{
     let ext=extension_of(path);
     if ext=="zip"{
-        if let procraft_core::ZipKind::Model{name}=procraft_core::zip_file_kind(path.to_string_lossy().into_owned()){
+        if let menrva_core::ZipKind::Model{name}=menrva_core::zip_file_kind(path.to_string_lossy().into_owned()){
             let inner=extension_of(Path::new(&name));
             return MODEL_EXTENSIONS.contains(&inner.as_str()).then_some(inner);
         }
@@ -674,14 +734,14 @@ const PALETTE_EXTENSIONS: [&str; 3] = ["swatches", "ase", "aco"];
 pub fn is_palette_file(path: &Path) -> bool {
     let extension=extension_of(path);
     PALETTE_EXTENSIONS.contains(&extension.as_str())
-        ||(extension=="zip"&&procraft_core::zip_file_kind(path.to_string_lossy().into_owned())==procraft_core::ZipKind::Swatches)
+        ||(extension=="zip"&&menrva_core::zip_file_kind(path.to_string_lossy().into_owned())==menrva_core::ZipKind::Swatches)
 }
 
 /// The files the gallery's Import brings in, as the user picks them: an artwork or a model (as
 /// [`pick_artwork`] takes), palettes and brushes.
 pub fn pick_import() -> Option<Vec<PathBuf>> {
     let brushes: Vec<&str> =
-        ["brush", "brushset", "brushlibrary"].into_iter().chain(procraft_core::OTHER_BRUSH_EXTENSIONS).collect();
+        ["brush", "brushset", "brushlibrary"].into_iter().chain(menrva_core::OTHER_BRUSH_EXTENSIONS).collect();
     let more: Vec<&str> = PALETTE_EXTENSIONS.into_iter().chain(brushes).collect();
     pick_artwork_files(&more)
 }
@@ -754,19 +814,19 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     // An explicitly selected ORA has one layered-raster owner. Do not
     // reclassify a malformed .ora as a model or another compatible package.
     if extension=="ora"{
-        return procraft_core::openraster::open(&path,&name).map(|s|(s,None))
+        return menrva_core::openraster::open(&path,&name).map(|s|(s,None))
             .map_err(|e|tell_later(tr("Can't open OpenRaster"),&e)).ok();
     }
     // a model's artwork opens from where it is unpacked, and is kept as any new artwork is
-    if procraft_core::zip_file_kind(path.to_string_lossy().into_owned()) == procraft_core::ZipKind::ModelArtwork {
+    if menrva_core::zip_file_kind(path.to_string_lossy().into_owned()) == menrva_core::ZipKind::ModelArtwork {
         let opened = open_model_artwork(&path).map(|s| (s, None));
         return opened.map_err(|e| tell_later(tr("Can't open the model"), &e)).ok();
     }
     let opened = match extension.as_str() {
         "psd" | "psb" => open_psd(&path, &name),
         "pdf" => open_pdf(&path, &name),
-        "png" => procraft_core::tagged_png::open(&path,&name),
-        "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => procraft_core::open_upright(&path)
+        "png" => menrva_core::tagged_png::open(&path,&name),
+        "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => menrva_core::open_upright(&path)
             .map(|picture| {
                 let rgba = picture.to_rgba8();
                 let image = ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
@@ -788,7 +848,7 @@ fn open_model_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {
     let work = std::env::temp_dir().join(format!("procraft-model-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let dir = work.to_string_lossy().into_owned();
-    if !procraft_core::unpack_model_artwork(path.to_string_lossy().into_owned(), dir.clone()) {
+    if !menrva_core::unpack_model_artwork(path.to_string_lossy().into_owned(), dir.clone()) {
         return Err(tr("This file can't be opened.").to_owned());
     }
     let opened = CanvasSession::open(dir).map_err(|e| e.to_string());
@@ -828,7 +888,7 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
                     // its layers' files read before their folder goes
                     s.hold_opened_files();
                 }),
-                PagesOutcome::TooManyPages { most } => Err(procraft_core::trf(
+                PagesOutcome::TooManyPages { most } => Err(menrva_core::trf(
                     "This PDF has more pages than a canvas its size can hold as layers ({0}).",
                     &[("0", &most)],
                 )),
@@ -855,7 +915,7 @@ fn open_model(path: &Path, picked: &[PathBuf]) -> Result<Arc<CanvasSession>, Str
             return Err(tr("Two selected model companion files have the same name, or a file has no name.").to_owned());
         }
         let bytes=std::fs::read(p).map_err(|e|
-            procraft_core::trf("Can't read companion file {0}: {1}",&[("0",&name),("1",&e)]))?;
+            menrva_core::trf("Can't read companion file {0}: {1}",&[("0",&name),("1",&e)]))?;
         Ok(ModelFile{name,bytes})
     }).collect::<Result<Vec<_>,String>>()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
@@ -878,7 +938,7 @@ fn open_psd(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
             })
         }
         PsdOutcome::TooManyLayers { most } => {
-            Err(procraft_core::trf("It has more layers than a canvas its size holds ({0}).", &[("0", &most)]))
+            Err(menrva_core::trf("It has more layers than a canvas its size holds ({0}).", &[("0", &most)]))
         }
         PsdOutcome::TooLarge => Err(tr("Its canvas is larger than this computer can hold.").into()),
         PsdOutcome::Unsupported => {
@@ -999,7 +1059,7 @@ pub fn read_png(path: &Path) -> Result<ThumbnailImage, String> {
 pub fn about() {
     message()
         .set_level(MessageLevel::Info)
-        .set_title(tr("ProCraft"))
+        .set_title(tr("Menrva"))
         .set_description(format!("Version {}", env!("PROCRAFT_VERSION")))
         .show();
 }
@@ -1014,7 +1074,7 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
         None => {
             let Some(p) = dialog()
                 .set_title(tr("Save"))
-                .add_filter(tr("ProCraft artwork"), &["procraft"])
+                .add_filter(tr("Menrva artwork"), &["procraft"])
                 .set_file_name(format!("{}.procraft", session.name()))
                 .save_file()
             else {
@@ -1084,7 +1144,7 @@ pub fn dialog() -> FileDialog {
 const SHARED_LOG: &str = "procraft-log.txt";
 
 /// What is said when the log couldn't be made ready to share (the storage full, say).
-const LOG_NOT_READY: &str = procraft_core::message!("The log couldn't be made ready to share.");
+const LOG_NOT_READY: &str = menrva_core::message!("The log couldn't be made ready to share.");
 
 /// Share log, as the tablet's (Help's, and the one in the question about an artwork whose opening
 /// closed the app): this run's log and the run before's, with the GPU start record, saved as one
@@ -1094,17 +1154,17 @@ pub fn share_log() {
     let app = app_dir();
     let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
     let picked = dialog()
-        .set_title(procraft_core::tr("Share Log"))
+        .set_title(menrva_core::tr("Share Log"))
         .set_directory(log_share_folder(&app, home.as_deref().map(Path::new)))
         .set_file_name(SHARED_LOG)
-        .add_filter(procraft_core::tr("Text"), &["txt"])
+        .add_filter(menrva_core::tr("Text"), &["txt"])
         .save_file();
     let Some(to) = picked else { return };
     if save_log_to_share(&app, &to) {
         log::info!("the log to share saved");
         reveal(&to);
     } else {
-        say(procraft_core::tr(LOG_NOT_READY));
+        say(menrva_core::tr(LOG_NOT_READY));
     }
 }
 
@@ -1116,7 +1176,7 @@ fn log_share_folder(app: &Path, home: Option<&Path>) -> PathBuf {
 
 /// Saves the log to share from the logs in `app` (the app's folder) whole at `to`; whether it was.
 fn save_log_to_share(app: &Path, to: &Path) -> bool {
-    procraft_core::write_log_to_share(app.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())
+    menrva_core::write_log_to_share(app.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())
 }
 
 /// Shows the file at `path` in the system's file manager (its folder, on Linux), for the person to
@@ -1203,7 +1263,7 @@ pub fn export(
         return;
     }
     let Some(path) = dialog()
-        .set_title(procraft_core::trf("Export {0}", &[("0", &format.name())]))
+        .set_title(menrva_core::trf("Export {0}", &[("0", &format.name())]))
         .add_filter(format.name(), &[format.extension()])
         .set_file_name(format!("{}.{}", export_file_name(session.name(), format.package()), format.extension()))
         .save_file()
@@ -1246,8 +1306,8 @@ pub fn export(
 /// the entire export has completed and cancellation has been checked.
 fn pngs_into(
     dir: &Path,
-    export: impl FnOnce(String) -> Result<Vec<String>, procraft_core::MobileError>,
-) -> Result<StagedExport, procraft_core::MobileError> {
+    export: impl FnOnce(String) -> Result<Vec<String>, menrva_core::MobileError>,
+) -> Result<StagedExport, menrva_core::MobileError> {
     let area = ExportStaging::reserve(dir).map_err(export_io_error)?;
     let files = export(area.0.to_string_lossy().into_owned())?;
     let mut sources = Vec::new();
@@ -1269,8 +1329,8 @@ fn pngs_into(
     Ok(StagedExport { _area: area, files })
 }
 
-fn export_io_error(e: std::io::Error) -> procraft_core::MobileError {
-    procraft_core::MobileError::File { reason: e.to_string() }
+fn export_io_error(e: std::io::Error) -> menrva_core::MobileError {
+    menrva_core::MobileError::File { reason: e.to_string() }
 }
 
 /// The exact file the user picked can replace that existing file. Automatically
@@ -1540,7 +1600,7 @@ pub fn export_plugin(session: &Arc<CanvasSession>, key: &str, card: &mut crate::
     let Some(export) = session.plugin_exports().into_iter().find(|e| e.key == key) else { return };
     let extension = export.extension.clone();
     let Some(path) = dialog()
-        .set_title(procraft_core::trf("Export {0}", &[("0", &export.label)]))
+        .set_title(menrva_core::trf("Export {0}", &[("0", &export.label)]))
         .add_filter(export.label.as_str(), &[extension.as_str()])
         .set_file_name(format!("{}.{extension}", export_file_name(session.name(), false)))
         .save_file()
@@ -1564,7 +1624,7 @@ fn writing(
     session: &Arc<CanvasSession>,
     card: &mut crate::export_card::ExportCard,
     failed: &'static str,
-    write: impl FnOnce(&CanvasSession) -> Result<StagedExport, procraft_core::MobileError> + Send + 'static,
+    write: impl FnOnce(&CanvasSession) -> Result<StagedExport, menrva_core::MobileError> + Send + 'static,
 ) {
     session.reset_export_progress();
     let following = Arc::clone(session);
@@ -1576,8 +1636,8 @@ fn writing(
         // the card let go, not left turning
         let written =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&session))).unwrap_or_else(|panic| {
-                let reason = format!("it stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
-                Err(procraft_core::MobileError::File { reason })
+                let reason = format!("it stopped: {}", menrva_gpu::panic_message(panic.as_ref()));
+                Err(menrva_core::MobileError::File { reason })
             });
         let placed = written.map_err(|e| e.to_string()).and_then(|stage| place_written(vec![stage], exporting.cancelled()));
         match placed {
@@ -1629,8 +1689,8 @@ fn compatible_layers(format:Format)->bool{matches!(format,Format::Procraft|Forma
 
 /// True only for an ordinary compatible layer package with actual retained
 /// private oil source headers in its selected closed Gallery artwork(s).
-pub(crate) fn gallery_package_needs_material_notice(list:&[procraft_core::GalleryArtwork],format:Format)->bool{
-    compatible_layers(format)&&list.iter().any(|a|procraft_core::saved_artwork_has_oil_store(&a.dir))
+pub(crate) fn gallery_package_needs_material_notice(list:&[menrva_core::GalleryArtwork],format:Format)->bool{
+    compatible_layers(format)&&list.iter().any(|a|menrva_core::saved_artwork_has_oil_store(&a.dir))
 }
 
 fn confirm_compatible_material_copy()->bool{
@@ -1644,7 +1704,7 @@ fn confirm_compatible_material_copy()->bool{
 /// layered package. It includes the exact saved private material and active
 /// undo files, plus saved embedded references and About pictures. The first
 /// version explicitly excludes time-lapse and previous-version copies.
-pub fn share_native_backup(a:&procraft_core::GalleryArtwork,card:&mut crate::export_card::ExportCard){
+pub fn share_native_backup(a:&menrva_core::GalleryArtwork,card:&mut crate::export_card::ExportCard){
     if card.busy(){return;}
     use rfd::{MessageButtons,MessageDialogResult};
     let accepted=message().set_title(tr("Native project backup"))
@@ -1668,7 +1728,7 @@ pub fn share_native_backup(a:&procraft_core::GalleryArtwork,card:&mut crate::exp
     let exporting=card.start(move||f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
     write_meanwhile(false,move||{
         let _lease=lease;
-        let result=procraft_core::export_saved_native_backup(&source,&path,&||exporting.cancelled(),
+        let result=menrva_core::export_saved_native_backup(&source,&path,&||exporting.cancelled(),
             &|v|progress.store(v.to_bits(),std::sync::atomic::Ordering::Relaxed));
         exporting.ended(result.is_ok());
         if let Err(e)=result{
@@ -1684,7 +1744,7 @@ pub(crate) fn is_native_backup_file(path:&Path)->bool{extension_of(path)=="pcbak
 /// on a GPU device of its own, never shown. `card` shows them made, an artwork at a time;
 /// cancelled, none is left where it was going.
 pub fn share_artworks(
-    list: &[procraft_core::GalleryArtwork],
+    list: &[menrva_core::GalleryArtwork],
     format: Format,
     pdf_quality: u8,
     card: &mut crate::export_card::ExportCard,
@@ -1696,9 +1756,9 @@ pub fn share_artworks(
     if format==Format::Ora&&!confirm_openraster_exchange(){return;}
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
-    let targets: Vec<(procraft_core::GalleryArtwork, ExportTarget)> = if let [one] = list {
+    let targets: Vec<(menrva_core::GalleryArtwork, ExportTarget)> = if let [one] = list {
         let Some(path) = dialog()
-            .set_title(procraft_core::trf("Share {0}", &[("0", &format.name())]))
+            .set_title(menrva_core::trf("Share {0}", &[("0", &format.name())]))
             .add_filter(format.name(), &[extension])
             .set_file_name(format!("{}.{extension}", file_name(&one.name)))
             .save_file()
@@ -1707,7 +1767,7 @@ pub fn share_artworks(
         };
         vec![(one.clone(), ExportTarget::picked(path, extension))]
     } else {
-        let Some(dir) = dialog().set_title(procraft_core::trf("Share as {0}", &[("0", &format.name())])).pick_folder()
+        let Some(dir) = dialog().set_title(menrva_core::trf("Share as {0}", &[("0", &format.name())])).pick_folder()
         else {
             return;
         };
@@ -1738,8 +1798,8 @@ pub fn share_artworks(
     });
 }
 
-fn gallery_share_targets(list: &[procraft_core::GalleryArtwork], dir: &Path, extension: &str)
-    -> Vec<(procraft_core::GalleryArtwork, ExportTarget)>
+fn gallery_share_targets(list: &[menrva_core::GalleryArtwork], dir: &Path, extension: &str)
+    -> Vec<(menrva_core::GalleryArtwork, ExportTarget)>
 {
     let names = list.iter().map(|a| export_file_name(a.name.clone(), false)).collect();
     list.iter().cloned().zip(free_names(dir, names, extension))
@@ -1750,7 +1810,7 @@ fn gallery_share_targets(list: &[procraft_core::GalleryArtwork], dir: &Path, ext
 /// regression fixture. Keep earlier successes on a non-cancelled write error,
 /// as before; never publish any of them when Cancel stops the batch.
 fn write_gallery_artworks(
-    targets: Vec<(procraft_core::GalleryArtwork, ExportTarget)>,
+    targets: Vec<(menrva_core::GalleryArtwork, ExportTarget)>,
     format: Format,
     pdf_quality: u8,
     open: &OpenToExport,
@@ -1785,7 +1845,7 @@ fn write_gallery_artworks(
 /// is shared as [`share_artworks`] shares it. `card` shows the pages made, an artwork at a time;
 /// cancelled, nothing is left where it was going.
 pub fn share_pdf(
-    list: &[procraft_core::GalleryArtwork],
+    list: &[menrva_core::GalleryArtwork],
     quality: u8,
     group: &str,
     card: &mut crate::export_card::ExportCard,
@@ -1798,7 +1858,7 @@ pub fn share_pdf(
         return;
     }
     let Some(path) = dialog()
-        .set_title(procraft_core::trf("Share {0}", &[("0", &Format::Pdf.name())]))
+        .set_title(menrva_core::trf("Share {0}", &[("0", &Format::Pdf.name())]))
         .add_filter(Format::Pdf.name(), &["pdf"])
         .set_file_name(format!("{}.pdf", export_file_name(group.to_owned(), false)))
         .save_file()
@@ -1821,7 +1881,7 @@ pub fn share_pdf(
         let count = list.len() as f32;
         let written = (|| -> Result<bool, String> {
             let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
-            let book = procraft_core::PdfBook::create(staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(), quality)
+            let book = menrva_core::PdfBook::create(staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(), quality)
                 .map_err(|e| e.to_string())?;
             for (i, a) in list.iter().enumerate() {
                 // left unfinished, the book leaves nothing
@@ -1833,7 +1893,7 @@ pub fn share_pdf(
                 let added = if s.prepare_offscreen() {
                     book.add(Arc::clone(&s)).map_err(|e| format!("{}: {e}", a.name))
                 } else {
-                    Err(procraft_core::trf("{0}: There's no GPU device to draw it with.", &[("0", &a.name)]))
+                    Err(menrva_core::trf("{0}: There's no GPU device to draw it with.", &[("0", &a.name)]))
                 };
                 open.opened(None);
                 added?;
@@ -1895,7 +1955,7 @@ impl OpenToExport {
 /// The artwork `a` from the gallery written as `format` at `path` (a PDF's pictures at
 /// `pdf_quality`), opened on a GPU device of its own, never shown.
 pub fn write_artwork(
-    a: &procraft_core::GalleryArtwork,
+    a: &menrva_core::GalleryArtwork,
     format: Format,
     path: &str,
     pdf_quality: u8,
@@ -1905,7 +1965,7 @@ pub fn write_artwork(
 
 /// [`write_artwork`], the artwork told to `open` while it is written (for Cancel).
 fn write_artwork_open(
-    a: &procraft_core::GalleryArtwork,
+    a: &menrva_core::GalleryArtwork,
     format: Format,
     path: &str,
     pdf_quality: u8,
@@ -1914,7 +1974,7 @@ fn write_artwork_open(
     let path = path.to_owned();
     // a model's artwork whole, as sharing it open does: a package would leave the model out
     if format == Format::Procraft
-        && procraft_core::share_model_artwork(a.dir.clone(), path.clone()).map_err(|e| e.to_string())?
+        && menrva_core::share_model_artwork(a.dir.clone(), path.clone()).map_err(|e| e.to_string())?
     {
         return Ok(());
     }
@@ -1948,7 +2008,7 @@ pub const DRAG_FORMATS: [Format; 5] = [Format::Procraft, Format::Psd, Format::Jp
 /// An artwork lifted out of the gallery (the folder `dir`, named `name`) written as `format` into
 /// the system's temporary folder for dragging; its path.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn drag_file(a: &procraft_core::GalleryArtwork, format: Format) -> Result<PathBuf, String> {
+pub fn drag_file(a: &menrva_core::GalleryArtwork, format: Format) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("ProCraft drags");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = export_file_name(a.name.clone(), false);
@@ -1992,6 +2052,79 @@ fn seed() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rebrand_data_root_preserves_existing_legacy_and_refuses_conflict() {
+        let dir = folder("menrva-data-root");
+        let legacy = dir.join("procraft");
+        let current = dir.join("menrva");
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap(), current);
+        assert!(!legacy.exists() && !current.exists(), "root selection creates nothing");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("interface"), "new preference").unwrap();
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap(), current);
+        assert!(!legacy.exists());
+        std::fs::remove_dir_all(&current).unwrap();
+
+        for name in ["artworks/stack/a/layers", "open", "plugins/data", "brushes"] {
+            std::fs::create_dir_all(legacy.join(name)).unwrap();
+        }
+        let files = [
+            ("artworks/stack/a/artwork.json", b"legacy format and identity".as_slice()),
+            ("artworks/stack/a/layers/1.png", b"paint bytes"),
+            ("artworks/stack/a/undo-history", b"undo bytes"),
+            ("open/stack-a.lock", b"lock identity"),
+            ("plugins/data/kept", b"plugin bytes"),
+            ("brushes/library", b"brush bytes"),
+            ("interface", b"legacy preference"),
+            ("workspaces-v1", b"workspace bytes"),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(legacy.join(name), bytes).unwrap();
+        }
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap(), legacy);
+        assert!(!current.exists(), "do not move or duplicate existing gallery");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("interface"), b"distinct new preference").unwrap();
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        for (name, bytes) in files {
+            assert_eq!(std::fs::read(legacy.join(name)).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read(current.join("interface")).unwrap(), b"distinct new preference");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rebrand_data_root_refuses_non_directory_instead_of_hiding_it() {
+        let dir = folder("menrva-root-file");
+        let legacy = dir.join("ProCraft");
+        let current = dir.join("Menrva");
+        std::fs::write(&legacy, b"not a directory").unwrap();
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"not a directory");
+        assert!(!current.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebrand_data_root_handles_alias_without_moving_and_refuses_dangling_link() {
+        use std::os::unix::fs::symlink;
+        let dir = folder("menrva-root-alias");
+        let legacy = dir.join("procraft");
+        let current = dir.join("menrva");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("interface"), b"kept").unwrap();
+        symlink(&legacy, &current).unwrap();
+        assert_eq!(choose_app_dir(&legacy, &current).unwrap(), legacy);
+        assert_eq!(std::fs::read(current.join("interface")).unwrap(), b"kept");
+        std::fs::remove_file(&current).unwrap();
+        symlink(dir.join("absent"), &current).unwrap();
+        assert!(choose_app_dir(&legacy, &current).is_err(), "dangling alias is not absent");
+        assert!(std::fs::symlink_metadata(&current).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(legacy.join("interface")).unwrap(), b"kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Several artworks shared into a folder leave the files there alone, and each other's.
     #[test]
     fn files_shared_into_a_folder_replace_none_there() {
@@ -2013,7 +2146,7 @@ mod tests {
         let dir=folder("import-role-zip-companions");
         let zip=|name:&str,entries:&[&str]|{
             let path=dir.join(name);
-            let mut writer=procraft_engine::zip::ZipWriter::new();
+            let mut writer=menrva_engine::zip::ZipWriter::new();
             for entry in entries{writer.add(entry,b"x");}
             std::fs::write(&path,writer.finish()).unwrap();
             path
@@ -2021,7 +2154,7 @@ mod tests {
         let model_zip=zip("actual-model.zip",&["mesh/mesh.obj","mesh/mesh.mtl"]);
         assert_eq!(import_source(&model_zip),ImportSource::Model{pictures:true,libraries:true});
         let whole=zip("model-artwork.zip",&["artwork.json","model.obj"]);
-        assert_eq!(procraft_core::zip_file_kind(whole.to_string_lossy().into_owned()),procraft_core::ZipKind::ModelArtwork);
+        assert_eq!(menrva_core::zip_file_kind(whole.to_string_lossy().into_owned()),menrva_core::ZipKind::ModelArtwork);
         assert_eq!(import_source(&whole),ImportSource::Artwork,"whole native model artwork is never a raw mesh");
         let ordinary=zip("ordinary-art.zip",&["Document.archive","random.obj"]);
         assert_eq!(import_source(&ordinary),ImportSource::Artwork);
@@ -2052,7 +2185,7 @@ mod tests {
             let mut out=e.write_header().unwrap();
             out.write_image_data(&[31,63,127,255].repeat(6)).unwrap();out.finish().unwrap();
         }
-        let mut zip=procraft_engine::zip::ZipWriter::new();
+        let mut zip=menrva_engine::zip::ZipWriter::new();
         zip.add_aligned("mimetype",b"image/openraster",1);
         zip.add("stack.xml",br#"<image version="0.0.6" w="2" h="3"><stack><layer name="Real ORA source" src="data/layer.png"/></stack></image>"#);
         zip.add("data/layer.png",&picture);
@@ -2140,12 +2273,12 @@ mod tests {
     #[test]
     fn a_new_artwork_records_its_time_lapse_as_its_preset_says() {
         let dir = folder("preset-time-lapse");
-        let mut preset = procraft_core::standard_presets().remove(0);
+        let mut preset = menrva_core::standard_presets().remove(0);
         (preset.time_lapse_resolution, preset.time_lapse_quality, preset.time_lapse_hevc) = (2, 3, true);
         keep_preset_time_lapse(&preset, &dir.to_string_lossy());
-        let settings = procraft_core::TimeLapse::new(dir.to_string_lossy().into_owned()).settings();
+        let settings = menrva_core::TimeLapse::new(dir.to_string_lossy().into_owned()).settings();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(settings, procraft_core::TimeLapseSettings { resolution: 2, quality: 3, hevc: true });
+        assert_eq!(settings, menrva_core::TimeLapseSettings { resolution: 2, quality: 3, hevc: true });
     }
 
     /// A new artwork is in the gallery from the moment it is made, with nothing painted yet (the
@@ -2153,7 +2286,7 @@ mod tests {
     #[test]
     fn a_new_artwork_is_in_the_gallery_from_the_start() {
         let root = folder("new-artwork");
-        let store = procraft_core::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let store = menrva_core::ArtworkStore::open(root.to_string_lossy().into_owned());
         let mut made = Vec::new();
         for n in 0..5 {
             let session = CanvasSession::new(64 + n, 48);
@@ -2166,8 +2299,8 @@ mod tests {
             .list(None)
             .into_iter()
             .filter_map(|e| match e {
-                procraft_core::GalleryEntry::Artwork { artwork } => Some(artwork.dir),
-                procraft_core::GalleryEntry::Stack { .. } => None,
+                menrva_core::GalleryEntry::Artwork { artwork } => Some(artwork.dir),
+                menrva_core::GalleryEntry::Stack { .. } => None,
             })
             .collect();
         let _ = std::fs::remove_dir_all(&root);
@@ -2295,7 +2428,7 @@ the run before's line
         std::fs::remove_file(dir.join("Layer 2.png")).unwrap();
         let failed = pngs_into(&dir, |into| {
             write(into, &["Layer 1.png"]);
-            Err(procraft_core::MobileError::File { reason: "the disk is full".into() })
+            Err(menrva_core::MobileError::File { reason: "the disk is full".into() })
         });
         let left = there();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2572,7 +2705,7 @@ the run before's line
     fn native_gallery_share_preserves_unrelated_part_and_cancels_after_first_artwork() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let root = folder("gallery-export-custody");
-        let store = procraft_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
         let originals = root.join("originals");
         std::fs::create_dir(&originals).unwrap();
         let colors = [("Cat", [255u8, 0, 0, 255]), ("Dog", [0u8, 0, 255, 255])];
@@ -2586,7 +2719,7 @@ the run before's line
             session.save(folder.clone()).unwrap();
             drop(session);
             let artwork = store.list(None).into_iter().find_map(|entry| match entry {
-                procraft_core::GalleryEntry::Artwork { artwork } if artwork.dir == folder => Some(artwork),
+                menrva_core::GalleryEntry::Artwork { artwork } if artwork.dir == folder => Some(artwork),
                 _ => None,
             }).expect("real saved Gallery artwork");
             assert_eq!(artwork.name, name);

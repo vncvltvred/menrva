@@ -97,20 +97,20 @@ jobs:
           cat metal.log >>"$GITHUB_STEP_SUMMARY"
 
       - name: Build the tests
-        run: cargo test -p procraft-gpu -p procraft-core --no-run
+        run: cargo test -p menrva-gpu -p menrva-core --no-run
 
       - name: The filter tests
         continue-on-error: true
         run: |
           set -o pipefail
-          cargo test -p procraft-gpu --test plugin_filter -- --nocapture --test-threads=1 2>&1 | tee gpu.log
-          cargo test -p procraft-core plugin_filter -- --nocapture --test-threads=1 2>&1 | tee -a gpu.log
+          cargo test -p menrva-gpu --test plugin_filter -- --nocapture --test-threads=1 2>&1 | tee gpu.log
+          cargo test -p menrva-core plugin_filter -- --nocapture --test-threads=1 2>&1 | tee -a gpu.log
 
       - name: The hostile filter tests
         continue-on-error: true
         run: |
           set -o pipefail
-          perl -e 'alarm 420; exec @ARGV' cargo test -p procraft-gpu --test plugin_filter -- --ignored --nocapture --test-threads=1 2>&1 | tee hostile.log
+          perl -e 'alarm 420; exec @ARGV' cargo test -p menrva-gpu --test plugin_filter -- --ignored --nocapture --test-threads=1 2>&1 | tee hostile.log
 
       - name: What ran
         if: always()
@@ -153,7 +153,7 @@ jobs:
           bash ios/build-rust.sh iphonesimulator
           (cd ios && xcodegen generate --spec project.yml)
           # the core is built for Apple silicon's simulator only
-          xcodebuild -project ios/ProCraft.xcodeproj -scheme ProCraft -configuration Debug -sdk iphonesimulator \
+          xcodebuild -project ios/Menrva.xcodeproj -scheme Menrva -configuration Debug -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build/simulator build \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO >build-simulator.log 2>&1 \
             || { grep -E "error|failed" build-simulator.log | head -60; exit 1; }
@@ -170,7 +170,7 @@ jobs:
           xcrun simctl list devices available | grep iPad | head -5 >>"$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" "$(find build/simulator -name ProCraft.app -path '*iphonesimulator*' | head -1)"
+          xcrun simctl install "$device" "$(find build/simulator -name Menrva.app -path '*iphonesimulator*' | head -1)"
           mkdir -p screens
           studio="studio studio-taper studio-grain studio-stylus studio-materials studio-preview studio-about studio-roundness studio-tilt studio-landscape"
           over="keypad keypad-pressure keypad-tilt blend-list node-menu pad-menu"

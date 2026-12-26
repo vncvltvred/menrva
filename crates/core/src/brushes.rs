@@ -1,12 +1,12 @@
 //! The brush library: its sets and brushes, choosing the brush for the current tool, and preview
 //! strokes for the library panel.
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::Pointer;
-use procraft_engine::preview;
-use procraft_engine::stroke::{InputSettings, LEAST_ROUNDNESS, MOST_ROUNDNESS, Stamp, StrokeBuilder};
-use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+use menrva_engine::document::Document;
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::Pointer;
+use menrva_engine::preview;
+use menrva_engine::stroke::{InputSettings, LEAST_ROUNDNESS, MOST_ROUNDNESS, Stamp, StrokeBuilder};
+use menrva_gpu::{Canvas, StrokeStyle, StrokeTool};
 
 use crate::layers::ThumbnailImage;
 use crate::{CanvasSession, State, ToolKind};
@@ -68,7 +68,7 @@ fn named(key: &impl std::hash::Hash) -> u64 {
 
 impl State {
     /// What the current tool's brush's outline is traced from, and its own image if it has one.
-    fn outline_source(&self) -> (OutlineKey, Option<procraft_engine::brush::Pixels>) {
+    fn outline_source(&self) -> (OutlineKey, Option<menrva_engine::brush::Pixels>) {
         let shape = &self.brush(self.tool).shape;
         let key =
             (shape.image, shape.source.as_ref().map(|s| s.id), shape.roundness.to_bits(), shape.rotation.to_bits());
@@ -77,7 +77,7 @@ impl State {
 
     /// What the current tool's brush's stamp is pictured from at `side` pixels, and its own image
     /// if it has one.
-    fn stamp_source(&self, side: usize) -> (StampKey, Option<procraft_engine::brush::Pixels>) {
+    fn stamp_source(&self, side: usize) -> (StampKey, Option<menrva_engine::brush::Pixels>) {
         let brush = self.brush(self.tool);
         let shape = &brush.shape;
         let key = (
@@ -115,7 +115,7 @@ impl State {
 
 /// A brush's outline traced from `key` and its own image `own` (see
 /// [`CanvasSession::brush_outline`]), the last one kept.
-fn traced_outline(key: OutlineKey, own: Option<procraft_engine::brush::Pixels>) -> Vec<Vec<f32>> {
+fn traced_outline(key: OutlineKey, own: Option<menrva_engine::brush::Pixels>) -> Vec<Vec<f32>> {
     let (image, source, roundness, rotation) = key;
     if image.is_none() && source.is_none() {
         return Vec::new();
@@ -126,11 +126,11 @@ fn traced_outline(key: OutlineKey, own: Option<procraft_engine::brush::Pixels>) 
     {
         return loops.clone();
     }
-    let side = procraft_engine::textures::TEXTURE_SIZE;
+    let side = menrva_engine::textures::TEXTURE_SIZE;
     let traced = match (own, image) {
-        (Some(own), _) => procraft_engine::outline::shape_outline(&own, side, OUTLINE_LEVEL),
-        (None, Some(i)) => procraft_engine::textures::shape_image(i)
-            .map(|shape| procraft_engine::outline::shape_outline(&shape.pixels, side, OUTLINE_LEVEL))
+        (Some(own), _) => menrva_engine::outline::shape_outline(&own, side, OUTLINE_LEVEL),
+        (None, Some(i)) => menrva_engine::textures::shape_image(i)
+            .map(|shape| menrva_engine::outline::shape_outline(&shape.pixels, side, OUTLINE_LEVEL))
             .unwrap_or_default(),
         (None, None) => Vec::new(),
     };
@@ -155,7 +155,7 @@ fn traced_outline(key: OutlineKey, own: Option<procraft_engine::brush::Pixels>) 
 
 /// A brush's stamp pictured from `key` and its own image `own` (see
 /// [`CanvasSession::brush_stamp`]), the last one kept.
-fn pictured_stamp(key: StampKey, own: Option<procraft_engine::brush::Pixels>) -> Vec<u8> {
+fn pictured_stamp(key: StampKey, own: Option<menrva_engine::brush::Pixels>) -> Vec<u8> {
     let mut kept = STAMPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((k, stamp)) = kept.as_ref()
         && *k == key
@@ -166,12 +166,12 @@ fn pictured_stamp(key: StampKey, own: Option<procraft_engine::brush::Pixels>) ->
     let (hardness, roundness, turn) = (f32::from_bits(hardness), f32::from_bits(roundness), f32::from_bits(turn));
     let pixels = match (own, image) {
         (Some(own), _) => Some(own.to_vec()),
-        (None, Some(i)) => procraft_engine::textures::shape_image(i).map(|s| s.pixels),
+        (None, Some(i)) => menrva_engine::textures::shape_image(i).map(|s| s.pixels),
         (None, None) => None,
     };
     let roundness = if roundness.is_finite() { roundness.clamp(LEAST_ROUNDNESS, MOST_ROUNDNESS) } else { 1.0 };
     let (sin, cos) = if turn.is_finite() { turn.sin_cos() } else { (0.0, 1.0) };
-    let size = procraft_engine::textures::TEXTURE_SIZE;
+    let size = menrva_engine::textures::TEXTURE_SIZE;
     // averaged down to about the picture's size first, so a small picture keeps fine detail's
     // weight rather than catching a few of its pixels
     let (picture, n) = match &pixels {
@@ -363,7 +363,7 @@ fn watch_previews(shared: &std::sync::Arc<crate::Shared>) {
 /// grain, and its second's), on a thread of their own: a brush chosen is ready by its first stroke,
 /// which otherwise waits for them (see [`pictures_to_draw`]). What a stroke or preview wants first
 /// is drawn once, by whichever gets to it first.
-pub(crate) fn warm_pictures<'a>(brushes: impl IntoIterator<Item = &'a procraft_engine::brush::Brush>) {
+pub(crate) fn warm_pictures<'a>(brushes: impl IntoIterator<Item = &'a menrva_engine::brush::Brush>) {
     let waiting = undrawn(brushes);
     if waiting.is_empty() {
         return;
@@ -375,8 +375,8 @@ pub(crate) fn warm_pictures<'a>(brushes: impl IntoIterator<Item = &'a procraft_e
 }
 
 /// Draws `pictures` side by side in the background: on [`background_threads`] at once at most.
-fn draw_in_background(pictures: &[procraft_engine::brush::Pixels]) {
-    procraft_engine::par::within_threads(background_threads(), || draw_side_by_side(pictures));
+fn draw_in_background(pictures: &[menrva_engine::brush::Pixels]) {
+    menrva_engine::par::within_threads(background_threads(), || draw_side_by_side(pictures));
 }
 
 /// How many threads a chosen brush's pictures (and big pictures) are drawn on in the background at
@@ -385,7 +385,7 @@ fn draw_in_background(pictures: &[procraft_engine::brush::Pixels]) {
 /// pictures drawn side by side, a brush's first choice took every core, its frames and touches
 /// waiting (#558).
 pub(crate) fn background_threads() -> usize {
-    procraft_engine::par::cores().saturating_sub(2).max(1)
+    menrva_engine::par::cores().saturating_sub(2).max(1)
 }
 
 /// `brush` (the library's brush, cloned for its sample stroke) made to draw its shape and grain
@@ -394,8 +394,8 @@ pub(crate) fn background_threads() -> usize {
 /// brush held them for the rest of the run (60 MB once all the stock library's strokes were drawn,
 /// the library closed or not); now they go as it closes. The strokes stay kept, so it opens again
 /// drawing none; pictures drawn already (a tool's brush's) are drawn with as they are.
-fn preview_twins(st: &mut crate::State, brush: &mut procraft_engine::brush::Brush) {
-    use procraft_engine::brush::Pixels;
+fn preview_twins(st: &mut crate::State, brush: &mut menrva_engine::brush::Brush) {
+    use menrva_engine::brush::Pixels;
     let twins = &mut st.preview_pictures;
     each_source(brush, &mut |source| {
         if source.pixels.is_drawn() {
@@ -436,7 +436,7 @@ const AHEAD: usize = 8;
 /// Brush `at` of the library, just chosen, takes for its own the pictures its sample stroke drew
 /// (see [`preview_twins`]): ready for its first stroke, as before they were let go.
 fn adopt_preview_pictures(st: &mut crate::State, (set, index): (usize, usize)) {
-    use procraft_engine::brush::Pixels;
+    use menrva_engine::brush::Pixels;
     let twins = std::mem::take(&mut st.preview_pictures);
     if let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) {
         each_source(brush, &mut |source| {
@@ -452,8 +452,8 @@ fn adopt_preview_pictures(st: &mut crate::State, (set, index): (usize, usize)) {
 
 /// Each shape and grain picture of `brush` and of its second.
 pub(crate) fn each_source(
-    brush: &mut procraft_engine::brush::Brush,
-    f: &mut impl FnMut(&mut procraft_engine::brush::Source),
+    brush: &mut menrva_engine::brush::Brush,
+    f: &mut impl FnMut(&mut menrva_engine::brush::Source),
 ) {
     for source in [&mut brush.shape.source, &mut brush.grain.source].into_iter().flatten() {
         f(source);
@@ -464,7 +464,7 @@ pub(crate) fn each_source(
 }
 
 /// Draws `brush`'s pictures still to be drawn now, side by side (see [`warm_pictures`]).
-pub(crate) fn draw_pictures(brush: &procraft_engine::brush::Brush) {
+pub(crate) fn draw_pictures(brush: &menrva_engine::brush::Brush) {
     draw_side_by_side(&undrawn([brush]));
 }
 
@@ -472,12 +472,12 @@ pub(crate) fn draw_pictures(brush: &procraft_engine::brush::Brush) {
 /// [`draw_these`] before the canvas is held: a stroke begun just after its brush was chosen drew
 /// them under the canvas's lock, the frames held up meanwhile (35 to 140 ms for a dual brush's
 /// four).
-pub(crate) fn pictures_to_draw(brush: &procraft_engine::brush::Brush) -> Vec<procraft_engine::brush::Pixels> {
+pub(crate) fn pictures_to_draw(brush: &menrva_engine::brush::Brush) -> Vec<menrva_engine::brush::Pixels> {
     undrawn([brush])
 }
 
 /// Draws `pictures` now, side by side (each once, whoever else draws it meanwhile).
-pub(crate) fn draw_these(pictures: &[procraft_engine::brush::Pixels]) {
+pub(crate) fn draw_these(pictures: &[menrva_engine::brush::Pixels]) {
     if !pictures.is_empty() {
         draw_side_by_side(pictures);
     }
@@ -485,8 +485,8 @@ pub(crate) fn draw_these(pictures: &[procraft_engine::brush::Pixels]) {
 
 /// The pictures of `brushes` (each one's shape and grain, and its second's) still to be drawn.
 fn undrawn<'a>(
-    brushes: impl IntoIterator<Item = &'a procraft_engine::brush::Brush>,
-) -> Vec<procraft_engine::brush::Pixels> {
+    brushes: impl IntoIterator<Item = &'a menrva_engine::brush::Brush>,
+) -> Vec<menrva_engine::brush::Pixels> {
     brushes
         .into_iter()
         .flat_map(|b| [Some(b), b.secondary.as_deref()])
@@ -499,16 +499,16 @@ fn undrawn<'a>(
 }
 
 /// Draws `pictures` side by side, as many at once as there are cores and memory for (see
-/// `procraft_engine::par`), one at a time where the system is short of memory (an old phone's, or
+/// `menrva_engine::par`), one at a time where the system is short of memory (an old phone's, or
 /// a 32-bit build's): each holds a few pictures' worth while it is drawn.
-fn draw_side_by_side(pictures: &[procraft_engine::brush::Pixels]) {
+fn draw_side_by_side(pictures: &[menrva_engine::brush::Pixels]) {
     if pictures.len() <= 1 || crate::device::short_of_memory(PICTURES_AT_ONCE) {
         for p in pictures {
             drop(p.shared());
         }
         return;
     }
-    procraft_engine::par::side_by_side_within(pictures, PICTURE_WORK, |p| drop(p.shared()));
+    menrva_engine::par::side_by_side_within(pictures, PICTURE_WORK, |p| drop(p.shared()));
 }
 
 /// About what a brush's picture holds while it is drawn (its pictures in floats, and the image it
@@ -708,15 +708,30 @@ impl CanvasSession {
         let (diameter, outline, fill, (shape_key, shape_own), (stamp_key, stamp_own)) = {
             let st = self.shared.try_lock()?;
             let zoom = st.view.map_or(1.0, |v| v.zoom());
-            if st.live_oil.is_some()||st.wet_settings.is_some() {
-                let nominal=crate::live_oil::diameter(st.shown_sliders().size,st.brush_scale());
-                let diameter=if st.wet_settings.is_some(){nominal.min(48.)*zoom}else{nominal*zoom};
-                let key=0x5043_4F49_4C4F_5554_u64;
-                let shape=(key!=have_shape).then(||vec![(0..=48).flat_map(|i|{
-                    let a=i as f32*std::f32::consts::TAU/48.0; [0.5*a.cos(),0.449*a.sin()]
-                }).collect::<Vec<f32>>()]);
-                return Some(CursorLook{diameter,outline:1,shape_key:key,shape,fill:None,
-                    side:0,stamp_key:0,stamp:None});
+            if st.live_oil.is_some() || st.wet_settings.is_some() {
+                let nominal = crate::live_oil::diameter(st.shown_sliders().size, st.brush_scale());
+                let diameter = if st.wet_settings.is_some() { nominal.min(48.) * zoom } else { nominal * zoom };
+                let key = 0x5043_4F49_4C4F_5554_u64;
+                let shape = (key != have_shape).then(|| {
+                    vec![
+                        (0..=48)
+                            .flat_map(|i| {
+                                let a = i as f32 * std::f32::consts::TAU / 48.0;
+                                [0.5 * a.cos(), 0.449 * a.sin()]
+                            })
+                            .collect::<Vec<f32>>(),
+                    ]
+                });
+                return Some(CursorLook {
+                    diameter,
+                    outline: 1,
+                    shape_key: key,
+                    shape,
+                    fill: None,
+                    side: 0,
+                    stamp_key: 0,
+                    stamp: None,
+                });
             }
             let diameter = st.brush(st.tool).diameter(st.shown_sliders().size) * st.brush_scale() * zoom;
             let diameter = if diameter.is_finite() { diameter.max(0.0) } else { 0.0 };
@@ -908,7 +923,7 @@ impl CanvasSession {
     fn library_brush_to_preview(
         &self,
         place: impl FnOnce(&crate::State) -> Option<(usize, usize)>,
-    ) -> Option<procraft_engine::brush::Brush> {
+    ) -> Option<menrva_engine::brush::Brush> {
         let mut brush = {
             let mut st = self.shared.lock();
             let (set, index) = place(&st)?;
@@ -946,7 +961,7 @@ impl CanvasSession {
 
 /// Where a tool's notches are kept on a brush.
 pub(crate) fn notch_tool(tool: crate::ToolKind) -> usize {
-    procraft_engine::brush::Notches::tool(tool == crate::ToolKind::Paint, tool == crate::ToolKind::Smudge)
+    menrva_engine::brush::Notches::tool(tool == crate::ToolKind::Paint, tool == crate::ToolKind::Smudge)
 }
 
 /// A square grey picture `n` pixels a side averaged down to half that.
@@ -1077,10 +1092,10 @@ impl CanvasSession {
     /// stroke does (they are read out first: nothing is drawn under the lock).
     fn use_full_sources(
         &self,
-        gpu: &procraft_gpu::Gpu,
+        gpu: &menrva_gpu::Gpu,
         canvas: &mut Canvas,
         style: &mut StrokeStyle,
-        brush: &procraft_engine::brush::Brush,
+        brush: &menrva_engine::brush::Brush,
     ) {
         if let Some(full) = brush.grain_file_now().and_then(|f| f.full.as_ref()) {
             let pixels = self.shared.lock().grain_store.pixels(full);
@@ -1098,7 +1113,7 @@ impl CanvasSession {
 
     pub(crate) fn drawn_preview(
         &self,
-        brush: procraft_engine::brush::Brush,
+        brush: menrva_engine::brush::Brush,
         width: u32,
         height: u32,
     ) -> Option<ThumbnailImage> {
@@ -1112,51 +1127,72 @@ impl CanvasSession {
     /// [`CanvasSession::warm_after`]).
     fn sample_stroke(
         &self,
-        brush: procraft_engine::brush::Brush,
+        brush: menrva_engine::brush::Brush,
         width: u32,
         height: u32,
         keep: bool,
         at: Option<(u32, u32)>,
     ) -> Option<ThumbnailImage> {
-        self.sample_stroke_with(brush,width,height,keep,at,None)
+        self.sample_stroke_with(brush, width, height, keep, at, None)
     }
 
     /// Compare the studio's opened and current ordinary native brush on one
     /// deterministic synthetic input. The actual brushes and artwork remain untouched.
     /// A global try-lock bounds reports even if an interface is dismissed.
-    pub fn studio_stroke_lab(&self,scenario:crate::stroke_lab::Scenario,diameter:u8)
-        ->Result<crate::stroke_lab::Report,crate::stroke_lab::Error>
-    {
-        use crate::stroke_lab::{self,Error,Report};
-        static LAB:std::sync::Mutex<()>=std::sync::Mutex::new(());
-        let _job=LAB.try_lock().map_err(|_|Error::Busy)?;
-        let (name,original,current)={
-            let st=self.shared.lock();
-            let (at,original)=st.studio.as_ref().ok_or(Error::NoStudio)?;
-            let current=st.library.get(at.0).and_then(|set|set.brushes.get(at.1)).ok_or(Error::NoStudio)?;
-            if st.brush_id(*at)==0||st.studio_second||!stroke_lab::admitted(original)
-                ||!stroke_lab::admitted(current)||st.live_oil.is_some()||st.wet_settings.is_some(){
+    pub fn studio_stroke_lab(
+        &self,
+        scenario: crate::stroke_lab::Scenario,
+        diameter: u8,
+    ) -> Result<crate::stroke_lab::Report, crate::stroke_lab::Error> {
+        use crate::stroke_lab::{self, Error, Report};
+        static LAB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _job = LAB.try_lock().map_err(|_| Error::Busy)?;
+        let (name, original, current) = {
+            let st = self.shared.lock();
+            let (at, original) = st.studio.as_ref().ok_or(Error::NoStudio)?;
+            let current = st.library.get(at.0).and_then(|set| set.brushes.get(at.1)).ok_or(Error::NoStudio)?;
+            if st.brush_id(*at) == 0
+                || st.studio_second
+                || !stroke_lab::admitted(original)
+                || !stroke_lab::admitted(current)
+                || st.live_oil.is_some()
+                || st.wet_settings.is_some()
+            {
                 return Err(Error::Unsupported);
             }
-            if st.gpu.is_none(){return Err(Error::PreviewUnavailable);}
-            (st.brush_display_name(*at).unwrap_or_else(||current.name.clone()),original.clone(),current.clone())
+            if st.gpu.is_none() {
+                return Err(Error::PreviewUnavailable);
+            }
+            (st.brush_display_name(*at).unwrap_or_else(|| current.name.clone()), original.clone(), current.clone())
         };
-        let a=stroke_lab::trace(original.clone(),scenario,diameter,stroke_lab::SEED)?;
-        let b=stroke_lab::trace(current.clone(),scenario,diameter,stroke_lab::SEED)?;
-        let same_final_stamps=a.stamps==b.stamps;
-        let(w,h)=stroke_lab::PREVIEW_SIZE;
-        let first=self.sample_stroke_with(original,w,h,false,None,Some(&a.stamps)).ok_or(Error::PreviewUnavailable)?;
-        let second=self.sample_stroke_with(current,w,h,false,None,Some(&b.stamps)).ok_or(Error::PreviewUnavailable)?;
-        Ok(Report{name,scenario,diameter,seed:stroke_lab::SEED,same_final_stamps,
-            original:a.complete(first),current:b.complete(second)})
+        let a = stroke_lab::trace(original.clone(), scenario, diameter, stroke_lab::SEED)?;
+        let b = stroke_lab::trace(current.clone(), scenario, diameter, stroke_lab::SEED)?;
+        let same_final_stamps = a.stamps == b.stamps;
+        let (w, h) = stroke_lab::PREVIEW_SIZE;
+        let first =
+            self.sample_stroke_with(original, w, h, false, None, Some(&a.stamps)).ok_or(Error::PreviewUnavailable)?;
+        let second =
+            self.sample_stroke_with(current, w, h, false, None, Some(&b.stamps)).ok_or(Error::PreviewUnavailable)?;
+        Ok(Report {
+            name,
+            scenario,
+            diameter,
+            seed: stroke_lab::SEED,
+            same_final_stamps,
+            original: a.complete(first),
+            current: b.complete(second),
+        })
     }
 
     fn sample_stroke_with(
         &self,
-        brush: procraft_engine::brush::Brush,
-        width:u32,height:u32,keep:bool,at:Option<(u32,u32)>,
-        scripted:Option<&[Stamp]>,
-    )->Option<ThumbnailImage>{
+        brush: menrva_engine::brush::Brush,
+        width: u32,
+        height: u32,
+        keep: bool,
+        at: Option<(u32, u32)>,
+        scripted: Option<&[Stamp]>,
+    ) -> Option<ThumbnailImage> {
         use crate::drawn_previews::{
             disk_key, forget_on_disk, keep_on_disk_soon, kept_on_disk, look_key, packed, unpacked,
         };
@@ -1164,7 +1200,9 @@ impl CanvasSession {
 
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
-        if scripted.is_none() && let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels) {
+        if scripted.is_none()
+            && let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels)
+        {
             let rgba = if (tw, th) == (w, h) { rgba } else { preview::fit_image(&rgba, (tw, th), w, h) };
             return Some(ThumbnailImage { width: w, height: h, rgba });
         }
@@ -1172,8 +1210,10 @@ impl CanvasSession {
         // folder keeps the strokes drawn between runs, and the GPU draws them
         let (hooks, brushes, gpu) = {
             let st = self.shared.lock();
-            let hooks =
-                st.hooks.clone().filter(|h| scripted.is_none() && brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
+            let hooks = st
+                .hooks
+                .clone()
+                .filter(|h| scripted.is_none() && brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
             (hooks, st.brushes_dir.clone(), st.gpu.clone())
         };
         let look = look_key(&brush);
@@ -1185,7 +1225,9 @@ impl CanvasSession {
             hash.finish()
         });
         let kept_stroke = || {
-            if scripted.is_some(){return None;}
+            if scripted.is_some() {
+                return None;
+            }
             let png = self.shared.lock().drawn_previews.find(key)?;
             let rgba = unpacked(cw, ch, &png)?;
             Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) })
@@ -1195,7 +1237,10 @@ impl CanvasSession {
         }
         // drawn in an earlier run (or by another session) on this GPU: kept on disk, and from now
         // on in memory too (one that can't be unpacked is drawn again)
-        let on_disk = brushes.filter(|_| scripted.is_none() && hooks.is_none()).zip(gpu.as_ref()).map(|(dir, gpu)| (dir, disk_key(key, gpu)));
+        let on_disk = brushes
+            .filter(|_| scripted.is_none() && hooks.is_none())
+            .zip(gpu.as_ref())
+            .map(|(dir, gpu)| (dir, disk_key(key, gpu)));
         if let Some((dir, disk)) = &on_disk
             && let Some(png) = kept_on_disk(dir, *disk)
         {
@@ -1221,7 +1266,9 @@ impl CanvasSession {
         if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
-        if scripted.is_none(){self.shared.lock().drawn_previews.missed += 1;}
+        if scripted.is_none() {
+            self.shared.lock().drawn_previews.missed += 1;
+        }
         if let Some(at) = at {
             self.warm_after(at, on_disk.as_ref().map(|(dir, _)| dir.as_path()));
         }
@@ -1260,10 +1307,10 @@ impl CanvasSession {
                     (canvas, doc)
                 }
             };
-            let rgba=if scripted.is_some(){
-                self.draw_preview_with(&brush,None,&gpu,&mut canvas,&mut doc,scripted)
-            }else{
-                self.draw_preview(&brush,hooks.as_ref(),&gpu,&mut canvas,&mut doc)
+            let rgba = if scripted.is_some() {
+                self.draw_preview_with(&brush, None, &gpu, &mut canvas, &mut doc, scripted)
+            } else {
+                self.draw_preview(&brush, hooks.as_ref(), &gpu, &mut canvas, &mut doc)
             };
             let whole = !canvas.take_work_left_out();
             Some((rgba, whole, canvas, doc))
@@ -1332,7 +1379,7 @@ impl CanvasSession {
         }
         let (next, gpu) = {
             let st = self.shared.lock();
-            let next: Vec<procraft_engine::brush::Brush> = st.library.get(set as usize).map_or_else(Vec::new, |s| {
+            let next: Vec<menrva_engine::brush::Brush> = st.library.get(set as usize).map_or_else(Vec::new, |s| {
                 s.brushes.iter().skip(index as usize + 1).take(AHEAD).filter(|b| b.engine.is_none()).cloned().collect()
             });
             (next, st.gpu.clone())
@@ -1381,22 +1428,27 @@ impl CanvasSession {
     /// (by the brush engine that made it, while that is on and `hooks` has it).
     fn draw_preview(
         &self,
-        brush: &procraft_engine::brush::Brush,
+        brush: &menrva_engine::brush::Brush,
         hooks: Option<&std::sync::Arc<crate::hooks::Hooks>>,
-        gpu: &procraft_gpu::Gpu,
+        gpu: &menrva_gpu::Gpu,
         canvas: &mut Canvas,
         doc: &mut Document,
     ) -> Option<Vec<u8>> {
-        self.draw_preview_with(brush,hooks,gpu,canvas,doc,None)
+        self.draw_preview_with(brush, hooks, gpu, canvas, doc, None)
     }
 
     fn draw_preview_with(
-        &self,brush:&procraft_engine::brush::Brush,
-        hooks:Option<&std::sync::Arc<crate::hooks::Hooks>>,
-        gpu:&procraft_gpu::Gpu,canvas:&mut Canvas,doc:&mut Document,
-        scripted:Option<&[Stamp]>,
-    )->Option<Vec<u8>>{
-        if scripted.is_some() && !crate::stroke_lab::admitted(brush){return None;}
+        &self,
+        brush: &menrva_engine::brush::Brush,
+        hooks: Option<&std::sync::Arc<crate::hooks::Hooks>>,
+        gpu: &menrva_gpu::Gpu,
+        canvas: &mut Canvas,
+        doc: &mut Document,
+        scripted: Option<&[Stamp]>,
+    ) -> Option<Vec<u8>> {
+        if scripted.is_some() && !crate::stroke_lab::admitted(brush) {
+            return None;
+        }
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
         let layer = doc.current();
         canvas.wipe_layer(layer);
@@ -1430,7 +1482,7 @@ impl CanvasSession {
             let classic = brush.setting("classic_combine") >= 0.5;
             (!second_style.in_place()).then(|| {
                 let threshold = second_style.alpha_threshold;
-                let dual = procraft_gpu::SecondStroke { style: second_style, mode, threshold, classic };
+                let dual = menrva_gpu::SecondStroke { style: second_style, mode, threshold, classic };
                 let diameter = preview::second_diameter(brush, &second);
                 (second, dual, diameter)
             })
@@ -1442,7 +1494,7 @@ impl CanvasSession {
             }
             None => canvas.begin_stroke(layer, style),
         }
-        if let Some(stamps)=scripted{
+        if let Some(stamps) = scripted {
             // The finalized native trace is exactly the stamp list given to the
             // existing GPU preview renderer, not mock geometry or a stock thumbnail.
             canvas.add_stamps(stamps);
@@ -1462,8 +1514,8 @@ impl CanvasSession {
             // pressure taken as it comes, as its path is (no streamline holds either back)
             let tilts = brush.setting("preview_tilt") >= 0.5;
             let pen = InputSettings { tilt_known: false, ..InputSettings::default() };
-            let sample_stroke = |part: procraft_engine::brush::Brush, diameter: f32| {
-                let part = procraft_engine::brush::Brush { pressure_smoothing: 0.0, ..part };
+            let sample_stroke = |part: menrva_engine::brush::Brush, diameter: f32| {
+                let part = menrva_engine::brush::Brush { pressure_smoothing: 0.0, ..part };
                 StrokeBuilder::new(part, diameter, Pointer::Stylus).with_input(pen.clone()).steady().on_pad(tilts)
             };
             if let Some((second, _, diameter)) = second {
@@ -1489,13 +1541,13 @@ impl CanvasSession {
     fn engine_preview(
         &self,
         hooks: &std::sync::Arc<crate::hooks::Hooks>,
-        brush: &procraft_engine::brush::Brush,
-        gpu: &procraft_gpu::Gpu,
+        brush: &menrva_engine::brush::Brush,
+        gpu: &menrva_gpu::Gpu,
         canvas: &mut Canvas,
         doc: &mut Document,
     ) -> Option<Vec<u8>> {
         let diameter = preview::diameter(brush);
-        let curve = procraft_engine::brush::SIZE_CURVE;
+        let curve = menrva_engine::brush::SIZE_CURVE;
         let start = brush.diameter(brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / curve));
         let starting = crate::plugin_brushes::Starting {
             colour: [1.0; 3],
@@ -1552,7 +1604,7 @@ const PREVIEW_SEED: u32 = 0x5eed_7e57;
 mod tests {
     use std::sync::Arc;
 
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
 
     use crate::CanvasSession;
 
@@ -1566,7 +1618,7 @@ mod tests {
     fn a_chosen_brush_s_pictures_are_drawn_in_the_background_on_all_the_cores_but_two() {
         let shelf = crate::brush_library::LibrarySet::shipped(&crate::stock_library::shipped());
         // undrawn copies of the stock brushes' pictures (others' tests may have drawn theirs)
-        let pictures: Vec<procraft_engine::brush::Pixels> = shelf
+        let pictures: Vec<menrva_engine::brush::Pixels> = shelf
             .iter()
             .flat_map(|s| &s.brushes)
             .flat_map(|b| [&b.shape.source, &b.grain.source])
@@ -1576,13 +1628,13 @@ mod tests {
             .collect();
         assert_eq!(pictures.len(), 24);
         let started = std::time::Instant::now();
-        let ((), most) = procraft_engine::par::counting_threads(|| super::draw_in_background(&pictures));
-        let cores = procraft_engine::par::cores();
+        let ((), most) = menrva_engine::par::counting_threads(|| super::draw_in_background(&pictures));
+        let cores = menrva_engine::par::cores();
         println!(
             "24 pictures drawn in the background in {} ms, on {most} threads at once at most ({cores} cores)",
             started.elapsed().as_millis()
         );
-        assert!(pictures.iter().all(procraft_engine::brush::Pixels::is_drawn), "every one drawn");
+        assert!(pictures.iter().all(menrva_engine::brush::Pixels::is_drawn), "every one drawn");
         assert!(most <= cores.saturating_sub(2).max(1), "{most} threads at once on {cores} cores");
         if cores >= 4 {
             assert!(most >= 2, "{most} at once");
@@ -1725,7 +1777,7 @@ mod tests {
     fn a_supplied_quick_look_is_kept_until_a_studio_edit_is_saved() {
         let s = CanvasSession::new(64, 64);
         let rgba = [10, 50, 90, 255].repeat(16 * 16);
-        use procraft_engine::brushfile::{Pictures, write_set};
+        use menrva_engine::brushfile::{Pictures, write_set};
         let brush = Brush::round_pen();
         let original = crate::project::rgba_png(16, 16, &rgba);
         let pictures = Pictures {
@@ -1799,7 +1851,7 @@ mod tests {
     /// the release's (the `stock_quick_looks` example) is, by each brush's place: each a colour of
     /// its own (its place in the library), drawn by `drawn_by`.
     fn quick_look_archive(s: &CanvasSession, drawn_by: &str) -> (&'static [u8], usize) {
-        use procraft_engine::zip::{Ready, ZipWriter};
+        use menrva_engine::zip::{Ready, ZipWriter};
         let mut archive = ZipWriter::new();
         archive.add("preview-key", drawn_by.as_bytes());
         let mut count = 0;
@@ -1871,7 +1923,7 @@ mod tests {
         assert!(crate::brush_files::own_thumbnail_pixels(&crate::project::rgba_png(16, 16, &[0; 1024])).is_some());
         assert!(crate::brush_files::own_thumbnail_pixels(&crate::project::rgba_png(1, 1, &[9, 9, 9, 255])).is_some());
         let set = crate::plugin_file::tests::fill_brushes_file();
-        let (_, read) = procraft_engine::brushfile::read_set(&set).unwrap();
+        let (_, read) = menrva_engine::brushfile::read_set(&set).unwrap();
         let brushes: Vec<Brush> = read.iter().map(crate::brush_files::brush_from).collect();
         assert_eq!(brushes.len(), 6);
         assert!(brushes.iter().all(|b| b.thumbnail.is_none()), "a stand-in kept as the brush's own preview");
@@ -1934,7 +1986,7 @@ mod tests {
     /// pictures drawn, the GPU's drawing and reading back, packing it to be kept, unpacking it and
     /// fitting it into the row. Prints each part and the slowest strokes; `PACE=0` draws unpaced.
     /// Bound: what is done round the GPU's drawing (packing, unpacking, fitting) under half of it.
-    /// `cargo test -p procraft-core --lib --release where_a_sample_stroke_s_time_goes -- --ignored --nocapture`
+    /// `cargo test -p menrva-core --lib --release where_a_sample_stroke_s_time_goes -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn where_a_sample_stroke_s_time_goes() {
@@ -1942,12 +1994,12 @@ mod tests {
         let Some(s) = crate::tests::session(64, 64) else { return };
         let all: Vec<(u32, u32)> =
             s.brush_library().iter().flat_map(|set| set.brushes.iter().map(|b| (b.set, b.index))).collect();
-        let (cw, ch) = (procraft_engine::preview::CANVAS.0 as u32, procraft_engine::preview::CANVAS.1 as u32);
+        let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
         let gpu = s.shared.lock().gpu.clone().unwrap();
-        let mut doc = procraft_engine::document::Document::new(cw, ch);
+        let mut doc = menrva_engine::document::Document::new(cw, ch);
         doc.background_visible = false;
         let pace = std::env::var("PACE").map_or(true, |v| v != "0");
-        let mut canvas = procraft_gpu::Canvas::new(&gpu, &doc).unwrap();
+        let mut canvas = menrva_gpu::Canvas::new(&gpu, &doc).unwrap();
         canvas.pace(pace);
         let mut parts = [Duration::ZERO; 7];
         let mut png_bytes = 0usize;
@@ -1977,7 +2029,7 @@ mod tests {
             assert!(crate::drawn_previews::unpacked(cw, ch, &png).as_deref() == Some(&shown[..]));
             timed(4, at);
             let at = Instant::now();
-            let _ = procraft_engine::preview::fit(&shown, 530, 162);
+            let _ = menrva_engine::preview::fit(&shown, 530, 162);
             timed(5, at);
         }
         let n = all.len() as f64;

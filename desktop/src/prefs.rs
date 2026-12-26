@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use procraft_core::{CanvasSession, Plugins};
+use menrva_core::{CanvasSession, Plugins};
 
 /// When the brush cursor shows: while the pointer hovers, while painting, or both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,11 +26,11 @@ pub enum CursorStyle {
 /// Which floating panel's window is kept under `name`, by its place in
 /// [`crate::floating_panels::PANELS`].
 fn floating_at(name: &str) -> Option<usize> {
-    crate::floating_panels::PANELS.iter().position(|&panel| procraft_core::floating_key(panel) == name)
+    crate::floating_panels::PANELS.iter().position(|&panel| menrva_core::floating_key(panel) == name)
 }
 
 /// What an artwork dragged out of the gallery becomes, and a picture's format when one is wanted.
-pub const DRAG_FORMATS: [&str; 5] = ["ProCraft", "PSD", "JPEG", "PNG", "TIFF"];
+pub const DRAG_FORMATS: [&str; 5] = ["Menrva", "PSD", "JPEG", "PNG", "TIFF"];
 pub const DRAG_IMAGE_FORMATS: [&str; 3] = ["JPEG", "PNG", "TIFF"];
 
 pub const RAPID_UNDO_MIN_S: f32 = 0.1;
@@ -56,7 +56,7 @@ pub struct Prefs {
     pub cursor_shows: CursorShows,
     pub cursor_style: CursorStyle,
     /// The colour model the Colors panel's disc and Value sliders work in.
-    pub colour_model: procraft_core::ColourModel,
+    pub colour_model: menrva_core::ColourModel,
     /// How long two fingers are held before undo repeats, seconds.
     pub rapid_undo_delay: f32,
     /// How strongly what isn't selected is banded, 0..1.
@@ -72,7 +72,7 @@ pub struct Prefs {
     pub actions_tab: usize,
     /// The Layers panel's and the brush library's windows as last left, while a plugin let them
     /// float (by their place in [`crate::floating_panels::PANELS`]).
-    pub floating: [Option<procraft_core::FloatingWindow>; 2],
+    pub floating: [Option<menrva_core::FloatingWindow>; 2],
     /// The floating panels' places, as the core's layout keeps them (a place for each way the window
     /// is turned); none until one was kept. The windows above are where they start from.
     pub panel_layout: Option<String>,
@@ -114,14 +114,14 @@ pub struct Prefs {
     pub recolor_threshold: f32,
     /// Pen buttons: what the pen's first and second side buttons do, a QuickMenu action each, or
     /// (`None`, as they start) what Gesture controls say.
-    pub pen_buttons: Vec<Option<procraft_core::QuickAction>>,
+    pub pen_buttons: Vec<Option<menrva_core::QuickAction>>,
     /// Pen buttons: the plugins' actions (`<id>.<key>`) the pen's buttons run in place of
     /// `pen_buttons`, `None` for none; one runs only while its plugin is on.
     pub pen_button_plugins: Vec<Option<String>>,
     /// The GPU picked to draw with (its PCI vendor and device), from the next start; none: the one
-    /// the app finds best (see `procraft_gpu::choose_gpu`).
+    /// the app finds best (see `menrva_gpu::choose_gpu`).
     pub gpu: Option<(u32, u32)>,
-    /// The language picked in Advanced settings (a tag of `procraft_core::language_choices`);
+    /// The language picked in Advanced settings (a tag of `menrva_core::language_choices`);
     /// none: the system's.
     pub language: Option<String>,
 }
@@ -134,12 +134,12 @@ impl Default for Prefs {
             selection_x_ray: false,
             selection_color_fill: false,
             right_handed: false,
-            side_bar_centre: procraft_core::side_bar_first_centre(),
+            side_bar_centre: menrva_core::side_bar_first_centre(),
             brush_on_screen: false,
             brush_cursor: true,
             cursor_shows: CursorShows::Hovering,
             cursor_style: CursorStyle::Brush,
-            colour_model: procraft_core::ColourModel::Hsb,
+            colour_model: menrva_core::ColourModel::Hsb,
             rapid_undo_delay: 0.65,
             selection_visibility: 0.25,
             stabilization: 0.0,
@@ -170,8 +170,8 @@ impl Default for Prefs {
             drag_format: 0,
             drag_image_format: 0,
             recolor_threshold: 0.0,
-            pen_buttons: procraft_core::pen_button_actions(None),
-            pen_button_plugins: procraft_core::pen_button_plugin_actions(None),
+            pen_buttons: menrva_core::pen_button_actions(None),
+            pen_button_plugins: menrva_core::pen_button_plugin_actions(None),
             gpu: None,
             language: None,
         }
@@ -219,7 +219,7 @@ impl Prefs {
         // the folders picked for plugins are plain folders here; files made for them first in a
         // folder of the app's own
         let work = crate::files::app_dir().join("folder-work").to_string_lossy().into_owned();
-        p.plugins.use_folder_access(Arc::new(procraft_core::PlainFolderAccess), work);
+        p.plugins.use_folder_access(Arc::new(menrva_core::PlainFolderAccess), work);
         let text = crate::kept_files::read("interface").unwrap_or_default();
         for line in text.lines() {
             let Some((name, value)) = line.split_once(' ') else { continue };
@@ -239,7 +239,7 @@ impl Prefs {
                 "cursor_shows" => p.cursor_shows = pick(&SHOWS, value).unwrap_or(p.cursor_shows),
                 "cursor_style" => p.cursor_style = pick(&STYLES, value).unwrap_or(p.cursor_style),
                 "colour_model" => {
-                    p.colour_model = procraft_core::ColourModel::of_key(value).unwrap_or(p.colour_model);
+                    p.colour_model = menrva_core::ColourModel::of_key(value).unwrap_or(p.colour_model);
                 }
                 "rapid_undo_delay" => {
                     if let Some(v) = number {
@@ -271,26 +271,26 @@ impl Prefs {
                 }
                 "recolor_threshold" => p.recolor_threshold = unit.unwrap_or(0.0),
                 "pen_buttons" => {
-                    p.pen_buttons = procraft_core::pen_button_actions(Some(value.to_owned()));
-                    p.pen_button_plugins = procraft_core::pen_button_plugin_actions(Some(value.to_owned()));
+                    p.pen_buttons = menrva_core::pen_button_actions(Some(value.to_owned()));
+                    p.pen_button_plugins = menrva_core::pen_button_plugin_actions(Some(value.to_owned()));
                 }
                 "actions_tab" => {
                     p.actions_tab = value.parse::<usize>().map_or(0, |t| t.min(crate::actions::PLUGINS_TAB))
                 }
                 "gpu" => p.gpu = gpu_read(value),
                 "language" => p.language = language_read(value),
-                name if name == procraft_core::side_bar_centre_key() => {
-                    p.side_bar_centre = procraft_core::side_bar_kept_centre(number.unwrap_or(f32::NAN));
+                name if name == menrva_core::side_bar_centre_key() => {
+                    p.side_bar_centre = menrva_core::side_bar_kept_centre(number.unwrap_or(f32::NAN));
                 }
-                name if name == procraft_core::panel_layout_key() => p.panel_layout = Some(value.to_owned()),
-                name if name == procraft_core::bar_layout_key() => p.bar_layout = Some(value.to_owned()),
+                name if name == menrva_core::panel_layout_key() => p.panel_layout = Some(value.to_owned()),
+                name if name == menrva_core::bar_layout_key() => p.bar_layout = Some(value.to_owned()),
                 // (its lines kept on one, a record separator between)
-                name if name == procraft_core::named_layouts_key() => {
+                name if name == menrva_core::named_layouts_key() => {
                     p.named_layouts = Some(value.replace('\u{1e}', "\n"));
                 }
                 name if floating_at(name).is_some() => {
                     if let Some(slot) = floating_at(name).and_then(|at| p.floating.get_mut(at)) {
-                        *slot = procraft_core::floating_read(value.to_owned());
+                        *slot = menrva_core::floating_read(value.to_owned());
                     }
                 }
                 "curve" => {
@@ -323,7 +323,7 @@ impl Prefs {
             .map(|line| line.replacen(' ', "=", 1))
             .collect();
         let said = if changed.is_empty() { "none".to_owned() } else { changed.join(", ") };
-        procraft_core::log_state("settings changed".to_owned(), said);
+        menrva_core::log_state("settings changed".to_owned(), said);
     }
 
     /// The settings that are a name and a value each, as [`Prefs::keep`] writes them.
@@ -334,7 +334,7 @@ impl Prefs {
             format!("selection_x_ray {}", self.selection_x_ray),
             format!("selection_color_fill {}", self.selection_color_fill),
             format!("right_handed {}", self.right_handed),
-            format!("{} {}", procraft_core::side_bar_centre_key(), self.side_bar_centre),
+            format!("{} {}", menrva_core::side_bar_centre_key(), self.side_bar_centre),
             format!("brush_on_screen {}", self.brush_on_screen),
             format!("brush_cursor {}", self.brush_cursor),
             format!("cursor_shows {}", place(&SHOWS, self.cursor_shows)),
@@ -367,7 +367,7 @@ impl Prefs {
             format!("recolor_threshold {}", self.recolor_threshold),
             format!(
                 "pen_buttons {}",
-                procraft_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
+                menrva_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
             ),
         ];
         let mut out:Vec<String>=lines.into();
@@ -385,14 +385,14 @@ impl Prefs {
     fn kept_text(&self) -> String {
         let lines = self.setting_lines();
         let floating = crate::floating_panels::PANELS.into_iter().zip(self.floating).filter_map(|(panel, window)| {
-            Some(format!("{} {}", procraft_core::floating_key(panel), procraft_core::floating_kept(window?)))
+            Some(format!("{} {}", menrva_core::floating_key(panel), menrva_core::floating_kept(window?)))
         });
-        let layout = self.panel_layout.iter().map(|kept| format!("{} {kept}", procraft_core::panel_layout_key()));
-        let bars = self.bar_layout.iter().map(|kept| format!("{} {kept}", procraft_core::bar_layout_key()));
+        let layout = self.panel_layout.iter().map(|kept| format!("{} {kept}", menrva_core::panel_layout_key()));
+        let bars = self.bar_layout.iter().map(|kept| format!("{} {kept}", menrva_core::bar_layout_key()));
         let named = self
             .named_layouts
             .iter()
-            .map(|kept| format!("{} {}", procraft_core::named_layouts_key(), kept.replace('\n', "\u{1e}")));
+            .map(|kept| format!("{} {}", menrva_core::named_layouts_key(), kept.replace('\n', "\u{1e}")));
         let gpu = self.gpu.map(|(vendor, device)| format!("gpu {vendor:04x}:{device:04x}"));
         let language = self.language.as_ref().map(|tag| format!("language {tag}"));
         let layout = layout.chain(bars).chain(named).chain(gpu).chain(language);
@@ -426,12 +426,12 @@ impl Prefs {
 
     /// The gesture settings as the canvas's touches take them, with the pen's buttons as Pen
     /// buttons set them.
-    pub fn touch_settings(&self, gestures: &procraft_core::GestureSettings) -> procraft_core::TouchSettings {
+    pub fn touch_settings(&self, gestures: &menrva_core::GestureSettings) -> menrva_core::TouchSettings {
         // a plugin's action while its plugin is on
         let on: Vec<String> =
-            self.plugins.actions_in(procraft_core::PluginPlace::Pen).into_iter().map(|a| a.key).collect();
+            self.plugins.actions_in(menrva_core::PluginPlace::Pen).into_iter().map(|a| a.key).collect();
         let runs = |k: usize| self.pen_button_plugins.get(k).cloned().flatten().filter(|key| on.contains(key));
-        procraft_core::TouchSettings {
+        menrva_core::TouchSettings {
             pen_button_does: self.pen_buttons.first().copied().flatten(),
             pen_second_button_does: self.pen_buttons.get(1).copied().flatten(),
             pen_button_runs: runs(0),
@@ -485,19 +485,19 @@ mod tests {
         let open = format!("{PALETTE}.open");
         let prefs = Prefs {
             plugins: Arc::clone(&plugins),
-            pen_buttons: vec![Some(procraft_core::QuickAction::Undo), Some(procraft_core::QuickAction::Redo)],
+            pen_buttons: vec![Some(menrva_core::QuickAction::Undo), Some(menrva_core::QuickAction::Redo)],
             pen_button_plugins: vec![None, Some(open.clone())],
             ..Prefs::default()
         };
-        let gestures = procraft_core::GestureSettings::new(procraft_core::KeptGestures::default());
+        let gestures = menrva_core::GestureSettings::new(menrva_core::KeptGestures::default());
         // it comes off: the button does what Pen buttons say besides
         let off = prefs.touch_settings(&gestures);
         assert_eq!((off.pen_button_runs, off.pen_second_button_runs), (None, None));
-        assert_eq!(off.pen_second_button_does, Some(procraft_core::QuickAction::Redo));
+        assert_eq!(off.pen_second_button_does, Some(menrva_core::QuickAction::Redo));
         assert!(plugins.set_on(PALETTE.to_owned(), true));
         let on = prefs.touch_settings(&gestures);
         assert_eq!((on.pen_button_runs, on.pen_second_button_runs), (None, Some(open)));
-        assert_eq!(on.pen_button_does, Some(procraft_core::QuickAction::Undo));
+        assert_eq!(on.pen_button_does, Some(menrva_core::QuickAction::Undo));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

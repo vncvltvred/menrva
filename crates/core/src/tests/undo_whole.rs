@@ -9,9 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_engine::document::LayerId;
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::document::LayerId;
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 
 use super::{VECTOR_KIND, layer_rgba, stroke_across, vector_items, vector_session};
 use crate::project::history_file::tests_only::{OFF, Off, undo_files};
@@ -224,7 +224,7 @@ pub(super) type Look = Vec<(u64, Vec<u8>, Option<Vec<crate::plugin_layers::Item>
 fn look(s: &CanvasSession) -> Look {
     let layers: Vec<(u64, bool, Option<u64>)> = {
         let st = s.shared.lock();
-        let paint = |l: &procraft_engine::document::Layer| {
+        let paint = |l: &menrva_engine::document::Layer| {
             l.outside.as_ref().and_then(|p| p.hash(crate::project::pixels_hash).ok().flatten())
         };
         st.doc.layers().iter().map(|l| (l.id.0, l.plugin.is_some(), paint(l))).collect()
@@ -332,7 +332,7 @@ fn every_step_comes_back_with_a_vector_layers_items_and_paint_kept_off_the_canva
     let at = steps.len() - 2;
     let whole = std::fs::read(&steps[at]).unwrap();
     let mut short = whole[..whole.len() - 4 - 64].to_vec();
-    short.extend(procraft_engine::zip::crc32(&short).to_le_bytes());
+    short.extend(menrva_engine::zip::crc32(&short).to_le_bytes());
     std::fs::write(&steps[at], short).unwrap();
     let o = open(&cut);
     assert!(look(&o) == made[0], "the artwork as it was saved");

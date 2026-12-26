@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use procraft_engine::brush::{Brush, FullGrain};
+use menrva_engine::brush::{Brush, FullGrain};
 
 /// The folder beside the library the grains' files are in.
 const FOLDER: &str = "grains";
@@ -184,9 +184,9 @@ fn write(folder: &Path, id: u64, pixels: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::brush::{FULL_GRAIN_MOST, GrainFile, GrainMode, ResetPoint, Source};
-    use procraft_engine::brushfile::{self, Pictures};
-    use procraft_engine::textures::TEXTURE_SIZE;
+    use menrva_engine::brush::{FULL_GRAIN_MOST, GrainFile, GrainMode, ResetPoint, Source};
+    use menrva_engine::brushfile::{self, Pictures};
+    use menrva_engine::textures::TEXTURE_SIZE;
 
     use super::*;
     use crate::CanvasSession;
@@ -264,7 +264,7 @@ mod tests {
         let mut b = Brush { name: "Grainy".to_owned(), ..Brush::round_pen() };
         b.grain.mode = mode;
         b.grain.depth = 1.0;
-        b.grain.scale = procraft_engine::studio::MAX_GRAIN_SCALE * (0.75f32 / 16.0).sqrt();
+        b.grain.scale = menrva_engine::studio::MAX_GRAIN_SCALE * (0.75f32 / 16.0).sqrt();
         let side = 1500u32;
         let pixels: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
         let (shape, grain) = (sized_gray_png(8, 8, &[255; 64]), sized_gray_png(side, side, &pixels));
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_stroke_and_its_second_read_a_file_s_shape_at_its_own_size() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = CanvasSession::new(64, 64);
         s.use_gpu(gpu.clone());
         let set = s.import_brushes(shaped_file()).unwrap();
@@ -400,7 +400,7 @@ mod tests {
         let index = s.brush_library()[set as usize].brushes.iter().position(|b| b.name == "Shaped").unwrap();
         assert!(s.select_brush(set, index as u32));
         s.studio_begin();
-        let side = procraft_engine::textures::TEXTURE_SIZE;
+        let side = menrva_engine::textures::TEXTURE_SIZE;
         assert_eq!(s.studio_source_picture(crate::studio::SourceKind::Shape).len(), 1024 * 1024);
         assert_eq!(s.studio_source(crate::studio::SourceKind::Shape).len(), side * side);
         // what isn't a file's shape goes on as it was
@@ -420,7 +420,7 @@ mod tests {
         s.import_brushes(shaped_file()).unwrap();
         let mut b = shaped(&s);
         assert!(b.shape_file_now().is_some());
-        b.shape.source = procraft_engine::brush::Source::new(vec![9; procraft_engine::textures::TEXTURE_SIZE.pow(2)]);
+        b.shape.source = menrva_engine::brush::Source::new(vec![9; menrva_engine::textures::TEXTURE_SIZE.pow(2)]);
         assert!(b.shape_file_now().is_none());
     }
 
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn a_stroke_reads_the_user_s_own_big_shape_and_grain_at_their_own_size() {
         use crate::studio::SourceKind::{Grain, Shape};
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let s = CanvasSession::new(64, 64);
         s.use_gpu(gpu.clone());
         s.studio_begin();
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_stroke_reads_a_file_s_grain_at_its_own_size_whichever_way_it_moves() {
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         for mode in [GrainMode::Texturized, GrainMode::Moving] {
             let s = CanvasSession::new(64, 64);
             s.use_gpu(gpu.clone());
@@ -708,7 +708,7 @@ mod tests {
         let full = second(&s).grain_file_now().and_then(|f| f.full.clone()).expect("the second's own image");
         assert_eq!(full.side, 1024);
         // its stroke reads it
-        if let Ok(gpu) = procraft_gpu::Gpu::headless() {
+        if let Ok(gpu) = menrva_gpu::Gpu::headless() {
             s.use_gpu(gpu);
             assert!(s.select_brush(set, 0));
             let mut st = s.shared.lock();

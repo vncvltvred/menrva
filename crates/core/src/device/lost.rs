@@ -13,14 +13,14 @@
 //! A device lost that was made from the pipelines an earlier run kept refuses them for the rest of
 //! the build (a Mali-G57 lost its device 50 seconds into a start that loaded them, where the start
 //! without them drew for 17 minutes), so the next devices compile them afresh (see
-//! `procraft_gpu::Gpu::refuse_kept_pipelines`).
+//! `menrva_gpu::Gpu::refuse_kept_pipelines`).
 //!
 //! A canvas Vulkan couldn't make at all (its driver refusing what it is asked) goes the same way
 //! ([`canvas_failed`]): the artwork opens on OpenGL ES before the app is told the device can't
 //! draw it. A Tab S6 Lite's Mali-G72 showed no canvas at all where the build before drew one.
 //!
 //! And a GPU whose Vulkan driver is known to lose the app's device as a canvas opens (a Mali's
-//! release r38p1, see `procraft_gpu::loses_vulkan_devices`) starts on OpenGL ES without trying
+//! release r38p1, see `menrva_gpu::loses_vulkan_devices`) starts on OpenGL ES without trying
 //! Vulkan at all ([`start_known`]): each update of the app tried Vulkan again, which compiled the
 //! canvases' pipelines (7 s on a Galaxy Tab S9 FE), lost the device 50 ms after the canvas was
 //! made and reopened the artwork on OpenGL ES, 9.3 s to the first canvas against 1.8 s.
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_gpu::{Gpu, GpuError, wgpu};
+use menrva_gpu::{Gpu, GpuError, wgpu};
 
 use super::{RECORD, Stage, built_by, note_in, read, record, write_record, writing};
 use crate::Shared;
@@ -135,13 +135,13 @@ pub(crate) fn lost(gpu: &Gpu) -> usize {
     if after.is_some() {
         // what its driver made of the kept pipelines may be what lost it: the next device makes
         // them afresh
-        let gone = procraft_gpu::forget_kept_pipelines();
+        let gone = menrva_gpu::forget_kept_pipelines();
         log::warn!("the GPU device was lost: the kept pipelines forgotten ({gone} files)");
     }
     if let Some(AfterLoss::OpenGl(_)) = after {
         // kept even where some of the canvases' pipelines fail on it, as where Vulkan's driver
         // crashed the app: a device lost again and again draws nothing
-        procraft_gpu::vulkan_crashed(true);
+        menrva_gpu::vulkan_crashed(true);
     }
     all
 }
@@ -195,7 +195,7 @@ fn lost_in(
     // ones opened, keeping fewer layers on the GPU (#500)
     crate::memory_ceiling::device_lost_in(record.as_ref().map(|(dir, _)| dir.as_path()));
     // made from what an earlier run kept of its pipelines: refused for the rest of the build (each
-    // start would load it again, see `procraft_gpu`'s `kept.rs`)
+    // start would load it again, see `menrva_gpu`'s `kept.rs`)
     if gpu.refuse_kept_pipelines() {
         log::warn!(
             "the GPU device lost was made from the pipelines an earlier run kept: none are kept or loaded again in \
@@ -285,9 +285,9 @@ pub(crate) fn canvas_failed(shared: &Shared, error: &GpuError) -> bool {
 /// it refused), and OpenGL ES kept from now on even where some of the canvases' pipelines fail on
 /// it, as where Vulkan's driver crashed the app (it is the last there is).
 fn leave_vulkan(shared: &Shared) {
-    let gone = procraft_gpu::forget_kept_pipelines();
+    let gone = menrva_gpu::forget_kept_pipelines();
     log::warn!("leaving Vulkan: the kept pipelines forgotten ({gone} files)");
-    procraft_gpu::vulkan_crashed(true);
+    menrva_gpu::vulkan_crashed(true);
     {
         let mut kept = super::kept();
         if kept.as_ref().is_some_and(|k| k.backend() == wgpu::Backend::Vulkan) {
@@ -357,13 +357,13 @@ pub(crate) fn start_for(dir: &Path, build: &str, order: &[wgpu::Backends], start
     let unfinished = matches!(read(&saved), Some((_, Stage::Trying)));
     if built_by(&lost) == build.trim() {
         if on == Some(wgpu::Backends::GL) {
-            procraft_gpu::vulkan_crashed(true);
+            menrva_gpu::vulkan_crashed(true);
             return start;
         }
         if let (Some(wgpu::Backends::VULKAN), Some(opengl), false) = (on, opengl, unfinished) {
             let what = if lost.starts_with(FAILED_SAYS) { "couldn't make a canvas" } else { "lost the GPU device" };
             log::warn!("Vulkan {what} in an earlier run of this build: starting on OpenGL ES");
-            procraft_gpu::vulkan_crashed(true);
+            menrva_gpu::vulkan_crashed(true);
             return opengl;
         }
         return start;
@@ -403,7 +403,7 @@ pub(crate) fn left_known(dir: &Path, build: &str) {
 
 /// The backend to start from, of those in `order`, where the record in `dir` (none: not kept)
 /// starts from `start` (see `start_for`), on a GPU whose Vulkan driver is `known` to lose the
-/// app's device (as the log names it, see `procraft_gpu::vulkan_known_to_lose`; none: not such a
+/// app's device (as the log names it, see `menrva_gpu::vulkan_known_to_lose`; none: not such a
 /// GPU): OpenGL ES rather than Vulkan, Vulkan never tried. OpenGL ES is then kept even where some
 /// of the canvases' pipelines fail on it, as where Vulkan's driver crashed the app (Vulkan would
 /// only lose the device). Vulkan as recorded where OpenGL ES's driver crashed the app here (a try
@@ -430,7 +430,7 @@ pub(crate) fn start_known(
         return start;
     }
     log::warn!("{gpu} is known to lose the app's device as a canvas opens: OpenGL ES, Vulkan not tried");
-    procraft_gpu::vulkan_crashed(true);
+    menrva_gpu::vulkan_crashed(true);
     opengl
 }
 
@@ -482,7 +482,7 @@ mod tests {
     const HOTFIX: &str = "8012 samsung/m13dd/m13:14/UP1A.231005.007/E135FXXSEEZE2:user/release-keys";
 
     fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("procraft-gpu-lost-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("menrva-gpu-lost-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -660,8 +660,8 @@ mod tests {
         if gpu.backend() != wgpu::Backend::Vulkan {
             return eprintln!("skipped: no Vulkan device");
         }
-        let doc = procraft_engine::document::Document::new(64, 64);
-        let canvas = procraft_gpu::Canvas::new(&gpu, &doc).unwrap();
+        let doc = menrva_engine::document::Document::new(64, 64);
+        let canvas = menrva_gpu::Canvas::new(&gpu, &doc).unwrap();
         let made = Some(Instant::now());
         gpu.device.destroy();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.wait()));
@@ -683,15 +683,15 @@ mod tests {
             return eprintln!("skipped: OpenGL's pipelines failed here");
         }
         assert_eq!(gl.backend(), wgpu::Backend::Gl);
-        let mut doc = procraft_engine::document::Document::new(64, 64);
-        let mut canvas = procraft_gpu::Canvas::new(&gl, &doc).unwrap();
+        let mut doc = menrva_engine::document::Document::new(64, 64);
+        let mut canvas = menrva_gpu::Canvas::new(&gl, &doc).unwrap();
         let layer = doc.current();
         canvas
-            .begin_stroke(layer, procraft_gpu::StrokeStyle::new(procraft_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+            .begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
         let stamps: Vec<_> = (0..24)
             .map(|i| {
-                procraft_engine::stroke::Stamp::round(
-                    procraft_engine::geom::Vec2::new(10.0 + 2.0 * i as f32, 32.0),
+                menrva_engine::stroke::Stamp::round(
+                    menrva_engine::geom::Vec2::new(10.0 + 2.0 * i as f32, 32.0),
                     5.0,
                     1.0,
                 )
@@ -752,7 +752,7 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         // (an old PowerVR's order, OpenGL ES first: its start as it is)
         assert_eq!(start_known(Some(&dir), &[Backends::GL, Backends::VULKAN], 0, known, false), 0);
         assert_eq!(start_known(Some(&dir), &[Backends::GL, Backends::VULKAN], 1, known, false), 0);
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -770,8 +770,8 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         };
         let known = Some("Mali-G68's Vulkan driver v1.r38p1");
         let canvas_on = |gpu: &Gpu| {
-            let doc = procraft_engine::document::Document::new(256, 256);
-            procraft_gpu::Canvas::new(gpu, &doc).map(|canvas| (canvas, doc))
+            let doc = menrva_engine::document::Document::new(256, 256);
+            menrva_gpu::Canvas::new(gpu, &doc).map(|canvas| (canvas, doc))
         };
         // before: Vulkan first, lost as the canvas opened, then OpenGL ES
         let started = Instant::now();
@@ -811,11 +811,11 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         // and it draws there
         let layer = doc.current();
         canvas
-            .begin_stroke(layer, procraft_gpu::StrokeStyle::new(procraft_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+            .begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
         let stamps: Vec<_> = (0..24)
             .map(|i| {
-                procraft_engine::stroke::Stamp::round(
-                    procraft_engine::geom::Vec2::new(10.0 + 2.0 * i as f32, 32.0),
+                menrva_engine::stroke::Stamp::round(
+                    menrva_engine::geom::Vec2::new(10.0 + 2.0 * i as f32, 32.0),
                     5.0,
                     1.0,
                 )
@@ -826,7 +826,7 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         canvas.render(&gl, &mut doc, None);
         let pixels = canvas.read_layer(&gl, layer).unwrap();
         let red = pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[3] > 200).count();
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         println!(
             "to the canvas: {} ms trying Vulkan first and losing it, {} ms on OpenGL ES at once; {red} red pixels drawn",
             before.as_millis(),
@@ -875,7 +875,7 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
     fn told_lost(gpu: &Gpu) -> bool {
         let since = Instant::now();
         while !gpu.is_lost() && since.elapsed() < Duration::from_secs(5) {
-            let _ = procraft_gpu::poll(&gpu.device, wgpu::PollType::Poll);
+            let _ = menrva_gpu::poll(&gpu.device, wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_millis(1));
         }
         gpu.is_lost()
@@ -990,7 +990,7 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
     /// only ran the next device short as well.
     #[test]
     fn an_artwork_reopened_after_its_device_was_lost_keeps_fewer_layers_on_the_gpu() {
-        use procraft_engine::document::LayerId;
+        use menrva_engine::document::LayerId;
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let (w, h, count) = (256u32, 256u32, 20usize);
         let per = u64::from(w) * u64::from(h) * 4;
@@ -1224,8 +1224,8 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
             _gpu: &Gpu,
             _size: (u32, u32),
             _wide: bool,
-        ) -> Option<(wgpu::TextureFormat, procraft_engine::profile::Profile)> {
-            Some((wgpu::TextureFormat::Rgba8Unorm, procraft_engine::profile::Profile::Srgb))
+        ) -> Option<(wgpu::TextureFormat, menrva_engine::profile::Profile)> {
+            Some((wgpu::TextureFormat::Rgba8Unorm, menrva_engine::profile::Profile::Srgb))
         }
 
         fn acquire(&mut self) -> crate::frame_loop::Acquired<wgpu::Texture> {

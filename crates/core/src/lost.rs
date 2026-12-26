@@ -17,7 +17,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 
-use procraft_gpu::Gpu;
+use menrva_gpu::Gpu;
 
 use crate::project::file_error;
 use crate::{CanvasSession, Leaving, MobileError, Shared, State};
@@ -404,7 +404,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use procraft_gpu::{Gpu, wgpu};
+    use menrva_gpu::{Gpu, wgpu};
 
     use super::ago;
     use crate::tests::{pixel, sample, session};

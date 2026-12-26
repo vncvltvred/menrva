@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use procraft_core::{PluginPick, PluginPlatform, PluginRequest, PluginResponse};
+use menrva_core::{PluginPick, PluginPlatform, PluginRequest, PluginResponse};
 use winit::event_loop::EventLoopProxy;
 
 use crate::plugin_files::Ask;
@@ -123,7 +123,7 @@ mod tests {
         let _ = take_file_asks();
         let pick = PluginPick {
             accept: vec!["image/*".into()],
-            from: procraft_core::PluginPickFrom::Files,
+            from: menrva_core::PluginPickFrom::Files,
             many: true,
             most_side: Some(2048),
         };

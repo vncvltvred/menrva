@@ -1,7 +1,7 @@
 //! The session on the host: input in window pixels → strokes → pixels, on a headless GPU.
 
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
@@ -91,7 +91,7 @@ fn frames_are_spaced_by_the_screens_fastest_refresh() {
 #[test]
 #[ignore]
 fn frame_cost() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
     let (width, height) = env("FRAME_COST_WINDOW", "1340x800")
         .split_once('x')
@@ -104,7 +104,7 @@ fn frame_cost() {
     // as the tablet keeps them: the layers not worked on composited once, kept
     crate::layers::set_resident_budget(1 << 30);
     // as on a weak GPU (FRAME_COST_WEAK=1)
-    procraft_gpu::treat_as_weak(env("FRAME_COST_WEAK", "0") == "1");
+    menrva_gpu::treat_as_weak(env("FRAME_COST_WEAK", "0") == "1");
     let Some(s) = session(side, width.max(height)) else { return };
     s.resize_window(width, height);
     s.set_display_scale(scale);
@@ -149,7 +149,7 @@ fn frame_cost() {
     let started = std::time::Instant::now();
     let draw = |s: &CanvasSession| {
         let mut st = s.shared.lock();
-        st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+        st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
     };
     let flush = |s: &CanvasSession| {
         if let Some(g) = s.shared.lock().gpu.clone() {
@@ -228,7 +228,7 @@ fn frame_cost() {
         let mut st = s.shared.lock();
         let step = if (i / 60).is_multiple_of(2) { 3.0 } else { -3.0 };
         if let Some(v) = st.view.as_mut() {
-            v.gesture(procraft_engine::geom::Vec2::ZERO, procraft_engine::geom::Vec2::new(step, step / 3.0), 1.0, 0.0);
+            v.gesture(menrva_engine::geom::Vec2::ZERO, menrva_engine::geom::Vec2::new(step, step / 3.0), 1.0, 0.0);
         }
     };
     let fitted = |s: &CanvasSession| s.shared.lock().view = Some(View::fit((side, side), (width, height)));
@@ -300,7 +300,7 @@ fn frame_cost() {
 #[test]
 #[ignore]
 fn spread_cost() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let size = std::env::var("SPREAD_COST_WINDOW").unwrap_or_else(|_| "2560x1600".to_owned());
     let (width, height) = size
         .split_once('x')
@@ -335,7 +335,7 @@ fn spread_cost() {
         let t = std::time::Instant::now();
         let spreading = {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             st.reveal.is_some()
         };
         if let Some(g) = s.shared.lock().gpu.clone() {
@@ -375,7 +375,7 @@ fn spread_cost() {
 #[test]
 #[ignore]
 fn quickshape_edit_cost() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
@@ -448,7 +448,7 @@ fn quickshape_edit_cost() {
         // its frames drawn and waited for
         {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, Instant::now());
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, Instant::now());
         }
         if let Some(g) = s.shared.lock().gpu.clone() {
             g.flush();
@@ -467,7 +467,7 @@ fn quickshape_edit_cost() {
                 st.draw_shape_now();
                 alone_lay.push(t.elapsed());
                 let t = Instant::now();
-                st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, Instant::now());
+                st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, Instant::now());
                 alone_frame.push(t.elapsed());
             }
             if let Some(g) = s.shared.lock().gpu.clone() {
@@ -491,7 +491,7 @@ fn quickshape_edit_cost() {
                         continue;
                     }
                     let t = Instant::now();
-                    st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+                    st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
                     held = held.max(t.elapsed());
                     parking_lot::MutexGuard::unlock_fair(st);
                     if let Some(g) = gpu.as_ref() {
@@ -829,7 +829,7 @@ fn a_prediction_is_drawn_ahead_of_the_stroke_at_the_next_frame() {
 #[test]
 #[ignore]
 fn the_pens_keep_up_with_a_pen() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
     let event_bound: f64 = env("PENS_EVENT_MS", "1").parse().unwrap_or(1.0);
     let frame_bound: f64 = env("PENS_FRAME_MS", "16.7").parse().unwrap_or(16.7);
@@ -865,7 +865,7 @@ fn the_pens_keep_up_with_a_pen() {
     // a frame as the render thread draws it, the GPU done with it
     let frame = |s: &CanvasSession| {
         let mut st = s.shared.lock();
-        st.draw_frame(&view, format, (window, window), procraft_engine::profile::Profile::Srgb, started);
+        st.draw_frame(&view, format, (window, window), menrva_engine::profile::Profile::Srgb, started);
         if let Some(g) = st.gpu.as_ref() {
             g.flush();
         }
@@ -1360,15 +1360,15 @@ fn library_cost() {
 fn texture_cost() {
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
     let t = std::time::Instant::now();
-    let shapes = procraft_engine::textures::shapes().len();
+    let shapes = menrva_engine::textures::shapes().len();
     println!("{shapes} shapes made in {:.0} ms", ms(t));
     let t = std::time::Instant::now();
-    let grains = procraft_engine::textures::grains().len();
+    let grains = menrva_engine::textures::grains().len();
     println!("{grains} grains made in {:.0} ms", ms(t));
     let t = std::time::Instant::now();
     let s = CanvasSession::new(64, 64);
     println!("a session and its library in {:.0} ms", ms(t));
-    let library: Vec<(String, procraft_engine::brush::Brush)> = {
+    let library: Vec<(String, menrva_engine::brush::Brush)> = {
         let st = s.shared.lock();
         st.library.iter().flat_map(|set| set.brushes.iter().map(|b| (set.name.to_owned(), b.clone()))).collect()
     };
@@ -1435,7 +1435,7 @@ fn stroke_cost_all() {
         }
     };
     let t = std::time::Instant::now();
-    procraft_engine::textures::prepare();
+    menrva_engine::textures::prepare();
     println!("shapes and grains made in {:.0} ms", ms(t));
     let library = s.brush_library();
     // paint to mix into
@@ -1536,14 +1536,14 @@ fn strokes_drawn_a_frame_at_a_time_show_as_drawn_whole() {
     let Some(s) = session(side, side) else { return };
     let gpu = s.shared.lock().gpu.clone().unwrap();
     println!("{:?}", gpu.adapter.get_info().backend);
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("window"),
-        size: procraft_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
-        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | procraft_gpu::wgpu::TextureUsages::COPY_SRC,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
+        format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | menrva_gpu::wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let whole = |s: &CanvasSession| {
@@ -1605,7 +1605,7 @@ fn strokes_draw_alike_through_vulkan_and_direct3d() {
         .filter_map(|v| v.trim().parse().ok())
         .collect();
     let (Some(&fa), Some(&fb)) = (from.first(), from.get(1)) else { return };
-    let gpus = [fa, fb].map(|from| procraft_gpu::Gpu::for_canvases_from(from, |_| {}));
+    let gpus = [fa, fb].map(|from| menrva_gpu::Gpu::for_canvases_from(from, |_| {}));
     let [Ok((a, ia)), Ok((b, ib))] = gpus else {
         println!("no two backends to compare");
         return;
@@ -1618,17 +1618,17 @@ fn strokes_draw_alike_through_vulkan_and_direct3d() {
         .split(',')
         .filter_map(|kv| kv.split_once('=').and_then(|(k, v)| Some((k.trim().to_owned(), v.trim().parse().ok()?))))
         .collect();
-    let info = |g: &procraft_gpu::Gpu| format!("{} ({:?})", g.adapter.get_info().name, g.adapter.get_info().backend);
+    let info = |g: &menrva_gpu::Gpu| format!("{} ({:?})", g.adapter.get_info().name, g.adapter.get_info().backend);
     println!("{} against {}", info(&a), info(&b));
-    let window = |g: &procraft_gpu::Gpu| {
-        g.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let window = |g: &menrva_gpu::Gpu| {
+        g.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
             label: Some("window"),
-            size: procraft_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            size: menrva_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: procraft_gpu::wgpu::TextureDimension::D2,
-            format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | procraft_gpu::wgpu::TextureUsages::COPY_SRC,
+            dimension: menrva_gpu::wgpu::TextureDimension::D2,
+            format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | menrva_gpu::wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     };
@@ -1770,7 +1770,7 @@ fn the_main_thread_never_waits_on_a_dropped_colour_s_fill() {
 /// that work takes. Printed: both.
 #[test]
 fn a_dropped_colour_reads_its_layer_with_the_canvas_let_go() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     use std::time::{Duration, Instant};
     let Some(s) = session(512, 512) else { return };
     let gpu = s.shared.lock().gpu.clone().unwrap();
@@ -1983,9 +1983,9 @@ fn pinch_cost(width: u32, height: u32) -> Option<[(Vec<f64>, usize); 3]> {
     let frame = || {
         s.draw(
             &view,
-            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
             (1600, 1600),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             Instant::now(),
         );
         let (done, drawn) = mpsc::channel();
@@ -1993,7 +1993,7 @@ fn pinch_cost(width: u32, height: u32) -> Option<[(Vec<f64>, usize); 3]> {
             let _ = done.send(());
         });
         while drawn.try_recv().is_err() {
-            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_micros(200));
         }
     };
@@ -2134,13 +2134,13 @@ fn pour_cost() {
         let pixels = st.layer_pixels(current).unwrap();
         let read = ms(t);
         let t = std::time::Instant::now();
-        let flood = procraft_engine::fill::Flood::new(side, side, &pixels, (cx as u32, cy as u32)).unwrap();
+        let flood = menrva_engine::fill::Flood::new(side, side, &pixels, (cx as u32, cy as u32)).unwrap();
         let measured = ms(t);
         let t = std::time::Instant::now();
         let mut mask = flood.mask(0.3);
         let masked = ms(t);
         let t = std::time::Instant::now();
-        procraft_engine::fill::under_edges(&mut mask, &pixels);
+        menrva_engine::fill::under_edges(&mut mask, &pixels);
         let edges = ms(t);
         let t = std::time::Instant::now();
         let bounds = mask.bounds();
@@ -2226,14 +2226,14 @@ fn readers_never_panic_on_damaged_files() {
             }
             tried += 1;
             let read = std::panic::catch_unwind(|| match extension.as_str() {
-                "psd" | "psb" => _ = procraft_engine::psd::read(&damaged),
-                "procreate" | "procraft" => _ = procraft_engine::native::read(&damaged),
-                "obj" => _ = procraft_engine::mesh::read_obj(&String::from_utf8_lossy(&damaged), None),
-                "usdz" => _ = procraft_engine::usd::read_usdz(&damaged),
-                "usd" | "usdc" | "usda" => _ = procraft_engine::usd::read_usd(&damaged),
-                "swatches" => _ = procraft_engine::palette::read_swatches(&damaged),
-                "ase" | "aco" => _ = procraft_engine::palette::read_other(&damaged, name.as_deref()),
-                "icc" | "icm" => _ = procraft_engine::cms::IccProfile::parse(&damaged),
+                "psd" | "psb" => _ = menrva_engine::psd::read(&damaged),
+                "procreate" | "procraft" => _ = menrva_engine::native::read(&damaged),
+                "obj" => _ = menrva_engine::mesh::read_obj(&String::from_utf8_lossy(&damaged), None),
+                "usdz" => _ = menrva_engine::usd::read_usdz(&damaged),
+                "usd" | "usdc" | "usda" => _ = menrva_engine::usd::read_usd(&damaged),
+                "swatches" => _ = menrva_engine::palette::read_swatches(&damaged),
+                "ase" | "aco" => _ = menrva_engine::palette::read_other(&damaged, name.as_deref()),
+                "icc" | "icm" => _ = menrva_engine::cms::IccProfile::parse(&damaged),
                 _ => _ = crate::brush_files::read_any_brushes(&damaged, name.clone()),
             });
             if read.is_err() {
@@ -2962,7 +2962,7 @@ fn layers_change_undoably() {
 
 #[test]
 fn blend_picker_updates_live_and_keeps_one_undo_step() {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
 
     let Some(s) = session(32, 32) else { return };
     let id = s.layers()[0].id;
@@ -2988,7 +2988,7 @@ fn blend_picker_updates_live_and_keeps_one_undo_step() {
 /// there and the tap is a step of its own, both "blend mode".
 #[test]
 fn a_blend_tap_after_a_movement_is_a_step_of_its_own() {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
 
     let Some(s) = session(32, 32) else { return };
     let id = s.layers()[0].id;
@@ -3008,7 +3008,7 @@ fn a_blend_tap_after_a_movement_is_a_step_of_its_own() {
 
 #[test]
 fn native_merge_down_multiply_different_colours_preserves_actual_pixel_and_history(){
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     let s=session(32,32).expect("native GPU required for actual compositing");
     let lower=s.layers()[0].id;
     s.set_color(1.0,0.0,0.0);
@@ -3040,7 +3040,7 @@ fn merge_duplicate_blend_and_locks() {
     s.stroke_end(vec![]);
     let copy = s.duplicate_layer(bottom).unwrap();
     assert_eq!(s.layers().len(), 2);
-    assert!(s.set_layer_blend(copy, procraft_engine::document::BlendMode::Multiply.id()));
+    assert!(s.set_layer_blend(copy, menrva_engine::document::BlendMode::Multiply.id()));
     assert!(!s.set_layer_blend(copy, 999));
     assert_eq!(crate::layers::blend_modes().len(), 27);
     assert!(s.merge_down(copy));
@@ -3095,7 +3095,7 @@ fn a_preview_mixes_wet_only_where_the_brush_says_it_does() {
     let (set, index) = {
         let st = s.shared.lock();
         let found = st.library.iter().enumerate().find_map(|(set, l)| {
-            l.brushes.iter().position(procraft_engine::brush::Brush::mixes_wet).map(|index| (set, index))
+            l.brushes.iter().position(menrva_engine::brush::Brush::mixes_wet).map(|index| (set, index))
         });
         found.unwrap()
     };
@@ -3128,7 +3128,7 @@ fn brushes_keep_their_own_sliders() {
     let (graphite, pen, charcoal) = (ours(&s, (0, 0)), ours(&s, (1, 0)), ours(&s, (4, 0)));
     assert!(s.select_brush(graphite.0, graphite.1));
     // at the size its preview shows (0.09 of its range: the slider's place for it)
-    let start = 0.09f32.powf(1.0 / procraft_engine::brush::SIZE_CURVE);
+    let start = 0.09f32.powf(1.0 / menrva_engine::brush::SIZE_CURVE);
     assert!((s.info().size - start).abs() < 1e-6, "a fresh brush starts at its default");
     s.set_brush_size(0.1);
     assert!(s.select_brush(pen.0, pen.1));
@@ -3142,7 +3142,7 @@ fn brushes_keep_their_own_sliders() {
 }
 
 /// Writes every brush preview as raw RGBA (`<set>-<index>.rgba`, 480×120) into the directory in
-/// `PROCRAFT_DUMP`, for looking at the brushes: `cargo test -p procraft-core dump -- --ignored`.
+/// `PROCRAFT_DUMP`, for looking at the brushes: `cargo test -p menrva-core dump -- --ignored`.
 #[test]
 #[ignore]
 fn dump_brush_previews() {
@@ -3166,11 +3166,11 @@ fn dump_brush_previews() {
 /// A brush set's own previews beside the engine's, to see where a set's brushes differ: for each
 /// brush, `thumbnail.png` (the file's), `engine.png` (drawn here at the same size) and a line of
 /// their alpha's mean and root-mean-square difference in `summary.txt`, worst first.
-/// `BRUSH_SET=set.brushset PROCRAFT_DUMP=dir cargo test -p procraft-core dump_brush_comparisons -- --ignored`
+/// `BRUSH_SET=set.brushset PROCRAFT_DUMP=dir cargo test -p menrva-core dump_brush_comparisons -- --ignored`
 #[test]
 #[ignore]
 fn dump_brush_comparisons() {
-    use procraft_engine::brushfile;
+    use menrva_engine::brushfile;
     let Ok(path) = std::env::var("BRUSH_SET") else { return };
     let Ok(root) = std::env::var("PROCRAFT_DUMP") else { return };
     let Some(s) = session(100, 100) else { return };
@@ -3220,7 +3220,7 @@ fn dump_brush_comparisons() {
 /// and 1.0; or those `DUMP_SIZES` lists, `start` for the first), with the pen's pressure rising
 /// and falling, as `<brush>.png` in
 /// `PROCRAFT_DUMP` (beside the file's own thumbnail, `<brush>-thumbnail.png`, when it has one).
-/// `BRUSH_SET=set.brushset PROCRAFT_DUMP=dir cargo test -p procraft-core dump_brush_strokes -- --ignored`
+/// `BRUSH_SET=set.brushset PROCRAFT_DUMP=dir cargo test -p menrva-core dump_brush_strokes -- --ignored`
 /// (`BRUSH_SET` can be another app's brush file too: .abr, .sut, .kpp and the rest; or
 /// `bundled:Name,Other Name` for those of the brushes the app comes with; `DUMP_FINGER=1` draws
 /// with a finger, `DUMP_STRAIGHT=1` straight across, `DUMP_UNCOMBINE=1` each part of a dual brush
@@ -3232,7 +3232,7 @@ fn dump_brush_comparisons() {
 #[test]
 #[ignore]
 fn dump_brush_strokes() {
-    use procraft_engine::brushfile;
+    use menrva_engine::brushfile;
     let Ok(path) = std::env::var("BRUSH_SET") else { return };
     let Ok(root) = std::env::var("PROCRAFT_DUMP") else { return };
     // the canvas's side, `DUMP_CANVAS` (1024 unless given)
@@ -3291,8 +3291,8 @@ fn dump_brush_strokes() {
         // pressure and canvas; the file's own preview left out), to set beside it
         if std::env::var_os("DUMP_PREVIEW").is_some() {
             let brush = s.shared.lock().library[set as usize].brushes[index as usize].clone();
-            let (w, h) = (procraft_engine::preview::CANVAS.0 as u32, procraft_engine::preview::CANVAS.1 as u32);
-            if let Some(p) = s.drawn_preview(procraft_engine::brush::Brush { thumbnail: None, ..brush }, w, h) {
+            let (w, h) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+            if let Some(p) = s.drawn_preview(menrva_engine::brush::Brush { thumbnail: None, ..brush }, w, h) {
                 let png = crate::project::rgba_png(p.width, p.height, &p.rgba);
                 std::fs::write(format!("{root}/{file_name}-preview.png"), png).unwrap();
             }
@@ -3301,8 +3301,8 @@ fn dump_brush_strokes() {
         if std::env::var_os("DUMP_UNDER").is_some() {
             let bands: [[u8; 4]; 4] = [[220, 40, 40, 255], [40, 160, 60, 255], [40, 80, 220, 255], [230, 200, 40, 255]];
             let rgba: Vec<u8> = (0..side * side).flat_map(|i| bands[((i % side) * 8 / side) as usize % 4]).collect();
-            let whole = procraft_engine::geom::IRect::from_size(side, side);
-            s.shared.lock().rewrite_layer(procraft_engine::document::LayerId(layer), whole, rgba);
+            let whole = menrva_engine::geom::IRect::from_size(side, side);
+            s.shared.lock().rewrite_layer(menrva_engine::document::LayerId(layer), whole, rgba);
             // with DUMP_UNDER=below, the bands on a layer of their own under the stroke's
             if std::env::var("DUMP_UNDER").is_ok_and(|v| v == "below") {
                 layer = s.add_layer();
@@ -3332,7 +3332,7 @@ fn dump_brush_strokes() {
         // the slider at the size the brush's preview draws, the pen turned and pressed as there
         let (start, lean, brush) = {
             let brush = s.shared.lock().brush(ToolKind::Paint).clone();
-            let share = procraft_engine::preview::size_share(&brush).powf(1.0 / procraft_engine::brush::SIZE_CURVE);
+            let share = menrva_engine::preview::size_share(&brush).powf(1.0 / menrva_engine::brush::SIZE_CURVE);
             let lean = (brush.setting("preview_tilt_offset") - 1.0) * std::f32::consts::FRAC_PI_2;
             (share, lean, brush)
         };
@@ -3427,7 +3427,7 @@ fn dump_brush_strokes() {
                 let mut p = sample((100.0 + t * 820.0) * across, y + (t * 6.0).sin() * wave * across, i as f64 * step);
                 p.pressure = if size == start {
                     // the preview's swell: light at the ends, full in the middle
-                    procraft_engine::preview::pressure_at(&brush, t)
+                    menrva_engine::preview::pressure_at(&brush, t)
                 } else {
                     (std::f32::consts::PI * t).sin().max(0.05)
                 };
@@ -3444,7 +3444,7 @@ fn dump_brush_strokes() {
             s.stroke_add((1..120).map(at).collect());
             s.stroke_end(vec![at(120)]);
         }
-        let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         std::fs::write(format!("{root}/{file_name}.png"), crate::project::rgba_png(side, side, &rgba)).unwrap();
     }
 }
@@ -3476,7 +3476,7 @@ fn smudge_tool_moves_paint_and_is_one_undo_step() {
 /// not just shader uniforms. Zero pull still mixes a local edge when blur is positive.
 #[test]
 fn issue_598_native_studio_smudge_zero_pull_blur_and_undo(){
-    use procraft_engine::geom::IRect;
+    use menrva_engine::geom::IRect;
     let Some(s)=session(128,128) else {return eprintln!("issue #598 Studio witness skipped: no GPU");};
     let source:Vec<u8>=(0..128*128).flat_map(|i|{
         if i%128<64{[255,0,0,255]}else{[0,0,255,255]}
@@ -3898,7 +3898,7 @@ fn an_old_gpu_paints_smudges_and_liquifies_as_others_do() {
 /// 32-bit and half float textures reading back as nothing as its 32-bit ones did there (see the GPU
 /// crate's `float_reads.rs`); none without a GPU.
 fn powervr_gl() -> Option<Gpu> {
-    let limits = procraft_gpu::wgpu::Limits {
+    let limits = menrva_gpu::wgpu::Limits {
         max_texture_dimension_1d: 8192,
         max_texture_dimension_2d: 8192,
         max_buffer_size: 2047 << 20,
@@ -3906,11 +3906,11 @@ fn powervr_gl() -> Option<Gpu> {
         max_storage_buffers_per_shader_stage: 8,
         max_compute_invocations_per_workgroup: 512,
         max_compute_workgroup_storage_size: 16 << 10,
-        ..procraft_gpu::wgpu::Limits::downlevel_defaults()
+        ..menrva_gpu::wgpu::Limits::downlevel_defaults()
     };
     let gpu = Gpu::headless_limited(limits).ok()?;
-    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg32Float, false);
-    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg16Float, false);
+    gpu.settle_float_reads(menrva_gpu::wgpu::TextureFormat::Rg32Float, false);
+    gpu.settle_float_reads(menrva_gpu::wgpu::TextureFormat::Rg16Float, false);
     gpu.draw_copies(true);
     Some(gpu)
 }
@@ -4173,8 +4173,8 @@ fn what_runs_ahead_of_a_predicted_stroke_shows_as_worked_out_at_each_sample() {
             s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
             {
                 let st = s.shared.lock();
-                shows_tip = st.stroke.as_deref().is_some_and(procraft_engine::stroke::StrokeBuilder::shows_tip)
-                    && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::shows_tip);
+                shows_tip = st.stroke.as_deref().is_some_and(menrva_engine::stroke::StrokeBuilder::shows_tip)
+                    && st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::shows_tip);
             }
             for i in 1..40 {
                 // (without, each sample works out what runs ahead at once, as before)
@@ -4212,10 +4212,10 @@ fn what_runs_ahead_of_a_predicted_stroke_shows_as_worked_out_at_each_sample() {
 /// without, and a finger.
 #[test]
 fn a_strokes_end_made_after_what_it_laid_is_its_end_made_whole() {
-    use procraft_engine::input::{Pointer, Sample};
-    use procraft_engine::stroke::StrokeBuilder;
+    use menrva_engine::input::{Pointer, Sample};
+    use menrva_engine::stroke::StrokeBuilder;
     let at = |k: usize| Sample {
-        pos: procraft_engine::geom::Vec2::new(20.0 + k as f32 * 1.5, 200.0 + (k as f32 * 0.04).sin() * 90.0),
+        pos: menrva_engine::geom::Vec2::new(20.0 + k as f32 * 1.5, 200.0 + (k as f32 * 0.04).sin() * 90.0),
         pressure: 0.3 + 0.6 * (k as f32 * 0.07).sin().abs(),
         tilt: 0.5,
         azimuth: 0.3,
@@ -4352,7 +4352,7 @@ fn a_dual_brush_built_up_by_its_rule_ends_a_long_stroke_laying_only_the_rest_as_
             let s = session(side, side)?;
             let (set, index) = library_brush(&s, |b| b.name == name)?;
             let carried = {
-                use procraft_engine::brush::{Brush, Rendering};
+                use menrva_engine::brush::{Brush, Rendering};
                 let by_rule = |b: &Brush| matches!(b.rendering, Rendering::Gradual | Rendering::Capped);
                 let mut st = s.shared.lock();
                 let brush = &mut st.library[set as usize].brushes[index as usize];
@@ -4434,7 +4434,7 @@ fn a_dual_brush_built_up_by_its_rule_ends_a_long_stroke_laying_only_the_rest_as_
 /// of another brush ends, as spares go, and on a device of little memory isn't kept at all.
 #[test]
 fn a_dual_brush_built_up_by_its_rule_keeps_what_its_parts_are_carried_in_from_stroke_to_stroke() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     use std::time::{Duration, Instant};
     let side = 384;
     // stroke `n`'s sample `k`: each crossing the ones before
@@ -4449,7 +4449,7 @@ fn a_dual_brush_built_up_by_its_rule_keeps_what_its_parts_are_carried_in_from_st
     let (samples, strokes) = (200, 3);
     let carried_in = |s: &CanvasSession| -> Vec<wgpu::Texture> {
         let st = s.shared.lock();
-        let all = st.canvas.as_deref().map(procraft_gpu::Canvas::textures).unwrap_or_default();
+        let all = st.canvas.as_deref().map(menrva_gpu::Canvas::textures).unwrap_or_default();
         all.into_iter().filter(|t| t.format() == wgpu::TextureFormat::Rgba32Uint).collect()
     };
     let stroke = |s: &CanvasSession, n: usize| -> Duration {
@@ -4543,13 +4543,13 @@ fn a_dual_brush_built_up_by_its_rule_keeps_what_its_parts_are_carried_in_from_st
 }
 
 /// A dual brush built up by its rule draws on a GPU whose compiler lays the carried rule pass wrong
-/// (emulated: see `procraft_gpu::CarryFault`) as on one laying such brushes by the plain pass: the
+/// (emulated: see `menrva_gpu::CarryFault`) as on one laying such brushes by the plain pass: the
 /// check made before its first stroke would carry a part turns the carry off there. Carried as it
 /// is, the stroke came out fainter (on the Adreno 750 a dual brush cut by its second's strength drew
 /// next to nothing).
 #[test]
 fn a_dual_brush_built_up_by_its_rule_draws_whole_on_a_gpu_that_carries_it_wrong() {
-    use procraft_gpu::CarryFault;
+    use menrva_gpu::CarryFault;
     let side = 256;
     let point = |k: usize| PenSample {
         pressure: 0.4 + 0.5 * (k as f32 * 0.05).sin().abs(),
@@ -4713,7 +4713,7 @@ fn a_dual_brush_whose_end_taper_reaches_back_over_its_second_lays_only_the_rest_
             let s = session(side, side)?;
             let (set, index) = library_brush(&s, |b| b.name == name)?;
             let by_rule = {
-                use procraft_engine::brush::Rendering;
+                use menrva_engine::brush::Rendering;
                 let st = s.shared.lock();
                 let brush = &st.library[set as usize].brushes[index as usize];
                 let second = brush.secondary.as_deref();
@@ -4861,7 +4861,7 @@ fn a_classic_start_tapers_stroke_ends_laying_only_the_rest_as_laid_whole() {
 #[test]
 #[ignore]
 fn relay_end_cost() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     use std::time::Instant;
     let names = std::env::var("RELAY_COST_BRUSHES").unwrap_or_else(|_| "Quagga,Hamilton,Easterly".to_owned());
     let side = 2048;
@@ -4878,7 +4878,7 @@ fn relay_end_cost() {
             let frame = || {
                 let t = Instant::now();
                 let format = wgpu::TextureFormat::Rgba8Unorm;
-                s.draw(&view, format, (1600, 1600), procraft_engine::profile::Profile::Srgb, Instant::now());
+                s.draw(&view, format, (1600, 1600), menrva_engine::profile::Profile::Srgb, Instant::now());
                 gpu.flush();
                 t.elapsed().as_secs_f64() * 1000.0
             };
@@ -4913,7 +4913,7 @@ fn relay_end_cost() {
 /// one; meanwhile the next stroke begins and goes on without waiting for it.
 #[test]
 fn a_stroke_laid_again_as_it_ends_goes_on_over_frames_as_the_next_begins() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let side = 256;
     let point = |k: usize, y: f32| PenSample {
         pressure: 0.4 + 0.5 * (k as f32 * 0.06).sin().abs(),
@@ -4968,7 +4968,7 @@ fn a_stroke_laid_again_as_it_ends_goes_on_over_frames_as_the_next_begins() {
         assert_eq!(s.shared.lock().canvas.as_ref()?.relaying(), sliced, "begun before the last was laid again");
         let settle = || -> usize {
             let mut frames = 0;
-            while s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::relaying) {
+            while s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::relaying) {
                 framed(&s, &texture, &gpu, side);
                 frames += 1;
                 assert!(frames < 10_000, "laid again in time");
@@ -5008,20 +5008,20 @@ fn a_stroke_begun_right_after_another_doesnt_wait_for_its_end() {
         let (s, stop) = (s.clone(), stop.clone());
         std::thread::spawn(move || {
             let gpu = s.shared.lock().gpu.clone().unwrap();
-            let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+            let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
                 label: Some("window"),
-                size: procraft_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                size: menrva_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: procraft_gpu::wgpu::TextureDimension::D2,
-                format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-                usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                dimension: menrva_gpu::wgpu::TextureDimension::D2,
+                format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let view = texture.create_view(&Default::default());
             while !stop.load(Ordering::Relaxed) {
-                let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-                s.draw(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, Instant::now());
+                let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                s.draw(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, Instant::now());
                 gpu.flush();
                 std::thread::sleep(Duration::from_millis(8));
             }
@@ -5054,7 +5054,7 @@ fn a_stroke_begun_right_after_another_doesnt_wait_for_its_end() {
         let mut polls = 0;
         loop {
             let st = s.shared.lock();
-            if st.frames > drawn && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::relaying) {
+            if st.frames > drawn && !st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::relaying) {
                 break;
             }
             drop(st);
@@ -5227,21 +5227,21 @@ fn stroke_end_cost() {
             let (s, stop) = (s.clone(), stop.clone());
             std::thread::spawn(move || {
                 let gpu = s.shared.lock().gpu.clone().unwrap();
-                let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+                let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
                     label: Some("window"),
-                    size: procraft_gpu::wgpu::Extent3d { width: 2048, height: 1600, depth_or_array_layers: 1 },
+                    size: menrva_gpu::wgpu::Extent3d { width: 2048, height: 1600, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: procraft_gpu::wgpu::TextureDimension::D2,
-                    format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-                    usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    dimension: menrva_gpu::wgpu::TextureDimension::D2,
+                    format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                    usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 });
                 let view = texture.create_view(&Default::default());
                 while !stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
-                    let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-                    s.draw(&view, format, (2048, 1600), procraft_engine::profile::Profile::Srgb, started);
+                    let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                    s.draw(&view, format, (2048, 1600), menrva_engine::profile::Profile::Srgb, started);
                     gpu.flush();
                     std::thread::sleep(Duration::from_millis(8).saturating_sub(started.elapsed()));
                 }
@@ -5272,7 +5272,7 @@ fn stroke_end_cost() {
             s.stroke_begin(PointerKind::Stylus, vec![point(0, y0 + 120.0)]);
             s.stroke_add(vec![point(1, y0 + 120.0), point(2, y0 + 120.0)]);
             let started = t.elapsed();
-            while s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::relaying) {
+            while s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::relaying) {
                 std::thread::sleep(Duration::from_micros(500));
             }
             let ended = lift.elapsed();
@@ -5401,11 +5401,11 @@ fn an_autosave_after_a_stroke_waits_for_the_frames_to_lay_its_end() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     let dir = std::env::temp_dir().join(format!("procraft-autosave-end-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::sync::Arc::clone(&s).keep_saved(
@@ -5459,7 +5459,7 @@ fn a_save_after_the_folder_moved_away_writes_the_whole_artwork_again() {
     };
     let ids = |s: &CanvasSession| s.shared.lock().doc.pixel_layer_ids().collect::<Vec<_>>();
     // each layer's pixels, as the folder holds them
-    let held = |dir: &std::path::Path, ids: &[procraft_engine::document::LayerId]| -> Vec<Vec<u8>> {
+    let held = |dir: &std::path::Path, ids: &[menrva_engine::document::LayerId]| -> Vec<Vec<u8>> {
         let read = |id: &_| image::open(crate::project::layer_path(dir, *id)).expect("a layer's file").to_rgba8();
         ids.iter().map(|id| read(id).into_raw()).collect()
     };
@@ -5494,8 +5494,8 @@ fn an_autosave_with_a_tool_open_saves_the_artwork_as_it_was_before_it() {
         let gpu = s.shared.lock().gpu.clone().unwrap();
         let view = window_view(&s, 256);
         let frame = || {
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
             gpu.flush();
         };
         let dir = std::env::temp_dir().join(format!("procraft-autosave-{tool}-{}", std::process::id()));
@@ -5652,7 +5652,7 @@ fn an_autosave_ends_with_the_graphics_device() {
         let st = s.shared.lock();
         let gpu = st.gpu.as_ref().unwrap();
         gpu.device.destroy();
-        let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+        let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
         assert!(gpu.is_lost());
     }
     std::sync::Arc::clone(&s).start_autosave(dir.to_string_lossy().into_owned());
@@ -5751,7 +5751,7 @@ fn nothing_is_saved_from_a_lost_graphics_device() {
     s.stroke_end(vec![]);
     let gpu = s.shared.lock().gpu.clone().unwrap();
     gpu.device.destroy();
-    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+    let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
     assert!(gpu.is_lost());
     assert!(s.save(dir.to_string_lossy().into_owned()).is_err());
     assert_eq!(std::fs::read(dir.join("thumbnail.png")).unwrap(), kept);
@@ -5763,7 +5763,7 @@ fn a_stroke_on_a_canvas_whose_graphics_stopped_tells_so_again() {
     let Some(s) = session(64, 64) else { return };
     let gpu = s.shared.lock().gpu.clone().unwrap();
     gpu.device.destroy();
-    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+    let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
     assert!(gpu.is_lost());
     let told = s.take_failure();
     assert!(told.is_some());
@@ -6342,7 +6342,7 @@ fn a_transform_s_box_is_found_from_its_rows_ends_not_its_pixels() {
         );
         s.stroke_end(vec![]);
     }
-    let shapes = |s: &CanvasSession, targets: &[procraft_engine::document::LayerId]| {
+    let shapes = |s: &CanvasSession, targets: &[menrva_engine::document::LayerId]| {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let size = (st.doc.width(), st.doc.height());
@@ -6362,7 +6362,7 @@ fn a_transform_s_box_is_found_from_its_rows_ends_not_its_pixels() {
         }
         (a.expect("found on the GPU"), b, on_gpu, read)
     };
-    let layer = |id: u64| procraft_engine::document::LayerId(id);
+    let layer = |id: u64| menrva_engine::document::LayerId(id);
     let (mut on_gpu_all, mut read_all) = (0.0, 0.0);
     for selected in [false, true] {
         if selected {
@@ -6697,8 +6697,8 @@ fn outline_at(dx: i32, dy: i32) -> Vec<u8> {
 fn outlined() -> Option<(std::sync::Arc<CanvasSession>, u64)> {
     let s = session(100, 100)?;
     let id = s.layers().into_iter().find(|l| l.current)?.id;
-    let whole = procraft_engine::geom::IRect::from_size(100, 100);
-    s.shared.lock().rewrite_layer(procraft_engine::document::LayerId(id), whole, outline_at(0, 0));
+    let whole = menrva_engine::geom::IRect::from_size(100, 100);
+    s.shared.lock().rewrite_layer(menrva_engine::document::LayerId(id), whole, outline_at(0, 0));
     Some((s, id))
 }
 
@@ -6821,7 +6821,7 @@ fn where_layers_are_painted_is_found_on_the_gpu_as_on_the_cpu() {
     let mut guard = s.shared.lock();
     let st = &mut *guard;
     let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
-    let ids: Vec<_> = ids.into_iter().map(procraft_engine::document::LayerId).collect();
+    let ids: Vec<_> = ids.into_iter().map(menrva_engine::document::LayerId).collect();
     let found = canvas.painted_boxes(gpu, &ids);
     for (id, gpu_box) in ids.iter().zip(&found) {
         let cpu_box = crate::layer_ops::painted_rect(&canvas.read_layer(gpu, *id).unwrap(), 1100);
@@ -7086,13 +7086,13 @@ fn a_crop_by_whole_pixels_copies_the_layers_as_the_cpu_would() {
     // reaching past the left and the bottom edges
     let rect = [-30.0f32, 50.0, 250.0, 280.0];
     assert!(s.crop_canvas(rect[0], rect[1], rect[2], rect[3], 0.0, false, 0, 0));
-    let c = procraft_engine::crop::crop(rect, 0.0, None);
+    let c = menrva_engine::crop::crop(rect, 0.0, None);
     assert!(c.whole_pixels().is_some());
     let _ = pixel(&s, 0, 0);
     for (id, old) in ids.iter().zip(&before) {
         let now = s.copy_layer_contents(*id).unwrap();
         assert_eq!((now.width, now.height), (c.width, c.height));
-        assert!(now.rgba == procraft_engine::crop::resample(old, 300, 300, &c), "{id}");
+        assert!(now.rgba == menrva_engine::crop::resample(old, 300, 300, &c), "{id}");
     }
 }
 
@@ -7112,12 +7112,12 @@ fn a_crop_turned_or_resized_resamples_on_the_gpu_as_the_cpu_would() {
         let before = s.copy_layer_contents(id).unwrap().rgba;
         let (w, h) = size.unwrap_or((0, 0));
         assert!(s.crop_canvas(rect[0], rect[1], rect[2], rect[3], angle, size.is_some(), w, h));
-        let c = procraft_engine::crop::crop(rect, angle, size);
+        let c = menrva_engine::crop::crop(rect, angle, size);
         assert!(c.whole_pixels().is_none());
         let _ = pixel(&s, 0, 0);
         let now = s.copy_layer_contents(id).unwrap();
         assert_eq!((now.width, now.height), (c.width, c.height));
-        let cpu = procraft_engine::crop::resample(&before, 300, 300, &c);
+        let cpu = menrva_engine::crop::resample(&before, 300, 300, &c);
         let off = now.rgba.iter().zip(&cpu).filter(|(a, b)| a != b).count();
         let worst = now.rgba.iter().zip(&cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         eprintln!("crop {rect:?} {angle}: {off} of {} values differ, by {worst} at most", cpu.len());
@@ -7541,11 +7541,11 @@ fn freehand_shapes_show_their_paths_until_add_or_remove_settles_them() {
     assert!(near(&shown[0], &square(10.0, 10.0, 40.0, 40.0)), "{:?}", shown[0]);
     s.select_polygon(square(30.0, 30.0, 60.0, 60.0), Add);
     assert_eq!(paths(&s), 2);
-    let steps = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+    let steps = s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
     assert!(s.settle_selection_shapes(Add));
     assert_eq!(paths(&s), 0, "settled: the paths go");
     assert!(selected(&s, 20, 20) && selected(&s, 50, 50), "the selection as it was");
-    assert_eq!(s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made), steps, "no step");
+    assert_eq!(s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made), steps, "no step");
     assert!(!s.settle_selection_shapes(Add), "nothing waits");
     // one more, added; Remove takes it away instead, as one step; undone, it is added again
     s.select_polygon(square(45.0, 45.0, 70.0, 70.0), Add);
@@ -7756,7 +7756,7 @@ fn a_transform_with_a_selection_moves_only_what_it_takes() {
 #[test]
 fn color_fill_shows_what_is_selected_covered_by_the_paint_colour() {
     use crate::selection::{SelectionDisplay, SelectionJoin};
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let Some(s) = session(100, 100) else { return };
     s.select_shape(false, 10.0, 10.0, 40.0, 40.0, SelectionJoin::Add);
     s.set_selection_display(SelectionDisplay::ColourFill);
@@ -7776,10 +7776,10 @@ fn color_fill_shows_what_is_selected_covered_by_the_paint_colour() {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        st.draw_frame(&view, format, (100, 100), procraft_engine::profile::Profile::Srgb, std::time::Instant::now());
+        st.draw_frame(&view, format, (100, 100), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
         let gpu = st.gpu.as_ref().unwrap();
         assert_eq!(gpu.errors(), 0, "GPU validation errors");
-        procraft_gpu::read_texture(gpu, &target, 100, 100).unwrap()
+        menrva_gpu::read_texture(gpu, &target, 100, 100).unwrap()
     };
     let at = |x: usize, y: usize| px[(y * 100 + x) * 4..][..4].to_vec();
     // what is selected in the colour, the rest as it is (no bands)
@@ -7827,7 +7827,7 @@ fn color_fill_fills_as_the_selection_tool_closes_and_ends_the_selection_in_the_s
 
 /// A frame of `s` drawn as the screen shows it (`side` x `side` window pixels), read back: RGBA8.
 pub(crate) fn frame_of(s: &CanvasSession, side: u32) -> Vec<u8> {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let mut guard = s.shared.lock();
     let st = &mut *guard;
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -7842,10 +7842,10 @@ pub(crate) fn frame_of(s: &CanvasSession, side: u32) -> Vec<u8> {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, std::time::Instant::now());
+    st.draw_frame(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
     let gpu = st.gpu.as_ref().unwrap();
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
-    procraft_gpu::read_texture(gpu, &target, side, side).unwrap()
+    menrva_gpu::read_texture(gpu, &target, side, side).unwrap()
 }
 
 /// Pixel (`x`, `y`) of a frame `side` pixels wide.
@@ -7889,7 +7889,7 @@ fn color_fill_shows_in_the_current_layer_s_place_under_the_layers_above() {
             .canvas
             .as_ref()
             .unwrap()
-            .read_layer(st.gpu.as_ref().unwrap(), procraft_engine::document::LayerId(below))
+            .read_layer(st.gpu.as_ref().unwrap(), menrva_engine::document::LayerId(below))
             .unwrap();
         let i = ((y * 100 + x) * 4) as usize;
         [px[i], px[i + 1], px[i + 2], px[i + 3]]
@@ -7941,7 +7941,7 @@ fn color_fill_shows_exactly_the_fill_it_makes_on_an_alpha_locked_faded_layer() {
     s.select_none();
     assert!(s.set_layer_alpha_lock(layer, true));
     assert!(s.set_layer_opacity(layer, 0.5, true));
-    assert!(s.set_layer_blend(layer, procraft_engine::document::BlendMode::Multiply.id()));
+    assert!(s.set_layer_blend(layer, menrva_engine::document::BlendMode::Multiply.id()));
     let before = frame_of(&s, 100);
     // a soft selection filled in red, shown and then made
     s.set_color(1.0, 0.1, 0.0);
@@ -8104,7 +8104,7 @@ fn a_reference_layer_above_bounds_colordrop_and_color_fill_on_the_layer_below() 
             .canvas
             .as_ref()
             .unwrap()
-            .read_layer(st.gpu.as_ref().unwrap(), procraft_engine::document::LayerId(id))
+            .read_layer(st.gpu.as_ref().unwrap(), menrva_engine::document::LayerId(id))
             .unwrap();
         let i = ((y * 100 + x) * 4) as usize;
         [px[i], px[i + 1], px[i + 2], px[i + 3]]
@@ -8479,7 +8479,7 @@ fn symmetry_mirrors_smudge_erase_and_liquify() {
 #[test]
 fn a_symmetry_s_copies_of_a_smudge_each_carry_the_paint_under_their_own_path() {
     use crate::guide::{GuideType, SymmetryType};
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return eprintln!("skipped: no GPU") };
     let side = 200u32;
     let (n, last) = (side as usize, side - 1);
@@ -8900,8 +8900,8 @@ fn newspaper_halftone_is_grey() {
 
 #[test]
 fn an_imported_brush_shows_its_own_preview_until_changed() {
-    use procraft_engine::brush::Brush;
-    use procraft_engine::brushfile::{self, Pictures};
+    use menrva_engine::brush::Brush;
+    use menrva_engine::brushfile::{self, Pictures};
     let Some(s) = session(100, 100) else { return };
     // a file whose preview is a solid white band across its middle
     let (w, h) = (327u32, 100u32);
@@ -9218,7 +9218,7 @@ fn layer_ink(s: &CanvasSession) -> (usize, f64) {
 #[test]
 fn a_dual_brush_s_shape_is_drawn_with_its_second_as_its_stroke_is() {
     use crate::quickshape::QuickShapeKind;
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Some(s) = session(200, 200) else { return };
     s.set_brush_size(0.3);
     s.set_color(0.0, 0.0, 0.0);
@@ -9285,10 +9285,10 @@ fn a_shape_is_drawn_through_the_app_s_pressure_curve_as_its_stroke_was() {
     s.set_color(0.0, 0.0, 0.0);
     // a pen pressing half way, through an app pressure curve that takes that up to nine tenths, and
     // a brush whose opacity follows the pressure
-    s.shared.lock().input.pressure_curve = procraft_engine::curve::Curve::new(&[
-        procraft_engine::geom::Vec2::new(0.0, 0.0),
-        procraft_engine::geom::Vec2::new(0.5, 0.9),
-        procraft_engine::geom::Vec2::new(1.0, 1.0),
+    s.shared.lock().input.pressure_curve = menrva_engine::curve::Curve::new(&[
+        menrva_engine::geom::Vec2::new(0.0, 0.0),
+        menrva_engine::geom::Vec2::new(0.5, 0.9),
+        menrva_engine::geom::Vec2::new(1.0, 1.0),
     ]);
     {
         let mut guard = s.shared.lock();
@@ -9321,7 +9321,7 @@ fn a_shape_is_drawn_through_the_app_s_pressure_curve_as_its_stroke_was() {
 
 #[test]
 fn a_long_wet_stroke_made_a_shape_is_laid_quickly_and_never_breaks() {
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Some(s) = session(1024, 1024) else { return };
     s.set_brush_size(0.5);
     s.set_color(0.1, 0.2, 0.8);
@@ -9436,7 +9436,7 @@ fn an_edited_shape_is_turned_by_its_outline_and_moved_elsewhere() {
 
 #[test]
 fn a_shape_dragged_about_ends_as_one_moved_there_at_once() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     // wet paint laid in place (the heaviest to draw again) and a plain round brush
     for wanted in ["Elfin Saddle", "Hard Airbrush"] {
         // the canvas as dragged by `moves` (window pixels, the canvas shown at its size), frames
@@ -9464,7 +9464,7 @@ fn a_shape_dragged_about_ends_as_one_moved_there_at_once() {
             let started = std::time::Instant::now();
             let frame = || {
                 let format = wgpu::TextureFormat::Rgba8Unorm;
-                let srgb = procraft_engine::profile::Profile::Srgb;
+                let srgb = menrva_engine::profile::Profile::Srgb;
                 s.shared.lock().draw_frame(&view, format, (200, 200), srgb, started);
             };
             let oval: Vec<PenSample> = (0..=60)
@@ -9989,8 +9989,8 @@ fn panels_opened_while_recording_add_no_frame() {
 /// The graphics device lost as a frame is read back (or before): no frame, and nothing panics,
 /// whether the read was started before the loss or after it.
 /// A window `side` pixels square to draw frames into, as the apps draw them.
-pub(crate) fn window_view(s: &CanvasSession, side: u32) -> procraft_gpu::wgpu::TextureView {
-    use procraft_gpu::wgpu;
+pub(crate) fn window_view(s: &CanvasSession, side: u32) -> menrva_gpu::wgpu::TextureView {
+    use menrva_gpu::wgpu;
     let gpu = s.shared.lock().gpu.clone().unwrap();
     gpu.device
         .create_texture(&wgpu::TextureDescriptor {
@@ -10025,11 +10025,11 @@ fn a_time_lapse_frame_is_taken_by_the_frame_that_lays_a_strokes_end() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     let stroke = |y: f32| {
         s.stroke_begin(PointerKind::Stylus, vec![sample(40.0, y, 0.0)]);
         for i in 1..60 {
@@ -10104,11 +10104,11 @@ fn a_time_lapse_frame_waits_on_slow_frames_and_lays_nothing_at_once() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     s.stroke_begin(PointerKind::Stylus, vec![sample(40.0, 200.0, 0.0)]);
     // back and forth across the canvas, long enough for hundreds of stamps
     for i in 1..200 {
@@ -10172,11 +10172,11 @@ fn the_reference_windows_read_of_the_canvas_leaves_a_strokes_end_to_the_frames()
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     s.stroke_begin(PointerKind::Stylus, vec![sample(40.0, 200.0, 0.0)]);
     for i in 1..60 {
         let x = 40.0 + i as f32 * 7.0;
@@ -10217,8 +10217,8 @@ fn the_reference_window_follows_a_stroke_as_it_is_drawn() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
     frame();
@@ -10261,14 +10261,14 @@ fn the_reference_window_follows_a_stroke_as_it_is_drawn() {
 /// show it.
 #[test]
 fn a_cmyk_canvas_s_reference_window_shows_its_colours_as_the_canvas_does() {
-    use procraft_engine::profile::Profile;
+    use menrva_engine::profile::Profile;
     use std::time::Instant;
     // the purple as the window showed it (sRGB), in the canvas's own colours (Display P3)
     let purple = Profile::Srgb.convert_rgb(0xD404F2, Profile::DisplayP3);
     let read = |cmyk: bool| -> Option<(u32, u32)> {
         let s = session(64, 64)?;
         if cmyk {
-            assert!(s.set_new_profile(procraft_engine::cmyk::NAME.to_owned()));
+            assert!(s.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
         } else {
             assert!(s.set_new_profile("Display P3".to_owned()));
         }
@@ -10277,7 +10277,7 @@ fn a_cmyk_canvas_s_reference_window_shows_its_colours_as_the_canvas_does() {
         let [r, g, b] = [16, 8, 0].map(|k| ((purple >> k) & 0xFF) as f32 / 255.0);
         assert!(s.set_background_color(r, g, b, true));
         for _ in 0..2 {
-            s.draw(&view, procraft_gpu::wgpu::TextureFormat::Rgba8Unorm, (64, 64), Profile::DisplayP3, Instant::now());
+            s.draw(&view, menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, (64, 64), Profile::DisplayP3, Instant::now());
             gpu.flush();
         }
         let picture = s.reference_canvas(32).expect("a picture");
@@ -10345,12 +10345,12 @@ fn the_layers_panels_reads_leave_a_strokes_end_to_the_frames() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
-    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::laid_unshown);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
+    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::laid_unshown);
     let stroke = |y: f32, from: f64| {
         s.stroke_begin(PointerKind::Stylus, vec![sample(40.0, y, from)]);
         for i in 1..60 {
@@ -10448,12 +10448,12 @@ fn heavy_strokes_with_the_layers_panel_open_on_a_slow_gpu() {
         let (s, stop, gpu) = (Arc::clone(&s), Arc::clone(&stop), gpu.clone());
         std::thread::spawn(move || {
             let view = window_view(&s, side);
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
             let mut held = Duration::ZERO;
             let mut count = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                s.draw(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+                s.draw(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, started);
                 held = held.max(started.elapsed());
                 gpu.flush();
                 count += 1;
@@ -10582,7 +10582,7 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
     loop {
         let started = Instant::now();
         let finished = keep_gpu_busy(&s, renders);
-        let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+        let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
         let took = finished.recv().map_or(Duration::ZERO, |at| at - started);
         if took >= Duration::from_millis(300) || renders >= 4096 {
             println!("{renders} renders keep the GPU busy {:.0} ms", took.as_secs_f64() * 1000.0);
@@ -10611,7 +10611,7 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
             })
         };
         while !reader.is_finished() {
-            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_millis(1));
         }
         let (ok, took) = reader.join().unwrap();
@@ -10651,12 +10651,12 @@ fn reads_beside_frames_still_laying_give_the_picture_as_it_showed_or_none() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 256);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
-    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::laid_unshown);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
+    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::laid_unshown);
     let stroke = |y: f32, from: f64| {
         s.stroke_begin(PointerKind::Stylus, vec![sample(20.0, y, from)]);
         for i in 1..30 {
@@ -10776,11 +10776,11 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 512);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
-    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
     let at = |i: usize, y: f32| {
         let x = 40.0 + (i % 60) as f32 * 7.0;
         PenSample { pressure: 0.5, ..sample(x, y + (x / 40.0).sin() * 60.0, i as f64 * 8.0) }
@@ -10810,7 +10810,7 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
         frames += 1;
         {
             let st = s.shared.lock();
-            if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+            if end_laid.is_none() && !st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames) {
                 end_laid = Some(frames);
             }
             if taken.is_none() && st.lapse_wanted.is_none() {
@@ -10857,8 +10857,8 @@ fn a_time_lapse_frame_shows_a_held_end_whole_and_never_waits_for_the_next_stroke
         {
             let mut st = s.shared.lock();
             let Some(brush) = st.brush_mut(ToolKind::Paint) else { return };
-            let taper = procraft_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
-            let given = |part: &mut procraft_engine::brush::Brush| {
+            let taper = menrva_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
+            let given = |part: &mut menrva_engine::brush::Brush| {
                 part.pen_taper = taper.clone();
                 part.set_setting("pen_taper_pressure", 0.0);
             };
@@ -10886,11 +10886,11 @@ fn a_time_lapse_frame_shows_a_held_end_whole_and_never_waits_for_the_next_stroke
         let gpu = s.shared.lock().gpu.clone().unwrap();
         let view = window_view(&s, 512);
         let frame = || {
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (512, 512), menrva_engine::profile::Profile::Srgb, Instant::now());
             gpu.flush();
         };
-        let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+        let lays = || s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames);
         let at = |i: usize, y: f32| {
             let x = 60.0 + (i % 56) as f32 * 7.0;
             PenSample { pressure: 0.6, ..sample(x, y + (x / 50.0).sin() * 30.0, i as f64 * 8.0) }
@@ -10920,7 +10920,7 @@ fn a_time_lapse_frame_shows_a_held_end_whole_and_never_waits_for_the_next_stroke
             frames += 1;
             {
                 let st = s.shared.lock();
-                if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+                if end_laid.is_none() && !st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames) {
                     end_laid = Some(frames);
                 }
                 if taken.is_none() && st.lapse_wanted.is_none() {
@@ -10982,8 +10982,8 @@ fn a_time_lapse_frame_asked_for_and_not_taken_is_kept_by_the_save() {
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 256);
     let frame = || {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
         gpu.flush();
     };
     let dir = std::env::temp_dir().join(format!("procraft-lapse-save-{}", std::process::id()));
@@ -11061,8 +11061,8 @@ fn time_lapse_frame_cost() {
             let view = window_view(&s, 1600);
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-                s.draw(&view, format, (1600, 1600), procraft_engine::profile::Profile::Srgb, started);
+                let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                s.draw(&view, format, (1600, 1600), menrva_engine::profile::Profile::Srgb, started);
                 gpu.flush();
                 longest.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(8).saturating_sub(started.elapsed()));
@@ -12164,7 +12164,7 @@ fn a_picture_saved_before_it_is_shown_has_its_thumbnail() {
 #[test]
 fn a_picture_larger_than_a_canvas_may_be_is_scaled_down_to_fit() {
     use crate::layers::ThumbnailImage;
-    let most = procraft_engine::document::canvas_edge_most();
+    let most = menrva_engine::document::canvas_edge_most();
     let (w, h) = (most + most / 4, 8);
     // the left half red, the right half blue
     let rgba: Vec<u8> =
@@ -12310,7 +12310,7 @@ fn grouped_animation(side: u32, frames: u32, per: u32, framed: bool) -> Option<s
         assert_ne!(group, 0);
         assert!(s.select_layer(group));
     }
-    assert_eq!(procraft_engine::animation::frames(&s.shared.lock().doc).len(), frames as usize);
+    assert_eq!(menrva_engine::animation::frames(&s.shared.lock().doc).len(), frames as usize);
     assert!(s.set_animation_assist(true));
     if framed {
         let mut a = s.animation_settings().unwrap();
@@ -12369,7 +12369,7 @@ fn playing_between_a_background_and_a_foreground_frame_keeps_their_picture() {
 #[test]
 fn playing_framed_frames_on_a_budget_brings_back_only_the_one_played() {
     let Some(s) = grouped_animation(512, 10, 2, true) else { return };
-    let ids: Vec<procraft_engine::document::LayerId> = s.shared.lock().doc.pixel_layer_ids().collect();
+    let ids: Vec<menrva_engine::document::LayerId> = s.shared.lock().doc.pixel_layer_ids().collect();
     assert_eq!(ids.len(), 20);
     let most = {
         let mut guard = s.shared.lock();
@@ -12443,9 +12443,9 @@ fn playing_grouped_frames_costs() {
             let started = Instant::now();
             s.draw(
                 &view,
-                procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
                 (1600, 1600),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 started,
             );
             let (done, drawn) = std::sync::mpsc::channel();
@@ -12453,7 +12453,7 @@ fn playing_grouped_frames_costs() {
                 let _ = done.send(());
             });
             while drawn.try_recv().is_err() {
-                let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+                let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
                 std::thread::sleep(Duration::from_micros(200));
             }
             started.elapsed()
@@ -12517,9 +12517,9 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
         let started = Instant::now();
         s.draw(
             &view,
-            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
             (1600, 1600),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             started,
         );
         let (done, drawn) = std::sync::mpsc::channel();
@@ -12527,7 +12527,7 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
             let _ = done.send(());
         });
         while drawn.try_recv().is_err() {
-            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_micros(200));
         }
         started.elapsed()
@@ -12701,7 +12701,7 @@ fn preview_shows_the_artwork_at_screen_size_not_its_thumbnail() {
     s.stroke_add((1..=20).map(|i| sample(900.0, 300.0 + i as f32 * 20.0, f64::from(i) * 8.0)).collect());
     s.stroke_end(vec![]);
     let _ = pixel(&s, 0, 0);
-    assert!(s.shared.lock().doc.set_private(procraft_engine::document::LayerId(private), true));
+    assert!(s.shared.lock().doc.set_private(menrva_engine::document::LayerId(private), true));
     let dir = std::env::temp_dir().join(format!("procraft-preview-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.to_string_lossy().into_owned();
@@ -12833,7 +12833,7 @@ fn layers_export_as_animations() {
     let shared = std::fs::read(dir.join("b.gif")).unwrap();
     assert_eq!(shared[10] & 0x80, 0x80);
     let mut frames: Vec<Vec<u8>> = Vec::new();
-    procraft_engine::gif::frames(&shared, |canvas, _| {
+    menrva_engine::gif::frames(&shared, |canvas, _| {
         frames.push(canvas.to_vec());
         true
     });
@@ -13000,7 +13000,7 @@ fn a_gif_keeps_the_pixels_its_alpha_threshold_lets_through() {
     // whether each frame's dot is kept whole (else left clear), as the GIF reads back
     let kept = |name: &str| {
         let mut dots = Vec::new();
-        procraft_engine::gif::frames(&std::fs::read(dir.join(name)).unwrap(), |rgba, _| {
+        menrva_engine::gif::frames(&std::fs::read(dir.join(name)).unwrap(), |rgba, _| {
             let (x, y) = FRAME_DOTS[dots.len() % 4];
             dots.push(rgba[((y * 120 + x) * 4 + 3) as usize] == 255);
             true
@@ -13050,7 +13050,7 @@ fn played_dots(s: &CanvasSession, name: &str) -> (PlacesDots, PlacesDots, Places
     let gif_path = dir.join("a.gif");
     s.export_gif(gif_path.to_string_lossy().into_owned(), 0, 15.0, false, true, false).unwrap();
     let mut gif = Vec::new();
-    procraft_engine::gif::frames(&std::fs::read(&gif_path).unwrap(), |rgba, _| {
+    menrva_engine::gif::frames(&std::fs::read(&gif_path).unwrap(), |rgba, _| {
         gif.push(dots_in(rgba, 120));
         true
     });
@@ -13248,7 +13248,7 @@ fn a_stroke_relative_to_the_screen_is_as_wide_on_the_canvas_as_the_zoom_makes_it
 /// waits there; relative to the canvas, it is as far across at both, and doesn't.
 #[test]
 fn a_dual_brush_s_second_waits_by_its_size_on_the_canvas_at_any_zoom() {
-    let from = procraft_gpu::Canvas::second_waits_from();
+    let from = menrva_gpu::Canvas::second_waits_from();
     // whether its second waited, and how far across it was, at `zoom` points a canvas pixel
     let drawn = |on_screen: bool, zoom: f32| {
         let s = session(900, 900)?;
@@ -14182,8 +14182,8 @@ fn a_shaped_brush_outlines_its_shape_and_the_round_tip_none() {
 
 #[test]
 fn a_tip_of_its_own_outlines_however_fine_its_lines() {
-    use procraft_engine::brush::Source;
-    use procraft_engine::textures::TEXTURE_SIZE;
+    use menrva_engine::brush::Source;
+    use menrva_engine::textures::TEXTURE_SIZE;
     let s = CanvasSession::new(64, 64);
     // a brought-in brush's tip drawn in lines a pixel and a half wide: a square's edges, half the
     // tip across (softened, its lines never reach the level a filled shape is traced at)
@@ -14227,7 +14227,7 @@ fn set_current_brush(s: &CanvasSession, key: &str, value: f32) {
 /// light one's; none while the background shows.
 #[test]
 fn the_canvas_has_a_line_round_it_while_its_background_is_hidden() {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     let s = CanvasSession::new(64, 64);
     let border = |s: &CanvasSession| {
         let st = s.shared.lock();
@@ -14321,7 +14321,7 @@ fn the_brush_cursor_turns_with_the_way_the_pointer_hovers_for_a_brush_that_follo
 /// the canvas on the screen. Lifted, it turns as it hovers again.
 #[test]
 fn the_brush_cursor_turns_as_the_newest_stamp_while_a_stroke_is_painted() {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     use std::f32::consts::FRAC_PI_2;
     let Some(s) = session(400, 400) else { return };
     no_streamline(&s);
@@ -14352,7 +14352,7 @@ fn the_brush_cursor_turns_as_the_newest_stamp_while_a_stroke_is_painted() {
     {
         // as the newest stamp lies on the canvas past the brush's own rotation, and with the canvas
         let st = s.shared.lock();
-        let last = st.stroke.as_deref().and_then(procraft_engine::stroke::StrokeBuilder::newest_stamp).map(|n| n.angle);
+        let last = st.stroke.as_deref().and_then(menrva_engine::stroke::StrokeBuilder::newest_stamp).map(|n| n.angle);
         let own = st.brush(st.tool).shape.rotation;
         let expected = last.map_or(f32::NAN, |a| a - own + view_turn);
         assert!((down - expected).abs() < 1e-5, "{down} {expected}");
@@ -14378,7 +14378,7 @@ fn the_brush_cursor_turns_as_the_newest_stamp_while_a_stroke_is_painted() {
 /// follows the pressure; and not painting, none (the brush's own size).
 #[test]
 fn the_brush_cursor_is_as_big_as_the_newest_stamp_while_a_stroke_is_painted() {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     let Some(s) = session(400, 400) else { return };
     no_streamline(&s);
     s.set_brush_size(0.3);
@@ -14402,7 +14402,7 @@ fn the_brush_cursor_is_as_big_as_the_newest_stamp_while_a_stroke_is_painted() {
             s.stroke_add(vec![pressed(60.0 + i as f32 * 4.0, f64::from(i) * 8.0, 1.0)]);
         }
         let full = s.cursor_radius();
-        let newest = s.shared.lock().stroke.as_deref().and_then(procraft_engine::stroke::StrokeBuilder::newest_stamp);
+        let newest = s.shared.lock().stroke.as_deref().and_then(menrva_engine::stroke::StrokeBuilder::newest_stamp);
         for i in 30..60 {
             s.stroke_add(vec![pressed(60.0 + i as f32 * 4.0, f64::from(i) * 8.0, 0.25)]);
         }
@@ -14428,17 +14428,17 @@ fn the_brush_cursor_is_as_big_as_the_newest_stamp_while_a_stroke_is_painted() {
 
 #[test]
 fn an_old_brush_file_without_grain_depth_has_its_grain_at_full_depth_moving() {
-    use procraft_engine::plist::Value;
+    use menrva_engine::plist::Value;
     // a file from before grain depth and behaviour were kept: a named grain, its movement only
     let file = |extra: Vec<(&str, Value)>| {
-        let mut b = procraft_engine::keyed::Builder::new();
+        let mut b = menrva_engine::keyed::Builder::new();
         let root = b.reserve();
         let name = b.string("Old Canvas");
         let grain = b.string("Canvas.jpg");
         let mut fields = vec![("name", name), ("bundledGrainPath", grain), ("textureMovement", Value::Real(0.4))];
         fields.extend(extra);
         b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], fields);
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("Brush.archive", &b.finish(root));
         zip.finish()
     };
@@ -14449,7 +14449,7 @@ fn an_old_brush_file_without_grain_depth_has_its_grain_at_full_depth_moving() {
         let g = &st.library[set].brushes[0].grain;
         (g.depth, g.mode)
     };
-    use procraft_engine::brush::GrainMode;
+    use menrva_engine::brush::GrainMode;
     assert_eq!(grain_of(file(vec![])), (1.0, GrainMode::Moving));
     // a file that names them keeps its own
     let kept = grain_of(file(vec![("grainDepth", Value::Real(0.3)), ("textureApplication", Value::Int(1))]));
@@ -14813,7 +14813,7 @@ fn a_brush_paints_with_a_shape_of_the_users_own_and_keeps_it() {
     assert_ne!(t.studio_source(crate::studio::SourceKind::Shape), vec![255; n * n]);
     // the grains' library starts with the Blank, which isn't a shipped grain
     let library = crate::studio::source_library(true);
-    assert_eq!(library.len(), procraft_engine::textures::grains().len() + 1);
+    assert_eq!(library.len(), menrva_engine::textures::grains().len() + 1);
     assert!(library.first().is_some_and(|b| b.name == "Blank" && b.pixels.iter().all(|&v| v == 255)));
 }
 
@@ -14866,7 +14866,7 @@ fn procedural_tip_native_owner_refusal_cancel_and_library_roundtrip() {
     {
         let mut st=refused.shared.lock();
         let at=st.brush_ref(st.tool);
-        st.library[at.0].brushes[at.1].engine=Some(procraft_engine::brush::OutsideBrush {
+        st.library[at.0].brushes[at.1].engine=Some(menrva_engine::brush::OutsideBrush {
             engine:"test.unavailable".into(),data:Arc::from([1u8,2,3].as_slice()),
         });
     }
@@ -14913,7 +14913,7 @@ fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
         let layer=s.add_layer();
         s.stroke_begin(PointerKind::Finger,vec![sample(128.0,128.0,100.0*i as f64)]);
         s.stroke_end(vec![]);
-        let rgba=s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let rgba=s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
         let alpha:Vec<_>=rgba.chunks_exact(4).map(|p|p[3]).collect();
         let covered=alpha.iter().filter(|&&a|a>32).count();
         assert!(covered>20,"actual admitted selected mark: {family:?}, {covered}");
@@ -14932,7 +14932,7 @@ fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
 
 #[test]
 fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_undo(){
-    use procraft_engine::{document::LayerId,brushfile};
+    use menrva_engine::{document::LayerId,brushfile};
     let Some(s)=session(320,320) else{return eprintln!("skipped: issue64 actual pen GPU unavailable");};
     let (set,index)=library_brush(&s,|b| b.name=="Round Pen"&&b.round_tip()
         &&b.grain.image.is_none()&&b.grain.source.is_none()
@@ -15253,9 +15253,9 @@ fn an_artwork_left_turned_shows_turned_in_the_gallery() {
         .collect();
     assert_eq!(listed, [1]);
     // a package says it shows turned: read back, it is as it showed
-    let package = root.join(format!("turned.{}", procraft_engine::native::EXTENSION));
+    let package = root.join(format!("turned.{}", menrva_engine::native::EXTENSION));
     s.export_package(package.to_string_lossy().into_owned(), 7, None).unwrap();
-    let back = procraft_engine::native::read(&std::fs::read(&package).unwrap()).unwrap();
+    let back = menrva_engine::native::read(&std::fs::read(&package).unwrap()).unwrap();
     assert_eq!((back.document.width(), back.document.height()), (40, 80));
     // the window turning with the device turns the view, not the canvas
     s.follow_screen_turn(0.0, 0.0, -FRAC_PI_2);
@@ -15340,7 +15340,7 @@ fn frosted_panels_come_six_numbers_each() {
 /// with each pixel 1 - v² of what the frame shows there, and gone again without a trace.
 #[test]
 fn the_brush_cursor_s_outline_is_drawn_by_the_window_s_frames() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let side = 64;
     let Some(s) = session(side, side) else { return };
     s.set_cursor_outline(
@@ -15376,9 +15376,9 @@ fn the_brush_cursor_s_outline_is_drawn_by_the_window_s_frames() {
     let view = window.create_view(&Default::default());
     let started = std::time::Instant::now();
     let frame = || {
-        s.draw(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        s.draw(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), menrva_engine::profile::Profile::Srgb, started);
         assert_eq!(gpu.errors(), 0, "GPU errors");
-        procraft_gpu::read_texture(&gpu, &window, side, side).unwrap()
+        menrva_gpu::read_texture(&gpu, &window, side, side).unwrap()
     };
     let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
         let i = ((y * side + x) * 4) as usize;
@@ -15469,7 +15469,7 @@ fn a_jpeg_coded_in_stretches_reads_back_as_its_picture() {
     // tall enough to be coded in several stretches between restart markers
     let (w, h) = (96u32, 640u32);
     let rgb: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 2) as u8, (i / w % 256) as u8, 128]).collect();
-    let jpg = procraft_engine::jpeg::encode(&rgb, w, h, 95);
+    let jpg = menrva_engine::jpeg::encode(&rgb, w, h, 95);
     assert!(jpg.windows(2).any(|m| m == [0xFF, 0xDD]), "no restart interval");
     let back = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).unwrap().to_rgb8();
     assert_eq!(back.dimensions(), (w, h));
@@ -15486,7 +15486,7 @@ fn a_p3_canvas_exports_with_its_profile() {
     s.export_png(path.to_string_lossy().into_owned()).unwrap();
     let reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
     let icc = reader.info().icc_profile.as_ref().expect("an embedded profile").to_vec();
-    assert_eq!(icc, procraft_engine::icc::icc(procraft_engine::profile::Profile::DisplayP3));
+    assert_eq!(icc, menrva_engine::icc::icc(menrva_engine::profile::Profile::DisplayP3));
     let _ = std::fs::remove_file(path);
     // a JPEG carries it too, the see-through canvas laid onto white
     let path = std::env::temp_dir().join(format!("procraft-p3-{}.jpg", std::process::id()));
@@ -15501,7 +15501,7 @@ fn a_p3_canvas_exports_with_its_profile() {
 #[test]
 fn a_cmyk_canvas_keeps_rgb_pixels_and_prints_its_inks() {
     let Some(s) = session(20, 10) else { return };
-    let cmyk = procraft_engine::cmyk::NAME.to_owned();
+    let cmyk = menrva_engine::cmyk::NAME.to_owned();
     assert!(s.set_new_profile(cmyk.clone()));
     assert!(s.is_cmyk());
     assert_eq!(s.profile(), cmyk);
@@ -15525,7 +15525,7 @@ fn a_cmyk_canvas_keeps_rgb_pixels_and_prints_its_inks() {
     let mut reader =
         png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png_path).unwrap())).read_info().unwrap();
     let icc = reader.info().icc_profile.as_ref().unwrap().to_vec();
-    assert_eq!(icc, procraft_engine::icc::icc(procraft_engine::profile::Profile::DisplayP3));
+    assert_eq!(icc, menrva_engine::icc::icc(menrva_engine::profile::Profile::DisplayP3));
     let mut buf = vec![0; reader.output_buffer_size().unwrap()];
     reader.next_frame(&mut buf).unwrap();
     let at = (5 * 20 + 10) * 4;
@@ -15813,7 +15813,7 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     {
         let mut st = s.shared.lock();
         let canvas = st.canvas.as_mut().unwrap();
-        canvas.mark_changed(ids.iter().map(|&id| procraft_engine::document::LayerId(id)));
+        canvas.mark_changed(ids.iter().map(|&id| menrva_engine::document::LayerId(id)));
     }
     assert!(s.save_if_idle(path.clone()).unwrap());
     let after = shown(&s);
@@ -16143,19 +16143,19 @@ fn the_fine_dual_outline_pen_draws_an_unbroken_line_in_its_preview_and_on_the_ca
     s.set_color(1.0, 1.0, 1.0);
     s.set_brush_opacity(1.0);
     let brush = s.shared.lock().brush(ToolKind::Paint).clone();
-    s.set_brush_size(procraft_engine::preview::size_share(&brush).powf(1.0 / procraft_engine::brush::SIZE_CURVE));
+    s.set_brush_size(menrva_engine::preview::size_share(&brush).powf(1.0 / menrva_engine::brush::SIZE_CURVE));
     let layer = s.add_layer();
     let at = |i: usize| {
         let t = i as f32 / 120.0;
         PenSample {
-            pressure: procraft_engine::preview::pressure_at(&brush, t),
+            pressure: menrva_engine::preview::pressure_at(&brush, t),
             ..sample(100.0 + t * 820.0, 512.0 + (t * 6.0).sin() * 25.0, i as f64 * 8.0)
         }
     };
     s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
     s.stroke_add((1..120).map(at).collect());
     s.stroke_end(vec![at(120)]);
-    let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+    let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
     let weak = weak_columns(&rgba, 1024, 130, 890);
     assert!(weak.is_empty(), "canvas weak at {} columns: {:?}", weak.len(), weak.get(..weak.len().min(20)));
 }
@@ -16169,10 +16169,10 @@ fn the_sample_stroke_takes_its_pressure_as_it_comes_and_tells_no_lean() {
     let Some((set, index)) = library_brush(&s, |b| b.name == "Round Brush") else { panic!("no Round Brush") };
     let brush = s.shared.lock().library[set as usize].brushes[index as usize].clone();
     let (w, h) = (1060, 324);
-    let drawn = |b: procraft_engine::brush::Brush| s.drawn_preview(b, w, h).unwrap().rgba;
+    let drawn = |b: menrva_engine::brush::Brush| s.drawn_preview(b, w, h).unwrap().rgba;
     let plain = drawn(brush.clone());
     assert!(plain.chunks(4).filter(|p| p[3] > 0).count() > 2000);
-    assert!(plain == drawn(procraft_engine::brush::Brush { pressure_smoothing: 0.9, ..brush.clone() }), "smoothed");
+    assert!(plain == drawn(menrva_engine::brush::Brush { pressure_smoothing: 0.9, ..brush.clone() }), "smoothed");
     // a brush that previews tilt, and the same fading fully as the pen leans
     let mut tilting = brush.clone();
     tilting.set_setting("preview_tilt", 1.0);
@@ -16333,8 +16333,8 @@ fn a_brush_picked_from_a_search_is_its_sets_choice() {
 
 #[test]
 fn a_brush_files_sliders_start_where_it_left_them_and_go_back_out() {
-    use procraft_engine::brush::Brush;
-    use procraft_engine::brushfile::{self, Pictures};
+    use menrva_engine::brush::Brush;
+    use menrva_engine::brushfile::{self, Pictures};
     let Some(s) = session(100, 100) else { return };
     let png = crate::project::rgba_png(1, 1, &[255; 4]);
     let pictures = Pictures {
@@ -16380,9 +16380,9 @@ fn a_brush_files_sliders_start_where_it_left_them_and_go_back_out() {
 
 #[test]
 fn a_brushs_own_pressure_curves_are_kept_with_the_library() {
-    use procraft_engine::brush::PressureCurve;
-    use procraft_engine::curve::Curve;
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::brush::PressureCurve;
+    use menrva_engine::curve::Curve;
+    use menrva_engine::geom::Vec2;
     let bend = Curve::new(&[Vec2::new(0.0, 0.2), Vec2::new(1.0, 0.6)]);
     let s = CanvasSession::new(64, 64);
     {
@@ -16457,22 +16457,22 @@ fn the_pad_turns_into_a_sphere_of_its_own_and_back() {
     let px = {
         let mut guard = pad.shared.lock();
         let st = &mut *guard;
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
         let gpu = st.gpu.clone().unwrap();
-        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+        let target = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
             label: Some("test frame"),
-            size: procraft_gpu::wgpu::Extent3d { width: 300, height: 300, depth_or_array_layers: 1 },
+            size: menrva_gpu::wgpu::Extent3d { width: 300, height: 300, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            dimension: menrva_gpu::wgpu::TextureDimension::D2,
             format,
-            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | procraft_gpu::wgpu::TextureUsages::COPY_SRC,
+            usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | menrva_gpu::wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = target.create_view(&procraft_gpu::wgpu::TextureViewDescriptor::default());
+        let view = target.create_view(&menrva_gpu::wgpu::TextureViewDescriptor::default());
         st.render_sphere(&view, format, (300, 300), None);
         assert_eq!(gpu.errors(), 0, "GPU validation errors");
-        procraft_gpu::read_texture(&gpu, &target, 300, 300).unwrap()
+        menrva_gpu::read_texture(&gpu, &target, 300, 300).unwrap()
     };
     let at = |x: usize, y: usize| px[(y * 300 + x) * 4];
     assert!(at(2, 2).abs_diff(26) <= 1, "{}", at(2, 2));
@@ -16801,12 +16801,12 @@ fn set_sheet() {
 /// round brush 22 px across, spaced as its file keeps 0.042, at 49% flow, one pass along a line.
 #[test]
 fn rendering_modes_build_up_as_measured() {
-    use procraft_engine::brush::{Brush, Taper};
-    use procraft_engine::document::Document;
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::input::{Pointer, Sample};
-    use procraft_engine::stroke::StrokeBuilder;
-    use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+    use menrva_engine::brush::{Brush, Taper};
+    use menrva_engine::document::Document;
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::input::{Pointer, Sample};
+    use menrva_engine::stroke::StrokeBuilder;
+    use menrva_gpu::{Canvas, StrokeStyle, StrokeTool};
     let Ok(gpu) = Gpu::headless() else { return };
     let pass = |mode: f32| -> f32 {
         let mut b = Brush {
@@ -16878,7 +16878,7 @@ fn the_brushes_in_use_are_kept_between_sessions() {
 fn a_zip_of_brushes_is_told_from_other_zips() {
     let s = CanvasSession::new(64, 64);
     assert!(crate::brush_files::is_brush_zip(s.brush_as_file(0, 0).unwrap()));
-    let mut other = procraft_engine::zip::ZipWriter::new();
+    let mut other = menrva_engine::zip::ZipWriter::new();
     other.add("model.obj", b"v 0 0 0");
     assert!(!crate::brush_files::is_brush_zip(other.finish()));
     assert!(!crate::brush_files::is_brush_zip(b"not a zip".to_vec()));
@@ -16904,7 +16904,7 @@ fn a_zip_of_brush_files_brings_each_of_them_in() {
         b
     };
     let zipped = |files: &[(&str, &[u8])]| {
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         files.iter().for_each(|(name, bytes)| zip.add(name, bytes));
         zip.finish()
     };
@@ -17099,8 +17099,8 @@ fn brush_libraries_come_and_go_each_kept_in_its_own_files() {
 
 #[test]
 fn a_single_library_folder_opens_as_before_as_the_first_library_and_its_pictures_stay() {
-    use procraft_engine::brush::Source;
-    use procraft_engine::textures::TEXTURE_SIZE;
+    use menrva_engine::brush::Source;
+    use menrva_engine::textures::TEXTURE_SIZE;
     let dir = std::env::temp_dir().join(format!("procraft-libraries-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let d = dir.to_string_lossy().into_owned();
@@ -17190,8 +17190,8 @@ fn bringing_another_library_into_use_keeps_a_change_not_yet_kept() {
 fn a_library_is_read_once_for_its_card_and_coming_back_to_one_reads_nothing() {
     use std::sync::Arc;
 
-    use procraft_engine::brush::Source;
-    use procraft_engine::textures::TEXTURE_SIZE;
+    use menrva_engine::brush::Source;
+    use menrva_engine::textures::TEXTURE_SIZE;
     let dir = std::env::temp_dir().join(format!("procraft-libraries-reads-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let d = dir.to_string_lossy().into_owned();
@@ -17287,8 +17287,8 @@ fn a_lost_index_leaves_no_library_behind_and_a_bad_one_names_no_other_file() {
 
 #[test]
 fn a_brush_keeps_its_maker_and_a_reset_point() {
-    use procraft_engine::brush::Brush;
-    use procraft_engine::brushfile::{self, Pictures};
+    use menrva_engine::brush::Brush;
+    use menrva_engine::brushfile::{self, Pictures};
     let s = CanvasSession::new(64, 64);
     // a file by someone, with their picture (and a signature that isn't a picture)
     let face = crate::project::rgba_png(2, 2, &[200; 16]);
@@ -17344,13 +17344,13 @@ fn a_brush_keeps_its_maker_and_a_reset_point() {
 
 #[test]
 fn a_rolling_grain_stays_put_when_painting_wet() {
-    use procraft_engine::brush::{Brush, Grain, GrainMode};
+    use menrva_engine::brush::{Brush, Grain, GrainMode};
     let Some(s) = session(200, 200) else { return };
     // a wet brush whose fine grain rolls along with the stroke, light enough for the grain to
     // show (built up in full, it fills in)
     let mut b = Brush {
         grain: Grain {
-            image: Some(procraft_engine::textures::grain::NOISE),
+            image: Some(menrva_engine::textures::grain::NOISE),
             mode: GrainMode::Moving,
             scale: 256.0,
             depth: 1.0,
@@ -17384,15 +17384,15 @@ fn a_rolling_grain_stays_put_when_painting_wet() {
 
 #[test]
 fn a_canvas_grain_laid_stamp_by_stamp_lands_where_it_does_over_the_stroke_and_follows_the_pressure() {
-    use procraft_engine::brush::{Brush, GRAIN_HEIGHT, Grain, GrainMode, PressureCurve};
-    use procraft_engine::curve::Curve;
+    use menrva_engine::brush::{Brush, GRAIN_HEIGHT, Grain, GrainMode, PressureCurve};
+    use menrva_engine::curve::Curve;
     let Some(s) = session(200, 200) else { return };
     // a brush with a fine paper grain fixed to the canvas, keeping the strongest stamp at each
     // pixel, its size and opacity not following the pressure
     let paint = |each: bool, height: bool, pressure: f32| -> Vec<u8> {
         let mut b = Brush {
             grain: Grain {
-                image: Some(procraft_engine::textures::grain::NOISE),
+                image: Some(menrva_engine::textures::grain::NOISE),
                 mode: GrainMode::Texturized,
                 scale: 64.0,
                 depth: if height { 1.0 / 12.0 } else { 1.0 },
@@ -17451,12 +17451,12 @@ fn a_canvas_grain_laid_stamp_by_stamp_lands_where_it_does_over_the_stroke_and_fo
 
 #[test]
 fn a_moving_grain_streaks_along_the_stroke_however_the_stamps_turn() {
-    use procraft_engine::brush::{Brush, Grain, GrainMode};
+    use menrva_engine::brush::{Brush, Grain, GrainMode};
     let Some(s) = session(200, 200) else { return };
     // a wet brush turning each stamp at random, its fine grain moving a tenth of the way along
     let mut b = Brush {
         grain: Grain {
-            image: Some(procraft_engine::textures::grain::SPECKLED),
+            image: Some(menrva_engine::textures::grain::SPECKLED),
             mode: GrainMode::Moving,
             scale: 256.0,
             depth: 1.0,
@@ -17496,9 +17496,9 @@ fn a_moving_grain_streaks_along_the_stroke_however_the_stamps_turn() {
 
 #[test]
 fn stock_images_a_file_names_are_kept_and_named_again() {
-    use procraft_engine::brush::{Brush, StockImage, StockImages};
-    use procraft_engine::brushfile::{self, Pictures, Texture};
-    use procraft_engine::textures::grain;
+    use menrva_engine::brush::{Brush, StockImage, StockImages};
+    use menrva_engine::brushfile::{self, Pictures, Texture};
+    use menrva_engine::textures::grain;
     let s = CanvasSession::new(64, 64);
     let png = crate::project::rgba_png(1, 1, &[255; 4]);
     let named = |name: &str| Some(StockImage { name: name.to_owned(), inverted: true });
@@ -17542,7 +17542,7 @@ fn stock_images_a_file_names_are_kept_and_named_again() {
         assert_eq!(b.stock.shape.as_ref().map(|g| (g.name.as_str(), g.inverted)), Some(("Hard-Round.png", true)));
         assert_eq!(b.grain.image, Some(grain::RECYCLED));
         // a stock metalness source we have nothing like: the amount all over, its name kept
-        assert_eq!(b.metallic, procraft_engine::brush::MaterialSource::default());
+        assert_eq!(b.metallic, menrva_engine::brush::MaterialSource::default());
         assert!(b.stock.metallic.is_some() && b.stock.roughness.is_none());
         set as u32
     };
@@ -17556,11 +17556,11 @@ fn stock_images_a_file_names_are_kept_and_named_again() {
 
 #[test]
 fn keys_a_brush_file_has_that_nothing_draws_yet_are_kept_and_written_again() {
-    use procraft_engine::brushfile;
-    use procraft_engine::document::BlendMode;
-    use procraft_engine::keyed::Builder;
-    use procraft_engine::plist::Value;
-    use procraft_engine::zip::ZipWriter;
+    use menrva_engine::brushfile;
+    use menrva_engine::document::BlendMode;
+    use menrva_engine::keyed::Builder;
+    use menrva_engine::plist::Value;
+    use menrva_engine::zip::ZipWriter;
     let mut b = Builder::new();
     let root = b.reserve();
     let name = b.string("Carried");
@@ -18026,8 +18026,8 @@ fn a_pour_on_a_part_of_a_large_canvas_pours_as_one_on_all_of_it() {
 
 #[test]
 fn a_layered_psd_comes_in_as_an_artwork() {
-    use procraft_engine::document::BlendMode;
-    use procraft_engine::formats::{PsdKind, PsdLayer, psd};
+    use menrva_engine::document::BlendMode;
+    use menrva_engine::formats::{PsdKind, PsdLayer, psd};
     let dir = std::env::temp_dir().join(format!("procraft-psd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -18430,7 +18430,7 @@ fn a_photoshop_brush_files_tips_become_a_set() {
 /// `BRUSH_CORPUS_PLUGINS` set, the brush-engine plugin the app comes with is on as it imports.
 #[test]
 fn a_corpus_of_real_brush_files_imports_draws_and_round_trips() {
-    use procraft_engine::brushfile::{self, BrushFile};
+    use menrva_engine::brushfile::{self, BrushFile};
     let Ok(root) = std::env::var("BRUSH_CORPUS") else { return };
     let store = std::env::temp_dir().join(format!("procraft-corpus-plugins-{}", std::process::id()));
     let plugins = std::env::var_os("BRUSH_CORPUS_PLUGINS").map(|_| {
@@ -18591,7 +18591,7 @@ fn sliders_kept(a: &[Option<[f32; 2]>; 3], b: &[Option<[f32; 2]>; 3]) -> bool {
 
 /// What differs between two brush files (nothing: empty): the settings that changed, and the other
 /// fields.
-fn changes(a: &procraft_engine::brushfile::BrushFile, b: &procraft_engine::brushfile::BrushFile) -> String {
+fn changes(a: &menrva_engine::brushfile::BrushFile, b: &menrva_engine::brushfile::BrushFile) -> String {
     let mut out = Vec::new();
     for (k, v) in &a.settings {
         match b.settings.iter().find(|(k2, _)| k2 == k) {
@@ -18625,7 +18625,7 @@ fn changes(a: &procraft_engine::brushfile::BrushFile, b: &procraft_engine::brush
         ("engine", a.engine == b.engine),
     ];
     out.extend(fields.iter().filter(|f| !f.1).map(|f| f.0.to_owned()));
-    let order = |f: &procraft_engine::brushfile::BrushFile| f.settings.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
+    let order = |f: &menrva_engine::brushfile::BrushFile| f.settings.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
     if order(a) != order(b) {
         out.push("settings' order".to_owned());
     }
@@ -18705,8 +18705,8 @@ fn a_krita_preset_becomes_a_round_brush_with_its_settings() {
     let s = CanvasSession::new(64, 64);
     // its texture: a 100 px picture, half white, kept as the base64 of its base64
     let px: Vec<u8> = (0..100 * 100).flat_map(|i| if i % 100 < 50 { [255; 4] } else { [0, 0, 0, 255] }).collect();
-    let paper = procraft_engine::base64::encode(
-        procraft_engine::base64::encode(&crate::project::rgba_png(100, 100, &px)).as_bytes(),
+    let paper = menrva_engine::base64::encode(
+        menrva_engine::base64::encode(&crate::project::rgba_png(100, 100, &px)).as_bytes(),
     );
     let xml = format!(
         r#"<Preset paintopid="paintbrush" name="Soft Round"><param name="PressureSize"><![CDATA[false]]></param><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.2" useAutoSpacing="0"><MaskGenerator type="circle" ratio="0.5" hfade="0.25" vfade="0.25"/></Brush>]]></param><param name="Texture/Pattern/Enabled"><![CDATA[true]]></param><param name="Texture/Pattern/Pattern"><![CDATA[{paper}]]></param><param name="Texture/Pattern/Scale"><![CDATA[0.5]]></param><param name="Texture/Pattern/Strength"><![CDATA[0.7]]></param></Preset>"#
@@ -18759,7 +18759,7 @@ fn a_krita_preset_holding_its_pictures_keeps_its_tip_and_texture() {
     paper.extend_from_slice(b"GPAT");
     paper.push(0);
     paper.extend((0..64 * 64).flat_map(|i| if i % 64 < 32 { [255; 3] } else { [0; 3] }));
-    let (tip, paper) = (procraft_engine::base64::encode(&tip), procraft_engine::base64::encode(&paper));
+    let (tip, paper) = (menrva_engine::base64::encode(&tip), menrva_engine::base64::encode(&paper));
     let xml = format!(
         r#"<Preset paintopid="paintbrush" name="Gild" embedded_resources="2"><resources><resource md5sum="aa" filename="Tip.gbr" name="Tip" type="brushes"><![CDATA[{tip}]]></resource><resource md5sum="bb" filename="Grain.0001.pat" name="Grain" type="patterns"><![CDATA[{paper}]]></resource></resources><param name="brush_definition"><![CDATA[<Brush md5sum="aa" type="gbr_brush" filename="Tip.gbr" useAutoSpacing="1"/>]]></param><param name="Texture/Pattern/Enabled"><![CDATA[true]]></param><param name="Texture/Pattern/Name"><![CDATA[Grain]]></param><param name="Texture/Pattern/PatternFileName"><![CDATA[Grain.0001.pat]]></param><param name="Texture/Pattern/PatternMD5Sum"><![CDATA[bb]]></param><param name="Texture/Pattern/Scale"><![CDATA[0.5]]></param></Preset>"#
     );
@@ -18782,7 +18782,7 @@ fn a_krita_preset_holding_its_pictures_keeps_its_tip_and_texture() {
     assert_eq!(b.name, "Gild");
     // its own tip, painting on the left and not the right
     let shape = b.shape.source.as_ref().unwrap();
-    let row = procraft_engine::textures::TEXTURE_SIZE * 128;
+    let row = menrva_engine::textures::TEXTURE_SIZE * 128;
     assert!(shape.pixels[row + 40] == 255 && shape.pixels[row + 216] == 0);
     // its texture as paper grain, its 64 px tiles at half size
     assert!(b.grain.source.is_some());
@@ -18791,7 +18791,7 @@ fn a_krita_preset_holding_its_pictures_keeps_its_tip_and_texture() {
 
 #[test]
 fn a_krita_preset_with_a_masking_brush_becomes_a_dual_brush() {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     // the masking brush's tip: a GIMP brush 4 x 4, its top half painting, held in the preset
     let mut tip = Vec::new();
     for v in [29u32, 2, 4, 4, 1] {
@@ -18801,7 +18801,7 @@ fn a_krita_preset_with_a_masking_brush_becomes_a_dual_brush() {
     tip.extend_from_slice(&10u32.to_be_bytes());
     tip.push(0);
     tip.extend((0..16).map(|i| if i < 8 { 255 } else { 0 }));
-    let tip = procraft_engine::base64::encode(&tip);
+    let tip = menrva_engine::base64::encode(&tip);
     let kpp = |op: &str| {
         let xml = format!(
             r#"<Preset paintopid="paintbrush" name="Eroded" embedded_resources="1"><resources><resource md5sum="dd" filename="Debris.gbr" name="Debris" type="brushes"><![CDATA[{tip}]]></resource></resources><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" useAutoSpacing="0"><MaskGenerator type="circle" hfade="0.8" vfade="0.8"/></Brush>]]></param><param name="MaskingBrush/Enabled"><![CDATA[true]]></param><param name="MaskingBrush/MaskingCompositeOp"><![CDATA[{op}]]></param><param name="MaskingBrush/UseMasterSize"><![CDATA[true]]></param><param name="MaskingBrush/MasterSizeCoeff"><![CDATA[0.5]]></param><param name="MaskingBrush/Preset/brush_definition"><![CDATA[<Brush md5sum="dd" type="gbr_brush" filename="Debris.gbr" spacing="0.3" useAutoSpacing="0"/>]]></param><param name="MaskingBrush/Preset/PressureSize"><![CDATA[false]]></param><param name="MaskingBrush/Preset/FlowValue"><![CDATA[0.4]]></param><param name="MaskingBrush/Preset/OpacityValue"><![CDATA[0.9]]></param><param name="MaskingBrush/Preset/OpacityUseCurve"><![CDATA[false]]></param><param name="MaskingBrush/Preset/FlowUseCurve"><![CDATA[false]]></param></Preset>"#
@@ -18831,7 +18831,7 @@ fn a_krita_preset_with_a_masking_brush_becomes_a_dual_brush() {
         assert!(b.shape.source.is_none() && (b.hardness - hardness).abs() < 1e-6);
         let second = b.secondary.as_deref().unwrap();
         let shape = second.shape.source.as_ref().unwrap();
-        let n = procraft_engine::textures::TEXTURE_SIZE;
+        let n = menrva_engine::textures::TEXTURE_SIZE;
         assert!(shape.pixels[n * n / 4 + n / 2] == 255 && shape.pixels[n * n * 3 / 4 + n / 2] == 0);
         assert_eq!(b.setting("dual_blend"), BlendMode::Subtract.id() as f32);
         // half the main brush's size at every slider, its own spacing, flow, opacity and pressure
@@ -18843,14 +18843,14 @@ fn a_krita_preset_with_a_masking_brush_becomes_a_dual_brush() {
         assert_eq!((second.pressure_size, second.pressure_opacity), (0.0, 0.0));
         assert!(second.grain.source.is_none() && second.secondary.is_none());
         // as Krita masks, in its wash mode: the stroke builds up to its opacity and no further
-        assert_eq!((second.rendering, second.max_opacity), (procraft_engine::brush::Rendering::Capped, 1.0));
-        let most = second.pressure_curves.get(procraft_engine::brush::PressureCurve::Flow).unwrap();
+        assert_eq!((second.rendering, second.max_opacity), (menrva_engine::brush::Rendering::Capped, 1.0));
+        let most = second.pressure_curves.get(menrva_engine::brush::PressureCurve::Flow).unwrap();
         assert!((most.eval(0.2) - 0.9).abs() < 1e-3 && (most.eval(1.0) - 0.9).abs() < 1e-3);
         assert_eq!(second.setting("pressure_flow"), 1.0);
     }
     // written out it is a dual brush that comes back the same
     let file = s.brush_as_file(set, 0).unwrap();
-    let read = procraft_engine::brushfile::read(&file).unwrap();
+    let read = menrva_engine::brushfile::read(&file).unwrap();
     assert!(read.secondary.is_some());
     let t = CanvasSession::new(64, 64);
     let back = t.import_brushes(file).unwrap();
@@ -18863,7 +18863,7 @@ fn a_krita_preset_with_a_masking_brush_becomes_a_dual_brush() {
         ("burn", BlendMode::ColorBurn.id()),
         ("hard_mix_softer_photoshop", BlendMode::LinearBurn.id()),
         ("hard_mix_photoshop", BlendMode::HardMix.id()),
-        ("linear_height_photoshop", procraft_engine::brush::GRAIN_LINEAR_HEIGHT),
+        ("linear_height_photoshop", menrva_engine::brush::GRAIN_LINEAR_HEIGHT),
         ("no such op", BlendMode::Multiply.id()),
     ] {
         let set = s.import_other_brushes(kpp(op), "Krita".to_owned()).unwrap();
@@ -18912,7 +18912,7 @@ fn the_clone_source_starts_in_the_middle_is_dragged_and_follows_the_brush() {
 /// it keeps none), and a Pressure moved goes out with the brush shared.
 #[test]
 fn a_brushs_own_pressure_starts_its_slider_and_goes_out_with_it() {
-    let mut brush = procraft_engine::brush::Brush::round_pen();
+    let mut brush = menrva_engine::brush::Brush::round_pen();
     assert_eq!(crate::starting_sliders_of(&brush, ToolKind::Paint).pressure, 1.0);
     brush.pressures = [Some(0.75), None, Some(0.5)];
     let starts =
@@ -19145,7 +19145,7 @@ fn text_drawn_into_its_layer_a_part_at_a_time_is_as_drawn_whole() {
 
 #[test]
 fn text_of_many_lines_at_the_widest_leading_keeps_a_box_its_lines_allow_and_draws_within_the_canvas() {
-    use procraft_engine::document::{TEXT_OFFSET_MOST_PX, text_offset_most};
+    use menrva_engine::document::{TEXT_OFFSET_MOST_PX, text_offset_most};
     crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
     let lines = 400usize;
     let words: String = (0..lines).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
@@ -19232,8 +19232,8 @@ lines gj"
 
 #[test]
 fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint(){
-    use procraft_engine::{geom::Vec2,stroke::Stamp};
-    use procraft_gpu::{StrokeStyle,StrokeTool};
+    use menrva_engine::{geom::Vec2,stroke::Stamp};
+    use menrva_gpu::{StrokeStyle,StrokeTool};
     let Some(s)=session(96,96)else{return eprintln!("skipped full native source trim");};
     let source:Vec<u8>=(0..256*256).map(|i|if (i%256/11+i/256/17)%2==0{255}else{80}).collect();
     let(layer,before,bytes,steps)={
@@ -19383,7 +19383,7 @@ fn pictures_of_the_layers_made_again_in_kept_textures_show_what_changed() {
         let st = &mut *guard;
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         let red = [200u8, 0, 0, 255].repeat(200 * 200);
-        canvas.upload_layer(gpu, procraft_engine::document::LayerId(bottom), &red).unwrap();
+        canvas.upload_layer(gpu, menrva_engine::document::LayerId(bottom), &red).unwrap();
     }
     let cached = composite(&s, true);
     assert!(cached != first);
@@ -20120,7 +20120,7 @@ fn a_mixed_artwork_through_a_layered_package_comes_back_the_same() {
 
 #[test]
 fn a_mixed_artwork_through_a_psd_comes_back_the_same() {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     // every mode the format names as it is (shade is written as darken)
     let modes: Vec<u32> = BlendMode::ALL.iter().filter(|m| **m != BlendMode::Shade).map(|m| m.id()).collect();
     for seed in [9u32, 44] {
@@ -20408,7 +20408,7 @@ fn the_selections_bands_go_while_transforming() {
     assert!(s.select_layer_contents(layer));
     // how many colours a frame shows over a part of the canvas well clear of the dot
     let colours = |s: &CanvasSession| {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -20424,10 +20424,10 @@ fn the_selections_bands_go_while_transforming() {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let started = std::time::Instant::now();
-        st.draw_frame(&view, format, (200, 200), procraft_engine::profile::Profile::Srgb, started);
+        st.draw_frame(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, started);
         let gpu = st.gpu.as_ref().unwrap();
         assert_eq!(gpu.errors(), 0, "GPU validation errors");
-        let px = procraft_gpu::read_texture(gpu, &target, 200, 200).unwrap();
+        let px = menrva_gpu::read_texture(gpu, &target, 200, 200).unwrap();
         let mut seen: Vec<[u8; 4]> = Vec::new();
         for y in 20..60 {
             for x in 140..180 {
@@ -20477,7 +20477,7 @@ fn a_dragged_crop_frame_keeps_whole_pixels() {
     s.crop_set_snapping(false);
     let to_window = |x: f32, y: f32| {
         let v = s.shared.lock().view.unwrap();
-        v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y))
+        v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y))
     };
     // the left side's middle taken and dragged 10.4 canvas pixels in, the top's 3.6 down
     let (a, b) = (to_window(0.0, 50.0), to_window(10.4, 50.0));
@@ -20519,7 +20519,7 @@ fn a_snapping_crop_frame_snaps_onto_the_box_round_what_the_layers_shown_have_pai
     let boxes: Vec<[f32; 4]> = {
         let guard = s.shared.lock();
         let (canvas, gpu) = (guard.canvas.as_ref().unwrap(), guard.gpu.as_ref().unwrap());
-        let ids: Vec<_> = ids.iter().map(|&id| procraft_engine::document::LayerId(id)).collect();
+        let ids: Vec<_> = ids.iter().map(|&id| menrva_engine::document::LayerId(id)).collect();
         canvas
             .painted_boxes(gpu, &ids)
             .into_iter()
@@ -20532,7 +20532,7 @@ fn a_snapping_crop_frame_snaps_onto_the_box_round_what_the_layers_shown_have_pai
     s.crop_set_snapping(true);
     let to_window = |x: f32, y: f32| {
         let v = s.shared.lock().view.unwrap();
-        v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y))
+        v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y))
     };
     // the whole canvas framed again (snapping kept), a side taken at its middle and dragged to
     // `to` (canvas pixels), let go
@@ -21076,7 +21076,7 @@ fn brushes_set_anyhow_paint_smudge_and_erase_without_errors() {
         s.studio_end(true);
         // now and then a dual brush: a second set anyhow too, combined by any mode
         {
-            let mut second = procraft_engine::brush::Brush::round_pen();
+            let mut second = menrva_engine::brush::Brush::round_pen();
             for key in KEYS {
                 second.set_setting(key, next(1400) as f32 / 1000.0 - 0.2);
             }
@@ -21586,8 +21586,8 @@ fn a_layer_added_after_an_undo_starts_clear() {
 
 #[test]
 fn every_studio_setting_comes_back_from_the_library_and_a_brush_file() {
-    use procraft_engine::brushfile;
-    let mut keys: Vec<&str> = procraft_engine::studio::DRAWN.to_vec();
+    use menrva_engine::brushfile;
+    let mut keys: Vec<&str> = menrva_engine::studio::DRAWN.to_vec();
     for k in [
         "count_jitter",
         "flow",
@@ -21761,7 +21761,7 @@ fn merging_down_keeps_only_where_the_upper_layer_is_painted() {
 
 #[test]
 fn native_group_mode_and_opacity_composite_once_not_child_mutation(){
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     let s=session(32,32).expect("native GPU required for real compositing");
     let bottom=s.layers()[0].id;
     s.set_color(1.0,0.0,0.0);
@@ -21787,7 +21787,7 @@ fn native_group_mode_and_opacity_composite_once_not_child_mutation(){
 
 #[test]
 fn a_blend_mode_inside_a_group_blends_with_what_is_below_the_group() {
-    use procraft_engine::document::BlendMode;
+    use menrva_engine::document::BlendMode;
     let Some(s) = session(32, 32) else { return };
     // red below, a grey Multiply layer grouped above it
     let bottom = s.layers()[0].id;
@@ -22017,8 +22017,8 @@ fn luminance_blending_mixes_a_stroke_in_by_squared_colour() {
 
 #[test]
 fn a_dual_brush_keeps_its_second_through_the_library_and_its_file() {
-    use procraft_engine::brush::Brush;
-    use procraft_engine::brushfile::{self, Pictures};
+    use menrva_engine::brush::Brush;
+    use menrva_engine::brushfile::{self, Pictures};
     let Some(s) = session(100, 100) else { return };
     let png = crate::project::rgba_png(1, 1, &[255; 4]);
     let pictures = |secondary| Pictures {
@@ -22066,7 +22066,7 @@ fn a_dual_brush_keeps_its_second_through_the_library_and_its_file() {
 
 #[test]
 fn a_dual_brush_draws_its_two_strokes_combined_by_its_mode() {
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Some(s) = session(120, 120) else { return };
     s.set_brush_size(0.5);
     s.set_color(0.0, 0.0, 0.0);
@@ -22122,7 +22122,7 @@ fn a_dual_brush_draws_its_two_strokes_combined_by_its_mode() {
 
 #[test]
 fn a_dual_brush_takes_its_first_brushs_opacity_after_its_two_strokes_combine() {
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Some(s) = session(120, 120) else { return };
     s.set_brush_size(0.5);
     s.set_color(0.0, 0.0, 0.0);
@@ -23564,7 +23564,7 @@ fn dots_listed(s: &CanvasSession, spots: &[(u32, u32)]) -> Vec<bool> {
         let alone = solo.is_none_or(|g| l.id == g || up.iter().any(|a| a.id == g));
         assert_eq!(l.soloed_out, !alone, "{} #{} shown alone or not", l.name, l.id);
         let shows = ticked(l) && up.iter().all(|g| ticked(g));
-        let px = canvas.read_layer(gpu, procraft_engine::document::LayerId(l.id)).unwrap();
+        let px = canvas.read_layer(gpu, menrva_engine::document::LayerId(l.id)).unwrap();
         for (k, &(x, y)) in spots.iter().enumerate() {
             if shows && px[((y * w + x) * 4 + 3) as usize] > 200 {
                 out[k] = true;
@@ -23906,7 +23906,7 @@ fn merge_down_keeps_a_multiply_layer_s_look() {
     s.set_color(0.0, 1.0, 1.0);
     s.stroke_begin(PointerKind::Finger, vec![sample(50.0, 50.0, 0.0)]);
     s.stroke_end(vec![]);
-    assert!(s.set_layer_blend(upper, procraft_engine::document::BlendMode::Multiply.id()));
+    assert!(s.set_layer_blend(upper, menrva_engine::document::BlendMode::Multiply.id()));
     let shown = pixel(&s, 50, 50);
     assert_eq!(shown, [0, 255, 0, 255]);
     assert!(s.merge_down(upper));
@@ -23917,7 +23917,7 @@ fn merge_down_keeps_a_multiply_layer_s_look() {
 fn an_inbetween_frame_goes_between_a_frame_and_the_next_as_a_plugin_draws_it() {
     use crate::plugin_file::tests::{coded, pack};
     use crate::plugin_run::MODULE;
-    use procraft_engine::document::LayerId;
+    use menrva_engine::document::LayerId;
     let Some(s) = session(64, 64) else { return };
     assert!(s.set_animation_assist(true));
     let (a, b) = (s.add_frame(), s.add_frame());
@@ -24109,27 +24109,27 @@ fn the_selections_bands_ask_for_a_frame_when_they_have_moved_a_pixel_not_every_f
     let Some(s) = session(200, 300) else { return };
     let gpu = s.shared.lock().gpu.clone().unwrap();
     s.set_display_scale(3.0);
-    let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("window"),
-        size: procraft_gpu::wgpu::Extent3d { width: 300, height: 300, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: 300, height: 300, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
         format,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let started = std::time::Instant::now();
     let draw = || {
         // caches remade first: those frames are wanted at once
-        let mut after = s.draw(&view, format, (300, 300), procraft_engine::profile::Profile::Srgb, started);
+        let mut after = s.draw(&view, format, (300, 300), menrva_engine::profile::Profile::Srgb, started);
         for _ in 0..50 {
             if after != Some(std::time::Duration::ZERO) {
                 break;
             }
-            after = s.draw(&view, format, (300, 300), procraft_engine::profile::Profile::Srgb, started);
+            after = s.draw(&view, format, (300, 300), menrva_engine::profile::Profile::Srgb, started);
         }
         after
     };
@@ -24562,7 +24562,7 @@ fn nothing_a_selection_leaves_out_changes_under_a_brush_that_moves_paint() {
     let layer = s.layers()[0].id;
     let brushes: Vec<(ToolKind, (usize, usize), String)> = {
         let st = s.shared.lock();
-        let first = |want: &dyn Fn(&procraft_engine::brush::Brush) -> bool| {
+        let first = |want: &dyn Fn(&menrva_engine::brush::Brush) -> bool| {
             st.library
                 .iter()
                 .enumerate()
@@ -24628,7 +24628,7 @@ fn nothing_a_selection_leaves_out_changes_under_a_brush_that_moves_paint() {
 /// grain of runs and of two dual brushes' seconds, their strokes solid).
 #[test]
 fn stock_wet_brushes_laid_in_runs_come_out_as_laid_stamp_by_stamp() {
-    use procraft_engine::brush::{Brush, Rendering};
+    use menrva_engine::brush::{Brush, Rendering};
     let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return eprintln!("skipped: no GPU") };
     let side = 320u32;
     let n = side as usize;
@@ -24734,9 +24734,9 @@ fn stock_wet_brushes_laid_in_runs_come_out_as_laid_stamp_by_stamp() {
 /// brush studio) and wet paint; the session's next preview after a device lost is none too.
 #[test]
 fn a_brush_preview_on_a_lost_graphics_device_is_none_and_never_panics() {
-    use procraft_engine::brush::Rendering;
+    use menrva_engine::brush::Rendering;
     let Some(s) = session(64, 64) else { return };
-    let pick = |want: fn(&procraft_engine::brush::Brush) -> bool| {
+    let pick = |want: fn(&menrva_engine::brush::Brush) -> bool| {
         let st = s.shared.lock();
         let found =
             st.library.iter().enumerate().find_map(|(i, set)| set.brushes.iter().position(want).map(|j| (i, j)));
@@ -24749,7 +24749,7 @@ fn a_brush_preview_on_a_lost_graphics_device_is_none_and_never_panics() {
     // lost as the next is drawn: not yet seen as lost (that comes as the device is polled)
     gpu.device.destroy();
     assert!(s.brush_preview(wet.0, wet.1, 106, 32).is_none());
-    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+    let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
     assert!(gpu.is_lost());
     assert!(s.brush_preview(wet.0, wet.1, 106, 32).is_none());
     // one drawn before is kept: shown still, with nothing drawn
@@ -24804,7 +24804,7 @@ fn a_wet_stroke_goes_on_without_a_panic_when_the_graphics_device_is_lost() {
 /// brushes that drew nothing are printed (none expected) and the time it all took.
 #[test]
 fn every_stock_brush_draws_on_a_gpu_held_to_downlevel_limits_with_little_memory() {
-    let Ok(gpu) = Gpu::headless_limited(procraft_gpu::wgpu::Limits::downlevel_defaults()) else {
+    let Ok(gpu) = Gpu::headless_limited(menrva_gpu::wgpu::Limits::downlevel_defaults()) else {
         return eprintln!("skipped: no GPU");
     };
     crate::device::MEMORY_FREE.with(|m| m.set(Some(600 << 20)));
@@ -24925,12 +24925,12 @@ fn a_sample_stroke_is_kept_by_how_the_brush_looks_and_drawn_anew_once_it_changes
 /// nothing panics (a thread that couldn't be made used to).
 #[test]
 fn brush_previews_come_out_the_same_on_a_device_starved_of_memory_and_threads() {
-    use procraft_engine::brush::Rendering;
+    use menrva_engine::brush::Rendering;
     let Ok(gpu) = Gpu::headless_old() else { return eprintln!("skipped: no GPU") };
     let previews = |s: &CanvasSession| -> Vec<(String, Option<Vec<u8>>)> {
         let picks: Vec<(String, u32, u32)> = {
             let st = s.shared.lock();
-            let kinds: [fn(&procraft_engine::brush::Brush) -> bool; 3] = [
+            let kinds: [fn(&menrva_engine::brush::Brush) -> bool; 3] = [
                 |b| b.mixes_wet(),
                 |b| matches!(b.rendering, Rendering::Gradual | Rendering::Capped),
                 |b| b.grain.image.is_some() && b.secondary.is_some(),
@@ -24954,9 +24954,9 @@ fn brush_previews_come_out_the_same_on_a_device_starved_of_memory_and_threads() 
     };
     // starved first (the pictures drawn then, for both)
     crate::device::MEMORY_FREE.with(|m| m.set(Some(200 << 20)));
-    procraft_engine::par::threads_fail(true);
+    menrva_engine::par::threads_fail(true);
     let starved = previews(&session_on(gpu.clone(), 64, 64));
-    procraft_engine::par::threads_fail(false);
+    menrva_engine::par::threads_fail(false);
     crate::device::MEMORY_FREE.with(|m| m.set(None));
     let roomy = previews(&session_on(gpu.clone(), 64, 64));
     for ((name, a), (_, b)) in starved.iter().zip(&roomy) {
@@ -25034,7 +25034,7 @@ fn paced_sample_strokes_make_the_next_piece_ready_while_the_gpu_lays_one() {
 /// pictures drawn for three sets' strokes, what was let go, and how long closing took.
 #[test]
 fn the_library_closed_lets_go_of_the_pictures_its_strokes_drew() {
-    use procraft_engine::brush::{Pixels, WeakPixels};
+    use menrva_engine::brush::{Pixels, WeakPixels};
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let s = session_on(gpu, 64, 64);
     let undrawn = |s: &CanvasSession, (set, index): (u32, u32)| {
@@ -25058,7 +25058,7 @@ fn the_library_closed_lets_go_of_the_pictures_its_strokes_drew() {
     {
         let mut st = s.shared.lock();
         let mut twins: Vec<(Pixels, Pixels)> = Vec::new();
-        let mut fresh = |source: &mut Option<procraft_engine::brush::Source>| {
+        let mut fresh = |source: &mut Option<menrva_engine::brush::Source>| {
             let Some(source) = source.as_mut() else { return };
             let twin = match twins.iter().find(|(own, _)| Pixels::same(own, &source.pixels)) {
                 Some((_, twin)) => twin.clone(),
@@ -25103,7 +25103,7 @@ fn the_library_closed_lets_go_of_the_pictures_its_strokes_drew() {
     s.let_go_of_previews();
     let took = started.elapsed();
     let gone = weak.iter().filter(|w| w.upgrade().is_none()).count();
-    let side = procraft_engine::textures::TEXTURE_SIZE;
+    let side = menrva_engine::textures::TEXTURE_SIZE;
     println!(
         "{} brushes' strokes drew {} pictures, {own_undrawn} of the brushes' own still to draw; closed, {gone} let go ({:.1} MB) in {:.2} ms",
         brushes.len(),
@@ -25138,7 +25138,7 @@ fn the_library_closed_lets_go_of_the_pictures_its_strokes_drew() {
 
 #[test]
 fn brush_previews_come_out_the_same_paced_or_not() {
-    use procraft_engine::brush::Rendering;
+    use menrva_engine::brush::Rendering;
     let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return eprintln!("skipped: no GPU") };
     for gpu in [full, old] {
         let previews = |pace: bool| -> Vec<(String, Vec<u8>, u64)> {
@@ -25150,7 +25150,7 @@ fn brush_previews_come_out_the_same_paced_or_not() {
             }
             let picks: Vec<(String, u32, u32)> = {
                 let st = s.shared.lock();
-                let kinds: [fn(&procraft_engine::brush::Brush) -> bool; 4] = [
+                let kinds: [fn(&menrva_engine::brush::Brush) -> bool; 4] = [
                     |b| b.mixes_wet() && b.secondary.is_none(),
                     |b| b.mixes_wet() && b.secondary.is_some(),
                     |b| !b.mixes_wet() && b.secondary.is_some(),
@@ -25246,7 +25246,7 @@ struct BesideFrames {
 /// before it, while the library draws heavy sample strokes, unpaced and then paced; the app's
 /// thread asks for the Recent set meanwhile. Printed, and returned paced and unpaced.
 fn previews_beside_frames(gpu: Gpu, window: (u32, u32), scale: f32) -> Option<PacedAndNot> {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let ((width, height), pt) = (window, scale);
@@ -25294,7 +25294,7 @@ fn previews_beside_frames(gpu: Gpu, window: (u32, u32), scale: f32) -> Option<Pa
                         let mut st = s.shared.lock();
                         let t = Instant::now();
                         st.needs_frame = true;
-                        st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+                        st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
                         // what the GPU has queued before the frame, waited for under the hold
                         gpu.flush();
                         longest = longest.max(t.elapsed());
@@ -25375,7 +25375,7 @@ struct PacedAndNot {
 /// lines round the first.
 #[test]
 fn a_dual_brush_s_second_reaching_past_its_first_is_kept_whole_as_the_stroke_ends() {
-    use procraft_engine::brush::{Brush, Taper};
+    use menrva_engine::brush::{Brush, Taper};
     let Some(s) = session(240, 240) else { return };
     let round = |max_size: f32| Brush {
         max_size,
@@ -25439,7 +25439,7 @@ fn a_dual_brush_s_second_reaching_past_its_first_is_kept_whole_as_the_stroke_end
 /// at a few pixels is let pass.)
 #[test]
 fn wet_paint_across_many_tiles_comes_out_alike_where_copies_start_at_multiples_of_512_bytes() {
-    use procraft_engine::brush::{Brush, Rendering};
+    use menrva_engine::brush::{Brush, Rendering};
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let side = 1100u32;
     let n = side as usize;
@@ -25531,7 +25531,7 @@ fn wet_paint_across_many_tiles_comes_out_alike_where_copies_start_at_multiples_o
 /// brushes' and layers' pictures into blocks.
 #[test]
 fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_512_bytes() {
-    use procraft_engine::brush::Brush;
+    use menrva_engine::brush::Brush;
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let side = 640u32;
     let n = side as usize;
@@ -25576,7 +25576,7 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
             let set = st.library.iter().position(|set| set.name == "Inking").unwrap();
             (set as u32, 0)
         };
-        let gradual = find(&|b: &Brush| b.mixes_wet() && b.rendering == procraft_engine::brush::Rendering::Gradual);
+        let gradual = find(&|b: &Brush| b.mixes_wet() && b.rendering == menrva_engine::brush::Rendering::Gradual);
         let second = find(&|b: &Brush| b.mixes_wet() && b.secondary.is_some());
         let swing = |k: f32| {
             let at = |e: usize| {
@@ -25675,7 +25675,7 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
 /// same work a level apart from run to run (see the test above).
 #[test]
 fn wet_paint_comes_out_alike_where_copies_write_their_rows_whole() {
-    use procraft_engine::brush::{Brush, Rendering};
+    use menrva_engine::brush::{Brush, Rendering};
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let side = 900u32;
     let n = side as usize;
@@ -25758,7 +25758,7 @@ fn wet_paint_comes_out_alike_where_copies_write_their_rows_whole() {
 
 /// A picture with clear parts, wet paint over it, a stroke undone on a layer of its own, and the
 /// brushes' and the layer's pictures come out the same on a GPU whose new textures start stale
-/// (Intel's on Direct3D 12, see `procraft_gpu::StaleTextures`), each texture cleared as it is
+/// (Intel's on Direct3D 12, see `menrva_gpu::StaleTextures`), each texture cleared as it is
 /// made, as on any other. Left stale, as the app had them, the blocks of 4 by 4 a copy into a new
 /// texture writes all zero kept what the memory held: the picture's clear parts, the tiles wet
 /// paint keeps and the undo steps came out in boxes of another texture's colour, and the layer's
@@ -25766,8 +25766,8 @@ fn wet_paint_comes_out_alike_where_copies_write_their_rows_whole() {
 /// the GPU can lay the same work a level apart from run to run.
 #[test]
 fn strokes_undo_and_pictures_come_out_alike_where_new_textures_start_stale() {
-    use procraft_engine::brush::Brush;
-    use procraft_gpu::StaleTextures;
+    use menrva_engine::brush::Brush;
+    use menrva_gpu::StaleTextures;
     let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
     let side = 700u32;
     let n = side as usize;
@@ -25878,8 +25878,8 @@ fn strokes_undo_and_pictures_come_out_alike_where_new_textures_start_stale() {
 /// one of ours or a picture (the stock brushes' are the recreated stock pictures, `stock_images`).
 #[test]
 fn strokes_laid_by_their_rule_draw_alike_through_vulkan_and_direct3d() {
-    use procraft_engine::brush::{Brush, GrainMode, Rendering};
-    use procraft_gpu::wgpu::Backends;
+    use menrva_engine::brush::{Brush, GrainMode, Rendering};
+    use menrva_gpu::wgpu::Backends;
     let backends = Gpu::backends();
     let index = |b: Backends| backends.iter().position(|x| *x == b);
     let (Some(vulkan), Some(direct3d)) = (index(Backends::VULKAN), index(Backends::DX12)) else {
@@ -26136,7 +26136,7 @@ fn stroke_down(s: &CanvasSession, x: f32, y0: f32, y1: f32) {
 
 /// Layer `id`'s pixels, as the canvas has them now.
 fn layer_rgba(s: &CanvasSession, id: u64) -> Vec<u8> {
-    s.shared.lock().layer_pixels(procraft_engine::document::LayerId(id)).unwrap()
+    s.shared.lock().layer_pixels(menrva_engine::document::LayerId(id)).unwrap()
 }
 
 /// The alpha at canvas (`x`, `y`) in `rgba` (a canvas `side` wide).
@@ -26147,7 +26147,7 @@ fn alpha_in(rgba: &[u8], side: u32, x: u32, y: u32) -> u8 {
 /// The items plugin layer `id` keeps now, as its plugin hands them back to draw.
 fn vector_items(s: &CanvasSession, id: u64) -> Vec<crate::plugin_layers::Item> {
     let st = s.shared.lock();
-    let layer = st.doc.layer(procraft_engine::document::LayerId(id)).unwrap();
+    let layer = st.doc.layer(menrva_engine::document::LayerId(id)).unwrap();
     let plugin = layer.plugin.clone().unwrap();
     let data = plugin.data.clone();
     let list = st.hooks.as_ref().unwrap().on_layer(&plugin.kind, |running, index| {
@@ -26393,9 +26393,9 @@ fn a_long_press_reloads_the_selection_last_made() {
     s.redo();
     assert_eq!(mask(&s), made);
     // still selected: it stays, and no step is made
-    let steps = s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made);
+    let steps = s.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::steps_made);
     assert!(s.reload_selection());
-    assert_eq!(s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made), steps);
+    assert_eq!(s.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::steps_made), steps);
     // filled by Color Fill as the tool closes, which ends it: reloaded, it comes back
     s.select_none();
     s.select_shape(true, 20.0, 20.0, 80.0, 70.0, SelectionJoin::Add);
@@ -26479,15 +26479,15 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         s.set_brush_size(1.0);
         s.set_color(0.6, 0.2, 0.4);
         let gpu = s.shared.lock().gpu.clone()?;
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
             label: Some("window"),
-            size: procraft_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: menrva_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            dimension: menrva_gpu::wgpu::TextureDimension::D2,
             format,
-            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -26496,7 +26496,7 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         let mut frame = |s: &CanvasSession| -> bool {
             let more = {
                 let mut st = s.shared.lock();
-                st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+                st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
                 st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
             };
             let t = Instant::now();
@@ -26615,15 +26615,15 @@ fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
         crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
         s.set_brush_size(1.0);
         s.set_color(0.2, 0.6, 0.7);
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
             label: Some("window"),
-            size: procraft_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: menrva_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            dimension: menrva_gpu::wgpu::TextureDimension::D2,
             format,
-            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -26631,7 +26631,7 @@ fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
         // a frame that shows the canvas; whether stamps were left for the frames after
         let frame = |s: &CanvasSession| -> bool {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             gpu.flush();
             st.canvas.as_ref().is_some_and(|c| c.catching_up())
         };
@@ -26700,7 +26700,7 @@ fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
 /// then as a picture), on Vulkan, Direct3D 12 (WARP too) and OpenGL alike.
 #[test]
 fn the_solid_stock_brushes_lay_solid_with_smooth_edges() {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
     let side = 1024u32;
     let Some(s) = session(side, side) else { return };
     crate::big_pictures::ASIDE.with(|a| a.set(true));
@@ -26721,7 +26721,7 @@ fn the_solid_stock_brushes_lay_solid_with_smooth_edges() {
     // a frame that shows the canvas; whether another is wanted
     let frame = || {
         let mut st = s.shared.lock();
-        st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        st.draw_frame(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, started);
         let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
         drop(st);
         gpu.flush();
@@ -26761,7 +26761,7 @@ fn the_solid_stock_brushes_lay_solid_with_smooth_edges() {
                         break;
                     }
                 }
-                let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+                let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
                 let alpha = |x: u32, y: u32| f32::from(rgba[((y * side + x) * 4 + 3) as usize]);
                 // columns away from the stroke's ends, each read 130 pixels either side of its line
                 let columns = 300..724u32;
@@ -26853,15 +26853,15 @@ fn a_fast_stroke_on_a_slow_gpu_stays_under_the_pen() {
         crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
         s.set_brush_size(1.0);
         s.set_color(0.2, 0.6, 0.7);
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
             label: Some("window"),
-            size: procraft_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: menrva_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            dimension: menrva_gpu::wgpu::TextureDimension::D2,
             format,
-            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -26869,7 +26869,7 @@ fn a_fast_stroke_on_a_slow_gpu_stays_under_the_pen() {
         // a frame that shows the canvas; the dry work it left for the frames after
         let frame = |s: &CanvasSession| -> u64 {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             gpu.flush();
             st.canvas.as_ref().map_or(0, |c| c.paced_held().1)
         };
@@ -26918,7 +26918,7 @@ fn a_fast_stroke_on_a_slow_gpu_stays_under_the_pen() {
 /// no frame waits past 150 ms, and the stroke comes out as with the picture drawn ahead.
 #[test]
 fn a_stroke_begun_as_its_brushs_pictures_draw_holds_no_frame_up() {
-    use procraft_engine::brush::{Pixels, Source};
+    use menrva_engine::brush::{Pixels, Source};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -26995,7 +26995,7 @@ fn a_stroke_begun_as_its_brushs_pictures_draw_holds_no_frame_up() {
     assert_eq!(differ(&at_once, &ahead), (0, 0), "drawn otherwise than with its picture drawn ahead");
 }
 
-fn library_brush(s: &CanvasSession, wanted: impl Fn(&procraft_engine::brush::Brush) -> bool) -> Option<(u32, u32)> {
+fn library_brush(s: &CanvasSession, wanted: impl Fn(&menrva_engine::brush::Brush) -> bool) -> Option<(u32, u32)> {
     let st = s.shared.lock();
     st.library.iter().enumerate().find_map(|(set, entry)| {
         let at = entry.brushes.iter().position(&wanted)?;
@@ -27586,7 +27586,7 @@ fn the_strokes_a_selection_takes_show_their_box_and_arrows_nudge_them_with_the_s
     assert_eq!(vector_items(&s, vector)[0].transform.map(|t| (t.e, t.f)), Some((1.0, 0.0)));
     assert_eq!(vector_items(&s, vector)[1].transform, None, "the other stays");
     let moved = s.shared.lock().selection.clone().unwrap();
-    let at = |m: &procraft_engine::selection::Mask, x: u32, y: u32| m.data[(y * 160 + x) as usize];
+    let at = |m: &menrva_engine::selection::Mask, x: u32, y: u32| m.data[(y * 160 + x) as usize];
     assert_eq!((at(&moved, 5, 30), at(&moved, 6, 30), at(&selection, 5, 30)), (0, 255, 255));
     assert_eq!(s.taken_plugin_items_box()[0], corners[0] + 1.0);
     // again, down: still taken
@@ -27726,7 +27726,7 @@ fn flipping_or_cropping_the_canvas_moves_vector_strokes_as_strokes() {
     assert!(s.layers().iter().any(|l| l.id == vector && l.plugin_kind.is_some()));
     assert_eq!(vector_items(&s, vector)[0].transform.map(|t| (t.e, t.f)), Some((-40.0, 0.0)));
     assert!(s.draw_plugin_layer_again(vector));
-    let cropped = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(vector)).unwrap();
+    let cropped = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(vector)).unwrap();
     assert!(alpha_in(&cropped, 120, 20, 50) > 0, "its start now 40 pixels further left");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -27755,7 +27755,7 @@ fn a_copy_of_a_vector_layer_whose_strokes_could_not_be_read_takes_no_strokes_eit
     // as opened with its data's file gone: its pixels, and none of its strokes
     {
         let mut st = s.shared.lock();
-        let id = procraft_engine::document::LayerId(vector);
+        let id = menrva_engine::document::LayerId(vector);
         st.doc.set_plugin_data(id, None);
         st.layer_data_unread.insert(id);
     }
@@ -27985,10 +27985,10 @@ fn a_vector_layer_laid_again_goes_a_few_strokes_a_piece_and_leaves_the_driver_s_
     println!(
         "384 strokes laid again six times: at most {most} a piece (at most {}), the slowest relay {:.0} ms; the GPU's \
          mappings {before:?} before, {after:?} after",
-        procraft_gpu::STROKES_AT_ONCE,
+        menrva_gpu::STROKES_AT_ONCE,
         slowest.as_secs_f64() * 1000.0
     );
-    assert!(most > 1 && most <= procraft_gpu::STROKES_AT_ONCE, "a piece laid {most} strokes");
+    assert!(most > 1 && most <= menrva_gpu::STROKES_AT_ONCE, "a piece laid {most} strokes");
     if let (Some(before), Some(after)) = (before, after) {
         assert!(after.saturating_sub(before) < 10_000, "the GPU's mappings went from {before} to {after}");
     }
@@ -27996,32 +27996,32 @@ fn a_vector_layer_laid_again_goes_a_few_strokes_a_piece_and_leaves_the_driver_s_
 }
 
 /// A window-sized picture drawn into and read back, and how to draw a frame into it.
-fn frame_target(s: &CanvasSession, side: u32) -> (procraft_gpu::wgpu::Texture, procraft_gpu::Gpu) {
+fn frame_target(s: &CanvasSession, side: u32) -> (menrva_gpu::wgpu::Texture, menrva_gpu::Gpu) {
     let gpu = s.shared.lock().gpu.clone().unwrap();
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("window"),
-        size: procraft_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
-        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | procraft_gpu::wgpu::TextureUsages::COPY_SRC,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
+        format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT | menrva_gpu::wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     (texture, gpu)
 }
 
 /// A frame drawn into `texture` (`side` square), read back.
-fn framed(s: &CanvasSession, texture: &procraft_gpu::wgpu::Texture, gpu: &procraft_gpu::Gpu, side: u32) -> Vec<u8> {
+fn framed(s: &CanvasSession, texture: &menrva_gpu::wgpu::Texture, gpu: &menrva_gpu::Gpu, side: u32) -> Vec<u8> {
     let view = texture.create_view(&Default::default());
-    let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-    s.draw(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, std::time::Instant::now());
-    procraft_gpu::read_texture(gpu, texture, side, side).unwrap()
+    let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+    s.draw(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+    menrva_gpu::read_texture(gpu, texture, side, side).unwrap()
 }
 
 #[test]
 fn signed_view_navigation_prerequisite_frames_pick_point_input_and_keeps_artwork() {
-    use procraft_engine::geom::Vec2;
+    use menrva_engine::geom::Vec2;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     let Some(gpu)=headless_gpu() else {
         eprintln!("SIGNED VIEW OWNER SKIPPED: no headless GPU");
@@ -28156,7 +28156,7 @@ fn the_window_shows_canvas_pixels_as_squares_from_100_percent_and_smoothed_short
     let greys = |per_point: f32, percent: f32| {
         s.set_display_scale(per_point);
         let zoom = per_point * percent / 100.0;
-        s.shared.lock().view = View::centred(procraft_engine::geom::Vec2::new(8.0, 8.0), zoom, 0.0, (side, side));
+        s.shared.lock().view = View::centred(menrva_engine::geom::Vec2::new(8.0, 8.0), zoom, 0.0, (side, side));
         let shown = framed(&s, &texture, &gpu, side);
         let half = 8.0 * zoom;
         let (from, to) = ((32.0 - half) as u32 + 2, (32.0 + half).min(64.0) as u32 - 2);
@@ -28191,7 +28191,7 @@ fn smooth_when_zoomed_shows_the_canvas_smoothed_at_400_percent_and_what_is_expor
     let side = 64;
     let (texture, gpu) = frame_target(&s, side);
     s.set_display_scale(2.0);
-    s.shared.lock().view = View::centred(procraft_engine::geom::Vec2::new(8.0, 8.0), 8.0, 0.0, (side, side));
+    s.shared.lock().view = View::centred(menrva_engine::geom::Vec2::new(8.0, 8.0), 8.0, 0.0, (side, side));
     // View tools as the app comes with it, Smooth when zoomed its one feature on
     let dir = std::env::temp_dir().join(format!("procraft-smooth-zoom-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -28270,7 +28270,7 @@ fn smooth_when_zoomed_shows_the_canvas_smoothed_at_400_percent_and_what_is_expor
 
 /// Whether the canvas shows its plugins' layers drawn sharp now.
 fn shows_sharp(s: &CanvasSession) -> bool {
-    s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::shows_sharp)
+    s.shared.lock().canvas.as_deref().is_some_and(menrva_gpu::Canvas::shows_sharp)
 }
 
 /// How many of the `block` × `block` squares of `rgba` (`side` wide) aren't one colour.
@@ -28345,8 +28345,8 @@ fn zoomed_in_a_vector_layer_shows_sharp_once_the_view_settles_and_as_it_was_else
     // again, it is made again with it
     stroke_line(&s, (60.0, 300.0), (200.0, 250.0));
     let view = texture.create_view(&Default::default());
-    let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-    let after = s.draw(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, std::time::Instant::now());
+    let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+    let after = s.draw(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
     assert!(!shows_sharp(&s));
     assert!(after.is_some_and(|due| due <= std::time::Duration::from_millis(200)), "{after:?}");
     settle();
@@ -28525,7 +28525,7 @@ fn on_a_vector_layer_a_soft_mask_hides_half_and_the_smudge_tool_nudges_strokes()
     let middle =
         items[1].samples.iter().min_by(|a, b| (a.pos.x - 80.0).abs().total_cmp(&(b.pos.x - 80.0).abs())).unwrap();
     assert!(middle.pos.y > 115.0, "pushed down: {:?}", middle.pos);
-    assert_eq!(items[1].samples[0].pos, procraft_engine::geom::Vec2::new(10.0, 110.0), "its end kept");
+    assert_eq!(items[1].samples[0].pos, menrva_engine::geom::Vec2::new(10.0, 110.0), "its end kept");
     assert_eq!(items[0].samples, vector_items(&s, vector)[0].samples, "the first untouched");
     let nudged = layer_rgba(&s, vector);
     assert!(alpha_in(&nudged, 160, 80, 120) > 0 && alpha_in(&nudged, 160, 80, 110) < alpha_in(&drawn, 160, 80, 110));
@@ -28579,8 +28579,8 @@ type ZoomedVectors = (
     std::sync::Arc<crate::Plugins>,
     String,
     u64,
-    procraft_gpu::wgpu::Texture,
-    procraft_gpu::Gpu,
+    menrva_gpu::wgpu::Texture,
+    menrva_gpu::Gpu,
 );
 
 /// A vector layer of `n` strokes on a `side` square canvas shown in a window twice as big (each
@@ -28605,7 +28605,7 @@ fn zoomed_vector_strokes(n: u32, side: u32, name: &str) -> Option<ZoomedVectors>
 }
 
 /// Frames drawn till the sharp picture shows (at most `most`): how many it took.
-fn frames_till_sharp(s: &CanvasSession, texture: &procraft_gpu::wgpu::Texture, gpu: &Gpu, side: u32, most: u32) -> u32 {
+fn frames_till_sharp(s: &CanvasSession, texture: &menrva_gpu::wgpu::Texture, gpu: &Gpu, side: u32, most: u32) -> u32 {
     let mut frames = 0;
     while !shows_sharp(s) && frames < most {
         framed(s, texture, gpu, side);
@@ -28741,20 +28741,20 @@ fn wavy_stroke(s: &CanvasSession, k: u32, w: f32, h: f32) {
 fn artworks_opened_and_closed_one_after_another_leave_nothing_behind() {
     let Ok(gpu) = Gpu::headless() else { return };
     let (w, h) = (480u32, 320u32);
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("window"),
-        size: procraft_gpu::wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
-        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
+        format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let frame = |s: &CanvasSession| {
-        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, (w, h), procraft_engine::profile::Profile::Srgb, std::time::Instant::now());
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (w, h), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
     };
     let root = std::env::temp_dir().join(format!("procraft-one-after-another-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -28848,7 +28848,7 @@ fn a_vector_layer_keeps_its_data_for_undo_once_and_only_while_the_canvas_keeps_t
         assert!(steps < 110, "{steps} kept");
         assert!(st.layer_steps.iter().all(|step| canvas.keeps_step(step.made())));
         // far less than a copy of the data for each
-        let whole = st.doc.layer(procraft_engine::document::LayerId(vector)).unwrap().plugin.as_ref().unwrap();
+        let whole = st.doc.layer(menrva_engine::document::LayerId(vector)).unwrap().plugin.as_ref().unwrap();
         let whole = whole.data.as_ref().unwrap().len();
         let held = crate::plugin_layers::steps_bytes(&st.layer_steps);
         eprintln!("{steps} steps hold {held} bytes of a layer's data of {whole}");
@@ -28880,7 +28880,7 @@ fn flips_undone_put_every_vector_layer_s_items_back_however_many_changes_they_ma
     let data = || -> Vec<Option<Vec<u8>>> {
         let st = s.shared.lock();
         let of = |id: &u64| {
-            let layer = st.doc.layer(procraft_engine::document::LayerId(*id)).unwrap();
+            let layer = st.doc.layer(menrva_engine::document::LayerId(*id)).unwrap();
             layer.plugin.as_ref().unwrap().data.as_deref().cloned()
         };
         layers.iter().map(of).collect()
@@ -28980,14 +28980,14 @@ fn a_long_session_keeps_the_app_s_thread_quick() {
             let mut worst = Duration::ZERO;
             // an offscreen target the window's size, drawn into as the window is
             let target = s.shared.lock().gpu.as_ref().map(|g| {
-                g.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+                g.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
                     label: Some("probe target"),
-                    size: procraft_gpu::wgpu::Extent3d { width: 1080, height: 2340, depth_or_array_layers: 1 },
+                    size: menrva_gpu::wgpu::Extent3d { width: 1080, height: 2340, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: procraft_gpu::wgpu::TextureDimension::D2,
-                    format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-                    usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    dimension: menrva_gpu::wgpu::TextureDimension::D2,
+                    format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                    usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 })
             });
@@ -29000,9 +29000,9 @@ fn a_long_session_keeps_the_app_s_thread_quick() {
                     if let Some(v) = view.as_ref() {
                         st.draw_frame(
                             v,
-                            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
                             (1080, 2340),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             began_render,
                         );
                     }
@@ -29272,13 +29272,13 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     // its left half; and a group holding a green block
     let red = a.paste(block(100, (10, 10, 60, 60), [255, 0, 0, 255])).unwrap();
     let blue = a.paste(block(100, (20, 20, 80, 80), [0, 0, 255, 255])).unwrap();
-    assert!(a.set_layer_blend(blue, procraft_engine::document::BlendMode::Multiply.id()));
+    assert!(a.set_layer_blend(blue, menrva_engine::document::BlendMode::Multiply.id()));
     assert!(a.set_layer_opacity(blue, 0.5, true));
     assert!(a.set_layer_clipped(blue, true));
     let mask = a.add_mask(blue).unwrap();
     a.shared.lock().rewrite_layer(
-        procraft_engine::document::LayerId(mask),
-        procraft_engine::geom::IRect::new(0, 0, 50, 100),
+        menrva_engine::document::LayerId(mask),
+        menrva_engine::geom::IRect::new(0, 0, 50, 100),
         [0, 0, 0, 255].repeat(50 * 100),
     );
     let green = a.paste(block(100, (70, 0, 100, 30), [0, 255, 0, 255])).unwrap();
@@ -29309,7 +29309,7 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     assert_eq!((mine(2).kind, mine(2).parent), (LayerType::Mask, Some(mine(3).id)));
     let (b_green, b_mask, b_blue, b_red) = (mine(1).id, mine(2).id, mine(3).id, mine(4).id);
     let blue_there = mine(3);
-    assert_eq!(blue_there.blend, procraft_engine::document::BlendMode::Multiply.id());
+    assert_eq!(blue_there.blend, menrva_engine::document::BlendMode::Multiply.id());
     assert_eq!((blue_there.opacity, blue_there.clipped), (0.5, true));
     assert!(mine(3).picked && mine(4).picked);
     assert_eq!(
@@ -29383,7 +29383,7 @@ fn layers_from_a_canvas_of_another_size_are_centred_and_fitted_together() {
 /// [`SUBOPTIMAL`]), counting the configures asked for; the screen's refreshes as `refreshes` has
 /// them (told afresh each time asked), and when each frame was presented.
 struct TestScreen {
-    texture: procraft_gpu::wgpu::Texture,
+    texture: menrva_gpu::wgpu::Texture,
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
     configures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refreshes: Option<crate::pacing::Timeline>,
@@ -29396,19 +29396,19 @@ const OUTDATED: u8 = 2;
 const SUBOPTIMAL: u8 = 3;
 
 impl crate::frame_loop::Screen for TestScreen {
-    type Image = procraft_gpu::wgpu::Texture;
+    type Image = menrva_gpu::wgpu::Texture;
 
     fn configure(
         &mut self,
         _gpu: &Gpu,
         _size: (u32, u32),
         _wide: bool,
-    ) -> Option<(procraft_gpu::wgpu::TextureFormat, procraft_engine::profile::Profile)> {
+    ) -> Option<(menrva_gpu::wgpu::TextureFormat, menrva_engine::profile::Profile)> {
         self.configures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some((procraft_gpu::wgpu::TextureFormat::Rgba8Unorm, procraft_engine::profile::Profile::Srgb))
+        Some((menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, menrva_engine::profile::Profile::Srgb))
     }
 
-    fn acquire(&mut self) -> crate::frame_loop::Acquired<procraft_gpu::wgpu::Texture> {
+    fn acquire(&mut self) -> crate::frame_loop::Acquired<menrva_gpu::wgpu::Texture> {
         use crate::frame_loop::Acquired;
         match self.mode.load(std::sync::atomic::Ordering::Relaxed) {
             NO_IMAGE => Acquired::Unavailable,
@@ -29418,11 +29418,11 @@ impl crate::frame_loop::Screen for TestScreen {
         }
     }
 
-    fn view(&self, image: &procraft_gpu::wgpu::Texture) -> procraft_gpu::wgpu::TextureView {
+    fn view(&self, image: &menrva_gpu::wgpu::Texture) -> menrva_gpu::wgpu::TextureView {
         image.create_view(&Default::default())
     }
 
-    fn present(&mut self, _image: procraft_gpu::wgpu::Texture) {
+    fn present(&mut self, _image: menrva_gpu::wgpu::Texture) {
         self.presented.lock().unwrap().push(std::time::Instant::now());
     }
 
@@ -29471,14 +29471,14 @@ pub(crate) fn run_loop(s: &CanvasSession, mode: u8) -> LoopRunning {
 pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::Timeline>) -> LoopRunning {
     let size = s.shared.lock().window_size;
     let gpu = s.shared.lock().gpu.clone().unwrap();
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("window"),
-        size: procraft_gpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
-        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
+        format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(mode));
@@ -29778,7 +29778,7 @@ fn a_pad_being_drawn_again_shows_no_frame_until_it_is_done() {
 /// free. `on_acquire` runs as each image is given, the canvas not held by the loop meanwhile (as
 /// while it waits for one).
 struct Swapchain {
-    texture: procraft_gpu::wgpu::Texture,
+    texture: menrva_gpu::wgpu::Texture,
     images: u32,
     free: std::sync::Arc<std::sync::atomic::AtomicU32>,
     lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -29788,7 +29788,7 @@ struct Swapchain {
 
 /// An image of a [`Swapchain`]: lost to it if dropped unshown.
 struct SwapImage {
-    texture: procraft_gpu::wgpu::Texture,
+    texture: menrva_gpu::wgpu::Texture,
     shown: bool,
     lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
@@ -29809,9 +29809,9 @@ impl crate::frame_loop::Screen for Swapchain {
         _gpu: &Gpu,
         _size: (u32, u32),
         _wide: bool,
-    ) -> Option<(procraft_gpu::wgpu::TextureFormat, procraft_engine::profile::Profile)> {
+    ) -> Option<(menrva_gpu::wgpu::TextureFormat, menrva_engine::profile::Profile)> {
         self.free.store(self.images, std::sync::atomic::Ordering::SeqCst);
-        Some((procraft_gpu::wgpu::TextureFormat::Rgba8Unorm, procraft_engine::profile::Profile::Srgb))
+        Some((menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, menrva_engine::profile::Profile::Srgb))
     }
 
     fn acquire(&mut self) -> crate::frame_loop::Acquired<SwapImage> {
@@ -29834,7 +29834,7 @@ impl crate::frame_loop::Screen for Swapchain {
         })
     }
 
-    fn view(&self, image: &SwapImage) -> procraft_gpu::wgpu::TextureView {
+    fn view(&self, image: &SwapImage) -> menrva_gpu::wgpu::TextureView {
         image.texture.create_view(&Default::default())
     }
 
@@ -29891,14 +29891,14 @@ impl Drop for SwapchainRunning {
 fn run_swapchain(s: &CanvasSession, images: u32, on_acquire: impl FnMut() + Send + 'static) -> SwapchainRunning {
     let size = s.shared.lock().window_size;
     let gpu = s.shared.lock().gpu.clone().unwrap();
-    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
         label: Some("swapchain image"),
-        size: procraft_gpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: menrva_gpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: procraft_gpu::wgpu::TextureDimension::D2,
-        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+        dimension: menrva_gpu::wgpu::TextureDimension::D2,
+        format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let lost = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -30552,7 +30552,7 @@ fn paint_laid_in_place_with_a_timed_start_taper_ends_without_laying_its_start_ag
         orientation: 0.8,
         ..sample(30.0 + k as f32 * 1.8, 256.0 + (k as f32 * 0.03).sin() * 150.0, k as f64 * 4.17)
     };
-    let timed = |b: &procraft_engine::brush::Brush| b.pen_taper.start > 0.0 && b.setting("classic_taper") < 0.5;
+    let timed = |b: &menrva_engine::brush::Brush| b.pen_taper.start > 0.0 && b.setting("classic_taper") < 0.5;
     for name in TIMED_START_WET {
         // the layer, the dispatches at its end, and whether it held its start: ended as it ends, laid
         // again from scratch (no marks to go back to), or all of it laid again whole
@@ -30639,7 +30639,7 @@ fn a_wet_dual_brushs_second_is_put_together_in_its_paints_window_as_in_one_of_it
             s.set_brush_size(size);
             s.set_color(0.2, 0.5, 0.3);
             s.shared.lock().canvas.as_mut()?.join_synthesis(joined);
-            let windows = || s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::smudge_windows);
+            let windows = || s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::smudge_windows);
             let before = windows();
             let mut frames = Vec::new();
             s.stroke_begin(PointerKind::Stylus, vec![point(0)]);
@@ -30699,9 +30699,9 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
         let frame = || {
             let _ = s.draw(
                 &view,
-                procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
                 (window, window),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 std::time::Instant::now(),
             );
         };
@@ -30827,7 +30827,7 @@ fn a_thin_stroke_painting_in_place_keeps_thin_tiles_and_comes_out_the_same() {
             let gl = s.shared.lock().gpu.as_ref()?.is_gl();
             picture(&s);
             let held =
-                |s: &CanvasSession| s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::texture_bytes);
+                |s: &CanvasSession| s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::texture_bytes);
             let before = held(&s);
             let (mut most, mut tile) = (0, 0);
             s.stroke_begin(PointerKind::Stylus, vec![point(0)]);
@@ -30939,26 +30939,26 @@ fn a_fast_scribble_of_a_big_wet_brush_keeps_its_frames_and_memory_bounded() {
         let (s, stop) = (s.clone(), stop.clone());
         std::thread::spawn(move || {
             let gpu = s.shared.lock().gpu.clone().unwrap();
-            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-            let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+            let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            let texture = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
                 label: Some("window"),
-                size: procraft_gpu::wgpu::Extent3d { width: side, height, depth_or_array_layers: 1 },
+                size: menrva_gpu::wgpu::Extent3d { width: side, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: procraft_gpu::wgpu::TextureDimension::D2,
+                dimension: menrva_gpu::wgpu::TextureDimension::D2,
                 format,
-                usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             let view = texture.create_view(&Default::default());
             let (mut held, mut whole, mut most_bytes) = (Vec::new(), Vec::new(), 0u64);
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                s.draw(&view, format, (side, height), procraft_engine::profile::Profile::Srgb, started);
+                s.draw(&view, format, (side, height), menrva_engine::profile::Profile::Srgb, started);
                 held.push(started.elapsed());
                 gpu.flush();
                 whole.push(started.elapsed());
-                let bytes = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::texture_bytes);
+                let bytes = s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::texture_bytes);
                 most_bytes = most_bytes.max(bytes);
                 std::thread::sleep(Duration::from_millis(8).saturating_sub(started.elapsed()));
             }
@@ -31339,8 +31339,8 @@ fn draw_frames(
                     gap = gap.max(started - at);
                 }
                 last = Some(started);
-                let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
-                s.draw(&view, format, (1600, 1600), procraft_engine::profile::Profile::Srgb, started);
+                let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+                s.draw(&view, format, (1600, 1600), menrva_engine::profile::Profile::Srgb, started);
                 // shown once the GPU has drawn it, waited for a moment at a time as a present
                 // waits (a wait inside the device would hold it, and everything after, meanwhile)
                 let (done, drawn) = std::sync::mpsc::channel();
@@ -31348,7 +31348,7 @@ fn draw_frames(
                     let _ = done.send(());
                 });
                 while drawn.try_recv().is_err() {
-                    let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+                    let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 longest = longest.max(started.elapsed());
@@ -31879,7 +31879,7 @@ fn a_stroke_painting_in_place_shows_its_tip_and_comes_out_as_without_it() {
 
 /// A hard edge (opaque black on the left half, clear on the right) on the current layer of a
 /// `side` square canvas, and that layer.
-fn hard_edge(s: &CanvasSession, side: u32) -> procraft_engine::document::LayerId {
+fn hard_edge(s: &CanvasSession, side: u32) -> menrva_engine::document::LayerId {
     let picture: Vec<u8> =
         (0..side * side).flat_map(|i| if i % side < side / 2 { [0, 0, 0, 255] } else { [0; 4] }).collect();
     let mut guard = s.shared.lock();
@@ -31893,7 +31893,7 @@ fn hard_edge(s: &CanvasSession, side: u32) -> procraft_engine::document::LayerId
 /// How far a blur spread the hard edge along the middle row of `layer` (a `side` square), read
 /// as it shows while the adjustment is open (reading it through the session would keep it): the
 /// standard deviation of the drops in alpha from pixel to pixel, which are the blur's own kernel.
-fn edge_spread(s: &CanvasSession, layer: procraft_engine::document::LayerId, side: u32) -> f32 {
+fn edge_spread(s: &CanvasSession, layer: menrva_engine::document::LayerId, side: u32) -> f32 {
     let rgba = {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
@@ -31934,7 +31934,7 @@ fn the_gaussian_blur_spreads_an_edge_as_far_as_its_sigma_on_any_canvas() {
             assert!((s.adjustment_shown().amount - a).abs() < 1e-6);
             let measured = edge_spread(&s, layer, side);
             s.adjustment_end(false);
-            let (before, now) = (procraft_engine::selection::feather_radius(a), gaussian_blur_sigma(a));
+            let (before, now) = (menrva_engine::selection::feather_radius(a), gaussian_blur_sigma(a));
             println!("{side:6} {a:7.3} {before:12.3} {now:10.3} {measured:9.3}");
             assert!((measured - now).abs() <= 0.04 * now + 0.15, "{side} {a}: {measured} against {now}");
         }
@@ -31949,7 +31949,7 @@ fn the_gaussian_blur_spreads_an_edge_as_far_as_its_sigma_on_any_canvas() {
 fn the_gaussian_blur_painted_on_reads_its_pyramid_and_on_the_layer_its_sigma() {
     use crate::adjust::gaussian_blur_sigma;
     use crate::adjust_menu::Adjustment;
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let Some(s) = session(64, 64) else { return };
     s.adjustment_start(Adjustment::GaussianBlur);
     s.adjustment_amount_by(0.2);
@@ -32086,7 +32086,7 @@ fn a_combined_brush_comes_apart_after_the_studio_and_a_reload_in_any_set() {
 #[test]
 fn a_dragged_blur_is_drawn_at_a_part_of_the_canvas_by_its_amount() {
     use crate::adjust::{PerspectiveKind, dragged_divisor, perspective};
-    use procraft_gpu::Filter;
+    use menrva_gpu::Filter;
     let motion = |amount: f32| dragged_divisor(&Filter::Motion { along: [amount * 256.0 * 0.6, amount * 256.0 * 0.8] });
     assert_eq!([motion(0.0), motion(0.1), motion(0.4), motion(0.5), motion(0.8), motion(1.0)], [1, 1, 1, 2, 2, 3]);
     for kind in [PerspectiveKind::Positional, PerspectiveKind::Directional] {
@@ -32221,9 +32221,9 @@ fn a_dragged_blur_costs() {
     let draw = || {
         s.draw(
             &view,
-            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
             (1600, 1600),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             Instant::now(),
         );
         let (done, drawn) = std::sync::mpsc::channel();
@@ -32231,7 +32231,7 @@ fn a_dragged_blur_costs() {
             let _ = done.send(());
         });
         while drawn.try_recv().is_err() {
-            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_micros(100));
         }
     };
@@ -32389,7 +32389,7 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
 #[test]
 fn view_study_is_transient_and_keeps_legacy_grey_and_display_profile_preference() {
     use crate::ViewStudy;
-    use procraft_engine::profile::Profile;
+    use menrva_engine::profile::Profile;
     let s = CanvasSession::new(8,8);
     assert_eq!(s.view_study(),ViewStudy::Off);assert!(!s.grey_view());
     assert!(s.set_new_profile(Profile::DisplayP3.name().to_owned()));
@@ -32451,7 +32451,7 @@ fn view_study_actual_paint_pick_png_history_and_save_unchanged() {
 fn scientific_canvas_actual_native_profiles_readback_and_nonmutation(){
     use crate::{ScientificSnapshot,ScientificSnapshotError,ScientificSource,ScientificRoute};
     use crate::scientific_analysis::{self,AnalysisOptions,Region,Encoding};
-    use procraft_engine::profile::Profile;
+    use menrva_engine::profile::Profile;
     use std::time::Instant;
     let gpu=Gpu::headless().expect("Scientific Atelier qualification requires an actual GPU backend");
     let info=gpu.adapter.get_info();
@@ -32465,7 +32465,7 @@ fn scientific_canvas_actual_native_profiles_readback_and_nonmutation(){
     for (i,(name,route)) in [
         (Profile::Srgb.name(),ScientificRoute::BuiltinSrgb),
         (Profile::DisplayP3.name(),ScientificRoute::P3ToSrgb),
-        (procraft_engine::cmyk::NAME,ScientificRoute::PressProofP3ToSrgb),
+        (menrva_engine::cmyk::NAME,ScientificRoute::PressProofP3ToSrgb),
     ].into_iter().enumerate(){
         let s=session_on(gpu.clone(),64,64);
         assert!(s.set_new_profile(name.to_owned()));
@@ -32481,7 +32481,7 @@ fn scientific_canvas_actual_native_profiles_readback_and_nonmutation(){
         let view=window_view(&s,64);
         let draw=||{
             for _ in 0..2{
-                s.draw(&view,procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,(64,64),
+                s.draw(&view,menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,(64,64),
                     if route==ScientificRoute::BuiltinSrgb{Profile::Srgb}else{Profile::DisplayP3},
                     Instant::now());
                 gpu.flush();

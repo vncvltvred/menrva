@@ -1,7 +1,7 @@
 //! Desktop-native workspaces. No document, plugin, brush or legacy preference
 //! mutation here. The store is optional; absent means the original UI.
 use egui::{Context, Id, Order, Sense, UiBuilder};
-use procraft_core::{BarLayout, PanelLayout, tr};
+use menrva_core::{BarLayout, PanelLayout, tr};
 use std::{
     collections::BTreeMap,
     io::Read as _,
@@ -117,7 +117,7 @@ impl Preset {
         };
         // Canonicalize using the actual owner, not a second geometry grammar.
         let p = PanelLayout::new();
-        p.read_kept(procraft_core::panel_layout_key(), panels.to_owned());
+        p.read_kept(menrva_core::panel_layout_key(), panels.to_owned());
         Snapshot { bars: String::new(), panels: p.kept(), sidebar }
     }
 }
@@ -181,7 +181,7 @@ impl Snapshot {
         let b = BarLayout::new();
         b.read_kept(self.bars.clone());
         let p = PanelLayout::new();
-        p.read_kept(procraft_core::panel_layout_key(), self.panels.clone());
+        p.read_kept(menrva_core::panel_layout_key(), self.panels.clone());
         b.kept() == self.bars && p.kept() == self.panels
     }
     fn fields(&self) -> String {

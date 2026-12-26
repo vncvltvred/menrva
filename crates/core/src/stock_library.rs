@@ -5,10 +5,10 @@
 
 use std::sync::{Arc, LazyLock};
 
-use procraft_engine::brush::{Notches, PressureCurve};
-use procraft_engine::brushfile::{BrushFile, StandIn, Texture};
-use procraft_engine::geom::Vec2;
-use procraft_engine::library::{BrushSet, SHELF, library};
+use menrva_engine::brush::{Notches, PressureCurve};
+use menrva_engine::brushfile::{BrushFile, StandIn, Texture};
+use menrva_engine::geom::Vec2;
+use menrva_engine::library::{BrushSet, SHELF, library};
 
 /// How many sets of ours from before ship first: kept libraries know their brushes by these places,
 /// so the stock sets come after them.
@@ -44,7 +44,7 @@ pub(crate) struct StockBrush {
     pub(crate) roughness: Option<StandIn>,
     pub(crate) sliders: [Option<[f32; 2]>; 3],
     /// Where its Pressure slider starts for painting, smudging and erasing, where the phone's
-    /// files set one (see [`procraft_engine::brush::Brush::pressures`]).
+    /// files set one (see [`menrva_engine::brush::Brush::pressures`]).
     pub(crate) pressures: [Option<f32>; 3],
     pub(crate) second: Option<&'static StockBrush>,
 }
@@ -127,7 +127,7 @@ pub(crate) fn prepare() {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::variant::{fnv, moved, range, shifted};
+    use menrva_engine::variant::{fnv, moved, range, shifted};
 
     use super::*;
 
@@ -198,12 +198,12 @@ mod tests {
     /// unknown one stood in as none when written use its recreated image if one ships now.
     #[test]
     fn stock_brushes_on_the_blank_grain_or_none_draw_with_a_white_one() {
-        use procraft_engine::brush::Brush;
-        use procraft_engine::brushfile::Pick;
+        use menrva_engine::brush::Brush;
+        use menrva_engine::brushfile::Pick;
         let white = |b: &Brush| {
             b.grain.image.is_none() && b.grain.source.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == 255))
         };
-        let blank_key = procraft_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN);
+        let blank_key = menrva_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN);
         let sets = shipped();
         let made = sets[LEGACY_SETS..].iter().flat_map(|s| &s.brushes);
         let kept = crate::stock_brushes::SETS.iter().flat_map(|s| s.brushes);
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn brushes_standing_in_for_the_same_image_share_its_pixels() {
         let sets = shipped();
-        let mut by_id: std::collections::HashMap<(u64, Option<u64>), &procraft_engine::brush::Pixels> =
+        let mut by_id: std::collections::HashMap<(u64, Option<u64>), &menrva_engine::brush::Pixels> =
             std::collections::HashMap::new();
         let mut shared = 0;
         for b in sets[LEGACY_SETS..].iter().flat_map(|s| &s.brushes) {
@@ -250,7 +250,7 @@ mod tests {
                 assert!(source.stand_in_for.is_some(), "{}", b.name);
                 match by_id.get(&(source.id, source.stand_in_for)) {
                     Some(first) => {
-                        assert!(procraft_engine::brush::Pixels::same(first, &source.pixels), "{}", b.name);
+                        assert!(menrva_engine::brush::Pixels::same(first, &source.pixels), "{}", b.name);
                         shared += 1;
                     }
                     None => {
@@ -353,8 +353,8 @@ mod tests {
         let grain = named(&file.grain).map(|(n, inv)| crate::brush_files::grain_stand_in(&n, inv, preview.as_deref()));
         let material = |t: &Texture| {
             named(t).map(|(n, inv)| StandIn {
-                pick: procraft_engine::brushfile::Pick::Ours(crate::brush_files::material_stand_in(&n)),
-                key: procraft_engine::textures::stock_key(&n),
+                pick: menrva_engine::brushfile::Pick::Ours(crate::brush_files::material_stand_in(&n)),
+                key: menrva_engine::textures::stock_key(&n),
                 inverted: inv,
             })
         };
@@ -374,7 +374,7 @@ mod tests {
     }
 
     fn look(s: &Option<StandIn>) -> String {
-        use procraft_engine::brushfile::Pick;
+        use menrva_engine::brushfile::Pick;
         let Some(s) = s else { return "None".to_owned() };
         let pick = match s.pick {
             Pick::Round(h) => format!("Round({h:?})"),
@@ -443,7 +443,7 @@ mod tests {
     /// row for each library, set and brush in the order they go in). Each brush is its own variant
     /// (see [`variant`]), its images our stand-ins. With `STOCK_PHONE_SETS` (the phone's folder of
     /// the same sets), each brush takes where its Pressure slider starts from the phone's file of it,
-    /// and nothing else. `cargo test -p procraft-core --lib write_stock_brushes -- --ignored`.
+    /// and nothing else. `cargo test -p menrva-core --lib write_stock_brushes -- --ignored`.
     #[test]
     #[ignore]
     fn write_stock_brushes() {
@@ -478,13 +478,13 @@ mod tests {
                             continue;
                         }
                         let bytes = std::fs::read(&path).unwrap();
-                        let zip = procraft_engine::zip::ZipReader::new(&bytes).unwrap();
+                        let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
                         let carried: Vec<(String, Vec<u8>)> = zip
                             .names()
                             .filter(|n| n.ends_with(".png") || n.ends_with(".jpg"))
                             .map(|n| (n.rsplit('/').next().unwrap_or(n).to_owned(), zip.read(n).unwrap()))
                             .collect();
-                        files.push((procraft_engine::brushfile::read(&bytes).unwrap(), carried));
+                        files.push((menrva_engine::brushfile::read(&bytes).unwrap(), carried));
                     }
                     folder = Some((dir, files));
                     phone_folder = phone.as_ref().map_or_else(Vec::new, |phone| {
@@ -492,7 +492,7 @@ mod tests {
                             .unwrap()
                             .map(|entry| entry.unwrap().path())
                             .filter(|path| path.extension().is_some_and(|e| e == "brush"))
-                            .map(|path| procraft_engine::brushfile::read(&std::fs::read(path).unwrap()).unwrap())
+                            .map(|path| menrva_engine::brushfile::read(&std::fs::read(path).unwrap()).unwrap())
                             .collect()
                     });
                     sets.push((ours.to_owned(), Vec::new()));
@@ -562,9 +562,9 @@ mod tests {
              #![cfg_attr(rustfmt, rustfmt_skip)]\n\
              // (measured values, some of which only look like constants)\n\
              #![allow(clippy::approx_constant)]\n\n\
-             use procraft_engine::brush::PressureCurve as C;\n\
-             use procraft_engine::brushfile::Pick::*;\n\
-             use procraft_engine::brushfile::StandIn as S;\n\n\
+             use menrva_engine::brush::PressureCurve as C;\n\
+             use menrva_engine::brushfile::Pick::*;\n\
+             use menrva_engine::brushfile::StandIn as S;\n\n\
              use crate::stock_library::{StockBrush as B, StockSet};\n\n\
              /// A straight curve.\nconst L: &[[f32; 2]] = &[[0.0, 0.0], [1.0, 1.0]];\n\n",
         );
@@ -627,7 +627,7 @@ mod tests {
     }
 
     /// What to do when the folder isn't as the Legacy set is.
-    const REWRITE: &str = "write them again: cargo test -p procraft-core --lib write_legacy_brushes -- --ignored";
+    const REWRITE: &str = "write them again: cargo test -p menrva-core --lib write_legacy_brushes -- --ignored";
 
     /// Each set the Legacy set's brushes came in, in the order it holds them: its name, the place
     /// of its first brush in the Legacy set, and how many it has.
@@ -655,16 +655,16 @@ mod tests {
     /// Writes the Legacy set's brushes into `legacy-brushes/` as set files, one for each set they
     /// came in, as the app shares a set (their previews drawn on the GPU), each named after its set
     /// (`Spray Paint.brushset`). Written again, a file comes out the same but for the previews
-    /// another GPU draws. `cargo test -p procraft-core --lib write_legacy_brushes -- --ignored`.
+    /// another GPU draws. `cargo test -p menrva-core --lib write_legacy_brushes -- --ignored`.
     #[test]
     #[ignore]
     fn write_legacy_brushes() {
-        let gpu = procraft_gpu::Gpu::headless().expect("the previews are drawn on a GPU");
+        let gpu = menrva_gpu::Gpu::headless().expect("the previews are drawn on a GPU");
         let session = crate::CanvasSession::new(200, 200);
         {
             let mut st = session.shared.lock();
             st.window_size = (200, 200);
-            st.view = Some(procraft_engine::view::View::fit((200, 200), (200, 200)));
+            st.view = Some(menrva_engine::view::View::fit((200, 200), (200, 200)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -705,9 +705,9 @@ mod tests {
         let mut brushes = 0;
         for (name, first, count) in sets {
             let kept = std::fs::read(legacy_folder().join(format!("{name}.brushset"))).unwrap();
-            let (kept_name, kept) = procraft_engine::brushfile::read_set(&kept).unwrap();
+            let (kept_name, kept) = menrva_engine::brushfile::read_set(&kept).unwrap();
             let (_, now) =
-                procraft_engine::brushfile::read_set(&legacy_set_file(&session, name, first, count)).unwrap();
+                menrva_engine::brushfile::read_set(&legacy_set_file(&session, name, first, count)).unwrap();
             assert_eq!(kept_name, name, "{REWRITE}");
             assert_eq!(kept.len(), count, "{name}: {REWRITE}");
             assert!(kept.iter().all(|f| f.thumbnail.is_some()), "{name}: each with its preview");
@@ -718,7 +718,7 @@ mod tests {
             for f in kept.iter().flat_map(|f| std::iter::once(f).chain(f.secondary.as_deref())) {
                 assert!(f.author.is_empty() && f.author_picture.is_none() && f.signature.is_none(), "{}", f.name);
                 for t in [&f.shape, &f.grain, &f.metallic, &f.roughness] {
-                    assert!(!matches!(t, procraft_engine::brushfile::Texture::Stock { .. }), "{}", f.name);
+                    assert!(!matches!(t, menrva_engine::brushfile::Texture::Stock { .. }), "{}", f.name);
                 }
             }
             brushes += count;

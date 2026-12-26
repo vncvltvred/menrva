@@ -2,12 +2,12 @@
 //! (ui/AppRoot.kt, ui/Eyedropper.kt, ui/AdjustmentsUi.kt): the notice band under the top bar
 //! ("Undo Brush stroke"), the eyedropper's band and loupe, and the bar of a snapped shape.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     CanvasSession, GesturePurpose, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind,
 };
 
@@ -157,19 +157,19 @@ impl Overlays {
     }
 
     /// Shows `text`, a notice of `kind`: [`Overlays::notice`] or [`Overlays::done`].
-    pub fn notice_of(&mut self, text: impl Into<String>, warning: bool, kind: procraft_core::NoticeKind) {
+    pub fn notice_of(&mut self, text: impl Into<String>, warning: bool, kind: menrva_core::NoticeKind) {
         match kind {
-            procraft_core::NoticeKind::Problem => self.notice(text, warning),
-            procraft_core::NoticeKind::Step | procraft_core::NoticeKind::Done => self.done(text, warning),
+            menrva_core::NoticeKind::Problem => self.notice(text, warning),
+            menrva_core::NoticeKind::Step | menrva_core::NoticeKind::Done => self.done(text, warning),
         }
     }
 
     /// Which notices show, as `plugins` say now (asked again only when they change).
-    pub fn follow_plugins(&mut self, plugins: &procraft_core::Plugins) {
+    pub fn follow_plugins(&mut self, plugins: &menrva_core::Plugins) {
         let now = plugins.generation();
         if self.notices_for != Some(now) {
             self.notices_for = Some(now);
-            self.hide_done = !plugins.shows_notice(procraft_core::NoticeKind::Done);
+            self.hide_done = !plugins.shows_notice(menrva_core::NoticeKind::Done);
         }
     }
 
@@ -206,7 +206,7 @@ impl Overlays {
 
     /// The brush's outline goes to `at` (points), where the pointer hovers, sized for the brush
     /// as it is now (`info`); or away.
-    pub fn hover(&mut self, session: &CanvasSession, info: &procraft_core::CanvasInfo, ppp: f32, at: Option<Pos2>) {
+    pub fn hover(&mut self, session: &CanvasSession, info: &menrva_core::CanvasInfo, ppp: f32, at: Option<Pos2>) {
         // where a stroke's sample there lands, as a plugin may move it: the cursor stands where the stroke goes
         let pointer = at;
         let at = at.map(|at| match session.cursor_point(at.x * ppp, at.y * ppp)[..] {
@@ -221,7 +221,7 @@ impl Overlays {
                 self.cursor_shape = session.brush_outline();
                 // turned as a stamp laid there: going the way the pointer goes, as the pen is held
                 let pen = crate::pen::azimuth()
-                    .map(|azimuth| procraft_core::CursorPen { azimuth, roll: crate::pen::barrel().unwrap_or(0.0) });
+                    .map(|azimuth| menrva_core::CursorPen { azimuth, roll: crate::pen::barrel().unwrap_or(0.0) });
                 self.cursor_turn = session.cursor_hovers(at.x * ppp, at.y * ppp, pen);
             }
             // (hovering again, it goes on from where it comes back)
@@ -949,7 +949,7 @@ mod tests {
             &mut self,
             ctx: &egui::Context,
             session: &CanvasSession,
-            info: &procraft_core::CanvasInfo,
+            info: &menrva_core::CanvasInfo,
             at: Pos2,
         ) -> (Option<crate::brush_pointer::Look>, usize) {
             let window = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));

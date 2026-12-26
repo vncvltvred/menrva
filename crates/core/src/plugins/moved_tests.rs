@@ -152,7 +152,7 @@ fn a_version_2_plugin_s_card_is_shown_and_set_while_it_is_off() {
 
 #[test]
 fn krita_brushes_on_version_2_makes_and_draws_brushes_as_its_version_1_file_did() {
-    use procraft_engine::brush::{Brush, OutsideBrush};
+    use menrva_engine::brush::{Brush, OutsideBrush};
     let id = bundled_id("krita-brushes");
     let (a, b) = (store("krita-v1"), store("krita-v2"));
     let old = Plugins::with_store(a.clone());

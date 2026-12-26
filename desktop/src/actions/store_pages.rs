@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, Response, Sense, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     PluginInfo, PluginOffer, PluginRegistry, PluginTurnedOff, Plugins, ReadmeBlock, ReadmeRun, RegistryCard,
     RegistryLine, RegistryList, RegistryOffer, RegistryPage, RegistryShow, RegistrySort, RegistrySources,
     StoreWindowPlace, plugin_byline, registry_show_names, registry_sort_names, registry_sorts, store_list_row,
@@ -30,7 +30,7 @@ use crate::look::{
 use crate::menu::{Menu, Names};
 use crate::panel::{PANEL_TITLE, POPOVER_CORNER};
 use crate::scroll::ScrollArea;
-use procraft_core::tr;
+use menrva_core::tr;
 
 /// The Plugins page's card into the store: its Browse row and Check for updates.
 pub(super) const BROWSE_HEIGHT: f32 = 52.0 + 1.0 + ROW_HEIGHT;
@@ -270,7 +270,7 @@ impl StoreUi {
 
     /// Whether `plugin` shows for the search over the installed plugins.
     pub fn matches(&self, plugin: &PluginInfo) -> bool {
-        procraft_core::plugin_matches(plugin.name.clone(), plugin.description.clone(), self.installed_query.clone())
+        menrva_core::plugin_matches(plugin.name.clone(), plugin.description.clone(), self.installed_query.clone())
     }
 
     /// The app has started: what the list kept says is broken is turned off (no network), and told.
@@ -822,7 +822,7 @@ pub(super) fn browse_card(ui: &mut Ui, look: &mut Look, store: &StoreUi, restric
         let words = if store.updates == 1 {
             tr("1 update").to_owned()
         } else {
-            procraft_core::trf("{0} updates", &[("0", &store.updates)])
+            menrva_core::trf("{0} updates", &[("0", &store.updates)])
         };
         text(
             &painter,
@@ -1986,7 +1986,7 @@ impl Actions {
 
 #[cfg(test)]
 mod tests {
-    use procraft_core::{PluginRequest, PluginResponse, RegistryNetwork};
+    use menrva_core::{PluginRequest, PluginResponse, RegistryNetwork};
 
     use super::*;
 

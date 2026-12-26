@@ -5,12 +5,12 @@
 use super::{Canvas,LayerGpu,LayerStore,Snapshot,Step,LAYER_FORMAT,copy_at,extent,texture_descriptor};
 use super::store::PLANE_IDS;
 use crate::{Gpu,GpuError};
-use procraft_engine::{document::{Document,LayerId,LayerKind},geom::IRect};
+use menrva_engine::{document::{Document,LayerId,LayerKind},geom::IRect};
 
 pub const STORE_OIL_MATERIAL:u32=3;
 pub const STORE_OIL_BOUND:u32=4;
 pub fn is_material_kind(kind:u32)->bool{matches!(kind,STORE_OIL_MATERIAL|STORE_OIL_BOUND)}
-use procraft_engine::material_binding::{MaterialBinding,BlobTable};
+use menrva_engine::material_binding::{MaterialBinding,BlobTable};
 pub const OIL_MATERIAL_PLANES:usize=7;
 pub const OIL_MATERIAL_MAX_PIXELS:usize=1024*1024;
 pub fn is_oil_kind(kind:u32)->bool{matches!(kind,super::STORE_OIL_RELIEF|STORE_OIL_MATERIAL|STORE_OIL_BOUND)}
@@ -556,7 +556,7 @@ mod tests{
     #[test]
     fn oil_material_gpu_history_exact_roles_full_bytes_refuses_corruption(){
         use super::super::history_file::HistoryKept;
-        use procraft_engine::canvas_history::{Pixels,Store};
+        use menrva_engine::canvas_history::{Pixels,Store};
         let gpu=Gpu::headless().expect("actual material history GPU required");
         let mut doc=Document::new(4,3);let id=doc.add_layer();
         let mut c=Canvas::new(&gpu,&doc).unwrap();
@@ -577,7 +577,7 @@ mod tests{
     }
     #[test]
     fn oil_bound_material_gpu_metadata_only_time_commit_and_exact_arc_undo(){
-        use procraft_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
+        use menrva_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
         use std::sync::Arc;
         let gpu=Gpu::headless().expect("actual bound material GPU required");
         let mut doc=Document::new(4,4);let id=doc.add_layer();let mut c=Canvas::new(&gpu,&doc).unwrap();
@@ -740,7 +740,7 @@ mod tests{
     }
     #[test]
     fn oil_bound_material_gpu_exact_source_witness_reads_metadata_stale_and_undo(){
-        use procraft_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
+        use menrva_engine::material_binding::{BlobKind,BlobRef,MaterialBinding};
         use std::sync::Arc;
         let gpu=Gpu::headless().expect("actual bound material GPU required");
         let mut doc=Document::new(64,48);let id=doc.add_layer();

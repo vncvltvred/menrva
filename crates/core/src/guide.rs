@@ -1,12 +1,12 @@
 //! The drawing guide: set from the guide editor, drawn over the canvas as lines, and followed by
 //! strokes with assisted drawing on (kept to the guide's directions, or mirrored by symmetry).
 
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_engine::guide::{Guide, GuideKind, LengthUnit, SymmetryKind, bar_color};
-use procraft_engine::input::Sample;
-use procraft_engine::stroke::Stamp;
-use procraft_engine::view::View;
-use procraft_gpu::{LiquifyMode, LiquifyStamp};
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_engine::guide::{Guide, GuideKind, LengthUnit, SymmetryKind, bar_color};
+use menrva_engine::input::Sample;
+use menrva_engine::stroke::Stamp;
+use menrva_engine::view::View;
+use menrva_gpu::{LiquifyMode, LiquifyStamp};
 
 use crate::editor_steps::{Change, EditorSteps, GuideSteps, going, once};
 use crate::{CanvasSession, State, ViewCurve, ViewMotion};
@@ -163,7 +163,7 @@ fn length_label(px: f32, unit: LengthUnit, dpi: f32) -> String {
 /// paint along their own paths). Without symmetry, the stamps themselves, not a copy (a long
 /// stroke's end copied all of it, megabytes, as the pen lifted).
 pub(crate) fn mirrored<'s>(guide: &Guide, stamps: &'s [Stamp]) -> std::borrow::Cow<'s, [Stamp]> {
-    if guide.copies(procraft_engine::geom::Vec2::ZERO).is_empty() {
+    if guide.copies(menrva_engine::geom::Vec2::ZERO).is_empty() {
         return std::borrow::Cow::Borrowed(stamps);
     }
     let mut out = stamps.to_vec();
@@ -276,7 +276,7 @@ impl State {
                         a
                     }
                 };
-                s.pos = procraft_engine::guide::assist_along(start, s.pos, heading);
+                s.pos = menrva_engine::guide::assist_along(start, s.pos, heading);
             }
         }
         samples
@@ -290,7 +290,7 @@ impl State {
     /// The canvas's dots per inch, the usual where it has none that can be used.
     fn dpi(&self) -> f32 {
         let dpi = self.doc.dpi;
-        if dpi.is_finite() && dpi > 0.0 { dpi } else { procraft_engine::formats::DPI as f32 }
+        if dpi.is_finite() && dpi > 0.0 { dpi } else { menrva_engine::formats::DPI as f32 }
     }
 
     fn guide_info(&self) -> GuideInfo {
@@ -344,10 +344,10 @@ impl State {
     }
 
     /// The layer whose Drawing Assist the current layer follows: a mask's layer, for a mask.
-    fn assist_owner(&self) -> procraft_engine::document::LayerId {
+    fn assist_owner(&self) -> menrva_engine::document::LayerId {
         let current = self.doc.current();
         match self.doc.layer(current) {
-            Some(l) if l.kind == procraft_engine::document::LayerKind::Mask => l.parent.unwrap_or(current),
+            Some(l) if l.kind == menrva_engine::document::LayerKind::Mask => l.parent.unwrap_or(current),
             _ => current,
         }
     }
@@ -361,7 +361,7 @@ impl State {
 
     /// The guide (and perhaps the layer's Drawing Assist) changed since `before`: an undo step of
     /// the artwork called `name`. What the layers show is the same, so their caches are kept.
-    fn record_guide(&mut self, before: procraft_engine::document::Document, name: &str) {
+    fn record_guide(&mut self, before: menrva_engine::document::Document, name: &str) {
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.name_next_step(name);
             canvas.record_chosen(before);
@@ -920,7 +920,7 @@ mod tests {
     /// frame while the view moves, and what making them costs.
     #[test]
     fn a_grid_a_pixel_apart_on_the_largest_canvas_is_made_in_time() {
-        let edge = procraft_engine::document::MAX_CANVAS_EDGE;
+        let edge = menrva_engine::document::MAX_CANVAS_EDGE;
         let s = CanvasSession::new(edge, edge);
         // (as large as this computer's GPU allows, if a test said so)
         let side = s.shared.lock().doc.width();
@@ -944,10 +944,10 @@ mod tests {
     /// (each copy's grain the stroke's own, mirrored or turned, not the grain where it lands).
     #[test]
     fn a_symmetry_s_copies_are_the_stroke_mirrored_or_turned_pixel_for_pixel() {
-        use procraft_engine::brush::{Brush, GrainMode, Shape, Source};
-        use procraft_engine::document::Document;
-        use procraft_engine::textures::TEXTURE_SIZE;
-        use procraft_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
+        use menrva_engine::brush::{Brush, GrainMode, Shape, Source};
+        use menrva_engine::document::Document;
+        use menrva_engine::textures::TEXTURE_SIZE;
+        use menrva_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let side = 128u32;
         let n = TEXTURE_SIZE;
@@ -970,7 +970,7 @@ mod tests {
         let brush =
             Brush { shape: Shape { source: Source::new(shape), ..Brush::round_pen().shape }, ..Brush::round_pen() };
         let brush = Brush {
-            grain: procraft_engine::brush::Grain {
+            grain: menrva_engine::brush::Grain {
                 source: Source::new(grain),
                 mode: GrainMode::Moving,
                 ..brush.grain.clone()

@@ -3,7 +3,7 @@
 //! its top as the colour panel is, then a window over the canvas that stays open while one draws,
 //! moved by the strip at its top, sized from its lower right corner and closed by its Close (its
 //! button then hangs it from the bar again). Inside, the panel is the same as where it hangs. Where
-//! each window is, and how big, is the core's to work out ([`procraft_core::PanelLayout`]): while a
+//! each window is, and how big, is the core's to work out ([`menrva_core::PanelLayout`]): while a
 //! plugin lays the panels out, they snap to the window's edges and to each other, fold to a tab by
 //! a button beside Close, and those docked may make room for the canvas. The layout is kept with
 //! the preferences, a place for each way the window is turned (wider than tall, or not).
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use egui::emath::TSTransform;
 use egui::{Align2, Pos2, Rect, Sense, pos2, vec2};
-use procraft_core::{FloatingPanel, FloatingRoom, LayoutPiece, PanelLayout, PieceShown, Plugins};
+use menrva_core::{FloatingPanel, FloatingRoom, LayoutPiece, PanelLayout, PieceShown, Plugins};
 
 use crate::look::{Look, Weight, argb, text};
 
@@ -56,14 +56,14 @@ pub fn piece(panel: FloatingPanel) -> LayoutPiece {
 impl Floating {
     /// The layout as it was kept (none: as it starts), and the windows kept before there were
     /// layouts, which a way of turning with nothing kept starts from.
-    pub fn kept(layout: Option<&str>, old: [Option<procraft_core::FloatingWindow>; 2]) -> Floating {
+    pub fn kept(layout: Option<&str>, old: [Option<menrva_core::FloatingWindow>; 2]) -> Floating {
         let floating = Floating::default();
         if let Some(kept) = layout {
-            floating.layout.read_kept(procraft_core::panel_layout_key(), kept.to_owned());
+            floating.layout.read_kept(menrva_core::panel_layout_key(), kept.to_owned());
         }
         for (panel, window) in PANELS.into_iter().zip(old) {
             if let Some(window) = window {
-                floating.layout.read_kept(procraft_core::floating_key(panel), procraft_core::floating_kept(window));
+                floating.layout.read_kept(menrva_core::floating_key(panel), menrva_core::floating_kept(window));
             }
         }
         floating
@@ -200,7 +200,7 @@ pub struct TabTouch {
 
 /// How big the floating windows show next to the rest of the interface, as a plugin says.
 fn scale(ctx: &egui::Context) -> f32 {
-    crate::panel::part_scale(ctx, procraft_core::InterfacePart::Floating)
+    crate::panel::part_scale(ctx, menrva_core::InterfacePart::Floating)
 }
 
 /// Where the floating windows may go: the window, clear of the side bar as the panels are.
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_window_floats_only_while_a_plugin_lets_it_and_it_isn_t_closed() {
-        let window = procraft_core::FloatingWindow { open: true, x: 10.0, y: 20.0, width: 384.0, height: 520.0 };
+        let window = menrva_core::FloatingWindow { open: true, x: 10.0, y: 20.0, width: 384.0, height: 520.0 };
         let mut floating = Floating::kept(None, [Some(window), None]);
         let room = FloatingRoom { left: 0.0, top: 0.0, right: 1600.0, bottom: 1000.0 };
         floating.layout.set_room(room, 1600.0, 1000.0, 48.0, 1.0);

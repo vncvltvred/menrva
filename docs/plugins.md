@@ -229,7 +229,7 @@ plugin it takes the place of:
 Infinite Plugins' Lasso fill, which the app comes with, brings Fills: the round pen filling what it
 goes round, plain and with the app's own halftone, speckle, grunge, scratch and checker grains, as
 the Lasso fill plugin did before. Its set file is written
-by the core's `write_the_fill_brushes` test (`cargo test -p procraft-core write_the_fill_brushes --
+by the core's `write_the_fill_brushes` test (`cargo test -p menrva-core write_the_fill_brushes --
 --ignored`), and a test checks the one kept is the same, byte for byte.
 
 `id` must have at least two dotted parts, and can't start with `procraft.` or end with `.stopped`.
@@ -2589,7 +2589,7 @@ python tools/pack_plugin.py --bundle
 ```
 
 That also writes `sources.txt` beside them, a digest of each folder as it was packed. The core's
-tests (`cargo test -p procraft-core bundled`) check each packed file against its folder, the digest
+tests (`cargo test -p menrva-core bundled`) check each packed file against its folder, the digest
 too, so a change not packed again fails them. A new plugin needs its line in `bundled.rs` as well.
 
 To ship the app without them, take out `bundled.rs` (its test with it), its `mod` line and the folder,

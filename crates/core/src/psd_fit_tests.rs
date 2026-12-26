@@ -8,10 +8,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use procraft_engine::document::BlendMode;
-use procraft_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
-use procraft_engine::geom::IRect;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::document::BlendMode;
+use menrva_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
+use menrva_engine::geom::IRect;
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::{CanvasSession, PenSample, PointerKind, PsdOutcome, import_psd};
 
@@ -121,7 +121,7 @@ fn area(r: IRect) -> u64 {
 fn frame(s: &CanvasSession, gpu: &Gpu, view: &wgpu::TextureView, run: &mut Run) -> bool {
     let (before, was_busy) = s.shared.lock().canvas.as_ref().map_or((0, false), |c| (c.composites(), c.busy()));
     let t = Instant::now();
-    let again = s.draw(view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, procraft_engine::profile::Profile::Srgb, t);
+    let again = s.draw(view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, menrva_engine::profile::Profile::Srgb, t);
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     run.times.push(t.elapsed().as_secs_f64() * 1e3);
     let st = s.shared.lock();
@@ -150,7 +150,7 @@ fn settle(s: &CanvasSession, gpu: &Gpu, view: &wgpu::TextureView) {
 
 /// A 41-layer PSD at the fit view and zoomed in: at rest (frames asked for as the interface does,
 /// its frosted panels told again) and while a stroke is drawn. Printed: each run's frame times and
-/// what it composited. A bench: `cargo test -p procraft-core psd_fit -- --ignored --nocapture`.
+/// what it composited. A bench: `cargo test -p menrva-core psd_fit -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn a_big_imported_psd_fit_to_the_screen_composites_only_what_changes() {
@@ -225,8 +225,8 @@ fn a_big_imported_psd_fit_to_the_screen_composites_only_what_changes() {
             let mut st = s.shared.lock();
             st.view = match zoom {
                 Some(zoom) => {
-                    let centre = procraft_engine::geom::Vec2::new(W as f32 * 0.4, H as f32 * 0.3);
-                    procraft_engine::view::View::centred(centre, zoom, 0.0, SCREEN)
+                    let centre = menrva_engine::geom::Vec2::new(W as f32 * 0.4, H as f32 * 0.3);
+                    menrva_engine::view::View::centred(centre, zoom, 0.0, SCREEN)
                 }
                 None => fit,
             };

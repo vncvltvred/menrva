@@ -46,14 +46,14 @@ CODE = {
     "pocket/android/app/src/main/": {".kt", ".xml"},
     "pocket/android/ui/src/main/": {".kt", ".xml"},
     "desktop/src/": {".rs"},
-    "ios/ProCraft/": {".swift"},
+    "ios/Menrva/": {".swift"},
     "ios/RecentWidget/": {".swift"},
     "crates/core/src/": {".rs"},
     "crates/engine/src/": {".rs"},
     "plugins/": {".rs"},
 }
 MARKED = re.compile(
-    r'(?:\b(?:tr|trf|tr_key|message|format_message|LocalizedStringKey)\s*!?\s*\(\s*|\bString\(\s*localized:\s*)$'
+    r'(?:\b(?:tr|trf|tr_key|message|format_message|LocalizedStringKey|brandText)\s*!?\s*\(\s*|\bString\(\s*localized:\s*)$'
 )
 DIRECT_TEXT = re.compile(
     r'\b(?:Text|Label|Button|Heading|CapsuleText|MenuItem|SwitchRow|OptionSlider|'
@@ -261,6 +261,16 @@ def git(*args):
 
 def source_at(base, path):
     result = subprocess.run(["git", "show", f"{base}:{path}"], cwd=ROOT, capture_output=True, check=False)
+    # The native app's sources moved at the Menrva rebrand. For a pre-rename base,
+    # compare the original source rather than treating every moved Swift literal as new.
+    # New phone-only files have no old source and still get checked in full.
+    if result.returncode != 0 and path.startswith("ios/Menrva/"):
+        relative = path.removeprefix("ios/Menrva/")
+        if relative == "MenrvaApp.swift":
+            relative = "ProCraftApp.swift"
+        result = subprocess.run(
+            ["git", "show", f"{base}:ios/ProCraft/{relative}"], cwd=ROOT, capture_output=True, check=False
+        )
     return result.stdout.decode("utf-8") if result.returncode == 0 else ""
 
 

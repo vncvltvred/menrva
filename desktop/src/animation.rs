@@ -3,14 +3,14 @@
 //! second, onion skins, the onion skins' colours) or the current frame's options stand on it.
 //! Page Assist shows the same bar with pages.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     AnimationPlayback, AnimationSettings, CanvasSession, FramePicture, Palettes, ScrollMotion, animation_next_due,
     animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion, scroll_motion_at,
 };
@@ -87,7 +87,7 @@ pub struct AnimationBar {
     pub tweens: bool,
     /// The plugins' actions for the frame options, and the one tapped there, to run (with that
     /// frame's layer current).
-    pub frame_actions: Vec<procraft_core::PluginAction>,
+    pub frame_actions: Vec<menrva_core::PluginAction>,
     pub run_action: Option<String>,
     settings_open: bool,
     options_open: bool,
@@ -519,7 +519,7 @@ impl AnimationBar {
         harmony: HarmonyKind,
     ) {
         let colours_page = self.colours.is_some();
-        let p3 = procraft_core::colours_in_p3(session.profile());
+        let p3 = menrva_core::colours_in_p3(session.profile());
         let content = if colours_page {
             34.0 + 7.0 + 26.0 + 11.0 + PICKER_BODY + compact_colours::TABS
         } else {

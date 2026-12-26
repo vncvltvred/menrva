@@ -6,7 +6,7 @@
 //! frame (the group counted as a layer to bring back), and every frame composited the whole canvas
 //! again: about 7 frames a second on the report's Mali-G52. Each frame's time is printed. A bench,
 //! run by hand in a release build:
-//! `cargo test --release -p procraft-core --test psd_stroke_frames -- --ignored --nocapture`.
+//! `cargo test --release -p menrva-core --test psd_stroke_frames -- --ignored --nocapture`.
 
 // (the helpers too are the test's)
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
@@ -15,10 +15,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use procraft_core::{CanvasSession, PenSample, PointerKind, PsdOutcome, import_psd};
-use procraft_engine::document::BlendMode;
-use procraft_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::{CanvasSession, PenSample, PointerKind, PsdOutcome, import_psd};
+use menrva_engine::document::BlendMode;
+use menrva_engine::formats::{PsdKind, PsdLayer, PsdPixels, write_psd};
+use menrva_gpu::{Gpu, wgpu};
 
 const W: u32 = 3475;
 const H: u32 = 3072;
@@ -129,7 +129,7 @@ fn write_file(path: &Path) {
 /// Draws a frame as the screen would; how long it took, the GPU's work done.
 fn frame(s: &CanvasSession, gpu: &Gpu, view: &wgpu::TextureView) -> (Duration, Option<Duration>) {
     let t = Instant::now();
-    let again = s.draw(view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, procraft_engine::profile::Profile::Srgb, t);
+    let again = s.draw(view, wgpu::TextureFormat::Rgba8Unorm, SCREEN, menrva_engine::profile::Profile::Srgb, t);
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     (t.elapsed(), again)
 }
@@ -163,11 +163,11 @@ fn a_stroke_on_a_big_imported_psd_redraws_only_where_it_goes() {
             return;
         }
     };
-    procraft_core::keep_device(&gpu);
+    menrva_core::keep_device(&gpu);
     let per = u64::from(W) * u64::from(H) * 4;
-    procraft_core::set_layer_budget(8 << 30);
+    menrva_core::set_layer_budget(8 << 30);
     // the canvas's own textures (seven layers' worth) and 16 layers
-    procraft_core::set_resident_budget((7 + RESIDENT) * per);
+    menrva_core::set_resident_budget((7 + RESIDENT) * per);
     let root = std::env::temp_dir().join(format!("procraft-psd-stroke-frames-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

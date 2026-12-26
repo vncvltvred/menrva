@@ -51,9 +51,9 @@ good "max admissible build" tag v209.99.99 209.99.99 209999999 209.99.99 false v
 good "highest prerelease ordinal" tag v1.2.3-rc.98 1.2.3-rc.98 1020398 1.2.3-rc.98 false v1.2.3-rc.98
 for t in v0.0.10-beta-nightly.20261205.1 v0.0.10-beta-nightly.20261231.3 v0.0.10-beta-nightly.20270101.12 \
   v0.0.10-beta-nightly.20280229.1; do
-  good "nightly of fresh version $t" tag "$t" "${t#v}" 1001 0.0.10-beta true "ProCraft $t (nightly)"
+  good "nightly of fresh version $t" tag "$t" "${t#v}" 1001 0.0.10-beta true "Menrva $t (nightly)"
 done
-good "stable nightly retains stable code" tag v2.3.4-nightly.20261205.1 2.3.4-nightly.20261205.1 2030499 2.3.4 true "ProCraft v2.3.4-nightly.20261205.1 (nightly)"
+good "stable nightly retains stable code" tag v2.3.4-nightly.20261205.1 2.3.4-nightly.20261205.1 2030499 2.3.4 true "Menrva v2.3.4-nightly.20261205.1 (nightly)"
 # Invalid SemVer, downstream code limits, unsupported metadata, malformed nightly,
 # overflow and newline injection. No output may be emitted upon refusal.
 for t in 0.0.10-beta v00.1.0 v1.01.0 v1.0.01 v1.2 v1.2.3.4 vv1.2.3 v1.2.3- v1.2.3-beta.0 \

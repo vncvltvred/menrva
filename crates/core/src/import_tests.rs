@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use procraft_engine::document::{BlendMode, LayerKind};
-use procraft_engine::formats::{PsdKind, PsdLayer, psd};
+use menrva_engine::document::{BlendMode, LayerKind};
+use menrva_engine::formats::{PsdKind, PsdLayer, psd};
 
 use crate::{ArtworkStore, CanvasSession, GalleryEntry, PsdOutcome, import_psd, opening_ended_app};
 
@@ -68,7 +68,7 @@ fn a_psd_comes_in_a_layer_at_a_time_as_the_files_the_artwork_opens_and_is_only_r
     assert!(!Path::new(&dir).join("making.run").exists() && !Path::new(&dir).join("import.run").exists());
     assert!(Path::new(&dir).join("thumbnail.png").exists());
     // it opens as the file has it: each layer's file the pixels the PSD reads as
-    let read = procraft_engine::psd::read(&bytes).unwrap();
+    let read = menrva_engine::psd::read(&bytes).unwrap();
     let s = CanvasSession::open(dir.clone()).unwrap();
     let st = s.shared.lock();
     let names: Vec<(&str, LayerKind)> = st.doc.layers().iter().map(|l| (l.name.as_str(), l.kind)).collect();
@@ -197,10 +197,10 @@ fn an_artwork_whose_opening_ended_the_app_is_told_when_picked_and_opens_again_wi
     drop(s);
     assert_eq!(fs::read_to_string(&marks).unwrap(), "");
     // shown: its first frame drawn takes its note away (on a GPU, where there is one)
-    match procraft_gpu::Gpu::headless() {
+    match menrva_gpu::Gpu::headless() {
         Err(e) => eprintln!("the frame's part skipped: {e}"),
         Ok(gpu) => {
-            use procraft_gpu::wgpu;
+            use menrva_gpu::wgpu;
             let s = CanvasSession::open(dir.clone()).unwrap();
             assert!(
                 fs::read_to_string(&marks).unwrap().contains(Path::new(&dir).file_name().unwrap().to_str().unwrap())
@@ -220,14 +220,14 @@ fn an_artwork_whose_opening_ended_the_app_is_told_when_picked_and_opens_again_wi
             {
                 let mut st = s.shared.lock();
                 st.window_size = (64, 64);
-                st.view = Some(procraft_engine::view::View::fit((24, 16), (64, 64)));
+                st.view = Some(menrva_engine::view::View::fit((24, 16), (64, 64)));
                 st.gpu = Some(gpu.clone());
                 st.ensure_canvas();
             }
             let started = std::time::Instant::now();
             for _ in 0..60 {
                 let mut st = s.shared.lock();
-                st.draw_frame(&view, format, (64, 64), procraft_engine::profile::Profile::Srgb, started);
+                st.draw_frame(&view, format, (64, 64), menrva_engine::profile::Profile::Srgb, started);
                 gpu.flush();
                 if st.open_mark.is_none() {
                     break;

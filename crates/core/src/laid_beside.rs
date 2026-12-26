@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use procraft_engine::brush::Brush;
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::Affine;
-use procraft_engine::transform::Quad;
-use procraft_engine::warp::Mesh;
-use procraft_gpu::{Canvas, Resample};
+use menrva_engine::brush::Brush;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::Affine;
+use menrva_engine::transform::Quad;
+use menrva_engine::warp::Mesh;
+use menrva_gpu::{Canvas, Resample};
 
 use crate::State;
 use crate::plugin_layers::{Item, LaidItem, item_keys};
@@ -123,7 +123,7 @@ pub(crate) struct LaidBeside {
     pub(crate) off: bool,
     /// What each frame did and how long it held the canvas, once a test asks for them.
     #[cfg(test)]
-    pub(crate) frames: Option<Vec<(procraft_gpu::WorkHere, Duration)>>,
+    pub(crate) frames: Option<Vec<(menrva_gpu::WorkHere, Duration)>>,
     /// A share was laid on a canvas beside the artwork's (this one's, or the sharp picture's) since
     /// the last frame: the next waits for the GPU to get through it with the canvas let go. Told
     /// only of the artwork's canvas, a window whose light frames overlap took it for light, and the

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use procraft_engine as engine;
-use procraft_engine::document::{BlendMode, Layer};
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine as engine;
+use menrva_engine::document::{BlendMode, Layer};
+use menrva_gpu::{Gpu, wgpu};
 
 use super::super::empty_texture;
 use super::*;
@@ -352,7 +352,7 @@ pub(in crate::scene3d) fn frame(s: &CanvasSession, side: u32) -> Vec<u8> {
     }
     let gpu = st.gpu.as_ref().unwrap();
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
-    procraft_gpu::read_texture(gpu, &target, side, side).unwrap()
+    menrva_gpu::read_texture(gpu, &target, side, side).unwrap()
 }
 
 #[test]

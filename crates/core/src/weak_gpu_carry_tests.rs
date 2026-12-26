@@ -11,9 +11,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use procraft_engine::geom::Vec2;
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, SlowModel, wgpu};
+use menrva_engine::geom::Vec2;
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, SlowModel, wgpu};
 
 use crate::slow_gpu_hold_tests::SlowScreen;
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -170,7 +170,7 @@ fn light_stroke(heavy: Option<bool>) -> Option<Went> {
     crate::tests::settled(&s);
     choose(&s, LIGHT);
     crate::tests::settled(&s);
-    procraft_gpu::model_slow_by_piece(&gpu.device, mali_g57_gl());
+    menrva_gpu::model_slow_by_piece(&gpu.device, mali_g57_gl());
     if let Some(at_once) = heavy {
         choose(&s, HEAVY);
         draw(&s, 0, HEAVY.2);
@@ -181,7 +181,7 @@ fn light_stroke(heavy: Option<bool>) -> Option<Went> {
         choose(&s, LIGHT);
     }
     let heavies = usize::from(heavy.is_some());
-    let stamps_before = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::stamps_queued);
+    let stamps_before = s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::stamps_queued);
     let _ = crate::frame_loop::holds::take();
     draw(&s, 1, LIGHT.2);
     let (lifted, at_lift) = (Instant::now(), s.activity());
@@ -201,8 +201,8 @@ fn light_stroke(heavy: Option<bool>) -> Option<Went> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let ((hold, ..), _) = crate::frame_loop::holds::take();
-    let stamps = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::stamps_queued) - stamps_before;
-    procraft_gpu::model_slow(&gpu.device, None);
+    let stamps = s.shared.lock().canvas.as_deref().map_or(0, menrva_gpu::Canvas::stamps_queued) - stamps_before;
+    menrva_gpu::model_slow(&gpu.device, None);
     crate::tests::settled(&s);
     let _ = gpu.wait();
     let pixels = {

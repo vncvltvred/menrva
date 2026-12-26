@@ -38,7 +38,7 @@ fn package(module: &[u8], more: &Value, files: &[(&str, &[u8])]) -> Vec<u8> {
     if let (Some(manifest), Some(more)) = (manifest.as_object_mut(), more.as_object()) {
         manifest.extend(more.clone());
     }
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     for (path, data) in files {
@@ -727,7 +727,7 @@ fn the_app_is_woken_with_another_generation_for_whatever_a_plugin_changes_of_its
 /// generation isn't the one they were read at.
 #[test]
 fn the_ipad_reads_its_looks_again_as_it_is_woken() {
-    let swift = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ios/ProCraft/PluginsModel.swift");
+    let swift = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ios/Menrva/PluginsModel.swift");
     let swift = std::fs::read_to_string(swift).unwrap();
     let body = |of: &str| {
         let from = &swift[swift.find(of).unwrap_or_else(|| panic!("no {of}"))..];

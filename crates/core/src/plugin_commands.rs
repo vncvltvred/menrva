@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use craft_plugin_host::runtime::{self, Caller, Extern, Linker, Memory, Module, ValType};
-use procraft_engine::document::{LayerId, LayerKind};
-use procraft_engine::geom::IRect;
+use menrva_engine::document::{LayerId, LayerKind};
+use menrva_engine::geom::IRect;
 
 use crate::CanvasSession;
 use crate::plugin_panel::{PluginPanel, read_panel_with};

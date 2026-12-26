@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, TextureHandle, Vec2, pos2, vec2};
-use procraft_core::LayerBundle;
+use menrva_core::LayerBundle;
 
 use crate::look::{Weight, argb, pc, text};
 

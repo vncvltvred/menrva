@@ -19,9 +19,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::Vec2;
-use procraft_engine::stroke::Stamp;
+use menrva_engine::document::Document;
+use menrva_engine::geom::Vec2;
+use menrva_engine::stroke::Stamp;
 
 use super::{Canvas, StrokeStyle, StrokeTool};
 use crate::{Gpu, GpuError};

@@ -146,6 +146,16 @@ internal fun forgetLanguage() {
 
 internal fun tr(source: String): String = messages[source] ?: source
 
+/** The displayed brand is independent of file formats, package names and stored settings. */
+internal const val APP_BRAND = "Menrva"
+internal fun brandFormatLabel(format: String): String = if (format == "ProCraft") APP_BRAND else format
+
+/** Only for authored brand-bearing UI strings: prefer the new catalog and fall back to
+ * the old translated key. Do not change user-authored names or machine-format selectors. */
+internal fun brandText(source: String): String =
+    (messages[source] ?: messages[source.replace(APP_BRAND, "ProCraft")] ?: source)
+        .replace("ProCraft", APP_BRAND)
+
 internal fun message(source: String): String = source
 
 internal fun <T> localized(table: () -> T): ReadOnlyProperty<Any?, T> = object : ReadOnlyProperty<Any?, T> {

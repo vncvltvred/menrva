@@ -43,7 +43,7 @@ use crate::plugins::Plugins;
 pub(crate) const PACKAGE_EXTENSION: &str = "procraft";
 /// The extensions of the packages brought in from there: the app's own, and the layered package
 /// the app also reads.
-pub(crate) const BROUGHT_EXTENSIONS: [&str; 2] = [PACKAGE_EXTENSION, procraft_engine::native::EXTENSION];
+pub(crate) const BROUGHT_EXTENSIONS: [&str; 2] = [PACKAGE_EXTENSION, menrva_engine::native::EXTENSION];
 /// What the apps say, once, when a plugin's folder can't be reached, until it can be again.
 pub const FOLDER_UNREACHABLE: &str =
     crate::message!("A plugin's folder can't be reached. Pick the folder again on the plugin's card to keep using it.");
@@ -1033,7 +1033,7 @@ impl Folders {
 /// `run` done, none to do again where it panics (told).
 fn guarded(run: impl FnOnce() -> Option<Job>) -> Option<Job> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
-        log::error!("a plugin's folder's work stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
+        log::error!("a plugin's folder's work stopped: {}", menrva_gpu::panic_message(panic.as_ref()));
         None
     })
 }

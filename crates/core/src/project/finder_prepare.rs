@@ -2,7 +2,7 @@
 //! This does not create, open, adopt or save a CanvasSession.
 use super::{ArtworkFile, ArtworkInfo, FORMAT, VERSION, native_backup};
 use crate::gallery::finder::{FinderError, FinderIndex, FinderRasterSource, FinderSelection, FinderSourceError};
-use procraft_engine::document::{Document, LayerId, LayerKind};
+use menrva_engine::document::{Document, LayerId, LayerKind};
 
 const MAX_TYPED_MANIFEST: usize = 1024 * 1024;
 const MAX_DETACHED_RGBA: usize = 128 * 1024 * 1024;

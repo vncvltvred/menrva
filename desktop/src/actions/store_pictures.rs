@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Id, Key, Order, Rect, Sense, TextureHandle, Ui};
-use procraft_core::PluginRegistry;
+use menrva_core::PluginRegistry;
 
 use super::store_moves::{self as moves, Along, Clock};
 

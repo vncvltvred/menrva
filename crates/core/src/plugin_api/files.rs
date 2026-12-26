@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use procraft_engine::zip::{ZipReader, ZipWriter};
+use menrva_engine::zip::{ZipReader, ZipWriter};
 use serde_json::{Value, json};
 
 use super::{Answer, ApiError, arg, data_path, flag, opt_text, plain, text, whole};
@@ -115,7 +115,7 @@ fn zipped(from: &Path, to: &Path) -> Result<Vec<String>, ApiError> {
         for name in &names {
             let bytes = std::fs::read(from.join(name))?;
             let squeezed = [".png", ".jpg", ".jpeg", ".webp"].iter().any(|end| name.ends_with(end));
-            let ready = procraft_engine::zip::Ready::of(&bytes, name != "mimetype" && !squeezed);
+            let ready = menrva_engine::zip::Ready::of(&bytes, name != "mimetype" && !squeezed);
             zip.add_ready(name, ready);
         }
         use std::io::Write as _;

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use procraft_engine::zip::ZipReader;
+use menrva_engine::zip::ZipReader;
 
 use crate::tests::sample;
 use crate::{CanvasSession, PointerKind, TimeLapse};
@@ -17,7 +17,7 @@ const HEIGHT: u32 = 2048;
 /// A session on a headless GPU with a canvas `width` × `height` fitted to a window as large, or
 /// `None` without a GPU.
 fn session(width: u32, height: u32) -> Option<Arc<CanvasSession>> {
-    let gpu = match procraft_gpu::Gpu::headless() {
+    let gpu = match menrva_gpu::Gpu::headless() {
         Ok(gpu) => gpu,
         Err(e) => {
             eprintln!("skipped: {e}");
@@ -28,7 +28,7 @@ fn session(width: u32, height: u32) -> Option<Arc<CanvasSession>> {
     {
         let mut st = s.shared.lock();
         st.window_size = (width, height);
-        st.view = Some(procraft_engine::view::View::fit((width, height), (width, height)));
+        st.view = Some(menrva_engine::view::View::fit((width, height), (width, height)));
         st.gpu = Some(gpu);
         st.ensure_canvas();
     }
@@ -188,7 +188,7 @@ fn a_few_strokes_take_little_room_saved_and_shared() {
     // the layer, pixel for pixel, from the folder and from the package
     let layers = s.layers();
     let painted = layers.iter().find(|l| l.id != empty).unwrap().id;
-    let drawn = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(painted)).unwrap();
+    let drawn = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(painted)).unwrap();
     assert!(drawn.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "nothing drawn");
     let file = |id: u64| std::fs::read(dir.join("layers").join(format!("{id}.png"))).unwrap();
     let kept = crate::project::layer_png(&file(painted), WIDTH, HEIGHT).unwrap();
@@ -201,7 +201,7 @@ fn a_few_strokes_take_little_room_saved_and_shared() {
     let clear = file(empty);
     assert!(clear.len() <= 128, "the empty layer's file takes {} bytes", clear.len());
     assert!(crate::project::layer_png(&clear, WIDTH, HEIGHT).unwrap().iter().all(|&v| v == 0));
-    let opened = procraft_engine::native::read(&bytes).unwrap();
+    let opened = menrva_engine::native::read(&bytes).unwrap();
     let back: Vec<&Vec<u8>> = opened.pixels.iter().map(|(_, px)| px).collect();
     assert_eq!(back.len(), 2, "two layers");
     assert!(back.iter().any(|px| **px == drawn), "the package's layer differs");

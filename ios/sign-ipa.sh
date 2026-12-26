@@ -2,7 +2,7 @@
 # Signs the unsigned .ipa ios/build-ipa.sh made, on a Mac (CI: a macOS runner, on the Release
 # workflow's manual runs), into
 #
-#   procraft-<version>-ipados.ipa   signed with the team's certificate and provisioning profile:
+#   menrva-<version>-ipados.ipa   signed with the team's certificate and provisioning profile:
 #                                   installs as it is on the devices the profile lists (testers'),
 #                                   so it is never released
 #
@@ -28,9 +28,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROPERTIES="$ROOT/android/gradle.properties"
 VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
-UNSIGNED="$DIST/procraft-$VERSION-ipados-unsigned.ipa"
+UNSIGNED="$DIST/menrva-$VERSION-ipados-unsigned.ipa"
 SIGNED_DIST="$(mkdir -p "${SIGNED_DIST:-$DIST}" && cd "${SIGNED_DIST:-$DIST}" && pwd)"
-SIGNED="$SIGNED_DIST/procraft-$VERSION-ipados.ipa"
+SIGNED="$SIGNED_DIST/menrva-$VERSION-ipados.ipa"
 
 if [ -z "${IOS_CERTIFICATE_P12:-}" ] || [ -z "${IOS_CERTIFICATE_PASSWORD:-}" ] || [ -z "${IOS_PROVISIONING_PROFILE:-}" ]; then
   echo "no signing secrets: the unsigned .ipa alone"

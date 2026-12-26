@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use egui::{Color32,ComboBox,Rect,Sense,Stroke,TextEdit,Ui,pos2,vec2};
-use procraft_core::{
+use menrva_core::{
     pigment_mixture::{self as mix,DisplayReference,FilmResult,Mixture,Origin,Portion,Protocol,Spectrum,Units},
     spectral_palette::{self as palette,Palette,Slot},
     munsell::{

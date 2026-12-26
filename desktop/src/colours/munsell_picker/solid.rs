@@ -7,7 +7,7 @@ use super::{FOOTER, MunsellPicker, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 use egui::{Align2, Color32, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     munsell::{
         MunsellChip, chips, hue_label, notation,
         solid::{self, Filter, Solid},
@@ -474,7 +474,7 @@ impl SolidState {
         rect: Rect,
         base: Id,
         candidate: Option<usize>,
-        palettes: &procraft_core::Palettes,
+        palettes: &menrva_core::Palettes,
     ) -> Action {
         let Some(source) = solid::solid() else {
             let back = Rect::from_min_size(rect.min, vec2(rect.width(), 26.));
@@ -899,7 +899,7 @@ impl MunsellPicker {
     pub(super) fn open_solid(&mut self) {
         self.solid.begin(self.candidate);
     }
-    pub(super) fn show_solid(&mut self, ui: &mut Ui, rect: Rect, palettes: &procraft_core::Palettes) -> Option<u32> {
+    pub(super) fn show_solid(&mut self, ui: &mut Ui, rect: Rect, palettes: &menrva_core::Palettes) -> Option<u32> {
         let base = ui.scope_id().with("munsell solid");
         let mut result = None;
         match self.solid.show(ui, rect, base, self.candidate, palettes) {
@@ -936,7 +936,7 @@ impl MunsellPicker {
 mod tests {
     use super::*;
     use egui::{Context, Event, PointerButton, RawInput};
-    use procraft_core::Palettes;
+    use menrva_core::Palettes;
     #[test]
     fn munsell_solid_hollow_marks_do_not_hide_visible_color_and_extent_is_filter_independent() {
         let in_id = chips().iter().position(|c| c.hue.is_some() && c.in_gamut).unwrap();
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(tree_a.marks.len(), chips().len(), "neutral axis not duplicated across 40 leaves");
         assert_eq!(tree_a.max_c, 38);
         assert!(tree_a.marks.iter().all(|m| plot.contains(m.center)));
-        let far = procraft_core::munsell::lookup_notation("7.5PB 1/38").unwrap();
+        let far = menrva_core::munsell::lookup_notation("7.5PB 1/38").unwrap();
         assert!(ids.contains(&far));
         k.camera.rotate(0.7, 0.);
         let tree_b = tree(source, k);
@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_munsell_solid_native_widgets() {
-        use procraft_gpu::{Gpu, wgpu};
+        use menrva_gpu::{Gpu, wgpu};
         let Some(dir) = std::env::var_os("PROCRAFT_DUMP") else {
             return;
         };
@@ -1199,7 +1199,7 @@ mod tests {
             let mut pickers = cases.map(|(name, view)| {
                 let mut p = MunsellPicker::default();
                 p.sync(current);
-                let id = procraft_core::munsell::lookup_notation(name).unwrap();
+                let id = menrva_core::munsell::lookup_notation(name).unwrap();
                 p.page(chips()[id].hue);
                 p.select(id);
                 p.open_solid();
@@ -1263,7 +1263,7 @@ mod tests {
                 gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
             }
             let pixels =
-                procraft_gpu::read_texture(&gpu, &target, size[0], size[1]).expect("actual native RGBA readback");
+                menrva_gpu::read_texture(&gpu, &target, size[0], size[1]).expect("actual native RGBA readback");
             let picture = image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap();
             for i in 0..3 {
                 let r = pane(i);

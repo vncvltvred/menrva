@@ -213,8 +213,8 @@ fn several_photos_go_beside_the_canvas_and_the_panel_changes_what_is_selected() 
 
 /// A set as Krita lays one out: pictures of `size` pixels and the list's text.
 fn krf(path: &Path, list: &str, pictures: &[(&str, Vec<u8>)]) {
-    let mut zip = procraft_engine::zip::ZipWriter::new();
-    zip.add_ready("mimetype", procraft_engine::zip::Ready::of(b"application/x-krita-reference-images", false));
+    let mut zip = menrva_engine::zip::ZipWriter::new();
+    zip.add_ready("mimetype", menrva_engine::zip::Ready::of(b"application/x-krita-reference-images", false));
     zip.add("reference_images.xml", list.as_bytes());
     for (name, bytes) in pictures {
         zip.add(name, bytes);
@@ -267,7 +267,7 @@ fn a_set_krita_saved_is_loaded_where_it_says_and_one_saved_here_comes_back_the_s
     std::fs::copy(&path, &ours).unwrap();
     app.plugins.file_saved(app.id.clone(), request, true);
     let bytes = std::fs::read(&ours).unwrap();
-    let zip = procraft_engine::zip::ZipReader::new(&bytes).unwrap();
+    let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
     let names: Vec<&str> = zip.names().collect();
     assert_eq!(names, ["mimetype", "reference_images.xml", "reference_images/0.png", "reference_images/1.png"]);
     // the first thing in the file, as it is: what tells the kind of a file that is a zip

@@ -1,5 +1,5 @@
 use super::*;
-use procraft_engine::brushfile::Pick;
+use menrva_engine::brushfile::Pick;
 
 #[test]
 fn the_bundled_artwork_decodes_and_resolves_by_stock_name() {
@@ -82,8 +82,8 @@ fn studio_picker_uses_the_bundled_masks_and_keeps_them_by_name() {
     assert!(s.load_brush_library(old.to_owned()));
     assert!(s.select_brush(0, 0));
     s.studio_begin();
-    assert_eq!(s.studio_source(SourceKind::Shape), procraft_engine::textures::shape_image(1).unwrap().pixels);
-    assert_eq!(s.studio_source(SourceKind::Grain), procraft_engine::textures::grain_image(2).unwrap().pixels);
+    assert_eq!(s.studio_source(SourceKind::Shape), menrva_engine::textures::shape_image(1).unwrap().pixels);
+    assert_eq!(s.studio_source(SourceKind::Grain), menrva_engine::textures::grain_image(2).unwrap().pixels);
 
     let mut picked = Vec::new();
     for (kind, grain, file, inverted) in [

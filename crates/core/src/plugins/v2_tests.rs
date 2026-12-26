@@ -39,7 +39,7 @@ fn manifest(id: &str, name: &str) -> Value {
 }
 
 fn package(manifest: &Value, module: &[u8]) -> Vec<u8> {
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     zip.finish()
@@ -111,7 +111,7 @@ fn a_version_2_plugin_is_imported_kept_and_read_again_on_a_start() {
     assert_eq!(hello.holds, [PluginPart::Hooks]);
     // the import screen says what it may do
     let offer = plugins.inspect(package(&manifest(HELLO, "Hello"), &quiet()));
-    assert!(offer.message.contains("anything ProCraft can do"), "{}", offer.message);
+    assert!(offer.message.contains("anything Menrva can do"), "{}", offer.message);
     // a start finds it, its files as the list the app wrote says
     assert_eq!(card(&Plugins::with_store(dir.clone()), HELLO).api, 1);
     let folder = PathBuf::from(&dir).join(HELLO).join("1.0.0");
@@ -1038,7 +1038,7 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
     assert!(session.layers().iter().any(|l| l.id == first));
     // the selection (kept by an undo step on the GPU), and the same again: told once
     if on_gpu {
-        use procraft_engine::{geom::Vec2, selection::Mask};
+        use menrva_engine::{geom::Vec2, selection::Mask};
         let rect = || Mask::rect(64, 64, Vec2::new(4.0, 4.0), Vec2::new(20.0, 20.0));
         session.plugin_set_selection(Some(rect()));
         assert_eq!(told("selection.change").iter().map(|m| m["empty"].clone()).collect::<Vec<_>>(), [json!(false)]);
@@ -1081,7 +1081,7 @@ fn a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the
 
 /// A plugin's package holding `module` and, in its assets, a picture `knob.png`.
 fn package_with_knob(manifest: &Value, module: &[u8]) -> Vec<u8> {
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     zip.add("assets/knob.png", b"not really a png");
@@ -1264,7 +1264,7 @@ fn a_running_plugin_answers_its_drawn_panel_s_draw_message_and_the_app_shows_the
 
 /// A plugin's package holding `module` and, in its assets, a page `panel.html` and its script.
 fn package_with_page(manifest: &Value, module: &[u8]) -> Vec<u8> {
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
     zip.add("assets/panel.html", b"<!doctype html><script src=\"app.js\"></script>");

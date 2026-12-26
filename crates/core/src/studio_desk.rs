@@ -8,7 +8,7 @@
 
 use std::sync::atomic::Ordering;
 
-use procraft_engine::brush::{Brush, FullGrain};
+use menrva_engine::brush::{Brush, FullGrain};
 
 use crate::touch::mail::WAIT_MOST;
 use crate::{CanvasSession, Shared, State};
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn desktop_spacing_readback_preserves_the_real_studio_owner() {
         let Some(s) = crate::tests::session(64, 64) else { return };
-        use procraft_engine::brush::Brush;
+        use menrva_engine::brush::Brush;
         const SIZE_KEYS: [&str; 3] = ["max_size", "min_size", "most_size"];
         const ALL_KEYS: [&str; 5] = ["max_size", "min_size", "most_size", "spacing", "spacing_version"];
         let values = |brush: &Brush| ALL_KEYS.map(|key| brush.setting(key).to_bits());

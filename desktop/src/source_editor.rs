@@ -4,7 +4,7 @@
 //! two-finger tap (or the other mouse button) turns the image negative; all but the shape can also be made to repeat without
 //! seams. Cancel leaves the brush as it was, the tick keeps the change.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::collections::{HashMap, HashSet};
@@ -13,8 +13,8 @@ use egui::epaint::RectShape;
 use egui::{
     Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, pos2, vec2,
 };
-use procraft_core::{CanvasSession, NativeTipOwner, SourceKind};
-use procraft_core::procedural_tip::{TipFamily, TipRecipe};
+use menrva_core::{CanvasSession, NativeTipOwner, SourceKind};
+use menrva_core::procedural_tip::{TipFamily, TipRecipe};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
@@ -53,10 +53,10 @@ const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "
 
 /// Where Import's pictures come from, in its menu's order.
 const IMPORTS: [(&Icon, &str, f32); 4] = [
-    (&icons::SOURCE_PHOTO_FILL, procraft_core::message!("Import a photo"), 30.0),
-    (&icons::FOLDER_FILL, procraft_core::message!("Import a file"), 30.0),
-    (&icons::SOURCE_BOOKS_FILL, procraft_core::message!("Source Library"), 30.0),
-    (&icons::TEXT_PASTE, procraft_core::message!("Paste"), 40.0),
+    (&icons::SOURCE_PHOTO_FILL, menrva_core::message!("Import a photo"), 30.0),
+    (&icons::FOLDER_FILL, menrva_core::message!("Import a file"), 30.0),
+    (&icons::SOURCE_BOOKS_FILL, menrva_core::message!("Source Library"), 30.0),
+    (&icons::TEXT_PASTE, menrva_core::message!("Paste"), 40.0),
 ];
 
 /// The source library while it shows: the grains (else the shapes), what is searched for, and
@@ -132,7 +132,7 @@ impl SourceEditor {
 
     /// `pixels` made to repeat as Auto repeat's settings say.
     fn repeated(&self, pixels: Vec<u8>) -> Vec<u8> {
-        procraft_core::repeatable_source(
+        menrva_core::repeatable_source(
             pixels,
             1.0 + self.scale * 3.0,
             self.rotate * 360.0,
@@ -151,7 +151,7 @@ impl SourceEditor {
     /// The image as it shows: Auto repeat's on the small image, quick enough to follow the sliders.
     fn preview(&self) -> Vec<u8> {
         if self.repeating && !self.image.is_empty() {
-            self.repeated(procraft_core::small_source(self.image.clone()))
+            self.repeated(menrva_core::small_source(self.image.clone()))
         } else {
             self.image.clone()
         }
@@ -242,11 +242,11 @@ impl SourceEditor {
             let top = page.top() + if wide { 10.0 } else { 20.0 };
             let right = page.right() - if wide { 12.0 } else { 20.0 };
             let done = Rect::from_min_size(pos2(right - 44.0, top), vec2(44.0, 45.0));
-            let mut buttons = vec![(procraft_core::message!("Import"), 71.0)];
+            let mut buttons = vec![(menrva_core::message!("Import"), 71.0)];
             if self.grain() {
-                buttons.push((procraft_core::message!("Auto repeat"), 107.0));
+                buttons.push((menrva_core::message!("Auto repeat"), 107.0));
             }
-            buttons.push((procraft_core::message!("Cancel"), 73.0));
+            buttons.push((menrva_core::message!("Cancel"), 73.0));
             let width: f32 = buttons.iter().map(|b| b.1).sum();
             let capsule = Rect::from_min_size(pos2(done.left() - 13.0 - width, top + 1.0), vec2(width, 43.0));
             ui.painter().rect_filled(capsule, 21.5, argb(CAPSULE));
@@ -540,7 +540,7 @@ impl SourceEditor {
                             }
                             let index = index as u32;
                             let texture = library.previews.entry((library.grains, index)).or_insert_with(|| {
-                                let pixels = procraft_core::studio_library_image(library.grains, index, false);
+                                let pixels = menrva_core::studio_library_image(library.grains, index, false);
                                 picture(ui.ctx(), &pixels, false, false)
                             });
                             ui.painter().rect_filled(square, 8, Color32::BLACK);
@@ -573,7 +573,7 @@ impl SourceEditor {
                 });
         });
         if let Some(index) = picked {
-            let pixels = procraft_core::studio_library_image(grain, index, true);
+            let pixels = menrva_core::studio_library_image(grain, index, true);
             if !pixels.is_empty() {
                 self.image = pixels;
                 self.shipped = Some(index);
@@ -775,8 +775,8 @@ impl Library {
         Library {
             grains,
             query: String::new(),
-            shapes: procraft_core::studio_source_library(false),
-            grain_images: procraft_core::studio_source_library(true),
+            shapes: menrva_core::studio_source_library(false),
+            grain_images: menrva_core::studio_source_library(true),
             previews: HashMap::new(),
         }
     }
@@ -864,7 +864,7 @@ fn search_field(ui: &mut Ui, field: Rect, query: &mut String) {
 /// A picture the user picks, as a source image; none if they pick none or it can't be read.
 fn picked_picture(title: &str) -> Option<Vec<u8>> {
     let path = crate::files::dialog().set_title(title).add_filter(tr("Pictures"), PICTURES).pick_file()?;
-    let picture = procraft_core::open_upright(&path).ok();
+    let picture = menrva_core::open_upright(&path).ok();
     let Some(picture) = picture else {
         crate::files::tell(tr("Can't import it"), tr("This picture can't be opened."));
         return None;
@@ -873,14 +873,14 @@ fn picked_picture(title: &str) -> Option<Vec<u8>> {
     let picture = if picture.width().max(picture.height()) > 2048 { picture.thumbnail(2048, 2048) } else { picture };
     let rgba = picture.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some(procraft_core::source_from_picture(rgba.into_raw(), w, h))
+    Some(menrva_core::source_from_picture(rgba.into_raw(), w, h))
 }
 
 /// A picture on the clipboard as a source image; none if there isn't one. What was cut or copied
 /// here comes first, unless the system's clipboard took another app's picture since.
 fn pasted() -> Option<Vec<u8>> {
     if let Some(own) = crate::system_clipboard::own_copy_unless_replaced() {
-        let source = procraft_core::source_from_copy(own);
+        let source = menrva_core::source_from_copy(own);
         if !source.is_empty() {
             return Some(source);
         }
@@ -890,5 +890,5 @@ fn pasted() -> Option<Vec<u8>> {
         crate::files::tell(tr("Can't paste"), tr("There's no picture to paste."));
         return None;
     };
-    Some(procraft_core::source_from_picture(image.bytes.into_owned(), image.width as u32, image.height as u32))
+    Some(menrva_core::source_from_picture(image.bytes.into_owned(), image.width as u32, image.height as u32))
 }

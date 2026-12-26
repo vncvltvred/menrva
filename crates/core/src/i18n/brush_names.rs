@@ -65,7 +65,10 @@ impl BrushNames {
 
     pub(super) fn name(&self, source: &str, set: bool) -> String {
         let names = if set { &self.sets } else { &self.brushes };
-        names.get(source).map_or_else(|| source.to_owned(), String::clone)
+        names.get(source).map_or_else(
+            || if !set && source == "ProCraft Pencil" { "Menrva Pencil".to_owned() } else { source.to_owned() },
+            String::clone,
+        )
     }
 }
 
@@ -76,6 +79,18 @@ mod tests {
     use super::*;
     use crate::brush_library::BUNDLED_BRUSH_NAMES;
     use crate::stock_library::{LEGACY_SET, shipped};
+
+    #[test]
+    fn menrva_pencil_display_keeps_its_shipped_identity() {
+        assert_eq!(BrushNames::default().name("ProCraft Pencil", false), "Menrva Pencil");
+        assert_eq!(BrushNames::default().name("ProCraft Pencil", true), "ProCraft Pencil");
+        for (locale, json) in CATALOGS {
+            let names: BrushNames = serde_json::from_str(json).expect("real brush name catalog");
+            assert!(names.brushes.contains_key("ProCraft Pencil"), "{locale}: old stock identity missing");
+            assert!(!names.brushes.contains_key("Menrva Pencil"), "{locale}: changed canonical key");
+            assert!(names.name("ProCraft Pencil", false).contains("Menrva"), "{locale}: display not rebranded");
+        }
+    }
 
     #[test]
     fn catalogs_cover_shipped_brush_names() {

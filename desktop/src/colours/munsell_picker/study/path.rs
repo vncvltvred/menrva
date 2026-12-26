@@ -1,7 +1,7 @@
 //! Original path and area study; uses exact source IDs, not book plates.
 use crate::colours::{of_hex, srgb};
 use egui::{Color32, Sense, Ui, vec2};
-use procraft_core::{
+use menrva_core::{
     Palettes,
     munsell::{
         chips, notation,
@@ -210,7 +210,7 @@ mod tests {
         let palettes = Palettes::open(file.to_string_lossy().into_owned());
         let before = palettes.list();
         let default = palettes.default_palette();
-        let anchor = procraft_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let anchor = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
         let mut state = PathState { steps: 24, travel: 1, chroma: 2, displayable: true, ..Default::default() };
         let ctx = egui::Context::default();
         let frame = |s: &mut PathState, events: Vec<egui::Event>| {

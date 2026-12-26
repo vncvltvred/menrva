@@ -4,7 +4,7 @@
 //! plugin store). Rows the desktop can't do yet show dimmed, as the Android app's own rows still to
 //! come do. Share writes the artwork to a file.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use egui::emath::TSTransform;
 use egui::{
     Align2, Color32, ColorImage, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use procraft_core::{
+use menrva_core::{
     CanvasSession, ColourWheelSide, PanelRow, PluginAction, PluginColour, PluginControl, PluginInfo, PluginPanel,
     PluginSlider, PluginSource, Plugins, SizeDrag, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
     plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
@@ -132,7 +132,7 @@ pub enum Act {
     Workspaces,
     GestureControls,
     CanvasInfo,
-    Study(procraft_core::ViewStudy),
+    Study(menrva_core::ViewStudy),
     StudyGrey,
     ScientificAtelier,
     AnimationAssist,
@@ -253,7 +253,7 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
                 Heading(tr("Share Model")),
                 // ours comes back whole in another copy of the app; the other package holds no
                 // model yet
-                Button(tr("ProCraft"), None, Some(Act::Share(Format::ModelArtwork))),
+                Button(tr("Menrva"), None, Some(Act::Share(Format::ModelArtwork))),
                 Button("Procreate", None, None), // i18n: literal (a file format's name)
                 Button(tr("USDZ"), None, Some(Act::Share(Format::ModelUsdz))),
                 Button(tr("OBJ"), None, Some(Act::Share(Format::ModelObj))),
@@ -290,24 +290,24 @@ enum Tapped {
 
 /// The tabs across the panel, in order: Plugins last, after Help.
 const TABS: [(&str, &icons::Icon); 7] = [
-    (procraft_core::message!("Add"), &icons::TAB_ADD),
-    (procraft_core::message!("Canvas"), &icons::TAB_CANVAS),
-    (procraft_core::message!("Share"), &icons::TAB_SHARE),
-    (procraft_core::message!("Video"), &icons::TAB_VIDEO),
-    (procraft_core::message!("Prefs"), &icons::TAB_PREFS),
-    (procraft_core::message!("Help"), &icons::TAB_HELP),
-    (procraft_core::message!("Plugins"), &icons::TAB_PLUGINS),
+    (menrva_core::message!("Add"), &icons::TAB_ADD),
+    (menrva_core::message!("Canvas"), &icons::TAB_CANVAS),
+    (menrva_core::message!("Share"), &icons::TAB_SHARE),
+    (menrva_core::message!("Video"), &icons::TAB_VIDEO),
+    (menrva_core::message!("Prefs"), &icons::TAB_PREFS),
+    (menrva_core::message!("Help"), &icons::TAB_HELP),
+    (menrva_core::message!("Plugins"), &icons::TAB_PLUGINS),
 ];
 
 /// On a model, its own tab takes Video's place.
 const MODEL_TABS: [(&str, &icons::Icon); 7] = [
-    (procraft_core::message!("Add"), &icons::TAB_ADD),
-    (procraft_core::message!("Canvas"), &icons::TAB_CANVAS),
-    (procraft_core::message!("Share"), &icons::TAB_SHARE),
-    (procraft_core::message!("3D"), &icons::TAB3_D),
-    (procraft_core::message!("Prefs"), &icons::TAB_PREFS),
-    (procraft_core::message!("Help"), &icons::TAB_HELP),
-    (procraft_core::message!("Plugins"), &icons::TAB_PLUGINS),
+    (menrva_core::message!("Add"), &icons::TAB_ADD),
+    (menrva_core::message!("Canvas"), &icons::TAB_CANVAS),
+    (menrva_core::message!("Share"), &icons::TAB_SHARE),
+    (menrva_core::message!("3D"), &icons::TAB3_D),
+    (menrva_core::message!("Prefs"), &icons::TAB_PREFS),
+    (menrva_core::message!("Help"), &icons::TAB_HELP),
+    (menrva_core::message!("Plugins"), &icons::TAB_PLUGINS),
 ];
 
 /// The Plugins tab's place in the row (the last): its list of plugins in place of rows, the store
@@ -344,7 +344,7 @@ pub struct Showing {
     pub time_lapse_recorded: bool,
     pub reference: bool,
     pub guide: bool,
-    pub study: procraft_core::ViewStudy,
+    pub study: menrva_core::ViewStudy,
     pub study_grey: bool,
     pub study_available: bool,
     pub side_bar: bool,
@@ -488,7 +488,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
         2 => vec![
             vec![
                 Heading(tr("Share Image")),
-                Button(tr("ProCraft"), None, Some(Act::Share(Format::Procraft))),
+                Button(tr("Menrva"), None, Some(Act::Share(Format::Procraft))),
                 Button("Procreate", None, Some(Act::Share(Format::Package))), // i18n: literal (a file format's name)
                 Button(tr("PSD"), None, Some(Act::Share(Format::Psd))),
                 Button("OpenRaster", None, Some(Act::Share(Format::Ora))),
@@ -573,10 +573,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
         // the plugins' list, not rows
         PLUGINS_TAB => Vec::new(),
         _ => vec![
-            vec![
-                Button(tr("About ProCraft"), None, Some(Act::About)),
-                Button(tr("Licences"), None, Some(Act::Licences)),
-            ],
+            vec![Button(tr("About Menrva"), None, Some(Act::About)), Button(tr("Licences"), None, Some(Act::Licences))],
             vec![
                 Button(tr("Keyboard shortcuts"), None, Some(Act::Shortcuts)),
                 Button(tr("Advanced settings"), None, Some(Act::AdvancedSettings)),
@@ -1024,7 +1021,7 @@ impl HeldSlide {
     /// `slider`'s row at `cell` taken, `along` it (0..1), in the interface as `plugins` have it.
     fn new(
         ctx: &egui::Context,
-        plugins: &procraft_core::Plugins,
+        plugins: &menrva_core::Plugins,
         slider: PluginSlider,
         cell: Rect,
         along: f32,
@@ -1087,7 +1084,7 @@ impl HeldSlide {
     /// `seconds` on: what it sets follows it, told to `plugins` as the slider is let go if it is the
     /// interface's size, else as it changes. Out of its row once its window is `ready`. Whether to keep
     /// what changed, if anything did.
-    fn go(&mut self, plugins: &procraft_core::Plugins, seconds: f32, ready: bool) -> Option<bool> {
+    fn go(&mut self, plugins: &menrva_core::Plugins, seconds: f32, ready: bool) -> Option<bool> {
         let goal = self.goal();
         let mut changed = None;
         if !self.over {
@@ -1179,7 +1176,7 @@ struct Colouring {
 }
 
 /// Where a colour wheel `size` big opens for the swatch at `swatch` in window `screen`
-/// ([`procraft_core::colour_wheel_place`]): its place, its arrow's tip (off it for none) and whether the
+/// ([`menrva_core::colour_wheel_place`]): its place, its arrow's tip (off it for none) and whether the
 /// arrow is under it. The side is the one its tallest page fits, so it stays as the page changes.
 fn wheel_place(swatch: Rect, size: egui::Vec2, screen: Rect) -> (Rect, f32, bool) {
     let at = swatch.translate(-screen.min.to_vec2());
@@ -1320,7 +1317,7 @@ impl Actions {
 
     /// How big the interface, or a part of it, shows while a slider that sizes it is held, or on its
     /// way to where that was let go.
-    pub fn held_size(&self) -> Option<(Option<procraft_core::InterfacePart>, f32)> {
+    pub fn held_size(&self) -> Option<(Option<menrva_core::InterfacePart>, f32)> {
         let held = self.asked.hold.as_ref().filter(|h| !h.over)?;
         held.size.as_ref().map(|(drag, shown)| (drag.part(), *shown))
     }
@@ -1334,7 +1331,7 @@ impl Actions {
         ctx: &egui::Context,
         look: &mut Look,
         prefs: &mut Prefs,
-        (palettes, harmony, p3): (&procraft_core::Palettes, crate::colours::HarmonyKind, bool),
+        (palettes, harmony, p3): (&menrva_core::Palettes, crate::colours::HarmonyKind, bool),
     ) -> bool {
         if let Some((colour, swatch)) = self.asked.colour.take() {
             let rgb = plugin_colour_rgb(colour.clone());
@@ -1435,8 +1432,8 @@ impl Actions {
                     Page::PenButtons => {
                         let rows = match self.pen_picking {
                             Some(_) => {
-                                let plugins = prefs.plugins.actions_in(procraft_core::PluginPlace::Pen).len();
-                                let n = procraft_core::pen_button_choices().len() + plugins;
+                                let plugins = prefs.plugins.actions_in(menrva_core::PluginPlace::Pen).len();
+                                let n = menrva_core::pen_button_choices().len() + plugins;
                                 8.0 + choices_height(n, 0) + 13.0
                             }
                             None => 8.0 + 2.0 * (6.0 + 21.0 + 8.0 + CHOICE_HEIGHT) + 13.0,
@@ -1909,7 +1906,7 @@ impl Actions {
     /// Asks before `plugin` goes, its name in the question.
     fn ask_remove(&mut self, plugin: &PluginInfo) {
         self.remove_what = Some(plugin.id.clone());
-        let message = procraft_core::trf("\u{201c}{0}\u{201d} goes, and its settings with it.", &[("0", &plugin.name)]);
+        let message = menrva_core::trf("\u{201c}{0}\u{201d} goes, and its settings with it.", &[("0", &plugin.name)]);
         self.removing.open(tr("Remove this plugin?"), &message, tr("Remove"), Some(&icons::TRASH));
     }
 
@@ -2124,9 +2121,9 @@ impl Actions {
             if prefs.plugins.restricted() {
                 let warning = prefs.plugins.full_access_warning();
                 self.restricting.open(
-                    procraft_core::tr("Turn off Restricted mode?"),
+                    menrva_core::tr("Turn off Restricted mode?"),
                     &warning,
-                    procraft_core::tr("Turn Off"),
+                    menrva_core::tr("Turn Off"),
                     None,
                 );
             } else {
@@ -2152,8 +2149,8 @@ impl Actions {
     /// they start, what Gesture controls say. A button's row tapped lists the choices, the one set
     /// blue; a choice tapped sets it and comes back.
     fn pen_buttons_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, prefs: &mut Prefs) -> Option<Tapped> {
-        let label = |a: Option<procraft_core::QuickAction>| {
-            a.map_or(tr("Gesture controls").to_owned(), procraft_core::quick_action_label)
+        let label = |a: Option<menrva_core::QuickAction>| {
+            a.map_or(tr("Gesture controls").to_owned(), menrva_core::quick_action_label)
         };
         let title = match self.pen_picking {
             None => tr("Pen buttons"),
@@ -2161,7 +2158,7 @@ impl Actions {
             Some(true) => tr("Pen second button"),
         };
         // the plugins' actions a button can run, of those on: after the app's own, by their labels
-        let plugin_actions = prefs.plugins.actions_in(procraft_core::PluginPlace::Pen);
+        let plugin_actions = prefs.plugins.actions_in(menrva_core::PluginPlace::Pen);
         let plugin_set = |prefs: &Prefs, k: usize| {
             let key = prefs.pen_button_plugins.get(k).cloned().flatten()?;
             plugin_actions.iter().position(|a| a.key == key)
@@ -2203,7 +2200,7 @@ impl Actions {
             }
             return None;
         };
-        let choices = procraft_core::pen_button_choices();
+        let choices = menrva_core::pen_button_choices();
         let mut labels: Vec<String> = choices.iter().map(|&a| label(a)).collect();
         labels.extend(plugin_actions.iter().map(|a| a.label.clone()));
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -2247,7 +2244,7 @@ impl Actions {
 
     /// Advanced cursor settings: when the brush cursor shows, and how it is drawn.
     fn study_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, showing: &Showing) -> Option<Tapped> {
-        use procraft_core::ViewStudy;
+        use menrva_core::ViewStudy;
         if self.page_header(ui, look, body, "View study") {
             return None;
         }
@@ -2329,8 +2326,8 @@ impl Actions {
                     let (x,y)=(transformed(a),transformed(b));
                     ui.horizontal_wrapped(|ui|{ui.label("Original");paint(ui,a);paint(ui,b);});
                     ui.horizontal_wrapped(|ui|{ui.label("Model");paint(ui,x);paint(ui,y);});
-                    let before=procraft_core::munsell::display_difference(a,b);
-                    let after=procraft_core::munsell::display_difference(x,y);
+                    let before=menrva_core::munsell::display_difference(a,b);
+                    let after=menrva_core::munsell::display_difference(x,y);
                     ui.label(format!("Display ΔE00 {before:.2} → {after:.2}"));
                     ui.small("Descriptive colour-distance comparison, not a legibility/pass threshold. Independent of brush colours and legacy Gray.");
                 }else{ui.label("Enter two exact six-digit sRGB HEX values.");}
@@ -2439,7 +2436,7 @@ const FEATURE_NAME: f32 = 21.0;
 const FEATURE_ROOM: f32 = 16.0 + 8.0 + 63.0 + 12.0;
 
 /// How tall `feature`'s head is on a card `width` wide.
-fn feature_head_height(painter: &Painter, feature: &procraft_core::PluginFeature, width: f32) -> f32 {
+fn feature_head_height(painter: &Painter, feature: &menrva_core::PluginFeature, width: f32) -> f32 {
     let said = if feature.description.is_empty() {
         0.0
     } else {
@@ -2512,7 +2509,7 @@ fn settings_height(painter: &Painter, plugin: &PluginInfo, width: f32, folds: &F
     }
     // its own controls at the top (a folder of the whole plugin's), then each feature
     let top: f32 = plugin.top.iter().map(control_height).sum();
-    let feature = |f: &procraft_core::PluginFeature| {
+    let feature = |f: &menrva_core::PluginFeature| {
         let (shown, under) = folds.under(painter.ctx(), f);
         1.0 + feature_head_height(painter, f, width) + shown * under_height(&under)
     };
@@ -2520,7 +2517,7 @@ fn settings_height(painter: &Painter, plugin: &PluginInfo, width: f32, folds: &F
 }
 
 /// How tall what comes under `feature` is, all of it.
-fn under_height(feature: &procraft_core::PluginFeature) -> f32 {
+fn under_height(feature: &menrva_core::PluginFeature) -> f32 {
     let rows: f32 = feature.controls.iter().map(control_height).sum();
     rows + feature.actions.len() as f32 * (1.0 + ROW_HEIGHT)
 }
@@ -2528,9 +2525,9 @@ fn under_height(feature: &procraft_core::PluginFeature) -> f32 {
 /// What Restricted mode's card says under its name, on (`on`) or off.
 fn restricted_words(on: bool) -> &'static str {
     if on {
-        procraft_core::tr("Community plugins are off. Turn off Restricted mode to use them.")
+        menrva_core::tr("Community plugins are off. Turn off Restricted mode to use them.")
     } else {
-        procraft_core::tr("Turn on Restricted mode to use the app without community plugins.")
+        menrva_core::tr("Turn on Restricted mode to use the app without community plugins.")
     }
 }
 
@@ -2557,7 +2554,7 @@ fn restricted_card(ui: &mut Ui, plugins: &Plugins) -> bool {
         &painter,
         pos2(left, area.top() + 12.0),
         Align2::LEFT_TOP,
-        procraft_core::tr("Restricted mode"),
+        menrva_core::tr("Restricted mode"),
         17.0,
         Weight::SemiBold,
         argb(PANEL_TITLE),
@@ -2764,7 +2761,7 @@ fn feature_head(
     area: Rect,
     y: &mut f32,
     (g, f): (usize, usize),
-    feature: &procraft_core::PluginFeature,
+    feature: &menrva_core::PluginFeature,
     plugins: &Plugins,
 ) -> bool {
     let width = area.width();
@@ -2972,7 +2969,7 @@ fn card_control(
                     clear.zip(response.interact_pointer_pos()).is_some_and(|(c, at)| c.expand(8.0).contains(at));
                 if on_clear {
                     changed |= plugins.clear_file(control.key.clone());
-                } else if control.accepts == procraft_core::PluginFileKind::Picture {
+                } else if control.accepts == menrva_core::PluginFileKind::Picture {
                     if let Some((bytes, name)) = crate::files::pick_control_picture(&control.label) {
                         if plugins.set_picture_file(control.key.clone(), name, bytes) {
                             changed = true;
@@ -3189,7 +3186,7 @@ pub fn plugin_panel(
     strokes: &Strokes,
 ) -> Option<PanelTouch> {
     let screen = ctx.content_rect();
-    let k = panel::part_scale(ctx, procraft_core::InterfacePart::Floating);
+    let k = panel::part_scale(ctx, menrva_core::InterfacePart::Floating);
     let top = screen.top() + panel::bar_shown(ctx) + PANEL_MARGIN;
     let left = screen.right() - PANEL_MARGIN - PANEL_WIDTH * k;
     let inside = PANEL_WIDTH - 20.0;
@@ -3809,7 +3806,7 @@ const KEYS_GAP: f32 = 12.0;
 #[cfg(test)]
 mod tests {
     use egui::{Event, Modifiers, PointerButton, RawInput};
-    use procraft_core::{PluginSlider, PluginSwitch};
+    use menrva_core::{PluginSlider, PluginSwitch};
 
     use super::*;
 
@@ -3943,7 +3940,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                vec![("About ProCraft", false), ("Licences", false)],
+                vec![("About Menrva", false), ("Licences", false)],
                 vec![("Keyboard shortcuts", false), ("Advanced settings", false), ("Share log", true)],
             ]
         );
@@ -4050,7 +4047,7 @@ mod tests {
     fn ring_tapped(about: Option<(f32, f32)>, at: Pos2) -> Option<PanelTouch> {
         let ctx = egui::Context::default();
         crate::look::install_fonts(&ctx);
-        let brush = |index| procraft_core::PanelBrush { set: 0, index, name: "B".to_owned() };
+        let brush = |index| menrva_core::PanelBrush { set: 0, index, name: "B".to_owned() };
         let colours = vec![0xFF0000, 0x00FF00, 0x0000FF];
         let panel = PluginPanel {
             title: "Palette".to_owned(),
@@ -4060,7 +4057,7 @@ mod tests {
             ],
             key_press: false,
             ring: true,
-            at: about.map(|(x, y)| procraft_core::PanelPoint { x, y }),
+            at: about.map(|(x, y)| menrva_core::PanelPoint { x, y }),
         };
         let press = |pos, pressed| Event::PointerButton {
             pos,
@@ -4152,7 +4149,7 @@ mod tests {
             "controls":{controls}}}"#,
             module.len()
         );
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("craft-extension.json", manifest.as_bytes());
         zip.add("plugin.wasm", &module);
         zip.finish()
@@ -4166,7 +4163,7 @@ mod tests {
             "files":[{{"path":"filter.wgsl","sha256":"{SHADER_SHA}","size":{}}}],"permissions":[],"controls":[]}}"#,
             SHADER.len()
         );
-        let mut zip = procraft_engine::zip::ZipWriter::new();
+        let mut zip = menrva_engine::zip::ZipWriter::new();
         zip.add("craft-extension.json", manifest.as_bytes());
         zip.add("filter.wgsl", SHADER.as_bytes());
         zip.finish()
@@ -4428,10 +4425,10 @@ mod tests {
         assert_eq!(page.slider_value(), set);
         // one with an action, last on its card
         let mut plugin = page.list()[0].clone();
-        plugin.actions = vec![procraft_core::PluginAction {
+        plugin.actions = vec![menrva_core::PluginAction {
             key: "org.example.plugin.go".to_owned(),
             label: "Go".to_owned(),
-            place: procraft_core::PluginPlace::Card,
+            place: menrva_core::PluginPlace::Card,
         }];
         let mut tapped = |plugin: &PluginInfo| {
             let Page { ctx, look, time, .. } = &mut page;
@@ -4709,7 +4706,7 @@ mod tests {
 
     #[test]
     fn view_study_actual_canvas_row_and_native_subpage_controls() {
-        use procraft_core::ViewStudy;
+        use menrva_core::ViewStudy;
         let mut page = Page::new();
         page.prefs.actions_tab = 1;
         let shapes = panel_shapes(&mut page);
@@ -5007,14 +5004,14 @@ mod tests {
 
     /// Finger pressure's card, on, drawn on a headless GPU as the window draws the interface, at 2
     /// pixels a point, into `PROCRAFT_DUMP/finger-pressure-card.png` (no window opens):
-    /// `PROCRAFT_DUMP=dir cargo test -p procraft-desktop dump_finger_pressure_card -- --ignored`
+    /// `PROCRAFT_DUMP=dir cargo test -p menrva-desktop dump_finger_pressure_card -- --ignored`
     #[test]
     #[ignore]
     fn dump_finger_pressure_card() {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         const ID: &str = "io.github.artcraftandroid.brush-extras";
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let dir = std::env::temp_dir().join(format!("procraft-actions-finger-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut page = Page::new();
@@ -5095,7 +5092,7 @@ mod tests {
             renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
         }
         gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
-        let pixels = procraft_gpu::read_texture(&gpu, &target, size[0], size[1]).unwrap();
+        let pixels = menrva_gpu::read_texture(&gpu, &target, size[0], size[1]).unwrap();
         let picture = image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap();
         // the page from its top to under the card
         let (x, y) = (((body().left() - 8.0) * scale) as u32, ((body().top() - 8.0) * scale) as u32);
@@ -5238,7 +5235,7 @@ mod tests {
             name: "Stranger".to_owned(),
             description: "No code answers to it.".to_owned(),
             source: PluginSource::File,
-            holds: vec![procraft_core::PluginPart::Hooks],
+            holds: vec![menrva_core::PluginPart::Hooks],
             version: "1.0.0".to_owned(),
             publisher: "Someone".to_owned(),
             experimental: false,
@@ -5428,7 +5425,7 @@ mod tests {
 
     /// The plugin store's list, served on this computer: one listed plugin, `code_file()` as
     /// `example/plugin`'s newest release, with its README and a picture.
-    fn store_served(dir: &std::path::Path) -> procraft_core::RegistrySources {
+    fn store_served(dir: &std::path::Path) -> menrva_core::RegistrySources {
         let file = code_file();
         let base = crate::store_net::fixture::serve_paths(vec![
             (
@@ -5459,7 +5456,7 @@ mod tests {
         );
         crate::store_net::fixture::add_path(&base, "/api/repos/example/plugin/releases/latest", release.into_bytes());
         let _ = dir;
-        procraft_core::RegistrySources {
+        menrva_core::RegistrySources {
             repo: "example/list".to_owned(),
             web: base.clone(),
             list: format!("{base}/plugins.json"),
@@ -5583,7 +5580,7 @@ mod tests {
         // the next start: no network asked, the copy kept says so
         let mut start = super::StoreUi::default();
         start.folder = page.actions.store.folder.clone();
-        start.sources = Some(procraft_core::RegistrySources { web: "http://127.0.0.1:9".to_owned(), ..sources });
+        start.sources = Some(menrva_core::RegistrySources { web: "http://127.0.0.1:9".to_owned(), ..sources });
         assert!(start.start(&plugins));
         assert_eq!(start.take_told().as_deref(), Some("A plugin 1.0.0 was turned off: Loses work."));
         let off = page.list().into_iter().find(|p| p.id == "org.example.plugin").unwrap();
@@ -5866,7 +5863,7 @@ mod tests {
         page.actions.store.open_window(&Arc::clone(&page.prefs.plugins));
         frames_until(&mut page, "the list", |p| p.actions.store.list.as_ref().is_some_and(|l| l.cards.len() == n));
         let plugins = Arc::clone(&page.prefs.plugins);
-        page.actions.store.sort_by(&plugins, procraft_core::RegistrySort::Name);
+        page.actions.store.sort_by(&plugins, menrva_core::RegistrySort::Name);
         run_shown(&mut page, Vec::new());
         (page, dir)
     }
@@ -5913,9 +5910,9 @@ mod tests {
         let shapes = run_shown(&mut page, Vec::new()).1;
         assert!(drawn(&shapes, "Most downloaded").is_none());
         tap_shown(&mut page, drawn(&shapes, "Recently listed").unwrap());
-        assert_eq!(page.actions.store.list.as_ref().unwrap().sort, procraft_core::RegistrySort::Listed);
+        assert_eq!(page.actions.store.list.as_ref().unwrap().sort, menrva_core::RegistrySort::Listed);
         let plugins = Arc::clone(&page.prefs.plugins);
-        page.actions.store.sort_by(&plugins, procraft_core::RegistrySort::Name);
+        page.actions.store.sort_by(&plugins, menrva_core::RegistrySort::Name);
         run_shown(&mut page, Vec::new());
         // scrolled, one chosen: its page beside the list, now one column with it in sight
         let middle = pos2(600.0, 900.0);
@@ -6094,7 +6091,7 @@ mod tests {
     #[ignore]
     fn dump_plugin_store_moves() {
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let (mut page, dir) = with_many("moves-dump", 24);
         let web = page.actions.store.sources.as_ref().unwrap().web.clone();
         let at = "/raw/example/list/HEAD/plugins/p01";
@@ -6203,7 +6200,7 @@ mod tests {
 
     /// The Plugins tab with Interface look on, first, its Interface colour shown, and the palettes the
     /// wheel has; all kept in the folder given back.
-    fn with_look(name: &str) -> (Page, Arc<procraft_core::Palettes>, std::path::PathBuf) {
+    fn with_look(name: &str) -> (Page, Arc<menrva_core::Palettes>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("procraft-actions-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6216,7 +6213,7 @@ mod tests {
         for switch in ["interface", "colour"] {
             assert!(plugins.set_switch(format!("{LOOK}.{switch}"), true), "{switch}");
         }
-        let palettes = procraft_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
+        let palettes = menrva_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
         (page, palettes, dir)
     }
 
@@ -6225,7 +6222,7 @@ mod tests {
     fn wheel_frame(
         page: &mut Page,
         ctx: &egui::Context,
-        palettes: &procraft_core::Palettes,
+        palettes: &menrva_core::Palettes,
         (screen, up): (egui::Vec2, f32),
         events: Vec<Event>,
     ) -> (bool, egui::FullOutput) {
@@ -6700,7 +6697,7 @@ mod tests {
     #[ignore]
     fn dump_plugin_cards() {
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let (page, _, dir) = with_look("card-dump");
         let real = page.list().into_iter().find(|p| p.id == LOOK).unwrap();
         let state = |name: &str, on: bool, problem: Option<&str>| PluginInfo {
@@ -6787,7 +6784,7 @@ mod tests {
     #[ignore]
     fn dump_interface_look_colours() {
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let first = std::env::var("PROCRAFT_DUMP_NAME").unwrap_or_default();
         let (mut page, palettes, dir) = with_look("wheel-dump");
         for switch in ["slider_look", "canvas_surround", "coloured_previews", "own_colour", "slider_coloured"] {
@@ -6833,7 +6830,7 @@ mod tests {
     #[ignore]
     fn dump_a_held_size() {
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         for (look, light) in [("dark", false), ("light", true)] {
             crate::look::set_light(light);
             let (mut page, _, along, dir) = sizing("size-dump");
@@ -6895,14 +6892,14 @@ mod tests {
     /// What `ctx` drew (`shapes`, with every texture its frames made) as a picture of a window `screen`
     /// big, on a panel's own fill.
     fn drawn_picture(
-        gpu: &procraft_gpu::Gpu,
+        gpu: &menrva_gpu::Gpu,
         ctx: &egui::Context,
         shapes: Vec<egui::epaint::ClippedShape>,
         textures: &Textures,
         screen: egui::Vec2,
         light: bool,
     ) -> image::RgbaImage {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let scale = ctx.pixels_per_point();
         // on a panel's own fill
         let grey = if light { 0.9 } else { 0.118 };
@@ -6945,7 +6942,7 @@ mod tests {
             renderer.render(&mut pass.forget_lifetime(), &jobs, &target_size);
         }
         gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
-        let pixels = procraft_gpu::read_texture(gpu, &target, size[0], size[1]).unwrap();
+        let pixels = menrva_gpu::read_texture(gpu, &target, size[0], size[1]).unwrap();
         image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap()
     }
 
@@ -6959,7 +6956,7 @@ mod tests {
             Page,
         }
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let dir = std::env::temp_dir().join(format!("procraft-actions-store-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut page = Page::new();
@@ -7088,7 +7085,7 @@ mod tests {
                         };
                         shown
                             && (!listed
-                                || p.readme.iter().any(|b| matches!(b, procraft_core::ReadmeBlock::Picture { .. })))
+                                || p.readme.iter().any(|b| matches!(b, menrva_core::ReadmeBlock::Picture { .. })))
                     })
                 });
             }

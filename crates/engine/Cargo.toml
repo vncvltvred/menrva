@@ -1,5 +1,5 @@
 [package]
-name = "procraft-engine"
+name = "menrva-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

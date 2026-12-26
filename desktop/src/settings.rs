@@ -5,7 +5,7 @@
 //! dragged out becomes, the touch companion, colour names, feedback sounds and tap assistance; and,
 //! on a computer of several GPUs, which to draw with. Kept with the Prefs tab's.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use egui::{Align2, Color32, Id, Order, Rect, Sense, Stroke, UiBuilder, Vec2, pos2, vec2};
@@ -91,13 +91,13 @@ const GROUPS: [(&str, &[Row]); 5] = [
         &[
             Row::Toggle(
                 Setting::OrientationMemory,
-                procraft_core::message!("Canvas Orientation Memory"),
-                procraft_core::message!("An artwork opens zoomed and turned as it was left."),
+                menrva_core::message!("Canvas Orientation Memory"),
+                menrva_core::message!("An artwork opens zoomed and turned as it was left."),
             ),
             Row::Toggle(
                 Setting::FitInside,
-                procraft_core::message!("Fit Canvas Inside Interface"),
-                procraft_core::message!("A fitted canvas keeps clear of the top bar and the sidebar."),
+                menrva_core::message!("Fit Canvas Inside Interface"),
+                menrva_core::message!("A fitted canvas keeps clear of the top bar and the sidebar."),
             ),
         ],
     ),
@@ -106,58 +106,58 @@ const GROUPS: [(&str, &[Row]); 5] = [
         &[
             Row::Toggle(
                 Setting::NoTimeLapse,
-                procraft_core::message!("Disable Time-lapse"),
-                procraft_core::message!("New artworks don't record their time-lapse."),
+                menrva_core::message!("Disable Time-lapse"),
+                menrva_core::message!("New artworks don't record their time-lapse."),
             ),
             Row::Toggle(
                 Setting::SimplifiedUndos,
-                procraft_core::message!("Simplified Undos"),
-                procraft_core::message!("Strokes made in an adjustment undo together once it is left."),
+                menrva_core::message!("Simplified Undos"),
+                menrva_core::message!("Strokes made in an adjustment undo together once it is left."),
             ),
             Row::Toggle(
                 Setting::KeepOffCanvas,
-                procraft_core::message!("Keep Paint Moved Off Canvas"),
-                procraft_core::message!(
+                menrva_core::message!("Keep Paint Moved Off Canvas"),
+                menrva_core::message!(
                     "Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off."
                 ),
             ),
         ],
     ),
     (
-        procraft_core::message!("Maximum Speed Distance"),
-        &[Row::SpeedDistance(procraft_core::message!(
+        menrva_core::message!("Maximum Speed Distance"),
+        &[Row::SpeedDistance(menrva_core::message!(
             "How far the pen moves before a brush's speed dynamics count it as fast."
         ))],
     ),
     (
-        procraft_core::message!("Drag and Drop export"),
+        menrva_core::message!("Drag and Drop export"),
         &[
-            Row::Choice(Pick::DragFormat, procraft_core::message!("Preferred file format")),
-            Row::Choice(Pick::DragImageFormat, procraft_core::message!("Preferred image format")),
+            Row::Choice(Pick::DragFormat, menrva_core::message!("Preferred file format")),
+            Row::Choice(Pick::DragImageFormat, menrva_core::message!("Preferred image format")),
         ],
     ),
     (
-        procraft_core::message!("Accessibility"),
+        menrva_core::message!("Accessibility"),
         &[
             Row::Toggle(
                 Setting::TouchCompanion,
-                procraft_core::message!("Single Touch Gestures Companion"),
-                procraft_core::message!("A floating bar of undo, redo, zoom, move and fit for one finger."),
+                menrva_core::message!("Single Touch Gestures Companion"),
+                menrva_core::message!("A floating bar of undo, redo, zoom, move and fit for one finger."),
             ),
             Row::Toggle(
                 Setting::ColourNames,
-                procraft_core::message!("Color Description Notifications"),
-                procraft_core::message!("A message names the colour once it stops changing."),
+                menrva_core::message!("Color Description Notifications"),
+                menrva_core::message!("A message names the colour once it stops changing."),
             ),
             Row::Toggle(
                 Setting::FeedbackSounds,
-                procraft_core::message!("Feedback Sounds"),
-                procraft_core::message!("Undo, redo, tools and panels click as they are used."),
+                menrva_core::message!("Feedback Sounds"),
+                menrva_core::message!("Undo, redo, tools and panels click as they are used."),
             ),
             Row::Toggle(
                 Setting::TapAssistance,
-                procraft_core::message!("Tap Assistance - Initial Touch Location Support"),
-                procraft_core::message!(
+                menrva_core::message!("Tap Assistance - Initial Touch Location Support"),
+                menrva_core::message!(
                     "A tap lands where the finger first touched, even if it drifts before lifting."
                 ),
             ),
@@ -201,7 +201,7 @@ pub fn show(ctx: &egui::Context, prefs: &mut Prefs) -> Option<Said> {
                     ui.painter(),
                     inner.left_center(),
                     Align2::LEFT_CENTER,
-                    tr("ProCraft"),
+                    tr("Menrva"),
                     30.0,
                     Weight::Bold,
                     argb(INK),
@@ -256,8 +256,8 @@ pub fn show(ctx: &egui::Context, prefs: &mut Prefs) -> Option<Said> {
                         y += h;
                     }
                 }
-                // the GPU to draw with, on a computer of several (see `procraft_gpu::choose_gpu`)
-                let gpus = procraft_gpu::gpus_to_choose();
+                // the GPU to draw with, on a computer of several (see `menrva_gpu::choose_gpu`)
+                let gpus = menrva_gpu::gpus_to_choose();
                 if gpus.len() > 1 && gpu_group(ui, width, prefs, &gpus) {
                     said = Some(Said::Changed);
                 }
@@ -495,17 +495,17 @@ fn choice(ui: &egui::Ui, at: Rect, name: &str, options: &[&str], chosen: usize, 
 
 /// The Language row's options: System (the system's language, as the app starts out), then each
 /// language the app is in, named in itself.
-fn language_options(choices: &[procraft_core::LanguageChoice]) -> Vec<&str> {
+fn language_options(choices: &[menrva_core::LanguageChoice]) -> Vec<&str> {
     std::iter::once(tr("System")).chain(choices.iter().map(|c| c.name.as_str())).collect()
 }
 
 /// Which of [`language_options`] the language `picked` (none: System) is.
 fn language_shown(picked: Option<&str>) -> usize {
-    picked.and_then(|tag| procraft_core::language_chosen(vec![tag.to_owned()])).map_or(0, |i| i as usize + 1)
+    picked.and_then(|tag| menrva_core::language_chosen(vec![tag.to_owned()])).map_or(0, |i| i as usize + 1)
 }
 
 /// The language option `option` of [`language_options`] picks (none: System).
-fn language_picked(choices: &[procraft_core::LanguageChoice], option: usize) -> Option<String> {
+fn language_picked(choices: &[menrva_core::LanguageChoice], option: usize) -> Option<String> {
     option.checked_sub(1).and_then(|i| choices.get(i)).map(|c| c.tag.clone())
 }
 
@@ -517,7 +517,7 @@ fn language_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs) -> bool {
     let (group, _) = ui.allocate_exact_size(vec2(width, 14.0 + 21.0 + 14.0), Sense::hover());
     let group = group.shrink2(vec2(MARGIN, 0.0));
     ui.painter().rect_filled(group, 12, argb(GROUP));
-    let choices = procraft_core::language_choices();
+    let choices = menrva_core::language_choices();
     let options = language_options(&choices);
     let shown = language_shown(prefs.language.as_deref());
     let Some(option) = choice(ui, group, tr("Language"), &options, shown, (GROUPS.len() + 1, 0)) else { return false };
@@ -528,42 +528,42 @@ fn language_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs) -> bool {
     prefs.language = picked;
     prefs.keep();
     // the words follow from the next frame, the system fonts for the language's script leading
-    let was = procraft_core::app_language();
+    let was = menrva_core::app_language();
     crate::locale::follow(prefs.language.as_deref());
-    if crate::look::fonts_follow_language(was, procraft_core::app_language()) {
+    if crate::look::fonts_follow_language(was, menrva_core::app_language()) {
         crate::look::install_fonts(ui.ctx());
     }
     true
 }
 
 /// What the Graphics group says under its row.
-const GPU_NOTE: &str = procraft_core::message!(
-    "ProCraft draws with it from its next start. Automatic takes the graphics card, unless it is \
+const GPU_NOTE: &str = menrva_core::message!(
+    "Menrva draws with it from its next start. Automatic takes the graphics card, unless it is \
                         an old or entry-level one and the computer's own graphics are recent."
 );
 
 /// The GPU choice's options for `gpus`: Automatic (naming the GPU it takes), then each by name.
-fn gpu_options(gpus: &[procraft_gpu::wgpu::AdapterInfo]) -> Vec<String> {
-    let best = procraft_gpu::best_gpu(gpus).and_then(|i| gpus.get(i));
+fn gpu_options(gpus: &[menrva_gpu::wgpu::AdapterInfo]) -> Vec<String> {
+    let best = menrva_gpu::best_gpu(gpus).and_then(|i| gpus.get(i));
     let automatic =
-        best.map_or_else(|| tr("Automatic").to_owned(), |g| procraft_core::trf("Automatic ({0})", &[("0", &g.name)]));
+        best.map_or_else(|| tr("Automatic").to_owned(), |g| menrva_core::trf("Automatic ({0})", &[("0", &g.name)]));
     std::iter::once(automatic).chain(gpus.iter().map(|g| g.name.clone())).collect()
 }
 
 /// Which of [`gpu_options`] is chosen: the GPU `picked` (vendor, device) where it is one of
 /// `gpus`, else Automatic.
-fn gpu_chosen(gpus: &[procraft_gpu::wgpu::AdapterInfo], picked: Option<(u32, u32)>) -> usize {
+fn gpu_chosen(gpus: &[menrva_gpu::wgpu::AdapterInfo], picked: Option<(u32, u32)>) -> usize {
     picked.and_then(|p| gpus.iter().position(|g| (g.vendor, g.device) == p)).map_or(0, |i| i + 1)
 }
 
 /// The GPU option `option` of [`gpu_options`] picks (none: Automatic).
-fn gpu_picked(gpus: &[procraft_gpu::wgpu::AdapterInfo], option: usize) -> Option<(u32, u32)> {
+fn gpu_picked(gpus: &[menrva_gpu::wgpu::AdapterInfo], option: usize) -> Option<(u32, u32)> {
     option.checked_sub(1).and_then(|i| gpus.get(i)).map(|g| (g.vendor, g.device))
 }
 
 /// The Graphics group, `width` wide: the GPU to draw with, of `gpus`, from the next start, and a
 /// note saying so. Whether the pick changed (and was kept).
-fn gpu_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs, gpus: &[procraft_gpu::wgpu::AdapterInfo]) -> bool {
+fn gpu_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs, gpus: &[menrva_gpu::wgpu::AdapterInfo]) -> bool {
     ui.add_space(24.0);
     let (h, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
     let heading = h.left_center() + vec2(MARGIN + 16.0, 0.0);
@@ -589,13 +589,13 @@ fn gpu_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs, gpus: &[procraft_
     // the next start asks again which to draw with, the backend kept for the one before counting
     // for nothing there
     crate::startup::gpu_choice_changed();
-    procraft_gpu::prefer_gpu(picked);
+    menrva_gpu::prefer_gpu(picked);
     true
 }
 
 #[cfg(test)]
 mod tests {
-    use procraft_gpu::wgpu;
+    use menrva_gpu::wgpu;
 
     use super::{gpu_chosen, gpu_options, gpu_picked, language_options, language_picked, language_shown, menu_height};
 
@@ -604,7 +604,7 @@ mod tests {
     /// language back (System none).
     #[test]
     fn the_language_choice_offers_system_then_each_language() {
-        let choices = procraft_core::language_choices();
+        let choices = menrva_core::language_choices();
         let options = language_options(&choices);
         assert_eq!(options.len(), choices.len() + 1);
         assert_eq!(options.get(1..4), Some(&["English", "العربية", "বাংলা"][..]));

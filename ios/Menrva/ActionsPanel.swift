@@ -410,7 +410,7 @@ struct ActionsPanel: View {
                 [
                     .heading(tr("Share Image")),
                     // ours first, then the same package named for the other app
-                    .act(tr("ProCraft"), action: { model.sharePackage(suffix: ".procraft") }),
+                    .act(tr("Menrva"), action: { model.sharePackage(suffix: ".procraft") }),
                     .act("Procreate", action: { model.sharePackage(suffix: ".procreate") }), // i18n: literal (a file format's name)
                     .act(tr("PSD"), action: { model.share(.psd) }),
                     .act(tr("PDF"), action: { model.pdfAsking = .pdf }),
@@ -491,10 +491,10 @@ struct ActionsPanel: View {
                             UIApplication.shared.open(url)
                         }
                     }),
-                    .act(tr("About ProCraft"), action: {
+                    .act(tr("About Menrva"), action: {
                         let version = AppLog.nightlyName
                             ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-                        model.saying = (tr("ProCraft"), "Version \(version)")
+                        model.saying = (tr("Menrva"), "Version \(version)")
                     }),
                     .act(tr("Licences"), action: {
                         model.closePanels()
@@ -542,7 +542,7 @@ extension ActionsPanel {
                 [
                     .heading(tr("Share Model")),
                     // ours comes back whole in another copy of the app; the other package holds no model
-                    .act(tr("ProCraft"), action: { model.shareModel(.artwork) }),
+                    .act(tr("Menrva"), action: { model.shareModel(.artwork) }),
                     .act("Procreate", action: nil), // i18n: literal (a file format's name)
                     .act(tr("USDZ"), action: { model.shareModel(.usdz) }),
                     .act(tr("OBJ"), action: { model.shareModel(.obj) }),

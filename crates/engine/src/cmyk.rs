@@ -402,7 +402,7 @@ mod tests {
     use crate::profile::Profile;
 
     /// Writes the profile to the file in `PROCRAFT_CMYK`, for trying in other colour programs:
-    /// `cargo test -p procraft-engine write_cmyk -- --ignored`.
+    /// `cargo test -p menrva-engine write_cmyk -- --ignored`.
     #[test]
     #[ignore]
     fn write_cmyk() {

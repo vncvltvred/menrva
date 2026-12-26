@@ -415,7 +415,7 @@ struct GalleryView: View {
     /// The title row laid out for the window (the shared core's rules): the buttons that fit, the
     /// rest under More, and the title on one line, shrunk to fit beside them.
     private func headerFit(_ screen: CGSize) -> GalleryHeaderFit {
-        let title = model.openStack?.name ?? "ProCraft"
+        let title = model.openStack?.name ?? "Menrva"
         let width = (title as NSString).size(withAttributes: [.font: titleFont]).width
         // in a stack the name follows the way back; selecting, it stands alone
         let titleX: Float = model.openStack != nil && !selecting ? 60 : 32
@@ -481,7 +481,7 @@ struct GalleryView: View {
         if selecting {
             let pick = picked()
             SelectHeader(
-                title: model.openStack?.name ?? "ProCraft",
+                title: model.openStack?.name ?? "Menrva",
                 fit: fit,
                 canAct: { canAct($0, pick) },
                 onAction: act,
@@ -1031,7 +1031,7 @@ private struct GalleryHeader: View {
                 .padding(.top, 12)
             } else {
                 // as wide as there is room beside the capsule, centred on the line it has at its size
-                GalleryTitle(text: tr("ProCraft"), ink: Pc.galleryTitle, fit: fit)
+                GalleryTitle(text: tr("Menrva"), ink: Pc.galleryTitle, fit: fit)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onAbout)
                     .frame(height: titleFont.lineHeight)
@@ -1321,7 +1321,7 @@ private struct StackCell: View {
 /// Where the gallery's artworks are kept.
 enum Gallery {
     /// An artwork left has been saved; its object is why it couldn't be, if it couldn't.
-    static let keptNotification = Notification.Name("ProCraft.artworkKept")
+    static let keptNotification = Notification.Name("Menrva.artworkKept")
     /// Artworks left and still being saved, on the main thread.
     static var closingSaves = 0
 

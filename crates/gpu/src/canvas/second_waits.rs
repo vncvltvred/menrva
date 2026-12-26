@@ -20,7 +20,7 @@
 //! stroke's other work is: a stroke crossing where its second was laid long before is caught up a
 //! few tiles at a time if it must, and lays its own stamps there only after.
 
-use procraft_engine::geom::IRect;
+use menrva_engine::geom::IRect;
 
 use super::{
     Canvas, LotLaid, Only, Op, RULE_TILE, RuleLaid, StampInstance, StrokeStyle, TightReach, TipReach, UniformData,
@@ -308,7 +308,7 @@ struct Over {
 /// What the open stroke's second waits with (see the module).
 pub(super) struct Waits {
     /// Its style and layer, from its first stamps on.
-    of: Option<(StrokeStyle, procraft_engine::document::LayerId)>,
+    of: Option<(StrokeStyle, menrva_engine::document::LayerId)>,
     /// Its stamps since it was cleared, in order, as laid; those before `gone` are laid everywhere.
     kept: Vec<StampInstance>,
     gone: usize,
@@ -722,7 +722,7 @@ impl Canvas {
         &mut self,
         gpu: &Gpu,
         instances: &[StampInstance],
-        (style, layer): (StrokeStyle, procraft_engine::document::LayerId),
+        (style, layer): (StrokeStyle, menrva_engine::document::LayerId),
         clear: Option<bool>,
         (most, most_stamps): (u64, u64),
     ) {

@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
-use procraft_core::{reference_picture_size, scientific_reference as sr, tr};
+use menrva_core::{reference_picture_size, scientific_reference as sr, tr};
 
 mod construction;
 

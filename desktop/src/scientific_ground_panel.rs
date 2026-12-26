@@ -2,7 +2,7 @@
 //! optical exercises. Explicit mathematical source-over, never a document
 //! background/paint edit or prediction of paper, pigment, or illumination.
 use egui::{Color32,ColorImage,TextureHandle,TextureOptions,Ui,vec2,Sense};
-use procraft_core::{ScientificSnapshot,ScientificStamp,tr,scientific_analysis::{Region,ground::{self,Change,Counts,Options,Proof}}};
+use menrva_core::{ScientificSnapshot,ScientificStamp,tr,scientific_analysis::{Region,ground::{self,Change,Counts,Options,Proof}}};
 use std::{sync::{Arc,mpsc},time::Duration};
 
 #[derive(Clone,Debug,PartialEq)]
@@ -125,7 +125,7 @@ impl GroundPanel{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use procraft_core::{CanvasSession,ScientificSource};
+    use menrva_core::{CanvasSession,ScientificSource};
     use egui::{Context,Event,Modifiers,PointerButton,Pos2,RawInput,Rect};
     #[test]
     fn scientific_ground_native_real_reference_compute_and_stale_nonmutation(){

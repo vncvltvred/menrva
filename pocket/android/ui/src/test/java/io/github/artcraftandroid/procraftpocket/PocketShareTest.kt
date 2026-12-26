@@ -15,7 +15,7 @@ class PocketShareTest {
     @Test
     fun shareListsTheMeasuredRowsUnderTheirHeaders() {
         assertEquals(listOf("Share Image", "Share Layers"), SHARE_SECTIONS.map { it.first })
-        assertEquals(listOf("ProCraft", "PSD", "PDF", "JPEG", "PNG", "TIFF"), SHARE_SECTIONS[0].second.map { it.label })
+        assertEquals(listOf("Menrva", "PSD", "PDF", "JPEG", "PNG", "TIFF"), SHARE_SECTIONS[0].second.map { it.label })
         assertEquals(
             listOf("PDF", "PNG Files", "Animated GIF", "Animated PNG", "Animated MP4", "Animated HEVC"),
             SHARE_SECTIONS[1].second.map { it.label },

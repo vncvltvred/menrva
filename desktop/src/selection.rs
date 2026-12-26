@@ -4,14 +4,14 @@
 //! dragged out and the freehand path, dashed; the crosshair and the bar while a colour
 //! selection's threshold is slid). The shared touches make the selections.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::collections::HashMap;
 
 use egui::{
     Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, pos2, vec2,
 };
-use procraft_core::{CanvasSession, SelectKind, SelectTouch, SelectionDisplay, SelectionJoin};
+use menrva_core::{CanvasSession, SelectKind, SelectTouch, SelectionDisplay, SelectionJoin};
 
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, text};
@@ -476,7 +476,7 @@ impl Selection {
                         egui::epaint::RectShape::filled(shown, corners, Color32::WHITE).with_texture(t.id(), uv);
                     painter.add(picture);
                 }
-                let label = procraft_core::trf("Selection {0}", &[("0", &(i + 1))]);
+                let label = menrva_core::trf("Selection {0}", &[("0", &(i + 1))]);
                 text(
                     &painter,
                     pos2(thumb.right() + 14.0, row.center().y),
@@ -581,7 +581,7 @@ impl Selection {
             let screen = ctx.content_rect();
             let band = Rect::from_min_size(pos2(screen.left(), bar_top), vec2(screen.width(), 24.0));
             painter.rect_filled(band, 0, argb(MESSAGE_BAR));
-            let reading = procraft_core::trf(
+            let reading = menrva_core::trf(
                 "Selection Threshold {0}%",
                 &[("0", &format_args!("{:.1}", (threshold * 1000.0).round() / 10.0))],
             );

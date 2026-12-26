@@ -2,9 +2,9 @@
 //! whole file: the heap at its fullest while it is read stays far below the file's size. (A test
 //! of its own, as it counts every allocation the program makes.)
 
-use procraft_core::{BrushFileReading, ReadBrushes, read_brushes_from};
-use procraft_engine::brush::Brush;
-use procraft_engine::brushfile::{Pictures, write_set};
+use menrva_core::{BrushFileReading, ReadBrushes, read_brushes_from};
+use menrva_engine::brush::Brush;
+use menrva_engine::brushfile::{Pictures, write_set};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;

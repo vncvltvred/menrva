@@ -96,7 +96,7 @@ fn plugin_file_with(id: &str, version: &str, more: serde_json::Value) -> Vec<u8>
         r#"(func (export "procraft_start") (result i32) i32.const 0)
         (func (export "procraft_message") (param i32 i32) (result i32) i32.const 0)"#,
     );
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, &module);
     zip.finish()
@@ -211,7 +211,7 @@ fn install_shows_what_it_can_do_first_keeps_nothing_until_accepted_and_keeps_it_
     assert_eq!((offered.id.as_str(), offered.offer.name.as_str()), (HELLO, "Hello"));
     // what it can do, Restricted mode's note (on as the app is installed) and where it's from
     let words = &offered.offer.message;
-    assert!(words.contains("anything ProCraft can do"), "{words}");
+    assert!(words.contains("anything Menrva can do"), "{words}");
     assert!(words.contains("Restricted mode is on"), "{words}");
     assert!(words.ends_with("From github.com/jane/hello."), "{words}");
     // nothing kept until it is accepted; let go, nothing waits
@@ -226,7 +226,7 @@ fn install_shows_what_it_can_do_first_keeps_nothing_until_accepted_and_keeps_it_
     let page = registry.load_page(HELLO.to_owned()).unwrap();
     assert_eq!(page.card.installed.as_deref(), Some("1.0.0"));
     let can_do = plugins.what_it_can_do(HELLO.to_owned()).unwrap();
-    assert!(can_do.contains("anything ProCraft can do") && words.contains(&can_do), "{can_do}");
+    assert!(can_do.contains("anything Menrva can do") && words.contains(&can_do), "{can_do}");
     assert!(page.restricted_note.is_some());
     assert_eq!(page.card.badge.as_deref(), Some("Installed"));
     assert_eq!(said(&page.version_line).as_deref(), Some("Version: 1.0.0 (currently installed: 1.0.0)"));
@@ -688,7 +688,7 @@ fn a_page_shows_the_readme_in_the_app_s_own_file_until_the_online_one_can_be_had
     // Tools' file with a README in it
     let bare = plugin_file(TOOLS, "1.0.0");
     let read = craft_plugin_host::zip::ZipReader::new(&bare).unwrap();
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     for name in [crate::plugin_v2::MANIFEST, crate::plugin_run::MODULE] {
         zip.add(name, &read.read(name).unwrap());
     }

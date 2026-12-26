@@ -69,7 +69,7 @@ fn every_build_logs_the_same_lines() {
     ] {
         assert!(!read(path).contains("BuildConfig.DEBUG"), "{path}");
     }
-    for path in ["ios/ProCraft/CanvasView.swift", "ios/ProCraft/AppLog.swift"] {
+    for path in ["ios/Menrva/CanvasView.swift", "ios/Menrva/AppLog.swift"] {
         assert!(!read(path).contains("#if DEBUG"), "{path}");
     }
     // the touches' times are the platform's events' own: Android's `MotionEvent` times (on the
@@ -78,5 +78,5 @@ fn every_build_logs_the_same_lines() {
         read("android/app/src/main/java/io/github/artcraftandroid/procraft/canvas/PenLean.kt")
             .contains("e.eventTime.toDouble()")
     );
-    assert!(read("ios/ProCraft/CanvasView.swift").contains("timeMs: touch.timestamp * 1000"));
+    assert!(read("ios/Menrva/CanvasView.swift").contains("timeMs: touch.timestamp * 1000"));
 }

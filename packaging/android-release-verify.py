@@ -36,7 +36,7 @@ def native_digest(apk, abi):
     seen_abis = {name.split("/")[1] for name in native if name.count("/") >= 2}
     if seen_abis != {abi}:
         raise ValueError(f"expected only {abi}, found {sorted(seen_abis)}")
-    library = f"lib/{abi}/libprocraft_core.so"
+    library = f"lib/{abi}/libmenrva_core.so"
     if native.count(library) != 1 or apk.getinfo(library).file_size == 0:
         raise ValueError("missing, empty or duplicate ProCraft core")
     with apk.open(library) as entry:
@@ -48,8 +48,8 @@ def verify(root, aapt2, version, build, pocket, pocket_build):
         raise ValueError("base version codes must be decimal integers")
     expected = {}
     for abi, suffix, digit in ABIS:
-        expected[f"procraft-{version}-android-{suffix}.apk"] = (abi, FULL_ID, str(int(build)*10+digit), version)
-        expected[f"procraft-pocket-{pocket}-android-{suffix}.apk"] = (abi, POCKET_ID, str(int(pocket_build)*10+digit), pocket)
+        expected[f"menrva-{version}-android-{suffix}.apk"] = (abi, FULL_ID, str(int(build)*10+digit), version)
+        expected[f"menrva-pocket-{pocket}-android-{suffix}.apk"] = (abi, POCKET_ID, str(int(pocket_build)*10+digit), pocket)
     files = {p.name: p for p in root.glob("*.apk") if p.is_file()}
     if set(files) != set(expected):
         raise ValueError(f"APK names differ; missing={sorted(set(expected)-set(files))}, unexpected={sorted(set(files)-set(expected))}")
@@ -79,7 +79,7 @@ def self_test():
     def fixture(abi, extra=None, data=b"synthetic core bytes"):
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
-            z.writestr(f"lib/{abi}/libprocraft_core.so", data)
+            z.writestr(f"lib/{abi}/libmenrva_core.so", data)
             if extra:
                 z.writestr(extra,b"x")
         out.seek(0)

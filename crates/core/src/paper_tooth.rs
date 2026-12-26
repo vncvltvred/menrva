@@ -18,7 +18,7 @@ use std::{
 pub const SIDE: usize = 128;
 pub const CELLS: usize = SIDE * SIDE;
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-const NATIVE_SIDE: usize = procraft_engine::textures::TEXTURE_SIZE;
+const NATIVE_SIDE: usize = menrva_engine::textures::TEXTURE_SIZE;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

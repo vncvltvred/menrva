@@ -53,7 +53,7 @@ pub fn opening_ended_run(dir: String) -> Option<u32> {
 /// The title of what is asked before an artwork whose opening closed the app opens again.
 #[uniffi::export]
 pub fn opening_ended_app_title() -> String {
-    crate::tr("ProCraft closed while opening this artwork").to_owned()
+    crate::tr("Menrva closed while opening this artwork").to_owned()
 }
 
 /// What is asked, by how that run ended: the device short of memory (`low_memory`), when closing
@@ -358,7 +358,7 @@ pub(crate) mod tests {
         }
         // nothing known of how it ended (before Android 11, the desktop, the iPad): the log is asked for
         assert_eq!(opening_ended_app_said(false), crashed);
-        assert_eq!(opening_ended_app_title(), "ProCraft closed while opening this artwork");
+        assert_eq!(opening_ended_app_title(), "Menrva closed while opening this artwork");
     }
 
     /// The desktop knows a crash from its log: said as one, apart from an end not known; Android's

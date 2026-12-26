@@ -8,8 +8,8 @@
 //! two minutes), the GPU 4 MB once closed. Bounds: those, half again; the last pass no more than
 //! the second, a few MB either way; the library closed gives the GPU back.
 
-use procraft_core::CanvasSession;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::CanvasSession;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;

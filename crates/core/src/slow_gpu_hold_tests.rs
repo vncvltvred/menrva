@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, SlowModel, wgpu};
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, SlowModel, wgpu};
 
 use crate::frame_loop::{Acquired, Screen};
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -28,7 +28,7 @@ pub(crate) struct SlowScreen {
     texture: wgpu::Texture,
     gpu: Gpu,
     coalesce: bool,
-    in_flight: crate::frame_loop::InFlight<procraft_gpu::Sent>,
+    in_flight: crate::frame_loop::InFlight<menrva_gpu::Sent>,
     cpu_ms: u64,
 }
 
@@ -47,8 +47,8 @@ impl Screen for SlowScreen {
         _gpu: &Gpu,
         _size: (u32, u32),
         _wide: bool,
-    ) -> Option<(wgpu::TextureFormat, procraft_engine::profile::Profile)> {
-        Some((wgpu::TextureFormat::Rgba8Unorm, procraft_engine::profile::Profile::Srgb))
+    ) -> Option<(wgpu::TextureFormat, menrva_engine::profile::Profile)> {
+        Some((wgpu::TextureFormat::Rgba8Unorm, menrva_engine::profile::Profile::Srgb))
     }
 
     fn acquire(&mut self) -> Acquired<wgpu::Texture> {
@@ -194,7 +194,7 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
         })
         .unwrap();
     crate::tests::settled(&s);
-    procraft_gpu::model_slow(&gpu.device, Some(model));
+    menrva_gpu::model_slow(&gpu.device, Some(model));
     let before = s.activity();
     let _ = crate::frame_loop::holds::take();
     let drawing = Arc::new(AtomicBool::new(true));
@@ -239,7 +239,7 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
     let (w, h) = (canvas.0 as f32, canvas.1 as f32);
     let sample = |k: usize| {
         let t = k as f32 / 240.0;
-        let p = to_screen.apply(procraft_engine::geom::Vec2::new(
+        let p = to_screen.apply(menrva_engine::geom::Vec2::new(
             w * (0.15 + 0.7 * (0.5 + 0.5 * (t * 2.3).sin())),
             h * (0.2 + 0.6 * (t / 1.5)),
         ));
@@ -307,8 +307,8 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
     println!("the longest frame ({:.0} ms) spent {longest}", hold.as_secs_f64() * 1e3);
     let tips = s.shared.lock().canvas.as_ref().map(|c| c.tip_work()).unwrap_or_default();
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    let behind = procraft_gpu::take_most_behind(&gpu.device);
-    procraft_gpu::model_slow(&gpu.device, None);
+    let behind = menrva_gpu::take_most_behind(&gpu.device);
+    menrva_gpu::model_slow(&gpu.device, None);
     {
         let mut st = s.shared.lock();
         st.stop = true;
@@ -532,7 +532,7 @@ fn a_read_whose_wait_runs_out_as_the_frames_have_laid_all_waits_for_the_gpu() {
     let frame = || {
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let profile = procraft_engine::profile::Profile::Srgb;
+                let profile = menrva_engine::profile::Profile::Srgb;
                 let mut st = s.shared.lock();
                 st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), profile, Instant::now());
             });
@@ -551,7 +551,7 @@ fn a_read_whose_wait_runs_out_as_the_frames_have_laid_all_waits_for_the_gpu() {
         pass_rate: f64::INFINITY,
         queue_ms: Some(33.0),
     };
-    procraft_gpu::model_slow(&gpu.device, Some(slow));
+    menrva_gpu::model_slow(&gpu.device, Some(slow));
     frame();
     assert!(!gpu.idle(), "the modelled GPU is through the frame's work at once");
     let drawing = Arc::new(AtomicBool::new(true));
@@ -574,7 +574,7 @@ fn a_read_whose_wait_runs_out_as_the_frames_have_laid_all_waits_for_the_gpu() {
     let took = began.elapsed();
     drawing.store(false, Ordering::Relaxed);
     let interface_wait = interface.join().unwrap();
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     println!(
         "a thumbnail read just after a frame of 800 ms of the GPU's, its wait 500 ms: read in {:.0} ms, the interface \
          waiting {interface_wait:.1} ms for the canvas at most",
@@ -681,7 +681,7 @@ fn left_after_a_wet_stroke(model: SlowModel) -> Option<Leaving> {
     let path = dir.to_string_lossy().into_owned();
     s.save(path.clone()).unwrap();
     let lapse = crate::TimeLapse::new(path.clone());
-    procraft_gpu::model_slow(&gpu.device, Some(model));
+    menrva_gpu::model_slow(&gpu.device, Some(model));
     let _ = crate::frame_loop::holds::take();
     // the pen up and down the canvas four times a second, a sample each 1/240 s, handed over as it
     // comes
@@ -693,7 +693,7 @@ fn left_after_a_wet_stroke(model: SlowModel) -> Option<Leaving> {
         let across = (t * 4.0).fract();
         let up = if across < 0.5 { 2.0 * across } else { 2.0 - 2.0 * across };
         let p = to_screen
-            .apply(procraft_engine::geom::Vec2::new(w * (0.1 + 0.8 * k as f32 / SAMPLES as f32), h * (0.1 + 0.8 * up)));
+            .apply(menrva_engine::geom::Vec2::new(w * (0.1 + 0.8 * k as f32 / SAMPLES as f32), h * (0.1 + 0.8 * up)));
         PenSample {
             x: p.x,
             y: p.y,
@@ -777,7 +777,7 @@ fn left_after_a_wet_stroke(model: SlowModel) -> Option<Leaving> {
     done.store(true, Ordering::Relaxed);
     let hold = watch.join().unwrap();
     let (app_wait, library_wait) = (app.join().unwrap(), library.join().unwrap());
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     {
         let mut st = s.shared.lock();
         st.stop = true;
@@ -898,7 +898,7 @@ fn a_stroke_comes_out_alike_however_its_input_falls_into_frames() {
             let began = Instant::now();
             let frame = |s: &CanvasSession| -> bool {
                 let mut st = s.shared.lock();
-                let profile = procraft_engine::profile::Profile::Srgb;
+                let profile = menrva_engine::profile::Profile::Srgb;
                 st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, screen, profile, began);
                 let c = st.canvas.as_deref();
                 st.needs_frame || c.is_some_and(|c| c.lays_over_frames() || c.catching_up())
@@ -907,7 +907,7 @@ fn a_stroke_comes_out_alike_however_its_input_falls_into_frames() {
             let sample = |k: usize| {
                 let t = k as f32 / 240.0;
                 let p = to_screen
-                    .apply(procraft_engine::geom::Vec2::new(60.0 + 480.0 * t / 1.5, 200.0 + 120.0 * (t * 5.0).sin()));
+                    .apply(menrva_engine::geom::Vec2::new(60.0 + 480.0 * t / 1.5, 200.0 + 120.0 * (t * 5.0).sin()));
                 PenSample {
                     x: p.x,
                     y: p.y,
@@ -1116,7 +1116,7 @@ fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<
         let brush = st.library.get_mut(i)?.brushes.get_mut(j)?;
         // (the reporter's brush's start taper and its untapered size and opacity left out: neither
         // changes a stamp given, so its end lays only the rest whatever the GPU)
-        let taper = procraft_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
+        let taper = menrva_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
         if let Some(second) = brush.secondary.as_deref_mut() {
             second.pen_taper = taper.clone();
         }
@@ -1166,14 +1166,14 @@ fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<
         })
         .unwrap();
     crate::tests::settled(&s);
-    procraft_gpu::model_slow(&gpu.device, model);
+    menrva_gpu::model_slow(&gpu.device, model);
     // the pen round most of a circle in a second, a sample each 1/240 s, handed over as it comes
     let to_screen = s.shared.lock().view.unwrap().to_screen();
     let sample = |k: usize| {
         let t = k as f32 / 240.0;
         let turn = std::f32::consts::TAU * 0.85 * t;
         let p =
-            to_screen.apply(procraft_engine::geom::Vec2::new(1024.0 + 520.0 * turn.cos(), 768.0 + 520.0 * turn.sin()));
+            to_screen.apply(menrva_engine::geom::Vec2::new(1024.0 + 520.0 * turn.cos(), 768.0 + 520.0 * turn.sin()));
         PenSample {
             x: p.x,
             y: p.y,
@@ -1226,7 +1226,7 @@ fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<
         let (relaying, left, wanted) = {
             let st = s.shared.lock();
             let c = st.canvas.as_deref();
-            let relaying = c.is_some_and(procraft_gpu::Canvas::relaying);
+            let relaying = c.is_some_and(menrva_gpu::Canvas::relaying);
             let left = st.stroke.is_some()
                 || c.is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying() || c.wants_frame());
             (relaying, left, st.needs_frame || s.shared.input_waiting())
@@ -1255,7 +1255,7 @@ fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<
     }
     held_ms = held_ms.max(held.map_or(0.0, ms));
     stalled_ms = stalled_ms.max(stalled.map_or(0.0, ms));
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     let work_after = s.shared.lock().canvas.as_deref().map_or(0, |c| c.work_laid().1).saturating_sub(work_at_lift);
     let frames_after = s.activity().frames.saturating_sub(frames_at_lift);
     {
@@ -1266,7 +1266,7 @@ fn tapered_dual_after_the_lift(model: Option<SlowModel>, whole: bool) -> Option<
     render.join().unwrap();
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap();
+    let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap();
     Some(AfterLift {
         carried,
         queued_at_lift,
@@ -1456,7 +1456,7 @@ struct TimedScreen {
     inner: SlowScreen,
     shared: Arc<crate::Shared>,
     began: Instant,
-    frames: std::sync::mpsc::Sender<(Framed, procraft_gpu::Sent)>,
+    frames: std::sync::mpsc::Sender<(Framed, menrva_gpu::Sent)>,
 }
 
 impl Screen for TimedScreen {
@@ -1467,7 +1467,7 @@ impl Screen for TimedScreen {
         gpu: &Gpu,
         size: (u32, u32),
         wide: bool,
-    ) -> Option<(wgpu::TextureFormat, procraft_engine::profile::Profile)> {
+    ) -> Option<(wgpu::TextureFormat, menrva_engine::profile::Profile)> {
         self.inner.configure(gpu, size, wide)
     }
 
@@ -1485,7 +1485,7 @@ impl Screen for TimedScreen {
             let c = st.canvas.as_deref();
             let part = |second: bool| c.map_or((0, 0), |c| c.part_stamps_queued(second));
             let ((q1, g1), (q2, g2)) = (part(false), part(true));
-            let note = c.map(procraft_gpu::Canvas::last_render).unwrap_or_default();
+            let note = c.map(menrva_gpu::Canvas::last_render).unwrap_or_default();
             let left = c.is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying());
             Framed {
                 sent: note.sent,
@@ -1536,7 +1536,7 @@ struct Natural {
 /// sighting's rate alone, each pass over the squares about its stamps, the second shown again
 /// wherever it reaches; and before its round 6, the second laid wherever it reaches, its stroke
 /// there or not.
-fn as_it_was(c: &mut procraft_gpu::Canvas) {
+fn as_it_was(c: &mut menrva_gpu::Canvas) {
     c.set_passes_near(false);
     c.set_lists_tight(false);
     c.set_pieces_proven(false);
@@ -1567,8 +1567,8 @@ fn light_then_heavy(
     (light, heavy): (f64, f64),
     (was, overlap): (bool, bool),
 ) -> Natural {
-    use procraft_engine::brush::{Rendering, Taper};
-    use procraft_engine::curve::Curve;
+    use menrva_engine::brush::{Rendering, Taper};
+    use menrva_engine::curve::Curve;
     let canvas = (2000u32, 3000u32);
     let screen = (1440u32, 2304u32);
     let s = CanvasSession::new(canvas.0, canvas.1);
@@ -1590,7 +1590,7 @@ fn light_then_heavy(
             .expect("Ironwood");
         let b = &mut st.library[i].brushes[j];
         let none = Taper { start: 0.0, end: 0.0, size: 0.0, opacity: 0.0 };
-        let like = |b: &mut procraft_engine::brush::Brush, most: f32, spacing: f32, count: u32, throw: f32| {
+        let like = |b: &mut menrva_engine::brush::Brush, most: f32, spacing: f32, count: u32, throw: f32| {
             b.set_setting("rendering_mode", 1.0);
             assert_eq!(b.rendering, Rendering::Capped);
             (b.spacing, b.streamline, b.pressure_smoothing) = (spacing, 0.0, 0.0);
@@ -1637,7 +1637,7 @@ fn light_then_heavy(
         view_formats: &[],
     });
     let began = Instant::now();
-    let (tx, rx) = std::sync::mpsc::channel::<(Framed, procraft_gpu::Sent)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(Framed, menrva_gpu::Sent)>();
     // the GPU's end of each frame shown, looked for in turn
     let ends = {
         let gpu = gpu.clone();
@@ -1679,10 +1679,10 @@ fn light_then_heavy(
         })
         .unwrap();
     crate::tests::settled(&s);
-    procraft_gpu::model_slow(&gpu.device, model);
+    menrva_gpu::model_slow(&gpu.device, model);
     let to_screen = s.shared.lock().view.unwrap().to_screen();
     let pen = |(x, y): (f64, f64), pressure: f64, time_ms: f64| {
-        let p = to_screen.apply(procraft_engine::geom::Vec2::new(x as f32, y as f32));
+        let p = to_screen.apply(menrva_engine::geom::Vec2::new(x as f32, y as f32));
         PenSample { x: p.x, y: p.y, pressure: pressure as f32, tilt: 0.0, orientation: 0.0, time_ms, roll: 0.0 }
     };
     // first a stroke pressed and fast all along, as the brush's strokes before were: the canvas
@@ -1707,7 +1707,7 @@ fn light_then_heavy(
     };
     let total = light_n + (heavy * PEN_RATE) as usize;
     let (arrived, laid_after_ms) = pen_stroke(&s, &gpu, &sample, total, began);
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     {
         let mut st = s.shared.lock();
         st.stop = true;
@@ -1734,7 +1734,7 @@ fn light_then_heavy(
         }
     }
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap();
+    let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap();
     let start_ms = arrived.first().copied().unwrap_or(0.0);
     Natural { start_ms, frames, light: light_p2p, heavy: heavy_p2p, unpainted, laid_after_ms, layer }
 }
@@ -1972,7 +1972,7 @@ fn adreno_710() -> SlowModel {
 /// samples come; then frames until it is all laid. `paced`: its tip laid as it is now, else whole each
 /// frame and left queued as it was.
 fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
-    use procraft_engine::brush::{Brush, Rendering, Taper};
+    use menrva_engine::brush::{Brush, Rendering, Taper};
     const RATE: f64 = 120.0;
     let size = (1080u32, 2340u32);
     let s = CanvasSession::new(size.0, size.1);
@@ -2014,7 +2014,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
         view_formats: &[],
     });
     let began = Instant::now();
-    let (tx, rx) = std::sync::mpsc::channel::<(Framed, procraft_gpu::Sent)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(Framed, menrva_gpu::Sent)>();
     let mut window = TimedScreen {
         inner: SlowScreen {
             in_flight: crate::frame_loop::InFlight::new(false),
@@ -2038,7 +2038,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
         })
         .unwrap();
     crate::tests::settled(&s);
-    procraft_gpu::model_slow(&gpu.device, Some(model));
+    menrva_gpu::model_slow(&gpu.device, Some(model));
     let seconds = 2.0;
     let sample = |k: usize| {
         let ms = k as f64 * 1e3 / RATE;
@@ -2056,7 +2056,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
     };
     let total = (seconds * RATE) as usize;
     let (arrived, laid_after_ms) = stroke_by((PointerKind::Finger, RATE), &s, &gpu, &sample, total, began);
-    procraft_gpu::model_slow(&gpu.device, None);
+    menrva_gpu::model_slow(&gpu.device, None);
     {
         let mut st = s.shared.lock();
         st.stop = true;
@@ -2070,7 +2070,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
     let apart = shown.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
     let load = frames.iter().map(|f| f.work as f64).sum::<f64>() / model.dry_rate / (seconds * 1e3);
     let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-    let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap();
+    let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap();
     Chalk { frames: shown.len() as f64 / seconds, apart_most_ms: apart, laid_after_ms, load, layer }
 }
 

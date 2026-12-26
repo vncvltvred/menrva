@@ -24,7 +24,7 @@ enum RecentArtwork {
 
     /// Whether `url` is the widget's tap.
     static func isOpenRecent(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "procraft" && url.host?.lowercased() == "recent"
+        ["menrva", "procraft"].contains(url.scheme?.lowercased() ?? "") && url.host?.lowercased() == "recent"
     }
 
     /// Follows the artworks being saved, for the widget to show the newest; once, as the app starts.

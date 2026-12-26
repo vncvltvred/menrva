@@ -9,7 +9,7 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// The Rust half of the app: the `procraft-core` crate (crates/core) in the ProCraft cargo
+// The Rust half of the app: the `menrva-core` crate (crates/core) in the ProCraft cargo
 // workspace, one folder up.
 val cargoWorkspaceDir: File = rootDir.parentFile
 val rustAbis: List<String> =
@@ -79,7 +79,7 @@ val cargoExecutable: String = run {
     providers.environmentVariable("CARGO").orNull ?: if (rustup.isFile) rustup.absolutePath else exe
 }
 
-/** Builds `libprocraft_core.so` (release profile) for each ABI with cargo-ndk. */
+/** Builds `libmenrva_core.so` (release profile) for each ABI with cargo-ndk. */
 abstract class CargoNdkBuild : DefaultTask() {
     @get:Inject abstract val execOperations: ExecOperations
     @get:Input abstract val cargo: Property<String>
@@ -115,11 +115,11 @@ abstract class CargoNdkBuild : DefaultTask() {
             // from Cargo.lock as it is: a build of the same commit elsewhere (F-Droid's) comes out the same
             commandLine(
                 listOf(cargo.get(), "ndk") + targets +
-                    listOf("--platform", apiLevel.get().toString(), "-o", out, "build", "--release", "--locked", "-p", "procraft-core", "--lib"),
+                    listOf("--platform", apiLevel.get().toString(), "-o", out, "build", "--release", "--locked", "-p", "menrva-core", "--lib"),
             )
         }
         // only the app's library ships (cargo-ndk copies any other shared library cargo left)
-        File(out).walk().filter { it.isFile && it.name != "libprocraft_core.so" }.forEach { it.delete() }
+        File(out).walk().filter { it.isFile && it.name != "libmenrva_core.so" }.forEach { it.delete() }
     }
 
     /** What `rustc` prints for `args`, run where cargo runs it (the same toolchain). */
@@ -168,7 +168,7 @@ abstract class UniffiBindgen : DefaultTask() {
         execOperations.exec {
             workingDir(workspaceDir.get())
             commandLine(
-                cargo.get(), "run", "--quiet", "--locked", "-p", "procraft-bindgen", "--",
+                cargo.get(), "run", "--quiet", "--locked", "-p", "menrva-bindgen", "--",
                 "generate", library.get().asFile.absolutePath, "--language", "kotlin", "--out-dir", out.absolutePath, "--no-format",
             )
         }
@@ -261,50 +261,50 @@ abstract class LocalizedResources : DefaultTask() {
     @TaskAction
     fun writeResources() {
         outputDir.file("xml/procraft_locales.xml").get().asFile.delete()
-        writeWidgetStrings("ar", "آخر عمل فني", "يفتح ProCraft على آخر عمل فني عدّلته.")
+        writeWidgetStrings("ar", "آخر عمل فني", "يفتح Menrva على آخر عمل فني عدّلته.")
         writeWidgetStrings(
             "bn",
             "সাম্প্রতিক শিল্পকর্ম",
-            "শেষ যে শিল্পকর্মে কাজ করেছিলেন, ProCraft সেটি খুলবে।"
+            "শেষ যে শিল্পকর্মে কাজ করেছিলেন, Menrva সেটি খুলবে।"
         )
         writeWidgetStrings(
             "pt-rBR",
             "Arte recente",
-            "Abre o ProCraft na última arte em que você trabalhou."
+            "Abre o Menrva na última arte em que você trabalhou."
         )
-        writeWidgetStrings("de", "Letztes Bild", "Öffnet das zuletzt bearbeitete Bild in ProCraft.")
-        writeWidgetStrings("es", "Última obra", "Abre en ProCraft la última obra que editaste.")
+        writeWidgetStrings("de", "Letztes Bild", "Öffnet das zuletzt bearbeitete Bild in Menrva.")
+        writeWidgetStrings("es", "Última obra", "Abre en Menrva la última obra que editaste.")
         for (qualifier in listOf("tl", "b+fil")) {
-            writeWidgetStrings(qualifier, "Huling gawa", "Binubuksan sa ProCraft ang huling gawang in-edit mo.")
+            writeWidgetStrings(qualifier, "Huling gawa", "Binubuksan sa Menrva ang huling gawang in-edit mo.")
         }
         writeWidgetStrings(
             "fr",
             "Dernière création",
-            "Ouvre dans ProCraft la dernière création sur laquelle vous avez travaillé."
+            "Ouvre dans Menrva la dernière création sur laquelle vous avez travaillé."
         )
-        writeWidgetStrings("hi", "पिछली कलाकृति", "ProCraft में पिछली बार संपादित की गई कलाकृति खोलता है।")
+        writeWidgetStrings("hi", "पिछली कलाकृति", "Menrva में पिछली बार संपादित की गई कलाकृति खोलता है।")
         // Older Android versions look for Indonesian resources under "in".
         for (qualifier in listOf("in", "b+id")) {
-            writeWidgetStrings(qualifier, "Karya terakhir", "Membuka karya yang terakhir Anda kerjakan di ProCraft.")
+            writeWidgetStrings(qualifier, "Karya terakhir", "Membuka karya yang terakhir Anda kerjakan di Menrva.")
         }
-        writeWidgetStrings("it", "Ultima opera", "Apre in ProCraft l\\'ultima opera su cui hai lavorato.")
-        writeWidgetStrings("ja", "最近の作品", "ProCraftで最後に編集した作品を開きます。")
-        writeWidgetStrings("ko", "최근 작품", "ProCraft에서 마지막으로 편집한 작품을 엽니다.")
-        writeWidgetStrings("mr", "शेवटची कलाकृती", "ProCraft मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.")
-        writeWidgetStrings("ms", "Karya terakhir", "Membuka karya yang kali terakhir anda sunting dalam ProCraft.")
-        writeWidgetStrings("b+pa+Guru", "ਆਖਰੀ ਰਚਨਾ", "ProCraft ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।")
-        writeWidgetStrings("pl", "Ostatnia praca", "Otwiera ostatnią edytowaną pracę w ProCraft.")
-        writeWidgetStrings("ru", "Последняя работа", "Открывает в ProCraft работу, которую вы редактировали последней.")
-        writeWidgetStrings("sw", "Mchoro wa mwisho", "Hufungua ProCraft kwenye mchoro uliohariri mara ya mwisho.")
-        writeWidgetStrings("ta", "அண்மைய படைப்பு", "ProCraft இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.")
-        writeWidgetStrings("te", "ఇటీవలి చిత్రం", "మీరు చివరిగా సవరించిన చిత్రాన్ని ProCraftలో తెరుస్తుంది.")
-        writeWidgetStrings("th", "ผลงานล่าสุด", "เปิดผลงานที่คุณแก้ไขล่าสุดใน ProCraft")
-        writeWidgetStrings("tr", "Son çalışma", "ProCraft son düzenlediğiniz çalışmayı açar.")
-        writeWidgetStrings("uk", "Остання робота", "Відкриває в ProCraft роботу, яку ви редагували останньою.")
-        writeWidgetStrings("ur", "حالیہ فن پارہ", "ProCraft میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔")
-        writeWidgetStrings("vi", "Tác phẩm gần đây", "Mở tác phẩm bạn chỉnh sửa gần nhất trong ProCraft.")
-        writeWidgetStrings("b+zh+Hans", "最近的作品", "打开 ProCraft 中上次编辑的作品。")
-        writeWidgetStrings("b+zh+Hant", "最近的作品", "在 ProCraft 中開啟上次編輯的作品。")
+        writeWidgetStrings("it", "Ultima opera", "Apre in Menrva l\\'ultima opera su cui hai lavorato.")
+        writeWidgetStrings("ja", "最近の作品", "Menrvaで最後に編集した作品を開きます。")
+        writeWidgetStrings("ko", "최근 작품", "Menrva에서 마지막으로 편집한 작품을 엽니다.")
+        writeWidgetStrings("mr", "शेवटची कलाकृती", "Menrva मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.")
+        writeWidgetStrings("ms", "Karya terakhir", "Membuka karya yang kali terakhir anda sunting dalam Menrva.")
+        writeWidgetStrings("b+pa+Guru", "ਆਖਰੀ ਰਚਨਾ", "Menrva ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।")
+        writeWidgetStrings("pl", "Ostatnia praca", "Otwiera ostatnią edytowaną pracę w Menrva.")
+        writeWidgetStrings("ru", "Последняя работа", "Открывает в Menrva работу, которую вы редактировали последней.")
+        writeWidgetStrings("sw", "Mchoro wa mwisho", "Hufungua Menrva kwenye mchoro uliohariri mara ya mwisho.")
+        writeWidgetStrings("ta", "அண்மைய படைப்பு", "Menrva இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.")
+        writeWidgetStrings("te", "ఇటీవలి చిత్రం", "మీరు చివరిగా సవరించిన చిత్రాన్ని Menrvaలో తెరుస్తుంది.")
+        writeWidgetStrings("th", "ผลงานล่าสุด", "เปิดผลงานที่คุณแก้ไขล่าสุดใน Menrva")
+        writeWidgetStrings("tr", "Son çalışma", "Menrva son düzenlediğiniz çalışmayı açar.")
+        writeWidgetStrings("uk", "Остання робота", "Відкриває в Menrva роботу, яку ви редагували останньою.")
+        writeWidgetStrings("ur", "حالیہ فن پارہ", "Menrva میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔")
+        writeWidgetStrings("vi", "Tác phẩm gần đây", "Mở tác phẩm bạn chỉnh sửa gần nhất trong Menrva.")
+        writeWidgetStrings("b+zh+Hans", "最近的作品", "打开 Menrva 中上次编辑的作品。")
+        writeWidgetStrings("b+zh+Hant", "最近的作品", "在 Menrva 中開啟上次編輯的作品。")
     }
 
     private fun writeWidgetStrings(qualifier: String, name: String, description: String) {
@@ -339,7 +339,7 @@ androidComponents {
     val libraryVersion = appVersion
     val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuildShared") {
         group = "rust"
-        description = "Builds libprocraft_core.so for $rustAbis"
+        description = "Builds libmenrva_core.so for $rustAbis"
         cargo.set(cargoExecutable)
         workspaceDir.set(cargoWorkspaceDir.absolutePath)
         ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
@@ -355,10 +355,10 @@ androidComponents {
     }
     val bindgen = tasks.register<UniffiBindgen>("uniffiBindgenShared") {
         group = "rust"
-        description = "Generates the Kotlin bindings of libprocraft_core.so"
+        description = "Generates the Kotlin bindings of libmenrva_core.so"
         cargo.set(cargoExecutable)
         workspaceDir.set(cargoWorkspaceDir.absolutePath)
-        library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libprocraft_core.so") })
+        library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libmenrva_core.so") })
         // The exact selected library bytes plus the real generator code
         // and locked dependency selection remain binding inputs.
         generatorSources.from(

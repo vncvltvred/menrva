@@ -85,7 +85,7 @@ if [[ "${GITHUB_REF_TYPE:-}" == tag && "${GITHUB_EVENT_NAME:-}" != workflow_disp
     nightly=true prerelease=true
   fi
   build_code "$base"
-  if [[ "$nightly" == true ]]; then title="ProCraft $tag (nightly)"; else title="$tag"; fi
+  if [[ "$nightly" == true ]]; then title="Menrva $tag (nightly)"; else title="$tag"; fi
 else
   PROPERTIES="$ROOT/android/gradle.properties"
   version="$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')"

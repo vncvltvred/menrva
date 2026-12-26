@@ -4,7 +4,7 @@
 //! elsewhere), comes out alike where copies between textures and buffers are placed as Direct3D 12
 //! without unrestricted copy pitches places them, and undoing it gives the layer back bit for bit.
 //!
-//! On a GPU whose new textures start stale (see `procraft_gpu::StaleTextures`), each texture is
+//! On a GPU whose new textures start stale (see `menrva_gpu::StaleTextures`), each texture is
 //! cleared as it is made. Left stale, as computers had them until each new texture was cleared
 //! (only Iris Xe on Direct3D 12 was), such a stroke made the biggest new textures there are, a
 //! layer's size, and filled them by copies: the undo step of the whole layer, the tiles wet paint
@@ -13,12 +13,12 @@
 //! clear parts and undoing it put them back. The runs left stale tell how much (they are only
 //! told, not held to: the emulated driver, not the app, makes them).
 
-use procraft_engine::brush::Brush;
-use procraft_engine::keyed::Builder;
-use procraft_engine::plist::Value;
-use procraft_engine::view::View;
-use procraft_engine::zip::ZipWriter;
-use procraft_gpu::{Gpu, StaleTextures};
+use menrva_engine::brush::Brush;
+use menrva_engine::keyed::Builder;
+use menrva_engine::plist::Value;
+use menrva_engine::view::View;
+use menrva_engine::zip::ZipWriter;
+use menrva_gpu::{Gpu, StaleTextures};
 
 use crate::tests::sample;
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -29,7 +29,7 @@ const HEIGHT: u32 = 2048;
 /// The brush file's shape, square: as big as brought-in shapes come.
 const SHAPE: u32 = 2048;
 /// The greatest diameter a shape brush goes to (canvas pixels): every stamp covers the canvas.
-const GREATEST: f32 = procraft_engine::studio::MOST_SIZE * procraft_engine::brushfile::PIXELS_PER_SIZE;
+const GREATEST: f32 = menrva_engine::studio::MOST_SIZE * menrva_engine::brushfile::PIXELS_PER_SIZE;
 /// The paint, as the colour sliders give it, and as the layer keeps it (bytes).
 const PAINT: [f32; 3] = [0.8, 0.15, 0.1];
 
@@ -71,7 +71,7 @@ fn brush_file() -> Vec<u8> {
     let fields = vec![
         ("name", name),
         ("bundledShapePath", Builder::null()),
-        ("maxSize", Value::Real(f64::from(procraft_engine::studio::MOST_SIZE))),
+        ("maxSize", Value::Real(f64::from(menrva_engine::studio::MOST_SIZE))),
     ];
     b.fill(&root, &["SilicaBrush", "ValkyrieBrush", "NSObject"], fields);
     let mut zip = ZipWriter::new();

@@ -7,7 +7,7 @@
 //! arc's turn in whole steps) and back at the next, the shape stays as it shows when that finger
 //! lifts, and the holder's lift keeps it.
 
-use procraft_engine::geom::Vec2;
+use menrva_engine::geom::Vec2;
 
 use crate::quickshape_tests::Hand;
 use crate::tests::session;

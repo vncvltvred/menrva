@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_gpu::work_sent_here;
+use menrva_gpu::work_sent_here;
 
 use crate::quickshape_tests::Hand;
 use crate::tests::{READY, run_loop, session, settled};
@@ -370,14 +370,14 @@ fn the_touches_send_the_gpu_nothing_from_the_apps_thread() {
         let (view, _target) = {
             let st = s.shared.lock();
             let Some(gpu) = st.gpu.as_ref() else { return };
-            let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+            let target = gpu.device.create_texture(&menrva_gpu::wgpu::TextureDescriptor {
                 label: Some("window"),
-                size: procraft_gpu::wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+                size: menrva_gpu::wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: procraft_gpu::wgpu::TextureDimension::D2,
-                format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
-                usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                dimension: menrva_gpu::wgpu::TextureDimension::D2,
+                format: menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                usage: menrva_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             (target.create_view(&Default::default()), target)
@@ -388,9 +388,9 @@ fn the_touches_send_the_gpu_nothing_from_the_apps_thread() {
             s.shared.take_queued_input(&mut st);
             st.draw_frame(
                 &view,
-                procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
                 (1024, 1024),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 started,
             );
             drawn += 1;
@@ -875,9 +875,9 @@ fn a_color_fill_made_as_the_frames_still_lay_a_heavy_stroke_is_undone_whole() {
 
 /// A window of `s`'s to draw its frames into, as the render thread draws them, and read back.
 struct Window {
-    gpu: procraft_gpu::Gpu,
-    target: procraft_gpu::wgpu::Texture,
-    view: procraft_gpu::wgpu::TextureView,
+    gpu: menrva_gpu::Gpu,
+    target: menrva_gpu::wgpu::Texture,
+    view: menrva_gpu::wgpu::TextureView,
     started: Instant,
 }
 
@@ -886,7 +886,7 @@ const SIDE: u32 = 1024;
 
 impl Window {
     fn of(s: &CanvasSession) -> Option<Window> {
-        use procraft_gpu::wgpu;
+        use menrva_gpu::wgpu;
         let gpu = s.shared.lock().gpu.clone()?;
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("window"),
@@ -912,9 +912,9 @@ impl Window {
         let took = t.elapsed();
         st.draw_frame(
             &self.view,
-            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
             (SIDE, SIDE),
-            procraft_engine::profile::Profile::Srgb,
+            menrva_engine::profile::Profile::Srgb,
             self.started,
         );
         (took, crate::REACHES_HERE.with(|n| n.get()) - reaches)
@@ -927,7 +927,7 @@ impl Window {
 
     /// What the window shows.
     fn read(&self) -> Vec<u8> {
-        procraft_gpu::read_texture(&self.gpu, &self.target, SIDE, SIDE).unwrap()
+        menrva_gpu::read_texture(&self.gpu, &self.target, SIDE, SIDE).unwrap()
     }
 
     /// Frames until none is owed (the stroke's paint all laid); what the window then shows.

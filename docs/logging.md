@@ -1,6 +1,6 @@
 # The log
 
-What ProCraft's log holds, so that a log someone shares with a bug report explains it without
+What Menrva's log holds, so that a log someone shares with a bug report explains it without
 asking them for more. Each kind of line below says where it is written, when, and how it stays
 bounded. The same design is meant to be followed by the sibling apps.
 

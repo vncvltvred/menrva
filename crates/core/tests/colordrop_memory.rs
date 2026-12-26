@@ -9,9 +9,9 @@
 
 use std::time::Instant;
 
-use procraft_core::{CanvasSession, PenSample, PointerKind};
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::{CanvasSession, PenSample, PointerKind};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;

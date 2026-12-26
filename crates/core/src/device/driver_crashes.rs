@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use procraft_gpu::{Gpu, wgpu};
+use menrva_gpu::{Gpu, wgpu};
 
 use super::{RECORD, Stage, after_build, built_by, making, read, record, write_record, writing};
 
@@ -624,7 +624,7 @@ mod tests {
         \x20   #10 pc 0000000000976a2c  /vendor/lib64/egl/libGLES_mali.so (vkCreateGraphicsPipelines+1276) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
         \x20   #11 pc 00000000012fabec  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk\n\
         \x20   #12 pc 00000000011e1c9c  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk\n\
-        \x20   #13 pc 0000000000c7835c  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk (uniffi_procraft_core_fn_func_warm_gpu+16)\n\
+        \x20   #13 pc 0000000000c7835c  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk (uniffi_menrva_core_fn_func_warm_gpu+16)\n\
         \x20   #14 pc 00000000002e31f8  /system/framework/arm64/boot.oat (art_jni_trampoline+120) (BuildId: fc996a401a67f0dcdb5ecd265274b2ce04b0a52a)\n\
         \x20   #15 pc 00000000004de040  /apex/com.android.art/lib64/libart.so (art::Thread::CreateCallback(void*)+1392) (BuildId: 73a1687a65f8dc69602d48924d924e42)\n\
         \x20   #16 pc 0000000000085fd4  /apex/com.android.runtime/lib64/bionic/libc.so (__start_thread+68) (BuildId: 1c11eb7593faec120ef862d0d8b91391)\n\
@@ -1001,7 +1001,7 @@ driver crashes: {crashes}, system {SYSTEM}"
         )
         .unwrap();
         assert_eq!(start_in(&dir, &gl_first), 1);
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1162,7 +1162,7 @@ driver crashes: {crashes}, system {SYSTEM}"
         assert!(!vulkan_crashed(&saved()));
         assert_eq!(start(700, c, &[closed(800), closed(700), closed(600)]), 0);
         assert_eq!(start(900, "dddddddd4", &[closed(900), closed(800), closed(700)]), 0);
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1220,7 +1220,7 @@ driver crashes: {crashes}, system {SYSTEM}"
             )),
             "{saved}"
         );
-        procraft_gpu::vulkan_crashed(false);
+        menrva_gpu::vulkan_crashed(false);
         for name in ["pixel8-record", "pixel8-record-gl"] {
             std::fs::remove_dir_all(folder(name)).unwrap();
         }

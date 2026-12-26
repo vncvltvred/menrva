@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, RawInput};
-use procraft_core::{PickedFile, PluginPick, PluginPickFrom, PluginPlatform, PluginRequest, PluginResponse, Plugins};
-use procraft_gpu::wgpu;
+use menrva_core::{PickedFile, PluginPick, PluginPickFrom, PluginPlatform, PluginRequest, PluginResponse, Plugins};
+use menrva_gpu::wgpu;
 
 use super::*;
 
@@ -42,7 +42,7 @@ impl PluginPlatform for Platform {
 
 /// The window over a canvas, its canvas and interface drawn into one picture.
 pub(super) struct Shot {
-    gpu: procraft_gpu::Gpu,
+    gpu: menrva_gpu::Gpu,
     ctx: egui::Context,
     pub(super) ui: Interface,
     input: Input,
@@ -54,7 +54,7 @@ pub(super) struct Shot {
 
 impl Shot {
     pub(super) fn open(plugins: Arc<Plugins>, canvas: (u32, u32)) -> Option<Shot> {
-        let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
+        let gpu = menrva_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
         let session = CanvasSession::new(canvas.0, canvas.1);
         session.set_display_scale(1.0);
         session.use_gpu(gpu.clone());
@@ -99,7 +99,7 @@ impl Shot {
         }
         output.textures_delta.clear();
         let view = self.target.create_view(&Default::default());
-        self.session.draw(&view, FORMAT, SIZE, procraft_engine::profile::Profile::Srgb, Instant::now());
+        self.session.draw(&view, FORMAT, SIZE, menrva_engine::profile::Profile::Srgb, Instant::now());
         self.gpu.flush();
         let jobs = self.ctx.tessellate(output.shapes, 1.0);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [SIZE.0, SIZE.1], pixels_per_point: 1.0 };
@@ -141,7 +141,7 @@ impl Shot {
     }
 
     pub(super) fn picture(&self) -> image::RgbaImage {
-        let px = procraft_gpu::read_texture(&self.gpu, &self.target, SIZE.0, SIZE.1).unwrap();
+        let px = menrva_gpu::read_texture(&self.gpu, &self.target, SIZE.0, SIZE.1).unwrap();
         image::RgbaImage::from_raw(SIZE.0, SIZE.1, px).unwrap()
     }
 
@@ -175,13 +175,13 @@ fn pictures(dir: &std::path::Path) -> Vec<PickedFile> {
 /// Whether the panel has what is picked to change.
 fn has_opacity(plugins: &Plugins) -> bool {
     let rows = plugins.panel().map(|p| p.rows).unwrap_or_default();
-    rows.iter().any(|r| matches!(r, procraft_core::PanelRow::Slider { label, .. } if label == "Opacity"))
+    rows.iter().any(|r| matches!(r, menrva_core::PanelRow::Slider { label, .. } if label == "Opacity"))
 }
 
 /// The row that picks all or none.
 fn select_row(plugins: &Plugins) -> u32 {
     let rows = plugins.panel().map(|p| p.rows).unwrap_or_default();
-    let at = rows.iter().position(|r| matches!(r, procraft_core::PanelRow::Buttons { label, .. } if label == "Select"));
+    let at = rows.iter().position(|r| matches!(r, menrva_core::PanelRow::Buttons { label, .. } if label == "Select"));
     at.unwrap() as u32
 }
 
@@ -199,7 +199,7 @@ fn krita_s_reference_pictures_are_picked_laid_round_the_canvas_and_changed_on_th
     if let Some(Ok(sketch)) = given.as_ref().map(|d| image::open(d.join("canvas.png"))) {
         let sketch = sketch.to_rgba8();
         let (width, height) = sketch.dimensions();
-        let _ = shot.session.paste(procraft_core::ThumbnailImage { width, height, rgba: sketch.into_raw() });
+        let _ = shot.session.paste(menrva_core::ThumbnailImage { width, height, rgba: sketch.into_raw() });
     }
     // on, with its brushes alone: nothing of the pictures is offered until its switch
     let command = format!("{KRITA}:references");
@@ -260,7 +260,7 @@ fn krita_s_reference_pictures_are_picked_laid_round_the_canvas_and_changed_on_th
     let spots = asked.into_iter().chain((1..12).flat_map(|i| (2..10).map(move |j| [1900 - i * 60, j * 110])));
     let mut clock = 9_000_000.0;
     let spot = spots.into_iter().find(|at: &[u32; 2]| {
-        let sample = |t: f64| procraft_core::PenSample {
+        let sample = |t: f64| menrva_core::PenSample {
             x: at[0] as f32,
             y: at[1] as f32,
             pressure: 1.0,
@@ -270,7 +270,7 @@ fn krita_s_reference_pictures_are_picked_laid_round_the_canvas_and_changed_on_th
             roll: 0.0,
         };
         clock += 5000.0;
-        shot.session.touch_down(1, procraft_core::PointerKind::Mouse, vec![sample(clock)]);
+        shot.session.touch_down(1, menrva_core::PointerKind::Mouse, vec![sample(clock)]);
         shot.session.touch_up(1, vec![sample(clock + 60.0)]);
         for _ in 0..12 {
             shot.frame();

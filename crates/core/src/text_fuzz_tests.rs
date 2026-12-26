@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use procraft_engine::document::{TEXT_SPACING_MOST, TextRun, text_offset_most};
+use menrva_engine::document::{TEXT_SPACING_MOST, TextRun, text_offset_most};
 
 use crate::text::{TextAlignment, TextHandle, TextInfo, TextRunInfo, TextSide};
 use crate::{CanvasSession, TextStyleChange};
@@ -428,7 +428,7 @@ fn random_edits_and_styles_over_any_words_never_panic_and_stay_in_range() {
                 Ok(Err(e)) => panic!("seed {seed}, after {log:?}: {e}\n(the text was {before:?})"),
                 Err(p) => panic!(
                     "seed {seed}, after {log:?}: panicked: {}\n(the text was {before:?})",
-                    procraft_gpu::panic_message(p.as_ref())
+                    menrva_gpu::panic_message(p.as_ref())
                 ),
             }
             steps += 1;
@@ -460,7 +460,7 @@ fn text_an_app_makes_itself_is_measured_and_drawn_whatever_its_numbers() {
         match shown {
             Ok(Ok(())) => {}
             Ok(Err(e)) => panic!("seed {seed}: {e}\n{info:?}"),
-            Err(p) => panic!("seed {seed}: panicked: {}\n{info:?}", procraft_gpu::panic_message(p.as_ref())),
+            Err(p) => panic!("seed {seed}: panicked: {}\n{info:?}", menrva_gpu::panic_message(p.as_ref())),
         }
     }
 }

@@ -20,7 +20,7 @@ use std::ffi::{CStr, c_int, c_void};
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-use procraft_core::{CrashLine, RUN_CRASHED};
+use menrva_core::{CrashLine, RUN_CRASHED};
 
 /// The log's file, as a descriptor of the handler's own (the log's `File` is let go before the app
 /// starts itself again); -1 before [`watch`].

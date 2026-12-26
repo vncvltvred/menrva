@@ -7,7 +7,7 @@
 //! makes a brush or a set, or brings brushes in from a file. Two fingers pinched in on a library go
 //! to every library's card, and pinched out on a card open it.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
-use procraft_core::{
+use menrva_core::{
     BRUSH_HOLD_SLOP, BRUSH_MENU_HOLD, BrushDrop, BrushDropOver, BrushFileReading, BrushHoldMove, BrushInfo, BrushPlace,
     BrushPlaceChange, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, brush_hold_move, read_brushes_from,
 };
@@ -194,7 +194,7 @@ fn dragged_together(held: (u32, u32), picked: &[(u32, u32)], selected: bool) -> 
 }
 
 /// What brushes dragged in the library are over at `at`, for the core to say where they land
-/// ([`procraft_core::brush_drop_place`]): a set's row of `sets` (by place); else, in `list` (the
+/// ([`menrva_core::brush_drop_place`]): a set's row of `sets` (by place); else, in `list` (the
 /// shown set's place, how many brushes it holds and where its list shows; none for the Recent
 /// set), the brush of `brushes` (by place) nearest up or down, on its upper or lower half, or with
 /// none there the list itself; else nothing.
@@ -543,7 +543,7 @@ impl Library {
             if let Some(exporting) = &exporting {
                 exporting.ended(!cancelled && !read.is_empty());
             }
-            let notices = if cancelled { vec![(None, procraft_core::IMPORT_CANCELLED.to_owned())] } else { notices };
+            let notices = if cancelled { vec![(None, menrva_core::IMPORT_CANCELLED.to_owned())] } else { notices };
             let _ = done.send(((!cancelled).then_some(read), notices));
         });
         self.importing.push((importing, tell));
@@ -634,7 +634,7 @@ impl Library {
             return None;
         };
         let row = Rect::from_min_size(p.last - p.grab, size);
-        let way = procraft_core::drag_edge_way(row.top(), row.bottom(), list.top(), list.bottom());
+        let way = menrva_core::drag_edge_way(row.top(), row.bottom(), list.top(), list.bottom());
         if way == 0 {
             self.edge_scroll = None;
             return None;
@@ -644,7 +644,7 @@ impl Library {
             Some((w, since, gone)) if w == way => (since, gone),
             _ => (now, 0.0),
         };
-        let scrolled = procraft_core::drag_edge_scrolled(now - since);
+        let scrolled = menrva_core::drag_edge_scrolled(now - since);
         p.list = (p.list + way as f32 * (scrolled - gone) as f32).max(0.0);
         self.edge_scroll = Some((way, since, scrolled));
         ctx.request_repaint();
@@ -654,7 +654,7 @@ impl Library {
     /// Where the brushes dragged by `p` land let go at `at` (none: nowhere; see [`drop_over`]).
     fn drop_place(&self, p: Press, at: Pos2) -> Option<BrushDrop> {
         let over = drop_over(at, &self.set_rects, self.brush_list, &self.brush_rects)?;
-        procraft_core::brush_drop_place(p.key.0, self.dragged_indices(p), over)
+        menrva_core::brush_drop_place(p.key.0, self.dragged_indices(p), over)
     }
 
     /// The places in their set of the brushes `p` drags (it, and those going with it).
@@ -1285,14 +1285,14 @@ impl Library {
             Deleting::Brush(..) => tr("Delete this brush?"),
             Deleting::Picked(_) => tr("Delete these brushes?"),
             Deleting::Library(_) => tr("Delete this library?"),
-            Deleting::Reset(..) => procraft_core::tr("Reset brush?"),
+            Deleting::Reset(..) => menrva_core::tr("Reset brush?"),
         };
         let reset = matches!(what, Deleting::Reset(..));
         self.delete_what = Some(what);
         if reset {
             self.deleting.open(
                 title,
-                procraft_core::tr("Its settings go back to how it came. It can't be undone."),
+                menrva_core::tr("Its settings go back to how it came. It can't be undone."),
                 "Reset",
                 None,
             );
@@ -1317,20 +1317,20 @@ impl Library {
         let ink = menu::INK;
         // the Recent set holds no brushes of its own to add one to
         let mut entries = vec![
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Create new brush"), ink),
-            Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Create new set"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Create new brush"), ink),
+            Entry::Item(&icons::MENU_NEW_SET, menrva_core::message!("Create new set"), ink),
             Entry::Rule(11.0),
-            Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), ink),
-            Entry::Item(&icons::MENU_NEW_SET, procraft_core::message!("Add 100 Oil Brushes"), ink),
+            Entry::Item(&icons::MENU_FOLDER, menrva_core::message!("Import from Files"), ink),
+            Entry::Item(&icons::MENU_NEW_SET, menrva_core::message!("Add 100 Oil Brushes"), ink),
             Entry::Rule(11.0),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Low"), ink),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Body"), ink),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Ridge"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Low"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Body"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Ridge"), ink),
             Entry::Rule(11.0),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Round bristles"), ink),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Flat bristles"), ink),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Live Oil / Fan bristles"), ink),
-            Entry::Item(&icons::MENU_NEW_BRUSH, procraft_core::message!("Exit Live Oil"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Round bristles"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Flat bristles"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Live Oil / Fan bristles"), ink),
+            Entry::Item(&icons::MENU_NEW_BRUSH, menrva_core::message!("Exit Live Oil"), ink),
         ];
         if self.recent {
             entries.remove(0);
@@ -1358,13 +1358,27 @@ impl Library {
                 self.renaming_set = session.brush_library().into_iter().nth(set).map(|s| (s.id, s.name, false));
                 self.library_changed();
             }
-            "Live Oil / Low" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Low));}
-            "Live Oil / Body" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Body));}
-            "Live Oil / Ridge" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::Ridge));}
-            "Live Oil / Round bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleRound));}
-            "Live Oil / Flat bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleFlat));}
-            "Live Oil / Fan bristles" => {session.set_live_oil_preset(Some(procraft_core::live_oil::OilReliefPreset::BristleFan));}
-            "Exit Live Oil" => {session.set_live_oil_preset(None);}
+            "Live Oil / Low" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::Low));
+            }
+            "Live Oil / Body" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::Body));
+            }
+            "Live Oil / Ridge" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::Ridge));
+            }
+            "Live Oil / Round bristles" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::BristleRound));
+            }
+            "Live Oil / Flat bristles" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::BristleFlat));
+            }
+            "Live Oil / Fan bristles" => {
+                session.set_live_oil_preset(Some(menrva_core::live_oil::OilReliefPreset::BristleFan));
+            }
+            "Exit Live Oil" => {
+                session.set_live_oil_preset(None);
+            }
             "Add 100 Oil Brushes" => {
                 // Current native Brush owner only. No actual oil material /
                 // new relief layer is enabled by installing editable recipes.
@@ -1404,14 +1418,14 @@ impl Library {
         let own = library.get(i).map_or(0, |s| s.icon as usize);
         let set_icon = icons::SET_ICONS.get(own).unwrap_or(&icons::BRUSH_SET);
         let entries = [
-            Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
-            Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
-            Entry::More(set_icon, procraft_core::message!("Customize icon"), ink),
+            Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Rename"), ink),
+            Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), ink),
+            Entry::More(set_icon, menrva_core::message!("Customize icon"), ink),
             menu::DIVIDER,
-            Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
+            Entry::Item(&icons::MENU_SHARE, menrva_core::message!("Share"), ink),
             // the only set too: the library is then left with none
             menu::DIVIDER,
-            Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER),
+            Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER),
         ];
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let screen = panel::screen(ctx);
@@ -1497,28 +1511,28 @@ impl Library {
         let ink = menu::INK;
         let mut entries = match pinned {
             Some(pinned) => vec![
-                Entry::Item(&icons::SWIPE_FIND, procraft_core::message!("Find"), ink),
+                Entry::Item(&icons::SWIPE_FIND, menrva_core::message!("Find"), ink),
                 if pinned {
-                    Entry::Item(&icons::SWIPE_UNPIN, procraft_core::message!("Unpin"), ink)
+                    Entry::Item(&icons::SWIPE_UNPIN, menrva_core::message!("Unpin"), ink)
                 } else {
-                    Entry::Item(&icons::SWIPE_PIN, procraft_core::message!("Pin"), ink)
+                    Entry::Item(&icons::SWIPE_PIN, menrva_core::message!("Pin"), ink)
                 },
             ],
             None => {
                 vec![
-                    Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
-                    Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
+                    Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Rename"), ink),
+                    Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), ink),
                 ]
             }
         };
         entries.extend([
             menu::DIVIDER,
-            Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
+            Entry::Item(&icons::MENU_SHARE, menrva_core::message!("Share"), ink),
             menu::DIVIDER,
         ]);
         entries.push(match pinned {
-            Some(_) => Entry::Item(&icons::MENU_CLEAR, procraft_core::message!("Clear"), ink),
-            None => Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER),
+            Some(_) => Entry::Item(&icons::MENU_CLEAR, menrva_core::message!("Clear"), ink),
+            None => Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Delete"), menu::DANGER),
         });
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let screen = panel::screen(ctx);
@@ -1565,7 +1579,7 @@ impl Library {
         row: Rect,
         backdrops: &mut Vec<f32>,
     ) {
-        let entries = [Entry::Item(&icons::MENU_CLEAR, procraft_core::message!("Clear"), menu::INK)];
+        let entries = [Entry::Item(&icons::MENU_CLEAR, menrva_core::message!("Clear"), menu::INK)];
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries) + RECENT_MENU_EXTRA);
         let screen = panel::screen(ctx);
         let top = (row.center().y - size.y / 2.0)
@@ -1731,7 +1745,7 @@ impl Library {
         ctx: &egui::Context,
         session: &CanvasSession,
         rect: Rect,
-        libraries: &[procraft_core::BrushLibraryInfo],
+        libraries: &[menrva_core::BrushLibraryInfo],
     ) {
         let (touch, trackpad, pointer) = ctx.input(|i| {
             let zooms: Vec<f32> =
@@ -2614,44 +2628,55 @@ mod tests {
     /// the interface's alone), scrolled by a finger.
     #[test]
     fn live_oil_native_plus_menu_refuses_unready_canvas_without_changing_brushes() {
-        fn label(shape:&egui::Shape)->Option<Pos2>{
+        fn label(shape: &egui::Shape) -> Option<Pos2> {
             match shape {
-                egui::Shape::Text(t) if t.galley.text()=="Live Oil / Body"=>Some(t.pos+t.galley.size()/2.0),
-                egui::Shape::Vec(children)=>children.iter().find_map(label),
-                _=>None,
+                egui::Shape::Text(t) if t.galley.text() == "Live Oil / Body" => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(children) => children.iter().find_map(label),
+                _ => None,
             }
         }
-        let mut f=Finger::new();
-        let initial=f.session.brush_library();
-        let chosen=f.session.current_brush();
-        let before=f.session.info();
-        let screen=panel::screen(&f.ctx);let top=screen.top()+pc::BAR_HEIGHT;
-        let (left,_)=panel::place(&f.ctx,LIBRARY_WIDTH,620.0);
-        let rect=panel::hung_rect(&f.ctx,Rect::from_min_size(pos2(left,top),vec2(LIBRARY_WIDTH,(screen.bottom()-BOTTOM_MARGIN-top).max(200.0))),f32::INFINITY,BOTTOM_MARGIN);
-        let body=panel::body_in(&f.ctx,rect);
-        let plus=pos2(body.right()-12.0-41.0,body.top()+12.0)+vec2(20.5,20.0);
-        f.down(plus);f.up(plus);
+        let mut f = Finger::new();
+        let initial = f.session.brush_library();
+        let chosen = f.session.current_brush();
+        let before = f.session.info();
+        let screen = panel::screen(&f.ctx);
+        let top = screen.top() + pc::BAR_HEIGHT;
+        let (left, _) = panel::place(&f.ctx, LIBRARY_WIDTH, 620.0);
+        let rect = panel::hung_rect(
+            &f.ctx,
+            Rect::from_min_size(
+                pos2(left, top),
+                vec2(LIBRARY_WIDTH, (screen.bottom() - BOTTOM_MARGIN - top).max(200.0)),
+            ),
+            f32::INFINITY,
+            BOTTOM_MARGIN,
+        );
+        let body = panel::body_in(&f.ctx, rect);
+        let plus = pos2(body.right() - 12.0 - 41.0, body.top() + 12.0) + vec2(20.5, 20.0);
+        f.down(plus);
+        f.up(plus);
         assert!(f.library.plus_menu.is_open());
         f.library.plus_menu.open_whole();
-        let shapes=f.frame_shapes(Vec::new());
-        let row=shapes.iter().find_map(|s|label(&s.shape)).expect("actual drawn live oil command");
-        assert_eq!(f.session.live_oil_preset(),None);
-        f.down(row);f.up(row);f.frame(Vec::new());
-        assert_eq!(f.session.live_oil_preset(),None,"unready canvas cannot switch modes");
-        assert!(f.session.take_live_oil_notice().is_some_and(|(_,warning)|warning));
-        assert_eq!(f.session.current_brush(),chosen);
-        assert_eq!(f.session.brush_library(),initial);
-        assert_eq!(f.session.info().revision,before.revision);
+        let shapes = f.frame_shapes(Vec::new());
+        let row = shapes.iter().find_map(|s| label(&s.shape)).expect("actual drawn live oil command");
+        assert_eq!(f.session.live_oil_preset(), None);
+        f.down(row);
+        f.up(row);
+        f.frame(Vec::new());
+        assert_eq!(f.session.live_oil_preset(), None, "unready canvas cannot switch modes");
+        assert!(f.session.take_live_oil_notice().is_some_and(|(_, warning)| warning));
+        assert_eq!(f.session.current_brush(), chosen);
+        assert_eq!(f.session.brush_library(), initial);
+        assert_eq!(f.session.info().revision, before.revision);
         assert!(!f.library.plus_menu.is_open());
     }
-
 
     struct Shown {
         ctx: egui::Context,
         look: Look,
         library: Library,
         session: Arc<CanvasSession>,
-        showing: procraft_gpu::Gpu,
+        showing: menrva_gpu::Gpu,
         renderer: egui_wgpu::Renderer,
         time: f64,
     }
@@ -2741,7 +2766,7 @@ mod tests {
     /// each set.
     #[test]
     fn browsing_every_set_holds_few_sample_strokes_on_the_gpu() {
-        use procraft_gpu::{Gpu, wgpu};
+        use menrva_gpu::{Gpu, wgpu};
         let (Ok(drawing), Ok(showing)) = (Gpu::headless(), Gpu::headless()) else {
             return eprintln!("skipped: no GPU");
         };
@@ -2847,7 +2872,7 @@ mod tests {
         const ID: &str = "io.github.artcraftandroid.interface-look";
         let dir = std::env::temp_dir().join(format!("procraft-library-tints-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
         // the app woken as the desktop's is, each wake drawing a frame
         let (wake, woken) = std::sync::mpsc::channel();
         plugins.use_platform(Arc::new(Woken(wake)));
@@ -2886,16 +2911,16 @@ mod tests {
     /// A test's app as plugins wake it: each wake sent on.
     struct Woken(std::sync::mpsc::Sender<()>);
 
-    impl procraft_core::PluginPlatform for Woken {
+    impl menrva_core::PluginPlatform for Woken {
         fn wake(&self) {
             let _ = self.0.send(());
         }
 
-        fn fetch(&self, _request: procraft_core::PluginRequest) -> procraft_core::PluginResponse {
-            procraft_core::PluginResponse { status: 0, headers: Vec::new(), body: Vec::new(), error: None }
+        fn fetch(&self, _request: menrva_core::PluginRequest) -> menrva_core::PluginResponse {
+            menrva_core::PluginResponse { status: 0, headers: Vec::new(), body: Vec::new(), error: None }
         }
 
-        fn pick_file(&self, _plugin: String, _request: u64, _pick: procraft_core::PluginPick) -> bool {
+        fn pick_file(&self, _plugin: String, _request: u64, _pick: menrva_core::PluginPick) -> bool {
             false
         }
 

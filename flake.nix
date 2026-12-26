@@ -1,5 +1,5 @@
 {
-  description = "ProCraft: paint, draw and sketch";
+  description = "Menrva: paint, draw and sketch";
 
   # `nix flake update` before a release, where there is a Nix: the system's GPU driver is loaded
   # into the app, and may need a C library as new as the one it was built with
@@ -23,13 +23,14 @@
         default = {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.default;
-          meta.description = "Start ProCraft";
+          meta.description = "Start Menrva";
         };
       });
 
-      # pkgs.procraft, built with the packages of the system it is added to
+      # The new name and the compatibility attribute resolve to one package.
       overlays.default = final: _: {
-        procraft = final.callPackage ./packaging/nix/package.nix { };
+        menrva = final.callPackage ./packaging/nix/package.nix { };
+        procraft = final.menrva;
       };
     };
 }

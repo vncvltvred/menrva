@@ -271,7 +271,7 @@ impl Shared {
             return;
         }
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.write(text))) {
-            log::error!("keeping the colour: {}", procraft_gpu::panic_message(panic.as_ref()));
+            log::error!("keeping the colour: {}", menrva_gpu::panic_message(panic.as_ref()));
         }
     }
 

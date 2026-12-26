@@ -1,9 +1,10 @@
-//! A ProCraft plugin. Rename it in `Cargo.toml` and `manifest.json`, then build it with
-//! `python tools/pack_plugin_v2.py <this folder> --out <folder>` and import the `.procraft-plugin`
-//! file on the Plugins page (Restricted mode off).
+//! A Menrva plugin using the shared compatible ProCraft/Craft SDK. Rename it in
+//! `Cargo.toml` and `manifest.json`, then build it with
+//! `python tools/pack_plugin_v2.py <this folder> --out <folder>` and import the
+//! emitted plugin file on the Plugins page. Review the plugin's trust setting.
 
-use procraft_plugin::serde_json::Value;
-use procraft_plugin::{Plugin, Result, commands, ui};
+use menrva_plugin::serde_json::Value;
+use menrva_plugin::{Plugin, Result, commands, ui};
 
 #[derive(Default)]
 struct YourPlugin;
@@ -22,4 +23,4 @@ impl Plugin for YourPlugin {
     }
 }
 
-procraft_plugin::export!(YourPlugin);
+menrva_plugin::export!(YourPlugin);

@@ -20,10 +20,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, mpsc};
 
-use procraft_engine::geom::{IRect, Vec2};
-use procraft_engine::input::Sample;
-use procraft_engine::selection::Mask;
-use procraft_engine::stroke::StrokeBuilder;
+use menrva_engine::geom::{IRect, Vec2};
+use menrva_engine::input::Sample;
+use menrva_engine::selection::Mask;
+use menrva_engine::stroke::StrokeBuilder;
 
 use crate::{PointerKind, State, ToolKind};
 
@@ -691,7 +691,7 @@ impl State {
         &self,
         tool: ToolKind,
         pointer: PointerKind,
-        layer: procraft_engine::document::LayerId,
+        layer: menrva_engine::document::LayerId,
     ) -> Option<FillShown> {
         let hooks = self.hooks.as_ref()?;
         let number = match tool {
@@ -1129,14 +1129,14 @@ mod tests {
     /// What two fills of the same square lay, one undone before the other, the brush's grain a
     /// grunge fixed to the canvas, started somewhere new each stroke (`jitter`) or not.
     fn two_grained_fills(jitter: bool) -> Option<(Picture, Picture)> {
-        use procraft_engine::brush::{Grain, GrainMode};
+        use menrva_engine::brush::{Grain, GrainMode};
         let s = red()?;
         filling(&s, "(i32.const 2)");
         {
             let mut st = s.shared.lock();
             let tool = st.tool;
             let brush = st.brush_mut(tool)?;
-            let grunge = Some(procraft_engine::textures::grain::GRUNGE);
+            let grunge = Some(menrva_engine::textures::grain::GRUNGE);
             brush.grain = Grain { image: grunge, source: None, mode: GrainMode::Texturized, scale: 64.0, depth: 1.0 };
             brush.set_setting("grain_offset_jitter", if jitter { 1.0 } else { 0.0 });
         }
@@ -1623,7 +1623,7 @@ mod tests {
     /// A session on a headless GPU, its canvas `width` × `height` fitted to a 1600 square window;
     /// none without a GPU.
     fn sized(width: u32, height: u32) -> Option<Arc<CanvasSession>> {
-        let gpu = match procraft_gpu::Gpu::headless() {
+        let gpu = match menrva_gpu::Gpu::headless() {
             Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("skipped: {e}");
@@ -1634,7 +1634,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.window_size = (1600, 1600);
-            st.view = Some(procraft_engine::view::View::fit((width, height), (1600, 1600)));
+            st.view = Some(menrva_engine::view::View::fit((width, height), (1600, 1600)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }

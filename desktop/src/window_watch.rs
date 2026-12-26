@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_gpu::wgpu;
+use menrva_gpu::wgpu;
 
 /// Why the window's surface gave no picture for a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

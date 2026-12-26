@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use procraft_engine::geom::IRect;
+use menrva_engine::geom::IRect;
 
 use super::smudge::{WindowBack, in_buffer, in_window, row_bytes, window_buffer};
 use super::{LAYER_FORMAT, UniformData, copy_at, extent, render_pass, smudge_params};
@@ -1174,7 +1174,7 @@ mod tests {
     }
 
     /// What the check adds to the way to the first canvas, in a release build (a measurement, made
-    /// alone: `cargo test --release -p procraft-gpu --lib the_check_costs -- --ignored --nocapture`):
+    /// alone: `cargo test --release -p menrva-gpu --lib the_check_costs -- --ignored --nocapture`):
     /// beginning it and ending it, the canvases' pipelines made between (the first time; a wait as
     /// long after), less making the pipeline that draws windows back (the canvases' own, made for
     /// them). Measured on an RTX 5060: OpenGL 16.1 to 16.9 ms the first time, 11 to 18 made again

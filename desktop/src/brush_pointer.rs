@@ -94,7 +94,7 @@ pub fn frame_lines(shape: &[Vec<f32>], at: Pos2, r: f32, turn: f32, lines: i32, 
     // the light edge just outside the line, so the two read as one line on any colour
     let (under, over) = strokes(lines, colour);
     let out = (over.width + under.width) / 2.0;
-    let edges = procraft_core::outline_edges(shape.to_vec());
+    let edges = menrva_core::outline_edges(shape.to_vec());
     let (sin, cos) = turn.sin_cos();
     let mut drawn = Vec::with_capacity(shape.len() * 2);
     for (stroke, by) in [(under, out), (over, 0.0)] {
@@ -275,7 +275,7 @@ pub fn picture(look: &Look) -> Option<Picture> {
         let (under, over) = strokes(look.lines, look.colour);
         let out = (under.width + over.width) / 2.0;
         let loops = if look.shape.is_empty() { vec![circle(r * s)] } else { look.shape.clone() };
-        let edges = procraft_core::outline_edges(loops.clone());
+        let edges = menrva_core::outline_edges(loops.clone());
         for (stroke, by) in [(under, out), (over, 0.0)] {
             let mut cover = vec![0.0; n * n];
             for (ring, edge) in loops.iter().zip(&edges) {
@@ -541,7 +541,7 @@ mod tests {
     /// are drawn up to thousands of points off: were they not, nothing would need easing.)
     #[test]
     fn no_line_shoots_out_of_a_brushs_outline_as_the_frame_draws_it() {
-        let session = procraft_core::CanvasSession::new(64, 64);
+        let session = menrva_core::CanvasSession::new(64, 64);
         let at = egui::pos2(970.0, 560.0);
         let mut seen: HashMap<Vec<Vec<u32>>, (f32, f32)> = HashMap::new();
         let mut shot: Vec<(f32, String)> = Vec::new();
@@ -556,7 +556,7 @@ mod tests {
                 brushes += 1;
                 let key = shape.iter().map(|ring| ring.iter().map(|v| v.to_bits()).collect()).collect();
                 let (as_is, drawn) = *seen.entry(key).or_insert_with(|| {
-                    let edges = procraft_core::outline_edges(shape.clone());
+                    let edges = menrva_core::outline_edges(shape.clone());
                     let (mut as_is, mut drawn) = (0.0f32, 0.0f32);
                     for step in 4..=240 {
                         let r = step as f32 / 2.0;
@@ -671,7 +671,7 @@ mod tests {
             let p = picture(&l).expect("fits");
             assert_eq!(p.rgba.len(), (p.side * p.side * 4) as usize);
             assert!(p.side <= MOST_SIDE);
-            let edges = procraft_core::outline_edges(square());
+            let edges = menrva_core::outline_edges(square());
             let (under, over) = strokes(1, l.colour);
             let out = (under.width + over.width) / 2.0;
             let ring = square()[0].clone();
@@ -832,7 +832,7 @@ mod tests {
     /// made, in less than a frame.
     #[test]
     fn hover_moves_need_no_frame_while_one_is_held() {
-        let session = procraft_core::CanvasSession::new(800, 600);
+        let session = menrva_core::CanvasSession::new(800, 600);
         let mut overlays = crate::overlays::Overlays::default();
         let ctx = egui::Context::default();
         let mut made = Made::default();

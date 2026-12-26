@@ -2,10 +2,10 @@
 //! its layer between strokes.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::{Homography, Vec2};
-use procraft_engine::stroke::{PickUp, Stamp};
-use procraft_gpu::{Canvas, Gpu, Resample, STORE_LIT, StrokeStyle, StrokeTool, TipKind};
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::{Homography, Vec2};
+use menrva_engine::stroke::{PickUp, Stamp};
+use menrva_gpu::{Canvas, Gpu, Resample, STORE_LIT, StrokeStyle, StrokeTool, TipKind};
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {

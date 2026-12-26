@@ -3,10 +3,10 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use procraft_core::{
+use menrva_core::{
     CanvasSession, FinderError, FinderIndex, FinderPrepareError, FinderSort, FinderWorker, ThumbnailImage,
 };
-use procraft_engine::document::Document;
+use menrva_engine::document::Document;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};

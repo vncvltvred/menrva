@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_engine::document::{Document, LayerId, LayerKind};
-use procraft_gpu::RenderNote;
+use menrva_engine::document::{Document, LayerId, LayerKind};
+use menrva_gpu::RenderNote;
 
 use crate::{CanvasSession, State, ToolKind};
 
@@ -195,8 +195,8 @@ pub(crate) struct BrushNote {
 /// place (Uniform Blending, a pass of the GPU's for each lot of stamps), or built up by its rule
 /// (the Glazes that cap or ease each pixel's paint, a pass for each part of the canvas a lot
 /// reaches); else nothing. On a tablet whose GPU is slow at such passes, it says why a frame was.
-pub(crate) fn laid_way(brush: &procraft_engine::brush::Brush) -> &'static str {
-    use procraft_engine::brush::Rendering;
+pub(crate) fn laid_way(brush: &menrva_engine::brush::Brush) -> &'static str {
+    use menrva_engine::brush::Rendering;
     if brush.laid_in_place() {
         "laid in place"
     } else if !brush.mixes_wet() && matches!(brush.rendering, Rendering::Gradual | Rendering::Capped) {
@@ -271,7 +271,7 @@ impl std::fmt::Display for BrushNote {
 /// it hides or holds back paint), a selection it keeps to, and the graphics API the GPU is on.
 /// None with no stroke open.
 pub(crate) fn stroke_note(st: &State) -> Option<String> {
-    use procraft_gpu::StrokeTool;
+    use menrva_gpu::StrokeTool;
     let canvas = st.canvas.as_ref()?;
     let style = canvas.stroke_style()?;
     let tool = match style.tool {
@@ -283,11 +283,11 @@ pub(crate) fn stroke_note(st: &State) -> Option<String> {
     let place = st.doc.layers().iter().position(|l| l.id == current).map_or(0, |i| i + 1);
     let layer = st.doc.layer(current).map(layer_flags).unwrap_or_else(|| vec!["gone".to_owned()]);
     let selection = if st.selection.is_some() { ", inside a selection" } else { "" };
-    let api = match st.gpu.as_ref().map(procraft_gpu::Gpu::backend) {
-        Some(procraft_gpu::wgpu::Backend::Vulkan) => "Vulkan",
-        Some(procraft_gpu::wgpu::Backend::Gl) => "OpenGL",
-        Some(procraft_gpu::wgpu::Backend::Metal) => "Metal",
-        Some(procraft_gpu::wgpu::Backend::Dx12) => "Direct3D 12",
+    let api = match st.gpu.as_ref().map(menrva_gpu::Gpu::backend) {
+        Some(menrva_gpu::wgpu::Backend::Vulkan) => "Vulkan",
+        Some(menrva_gpu::wgpu::Backend::Gl) => "OpenGL",
+        Some(menrva_gpu::wgpu::Backend::Metal) => "Metal",
+        Some(menrva_gpu::wgpu::Backend::Dx12) => "Direct3D 12",
         Some(_) => "another graphics API",
         None => "no GPU",
     };
@@ -320,7 +320,7 @@ struct StrokeLaid {
 
 /// What of `layer` hides or holds back what is painted on it, or makes it other than a plain
 /// layer of paint, for the log: nothing for a plain, visible, unlocked, full-opacity normal layer.
-fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
+fn layer_flags(layer: &menrva_engine::document::Layer) -> Vec<String> {
     let mut flags = Vec::new();
     match layer.kind {
         LayerKind::Paint => {}
@@ -345,7 +345,7 @@ fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
     if layer.opacity.is_nan() || layer.opacity < 0.995 {
         flags.push(format!("{:.0}% opacity", layer.opacity.clamp(0.0, 1.0) * 100.0));
     }
-    if layer.blend != procraft_engine::document::BlendMode::Normal {
+    if layer.blend != menrva_engine::document::BlendMode::Normal {
         flags.push(format!("{:?}", layer.blend).to_lowercase());
     }
     flags
@@ -466,7 +466,7 @@ struct Notes {
     /// What a slow frame's line last told in full, and when.
     told: Option<(String, Instant)>,
     /// The filters the last frame noted ran, and the time each took (see
-    /// `procraft_gpu::take_filter_times`); when the frame before it and it were noted.
+    /// `menrva_gpu::take_filter_times`); when the frame before it and it were noted.
     filters: Vec<(String, Duration)>,
     noted: [Option<Instant>; 2],
     /// When the memory the app holds was last looked at, what it was (MB), and the step it was
@@ -522,9 +522,9 @@ impl FrameNotes {
     /// of the canvas.
     pub(crate) fn note(&self, st: &State) {
         let Some(mut notes) = self.0.try_lock() else { return };
-        notes.filters = procraft_gpu::take_filter_times();
+        notes.filters = menrva_gpu::take_filter_times();
         notes.noted = [notes.noted[1], Some(Instant::now())];
-        let queued = st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::stamps_queued);
+        let queued = st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::stamps_queued);
         let painting = Painting::of(st, notes.last.as_ref().map(|(p, _)| &p.brush.name));
         // (a canvas made anew counts from nought)
         let stamps = queued.checked_sub(notes.queued).unwrap_or(queued);
@@ -538,8 +538,8 @@ impl FrameNotes {
             let held = canvas.map_or(0, |c| c.texture_bytes().saturating_add(c.work_buffer_bytes()) >> 20);
             let layers_hold = canvas.map_or(0, layers_bytes);
             let history = canvas.map_or(0, |c| c.history_bytes() >> 20);
-            let size = canvas.map_or((0, 0), procraft_gpu::Canvas::size);
-            let at = canvas.map_or(0, |c| std::ptr::from_ref::<procraft_gpu::Canvas>(c) as usize);
+            let size = canvas.map_or((0, 0), menrva_gpu::Canvas::size);
+            let at = canvas.map_or(0, |c| std::ptr::from_ref::<menrva_gpu::Canvas>(c) as usize);
             // what wgpu's allocator holds on the GPU, every few minutes (where the backend says)
             let allocator = st.gpu.as_ref().filter(|_| gpu_memory_due(notes.gpu_memory_told, now)).map(|gpu| {
                 let gpu = gpu.clone();
@@ -557,7 +557,7 @@ impl FrameNotes {
             notes.looking = Some(Looking { held, layers_hold, history, canvas: at, size, painting, allocator });
         }
         notes.last = Some((painting, stamps));
-        notes.laid = st.canvas.as_deref().map(procraft_gpu::Canvas::last_render);
+        notes.laid = st.canvas.as_deref().map(menrva_gpu::Canvas::last_render);
     }
 
     /// Looks at the memory the app holds, where the last frame noted found a look due, and tells
@@ -738,14 +738,14 @@ pub(crate) fn gpu_held_said() -> String {
 }
 
 /// What `canvas`'s layers' textures hold, bytes.
-fn layers_bytes(canvas: &procraft_gpu::Canvas) -> u64 {
+fn layers_bytes(canvas: &menrva_gpu::Canvas) -> u64 {
     let (w, h) = canvas.size();
     canvas.layer_texture_count() as u64 * u64::from(w) * u64::from(h) * 4
 }
 
 /// A canvas made: what it holds on the GPU, and its budget (see [`gpu_budget_line`]); the peak
 /// counts from it.
-pub(crate) fn canvas_on_gpu(canvas: &procraft_gpu::Canvas) {
+pub(crate) fn canvas_on_gpu(canvas: &menrva_gpu::Canvas) {
     let (textures, budget) = (canvas.texture_bytes() >> 20, canvas.resident_budget() >> 20);
     let layers = layers_bytes(canvas);
     crate::memory_ceiling::making(layers);
@@ -1167,7 +1167,7 @@ mod tests {
     /// it (a tester's frames of 2 to 5 s with brushes brought in from elsewhere said none of it).
     #[test]
     fn a_slow_frame_says_how_its_brush_lays_and_what_its_render_laid() {
-        let mut brush = procraft_engine::brush::Brush::round_pen();
+        let mut brush = menrva_engine::brush::Brush::round_pen();
         assert_eq!(laid_way(&brush), "");
         brush.set_setting("rendering_mode", 4.0);
         brush.set_setting("blend_mode", 0.0);
@@ -1255,7 +1255,7 @@ mod tests {
         let id = doc.current();
         assert!(layer_flags(doc.layer(id).unwrap()).is_empty(), "a plain layer");
         doc.set_alpha_lock(id, true);
-        doc.set_blend(id, procraft_engine::document::BlendMode::Multiply);
+        doc.set_blend(id, menrva_engine::document::BlendMode::Multiply);
         assert_eq!(layer_flags(doc.layer(id).unwrap()), ["alpha locked", "multiply"]);
     }
 
@@ -1767,7 +1767,7 @@ mod warning_and_pace_tests {
             smoothing: [0.3, 0.02, 0.551],
         };
         assert_eq!(chosen_line(&note), r#"brush chosen: "Ink" (paint) 12 px, streamline 30%, motion filtering 55%"#);
-        let mut brush = procraft_engine::brush::Brush::round_pen();
+        let mut brush = menrva_engine::brush::Brush::round_pen();
         brush.streamline = 0.42;
         brush.set_setting("stabilization", 0.25);
         let s = crate::CanvasSession::new(32, 32);

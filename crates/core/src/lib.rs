@@ -195,7 +195,7 @@ mod scroll;
 mod vector_cut_speed_tests;
 pub mod viewing_conditions;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
-pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
+pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<menrva_gpu::PictureProgram>);
 mod app_api;
 #[cfg(test)]
 #[path = "desktop_trail_tests.rs"]
@@ -236,6 +236,7 @@ mod pour;
 mod presets;
 mod pressure;
 mod previous;
+pub mod procedural_tip;
 mod project;
 mod projection;
 pub mod projective_study;
@@ -283,10 +284,9 @@ mod stock_brushes;
 mod stock_images;
 mod stock_library;
 mod storage;
+pub mod stroke_lab;
 mod stroke_lag;
 mod stroke_sound;
-pub mod procedural_tip;
-pub mod stroke_lab;
 mod studio;
 mod studio_desk;
 mod surround;
@@ -336,14 +336,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use procraft_engine::brush::Brush;
-use procraft_engine::document::Document;
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::{Pointer, Sample};
-use procraft_engine::library::BrushSet;
-use procraft_engine::stroke::StrokeBuilder;
-use procraft_engine::view::View;
-use procraft_gpu::{Canvas, Gpu, SecondStroke, StrokeStyle, StrokeTool};
+use menrva_engine::brush::Brush;
+use menrva_engine::document::Document;
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::{Pointer, Sample};
+use menrva_engine::library::BrushSet;
+use menrva_engine::stroke::StrokeBuilder;
+use menrva_engine::view::View;
+use menrva_gpu::{Canvas, Gpu, SecondStroke, StrokeStyle, StrokeTool};
 
 pub use activity::{Activity, live_sessions};
 pub use adjust::{
@@ -419,18 +419,16 @@ pub use floating::{
 pub use folders::{FOLDER_UNREACHABLE, FolderAccess, FolderBroughtIn, FolderEntry, FolderError, PlainFolderAccess};
 pub use font_files::linux_font_files;
 pub use frame::{configure, screen_profile};
+#[cfg(target_os = "linux")]
+pub use gallery::finder::{
+    FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderRow, FinderSelection, FinderSort, FinderWorker,
+    ValidatedFinderManifest,
+};
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
     GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
     gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
-#[cfg(target_os = "linux")]
-pub use gallery::finder::{
-    FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderRow, FinderSelection, FinderSort,
-    FinderWorker, ValidatedFinderManifest,
-};
-#[cfg(target_os = "linux")]
-pub use project::finder_prepare::{FinderPrepareError, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster};
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
     gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
@@ -464,6 +462,9 @@ pub use layout::{
 pub use liquify::liquify_reach;
 pub use list_slider::{ListSliderTouch, list_slider_touch};
 pub use log_notes::{log_action_trail, log_app_in_background, log_crash_trail, log_memory_warning};
+pub use menrva_engine::cms::IccCapability;
+pub use menrva_engine::message;
+pub use menrva_gpu::ViewStudy;
 pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch, mode_switch_deselects};
 pub use named_layouts::{NamedLayouts, named_layouts_key};
 pub use open_marks::{
@@ -504,16 +505,19 @@ pub use presets::{
     preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
-pub use procraft_engine::cms::IccCapability;
-pub use procraft_engine::message;
-pub use procraft_gpu::ViewStudy;
+#[cfg(target_os = "linux")]
+pub use project::finder_prepare::{
+    FinderPrepareError, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster,
+};
+pub use project::native_backup::{
+    EarlierCopyOffer, NativeBackupError, NativeBackupReceipt, export_saved_native_backup,
+};
+pub use project::openraster;
 pub use project::{
     ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
 };
 pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
 pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};
-pub use project::native_backup::{EarlierCopyOffer,NativeBackupError,NativeBackupReceipt,export_saved_native_backup};
-pub use project::openraster;
 pub use quick_menu::{
     QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved,
     pen_button_choices, pen_button_plugin_actions, pen_buttons_saved, phone_quick_actions_listed, quick_action_adjusts,
@@ -557,9 +561,9 @@ pub use storage::{
     NO_ROOM, save_failure_to_tell, set_unreadable_aside, storage_full_writes, storage_was_full, write_whole,
 };
 pub use studio::{
-    NativeTipOwner, SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
-    small_source, source_from_copy, source_from_picture, source_library, source_size, studio_library_image,
-    studio_pages_named, studio_source_library,
+    NativeTipOwner, SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source,
+    slider_extras, small_source, source_from_copy, source_from_picture, source_library, source_size,
+    studio_library_image, studio_pages_named, studio_source_library,
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextPress, TextRunInfo, TextSide};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -627,9 +631,9 @@ const GPU_BEHIND_MOST: std::time::Duration = std::time::Duration::from_secs(1);
 /// through one before it lays the next (a driver that never says it is done).
 const SHARE_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Waits, nothing held, for the GPU to get through what was `sent` (see [`procraft_gpu::Gpu::sent`]),
+/// Waits, nothing held, for the GPU to get through what was `sent` (see [`menrva_gpu::Gpu::sent`]),
 /// [`SHARE_WAIT_MOST`] at most, and until it isn't far behind with the rest it was sent.
-fn await_sent(gpu: &procraft_gpu::Gpu, sent: &procraft_gpu::Sent) {
+fn await_sent(gpu: &menrva_gpu::Gpu, sent: &menrva_gpu::Sent) {
     let until = std::time::Instant::now() + SHARE_WAIT_MOST;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -729,7 +733,7 @@ pub(crate) fn starting_sliders_of(brush: &Brush, tool: ToolKind) -> Sliders {
     if let Some(&Some([size, opacity])) = brush.sliders.get(brushes::notch_tool(tool)) {
         return Sliders { size, opacity, pressure };
     }
-    let curve = procraft_engine::brush::SIZE_CURVE;
+    let curve = menrva_engine::brush::SIZE_CURVE;
     let size = brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / curve);
     Sliders { size, pressure, ..DEFAULT_SLIDERS }
 }
@@ -884,11 +888,11 @@ impl ViewCurve {
     fn at(self, t: f32) -> (f32, f32) {
         match self {
             ViewCurve::Settle => {
-                let spring = procraft_engine::motion::Spring::new(VIEW_SETTLE_SECONDS, VIEW_SETTLE_DAMPING);
+                let spring = menrva_engine::motion::Spring::new(VIEW_SETTLE_SECONDS, VIEW_SETTLE_DAMPING);
                 (spring.at(t), spring.seconds())
             }
-            ViewCurve::EaseOut(seconds) => (procraft_engine::motion::Bezier::ease_out(seconds).at(t), seconds),
-            ViewCurve::Turn { seconds, .. } => (procraft_engine::motion::sine_out(t, seconds), seconds),
+            ViewCurve::EaseOut(seconds) => (menrva_engine::motion::Bezier::ease_out(seconds).at(t), seconds),
+            ViewCurve::Turn { seconds, .. } => (menrva_engine::motion::sine_out(t, seconds), seconds),
         }
     }
 }
@@ -903,7 +907,7 @@ impl State {
 
     /// What the window shows the canvas through: the plugins' look, then the grey view's.
     pub(crate) fn shown_look(&self) -> Option<ViewLook> {
-        let grey = self.grey_view.then_some(procraft_gpu::GREY_LOOK);
+        let grey = self.grey_view.then_some(menrva_gpu::GREY_LOOK);
         match (self.plugin_look, grey) {
             (Some(look), Some(grey)) => Some(crate::view_look::then(&look, &grey)),
             (look, grey) => look.or(grey),
@@ -960,7 +964,7 @@ pub(crate) struct State {
     /// The tool chosen before this one (not one a stroke only borrowed).
     previous_tool: Option<ToolKind>,
     /// The app's own smoothing and pressure, on top of every brush's.
-    pub(crate) input: procraft_engine::stroke::InputSettings,
+    pub(crate) input: menrva_engine::stroke::InputSettings,
     /// Selection mask visibility, 0..1: how strongly what is not selected is banded.
     pub(crate) selection_visibility: f32,
     /// Brush scaling relative to the screen: the brush keeps its size on the screen as the canvas
@@ -979,7 +983,7 @@ pub(crate) struct State {
     /// When the stroke's input was last heard, for a sound plugin.
     pub(crate) sound_heard: Option<std::time::Instant>,
     /// Where the pen last hovered (window pixels) and when, for the spray can's rattle.
-    pub(crate) sound_hover: Option<(procraft_engine::geom::Vec2, std::time::Instant)>,
+    pub(crate) sound_hover: Option<(menrva_engine::geom::Vec2, std::time::Instant)>,
     /// Crops kept for undo: the canvas and document from before; and one undone, for redo, with
     /// the steps the canvas then put back had made (redo only while that hasn't changed).
     crop_undo: Option<(Box<Canvas>, Document)>,
@@ -999,11 +1003,11 @@ pub(crate) struct State {
     text_edit: Option<text::TextEdit>,
     /// Where the edit last drew its text into the layer (none: not yet, on a layer already there,
     /// so the next draw takes the whole layer).
-    text_drawn: Option<procraft_engine::geom::IRect>,
+    text_drawn: Option<menrva_engine::geom::IRect>,
     /// The steps finished text edits made (the canvas each was made on, as a crop's new one counts
     /// its own, and its number by [`Canvas::undo_step`]'s numbering) and their layers: undo and
     /// redo of one go back to editing that text.
-    pub(crate) text_steps: Vec<((u64, u64), procraft_engine::document::LayerId)>,
+    pub(crate) text_steps: Vec<((u64, u64), menrva_engine::document::LayerId)>,
     /// The stroke being drawn on a plugin's layer, recorded as it goes.
     pub(crate) recording: Option<plugin_layers::Recording>,
     /// The changes strokes made to plugins' layers' data, by the step each made, for undo and redo;
@@ -1012,14 +1016,14 @@ pub(crate) struct State {
     /// Steps read back from an artwork's history that wait for their layers' data, each with its
     /// canvas ([`State::ready_step`]).
     pub(crate) steps_waiting: Vec<(u64, Arc<project::history_file::Waiting>)>,
-    pub(crate) last_cut: Option<(procraft_engine::document::LayerId, Arc<Vec<u8>>, plugin_layers::Pieces)>,
+    pub(crate) last_cut: Option<(menrva_engine::document::LayerId, Arc<Vec<u8>>, plugin_layers::Pieces)>,
     /// Plugins' layers as their items were last laid: where each item reached, so an edit lays
     /// again only what it changes.
-    pub(crate) laid: std::collections::HashMap<procraft_engine::document::LayerId, plugin_layers::Laid>,
+    pub(crate) laid: std::collections::HashMap<menrva_engine::document::LayerId, plugin_layers::Laid>,
     /// Plugins' layers as they were opened from the artwork's file, by the canvas made of it and
     /// their pixels' version then: as their items laid them when it was saved (nothing else changes
     /// such a layer's pixels), where each item reached not yet known.
-    pub(crate) opened_laid: std::collections::HashMap<procraft_engine::document::LayerId, (u64, u64)>,
+    pub(crate) opened_laid: std::collections::HashMap<menrva_engine::document::LayerId, (u64, u64)>,
     /// How many times plugins' layers were laid again whole, and how many times only in part.
     pub(crate) lays: [u64; 2],
     /// Plugins' layers' items as their plugins last gave them to draw, for asking again; and how
@@ -1029,12 +1033,12 @@ pub(crate) struct State {
     /// Plugins' layers drawn sharp over the canvas when zoomed in.
     pub(crate) sharp: sharp::Sharp,
     /// While items are laid on the sharp picture's canvas: canvas pixels to its pixels.
-    pub(crate) lay_to: Option<procraft_engine::geom::Affine>,
+    pub(crate) lay_to: Option<menrva_engine::geom::Affine>,
     /// Plugins' layers laid again beside the canvas (see `laid_beside.rs`; boxed, the state kept small).
     pub(crate) laid_beside: Box<laid_beside::LaidBeside>,
     /// Plugins' layers whose data couldn't be read (or their plugin couldn't take it): they take no
     /// strokes, and their data files are left as they are.
-    pub(crate) layer_data_unread: std::collections::HashSet<procraft_engine::document::LayerId>,
+    pub(crate) layer_data_unread: std::collections::HashSet<menrva_engine::document::LayerId>,
     /// A colour dropped on the canvas whose threshold can still change.
     pub(crate) pour: Option<pour::Pour>,
     /// A dropped colour's fill spreading in, while it does.
@@ -1070,7 +1074,7 @@ pub(crate) struct State {
     /// The library's brushes' shape and grain pictures as its sample strokes draw them: each
     /// brush's own (as the library holds it) beside the twin the strokes drew instead, until the
     /// library closes (see `brushes::preview_twins`).
-    preview_pictures: Vec<(procraft_engine::brush::Pixels, procraft_engine::brush::Pixels)>,
+    preview_pictures: Vec<(menrva_engine::brush::Pixels, menrva_engine::brush::Pixels)>,
     /// Sample strokes drawn already, kept by what they were drawn from.
     drawn_previews: drawn_previews::DrawnPreviews,
     /// Where the brush library's lists stood as it last closed, and the library it showed (see
@@ -1187,7 +1191,7 @@ pub(crate) struct State {
     /// revision and a [`State::selection_version`] (`selection.change`).
     pub(crate) v2_told_current: u64,
     pub(crate) v2_told_layers: Option<(u64, Vec<u64>)>,
-    pub(crate) v2_told_selection: Option<(u64, u64, Option<procraft_engine::selection::Mask>)>,
+    pub(crate) v2_told_selection: Option<(u64, u64, Option<menrva_engine::selection::Mask>)>,
     pub(crate) v2_told_view: Option<[f32; 4]>,
     /// Counts the selections shown ([`State::show_selection`]): the selection changed.
     pub(crate) selection_version: u64,
@@ -1225,7 +1229,7 @@ pub(crate) struct State {
     /// far it is zoomed in (the screens' view only), as they said then: see [`State::crisp_from`].
     pub(crate) plugin_smooth: bool,
     /// The paper a plugin on the paper's hook gives, as it said then.
-    pub(crate) plugin_paper: Option<procraft_gpu::CanvasPaper>,
+    pub(crate) plugin_paper: Option<menrva_gpu::CanvasPaper>,
     /// The set of brushes each plugin on holds, by its id, as the session last took them up (none
     /// until it is told the plugins), and the folder the brushes were opened from (none until they
     /// are): the library is given each set once it is open, and a set given goes again with the
@@ -1268,13 +1272,13 @@ pub(crate) struct State {
     /// not yet in `info`.
     pub(crate) tracking_since: Option<std::time::Instant>,
     /// Saved layer pixels waiting for the canvas (an opened artwork before it is shown).
-    pub(crate) pending_pixels: Vec<(procraft_engine::document::LayerId, project::Opened)>,
+    pub(crate) pending_pixels: Vec<(menrva_engine::document::LayerId, project::Opened)>,
     /// The layers' stores as their files were opened, put on the canvas as it is made (see
     /// `layer_store.rs`).
-    pub(crate) pending_stores: Vec<(procraft_engine::document::LayerId, Vec<u8>)>,
+    pub(crate) pending_stores: Vec<(menrva_engine::document::LayerId, Vec<u8>)>,
     /// The layers' thumbnails kept with the artwork as it opened, for the Layers panel until the
     /// canvas is made (see `CanvasSession::layer_thumbnail`).
-    pub(crate) opened_thumbnails: std::collections::HashMap<procraft_engine::document::LayerId, std::path::PathBuf>,
+    pub(crate) opened_thumbnails: std::collections::HashMap<menrva_engine::document::LayerId, std::path::PathBuf>,
     /// The canvas couldn't be made from these pixels (a failure elsewhere doesn't stop the next try).
     pub(crate) canvas_failed: bool,
     /// The canvas holding the artwork's pixels went with a lost GPU device (see `lost.rs`): none is
@@ -1285,9 +1289,9 @@ pub(crate) struct State {
     pub(crate) open_mark: Option<open_marks::Mark>,
     /// Layers whose saved files couldn't be read (shown empty): a save leaves each file as it is
     /// until the layer is painted on, and then keeps the file aside before writing the new one.
-    pub(crate) unreadable: std::collections::HashSet<procraft_engine::document::LayerId>,
+    pub(crate) unreadable: std::collections::HashSet<menrva_engine::document::LayerId>,
     /// Those of them not told of yet (see [`CanvasSession::take_failure`]).
-    pub(crate) unreadable_untold: Vec<procraft_engine::document::LayerId>,
+    pub(crate) unreadable_untold: Vec<menrva_engine::document::LayerId>,
     /// Let go of (see [`CanvasSession::release_canvas`]): no canvas is made again.
     pub(crate) closed: bool,
     /// The canvas is being made on another thread, the state let go between its layers (see
@@ -1314,7 +1318,7 @@ pub(crate) struct State {
     /// Where the glass over the canvas is thin (the side bar's slider tracks), the same way.
     pub(crate) backdrop_windows: Vec<[f32; 6]>,
     /// The colours the window shows in, as the last frame drew it.
-    pub(crate) screen: procraft_engine::profile::Profile,
+    pub(crate) screen: menrva_engine::profile::Profile,
     /// The brush cursor's outline the frames draw over the canvas (see
     /// [`CanvasSession::set_cursor_outline`]): closed loops of points and the line's width,
     /// window pixels. No loops: none.
@@ -1329,43 +1333,43 @@ pub(crate) struct State {
     pub(crate) turns_follow_view: bool,
     /// The Reference window as the artwork keeps it, and its imported picture (a PNG, upright):
     /// apart from the document, so that undoing never moves it.
-    pub(crate) reference_window: procraft_engine::reference_window::ReferenceWindow,
+    pub(crate) reference_window: menrva_engine::reference_window::ReferenceWindow,
     pub(crate) reference_picture: Option<Arc<Vec<u8>>>,
     pub(crate) revision: u64,
     /// The open transform, how its handles act and how it resamples.
-    transform: Option<procraft_engine::transform::Transform>,
+    transform: Option<menrva_engine::transform::Transform>,
     /// What of the open transform's layers is painted on the canvas, as it began (where the
     /// paint kept off the canvas is moved from with it).
-    transform_visible: procraft_engine::geom::IRect,
+    transform_visible: menrva_engine::geom::IRect,
     /// Paint a transform moves off the canvas is kept with its layer (a setting, off: cut off).
     keep_off_canvas: bool,
     /// A plugin's layer being transformed: the layer and the ids of the items moving, which are
     /// moved as items as it ends; and whether its pixels were as its items were last laid as it
     /// began (the transform puts them back so before they move).
-    transform_items: Option<(procraft_engine::document::LayerId, Vec<u32>, bool)>,
+    transform_items: Option<(menrva_engine::document::LayerId, Vec<u32>, bool)>,
     /// The text layers the open transform moves, and whether a selection cuts out what it takes
     /// of them (see [`transform::TextMoved`]); and whether a transform ended up rasterizing text
     /// layers, to tell once.
     transform_texts: transform::TextMoved,
     transform_told: bool,
-    transform_mode: procraft_engine::transform::TransformMode,
+    transform_mode: menrva_engine::transform::TransformMode,
     interpolation: transform::Interpolation,
     transform_guides: transform::GuideSettings,
     /// An open transform's layers, while what its box snaps onto (the other layers' bounds) isn't
     /// found yet: snapping was off as it began; found when snapping comes on.
-    snap_pending: Option<Vec<procraft_engine::document::LayerId>>,
+    snap_pending: Option<Vec<menrva_engine::document::LayerId>>,
     /// What is selected, if anything, and selections kept to load again.
-    selection: Option<procraft_engine::selection::Mask>,
-    saved_selections: Vec<procraft_engine::selection::Mask>,
+    selection: Option<menrva_engine::selection::Mask>,
+    saved_selections: Vec<menrva_engine::selection::Mask>,
     /// Kept selections deleted, each with the undo step that deleted it, to come back on undo.
     saved_selection_steps: Vec<selection::SavedSelectionStep>,
     /// The selection last made, which a long press on the selection tool's button selects again.
-    last_selection: Option<procraft_engine::selection::Mask>,
+    last_selection: Option<menrva_engine::selection::Mask>,
     pub(crate) selection_display: selection::SelectionDisplay,
     /// The table showing a canvas with a profile of its own on the screen, and what it was made for.
-    pub(crate) display_lut: Option<((usize, procraft_engine::profile::Profile), procraft_gpu::DisplayLut)>,
+    pub(crate) display_lut: Option<((usize, menrva_engine::profile::Profile), menrva_gpu::DisplayLut)>,
     /// While a colour selection's threshold is dragged: the selection before it, and the layer read once.
-    selection_before: Option<Option<procraft_engine::selection::Mask>>,
+    selection_before: Option<Option<menrva_engine::selection::Mask>>,
     colour_source: Option<selection::ColourSource>,
     /// An adjustment is open on the current layer, and what it last drew.
     adjusting: bool,
@@ -1376,7 +1380,7 @@ pub(crate) struct State {
     filter_layers: filter_layers::FilterLayers,
     /// Crop and Resize as it is edited.
     crop_edit: crop_edit::CropEdit,
-    last_filter: Option<procraft_gpu::Filter>,
+    last_filter: Option<menrva_gpu::Filter>,
     /// A touch drags the open adjustment (its amount, or perspective blur's puck): a motion or
     /// perspective blur is drawn smaller meanwhile (see `adjust::dragged_divisor`).
     adjust_dragged: bool,
@@ -1404,7 +1408,7 @@ pub(crate) struct State {
     clone_offset: Option<Vec2>,
     /// The selection before the feather popover softened it, and the room its feathering works
     /// in (kept while the popover is open, so each step doesn't ask the system for it again).
-    feather_base: Option<(procraft_engine::selection::Mask, Vec<f32>)>,
+    feather_base: Option<(menrva_engine::selection::Mask, Vec<f32>)>,
     /// The feather's slider is held: the line where the selection fades out shows.
     feather_edge: bool,
     /// The freehand shapes joined to the selection and not yet settled (canvas pixels, each a
@@ -1413,7 +1417,7 @@ pub(crate) struct State {
     /// inverting and the tool closing (as they joined). See [`State::settle_shapes`].
     selection_outlines: Vec<Vec<Vec2>>,
     /// While there are such shapes: the selection before the first of them, and how they joined.
-    selection_pending: Option<(Option<procraft_engine::selection::Mask>, SelectionJoin)>,
+    selection_pending: Option<(Option<menrva_engine::selection::Mask>, SelectionJoin)>,
     /// The last drag step on the box (window point, when), for its speed.
     last_drag: Option<(Vec2, std::time::Instant)>,
     /// The stroke being drawn as input (canvas points), for QuickShape,
@@ -1443,7 +1447,7 @@ pub(crate) struct State {
     /// tell: chosen then and kept to its end, so a wavering hand doesn't switch it.
     assist_angle: Option<f32>,
     /// The guide and view as the guide editor opened, while it is open.
-    pub(crate) guide_before: Option<(procraft_engine::guide::Guide, Option<View>)>,
+    pub(crate) guide_before: Option<(menrva_engine::guide::Guide, Option<View>)>,
     /// The current layer's Drawing Assist as the guide editor opened and what its Done gives it,
     /// while it is open (see [`guide::EditorAssist`]).
     pub(crate) guide_assist: Option<guide::EditorAssist>,
@@ -1512,7 +1516,7 @@ impl State {
     /// Whether the canvas holds the picture as it is: every stroke that has ended laid, its caches
     /// remade (or there is no canvas to wait for, or its device is lost).
     pub(crate) fn picture_laid(&self) -> bool {
-        self.gpu.as_ref().is_some_and(procraft_gpu::Gpu::is_lost)
+        self.gpu.as_ref().is_some_and(menrva_gpu::Gpu::is_lost)
             || self.canvas.as_deref().is_none_or(|c| !c.busy() && !c.lays_over_frames())
     }
 
@@ -1527,11 +1531,11 @@ impl State {
     /// while the frame waits for the GPU (see `frame_loop::COALESCE_MOST`). A thumbnail's read did,
     /// the canvas held half a second on a slow GPU, the touches waiting.
     pub(crate) fn stamps_for_frames(&self) -> bool {
-        self.frames_drawn() && self.canvas.as_deref().is_some_and(procraft_gpu::Canvas::stroke_stamps_queued)
+        self.frames_drawn() && self.canvas.as_deref().is_some_and(menrva_gpu::Canvas::stroke_stamps_queued)
     }
 
     /// Whether the frames, being drawn, have work to lay a share at a time (see
-    /// [`procraft_gpu::Canvas::lays_over_frames`]), an open shape's stroke they are still laying among
+    /// [`menrva_gpu::Canvas::lays_over_frames`]), an open shape's stroke they are still laying among
     /// it (laid again as it is let go, which a read beside the frames laid at once: a heavy brush's,
     /// seconds of a tablet's GPU with the canvas held), not the stroke the pen is drawing.
     pub(crate) fn frames_laying(&self) -> bool {
@@ -1575,10 +1579,10 @@ impl State {
     /// The surround's grid in window pixels, shifted by `by` (where the window's corner lands on
     /// the target).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn surround_grid(&self, by: Vec2) -> procraft_gpu::SurroundGrid {
+    pub(crate) fn surround_grid(&self, by: Vec2) -> menrva_gpu::SurroundGrid {
         let s = self.display_scale;
         let [x, y] = self.grid_origin.unwrap_or([0.5 * s, 0.5 * s]);
-        procraft_gpu::SurroundGrid {
+        menrva_gpu::SurroundGrid {
             spacing: GRID_SPACING_PT * s,
             origin: [x + by.x, y + by.y],
             top: GRID_TOP_PT * self.interface_scale() + by.y,
@@ -1593,8 +1597,8 @@ impl State {
     /// The line round the canvas, while its background is hidden: its edge shows against the
     /// surround seen through it.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn canvas_border(&self) -> Option<procraft_gpu::CanvasBorder> {
-        (!self.doc.background_visible).then_some(procraft_gpu::CanvasBorder {
+    pub(crate) fn canvas_border(&self) -> Option<menrva_gpu::CanvasBorder> {
+        (!self.doc.background_visible).then_some(menrva_gpu::CanvasBorder {
             color: if self.light { CANVAS_BORDER_LIGHT } else { CANVAS_BORDER },
             width: CANVAS_BORDER_PT * self.display_scale,
         })
@@ -1770,7 +1774,7 @@ impl State {
     pub(crate) fn stroke_brush(
         &mut self,
         tool: ToolKind,
-        layer: procraft_engine::document::LayerId,
+        layer: menrva_engine::document::LayerId,
     ) -> (Brush, StrokeStyle, f32) {
         self.stroke_brush_scaled(tool, layer, self.brush_scale())
     }
@@ -1779,7 +1783,7 @@ impl State {
     pub(crate) fn stroke_brush_scaled(
         &mut self,
         tool: ToolKind,
-        layer: procraft_engine::document::LayerId,
+        layer: menrva_engine::document::LayerId,
         scale: f32,
     ) -> (Brush, StrokeStyle, f32) {
         let paint = StrokePaint {
@@ -1807,7 +1811,7 @@ impl State {
         // a blending brush's opacity lightens each stamp, as its flow does, so its strokes still
         // build up to full; a glaze's caps the stroke
         let opacity = if brush.blends() && matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase) {
-            brush.flow *= sliders.opacity.clamp(0.0, 1.0).powf(procraft_engine::brush::FLOW_POWER);
+            brush.flow *= sliders.opacity.clamp(0.0, 1.0).powf(menrva_engine::brush::FLOW_POWER);
             1.0
         } else {
             brush.opacity(sliders.opacity)
@@ -1876,7 +1880,7 @@ impl State {
         let (now, later) = crate::big_pictures::reached_now_and_later(brush, size, self.brush_scale());
         crate::big_pictures::load(now, true);
         crate::big_pictures::load(later, false);
-        let fulls: Vec<procraft_engine::brush::FullGrain> = std::iter::once(brush)
+        let fulls: Vec<menrva_engine::brush::FullGrain> = std::iter::once(brush)
             .chain(brush.secondary.as_deref())
             .flat_map(|b| [b.grain_file_now().and_then(|f| f.full.as_ref()), b.shape_file_now().map(|f| &f.full)])
             .flatten()
@@ -1931,7 +1935,7 @@ impl State {
     pub(crate) fn second_brush(
         &mut self,
         tool: ToolKind,
-        layer: procraft_engine::document::LayerId,
+        layer: menrva_engine::document::LayerId,
         first: &Brush,
         first_style: &StrokeStyle,
     ) -> Option<(Brush, SecondStroke, f32)> {
@@ -1959,7 +1963,7 @@ impl State {
             return None;
         }
         let opacity = if second.blends() {
-            second.flow *= sliders.opacity.clamp(0.0, 1.0).powf(procraft_engine::brush::FLOW_POWER);
+            second.flow *= sliders.opacity.clamp(0.0, 1.0).powf(menrva_engine::brush::FLOW_POWER);
             1.0
         } else {
             second.opacity(sliders.opacity)
@@ -2050,7 +2054,7 @@ impl State {
 
     /// Layers `ids`' files couldn't be read: they show empty, saves leave their files, and the
     /// app is told.
-    pub(crate) fn layers_unread(&mut self, ids: Vec<procraft_engine::document::LayerId>) {
+    pub(crate) fn layers_unread(&mut self, ids: Vec<menrva_engine::document::LayerId>) {
         for id in ids {
             if self.unreadable.insert(id) {
                 self.unreadable_untold.push(id);
@@ -2103,15 +2107,15 @@ impl State {
     fn put_canvas_made(
         &mut self,
         c: Box<Canvas>,
-        ids: &[procraft_engine::document::LayerId],
-        hashes: &std::collections::HashMap<procraft_engine::document::LayerId, u64>,
-        unread: Vec<procraft_engine::document::LayerId>,
+        ids: &[menrva_engine::document::LayerId],
+        hashes: &std::collections::HashMap<menrva_engine::document::LayerId, u64>,
+        unread: Vec<menrva_engine::document::LayerId>,
     ) {
         self.opened_laid = if ids.is_empty() {
             std::collections::HashMap::new()
         } else {
             let rough = &self.laid_beside;
-            let opened = |l: &&procraft_engine::document::Layer| {
+            let opened = |l: &&menrva_engine::document::Layer| {
                 l.plugin.is_some() && !unread.contains(&l.id) && !rough.is_rough(l.id)
             };
             self.doc.layers().iter().filter(opened).map(|l| (l.id, (c.id(), c.layer_version(l.id)))).collect()
@@ -2130,7 +2134,7 @@ impl State {
     /// `layer_store.rs`).
     pub(crate) fn put_opened_stores(
         &mut self,
-        hashes: &std::collections::HashMap<procraft_engine::document::LayerId, u64>,
+        hashes: &std::collections::HashMap<menrva_engine::document::LayerId, u64>,
     ) {
         let stores = std::mem::take(&mut self.pending_stores);
         let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
@@ -2139,7 +2143,7 @@ impl State {
         for (id, bytes) in stores {
             let opened = layer_store::decode(&bytes, size)
                 .filter(|o| hashes.get(&id) == Some(&o.layer_hash))
-                .filter(|o| !procraft_gpu::is_oil_kind(o.kind) || oil_encoding)
+                .filter(|o| !menrva_gpu::is_oil_kind(o.kind) || oil_encoding)
                 .filter(|o| o.bound_owner.is_none_or(|owner| owner == id));
             match opened {
                 Some(o)
@@ -2222,7 +2226,7 @@ fn draw_samples(
     builder: &mut StrokeBuilder,
     second: Option<&mut StrokeBuilder>,
     samples: &[Sample],
-    guide: &procraft_engine::guide::Guide,
+    guide: &menrva_engine::guide::Guide,
     ahead_later: bool,
 ) -> bool {
     let mut second = second;
@@ -2297,7 +2301,7 @@ fn lift_samples(
     builder: &mut StrokeBuilder,
     second: Option<&mut StrokeBuilder>,
     samples: &[Sample],
-    guide: &procraft_engine::guide::Guide,
+    guide: &menrva_engine::guide::Guide,
 ) {
     let stamps = builder.add(samples);
     if builder.holds_start() && builder.take_turned() {
@@ -2320,10 +2324,10 @@ fn show_ahead(
     builder: &mut StrokeBuilder,
     second: Option<&mut StrokeBuilder>,
     samples: &[Sample],
-    guide: &procraft_engine::guide::Guide,
+    guide: &menrva_engine::guide::Guide,
 ) -> bool {
     // Oil pressure deposits cannot display or commit a speculative prediction.
-    if canvas.stroke_style().is_some_and(|s| s.store == procraft_gpu::STORE_OIL_RELIEF) {
+    if canvas.stroke_style().is_some_and(|s| s.store == menrva_gpu::STORE_OIL_RELIEF) {
         return false;
     }
     // (with the stamps it holds back until they no longer change, see `hold_start`; and how many
@@ -2393,7 +2397,7 @@ fn close_stroke(
     canvas: &mut Canvas,
     builder: StrokeBuilder,
     second: Option<StrokeBuilder>,
-    guide: &procraft_engine::guide::Guide,
+    guide: &menrva_engine::guide::Guide,
 ) {
     // what undo calls it
     canvas.name_next_step(match canvas.stroke_tool() {
@@ -2410,7 +2414,7 @@ fn lay_stroke(
     canvas: &mut Canvas,
     mut builder: StrokeBuilder,
     second: Option<StrokeBuilder>,
-    guide: &procraft_engine::guide::Guide,
+    guide: &menrva_engine::guide::Guide,
 ) {
     // where nothing laid changes, only the rest of the stroke is made and laid (a long stroke's
     // end took a while to work out whole, and longer to lay); not with a symmetry guide's copies,
@@ -2541,7 +2545,7 @@ pub(crate) struct Shared {
     /// The share of a save's that held the canvas longest: how long, what it gave the GPU and waited
     /// for by the model, and its real waits for it.
     #[cfg(test)]
-    pub(crate) longest_share: parking_lot::Mutex<(std::time::Duration, procraft_gpu::WorkHere, std::time::Duration)>,
+    pub(crate) longest_share: parking_lot::Mutex<(std::time::Duration, menrva_gpu::WorkHere, std::time::Duration)>,
     /// Pen input that came while something held the canvas (a frame laying a stroke's paint), or
     /// while the frames take it (see [`Shared::pen_waits_for_frames`]), and whether there is any:
     /// taken by the next frame or the next input, never waited for (see
@@ -3228,13 +3232,13 @@ impl Shared {
     }
 
     /// A share of what `canvas` has left to lay and remake laid (see
-    /// [`procraft_gpu::Canvas::render_share`]): whether more is left.
+    /// [`menrva_gpu::Canvas::render_share`]): whether more is left.
     #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn lay_share(
         &self,
-        canvas: &mut procraft_gpu::Canvas,
-        gpu: &procraft_gpu::Gpu,
-        doc: &mut procraft_engine::document::Document,
+        canvas: &mut menrva_gpu::Canvas,
+        gpu: &menrva_gpu::Gpu,
+        doc: &mut menrva_engine::document::Document,
     ) -> bool {
         // (as it was, all of it under one hold: the tests' comparison)
         #[cfg(test)]
@@ -3243,22 +3247,21 @@ impl Shared {
             return canvas.busy();
         }
         #[cfg(test)]
-        let (began, here, waited) =
-            (std::time::Instant::now(), procraft_gpu::work_here(), procraft_gpu::gpu_waited_here());
+        let (began, here, waited) = (std::time::Instant::now(), menrva_gpu::work_here(), menrva_gpu::gpu_waited_here());
         let more = canvas.render_share(gpu, doc);
         #[cfg(test)]
         {
             let (took, mut longest) = (began.elapsed(), self.longest_share.lock());
             if took > longest.0 {
-                let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
-                *longest = (took, procraft_gpu::work_here().since(here), waited);
+                let waited = menrva_gpu::gpu_waited_here().saturating_sub(waited);
+                *longest = (took, menrva_gpu::work_here().since(here), waited);
             }
         }
         more
     }
 
     /// Waits, the state let go meanwhile, while the frames being drawn lay work a share at a time
-    /// (see [`procraft_gpu::Canvas::lays_over_frames`]), for at most [`FRAMES_LAY_MOST`]: a read
+    /// (see [`menrva_gpu::Canvas::lays_over_frames`]), for at most [`FRAMES_LAY_MOST`]: a read
     /// made beside them from a thread of its own (the Reference window's picture after each
     /// stroke) started then lays all of that at once, and the app's thread and the frames wait
     /// behind it (a third of a second after a heavy brush's stroke on a large canvas). With no
@@ -3345,7 +3348,7 @@ impl Shared {
     /// canvas's such as the brush studio's pad, a save), for at most `most`, and then until it isn't
     /// far behind: for a thread of the session's own about to send the GPU work of its own under the
     /// lock (a save's copies back), never the app's. Sent while the GPU was far behind, that work
-    /// would wait for it there (see `procraft_gpu`'s queue).
+    /// would wait for it there (see `menrva_gpu`'s queue).
     pub(crate) fn await_gpu(&self, most: std::time::Duration) {
         let Some(gpu) = self.lock().gpu.clone() else { return };
         let until = std::time::Instant::now() + most;
@@ -3367,7 +3370,7 @@ impl Shared {
         // waits for the frames to lay them; one long overdue saves them as they show)
         st.idle()
             && !(st.frames_drawn() && st.lays_left())
-            && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
+            && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames))
             && !st.gpu_behind_frames()
             && !st.stamps_for_frames()
     }
@@ -3473,13 +3476,13 @@ impl Shared {
     /// this device (another device's makes it, see `device::lost::canvas_failed`), and what was
     /// opened stays.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn make_canvas_untold(&self) -> Result<(), procraft_gpu::GpuError> {
+    pub(crate) fn make_canvas_untold(&self) -> Result<(), menrva_gpu::GpuError> {
         self.make_canvas_untold_on(None)
     }
 
     /// [`Shared::make_canvas_untold`], on `gpu` if the session has no device yet (given it in the
     /// same hold, so that nothing makes the canvas under the hold meanwhile).
-    pub(crate) fn make_canvas_untold_on(&self, gpu: Option<Gpu>) -> Result<(), procraft_gpu::GpuError> {
+    pub(crate) fn make_canvas_untold_on(&self, gpu: Option<Gpu>) -> Result<(), menrva_gpu::GpuError> {
         let (gpu, doc, ids) = {
             let mut st = self.lock();
             if let Some(gpu) = gpu.filter(|_| st.canvas.is_none() && !st.closed && !st.pixels_lost) {
@@ -3527,8 +3530,8 @@ impl Shared {
         &self,
         gpu: &Gpu,
         doc: &Document,
-        ids: &[procraft_engine::document::LayerId],
-    ) -> Result<(), procraft_gpu::GpuError> {
+        ids: &[menrva_engine::document::LayerId],
+    ) -> Result<(), menrva_gpu::GpuError> {
         // none if the artwork changed meanwhile: what is made is let go
         let opened = |i: usize| {
             let id = ids.get(i)?;
@@ -3588,7 +3591,7 @@ impl Shared {
     /// The canvas couldn't be made (`e`): the app is told (its info's `error`: this device's
     /// graphics can't draw it), and what was opened stays.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn tell_canvas_failed(&self, e: &procraft_gpu::GpuError) {
+    pub(crate) fn tell_canvas_failed(&self, e: &menrva_gpu::GpuError) {
         log::error!("canvas: {e}");
         let mut st = self.lock();
         st.error = Some(e.to_string());
@@ -3630,8 +3633,7 @@ impl<F: FnMut()> Drop for Finally<F> {
 
 /// What [`canvas_of_opened`] makes: the canvas, each layer's hash as read, and the layers that
 /// couldn't be read (they show empty).
-type MadeCanvas =
-    (Box<Canvas>, HashMap<procraft_engine::document::LayerId, u64>, Vec<procraft_engine::document::LayerId>);
+type MadeCanvas = (Box<Canvas>, HashMap<menrva_engine::document::LayerId, u64>, Vec<menrva_engine::document::LayerId>);
 
 /// A canvas for `doc` made with the opened layers `ids` put on it, `opened(i)` giving layer `i`'s
 /// pixels as they were opened (none: the artwork changed meanwhile, and nothing is put). The
@@ -3644,17 +3646,17 @@ type MadeCanvas =
 fn canvas_of_opened(
     gpu: &Gpu,
     doc: &Document,
-    ids: &[procraft_engine::document::LayerId],
+    ids: &[menrva_engine::document::LayerId],
     how: Making<'_>,
     opened: impl Fn(usize) -> Option<project::Opened> + Sync,
-    mut read: impl FnMut(procraft_engine::document::LayerId, u64),
-) -> Result<MadeCanvas, procraft_gpu::GpuError> {
+    mut read: impl FnMut(menrva_engine::document::LayerId, u64),
+) -> Result<MadeCanvas, menrva_gpu::GpuError> {
     /// A layer read, for the GPU or (past what fits) to keep compressed.
     enum Read {
         /// Where it is painted (only that is sent), with its compressed copy when layers may
         /// soon be paged.
-        Upload(Vec<u8>, Option<procraft_engine::geom::IRect>, Option<procraft_gpu::ReadyToPark>),
-        Park(procraft_gpu::ReadyToPark),
+        Upload(Vec<u8>, Option<menrva_engine::geom::IRect>, Option<menrva_gpu::ReadyToPark>),
+        Park(menrva_gpu::ReadyToPark),
     }
     let started = std::time::Instant::now();
     let made = gpu.checked(|| {
@@ -3664,12 +3666,12 @@ fn canvas_of_opened(
         // (for its picture alone, a layer or two at a time; with no budget every layer, as ever)
         let budget = if how.picture { budget.min(PICTURE_LAYERS * u64::from(w) * u64::from(h) * 4) } else { budget };
         // (noted before the first goes up: the app ended as it opens an artwork is ended for them)
-        let on_gpu = ids.len().min(procraft_gpu::most_resident(budget, w, h)) as u64;
+        let on_gpu = ids.len().min(menrva_gpu::most_resident(budget, w, h)) as u64;
         memory_ceiling::making(on_gpu * u64::from(w) * u64::from(h) * 4);
         // each file decoded and its compressed copy made on the readers' threads: those below the
         // top layers that fit are parked, those that fit keep it, so letting them go later needs
         // no reading back
-        let first_resident = ids.len().saturating_sub(procraft_gpu::most_resident(budget, w, h));
+        let first_resident = ids.len().saturating_sub(menrva_gpu::most_resident(budget, w, h));
         // the copies of layers that go up take an eighth of the textures' budget at most, and
         // only those that pack to a quarter or less are kept
         let copy_room = budget / 8;
@@ -3697,7 +3699,7 @@ fn canvas_of_opened(
                 layer.pixels(w, h).map(|px| {
                     let hash = project::pixels_hash(&px);
                     if i >= first_resident {
-                        let copy = copying.then(|| procraft_gpu::ReadyToPark::of(&px, w, h));
+                        let copy = copying.then(|| menrva_gpu::ReadyToPark::of(&px, w, h));
                         // where it is painted, as its copy found it (the layer not looked
                         // through again for it)
                         let painted = match &copy {
@@ -3712,7 +3714,7 @@ fn canvas_of_opened(
                         let copy = copy.filter(|copy| copy.bytes() * 4 <= px.len());
                         (Read::Upload(px, painted, copy), hash)
                     } else {
-                        (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h)), hash)
+                        (Read::Park(menrva_gpu::ReadyToPark::of(&px, w, h)), hash)
                     }
                 })
             })
@@ -3736,7 +3738,7 @@ fn canvas_of_opened(
         project::read_in_order(ids.len(), layers_at_once(budget, w, h), decode, |i, layer| {
             let Some(id) = ids.get(i) else { return true };
             if (how.stop)() {
-                failed = Some(procraft_gpu::GpuError::Failed("wanted no more".to_owned())); // i18n: literal
+                failed = Some(menrva_gpu::GpuError::Failed("wanted no more".to_owned())); // i18n: literal
                 return false;
             }
             if canvas.is_none() {
@@ -3900,7 +3902,7 @@ impl CanvasSession {
     /// A new artwork of `width` × `height` pixels.
     #[uniffi::constructor]
     pub fn new(width: u32, height: u32) -> Arc<CanvasSession> {
-        let most = procraft_engine::document::canvas_edge_most();
+        let most = menrva_engine::document::canvas_edge_most();
         CanvasSession::with_document(
             Document::new(width.min(most), height.min(most)),
             DEFAULT_NAME.to_owned(),
@@ -3917,7 +3919,7 @@ impl CanvasSession {
     pub(crate) fn with_document(
         doc: Document,
         name: String,
-        pixels: Vec<(procraft_engine::document::LayerId, Vec<u8>)>,
+        pixels: Vec<(menrva_engine::document::LayerId, Vec<u8>)>,
     ) -> Arc<CanvasSession> {
         #[cfg(test)]
         open_marks::tests::while_building();
@@ -3969,7 +3971,7 @@ impl CanvasSession {
             plugin_opened: None,
             sound_heard: None,
             sound_hover: None,
-            input: procraft_engine::stroke::InputSettings::default(),
+            input: menrva_engine::stroke::InputSettings::default(),
             crop_redo: None,
             opened_crop: None,
             opened_history: None,
@@ -4088,12 +4090,12 @@ impl CanvasSession {
             tracking_since: None,
             revision: 0,
             transform: None,
-            transform_visible: procraft_engine::geom::IRect::EMPTY,
+            transform_visible: menrva_engine::geom::IRect::EMPTY,
             keep_off_canvas: false,
             transform_items: None,
             transform_texts: transform::TextMoved::default(),
             transform_told: false,
-            transform_mode: procraft_engine::transform::TransformMode::Freeform,
+            transform_mode: menrva_engine::transform::TransformMode::Freeform,
             interpolation: transform::Interpolation::Bilinear,
             transform_guides: transform::GuideSettings::default(),
             snap_pending: None,
@@ -4163,7 +4165,7 @@ impl CanvasSession {
             room_insets: [0.0; 4],
             backdrops: Vec::new(),
             backdrop_windows: Vec::new(),
-            screen: procraft_engine::profile::Profile::Srgb,
+            screen: menrva_engine::profile::Profile::Srgb,
             cursor_outline: (Vec::new(), 0.0),
             turns: 0,
             screen_follow: 0.0,
@@ -4279,7 +4281,7 @@ impl CanvasSession {
                     if let Err(panic) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || render::run(run, native)))
                     {
-                        let reason = format!("the renderer stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
+                        let reason = format!("the renderer stopped: {}", menrva_gpu::panic_message(panic.as_ref()));
                         log::error!("render thread: {reason}");
                         shared.lock().error = Some(reason);
                     }
@@ -4543,7 +4545,7 @@ impl CanvasSession {
             || st.plugin_layer_off(current)
             || st.doc.unseen(current).is_some()
             || st.doc.layer(current).is_none_or(|l| {
-                l.kind == procraft_engine::document::LayerKind::Group || l.text.is_some() || l.filter.is_some()
+                l.kind == menrva_engine::document::LayerKind::Group || l.text.is_some() || l.filter.is_some()
             })
         {
             return;
@@ -4598,7 +4600,7 @@ impl CanvasSession {
             // (the pad's sample scribble is pressed as it is to be laid: its pressure reaches no
             // further, whatever pen drew on the pad)
             let input = if st.pad_sample {
-                procraft_engine::stroke::InputSettings { pressure_scale: 1.0, ..st.input.clone() }
+                menrva_engine::stroke::InputSettings { pressure_scale: 1.0, ..st.input.clone() }
             } else {
                 st.input.clone()
             };
@@ -4626,7 +4628,7 @@ impl CanvasSession {
         };
         let mut builder = make(st, brush.clone(), diameter, seed);
         if let Some(parameters) = live_oil.and_then(|preset| preset.bristle_parameters()) {
-            if let Ok(contact) = procraft_engine::oil_bristle::BrushContact::new(parameters) {
+            if let Ok(contact) = menrva_engine::oil_bristle::BrushContact::new(parameters) {
                 builder = builder.with_oil_bristle(contact);
             } else {
                 st.live_oil_refuse("Live Oil bristle parameters were invalid.");
@@ -4728,11 +4730,11 @@ impl CanvasSession {
             let mut oil_style = style;
             let tip_id = if let Some((id, bank)) = preset.contact_bank() {
                 let tips: Vec<&[u8]> = bank.images.iter().map(Vec::as_slice).collect();
-                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &tips, procraft_gpu::TipKind::Mask);
+                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &tips, menrva_gpu::TipKind::Mask);
                 id
             } else {
                 let id = 0x5043_4F49_4C52_3634;
-                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &[live_oil::mask()], procraft_gpu::TipKind::Mask);
+                canvas.use_tip_set(gpu, &mut oil_style, id, 64, &[live_oil::mask()], menrva_gpu::TipKind::Mask);
                 id
             };
             if oil_style.full_shape != Some(tip_id) {
@@ -5567,7 +5569,7 @@ impl CanvasSession {
         } else {
             let dx = ((after[0] - before[0]) - (after[2] - before[2])) / 2.0;
             let dy = ((after[1] - before[1]) - (after[3] - before[3])) / 2.0;
-            View::from_affine(view.to_screen().then(procraft_engine::geom::Affine::translate(Vec2::new(dx, dy))))
+            View::from_affine(view.to_screen().then(menrva_engine::geom::Affine::translate(Vec2::new(dx, dy))))
         });
         self.shared.frame(&mut st);
     }

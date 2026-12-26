@@ -16,10 +16,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_engine::brush::Brush;
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_gpu::{Canvas, Resample};
+use menrva_engine::brush::Brush;
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_gpu::{Canvas, Resample};
 
 use crate::State;
 use crate::plugin_layers::Item;
@@ -65,7 +65,7 @@ pub(crate) struct Making {
     /// the canvas pixels it reaches.
     rect: [f32; 4],
     size: (u32, u32),
-    visible: procraft_engine::geom::IRect,
+    visible: menrva_engine::geom::IRect,
     /// How raster layers' pixels are redrawn on it.
     resample: Resample,
     /// The layers shown, in order, and which is next.
@@ -291,7 +291,7 @@ impl State {
         };
         let to_sharp = Affine { a: scale, b: 0.0, c: 0.0, d: scale, e: -origin.x * scale, f: -origin.y * scale };
         let from_sharp = to_sharp.inverse()?;
-        let visible = procraft_engine::geom::IRect::new(
+        let visible = menrva_engine::geom::IRect::new(
             origin.x.floor() as i32,
             origin.y.floor() as i32,
             (origin.x + w as f32 / scale).ceil() as i32,

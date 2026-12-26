@@ -8,8 +8,8 @@
 use std::io::Write;
 use std::time::Instant;
 
-use procraft_engine::view::View;
-use procraft_gpu::wgpu;
+use menrva_engine::view::View;
+use menrva_gpu::wgpu;
 
 use crate::tests::session;
 use crate::{PenSample, PointerKind};
@@ -104,7 +104,7 @@ fn heavy_brush_frames() {
         let t = Instant::now();
         let more = {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
         };
         let cpu = ms(t);
@@ -162,9 +162,9 @@ fn heavy_brush_frames() {
                 s.studio_end(true);
             }
             let brush = s.shared.lock().brush(crate::ToolKind::Paint).clone();
-            let style = procraft_gpu::StrokeStyle::for_brush(
+            let style = menrva_gpu::StrokeStyle::for_brush(
                 &brush,
-                procraft_gpu::StrokeTool::Paint,
+                menrva_gpu::StrokeTool::Paint,
                 [0.8, 0.2, 0.1],
                 1.0,
                 false,
@@ -403,7 +403,7 @@ fn heavy_frame_parts() {
                             &view,
                             format,
                             (width, height),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             started,
                         );
                         cpu_whole.push(ms(t));
@@ -416,7 +416,7 @@ fn heavy_frame_parts() {
                             &view,
                             format,
                             (width, height),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             started,
                         );
                         gpu.flush();
@@ -440,7 +440,7 @@ fn heavy_frame_parts() {
                             &view,
                             format,
                             (width, height),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             started,
                         );
                         gpu.flush();
@@ -452,7 +452,7 @@ fn heavy_frame_parts() {
                 &view,
                 format,
                 (width, height),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 started,
             );
             gpu.flush();
@@ -469,7 +469,7 @@ fn heavy_frame_parts() {
                 &view,
                 format,
                 (width, height),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 started,
             );
             gpu.flush();
@@ -496,7 +496,7 @@ fn heavy_first_stroke() {
             continue;
         }
         let brush = s.shared.lock().library[b.set as usize].brushes[b.index as usize].clone();
-        let pictures: Vec<procraft_engine::brush::Pixels> = std::iter::once(&brush)
+        let pictures: Vec<menrva_engine::brush::Pixels> = std::iter::once(&brush)
             .chain(brush.secondary.as_deref())
             .flat_map(|b| [&b.shape.source, &b.grain.source])
             .flatten()
@@ -511,7 +511,7 @@ fn heavy_first_stroke() {
         let begin = ms(t);
         s.stroke_cancel();
         // how long its pictures took to draw from its choosing
-        while !pictures.iter().all(procraft_engine::brush::Pixels::is_drawn) && chosen.elapsed().as_secs() < 10 {
+        while !pictures.iter().all(menrva_engine::brush::Pixels::is_drawn) && chosen.elapsed().as_secs() < 10 {
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
         let drawn = ms(chosen);
@@ -538,14 +538,14 @@ fn heavy_first_stroke() {
 #[test]
 #[ignore]
 fn heavy_rule_pixels() {
-    use procraft_engine::brush::Rendering;
+    use menrva_engine::brush::Rendering;
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
     let names = env("HEAVY_BRUSHES", "");
     let side = 768u32;
     let Some(s) = session(side, side) else { return };
     let mut out = std::fs::File::create(env("HEAVY_PIXELS_OUT", "rule-pixels.bin")).unwrap();
     let library = s.brush_library();
-    let by_rule = |b: &procraft_engine::brush::Brush| matches!(b.rendering, Rendering::Gradual | Rendering::Capped);
+    let by_rule = |b: &menrva_engine::brush::Brush| matches!(b.rendering, Rendering::Gradual | Rendering::Capped);
     let point = |k: usize| PenSample {
         x: 40.0 + (k % 240) as f32 * 2.9,
         y: 120.0 + (k / 240) as f32 * 260.0 + (k as f32 * 0.03).sin() * 90.0,
@@ -584,7 +584,7 @@ fn heavy_rule_pixels() {
             s.stroke_end(vec![]);
             composite(&s);
             let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-            let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap();
+            let layer = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(current)).unwrap();
             let head = format!("{}/{}/{size}\n", b.set, b.name);
             out.write_all(head.as_bytes()).unwrap();
             out.write_all(&(mid.len() as u64).to_le_bytes()).unwrap();
@@ -649,7 +649,7 @@ fn heavy_pipelined() {
                         &view,
                         format,
                         (width, height),
-                        procraft_engine::profile::Profile::Srgb,
+                        menrva_engine::profile::Profile::Srgb,
                         started,
                     );
                 };
@@ -672,7 +672,7 @@ fn heavy_pipelined() {
                     &view,
                     format,
                     (width, height),
-                    procraft_engine::profile::Profile::Srgb,
+                    menrva_engine::profile::Profile::Srgb,
                     started,
                 );
                 gpu.flush();
@@ -681,7 +681,7 @@ fn heavy_pipelined() {
                     &view,
                     format,
                     (width, height),
-                    procraft_engine::profile::Profile::Srgb,
+                    menrva_engine::profile::Profile::Srgb,
                     started,
                 );
                 gpu.flush();
@@ -712,7 +712,7 @@ fn heavy_stroke_starts() {
     let first: usize = env("HEAVY_FIRST", "12").parse().unwrap_or(12);
     let mouse = env("HEAVY_POINTER", "stylus") == "mouse";
     crate::big_pictures::ASIDE.with(|a| a.set(true));
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     let s = crate::CanvasSession::new(width, height);
     {
         let mut st = s.shared.lock();
@@ -737,7 +737,7 @@ fn heavy_stroke_starts() {
     let started = Instant::now();
     let frame = || {
         let t = Instant::now();
-        s.shared.lock().draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+        s.shared.lock().draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
         let cpu = ms(t);
         let t = Instant::now();
         gpu.flush();
@@ -858,7 +858,7 @@ fn heavy_session() {
     let (width, height): (u32, u32) =
         (env("HEAVY_W", "2560").parse().unwrap_or(2560), env("HEAVY_H", "1600").parse().unwrap_or(1600));
     crate::big_pictures::ASIDE.with(|a| a.set(true));
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     let s = crate::CanvasSession::new(width, height);
     {
         let mut st = s.shared.lock();
@@ -885,7 +885,7 @@ fn heavy_session() {
         let t = Instant::now();
         let more = {
             let mut st = s.shared.lock();
-            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
         };
         gpu.flush();
@@ -984,7 +984,7 @@ fn heavy_realtime() {
     let (width, height): (u32, u32) =
         (env("HEAVY_W", "2560").parse().unwrap_or(2560), env("HEAVY_H", "1600").parse().unwrap_or(1600));
     crate::big_pictures::ASIDE.with(|a| a.set(true));
-    let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+    let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
     let s = crate::CanvasSession::new(width, height);
     {
         let mut st = s.shared.lock();
@@ -993,7 +993,7 @@ fn heavy_realtime() {
         st.gpu = Some(gpu);
         // (`HEAVY_P3`: the canvas in Display P3, as a Screen Size one is made)
         if env("HEAVY_P3", "0") == "1" {
-            st.doc.assign_profile(procraft_engine::profile::Profile::DisplayP3, None);
+            st.doc.assign_profile(menrva_engine::profile::Profile::DisplayP3, None);
         }
         st.ensure_canvas();
     }
@@ -1033,7 +1033,7 @@ fn heavy_realtime() {
                 }
                 let locked = ms(t);
                 let d = Instant::now();
-                s.draw(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+                s.draw(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
                 let drew = ms(d);
                 let f = Instant::now();
                 gpu.flush();
@@ -1230,7 +1230,7 @@ fn heavy_tip_lag() {
             let blank = {
                 let mut guard = s.shared.lock();
                 let st = &mut *guard;
-                st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+                st.draw_frame(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, started);
                 let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
                 canvas.read_composite(gpu).unwrap()
             };
@@ -1252,7 +1252,7 @@ fn heavy_tip_lag() {
                 let pixels = {
                     let mut guard = s.shared.lock();
                     let st = &mut *guard;
-                    st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+                    st.draw_frame(&view, format, (side, side), menrva_engine::profile::Profile::Srgb, started);
                     let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
                     canvas.read_composite(gpu).unwrap()
                 };
@@ -1391,7 +1391,7 @@ fn heavy_input_cost() {
                         &view,
                         format,
                         (width, height),
-                        procraft_engine::profile::Profile::Srgb,
+                        menrva_engine::profile::Profile::Srgb,
                         started,
                     );
                 }
@@ -1401,7 +1401,7 @@ fn heavy_input_cost() {
                 &view,
                 format,
                 (width, height),
-                procraft_engine::profile::Profile::Srgb,
+                menrva_engine::profile::Profile::Srgb,
                 started,
             );
             s.undo();
@@ -1479,7 +1479,7 @@ fn heavy_settled_lag() {
         let (ahead, dual, in_place, lag, second_lag) = {
             let st = s.shared.lock();
             let pen = at(n - 1).x / zoom;
-            let lag = |b: Option<&procraft_engine::stroke::StrokeBuilder>| {
+            let lag = |b: Option<&menrva_engine::stroke::StrokeBuilder>| {
                 b.and_then(|b| b.placed_stamps().last().map(|p| (pen - p.center.x) / (speed / zoom) * 1000.0))
             };
             let canvas = st.canvas.as_ref();
@@ -1712,7 +1712,7 @@ fn heavy_tip_frames() {
                             &view,
                             format,
                             (width, height),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             started,
                         );
                         gpu.flush();
@@ -1833,7 +1833,7 @@ fn heavy_tip_paced() {
                             &view,
                             format,
                             (width, height),
-                            procraft_engine::profile::Profile::Srgb,
+                            menrva_engine::profile::Profile::Srgb,
                             started,
                         );
                     };

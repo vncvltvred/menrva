@@ -13,9 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-use procraft_core::{CanvasSession, PenSample, PointerKind, TouchMove};
-use procraft_engine::profile::Profile;
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::{CanvasSession, PenSample, PointerKind, TouchMove};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{Gpu, wgpu};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -70,10 +70,10 @@ fn allocated() -> u64 {
 /// makes (a 2048 picture's drawing, 33 MB, in the middle of an event).
 fn settle_big_pictures() {
     let asked = Instant::now();
-    while procraft_core::big_pictures_left() == 0 && asked.elapsed() < Duration::from_secs(1) {
+    while menrva_core::big_pictures_left() == 0 && asked.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(procraft_core::wait_for_big_pictures(Duration::from_secs(600)), "the big pictures weren't made");
+    assert!(menrva_core::wait_for_big_pictures(Duration::from_secs(600)), "the big pictures weren't made");
 }
 
 /// The median of `v`.
@@ -135,7 +135,7 @@ fn a_long_pen_stroke_s_last_events_allocate_no_more_than_its_first() {
             failures.push(format!("no brush {name}"));
             continue;
         };
-        s.set_tool(if smudge { procraft_core::ToolKind::Smudge } else { procraft_core::ToolKind::Paint });
+        s.set_tool(if smudge { menrva_core::ToolKind::Smudge } else { menrva_core::ToolKind::Paint });
         assert!(s.select_brush_by_id(number(&s, set, index)));
         s.set_brush_size(size);
         s.set_color(0.8, 0.2, 0.1);

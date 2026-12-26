@@ -4,7 +4,7 @@
 //! the weighted centroid. This is not classical unsquared PAM, nor a
 //! guarantee of globally optimal clustering or ICC-aware conversion.
 use crate::colour_models::oklab_of;
-use procraft_engine::palette;
+use menrva_engine::palette;
 use std::collections::BTreeMap;
 
 const MAX_EXACT: usize = 4096;

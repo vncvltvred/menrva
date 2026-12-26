@@ -8,8 +8,8 @@ plugins {
     id("procraft.pocket.build")
 }
 
-// The Rust core (the `procraft-core` crate, crates/core) as a library an app builds on:
-// libprocraft_core.so, its Kotlin bindings (io.github.artcraftandroid.procraft.core) and the class
+// The Rust core (the `menrva-core` crate, crates/core) as a library an app builds on:
+// libmenrva_core.so, its Kotlin bindings (io.github.artcraftandroid.procraft.core) and the class
 // its JNI functions belong to, taken by name from the tablet app (android/app), whose class it stays.
 // ProCraft Pocket builds on it; the tablet app still builds its own copy, and can move onto this one.
 val cargoWorkspaceDir: File = rootDir.parentFile
@@ -48,7 +48,7 @@ androidComponents {
         val name = variant.name.replaceFirstChar { it.uppercase() }
         val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuild$name") {
             group = "rust"
-            description = "Builds libprocraft_core.so for $rustAbis"
+            description = "Builds libmenrva_core.so for $rustAbis"
             cargo.set(cargoExecutable)
             workspaceDir.set(cargoWorkspaceDir.absolutePath)
             ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
@@ -60,10 +60,10 @@ androidComponents {
         }
         val bindgen = tasks.register<UniffiBindgen>("uniffiBindgen$name") {
             group = "rust"
-            description = "Generates the Kotlin bindings of libprocraft_core.so"
+            description = "Generates the Kotlin bindings of libmenrva_core.so"
             cargo.set(cargoExecutable)
             workspaceDir.set(cargoWorkspaceDir.absolutePath)
-            library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libprocraft_core.so") })
+            library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libmenrva_core.so") })
         }
         val shared = tasks.register<SharedSources>("sharedSources$name") {
             description = "Copies the tablet app's sources the core needs"

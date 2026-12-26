@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use procraft_engine::view::View;
-use procraft_gpu::{Gpu, SlowModel, wgpu};
+use menrva_engine::view::View;
+use menrva_gpu::{Gpu, SlowModel, wgpu};
 
 use crate::slow_gpu_hold_tests::SlowScreen;
 use crate::{CanvasSession, PenSample, PointerKind};
@@ -176,7 +176,7 @@ impl Painted {
         let samples = (long_ms * 0.24) as usize;
         let sample = |k: usize| {
             let (x, y) = at(k as f32 / samples as f32);
-            let p = to_screen.apply(procraft_engine::geom::Vec2::new(x, y));
+            let p = to_screen.apply(menrva_engine::geom::Vec2::new(x, y));
             let time_ms = began_ms + k as f64 / 0.24;
             PenSample { x: p.x, y: p.y, pressure: 0.7, tilt: 0.0, orientation: 0.0, time_ms, roll: 0.0 }
         };
@@ -223,7 +223,7 @@ impl Painted {
 
 impl Drop for Painted {
     fn drop(&mut self) {
-        procraft_gpu::model_slow(&self.gpu.device, None);
+        menrva_gpu::model_slow(&self.gpu.device, None);
         if !std::thread::panicking() {
             self.cover();
         }
@@ -260,7 +260,7 @@ fn studio_over_strokes_left(as_it_was: bool) -> Option<Over> {
     s.shared.lays_whole.store(as_it_was, Ordering::Relaxed);
     s.shared.studio_waits.store(as_it_was, Ordering::Relaxed);
     let (dir, path) = folder(if as_it_was { "autosave-hold-was" } else { "autosave-hold" });
-    procraft_gpu::model_slow_by_piece(&p.gpu.device, xclipse_540());
+    menrva_gpu::model_slow_by_piece(&p.gpu.device, xclipse_540());
     for k in 0..2 {
         let top = 500.0 + 1100.0 * k as f32;
         p.stroke(50_000.0 + 3_000.0 * f64::from(k), 1_400.0, |t| {
@@ -324,7 +324,7 @@ fn studio_over_strokes_left(as_it_was: bool) -> Option<Over> {
     let (took, did, waited) = *s.shared.longest_share.lock();
     let said =
         format!("{said}; its longest share took {:.1} ms, {:.1} waiting for the GPU: {did:?}", ms(took), ms(waited));
-    procraft_gpu::model_slow(&p.gpu.device, None);
+    menrva_gpu::model_slow(&p.gpu.device, None);
     if saved_after.is_none() {
         let st = s.shared.lock();
         let (stroke, shape, settled, idle) = (st.stroke.is_some(), st.shape.is_some(), st.settled(), st.idle());
@@ -385,7 +385,7 @@ fn trailing(p: &Painted, stroke: impl Fn()) {
     let work = laid() - before;
     let dry_rate = work as f64 / (0.6 * 340.0);
     println!("a stroke's work is {:.1}M: the GPU modelled at {:.0}k a ms", work as f64 / 1e6, dry_rate / 1e3);
-    procraft_gpu::model_slow_by_piece(&p.gpu.device, SlowModel { dry_rate, ..xclipse_540() });
+    menrva_gpu::model_slow_by_piece(&p.gpu.device, SlowModel { dry_rate, ..xclipse_540() });
 }
 
 /// How the autosave kept up with a drawing going on: its saves; the longest something drawn went
@@ -597,7 +597,7 @@ fn a_save_made_while_heavy_strokes_are_drawn_on_a_slow_gpu_is_one_whole_moment()
     s.stop_autosave();
     stop.store(true, Ordering::Relaxed);
     let holds = holds.join().unwrap();
-    procraft_gpu::model_slow(&p.gpu.device, None);
+    menrva_gpu::model_slow(&p.gpu.device, None);
     s.shared.finish_caches();
     // the finished layers, which each save's strokes are to be as
     s.save(path.clone()).unwrap();
@@ -659,7 +659,7 @@ fn a_save_made_while_heavy_strokes_are_drawn_on_a_slow_gpu_is_one_whole_moment()
     assert_eq!(p.gpu.errors(), 0);
 }
 
-/// What shares laid one after another came to, as work (see `procraft_gpu::WorkHere::stamps`): how
+/// What shares laid one after another came to, as work (see `menrva_gpu::WorkHere::stamps`): how
 /// many, all of it, the least and most of one that laid some, and how many in a row laid none, now and
 /// at most.
 #[derive(Debug, Default)]
@@ -678,13 +678,13 @@ impl Laid {
     fn share(
         &mut self,
         brush: &str,
-        canvas: &mut procraft_gpu::Canvas,
+        canvas: &mut menrva_gpu::Canvas,
         gpu: &Gpu,
-        doc: &mut procraft_engine::document::Document,
+        doc: &mut menrva_engine::document::Document,
     ) -> bool {
-        let from = procraft_gpu::work_here();
+        let from = menrva_gpu::work_here();
         let more = canvas.render_share(gpu, doc);
-        let work = procraft_gpu::work_here().since(from).stamps;
+        let work = menrva_gpu::work_here().since(from).stamps;
         self.shares += 1;
         self.work += work;
         self.most = self.most.max(work);
@@ -727,7 +727,7 @@ fn a_share_waits_for_none_of_the_gpu_s_work() {
         size_brush(&s, diameter);
         crate::tests::settled(&s);
         // (new textures cleared as they are made, as on many GPUs)
-        gpu.emulate_stale_textures(procraft_gpu::StaleTextures::Cleared);
+        gpu.emulate_stale_textures(menrva_gpu::StaleTextures::Cleared);
         for k in 0..4u32 {
             let at = |i: u32| {
                 let t = i as f32 / 60.0;
@@ -741,7 +741,7 @@ fn a_share_waits_for_none_of_the_gpu_s_work() {
         }
         gpu.wait().unwrap();
         gpu.queue.seen_idle();
-        procraft_gpu::model_slow_by_piece(&gpu.device, SlowModel { dry_rate: 200_000.0, ..xclipse_540() });
+        menrva_gpu::model_slow_by_piece(&gpu.device, SlowModel { dry_rate: 200_000.0, ..xclipse_540() });
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let canvas = st.canvas.as_mut().unwrap();
@@ -752,18 +752,18 @@ fn a_share_waits_for_none_of_the_gpu_s_work() {
         // came to a fortieth of one laid alone, and there were thousands)
         canvas.set_dry_paced(true, Some(200_000.0));
         canvas.set_in_place_rate(Some(xclipse_540().in_place_rate));
-        let (mut shares, mut most) = (0, procraft_gpu::WorkHere::default());
+        let (mut shares, mut most) = (0, menrva_gpu::WorkHere::default());
         let mut laid = Laid::default();
         loop {
-            let from = procraft_gpu::work_here();
+            let from = menrva_gpu::work_here();
             let more = laid.share(brush, canvas, &gpu, &mut st.doc);
             // (the least room a share is begun with: 23 of 32 on their way)
-            while more && procraft_gpu::work_here().since(from).submissions < 23 {
+            while more && menrva_gpu::work_here().since(from).submissions < 23 {
                 gpu.queue.submit(std::iter::empty());
             }
-            let from = procraft_gpu::work_here();
+            let from = menrva_gpu::work_here();
             let more = more && laid.share(brush, canvas, &gpu, &mut st.doc);
-            let did = procraft_gpu::work_here().since(from);
+            let did = menrva_gpu::work_here().since(from);
             shares += 1;
             if (did.waits, did.submissions) > (most.waits, most.submissions) {
                 most = did;
@@ -775,7 +775,7 @@ fn a_share_waits_for_none_of_the_gpu_s_work() {
             }
         }
         drop(guard);
-        procraft_gpu::model_slow(&gpu.device, None);
+        menrva_gpu::model_slow(&gpu.device, None);
         println!("{brush}: {shares} pairs of shares, the most of one begun with the GPU behind {most:?}; {laid:?}");
         assert!(shares > 1, "{brush}: laid in one share");
         assert_eq!(most.waits, 0, "{brush}: a share waited for the GPU with the canvas held: {most:?}");
@@ -788,8 +788,8 @@ fn a_share_waits_for_none_of_the_gpu_s_work() {
 #[test]
 fn a_frame_waits_for_none_of_the_gpu_s_work_with_the_canvas_held() {
     let Some(p) = Painted::new((1600, 1600), "Ironwood", 260.0) else { return eprintln!("skipped: no GPU") };
-    p.gpu.emulate_stale_textures(procraft_gpu::StaleTextures::Cleared);
-    procraft_gpu::model_slow_by_piece(&p.gpu.device, xclipse_540());
+    p.gpu.emulate_stale_textures(menrva_gpu::StaleTextures::Cleared);
+    menrva_gpu::model_slow_by_piece(&p.gpu.device, xclipse_540());
     {
         let mut st = p.s.shared.lock();
         st.canvas.as_mut().unwrap().set_rule_lists_at_once(64 << 10);
@@ -805,11 +805,11 @@ fn a_frame_waits_for_none_of_the_gpu_s_work_with_the_canvas_held() {
     loop {
         {
             let st = p.s.shared.lock();
-            if !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+            if !st.canvas.as_deref().is_some_and(menrva_gpu::Canvas::lays_over_frames) {
                 break;
             }
-            let _waits = procraft_gpu::waits_for_none();
-            procraft_gpu::model_work(&p.gpu.device, 60.0);
+            let _waits = menrva_gpu::waits_for_none();
+            menrva_gpu::model_work(&p.gpu.device, 60.0);
             for _ in 0..32 {
                 p.gpu.queue.submit(std::iter::empty());
             }

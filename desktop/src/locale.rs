@@ -3,12 +3,12 @@
 
 /// The language as the app starts, `picked` the one kept from Advanced settings (none: System).
 pub fn configure(picked: Option<&str>) {
-    procraft_core::configure_app_language(at_start(std::env::var("PROCRAFT_LANGUAGE").ok(), picked, system_languages));
+    menrva_core::configure_app_language(at_start(std::env::var("PROCRAFT_LANGUAGE").ok(), picked, system_languages));
 }
 
 /// The language `picked` in Advanced settings (none: System), at once: the words shown next follow it.
 pub fn follow(picked: Option<&str>) {
-    procraft_core::configure_app_language(procraft_core::languages_to_follow(picked, system_languages));
+    menrva_core::configure_app_language(menrva_core::languages_to_follow(picked, system_languages));
 }
 
 /// The languages the app starts in: `run`'s (`PROCRAFT_LANGUAGE`, for one run), else `picked`,
@@ -16,7 +16,7 @@ pub fn follow(picked: Option<&str>) {
 fn at_start(run: Option<String>, picked: Option<&str>, system: impl FnOnce() -> Vec<String>) -> Vec<String> {
     match run.filter(|tag| !tag.trim().is_empty()) {
         Some(tag) => vec![tag],
-        None => procraft_core::languages_to_follow(picked, system),
+        None => menrva_core::languages_to_follow(picked, system),
     }
 }
 

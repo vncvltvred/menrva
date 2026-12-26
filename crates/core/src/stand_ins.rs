@@ -3,9 +3,9 @@
 //! apart from the rest of reading brush files because the big pictures made from them are kept on
 //! disk under a key made from this file (see `big_pictures.rs`): a change here draws them again.
 
-use procraft_engine::brush::Source;
-use procraft_engine::brushfile::{Pick, StandIn};
-use procraft_engine::textures::{self, TEXTURE_SIZE, shape};
+use menrva_engine::brush::Source;
+use menrva_engine::brushfile::{Pick, StandIn};
+use menrva_engine::textures::{self, TEXTURE_SIZE, shape};
 
 /// The shape a stand-in for a stock one draws (see [`shape_for`]), its image drawn the first time
 /// it is wanted.
@@ -176,7 +176,7 @@ type DrawnKey = (u8, u64, bool, [u32; 4]);
 /// The stand-ins made already, while a brush holds them: brushes standing in for the same stock
 /// image share its pixels, drawn once, rather than each drawing and holding its own.
 static DRAWN: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DrawnKey, procraft_engine::brush::WeakPixels>>,
+    std::sync::Mutex<std::collections::HashMap<DrawnKey, menrva_engine::brush::WeakPixels>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Stand-in `s` (a shape or a grain, `kind`), its image what `draw` draws at a side (`TEXTURE_SIZE`
@@ -203,13 +203,13 @@ fn drawn(
         .flat_map(u64::to_le_bytes)
         .fold(0x6c62_272e_07bb_0142u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     let mut map = DRAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pixels = match map.get(&key).and_then(procraft_engine::brush::WeakPixels::upgrade) {
+    let pixels = match map.get(&key).and_then(menrva_engine::brush::WeakPixels::upgrade) {
         Some(pixels) => pixels,
         None => {
             if map.len() >= 1024 {
                 map.retain(|_, pixels| pixels.upgrade().is_some());
             }
-            let pixels = procraft_engine::brush::Pixels::later_at(most, draw);
+            let pixels = menrva_engine::brush::Pixels::later_at(most, draw);
             map.insert(key, pixels.downgrade());
             pixels
         }
@@ -340,7 +340,7 @@ mod tests {
         if inked {
             return;
         }
-        let levels = procraft_gpu::grey_levels(pixels, side as u32).unwrap();
+        let levels = menrva_gpu::grey_levels(pixels, side as u32).unwrap();
         let (mut at, mut n) = (0, side);
         while n >= 32 {
             let (nearest, ..) = border(&levels[at..at + n * n], n, 1);
@@ -393,9 +393,9 @@ mod tests {
     /// stand-in is what a file naming a stock picture we don't ship draws with.
     #[test]
     fn a_grain_with_measured_spectrum_or_marks_stands_in_at_the_stock_image_s_proportions() {
-        use procraft_engine::brush::GrainMode;
+        use menrva_engine::brush::GrainMode;
         let sets = crate::stock_library::shipped();
-        let stood_in: Vec<procraft_engine::brush::Brush> = sets[crate::stock_library::LEGACY_SETS..]
+        let stood_in: Vec<menrva_engine::brush::Brush> = sets[crate::stock_library::LEGACY_SETS..]
             .iter()
             .zip(crate::stock_brushes::SETS)
             .flat_map(|(set, kept)| set.brushes.iter().zip(kept.brushes))
@@ -488,7 +488,7 @@ mod tests {
     /// `<shape|grain>-<id>.png` at the size brushes hold and `<...>-big.png` at its big picture's side
     /// (at most `DUMP_BIG`, 1024 unless given), and `stand_ins.tsv`, a line for each brush (and
     /// second) with each picture it draws, the stock image it stands in for and, for a grain, its
-    /// tile. `PROCRAFT_DUMP=dir cargo test -p procraft-core dump_stand_ins -- --ignored`
+    /// tile. `PROCRAFT_DUMP=dir cargo test -p menrva-core dump_stand_ins -- --ignored`
     #[test]
     #[ignore]
     fn dump_stand_ins() {

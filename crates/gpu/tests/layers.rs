@@ -2,10 +2,10 @@
 //! undo (skipped where the machine has none).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use procraft_engine::document::{BlendMode, Document, LayerId};
-use procraft_engine::geom::Vec2;
-use procraft_engine::stroke::Stamp;
-use procraft_gpu::{Canvas, Filter, Gpu, Resample, StrokeStyle, StrokeTool};
+use menrva_engine::document::{BlendMode, Document, LayerId};
+use menrva_engine::geom::Vec2;
+use menrva_engine::stroke::Stamp;
+use menrva_gpu::{Canvas, Filter, Gpu, Resample, StrokeStyle, StrokeTool};
 
 const W: u32 = 16;
 
@@ -1041,7 +1041,7 @@ fn dual_strokes_over_more_layers_than_fit_keep_the_caches() {
     assert!(t.canvases[0].composites_cached(), "made around caches");
     let b = t.docs[0].current();
     let paint_style = StrokeStyle::new(StrokeTool::Paint, [0.9, 0.1, 0.6], 1.0);
-    let second = procraft_gpu::SecondStroke { style: paint_style, mode: 0, threshold: -1.0, classic: false };
+    let second = menrva_gpu::SecondStroke { style: paint_style, mode: 0, threshold: -1.0, classic: false };
     let remade = t.canvases[0].last_remake();
     for stroke in 0..3u8 {
         t.each(|_, canvas| canvas.begin_dual_stroke(b, paint_style, second));
@@ -1362,7 +1362,7 @@ fn an_animation_keeps_only_the_frames_shown() {
                 StrokeTool::Paint,
             );
         }
-        doc.animation = Some(procraft_engine::animation::Animation { onion_frames: 1, ..Default::default() });
+        doc.animation = Some(menrva_engine::animation::Animation { onion_frames: 1, ..Default::default() });
         canvas.invalidate();
     });
     t.same(&gpu, 2, "the last frame");
@@ -1658,7 +1658,7 @@ fn a_render_reads_back_only_a_few_layers_to_park() {
     // then room for three, and Animation Assist on: the frames not shown are parked, a few a render
     t.canvases[0].set_resident_budget(3 * u64::from(W * W * 4));
     t.each(|doc, canvas| {
-        doc.animation = Some(procraft_engine::animation::Animation { onion_frames: 1, ..Default::default() });
+        doc.animation = Some(menrva_engine::animation::Animation { onion_frames: 1, ..Default::default() });
         canvas.invalidate();
     });
     let (doc, canvas) = (&mut t.docs[0], &mut t.canvases[0]);
@@ -1737,9 +1737,9 @@ fn layers_uploaded_with_their_copies_are_let_go_without_reading_them_back() {
     // room for 3 of 12, every one uploaded with its compressed copy (as an opening artwork's)
     t.canvases[0].set_resident_budget(3 * u64::from(W * W * 4));
     for (id, px) in ids.iter().zip(&pixels) {
-        let ready = procraft_gpu::ReadyToPark::of(px, W, W);
+        let ready = menrva_gpu::ReadyToPark::of(px, W, W);
         t.canvases[0]
-            .upload_layer_kept(&gpu, *id, px, ready, Some(procraft_engine::geom::IRect::from_size(W, W)))
+            .upload_layer_kept(&gpu, *id, px, ready, Some(menrva_engine::geom::IRect::from_size(W, W)))
             .unwrap();
         t.canvases[1].upload_layer(&gpu, *id, px).unwrap();
     }
@@ -1779,9 +1779,9 @@ fn a_remake_lets_go_only_what_its_parts_need_room_for() {
     // (40 needed), and of the clean textures only what the parts need room for goes
     t.canvases[0].set_resident_budget(30 * u64::from(W * W * 4));
     for (id, px) in ids.iter().zip(&pixels) {
-        let ready = procraft_gpu::ReadyToPark::of(px, W, W);
+        let ready = menrva_gpu::ReadyToPark::of(px, W, W);
         t.canvases[0]
-            .upload_layer_kept(&gpu, *id, px, ready, Some(procraft_engine::geom::IRect::from_size(W, W)))
+            .upload_layer_kept(&gpu, *id, px, ready, Some(menrva_engine::geom::IRect::from_size(W, W)))
             .unwrap();
         t.canvases[1].upload_layer(&gpu, *id, px).unwrap();
     }
@@ -1816,7 +1816,7 @@ fn a_canvas_makes_its_scratch_and_second_composite_only_once_wanted() {
     // the layer, the composite and the stroke (half floats), the brush images and the small ones
     let brushes = canvas.textures().iter().filter(|t| t.depth_or_array_layers() > 1).count();
     assert_eq!(brushes, 2);
-    let images = procraft_gpu::textures_bytes(
+    let images = menrva_gpu::textures_bytes(
         &canvas.textures().into_iter().filter(|t| t.depth_or_array_layers() > 1).collect::<Vec<_>>(),
     );
     let small = 256 * 4 + 1;

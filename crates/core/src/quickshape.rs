@@ -4,13 +4,13 @@
 
 use std::f32::consts::{PI, TAU};
 
-use procraft_engine::brush::Brush;
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::Sample;
-use procraft_engine::quickshape::{Anchor, Shape, ShapeKind, end_hook_reach, fit_round, recognise, without_end_hook};
-use procraft_engine::stroke::{Stamp, StrokeBuilder};
-use procraft_gpu::{Canvas, SecondStroke, StrokeStyle};
+use menrva_engine::brush::Brush;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::Sample;
+use menrva_engine::quickshape::{Anchor, Shape, ShapeKind, end_hook_reach, fit_round, recognise, without_end_hook};
+use menrva_engine::stroke::{Stamp, StrokeBuilder};
+use menrva_gpu::{Canvas, SecondStroke, StrokeStyle};
 
 use crate::{CanvasSession, PointerKind, State};
 
@@ -1678,8 +1678,8 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::input::Pointer;
-    use procraft_engine::quickshape::fit_ellipse;
+    use menrva_engine::input::Pointer;
+    use menrva_engine::quickshape::fit_ellipse;
 
     use super::*;
 
@@ -1777,11 +1777,11 @@ mod tests {
     }
 
     /// The session's stroke through `samples` with `brush`, held until it snapped: its stamps.
-    fn snapped(brush: procraft_engine::brush::Brush, samples: &[Sample]) -> Vec<procraft_engine::stroke::Stamp> {
+    fn snapped(brush: menrva_engine::brush::Brush, samples: &[Sample]) -> Vec<menrva_engine::stroke::Stamp> {
         let s = CanvasSession::new(1000, 800);
         {
             let mut st = s.shared.lock();
-            st.view = Some(procraft_engine::view::View::fit((1000, 800), (1000, 800)));
+            st.view = Some(menrva_engine::view::View::fit((1000, 800), (1000, 800)));
             st.stroke = Some(Box::new(StrokeBuilder::new(brush, 8.0, Pointer::Stylus)));
             st.remember_input(samples);
         }
@@ -1792,8 +1792,8 @@ mod tests {
 
     #[test]
     fn a_shape_redrawn_is_not_smoothed_whatever_the_brush_does_to_a_stroke() {
-        let mut brush = procraft_engine::brush::Brush::round_pen();
-        brush.pen_taper = procraft_engine::brush::Taper::NONE;
+        let mut brush = menrva_engine::brush::Brush::round_pen();
+        brush.pen_taper = menrva_engine::brush::Taper::NONE;
         brush.set_setting("motion_filtering", 1.0);
         let stamps = snapped(brush, &circle(1.0, 4.0));
         let radius = |p: Vec2| p.distance(Vec2::new(500.0, 400.0));

@@ -1441,7 +1441,7 @@ private struct PreviewCard: View {
     }
 }
 
-/// A brush's About page: a card with its maker's picture, name and signature (ProCraft's own for
+/// A brush's About page: a card with its maker's picture, name and signature (Menrva's own for
 /// ours), then making a new reset point and resetting to it, with when it was made.
 private struct AboutBrushView: View {
     let studio: StudioModel
@@ -1473,7 +1473,7 @@ private struct AboutBrushView: View {
                 .frame(width: 96, height: 96)
                 .clipShape(Circle())
                 Color.clear.frame(height: 21)
-                Text(verbatim: tr("Made by {0}", author.isEmpty ? "ProCraft" : author))
+                Text(verbatim: tr("Made by {0}", author.isEmpty ? "Menrva" : author))
                     .font(.system(size: 20))
                     .foregroundStyle(StudioInk.aboutName)
                     .lineLimit(1)

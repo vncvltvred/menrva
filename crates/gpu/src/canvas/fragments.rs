@@ -17,7 +17,7 @@
 //! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]); also where the GPU draws
 //!   into floats but reads them back wrong (see `float_reads.rs`).
 
-use procraft_engine::geom::IRect;
+use menrva_engine::geom::IRect;
 
 use super::{
     Aside, Canvas, Carry, Kept, LAYER_FORMAT, LIQUIFY_LEAST_RADIUS, LiquifyStamp, LiquifyUniform, Listed, Listing,
@@ -631,8 +631,8 @@ impl Canvas {
 
     /// The rule a stroke rendered `rendering` is laid by here, as the rule shader numbers it:
     /// every stroke's (see [`by_rule`]; over 0, the strongest 3).
-    pub(super) fn fragment_rule(rendering: procraft_engine::brush::Rendering) -> u32 {
-        use procraft_engine::brush::Rendering;
+    pub(super) fn fragment_rule(rendering: menrva_engine::brush::Rendering) -> u32 {
+        use menrva_engine::brush::Rendering;
         by_rule(rendering).unwrap_or(match rendering {
             Rendering::Strongest => 3,
             _ => 0,

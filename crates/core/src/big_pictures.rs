@@ -14,8 +14,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use procraft_engine::brush::{Brush, GrainMode, Pixels};
-use procraft_engine::textures::{self, SHARPEST, TEXTURE_SIZE};
+use menrva_engine::brush::{Brush, GrainMode, Pixels};
+use menrva_engine::textures::{self, SHARPEST, TEXTURE_SIZE};
 
 /// How much a stamp or tile may be magnified before it reads the big picture: at most this many
 /// canvas pixels to each texel of the one brushes hold (a quarter more is hardly seen).
@@ -75,7 +75,7 @@ impl Big {
 }
 
 /// A big picture ready: its side, and a grey byte a pixel, rows top to bottom, with its smaller
-/// levels after it (see [`procraft_gpu::grey_levels`]), so that a stroke only copies them.
+/// levels after it (see [`menrva_gpu::grey_levels`]), so that a stroke only copies them.
 #[derive(Clone)]
 pub(crate) struct Picture {
     pub(crate) side: u32,
@@ -98,7 +98,7 @@ impl PictureChoice {
 impl Picture {
     /// `pixels`, `side` square, ready; none if they aren't that.
     fn of(side: u32, pixels: &[u8]) -> Option<Picture> {
-        Some(Picture { side, levels: Arc::new(procraft_gpu::grey_levels(pixels, side)?) })
+        Some(Picture { side, levels: Arc::new(menrva_gpu::grey_levels(pixels, side)?) })
     }
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn grain_of(brush: &Brush) -> Option<Big> {
 /// moving with the stamps, from their size; fixed to the canvas, its own.
 pub(crate) fn grain_tile(brush: &Brush, diameter: f32) -> f32 {
     if brush.grain.mode == GrainMode::Moving || brush.grain_each_stamp() {
-        let square = diameter / if brush.round_tip() { procraft_engine::brushfile::ROUND_TIP_SHARE } else { 1.0 };
+        let square = diameter / if brush.round_tip() { menrva_engine::brushfile::ROUND_TIP_SHARE } else { 1.0 };
         brush.grain.moving_tile(square, brush.setting("grain_zoom"), 1.0)
     } else {
         brush.grain_tile()
@@ -560,7 +560,7 @@ fn make_waiting(shared: &Shared) {
 /// `make` done, none made where it panics (told).
 fn guarded(make: impl FnOnce() -> Option<Picture>) -> Option<Picture> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|panic| {
-        log::error!("a brush's big picture couldn't be made: {}", procraft_gpu::panic_message(panic.as_ref()));
+        log::error!("a brush's big picture couldn't be made: {}", menrva_gpu::panic_message(panic.as_ref()));
         None
     })
 }
@@ -580,7 +580,7 @@ fn make_one(shared: &Shared, big: &Big, folder: Option<&Path>, wanted: bool, mad
     }
     // (wanted, on all the cores but those left to the interface and the frames)
     let threads = if wanted { crate::brushes::background_threads() } else { AHEAD_THREADS };
-    let drawn = procraft_engine::par::within_threads(threads, || big.drawn());
+    let drawn = menrva_engine::par::within_threads(threads, || big.drawn());
     *made += usize::from(drawn.is_some());
     if let (Some((_, pixels)), Some(folder)) = (&drawn, folder) {
         write(folder, big.id, pixels);
@@ -669,13 +669,13 @@ fn side_of(bytes: usize) -> Option<u32> {
 /// `id`'s picture as kept in `folder`; none if it isn't, or isn't whole.
 fn read(folder: &Path, id: u64) -> Option<Picture> {
     let packed = std::fs::read(file(folder, id)).ok()?;
-    let pixels = procraft_engine::applz4::decode(&packed, SHARPEST * SHARPEST)?;
+    let pixels = menrva_engine::applz4::decode(&packed, SHARPEST * SHARPEST)?;
     Picture::of(side_of(pixels.len())?, &pixels)
 }
 
 /// Keeps `pixels` as `id`'s picture in `folder`, whole or not at all.
 fn write(folder: &Path, id: u64, pixels: &[u8]) {
-    let packed = procraft_engine::applz4::encode(pixels);
+    let packed = menrva_engine::applz4::encode(pixels);
     let written = std::fs::create_dir_all(folder)
         .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's big picture"), e))
         .and_then(|()| {
@@ -693,8 +693,8 @@ fn write(folder: &Path, id: u64, pixels: &[u8]) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use procraft_engine::brush::{Brush, Source, Taper};
-    use procraft_engine::textures::{SHARPEST, TEXTURE_SIZE, grain, shape};
+    use menrva_engine::brush::{Brush, Source, Taper};
+    use menrva_engine::textures::{SHARPEST, TEXTURE_SIZE, grain, shape};
 
     use super::*;
     use crate::{CanvasSession, PenSample, PointerKind};
@@ -782,7 +782,7 @@ mod tests {
         let (mut grains, mut had, mut have, mut by_octaves) = (0, 0, 0, 0);
         let (mut shapes, mut shapes_have, mut soft) = (0, 0, 0);
         // the blank grain, white all over, shows nothing more big
-        let blank = Some(procraft_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN));
+        let blank = Some(menrva_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN));
         let mut plain = 0;
         for brush in sets.iter().flat_map(|s| &s.brushes) {
             let second = brush.secondary.as_deref().map(|b| b.clone().as_second());
@@ -798,12 +798,12 @@ mod tests {
                     grains += 1;
                     let big = grain_of(b);
                     let index = b.grain.image.unwrap_or(u32::MAX);
-                    let octaves = procraft_engine::textures::drawn_by_octaves(index)
+                    let octaves = menrva_engine::textures::drawn_by_octaves(index)
                         && b.grain.source.as_ref().is_some_and(|s| s.pixels.most_side() <= 512);
                     have += usize::from(big.is_some());
                     // (by the rules before: none for noise or for a paper or wash by octaves)
                     had += usize::from(
-                        big.is_some() && !noise.contains(&index) && !procraft_engine::textures::drawn_by_octaves(index),
+                        big.is_some() && !noise.contains(&index) && !menrva_engine::textures::drawn_by_octaves(index),
                     );
                     if big.is_none() {
                         assert!(octaves, "{}: grain {index} on a tile of {}", b.name, grain_tile(b, most));
@@ -816,7 +816,7 @@ mod tests {
                         Some(_) => shapes_have += 1,
                         None => {
                             // our round tip, a shape of ours soft all through, or a stand-in drawn so
-                            let ours = b.shape.image.is_some_and(|i| !procraft_engine::textures::shape_sharpens(i));
+                            let ours = b.shape.image.is_some_and(|i| !menrva_engine::textures::shape_sharpens(i));
                             let drawn = b.shape.source.as_ref().is_some_and(|s| s.pixels.most_side() <= TEXTURE_SIZE);
                             assert!(b.round_tip() || ours || drawn, "{}", b.name);
                             soft += 1;
@@ -930,7 +930,7 @@ mod tests {
         let brush =
             shared_library().iter().flat_map(|s| &s.brushes).find_map(|b| shape_of(b).filter(|g| g.side == 1024));
         let big = brush.unwrap();
-        let ahead = procraft_engine::par::within_threads(AHEAD_THREADS, || big.drawn()).unwrap();
+        let ahead = menrva_engine::par::within_threads(AHEAD_THREADS, || big.drawn()).unwrap();
         assert!(ahead == big.drawn().unwrap());
     }
 
@@ -1025,12 +1025,12 @@ mod tests {
 
     /// A session on a GPU canvas [`SIDE`] square, fitted to its window; none without a GPU.
     fn gpu_session() -> Option<Arc<CanvasSession>> {
-        let gpu = procraft_gpu::Gpu::headless().ok()?;
+        let gpu = menrva_gpu::Gpu::headless().ok()?;
         let s = CanvasSession::new(SIDE, SIDE);
         {
             let mut st = s.shared.lock();
             st.window_size = (SIDE, SIDE);
-            st.view = Some(procraft_engine::view::View::fit((SIDE, SIDE), (SIDE, SIDE)));
+            st.view = Some(menrva_engine::view::View::fit((SIDE, SIDE), (SIDE, SIDE)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
         }
@@ -1106,7 +1106,7 @@ mod tests {
         let dir =
             if count.is_some() { folder(name) } else { std::env::temp_dir().join(format!("procraft-big-{name}")) };
         use_folder(&dir);
-        procraft_gpu::Gpu::headless().ok()?;
+        menrva_gpu::Gpu::headless().ok()?;
         let mut brushes = big_brushes();
         if let Some(count) = count {
             // a few of each kind: a big shape, a big grain, a dual brush, a wet one
@@ -1205,7 +1205,7 @@ mod tests {
     /// The place, name and pictures of the brush a session starts with that reads the most big
     /// pictures (a shape and a grain, or its second's too); none without a GPU.
     fn biggest_brush() -> Option<((u32, u32), String, Vec<Big>)> {
-        procraft_gpu::Gpu::headless().ok()?;
+        menrva_gpu::Gpu::headless().ok()?;
         let brushes = big_brushes();
         brushes.into_iter().rev().max_by_key(|b| b.2.len()).map(|(place, brush, bigs)| (place, brush.name, bigs))
     }
@@ -1276,7 +1276,7 @@ mod tests {
             let held = held_in(&shared().lock());
             let (shapes, grains) = {
                 let st = s.shared.lock();
-                st.canvas.as_deref().map(procraft_gpu::Canvas::full_images_held).unwrap_or_default()
+                st.canvas.as_deref().map(menrva_gpu::Canvas::full_images_held).unwrap_or_default()
             };
             eprintln!(
                 "{}: {} MB held in memory, {shapes} shapes and {grains} grains on the GPU",
@@ -1391,13 +1391,13 @@ mod tests {
         offset: (f32, f32),
         zoom: Option<f32>,
     ) -> Option<Vec<f32>> {
-        let gpu = procraft_gpu::Gpu::headless().ok()?;
+        let gpu = menrva_gpu::Gpu::headless().ok()?;
         let side = CANVAS as u32;
         let s = CanvasSession::new(side, side);
         {
             let mut st = s.shared.lock();
             st.window_size = (side, side);
-            st.view = Some(procraft_engine::view::View::fit((side, side), (side, side)));
+            st.view = Some(menrva_engine::view::View::fit((side, side), (side, side)));
             st.gpu = Some(gpu);
             st.ensure_canvas();
             (brush.pen_taper, brush.touch_taper) = (Taper::NONE, Taper::NONE);
@@ -1496,7 +1496,7 @@ mod tests {
         assert!(held > 4.5, "{held}");
         assert!((screen - canvas).abs() < 0.2, "{screen} against {canvas}");
         // which pictures a dual brush's two strokes read, and which are got ready, at each scale
-        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return };
         let side = CANVAS as u32;
         let s = CanvasSession::new(side, side);
         let mut st = s.shared.lock();
@@ -1509,7 +1509,7 @@ mod tests {
         *st.brush_mut(tool).unwrap() = dual.clone();
         st.brush_on_screen = true;
         for (zoom, big) in [(0.25f32, true), (1.0, false), (4.0, false)] {
-            let fitted = procraft_engine::view::View::fit((side, side), (side, side));
+            let fitted = menrva_engine::view::View::fit((side, side), (side, side));
             st.view = Some(fitted);
             // (a canvas pixel a point at 1)
             let by = zoom * st.display_scale;
@@ -1682,10 +1682,10 @@ mod tests {
             }
             // as kept on disk
             let t = Instant::now();
-            let lz4 = procraft_engine::applz4::encode(&pixels);
+            let lz4 = menrva_engine::applz4::encode(&pixels);
             packing += t.elapsed();
             let t = Instant::now();
-            assert_eq!(procraft_engine::applz4::decode(&lz4, SHARPEST * SHARPEST).as_deref(), Some(&pixels[..]));
+            assert_eq!(menrva_engine::applz4::decode(&lz4, SHARPEST * SHARPEST).as_deref(), Some(&pixels[..]));
             unpacking += t.elapsed();
             kept += lz4.len();
         }
@@ -1750,7 +1750,7 @@ mod tests {
 
     /// The stock brushes' stand-in for the stock shape under `key` (the first brush's that stands in
     /// for it) and a brush drawing with it alone; none if no brush does.
-    fn stand_in_brush(key: u64) -> Option<(procraft_engine::brushfile::StandIn, Brush)> {
+    fn stand_in_brush(key: u64) -> Option<(menrva_engine::brushfile::StandIn, Brush)> {
         let stand_in =
             crate::stock_brushes::SETS.iter().flat_map(|s| s.brushes).find_map(|b| b.shape.filter(|s| s.key == key))?;
         let (image, source, hardness) = crate::stand_ins::drawn_shape(&stand_in);
@@ -1771,7 +1771,7 @@ mod tests {
 
     /// [`square_stamp`] with its middle `offset` canvas pixels from the canvas's.
     fn square_stamp_at(brush: &Brush, square: f32, offset: (f32, f32)) -> Option<Vec<f32>> {
-        let d = if brush.round_tip() { square * procraft_engine::brushfile::ROUND_TIP_SHARE } else { square };
+        let d = if brush.round_tip() { square * menrva_engine::brushfile::ROUND_TIP_SHARE } else { square };
         one_stamp_at(brush.clone(), d, true, offset)
     }
 
@@ -1854,7 +1854,7 @@ mod tests {
     #[test]
     fn the_small_point_s_edge_is_the_stock_point_s() {
         let (stand_in, brush) = stand_in_brush(SMALL_POINT).unwrap();
-        assert_eq!(stand_in.pick, procraft_engine::brushfile::Pick::Point);
+        assert_eq!(stand_in.pick, menrva_engine::brushfile::Pick::Point);
         let mut found = Vec::new();
         for (square, stock, within) in
             [(20.0, 1.70, 0.33), (60.0, 3.82, 0.1), (100.0, 5.71, 0.1), (300.0, 16.44, 0.1), (1000.0, 54.36, 0.1)]

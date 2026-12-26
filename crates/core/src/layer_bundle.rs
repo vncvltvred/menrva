@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use procraft_engine::document::{Landing, Layer, LayerId, LayerKind};
-use procraft_engine::geom::IRect;
+use menrva_engine::document::{Landing, Layer, LayerId, LayerKind};
+use menrva_engine::geom::IRect;
 
 use crate::CanvasSession;
 
@@ -302,7 +302,7 @@ mod tests {
     }
 
     fn layers(n: usize) -> Vec<Layer> {
-        let mut d = procraft_engine::document::Document::new(10, 10);
+        let mut d = menrva_engine::document::Document::new(10, 10);
         let mut ids = vec![d.current()];
         for _ in 1..n {
             ids.push(d.add_layer());
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_bundle_counts_its_items_and_names_the_top_one() {
-        let mut d = procraft_engine::document::Document::new(10, 10);
+        let mut d = menrva_engine::document::Document::new(10, 10);
         let one = d.current();
         let two = d.add_layer();
         d.rename(two, "Top");

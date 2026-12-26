@@ -1,13 +1,13 @@
 //! 3D painting's view of a model: its triangles drawn textured (each part's albedo over its base
 //! colour) and lit, seen by a camera orbiting it, into a target with a depth buffer of its own.
 
-use procraft_engine::geom::{IRect, apart};
-use procraft_engine::mesh::Mesh;
+use menrva_engine::geom::{IRect, apart};
+use menrva_engine::mesh::Mesh;
 
 use crate::canvas::{draw_within, scissor};
 use crate::lighting::{CUBE_LEVELS, Lighting};
 use crate::{Gpu, GpuError, SelectionLook, SurroundGrid, read_texture};
-use procraft_engine::environment::Equirect;
+use menrva_engine::environment::Equirect;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const ALBEDO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -3966,7 +3966,7 @@ mod tests {
     #[test]
     fn actual_model_odd_mip_edges_and_dirty_chain_match_area_oracle(){
         let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL ODD MIP NATIVE")};
-        let mesh=procraft_engine::mesh::read_obj(
+        let mesh=menrva_engine::mesh::read_obj(
             "v -1 -1 0\nv 1 -1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",None).unwrap();
         // A direct f64 geometric oracle, using the observed previous actual
         // level to isolate this level's filtering and avoid compounded RGBA8

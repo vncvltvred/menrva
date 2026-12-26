@@ -3,13 +3,13 @@
 //! as a second stroke, how its stamps build up and its blend. And each stamp ProCraft's stroke
 //! builder makes, as the dab the app lays (see [`Mapping`]).
 
-use procraft_engine::brush::{
+use menrva_engine::brush::{
     Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, GrainMode, Rendering, ShapeFile, Source, StockImage, StockImages,
 };
-use procraft_engine::brushfile::{self, BrushFile, Texture};
-use procraft_engine::curve::Curve;
-use procraft_engine::stroke::{Stamp, Tint};
-use procraft_engine::textures::{TEXTURE_SIZE, shape};
+use menrva_engine::brushfile::{self, BrushFile, Texture};
+use menrva_engine::curve::Curve;
+use menrva_engine::stroke::{Stamp, Tint};
+use menrva_engine::textures::{TEXTURE_SIZE, shape};
 
 use crate::rec::Record;
 use crate::stock;
@@ -90,7 +90,7 @@ fn grey(bytes: &[u8], inverted: bool, pictures: bool) -> Option<(Source, Option<
         // known by its bytes, as different pictures are told apart (nothing reads its pixels)
         let id =
             bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        let source = Source::drawn_later(id ^ u64::from(inverted), procraft_engine::brush::Pixels::later(|| None));
+        let source = Source::drawn_later(id ^ u64::from(inverted), menrva_engine::brush::Pixels::later(|| None));
         let width = png_width(bytes).unwrap_or(TEXTURE_SIZE as u32);
         return Some((source, None, width));
     }
@@ -401,7 +401,7 @@ fn shape_tip(b: &Brush) -> (usize, Vec<u8>) {
         }
         return (TEXTURE_SIZE, s.pixels.to_vec());
     }
-    if let Some(pixels) = b.shape.image.and_then(|i| procraft_engine::textures::shape_at(i, TEXTURE_SIZE)) {
+    if let Some(pixels) = b.shape.image.and_then(|i| menrva_engine::textures::shape_at(i, TEXTURE_SIZE)) {
         return (TEXTURE_SIZE, pixels);
     }
     (TEXTURE_SIZE, round_tip(b.hardness, TEXTURE_SIZE))
@@ -417,7 +417,7 @@ fn grain_picture(b: &Brush) -> Option<(usize, Vec<u8>)> {
     } else if let Some(s) = &b.grain.source {
         (TEXTURE_SIZE, s.pixels.to_vec())
     } else {
-        (TEXTURE_SIZE, b.grain.image.and_then(|i| procraft_engine::textures::grain_at(i, TEXTURE_SIZE))?)
+        (TEXTURE_SIZE, b.grain.image.and_then(|i| menrva_engine::textures::grain_at(i, TEXTURE_SIZE))?)
     };
     let brightness = b.setting("grain_brightness").clamp(-1.0, 1.0);
     let contrast = b.setting("grain_contrast").clamp(-1.0, 1.0);
@@ -444,7 +444,7 @@ impl Loaded {
         r.byte(field::BUILD, build_of(b.rendering));
         r.word(
             field::BLEND,
-            b.setting("blend_mode").round().clamp(0.0, procraft_engine::brush::BRUSH_BEHIND as f32) as u32,
+            b.setting("blend_mode").round().clamp(0.0, menrva_engine::brush::BRUSH_BEHIND as f32) as u32,
         );
         if grain_way(b) != Grain::None
             && let Some((side, pixels)) = grain_picture(b)
@@ -521,7 +521,7 @@ pub mod tests {
 
     #[test]
     fn a_stamp_becomes_a_dab_as_its_stroke_builds_up() {
-        let mut s = Stamp::round(procraft_engine::geom::Vec2::new(10.0, 20.0), 4.0, 0.5);
+        let mut s = Stamp::round(menrva_engine::geom::Vec2::new(10.0, 20.0), 4.0, 0.5);
         s.transfer = 0.8;
         s.roundness = 0.5;
         let m = Mapping {

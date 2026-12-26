@@ -5,10 +5,10 @@
 //! header with Cancel, Settings, Reset and Done, and the settings: the size (aspect locked or not),
 //! DPI, resampling, snapping and the turn. The crop itself is the core's (crop_edit.rs).
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use procraft_core::{CanvasSession, CropReadout, CropShown};
+use menrva_core::{CanvasSession, CropReadout, CropShown};
 
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, pc, text};

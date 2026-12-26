@@ -3,10 +3,10 @@
 //! stroke of the brush, and its dual brush's second beside it; each stamp laid as a dab as soon as
 //! it no longer changes (dabs once laid stay as they are), the rest as the stroke ends.
 
-use procraft_engine::brush::{Brush, FLOW_POWER, SIZE_CURVE};
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::{Pointer, Sample};
-use procraft_engine::stroke::StrokeBuilder;
+use menrva_engine::brush::{Brush, FLOW_POWER, SIZE_CURVE};
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::{Pointer, Sample};
+use menrva_engine::stroke::StrokeBuilder;
 
 use crate::look::{Loaded, Mapping, dab_of_stamp};
 
@@ -77,7 +77,7 @@ impl Half {
     }
 }
 
-fn write(stamps: &[procraft_engine::stroke::Stamp], mapping: &Mapping, out: &mut Vec<u8>) -> usize {
+fn write(stamps: &[menrva_engine::stroke::Stamp], mapping: &Mapping, out: &mut Vec<u8>) -> usize {
     for s in stamps {
         for word in dab_of_stamp(s, mapping) {
             out.extend_from_slice(&word.to_le_bytes());

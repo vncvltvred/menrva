@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
-use procraft_engine::brush::{Brush, Taper};
-use procraft_engine::geom::Vec2;
-use procraft_engine::input::{Pointer, Sample};
-use procraft_engine::krita::{KritaBrush, KritaTip};
-use procraft_engine::stroke::{Stamp, StrokeBuilder};
+use menrva_engine::brush::{Brush, Taper};
+use menrva_engine::geom::Vec2;
+use menrva_engine::input::{Pointer, Sample};
+use menrva_engine::krita::{KritaBrush, KritaTip};
+use menrva_engine::stroke::{Stamp, StrokeBuilder};
 
 const PRESSES: [f32; 6] = [0.02, 0.05, 0.1, 0.25, 0.5, 1.0];
 const W: u32 = 400;
@@ -21,7 +21,7 @@ const PEN: &str = "SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtEJSDp+YGCwO3PmrL3PmbMOQEEQB
 /// The code of a plain round pen `thickness` px thick, its thickness all by the pressure, even from
 /// end to end and at any speed.
 fn pen_code(thickness: f32) -> Vec<u8> {
-    let code = procraft_engine::base64::decode(PEN).unwrap();
+    let code = menrva_engine::base64::decode(PEN).unwrap();
     let mut b = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
     for (at, v) in [
         (0x14, thickness),
@@ -124,7 +124,7 @@ fn a_light_press_thins_our_inks_down_to_their_own_least() {
             println!("{said}");
         }
     }
-    let ibis = super::ibis_brush(&procraft_engine::ibis::read_code(&pen_code(12.0)).unwrap());
+    let ibis = super::ibis_brush(&menrva_engine::ibis::read_code(&pen_code(12.0)).unwrap());
     let ibis = Brush { pen_taper: Taper::NONE, ..ibis };
     for (name, b) in [("QR code pen, read by the app", ibis), ("Krita pen", krita_pen(true))] {
         let said = PRESSES.map(|p| {
@@ -138,12 +138,12 @@ fn a_light_press_thins_our_inks_down_to_their_own_least() {
 
 /// A canvas on the GPU; none without one.
 fn canvas() -> Option<Arc<crate::CanvasSession>> {
-    let gpu = procraft_gpu::Gpu::headless().ok()?;
+    let gpu = menrva_gpu::Gpu::headless().ok()?;
     let s = crate::CanvasSession::new(W, H);
     {
         let mut st = s.shared.lock();
         st.window_size = (W, H);
-        st.view = Some(procraft_engine::view::View::fit((W, H), (W, H)));
+        st.view = Some(menrva_engine::view::View::fit((W, H), (W, H)));
         st.gpu = Some(gpu);
         st.ensure_canvas();
     }
@@ -194,7 +194,7 @@ fn drawn(s: &crate::CanvasSession, strokes: &[Vec<(f32, f32, f32, f64)>]) -> Vec
         }
         s.stroke_end(vec![]);
     }
-    let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+    let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
     px.as_chunks::<4>().0.iter().map(|p| f32::from(p[3]) / 255.0).collect()
 }
 

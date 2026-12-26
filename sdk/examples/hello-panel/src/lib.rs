@@ -1,4 +1,4 @@
-//! An example ProCraft plugin, built against `procraft@1`:
+//! An example for the Menrva SDK, built against the compatible `procraft@1` ABI:
 //!
 //! - a command, "Add a Hello layer", in the Layers panel: a new layer named Hello with a frame painted
 //!   round it in the paint colour, the canvas fitted to the window, and a panel opened;
@@ -8,8 +8,8 @@
 //!
 //! Build it with `python tools/pack_plugin_v2.py sdk/examples/hello-panel --out <folder>`.
 
-use procraft_plugin::serde_json::{Value, json};
-use procraft_plugin::{Plugin, Result, brush, commands, document, events, layers, pixels, storage, ui};
+use menrva_plugin::serde_json::{Value, json};
+use menrva_plugin::{Plugin, Result, brush, commands, document, events, layers, pixels, storage, ui};
 
 #[derive(Default)]
 struct HelloPanel {
@@ -114,4 +114,4 @@ impl Plugin for HelloPanel {
     }
 }
 
-procraft_plugin::export!(HelloPanel);
+menrva_plugin::export!(HelloPanel);

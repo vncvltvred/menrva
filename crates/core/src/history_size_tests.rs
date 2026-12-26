@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use procraft_engine::view::View;
-use procraft_gpu::Gpu;
+use menrva_engine::view::View;
+use menrva_gpu::Gpu;
 
 use crate::tests::sample;
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
@@ -304,7 +304,7 @@ pub(crate) fn told(what: &str, dir: &Path) {
     }
 }
 
-/// `cargo test -p procraft-core --lib the_undo_history_s_size -- --ignored --nocapture`
+/// `cargo test -p menrva-core --lib the_undo_history_s_size -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn the_undo_history_s_size() {

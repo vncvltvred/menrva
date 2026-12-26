@@ -3,9 +3,9 @@
   Packages the desktop app for Windows x64, or Windows on ARM.
 .DESCRIPTION
   Writes, into $env:DIST (default: dist\), for $env:ARCH (x64, the default, or arm64):
-    procraft-<version>-windows-<arch>.msi            the installer (WiX v5), for every user
-    procraft-<version>-windows-<arch>-portable.zip   ProCraft.exe and the licences, to run anywhere
-  Both hold Microsoft's DirectX Shader Compiler beside ProCraft.exe (dxcompiler.dll and dxil.dll),
+    menrva-<version>-windows-<arch>.msi            the installer (WiX v5), for every user
+    menrva-<version>-windows-<arch>-portable.zip   Menrva.exe and the licences, to run anywhere
+  Both hold Microsoft's DirectX Shader Compiler beside Menrva.exe (dxcompiler.dll and dxil.dll),
   which Direct3D 12 makes the shaders with, from its release on GitHub (see DXC below; $env:DXC_ZIP
   can name the zip, downloaded already).
   An arm64 build can be made on an x64 PC with Visual Studio's ARM64 build tools.
@@ -61,33 +61,33 @@ $env:CARGO_TARGET_DIR = $TargetDir
 # WIX_EXE, not WIX: Windows runners set WIX to an old WiX 3's folder
 $Wix = if ($env:WIX_EXE) { $env:WIX_EXE } else { 'wix' }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-Write-Output "ProCraft $Version for Windows $Arch"
+Write-Output "Menrva $Version for Windows $Arch"
 
 if (-not $SkipBuild) {
   # the C runtime linked in; only for this target, so build scripts and proc-macros are as ever
   Set-Item -Path ('env:CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS') -Value '-C target-feature=+crt-static'
   Push-Location $Root
   try {
-    Invoke-Native 'cargo build' { cargo build --release --locked -p procraft-desktop --target $Target }
+    Invoke-Native 'cargo build' { cargo build --release --locked -p menrva-desktop --target $Target }
   } finally { Pop-Location }
 }
-$Exe = Join-Path $TargetDir "$Target\release\procraft.exe"
+$Exe = Join-Path $TargetDir "$Target\release\menrva.exe"
 
 # the .exe: for this machine, a windowed program (no console), and needing no Visual C++ runtime
 $pe = Get-PeFields $Exe
 $machine = $pe.Machine
 $subsystem = $pe.Subsystem
-if ($machine -ne $PeMachine) { throw ('procraft.exe is for machine 0x{0:X}, not {1}' -f $machine, $Arch) }
-if ($subsystem -ne 2) { throw "procraft.exe has PE subsystem $subsystem, not 2 (a window)" }
+if ($machine -ne $PeMachine) { throw ('menrva.exe is for machine 0x{0:X}, not {1}' -f $machine, $Arch) }
+if ($subsystem -ne 2) { throw "menrva.exe has PE subsystem $subsystem, not 2 (a window)" }
 if (Test-AsciiMarker $Exe 'VCRUNTIME140.dll') {
-  throw 'procraft.exe needs VCRUNTIME140.dll: the C runtime should be linked in (+crt-static)'
+  throw 'menrva.exe needs VCRUNTIME140.dll: the C runtime should be linked in (+crt-static)'
 }
-Write-Output "ok procraft.exe: $Arch, a window, no Visual C++ runtime needed"
+Write-Output "ok menrva.exe: $Arch, a window, no Visual C++ runtime needed"
 
 $Stage = Join-Path $TargetDir 'windows-package\stage'
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-Copy-Item $Exe (Join-Path $Stage 'ProCraft.exe')
+Copy-Item $Exe (Join-Path $Stage 'Menrva.exe')
 foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md') { Copy-Item (Join-Path $Root $f) $Stage }
 
 # ---- DXC ----------------------------------------------------------------------------------------
@@ -138,12 +138,12 @@ try {
 } finally {
   $dxcArchive.Dispose()
 }
-Write-Output "ok DXC $DxcRelease ($Arch): dxcompiler.dll and dxil.dll beside ProCraft.exe"
+Write-Output "ok DXC $DxcRelease ($Arch): dxcompiler.dll and dxil.dll beside Menrva.exe"
 # Actual native executable staged with its DLLs; the GUI-subsystem
 # binary returns exit status without creating a window or writing prefs.
 $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 if ($HostArch -eq $Arch) {
-  $program = Join-Path $Stage 'ProCraft.exe'
+  $program = Join-Path $Stage 'Menrva.exe'
   $ok = Start-Process -FilePath $program -ArgumentList @('--verify-release', $Version) -Wait -PassThru
   if ($ok.ExitCode -ne 0) { throw "Staged native version check failed (exit $($ok.ExitCode))" }
   $bad = Start-Process -FilePath $program -ArgumentList @('--verify-release', "$Version-mismatch") -Wait -PassThru
@@ -153,12 +153,12 @@ if ($HostArch -eq $Arch) {
 }
 
 # ---- MSI ----------------------------------------------------------------------------------------
-$Msi = Join-Path $Dist "procraft-$Version-windows-$Arch.msi"
+$Msi = Join-Path $Dist "menrva-$Version-windows-$Arch.msi"
 Invoke-Native 'wix build' {
   & $Wix build (Join-Path $PSScriptRoot 'procraft.wxs') -arch $Arch `
     -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -culture en-US `
     -d "Version=$MsiVersion" -d "DisplayVersion=$Version" -d "BinDir=$Stage" `
-    -d "IconPath=$(Join-Path $Root 'assets\app-icon\procraft.ico')" -o $Msi
+    -d "IconPath=$(Join-Path $Root 'assets\app-icon\menrva.ico')" -o $Msi
 }
 Invoke-Native 'wix msi validate' {
   & $Wix msi validate $Msi -intermediateFolder (Join-Path $TargetDir 'windows-package\msi-validation')
@@ -167,7 +167,7 @@ Invoke-Native 'wix msi validate' {
 Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Msi, '.wixpdb'))
 
 # ---- portable zip -------------------------------------------------------------------------------
-$Name = "procraft-$Version-windows-$Arch-portable"
+$Name = "menrva-$Version-windows-$Arch-portable"
 $Portable = Join-Path $TargetDir "windows-package\$Name"
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 # The validated MSI has finished reading Stage. Rename on the same volume

@@ -1,15 +1,15 @@
 //! Edit layout on the desktop, as the Android app has it (ui/FloatingPanels.kt's EditLayoutHandles):
 //! while a plugin lets the interface's bars move, Edit Layout in the Canvas tab outlines the top bar's
 //! two halves and the side bar, each dragged anywhere by its outline; Reset puts them back, Done ends
-//! it. Where each goes is the core's to work out ([`procraft_core::BarLayout`]); here the app tells
+//! it. Where each goes is the core's to work out ([`menrva_core::BarLayout`]); here the app tells
 //! it where each bar always is, and draws the handles.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use std::sync::Arc;
 
 use egui::{Align2, Pos2, Rect, Sense, pos2, vec2};
-use procraft_core::{BarLayout, BarPlace, LayoutBar, PanelLayoutLook};
+use menrva_core::{BarLayout, BarPlace, LayoutBar, PanelLayoutLook};
 
 use crate::look::{Weight, argb, pc, text};
 
@@ -46,7 +46,7 @@ pub fn place_bars(
     let window = ctx.content_rect();
     bars.set_window(window.width(), window.height(), look.snap.max(EDIT_SNAP));
     bars.set_collapsing(look.collapse);
-    let k = crate::panel::part_scale(ctx, procraft_core::InterfacePart::TopBar);
+    let k = crate::panel::part_scale(ctx, menrva_core::InterfacePart::TopBar);
     let width = window.width() / k;
     let end = (pc::BAR_MARGIN - crate::chrome::HALF_END) * k;
     let (left, right_length) =
@@ -60,7 +60,7 @@ pub fn place_bars(
     );
     let x = window.right() - end - right_length;
     bars.set_bar(LayoutBar::TopRight, BarPlace { x, y: window.top(), vertical: false }, right_length, thick);
-    let scale = crate::panel::part_scale(ctx, procraft_core::InterfacePart::SideBar);
+    let scale = crate::panel::part_scale(ctx, menrva_core::InterfacePart::SideBar);
     let side = crate::chrome::fit_side_bar(window, right, scale, crate::panel::bar_shown(ctx), centre).shown();
     let own = BarPlace { x: side.left(), y: side.top(), vertical: true };
     bars.set_bar(LayoutBar::SideBar, own, side.height(), side.width());
@@ -94,7 +94,7 @@ pub enum Done {
 /// The named layouts' list, while it is open: each by its name (a tap brings it back, the one last
 /// chosen ticked) with Rename and Delete, then a field for a name and Save (Rename while one is
 /// renamed). Over the row of buttons at `row`'s top.
-fn layouts_list(ctx: &egui::Context, named: &procraft_core::NamedLayouts, row: Rect) -> Option<Done> {
+fn layouts_list(ctx: &egui::Context, named: &menrva_core::NamedLayouts, row: Rect) -> Option<Done> {
     let id = egui::Id::unique("named layouts");
     let names = named.names();
     let chosen = named.chosen();
@@ -184,7 +184,7 @@ pub fn handles(
     ctx: &egui::Context,
     bars: &BarLayout,
     hidden: bool,
-    named: &procraft_core::NamedLayouts,
+    named: &menrva_core::NamedLayouts,
     show_named: bool,
     belt: bool,
     collapse: Option<bool>,
@@ -233,7 +233,7 @@ pub fn handles(
         ctx,
         |ui| {
             // (and Collapse All, or Open All while any is collapsed, with Collapse to edge on)
-            use procraft_core::message;
+            use menrva_core::message;
 
             let mut labels = Vec::new();
             if show_named {

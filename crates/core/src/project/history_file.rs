@@ -32,10 +32,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_engine::canvas_history::{self as kept, Pixels, Rows, Small};
-use procraft_engine::document::{Document, LayerId};
-use procraft_engine::outside::Paint;
-use procraft_gpu::{
+use menrva_engine::canvas_history::{self as kept, Pixels, Rows, Small};
+use menrva_engine::document::{Document, LayerId};
+use menrva_engine::outside::Paint;
+use menrva_gpu::{
     Canvas, Gpu, GpuError, HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow,
     fresh_history_key,
 };
@@ -79,7 +79,7 @@ const STEPS_MOST: usize = 1024;
 const VERSION: u32 = 3;
 const MATERIAL_VERSION:u32=4;
 const BOUND_MATERIAL_VERSION:u32=5;
-use procraft_engine::material_binding::{BlobTable,BlobKind,BlobId,HISTORY_METADATA_MAX,HISTORY_METADATA_REFS_MAX};
+use menrva_engine::material_binding::{BlobTable,BlobKind,BlobId,HISTORY_METADATA_MAX,HISTORY_METADATA_REFS_MAX};
 /// One with no such step, as every version since 0.0.9 opens it.
 const PLAIN_VERSION: u32 = 2;
 const OLD_VERSION: u32 = 1;
@@ -180,7 +180,7 @@ fn encode(kind: u8, says: &impl Serialize, parts: &[&[u8]]) -> Result<Vec<u8>, S
     out.extend_from_slice(&length(json.len())?);
     out.extend_from_slice(&packed);
     parts.iter().for_each(|p| out.extend_from_slice(p));
-    let sum = procraft_engine::zip::crc32(&out);
+    let sum = menrva_engine::zip::crc32(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     Ok(out)
 }
@@ -189,7 +189,7 @@ fn encode(kind: u8, says: &impl Serialize, parts: &[&[u8]]) -> Result<Vec<u8>, S
 fn decode<T: DeserializeOwned>(kind: u8, bytes: &[u8]) -> Option<(T, &[u8])> {
     let (all, sum) = bytes.split_last_chunk::<4>()?;
     let rest = all.strip_prefix(MAGIC.as_slice())?.strip_prefix(&[kind])?;
-    if procraft_engine::zip::crc32(all) != u32::from_le_bytes(*sum) {
+    if menrva_engine::zip::crc32(all) != u32::from_le_bytes(*sum) {
         return None;
     }
     let (packed, rest) = rest.split_first_chunk::<4>()?;
@@ -415,7 +415,7 @@ pub(crate) struct RestoredSteps {
 fn history_oil_profiles_valid(history:&HistoryKept,doc:&Document)->bool {
     let original:HashMap<LayerId,u32>=history.stores.iter().map(|(id,s)|(*id,s.kind)).collect();
     let valid=|d:&Document,m:&HashMap<LayerId,u32>|
-        crate::layer_store::oil_encoding(d)||!m.iter().any(|(id,k)|procraft_gpu::is_oil_kind(*k)&&d.layer(*id).is_some());
+        crate::layer_store::oil_encoding(d)||!m.iter().any(|(id,k)|menrva_gpu::is_oil_kind(*k)&&d.layer(*id).is_some());
     if !valid(doc,&original){return false;}
     for steps in [&history.undo,&history.redo] {
         let mut state=original.clone();
@@ -433,9 +433,9 @@ fn history_oil_profiles_valid(history:&HistoryKept,doc:&Document)->bool {
 
 /// Includes inactive stores held on either side of an undoable edit.
 fn history_contains_oil(h: &HistoryKept) -> bool {
-    h.stores.iter().any(|(_, s)| procraft_gpu::is_oil_kind(s.kind))
+    h.stores.iter().any(|(_, s)| menrva_gpu::is_oil_kind(s.kind))
         || h.undo.iter().chain(&h.redo).any(|(_, step)| {
-            step.stores.iter().any(|(_, s)| s.as_ref().is_some_and(|s| procraft_gpu::is_oil_kind(s.kind)))
+            step.stores.iter().any(|(_, s)| s.as_ref().is_some_and(|s| menrva_gpu::is_oil_kind(s.kind)))
         })
 }
 
@@ -553,7 +553,7 @@ pub(crate) fn read(dir: &Path, save: &str) -> Option<(ProjectHistory, HistoryFil
     }
     // (their names are our own: none reaches out of the folder)
     let names: Vec<&String> = index.files().filter(|name| !name.contains(['/', '\\', ':'])).collect();
-    let read = procraft_engine::par::side_by_side(&names, |name| fs::read(at.join(name.as_str())).ok());
+    let read = menrva_engine::par::side_by_side(&names, |name| fs::read(at.join(name.as_str())).ok());
     let files: HashMap<&String, Vec<u8>> =
         names.iter().zip(read).filter_map(|(name, bytes)| Some((*name, bytes??))).collect();
     let mut on_disk = HistoryFiles::default();
@@ -630,7 +630,7 @@ fn hydrate_material_history(h:&mut HistoryKept,table:&BlobTable,used:&mut HashSe
     let stores=h.stores.iter_mut().map(|(_,s)|s).chain(
         h.undo.iter_mut().chain(&mut h.redo).flat_map(|(_,step)|step.stores.iter_mut().filter_map(|(_,s)|s.as_mut())));
     for s in stores{
-        if s.kind==procraft_gpu::STORE_OIL_BOUND{
+        if s.kind==menrva_gpu::STORE_OIL_BOUND{
             let b=s.material.as_mut()?;b.hydrate(table).ok()?;
             used.extend(b.refs().map(|(kind,r)|(kind,r.id())));
         }else if s.material.is_some(){return None}
@@ -649,7 +649,7 @@ fn typed_material_timeline(h:&HistoryKept,size:(u32,u32))->bool{
         let stores=h.stores.iter().map(|(owner,s)|(*owner,s)).chain(steps().flat_map(|step|
             step.stores.iter().filter_map(|(owner,s)|s.as_ref().map(|s|(*owner,s)))));
         let mut groups:Vec<(LayerId,Vec<LayerId>)>=Vec::new();
-        for (owner,s) in stores.filter(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND){
+        for (owner,s) in stores.filter(|(_,s)|s.kind==menrva_gpu::STORE_OIL_BOUND){
             if s.material.as_ref().is_none_or(|b|b.validate().is_err())||s.planes.len()!=7{return None}
             if !groups.iter().any(|(o,p)|*o==owner&&p==&s.planes){groups.push((owner,s.planes.clone()));}
         }
@@ -669,11 +669,11 @@ fn typed_material_timeline(h:&HistoryKept,size:(u32,u32))->bool{
                 charge(n)?;
                 initial.push(piece.unpack(n)?);
             }
-            if !procraft_gpu::valid_oil_material_planes(&initial,area){return None}
+            if !menrva_gpu::valid_oil_material_planes(&initial,area){return None}
             let mut current=h.stores.iter().filter(|(o,_)|o==owner);
             let start=current.next().map(|(_,s)|s);
             if current.next().is_some(){return None}
-            let relevant=|s:&&kept::Store|s.kind==procraft_gpu::STORE_OIL_BOUND&&&s.planes==ids;
+            let relevant=|s:&&kept::Store|s.kind==menrva_gpu::STORE_OIL_BOUND&&&s.planes==ids;
             let validate=|s:Option<&kept::Store>,raw:&[Vec<u8>]|->Option<()>{
                 if let Some(s)=s.filter(relevant){
                     let b=s.material.as_ref()?;
@@ -714,7 +714,7 @@ fn typed_material_timeline(h:&HistoryKept,size:(u32,u32))->bool{
                     if counts[0]>0&&!step.pixels.iter().any(|r|r.layer==*owner&&r.rect==full){return None}
                     if newly_aged&&undo&&nonempty(&raw){return None}
                     if changed||from!=to{
-                        if !procraft_gpu::valid_oil_material_planes(&raw,area){return None}
+                        if !menrva_gpu::valid_oil_material_planes(&raw,area){return None}
                         if let (Some(a),Some(b))=(from,to){
                             if a.palette().id()!=b.palette().id()||
                                 (undo && b.revision()>=a.revision())||(!undo && b.revision()<=a.revision()){return None}
@@ -1136,9 +1136,9 @@ fn nearest(stack: &[StepNow], kept: usize) -> impl DoubleEndedIterator<Item = &S
     stack.iter().rev().take(kept)
 }
 
-fn chosen_material_table(now:&Now,chosen:Chosen)->Result<BlobTable,procraft_engine::material_binding::Error>{
+fn chosen_material_table(now:&Now,chosen:Chosen)->Result<BlobTable,menrva_engine::material_binding::Error>{
     let mut table=BlobTable::default();
-    let mut add=|side:&HistoryNow,kept:Steps|->Result<(),procraft_engine::material_binding::Error>{
+    let mut add=|side:&HistoryNow,kept:Steps|->Result<(),menrva_engine::material_binding::Error>{
         for b in side.stores.iter().filter_map(|(_,s)|s.material.as_ref())
             .chain(nearest(&side.undo,kept.undo).chain(nearest(&side.redo,kept.redo)).flat_map(|s|&s.material_bindings)){
             table.add_binding(b)?;
@@ -1686,9 +1686,9 @@ impl State {
         // planes. Never let a coherent but malformed bound history overwrite
         // a separately verified current visible PNG. The crop carrier has
         // its own whole-canvas contract, and is deliberately not restricted.
-        let has_bound=history.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND)
+        let has_bound=history.stores.iter().any(|(_,s)|s.kind==menrva_gpu::STORE_OIL_BOUND)
             ||history.undo.iter().chain(&history.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
-                v.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND)));
+                v.as_ref().is_some_and(|s|s.kind==menrva_gpu::STORE_OIL_BOUND)));
         if has_bound&&history.layers.iter().any(|(id,_,_)|self.doc.pixel_layer_ids().any(|p|p==*id)){
             log::warn!("Bound history contains a parked current visible layer; retain independent saved state");
             self.material_recovery.reject_history();
@@ -1798,7 +1798,7 @@ impl State {
         if !always && self.restored_steps.is_none() {
             return Vec::new();
         }
-        let held = |l: &procraft_engine::document::Layer| {
+        let held = |l: &menrva_engine::document::Layer| {
             let plugin = l.plugin.as_ref()?;
             Some((l.id, plugin.kind.clone(), plugin.data.clone()?))
         };
@@ -1825,7 +1825,7 @@ impl State {
             return;
         }
         for (id, kind, data) in held {
-            let bare = |p: &procraft_engine::document::PluginLayer| p.kind == kind && p.data.is_none();
+            let bare = |p: &menrva_engine::document::PluginLayer| p.kind == kind && p.data.is_none();
             if self.doc.layer(id).and_then(|l| l.plugin.as_ref()).is_some_and(bare) {
                 log::error!("layer {}'s plugin data kept: step {step} was read back without it", id.0);
                 self.doc.set_plugin_data(id, Some(data));
@@ -1844,7 +1844,7 @@ impl State {
         // opened: [`ProjectHistory::keep_whole`]. Were one, the layers still there keep what they have)
         let held = if saved.gives.is_none() { self.layer_data_held(true) } else { Vec::new() };
         for (id, kind, data) in held {
-            let bare = |p: &procraft_engine::document::PluginLayer| p.kind == kind && p.data.is_none();
+            let bare = |p: &menrva_engine::document::PluginLayer| p.kind == kind && p.data.is_none();
             if doc.layer(id).and_then(|l| l.plugin.as_ref()).is_some_and(bare) {
                 log::error!("layer {}'s plugin data kept across a crop read back without it", id.0);
                 doc.set_plugin_data(id, Some(data));
@@ -1906,7 +1906,7 @@ fn planes_from_stores(
     let mut dried = Vec::new();
     let mut lost = Vec::new();
     for (id, store) in &history.stores {
-        let material=procraft_gpu::is_material_kind(store.kind);
+        let material=menrva_gpu::is_material_kind(store.kind);
         let present=store.planes.iter().filter(|plane|here.contains(plane)).count();
         if doc.layer(*id).is_none() || (!material&&present==store.planes.len()) {
             continue;
@@ -2006,9 +2006,9 @@ pub(super) fn strict_backup_history(
         ||h.canvas.steps_made!=steps_made||!h.oil_profiles_valid(doc)
         ||h.canvas.layers.len()!=index.canvas.layers.len()||h.canvas.stores.len()!=index.canvas.stores.len()
         ||h.canvas.selection.is_some()!=index.canvas.selection.is_some()
-        ||h.canvas.stores.iter().any(|(_,s)|!procraft_gpu::is_material_kind(s.kind))
+        ||h.canvas.stores.iter().any(|(_,s)|!menrva_gpu::is_material_kind(s.kind))
         ||h.canvas.undo.iter().chain(&h.canvas.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
-            v.as_ref().is_some_and(|s|!procraft_gpu::is_material_kind(s.kind))))
+            v.as_ref().is_some_and(|s|!menrva_gpu::is_material_kind(s.kind))))
         ||h.hashes.iter().any(|(id,hash)|hashes.get(id)!=Some(hash))
         ||h.documents().any(|d|!super::native_backup::ordinary_document(d)){
         return Err(invalid());
@@ -2017,9 +2017,9 @@ pub(super) fn strict_backup_history(
     if h.crop.is_some()||h.canvas.undo.len()!=counts.0||h.canvas.redo.len()!=counts.1{
         return Err(invalid());
     }
-    let has_bound=h.canvas.stores.iter().any(|(_,s)|s.kind==procraft_gpu::STORE_OIL_BOUND)
+    let has_bound=h.canvas.stores.iter().any(|(_,s)|s.kind==menrva_gpu::STORE_OIL_BOUND)
         ||h.canvas.undo.iter().chain(&h.canvas.redo).any(|(_,s)|s.stores.iter().any(|(_,v)|
-            v.as_ref().is_some_and(|s|s.kind==procraft_gpu::STORE_OIL_BOUND)));
+            v.as_ref().is_some_and(|s|s.kind==menrva_gpu::STORE_OIL_BOUND)));
     if has_bound&&h.canvas.layers.iter().any(|(id,_,_)|doc.pixel_layer_ids().any(|p|p==*id)){
         return Err(invalid());
     }
@@ -2116,7 +2116,7 @@ impl Capture {
                     if room<=limit{break(chosen,table)}
                     room=limit;
                 }
-                Err(procraft_engine::material_binding::Error::Capacity) if room>0=>room/=2,
+                Err(menrva_engine::material_binding::Error::Capacity) if room>0=>room/=2,
                 Err(e)=>return Err(writing_failed(e.to_string())),
             }
         };
@@ -2355,7 +2355,7 @@ impl Made {
             })
             .collect();
         let each = small.iter().map(|s| s.bytes()).max().unwrap_or(0) * 2;
-        let mut packed = procraft_engine::par::side_by_side_within(&small, each, |s| s.pack()).into_iter();
+        let mut packed = menrva_engine::par::side_by_side_within(&small, each, |s| s.pack()).into_iter();
         for (key, step) in waiting {
             let kept::Step { made, name, doc, pixels, selection, flip, stores } = step;
             let mut done = |p: Sorted| match p {
@@ -2965,7 +2965,7 @@ pub(crate) fn corrupt_bound_history_undo_revision_for_test(dir:&Path,from:u64,to
     let mut changed=0;
     for row in json["stores"].as_array_mut().unwrap(){
         let store=&mut row[1];
-        if store["kind"].as_u64()==Some(u64::from(procraft_gpu::STORE_OIL_BOUND)){
+        if store["kind"].as_u64()==Some(u64::from(menrva_gpu::STORE_OIL_BOUND)){
             assert_eq!(store["material"]["revision"].as_u64(),Some(from));
             store["material"]["revision"]=serde_json::json!(to);changed+=1;
         }

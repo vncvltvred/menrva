@@ -43,13 +43,13 @@ enum AppLog {
 
     /// A warning, to the system's log and the file.
     static func warn(_ tag: String, _ message: String) {
-        NSLog("ProCraft: %@: %@", tag, message)
+        NSLog("Menrva: %@: %@", tag, message)
         logLine(level: .warn, tag: tag, message: message)
     }
 
     /// An error, to the system's log and the file.
     static func error(_ tag: String, _ message: String) {
-        NSLog("ProCraft: %@: %@", tag, message)
+        NSLog("Menrva: %@: %@", tag, message)
         logLine(level: .error, tag: tag, message: message)
     }
 
@@ -75,7 +75,7 @@ enum AppLog {
         let screen = UIScreen.main
         let started = ISO8601DateFormatter().string(from: Date())
         return [
-            "ProCraft \(version) (build \(build), commit \(buildCommit())), started \(started)",
+            "Menrva \(version) (build \(build), commit \(buildCommit())), started \(started)",
             "device: \(machine) (\(device.model)), \(device.systemName) \(device.systemVersion)",
             "memory: \(gb(Double(ProcessInfo.processInfo.physicalMemory))); the app may use \(gb(Double(os_proc_available_memory()))) now",
             "screen: \(Int(screen.nativeBounds.width))×\(Int(screen.nativeBounds.height)), \(screen.nativeScale)x",

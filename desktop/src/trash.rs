@@ -10,17 +10,17 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use procraft_core::{tr, trf};
+use menrva_core::{tr, trf};
 
 /// How the gallery's Delete question ends: where deleted artworks go, by the name the system's
 /// trash goes by (in place of the tablets' "This can't be undone.").
 #[cfg(windows)]
 pub const DELETED_GO: &str =
-    procraft_core::message!("Deleted artworks go to the Recycle Bin, where you can get them back.");
+    menrva_core::message!("Deleted artworks go to the Recycle Bin, where you can get them back.");
 #[cfg(target_os = "macos")]
-pub const DELETED_GO: &str = procraft_core::message!("Deleted artworks go to the Trash, where you can get them back.");
+pub const DELETED_GO: &str = menrva_core::message!("Deleted artworks go to the Trash, where you can get them back.");
 #[cfg(all(unix, not(target_os = "macos")))]
-pub const DELETED_GO: &str = procraft_core::message!("Deleted artworks go to the trash, where you can get them back.");
+pub const DELETED_GO: &str = menrva_core::message!("Deleted artworks go to the trash, where you can get them back.");
 
 /// Why something didn't go to the trash.
 #[derive(Debug, PartialEq, Eq)]
@@ -139,9 +139,9 @@ pub fn for_good(kept: &[Doomed]) -> (String, String) {
 }
 
 /// Erases the artwork or stack in `dir` for good, as the person chose; false if it is still there.
-/// It goes whole or stays whole, never half erased (see [`procraft_core::ArtworkStore::delete`]:
+/// It goes whole or stays whole, never half erased (see [`menrva_core::ArtworkStore::delete`]:
 /// nothing with a file of it open lets it be moved out of sight, on Windows).
-pub fn erase(store: &procraft_core::ArtworkStore, dir: &str) -> bool {
+pub fn erase(store: &menrva_core::ArtworkStore, dir: &str) -> bool {
     let gone = store.delete(dir.to_owned());
     if gone {
         log::info!("an artwork's folder erased for good, as chosen");
@@ -326,10 +326,10 @@ mod tests {
     fn with_artworks(
         test: &str,
         names: &[&str],
-    ) -> (PathBuf, std::sync::Arc<procraft_core::ArtworkStore>, Vec<Doomed>) {
+    ) -> (PathBuf, std::sync::Arc<menrva_core::ArtworkStore>, Vec<Doomed>) {
         let root = std::env::temp_dir().join(format!("procraft-trash-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let store = procraft_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
         let doomed = names.iter().map(|name| {
             let dir = root.join("gallery").join(name);
             std::fs::create_dir_all(dir.join("layers")).unwrap();

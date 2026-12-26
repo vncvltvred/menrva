@@ -4,14 +4,14 @@
 //! colour's companions; Value: number sliders and the hex code), the history, the default
 //! palette's swatches and the mode tabs.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use crate::scroll::{ScrollArea, ScrollOffset};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::{
+use menrva_core::{
     CanvasSession, ColourHistory, ColourModel, ColourPlace, HueControl, KeptColours, Palettes, Plugins, SLIDER_HUES,
     colours_in_p3, harmony_wheel, hue_at, hue_position, oklab_of, oklab_slid, oklab_to_rgb, oklab_tracks, p3_hsv_of,
     p3_hsv_to_rgb,
@@ -291,7 +291,7 @@ pub struct Colours {
     short_menu: crate::menu::Menu,
     /// Plugins' menus at Classic's corner: their choices (none: no button), the button there and
     /// its menu, and a choice picked from it, for the app to make and keep.
-    classic_choices: Vec<procraft_core::PluginChoice>,
+    classic_choices: Vec<menrva_core::PluginChoice>,
     classic_button: Rect,
     classic_menu: crate::menu::Menu,
     pub classic_chosen: Option<String>,
@@ -308,7 +308,7 @@ pub struct Colours {
     floating_transform: egui::emath::TSTransform,
     /// The floating panels' layout, while a plugin lays them out: the window goes where it has it,
     /// snapping, folding and kept; and whether it changed something to keep.
-    pub layout: Option<std::sync::Arc<procraft_core::PanelLayout>>,
+    pub layout: Option<std::sync::Arc<menrva_core::PanelLayout>>,
     pub layout_changed: bool,
     /// The colour model's button left of the swatches, its menu, and a model chosen there (for
     /// the preferences to keep).
@@ -341,10 +341,10 @@ impl Default for Colours {
         let three = |c: Vec<f32>| <[f32; 3]>::try_from(c).ok();
         Colours {
             // as last left, else the blue a first start has (as Android's)
-            hsv: three(kept.brush()).unwrap_or(procraft_core::FIRST_BRUSH_COLOUR),
-            other: three(kept.mask()).unwrap_or(procraft_core::FIRST_MASK_COLOUR),
+            hsv: three(kept.brush()).unwrap_or(menrva_core::FIRST_BRUSH_COLOUR),
+            other: three(kept.mask()).unwrap_or(menrva_core::FIRST_MASK_COLOUR),
             // as last left, else white (a first start's)
-            secondary: three(kept.second()).unwrap_or(procraft_core::FIRST_SECOND_COLOUR),
+            secondary: three(kept.second()).unwrap_or(menrva_core::FIRST_SECOND_COLOUR),
             kept,
             on_mask: false,
             // kept from one run to the next, as the palettes are (a test's strokes leave the
@@ -400,7 +400,7 @@ impl Default for Colours {
 }
 
 struct PaletteNoteEditor {
-    draft: procraft_core::PaletteNoteDraft,
+    draft: menrva_core::PaletteNoteDraft,
     text: String,
     failed: bool,
 }
@@ -458,14 +458,14 @@ impl Colours {
     }
 
     /// The choices plugins' menus offer at Classic's corner (none: no button there).
-    pub fn set_classic_menu(&mut self, choices: Vec<procraft_core::PluginChoice>) {
+    pub fn set_classic_menu(&mut self, choices: Vec<menrva_core::PluginChoice>) {
         self.classic_choices = choices;
     }
 
     /// How big the floating window shows next to the rest of the interface (1: as the rest), and
     /// whether it shows Classic's picker alone, as the plugins on say.
     pub fn set_floating_look(&mut self, plugins: &Plugins) {
-        self.floating_scale = plugins.interface_part_scale(procraft_core::InterfacePart::Floating);
+        self.floating_scale = plugins.interface_part_scale(menrva_core::InterfacePart::Floating);
         self.floating_picker_only = plugins.floating_picker_only();
     }
 
@@ -1241,7 +1241,7 @@ impl Pickers {
             });
             let fingers = p.fingers.unwrap_or(p.shown) * delta;
             p.fingers = Some(fingers);
-            p.shown = procraft_core::disc_pinch_scale(fingers);
+            p.shown = menrva_core::disc_pinch_scale(fingers);
             p.speed = 0.0;
             p.touch = by_touch;
             p.last = now;
@@ -1258,7 +1258,7 @@ impl Pickers {
                 return true;
             }
             p.fingers = None;
-            p.target = procraft_core::disc_pinch_settle(fingers);
+            p.target = menrva_core::disc_pinch_settle(fingers);
         }
         if p.settle(dt) {
             if p.target <= 1.0 {
@@ -1329,7 +1329,7 @@ impl Pickers {
         // is grown to once it settles there (scaled meanwhile)
         let hue_key = model.disc_key(*hsv);
         let grown = self.disc_pinch.is_some_and(|p| p.fingers.is_none() && p.target > 1.0);
-        let drawn = if grown { DISC_RADIUS * k * procraft_core::disc_zoom() } else { DISC_RADIUS * k };
+        let drawn = if grown { DISC_RADIUS * k * menrva_core::disc_zoom() } else { DISC_RADIUS * k };
         let disc_side = (drawn * 2.0 * ppp).round() as usize;
         if self.disc.as_ref().is_none_or(|(h, at, m, _)| *h != hue_key || *at != disc_side || *m != model) {
             let image = picture_image(&model.disc_picture(*hsv, disc_side as u32));
@@ -1353,7 +1353,7 @@ impl Pickers {
         // the disc covers the ring
         let turn = model.ring_turn(hsv[0]) * std::f32::consts::TAU;
         let mid = (ring_inner + ring_outer) / 2.0;
-        let ring_knob = procraft_core::disc_ring_knob(zoom);
+        let ring_knob = menrva_core::disc_ring_knob(zoom);
         if ring_knob > 0.0 {
             let at = centre + vec2(turn.cos() * mid, -turn.sin() * mid);
             knob_faded(ui, at, 26.2 * k * whole * ring_knob, srgb(model.pure(hsv[0])), ring_knob);
@@ -1420,7 +1420,7 @@ impl Pickers {
         let picker = self.picker.clone();
         let pick = |x: f32, y: f32| match &picker {
             Some((plugins, _)) => plugins.picker_pick(x, y),
-            None => Some(procraft_core::triangle_sv(x, y)),
+            None => Some(menrva_core::triangle_sv(x, y)),
         };
         let hue_at = |x: f32, y: f32| picker.as_ref().and_then(|(plugins, _)| plugins.picker_hue(x, y));
         let response = ui.interact(rect, ui.scope_id().with("classic triangle"), Sense::click_and_drag());
@@ -1448,7 +1448,7 @@ impl Pickers {
         if self.triangle_picture.as_ref().is_none_or(stale) {
             let rgba = match &picker {
                 Some((_, session)) => session.picker_picture(hsv[0], px as u32),
-                None => Some(procraft_core::triangle_picture(hsv[0], px as u32)),
+                None => Some(menrva_core::triangle_picture(hsv[0], px as u32)),
             };
             // (a picture that couldn't be drawn shows none; its plugin goes off)
             self.triangle_picture = rgba.filter(|rgba| rgba.len() == px * px * 4).map(|rgba| {
@@ -1465,7 +1465,7 @@ impl Pickers {
         }
         let at = match &picker {
             Some((plugins, _)) => plugins.picker_point(hsv[1], hsv[2]),
-            None => Some(procraft_core::triangle_point(hsv[1], hsv[2])),
+            None => Some(menrva_core::triangle_point(hsv[1], hsv[2])),
         };
         if let Some([x, y]) = at.as_deref() {
             knob(ui, pos2(rect.left() + x * side, rect.top() + y * side), 10.75, srgb(ColourModel::Hsb.to_rgb(*hsv)));
@@ -1996,7 +1996,7 @@ impl Colours {
         look: &mut Look,
         session: &CanvasSession,
         i: u32,
-        p: &procraft_core::PaletteInfo,
+        p: &menrva_core::PaletteInfo,
         filled: &[(usize, u32)],
         card: Rect,
         default: bool,
@@ -2039,7 +2039,7 @@ impl Colours {
                 let lettering = if bright { Color32::BLACK } else { Color32::WHITE };
                 let mut job = egui::text::LayoutJob::default();
                 job.append(
-                    &procraft_core::colour_name(rgb),
+                    &menrva_core::colour_name(rgb),
                     0.0,
                     egui::TextFormat {
                         font_id: Weight::Regular.font(15.0),
@@ -2124,7 +2124,7 @@ impl Colours {
 
     /// Shared actual inline name field for both docked and floating cards.
     fn palette_name_field(&mut self, ui: &mut Ui, painter: &egui::Painter, i: u32,
-        p: &procraft_core::PaletteInfo, at: Pos2, more: Rect, size: f32, ink: Color32) {
+        p: &menrva_core::PaletteInfo, at: Pos2, more: Rect, size: f32, ink: Color32) {
         if let Some((_, typed, focused)) = self.renaming_palette.as_mut().filter(|(r, _, _)| *r == i) {
             let field = Rect::from_min_max(pos2(at.x, at.y - 10.0), pos2(more.left() - 4.0, at.y + 10.0));
             let mut output = egui::TextEdit::singleline(typed)
@@ -2170,19 +2170,19 @@ impl Colours {
         if self.palettes.default_palette() != i {
             entries.push(crate::menu::Entry::Item(
                 &icons::MENU_CHECK_CIRCLE,
-                procraft_core::message!("Set as active"),
+                menrva_core::message!("Set as active"),
                 ink,
             ));
         }
-        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink));
-        entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
-        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Palette notes"), ink));
-        entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Rename"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_DUPLICATE, menrva_core::message!("Duplicate"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_RENAME, menrva_core::message!("Palette notes"), ink));
+        entries.push(crate::menu::Entry::Item(&icons::MENU_SHARE, menrva_core::message!("Share"), ink));
         if self.palettes.list().len() > 1 {
             entries.push(crate::menu::DIVIDER);
             entries.push(crate::menu::Entry::Item(
                 &icons::MENU_TRASH,
-                procraft_core::message!("Delete"),
+                menrva_core::message!("Delete"),
                 crate::menu::DANGER,
             ));
         }
@@ -2275,10 +2275,10 @@ impl Colours {
         let entries = [
             crate::menu::Entry::Item(
                 &icons::MENU_CHECK_CIRCLE,
-                procraft_core::message!("Set to current color"),
+                menrva_core::message!("Set to current color"),
                 crate::menu::INK,
             ),
-            crate::menu::Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Clear"), crate::menu::DANGER),
+            crate::menu::Entry::Item(&icons::MENU_TRASH, menrva_core::message!("Clear"), crate::menu::DANGER),
         ];
         let size = vec2(crate::menu::LIBRARY_WIDTH, crate::menu::entries_height(&entries));
         let window = panel::to_window(ctx).inverse().mul_rect(ctx.content_rect());
@@ -2307,12 +2307,12 @@ impl Colours {
     fn new_palette_menu(&mut self, ctx: &egui::Context, look: &mut Look, backdrops: &mut Vec<f32>) {
         let ink = crate::menu::INK;
         let entries = [
-            crate::menu::Entry::Item(&MENU_GRID, procraft_core::message!("Create new palette"), ink),
-            crate::menu::Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("New from file"), ink),
-            crate::menu::Entry::Item(&icons::MENU_PHOTO, procraft_core::message!("New from photos"), ink),
-            crate::menu::Entry::Item(&icons::MENU_PHOTO, procraft_core::message!("Perceptual image palette"), ink),
+            crate::menu::Entry::Item(&MENU_GRID, menrva_core::message!("Create new palette"), ink),
+            crate::menu::Entry::Item(&icons::MENU_FOLDER, menrva_core::message!("New from file"), ink),
+            crate::menu::Entry::Item(&icons::MENU_PHOTO, menrva_core::message!("New from photos"), ink),
+            crate::menu::Entry::Item(&icons::MENU_PHOTO, menrva_core::message!("Perceptual image palette"), ink),
             crate::menu::DIVIDER,
-            crate::menu::Entry::Item(&icons::MENU_RESTORE, procraft_core::message!("Restore example palettes"), ink),
+            crate::menu::Entry::Item(&icons::MENU_RESTORE, menrva_core::message!("Restore example palettes"), ink),
         ];
         let plus = self.new_palette_button;
         let size = vec2(crate::menu::LIBRARY_WIDTH, crate::menu::entries_height(&entries));
@@ -2805,7 +2805,7 @@ mod tests {
     /// frame rate, overshooting a little (half damped) and coming to rest exactly there.
     #[test]
     fn the_pinched_disc_springs_to_where_it_settles() {
-        let zoom = procraft_core::disc_zoom();
+        let zoom = menrva_core::disc_zoom();
         for dt in [1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.1] {
             let mut p =
                 DiscPinch { shown: 1.4, fingers: None, target: zoom, speed: 0.0, touch: true, last: Instant::now() };
@@ -2865,7 +2865,7 @@ mod tests {
             assert_eq!(at(15, 15), Some(Color32::BLACK), "{model:?}");
         }
         // its picture stays small however big the square is drawn
-        let most = procraft_core::MODEL_SQUARE as usize;
+        let most = menrva_core::MODEL_SQUARE as usize;
         assert_eq!(model_square_image(ColourModel::Oklab, 0.2, 4000).size, [most, most]);
         // HLS's middle row is the pure hue at the right, where HSB's top row has it
         let hls = image(ColourModel::Hls);
@@ -2920,7 +2920,7 @@ mod tests {
         colours.panel_shown(false);
         assert!(colours.previous(&session));
         assert_eq!(to_hex(colours.rgb()), 0x00FF00);
-        assert_eq!(procraft_core::COLOUR_HOLD_MS, 300);
+        assert_eq!(menrva_core::COLOUR_HOLD_MS, 300);
     }
 
     #[test]

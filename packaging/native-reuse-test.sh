@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP"' EXIT
 CASE="$TMP/checkout with spaces"
 mkdir -p "$CASE/ios" "$CASE/crates/core" "$CASE/android/bindgen" "$CASE/assets/app-icon" "$CASE/home/.cargo/bin"
 cp "$ROOT/ios/build-rust.sh" "$CASE/ios/build-rust.sh"
-for f in Cargo.lock crates/core/Cargo.toml crates/core/uniffi.toml android/bindgen/Cargo.toml assets/app-icon/procraft-1024.png; do
+for f in Cargo.lock crates/core/Cargo.toml crates/core/uniffi.toml android/bindgen/Cargo.toml assets/app-icon/menrva-1024.png; do
   printf 'fixture %s\n' "$f" >"$CASE/$f"
 done
 MOCK_BINDGEN="$CASE/fixture bindgen"
@@ -36,7 +36,7 @@ case "$mode" in
     done
     test -n "$target"
     mkdir -p "$CARGO_TARGET_DIR/$target/release"
-    printf 'static library %s %s\n' "$target" "$MOCK_SOURCE" >"$CARGO_TARGET_DIR/$target/release/libprocraft_core.a"
+    printf 'static library %s %s\n' "$target" "$MOCK_SOURCE" >"$CARGO_TARGET_DIR/$target/release/libmenrva_core.a"
     ;;
   build)
     python3 -c 'import json,os; print(json.dumps({"reason":"compiler-artifact","target":{"name":"uniffi-bindgen","kind":["bin"]},"executable":os.environ["MOCK_BINDGEN"],"fresh":True}))'
@@ -49,7 +49,7 @@ case "$mode" in
     test -f "$lib"
     test -n "$out"
     mkdir -p "$out"
-    for f in ProCraftCore.swift ProCraftCoreFFI.h ProCraftCoreFFI.modulemap; do
+    for f in MenrvaCore.swift MenrvaCoreFFI.h MenrvaCoreFFI.modulemap; do
       { printf 'generated %s\n' "$f"; shasum -a 256 "$lib" "$MOCK_BINDGEN" "$MOCK_ROOT/crates/core/uniffi.toml"; } >"$out/$f"
     done
     ;;
@@ -79,7 +79,7 @@ invoke iphoneos
 test "$(calls rustc)" = 1
 test "$(calls build)" = 1
 test "$(calls run)" = 1
-test -s "$CASE/cache/aarch64-apple-ios/release/libprocraft_core.a"
+test -s "$CASE/cache/aarch64-apple-ios/release/libmenrva_core.a"
 # Stable byte-and-mtime receipt, not merely file-size equality or a warm timestamp.
 find "$G" -type f -exec touch -t 200101010101 {} +
 before="$(snapshot "$G")"
@@ -88,11 +88,11 @@ test "$(calls rustc)" = 2
 test "$(calls build)" = 2
 test "$(calls run)" = 1
 test "$(snapshot "$G")" = "$before"
-cp "$G/include/ProCraftCoreFFI.h" "$TMP/original-header"
-printf 'corrupted header\n' >"$G/include/ProCraftCoreFFI.h"
+cp "$G/include/MenrvaCoreFFI.h" "$TMP/original-header"
+printf 'corrupted header\n' >"$G/include/MenrvaCoreFFI.h"
 invoke iphoneos
 test "$(calls run)" = 2
-cmp "$TMP/original-header" "$G/include/ProCraftCoreFFI.h"
+cmp "$TMP/original-header" "$G/include/MenrvaCoreFFI.h"
 MOCK_SOURCE=two; export MOCK_SOURCE
 invoke iphoneos
 test "$(calls run)" = 3
@@ -110,8 +110,8 @@ invoke iphoneos
 test "$(calls run)" = 7
 invoke iphonesimulator
 test "$(calls run)" = 8
-test -s "$G/lib/iphoneos/libprocraft_core.a"
-test -s "$G/lib/iphonesimulator/libprocraft_core.a"
+test -s "$G/lib/iphoneos/libmenrva_core.a"
+test -s "$G/lib/iphonesimulator/libmenrva_core.a"
 invoke iphoneos
 test "$(calls run)" = 9
 test "$(calls rustc)" = 10

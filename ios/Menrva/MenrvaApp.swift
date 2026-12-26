@@ -5,10 +5,10 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// ProCraft on the iPad: the gallery, and an artwork open on the canvas the core draws, painted
+/// Menrva on the iPad: the gallery, and an artwork open on the canvas the core draws, painted
 /// on with the Pencil and moved with fingers, the interface over it.
 @main
-struct ProCraftApp: App {
+struct MenrvaApp: App {
     init() {
         prepareLanguage()
         // the log kept in a file too, for Help's Share log
@@ -729,7 +729,9 @@ enum ScreenCapture {
             model.changeProjectCanvas(true)
             let manifest = Bundle.main.object(forInfoDictionaryKey: "UIApplicationSceneManifest") as? [String: Any]
             let configs = (manifest?["UISceneConfigurations"] as? [String: Any])?.keys.sorted().joined(separator: ", ") ?? "none"
-            let named = NSClassFromString("ProCraft.ProjectionSceneDelegate") != nil
+            let external = (manifest?["UISceneConfigurations"] as? [String: Any])?["UIWindowSceneSessionRoleExternalDisplayNonInteractive"] as? [[String: Any]]
+            let delegateName = external?.first?["UISceneDelegateClassName"] as? String
+            let named = delegateName == NSStringFromClass(ProjectionSceneDelegate.self) && delegateName.flatMap { NSClassFromString($0) } != nil
             let scenes = UIApplication.shared.connectedScenes.map { $0.session.role.rawValue }.joined(separator: ", ")
             model.saying = ("Projection check", "Project canvas on: \(AppSettings.shared.projectCanvas). Configurations: \(configs). Delegate found: \(named). Scenes: \(scenes).")
         case "companion":

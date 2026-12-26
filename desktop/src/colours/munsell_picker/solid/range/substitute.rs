@@ -2,7 +2,7 @@
 //! alternative only stages the ordinary Munsell candidate. The anchored
 //! source reference is independent and changes only by explicit retarget.
 use egui::{Align2,Color32,Id,Rect,Sense,Stroke,StrokeKind,Ui,pos2,vec2};
-use procraft_core::{tr,munsell::{chips,notation,range::Key,substitute::{self,Spec,Locks,Rank,Report,Alternative}}};
+use menrva_core::{tr,munsell::{chips,notation,range::Key,substitute::{self,Spec,Locks,Rank,Report,Alternative}}};
 use crate::look::{Weight,argb,text_in};
 use crate::panel::PANEL_TITLE;
 use super::super::{Action,control,describe,of_hex,srgb};
@@ -159,7 +159,7 @@ mod tests{
     use super::super::Pane;
     use super::super::super::View;
     use egui::{Context,Event,PointerButton,Modifiers,Pos2,RawInput};
-    use procraft_core::{Palettes,munsell::lookup_notation};
+    use menrva_core::{Palettes,munsell::lookup_notation};
     #[test]fn munsell_native_substitute_target_lock_priorities_and_explicit_use(){
         let ctx=Context::default();crate::look::install_fonts(&ctx);
         let file=std::env::temp_dir().join(format!("procraft-substitute-{}.json",std::process::id()));

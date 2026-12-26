@@ -1,8 +1,8 @@
 //! Independent real GIMP-produced archive through the public native exchange
 //! owner. Also provides a small executable native qualification target.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-use procraft_core::openraster;
-use procraft_engine::zip::{ZipReader, ZipWriter, crc32};
+use menrva_core::openraster;
+use menrva_engine::zip::{ZipReader, ZipWriter, crc32};
 use std::path::Path;
 
 const GOOD: &[u8] = include_bytes!("fixtures/openraster/gimp-3.0.4-full-canvas.ora");

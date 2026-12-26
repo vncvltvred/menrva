@@ -1,6 +1,6 @@
 //! Explicit virtual contact from the native original Paper tile. Not
 //! absorption, porosity, a pigment lookup or an optical color transform.
-use procraft_gpu::CanvasPaper;
+use menrva_gpu::CanvasPaper;
 use crate::oil_transport::ONE;
 use crate::oil_transport_planes::{Rect,RasterContact,Error};
 const SIDE:usize=256;

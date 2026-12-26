@@ -36,7 +36,7 @@ const TOUCHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) enum Held {
     Bytes(Arc<[u8]>),
     Pixels(Arc<Vec<u8>>),
-    Later(procraft_engine::brush::Pixels),
+    Later(menrva_engine::brush::Pixels),
 }
 
 /// The picture's file at `path`, there already, marked as kept lately if it is old.
@@ -52,12 +52,12 @@ fn touch_if_old(path: &Path) {
 }
 
 /// The bytes a shape's or grain's pixels take.
-const PIXELS_BYTES: u64 = (procraft_engine::textures::TEXTURE_SIZE * procraft_engine::textures::TEXTURE_SIZE) as u64;
+const PIXELS_BYTES: u64 = (menrva_engine::textures::TEXTURE_SIZE * menrva_engine::textures::TEXTURE_SIZE) as u64;
 
 /// A shape's or grain's pixels read from their file at `path` the first time they are wanted (and
 /// held from then on by those holding them); blank if it can't be read whole.
-pub(crate) fn later(path: std::path::PathBuf) -> procraft_engine::brush::Pixels {
-    procraft_engine::brush::Pixels::later(move || fs::read(&path).ok().filter(|p| p.len() as u64 == PIXELS_BYTES))
+pub(crate) fn later(path: std::path::PathBuf) -> menrva_engine::brush::Pixels {
+    menrva_engine::brush::Pixels::later(move || fs::read(&path).ok().filter(|p| p.len() as u64 == PIXELS_BYTES))
 }
 
 /// The id of the shape's or grain's pixels kept by `name` (see [`pixels_name`]).
@@ -192,7 +192,7 @@ pub(crate) fn bytes_of(text: &str, pictures: &HashMap<String, Held>) -> Option<A
             Held::Pixels(pixels) => Arc::from(pixels.as_slice()),
             Held::Later(pixels) => Arc::from(pixels.shared().as_slice()),
         }),
-        None => procraft_engine::base64::decode(text).map(Into::into),
+        None => menrva_engine::base64::decode(text).map(Into::into),
     }
 }
 
@@ -220,14 +220,14 @@ fn is_leftover(name: &str) -> bool {
 
 /// The shape or grain a kept brush's `text` gives: the pixels read from a picture's file (see
 /// [`read`]), shared with every other brush naming it, or those the text holds itself.
-pub(crate) fn source_of(text: &str, pictures: &HashMap<String, Held>) -> Option<procraft_engine::brush::Source> {
+pub(crate) fn source_of(text: &str, pictures: &HashMap<String, Held>) -> Option<menrva_engine::brush::Source> {
     match text.strip_prefix(MARK) {
         Some(name) => match pictures.get(name)? {
-            Held::Pixels(pixels) => procraft_engine::brush::Source::shared(Arc::clone(pixels)),
-            Held::Bytes(bytes) => procraft_engine::brush::Source::new(bytes.to_vec()),
-            Held::Later(pixels) => Some(procraft_engine::brush::Source::drawn_later(pixels_id(name)?, pixels.clone())),
+            Held::Pixels(pixels) => menrva_engine::brush::Source::shared(Arc::clone(pixels)),
+            Held::Bytes(bytes) => menrva_engine::brush::Source::new(bytes.to_vec()),
+            Held::Later(pixels) => Some(menrva_engine::brush::Source::drawn_later(pixels_id(name)?, pixels.clone())),
         },
-        None => procraft_engine::brush::Source::from_text(text),
+        None => menrva_engine::brush::Source::from_text(text),
     }
 }
 
@@ -263,10 +263,10 @@ pub(crate) fn spill_folder() -> Option<std::path::PathBuf> {
 /// held: each shape's and grain's pixels in `pictures` (this folder), read again from there when
 /// a brush draws with them, and its images at their own size in the grains' folder `grains` (see
 /// `grain_store`). One that can't be written stays held, as before.
-pub(crate) fn spill(pictures: &Path, grains: &Path, brush: &mut procraft_engine::brush::Brush) {
+pub(crate) fn spill(pictures: &Path, grains: &Path, brush: &mut menrva_engine::brush::Brush) {
     let sources =
         [&mut brush.shape.source, &mut brush.grain.source, &mut brush.metallic.source, &mut brush.roughness.source];
-    let mut held: Vec<&mut procraft_engine::brush::Source> =
+    let mut held: Vec<&mut menrva_engine::brush::Source> =
         sources.into_iter().flatten().filter(|s| s.pixels.is_drawn() && s.stand_in_for.is_none()).collect();
     let kept: Vec<(String, Held)> = held.iter().map(|s| (pixels_name(s.id), Held::Pixels(s.pixels.shared()))).collect();
     if !kept.is_empty() && keep(pictures, &kept) {
@@ -414,9 +414,9 @@ mod tests {
         let (a, b) = (bytes_of(&text, &read).unwrap(), bytes_of(&text, &read).unwrap());
         assert!(Arc::ptr_eq(&a, &b));
         // the way the library kept them before: inside it
-        assert_eq!(bytes_of(&procraft_engine::base64::encode(&[9, 8]), &read).as_deref(), Some(&[9, 8][..]));
+        assert_eq!(bytes_of(&menrva_engine::base64::encode(&[9, 8]), &read).as_deref(), Some(&[9, 8][..]));
         // a shape from its file: the same pixels for every brush naming it, not a copy each
-        let side = procraft_engine::textures::TEXTURE_SIZE;
+        let side = menrva_engine::textures::TEXTURE_SIZE;
         let pixels: Arc<Vec<u8>> = Arc::new((0..side * side).map(|i| (i % 7) as u8).collect());
         let shapes = HashMap::from([(pixels_name(1), Held::Pixels(Arc::clone(&pixels)))]);
         let text = format!("{MARK}{}", pixels_name(1));
@@ -430,9 +430,9 @@ mod tests {
     /// file is left out, as one not there.
     #[test]
     fn pixels_kept_are_read_from_their_file_when_first_wanted() {
-        use procraft_engine::brush::{Pixels, Source};
+        use menrva_engine::brush::{Pixels, Source};
         let dir = folder("later");
-        let side = procraft_engine::textures::TEXTURE_SIZE;
+        let side = menrva_engine::textures::TEXTURE_SIZE;
         let pixels: Arc<Vec<u8>> = Arc::new((0..side * side).map(|i| (i % 11) as u8).collect());
         let source = Source::shared(Arc::clone(&pixels)).unwrap();
         let name = pixels_name(source.id);
@@ -460,9 +460,9 @@ mod tests {
     /// read back the same when a brush draws with them (#415).
     #[test]
     fn a_brush_read_puts_its_pictures_in_their_files() {
-        use procraft_engine::brush::{Brush, FullGrain, GrainFile, Source};
+        use menrva_engine::brush::{Brush, FullGrain, GrainFile, Source};
         let dir = folder("spill");
-        let side = procraft_engine::textures::TEXTURE_SIZE;
+        let side = menrva_engine::textures::TEXTURE_SIZE;
         let mut brush = Brush::round_pen();
         brush.shape.source = Source::new((0..side * side).map(|i| (i % 5) as u8).collect());
         let grain = Source::new(vec![3; side * side]).unwrap();

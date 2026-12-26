@@ -2,6 +2,7 @@ package io.github.artcraftandroid.procraftpocket
 
 import io.github.artcraftandroid.procraft.localized
 import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.APP_BRAND
 import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.graphics.Bitmap
@@ -116,7 +117,7 @@ enum class StillExport(private val source: String, val extension: String, val la
     /** Whether the PDF quality dialog asks first. */
     val asksQuality: Boolean get() = this == Pdf || this == LayersPdf;
 
-    val label get() = tr(source)
+    val label get() = if (this == Package) APP_BRAND else tr(source)
 }
 
 /** A switch of an animated export's settings. */

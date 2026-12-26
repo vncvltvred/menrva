@@ -1,5 +1,5 @@
 //! The pictures laid in the canvas's space, over the art and anywhere around it (see
-//! `procraft_engine::board`), and the box and nodes they are arranged by: drawn by the display in
+//! `menrva_engine::board`), and the box and nodes they are arranged by: drawn by the display in
 //! its own pass, over the canvas and under the glass, so a frame with them takes no pass more than
 //! one without. They are no part of the composite, so nothing read, saved or exported from the
 //! canvas has them.
@@ -10,8 +10,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use procraft_engine::document::Document;
-use procraft_engine::geom::Affine;
+use menrva_engine::document::Document;
+use menrva_engine::geom::Affine;
 
 use super::{Canvas, Op, PREMULTIPLIED_OVER, SLOT, Target, UNIFORM_SIZE, ViewLook};
 use crate::Gpu;

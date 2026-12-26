@@ -221,7 +221,7 @@ impl PluginTexture {
     pub(crate) fn within(&self, value: f32) -> i32 {
         let v = value.round();
         let least = -(self.own.len() as f32);
-        let most = procraft_engine::textures::GRAIN_COUNT as f32;
+        let most = menrva_engine::textures::GRAIN_COUNT as f32;
         if v.is_finite() && (least..=most).contains(&v) { v as i32 } else { 0 }
     }
 }
@@ -1085,7 +1085,7 @@ pub(crate) struct FilterToOpen {
     pub plugin: String,
     pub name: String,
     pub controls: Vec<PluginControl>,
-    pub code: procraft_gpu::FilterCode,
+    pub code: menrva_gpu::FilterCode,
 }
 
 #[derive(Debug)]
@@ -2320,7 +2320,7 @@ impl Plugins {
                 (f.label.clone(), controls.map(PluginControl::starting_as_it_is).collect())
             }
         };
-        let code = procraft_gpu::read_filter(&text, &plugin_file::value_names(&controls));
+        let code = menrva_gpu::read_filter(&text, &plugin_file::value_names(&controls));
         let code = code.map_err(|why| {
             log::warn!("a kept filter's code was refused: {why}");
             crate::tr(FILTER_DAMAGED).to_owned()
@@ -4386,7 +4386,7 @@ mod tests {
         // nothing was kept by asking
         assert!(filters(&plugins).is_empty());
         let refused = plugins.inspect(b"nothing".to_vec());
-        assert_eq!(refused.refused.as_deref(), Some("This isn't a ProCraft plugin."));
+        assert_eq!(refused.refused.as_deref(), Some("This isn't a Menrva plugin."));
         assert!(refused.name.is_empty());
     }
 
@@ -4702,7 +4702,7 @@ mod tests {
         let mut asks = filter("org.example.filter");
         asks["permissions"] = json!(["network"]);
         let said = plugins.install(filter_file(&asks));
-        assert_eq!(said.as_deref(), Some("This plugin asks for permissions ProCraft doesn't give."));
+        assert_eq!(said.as_deref(), Some("This plugin asks for permissions Menrva doesn't give."));
         assert!(filters(&plugins).is_empty());
         assert!(!dir_holds(&dir, "org.example.filter"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5193,7 +5193,7 @@ mod tests {
         assert_eq!(shown(&s), [0, 255, 255, 255]);
         // merged down: the layer below inverted, the filter layer gone, all as shown before
         let own = |s: &crate::CanvasSession| {
-            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(base)).unwrap();
+            let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(base)).unwrap();
             px[4 * (16 * 32 + 16)..4 * (16 * 32 + 16) + 4].to_vec()
         };
         assert_eq!(own(&s), [255, 0, 0, 255]);
@@ -5249,11 +5249,8 @@ mod tests {
             let keys = crate::plugin_file::value_names(&def.values);
             let mut keys = keys;
             keys.extend(def.touch.iter().flat_map(|t| t.keys()).map(|k| (*k).to_owned()));
-            let read = if def.editor.is_some() {
-                procraft_gpu::read_layer_table_filter
-            } else {
-                procraft_gpu::read_layer_filter
-            };
+            let read =
+                if def.editor.is_some() { menrva_gpu::read_layer_table_filter } else { menrva_gpu::read_layer_filter };
             let code = read(&def.text, &keys);
             assert!(code.is_ok(), "{name}: {:?}", code.err());
         }
@@ -5819,7 +5816,7 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.window_size = (400, 400);
-            st.view = Some(procraft_engine::view::View::fit((100, 100), (400, 400)));
+            st.view = Some(menrva_engine::view::View::fit((100, 100), (400, 400)));
         }
         s
     }
@@ -5889,7 +5886,7 @@ mod tests {
         // (the artwork open, which a version 2 plugin's command acts on)
         s.use_plugins(Arc::clone(&plugins));
         s.view_gesture(200.0, 200.0, 0.0, 0.0, 2.0, 1.2);
-        let middle = s.shared.lock().view.unwrap().screen_to_canvas(procraft_engine::geom::Vec2::new(200.0, 200.0));
+        let middle = s.shared.lock().view.unwrap().screen_to_canvas(menrva_engine::geom::Vec2::new(200.0, 200.0));
         let settled = |s: &crate::CanvasSession| {
             let mut st = s.shared.lock();
             st.view = st.view_motion.take().map(|m| m.to).or(st.view);
@@ -5900,10 +5897,10 @@ mod tests {
         let v = settled(&s);
         assert!(
             v.rotation().abs() < 1e-5
-                && (v.zoom() / 2.0 - procraft_engine::view::View::fit((100, 100), (400, 400)).zoom()).abs() < 1e-3
+                && (v.zoom() / 2.0 - menrva_engine::view::View::fit((100, 100), (400, 400)).zoom()).abs() < 1e-3
         );
         assert_eq!(
-            v.screen_to_canvas(procraft_engine::geom::Vec2::new(200.0, 200.0)).map(|p| (p.x.round(), p.y.round())),
+            v.screen_to_canvas(menrva_engine::geom::Vec2::new(200.0, 200.0)).map(|p| (p.x.round(), p.y.round())),
             middle.map(|p| (p.x.round(), p.y.round()))
         );
         assert!(plugins.set_slider(format!("{ROTATION}.to"), 1.0).is_some());
@@ -5966,9 +5963,9 @@ mod tests {
         );
         crate::plugin_migrate_tests::settled(&plugins);
         let grey = plugins.hooks().view_look().unwrap();
-        assert_eq!(grey, procraft_gpu::GREY_LOOK);
+        assert_eq!(grey, menrva_gpu::GREY_LOOK);
         s.use_plugins(Arc::clone(&plugins));
-        assert_eq!(s.shared.lock().shown_look(), Some(procraft_gpu::GREY_LOOK));
+        assert_eq!(s.shared.lock().shown_look(), Some(menrva_gpu::GREY_LOOK));
         // asked as the plugins change (twelve entries): quick
         let hooks = plugins.hooks();
         let t = std::time::Instant::now();
@@ -6030,7 +6027,7 @@ mod tests {
         assert!(kept * 10 < first, "{kept:?} drawn, {first:?} drawing its tile");
         one.use_plugins(Arc::clone(&plugins));
         let given = paper_of(&one).unwrap();
-        assert_eq!(given.tile.len(), procraft_engine::textures::TEXTURE_SIZE.pow(2));
+        assert_eq!(given.tile.len(), menrva_engine::textures::TEXTURE_SIZE.pow(2));
         assert!(given.tile.iter().any(|&h| h < 128) && given.tile.iter().any(|&h| h > 128));
         assert_eq!((given.strength, given.scale, given.depth), (0.6, 1.0, 0.3));
         let cream = [0xF4, 0xEC, 0xD8].map(|c| c as f32 / 255.0);
@@ -6075,8 +6072,8 @@ mod tests {
         // the app's grain 19 of the Source Library: its tile, as it is
         assert_eq!(plugins.set_texture(texture.clone(), 19), Some(19));
         s.use_plugins(Arc::clone(&plugins));
-        let n = procraft_engine::textures::TEXTURE_SIZE;
-        assert_eq!(paper_of(&s).unwrap().tile, procraft_engine::textures::grain_at(18, n).unwrap());
+        let n = menrva_engine::textures::TEXTURE_SIZE;
+        assert_eq!(paper_of(&s).unwrap().tile, menrva_engine::textures::grain_at(18, n).unwrap());
         // a picture of your own picked into its second place, and picked from the textures: the
         // tile made of it (dark on its left half, light on its right)
         let side = 40_usize;
@@ -6116,7 +6113,7 @@ mod tests {
         assert!(plugins.set_slider(format!("{PAPER}.tooth"), 0.5).is_some());
         s.use_plugins(Arc::clone(&plugins));
         let actual = s.shared.lock().plugin_paper.clone().unwrap();
-        let original = procraft_engine::textures::grain_at(18, procraft_engine::textures::TEXTURE_SIZE).unwrap();
+        let original = menrva_engine::textures::grain_at(18, menrva_engine::textures::TEXTURE_SIZE).unwrap();
         assert_eq!(actual.tile, original);
         let info = s.info();
         let layers = s.layers();
@@ -6175,129 +6172,190 @@ mod tests {
 
     // Actual plugin-owned original user-picture source, actual settled pen
     // and native GPU raw/visible storage. No hand-built CanvasPaper authority.
-    fn actual_wet_paper_pen_case(aged:bool){
-        use crate::{PenSample,PointerKind,wet_material::{WetSettings,CureSettings},
-            oil_transport as t,oil_transport_planes as planes,history_size_tests::{gpu,new_canvas,folder,opened,text}};
-        let Some(gpu)=gpu()else{eprintln!("SKIPPED NATIVE WET PAPER CONTACT");return};
-        const PAPER:&str=INFINITE;
-        let dir=store(if aged{"wet-paper-aged"}else{"wet-paper-plain"});
-        let plugins=featured_app(&dir,PAPER,"paper");
-        assert!(plugins.set_on(PAPER.to_owned(),true));
-        assert!(plugins.set_slider(format!("{PAPER}.kind"),6.0).is_some());
-        let side=40usize;
-        let rgba=(0..side*side).flat_map(|i|if i%side<side/2{[0,0,0,255]}else{[255,255,255,255]}).collect::<Vec<_>>();
-        let png=crate::project::png_of(side as u32,side as u32,&rgba).unwrap();
-        assert!(plugins.set_picture_file(format!("{PAPER}.picture"),"black-white.png".into(),png));
-        assert!(plugins.set_slider(format!("{PAPER}.grain"),1.0).is_some());
-        assert!(plugins.set_slider(format!("{PAPER}.size"),1.0).is_some());
-        assert!(plugins.set_slider(format!("{PAPER}.tooth"),1.0).is_some());
-        let palette=aged.then(||crate::oil_render::spectral_fixture_pair()[0].clone());
-        let cure=aged.then(CureSettings::default);
-        let base=WetSettings{drag:0,leveling:0,pickup:0,deposit:t::ONE,stroke_load:300_000,
-            continuous_contact:true,..WetSettings::default()};
-        let sample=|x:f32,i:u32|PenSample{x:x+f32::from(i as u16)*0.8,y:80.,
-            pressure:0.85,tilt:0.4,orientation:0.6,roll:0.,time_ms:100.+4.*f64::from(i)};
-        let stroke=|s:&crate::CanvasSession,x:f32|{
-            s.stroke_begin(PointerKind::Stylus,vec![sample(x,0)]);
+    fn actual_wet_paper_pen_case(aged: bool) {
+        use crate::{
+            PenSample, PointerKind,
+            history_size_tests::{folder, gpu, new_canvas, opened, text},
+            oil_transport as t, oil_transport_planes as planes,
+            wet_material::{CureSettings, WetSettings},
+        };
+        let Some(gpu) = gpu() else {
+            eprintln!("SKIPPED NATIVE WET PAPER CONTACT");
+            return;
+        };
+        const PAPER: &str = INFINITE;
+        let dir = store(if aged { "wet-paper-aged" } else { "wet-paper-plain" });
+        let plugins = featured_app(&dir, PAPER, "paper");
+        assert!(plugins.set_on(PAPER.to_owned(), true));
+        assert!(plugins.set_slider(format!("{PAPER}.kind"), 6.0).is_some());
+        let side = 40usize;
+        let rgba = (0..side * side)
+            .flat_map(|i| if i % side < side / 2 { [0, 0, 0, 255] } else { [255, 255, 255, 255] })
+            .collect::<Vec<_>>();
+        let png = crate::project::png_of(side as u32, side as u32, &rgba).unwrap();
+        assert!(plugins.set_picture_file(format!("{PAPER}.picture"), "black-white.png".into(), png));
+        assert!(plugins.set_slider(format!("{PAPER}.grain"), 1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.size"), 1.0).is_some());
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 1.0).is_some());
+        let palette = aged.then(|| crate::oil_render::spectral_fixture_pair()[0].clone());
+        let cure = aged.then(CureSettings::default);
+        let base = WetSettings {
+            drag: 0,
+            leveling: 0,
+            pickup: 0,
+            deposit: t::ONE,
+            stroke_load: 300_000,
+            continuous_contact: true,
+            ..WetSettings::default()
+        };
+        let sample = |x: f32, i: u32| PenSample {
+            x: x + f32::from(i as u16) * 0.8,
+            y: 80.,
+            pressure: 0.85,
+            tilt: 0.4,
+            orientation: 0.6,
+            roll: 0.,
+            time_ms: 100. + 4. * f64::from(i),
+        };
+        let stroke = |s: &crate::CanvasSession, x: f32| {
+            s.stroke_begin(PointerKind::Stylus, vec![sample(x, 0)]);
             // All actual accepted samples are now in Pending. The lift
             // carries no extra sample, so its settled builder is identical.
-            s.stroke_add((1..=12).map(|i|sample(x,i)).collect());
-            let (count,min,max)=s.wet_pending_paper_contact_support().expect("actual pending settled contact");
-            assert!(count>0,"paper plateau proof requires actual positive original contact");
-            let expected=if x==40.{0}else{t::ONE};
-            assert_eq!((min,max),(expected,expected),"actual nonzero settled footprint entirely in selected gate plateau");
+            s.stroke_add((1..=12).map(|i| sample(x, i)).collect());
+            let (count, min, max) = s.wet_pending_paper_contact_support().expect("actual pending settled contact");
+            assert!(count > 0, "paper plateau proof requires actual positive original contact");
+            let expected = if x == 40. { 0 } else { t::ONE };
+            assert_eq!(
+                (min, max),
+                (expected, expected),
+                "actual nonzero settled footprint entirely in selected gate plateau"
+            );
             eprintln!("WET PAPER ACTUAL CONTACT SUPPORT x={x} count={count} min={min} max={max}");
             s.stroke_end(Vec::new());
         };
-        let read=|s:&crate::CanvasSession|{
-            let mut st=s.shared.lock();
-            let st=&mut *st;let id=st.doc.current();
-            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
-            c.render(g,&mut st.doc,None);
-            let visible=c.read_layer(g,id).unwrap();
-            let raw=c.store(id).map(|store|store.planes.iter().map(|id|c.read_layer(g,*id).unwrap()).collect::<Vec<_>>());
-            (visible,raw)
+        let read = |s: &crate::CanvasSession| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let id = st.doc.current();
+            let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            c.render(g, &mut st.doc, None);
+            let visible = c.read_layer(g, id).unwrap();
+            let raw = c
+                .store(id)
+                .map(|store| store.planes.iter().map(|id| c.read_layer(g, *id).unwrap()).collect::<Vec<_>>());
+            (visible, raw)
         };
-        let mut controls=Vec::new();
-        for (enabled,x) in [(false,40.),(true,40.),(true,200.)]{
-            let s=new_canvas(&gpu,256,256);
-            let requested=WetSettings{native_paper_contact:true,..base};
-            if aged{assert!(!s.set_bound_wet_material_settings(requested,palette.clone(),cure));}
-            else{assert!(!s.set_wet_material_settings(Some(requested)));}
-            assert!(s.wet_material_settings().is_none(),"missing actual paper cannot activate the requested route");
+        let mut controls = Vec::new();
+        for (enabled, x) in [(false, 40.), (true, 40.), (true, 200.)] {
+            let s = new_canvas(&gpu, 256, 256);
+            let requested = WetSettings { native_paper_contact: true, ..base };
+            if aged {
+                assert!(!s.set_bound_wet_material_settings(requested, palette.clone(), cure));
+            } else {
+                assert!(!s.set_wet_material_settings(Some(requested)));
+            }
+            assert!(s.wet_material_settings().is_none(), "missing actual paper cannot activate the requested route");
             s.use_plugins(Arc::clone(&plugins));
             // Artwork-scoped controls reset on each newly adopted session.
-            assert!(plugins.set_slider(format!("{PAPER}.kind"),6.0).is_some());
-            assert!(plugins.set_slider(format!("{PAPER}.grain"),1.0).is_some());
-            assert!(plugins.set_slider(format!("{PAPER}.size"),1.0).is_some());
-            assert!(plugins.set_slider(format!("{PAPER}.tooth"),1.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.kind"), 6.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.grain"), 1.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.size"), 1.0).is_some());
+            assert!(plugins.set_slider(format!("{PAPER}.tooth"), 1.0).is_some());
             s.use_plugins(Arc::clone(&plugins));
-            let p=s.shared.lock().plugin_paper.clone().unwrap();
-            let gate=crate::oil_native_path::paper::PaperContact::new(&p).unwrap();
-            assert_eq!((gate.gate(40,80),gate.gate(200,80)),(0,t::ONE));
+            let p = s.shared.lock().plugin_paper.clone().unwrap();
+            let gate = crate::oil_native_path::paper::PaperContact::new(&p).unwrap();
+            assert_eq!((gate.gate(40, 80), gate.gate(200, 80)), (0, t::ONE));
             // Native picture owner folds the first 16 columns against
             // the opposite edge. Only true interior plateaus are constant.
             // The actual positive contact support is checked separately
             // immediately before lift, not guessed from these scanlines.
-            assert!(gate.gate(0,80)>0,"native periodic fold is not a black plateau");
-            for xx in 24..105{assert_eq!(gate.gate(xx,80),0);}
-            for xx in 160..240{assert_eq!(gate.gate(xx,80),t::ONE);}
-            s.set_brush_size(0.08);s.set_brush_opacity(0.8);
-            let original=s.current_brush();
-            let before=read(&s);let undo_before=s.info().can_undo;
-            let settings=WetSettings{native_paper_contact:enabled,..base};
-            if aged{assert!(s.set_bound_wet_material_settings(settings,palette.clone(),cure));}
-            else{assert!(s.set_wet_material_settings(Some(settings)));}
-            assert_eq!(read(&s),before);assert_eq!(s.current_brush(),original);
-            stroke(&s,x);
-            let got=read(&s);
-            if enabled&&x==40.{
-                assert_eq!(got,before);assert!(s.wet_material_receipt().is_none());
-                assert_eq!(s.info().can_undo,undo_before,"no contact means no new material history edit");
-            }else{
-                let receipt=s.wet_material_receipt().unwrap();assert!(receipt.deposited>0);
-                let stock=planes::validate_full(planes::Extent::new(256,256).unwrap(),got.1.as_ref().unwrap()).unwrap();
-                for i in 0..5{assert_eq!(stock.mobile[i]+stock.fixed[i]+u64::from(receipt.returned_stock[i]),u64::from(receipt.source[i]));}
-                if aged{
-                    let info=s.bound_wet_material_info().unwrap();
-                    assert!(info.aged);assert_eq!(info.palette.id(),palette.as_ref().unwrap().id());
+            assert!(gate.gate(0, 80) > 0, "native periodic fold is not a black plateau");
+            for xx in 24..105 {
+                assert_eq!(gate.gate(xx, 80), 0);
+            }
+            for xx in 160..240 {
+                assert_eq!(gate.gate(xx, 80), t::ONE);
+            }
+            s.set_brush_size(0.08);
+            s.set_brush_opacity(0.8);
+            let original = s.current_brush();
+            let before = read(&s);
+            let undo_before = s.info().can_undo;
+            let settings = WetSettings { native_paper_contact: enabled, ..base };
+            if aged {
+                assert!(s.set_bound_wet_material_settings(settings, palette.clone(), cure));
+            } else {
+                assert!(s.set_wet_material_settings(Some(settings)));
+            }
+            assert_eq!(read(&s), before);
+            assert_eq!(s.current_brush(), original);
+            stroke(&s, x);
+            let got = read(&s);
+            if enabled && x == 40. {
+                assert_eq!(got, before);
+                assert!(s.wet_material_receipt().is_none());
+                assert_eq!(s.info().can_undo, undo_before, "no contact means no new material history edit");
+            } else {
+                let receipt = s.wet_material_receipt().unwrap();
+                assert!(receipt.deposited > 0);
+                let stock =
+                    planes::validate_full(planes::Extent::new(256, 256).unwrap(), got.1.as_ref().unwrap()).unwrap();
+                for i in 0..5 {
+                    assert_eq!(
+                        stock.mobile[i] + stock.fixed[i] + u64::from(receipt.returned_stock[i]),
+                        u64::from(receipt.source[i])
+                    );
+                }
+                if aged {
+                    let info = s.bound_wet_material_info().unwrap();
+                    assert!(info.aged);
+                    assert_eq!(info.palette.id(), palette.as_ref().unwrap().id());
                     assert!(s.wet_cohort_receipt().unwrap().stroke.is_some());
                 }
-                assert_ne!(got,before);
-                assert!(s.undo().is_some());assert_eq!(read(&s),before);
-                assert!(s.redo().is_some());assert_eq!(read(&s),got);
+                assert_ne!(got, before);
+                assert!(s.undo().is_some());
+                assert_eq!(read(&s), before);
+                assert!(s.redo().is_some());
+                assert_eq!(read(&s), got);
                 controls.push(receipt.deposited);
-                if enabled{
+                if enabled {
                     // Exact current source changes while actual pen is down,
                     // not an artificial direct mutation of the raw owner.
-                    s.stroke_begin(PointerKind::Stylus,vec![sample(x,0)]);
-                    assert!(plugins.set_slider(format!("{PAPER}.tooth"),0.0).is_some());
+                    s.stroke_begin(PointerKind::Stylus, vec![sample(x, 0)]);
+                    assert!(plugins.set_slider(format!("{PAPER}.tooth"), 0.0).is_some());
                     s.use_plugins(Arc::clone(&plugins));
-                    s.stroke_add((1..12).map(|i|sample(x,i)).collect());
-                    s.stroke_end(vec![sample(x,12)]);
-                    assert_eq!(read(&s),got);
-                    assert!(s.take_wet_material_notice().is_some_and(|(msg,error)|error&&msg.contains("paper")||error&&msg.contains("cancel")));
-                    let save=folder(if aged{"wet-paper-native-aged"}else{"wet-paper-native-stock"});
+                    s.stroke_add((1..12).map(|i| sample(x, i)).collect());
+                    s.stroke_end(vec![sample(x, 12)]);
+                    assert_eq!(read(&s), got);
+                    assert!(
+                        s.take_wet_material_notice().is_some_and(
+                            |(msg, error)| error && msg.contains("paper") || error && msg.contains("cancel")
+                        )
+                    );
+                    let save = folder(if aged { "wet-paper-native-aged" } else { "wet-paper-native-stock" });
                     assert!(s.save_if_idle(text(&save)).unwrap());
-                    let peer=opened(&save,&gpu);assert_eq!(read(&peer),got);
+                    let peer = opened(&save, &gpu);
+                    assert_eq!(read(&peer), got);
                     assert!(peer.wet_material_settings().is_none());
                     std::fs::remove_dir_all(&save).unwrap();
                 }
             }
         }
-        assert_eq!(controls.len(),2);
-        assert_eq!(controls[0],controls[1],"same translated real pen has full contact in source white plateau");
-        assert_eq!(gpu.errors(),0);
-        let _=std::fs::remove_dir_all(&dir);
-        eprintln!("NATIVE WET PAPER CONTACT EXECUTED: aged={aged}, real plugin picture/pen, raw stock and stale controls");
+        assert_eq!(controls.len(), 2);
+        assert_eq!(controls[0], controls[1], "same translated real pen has full contact in source white plateau");
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "NATIVE WET PAPER CONTACT EXECUTED: aged={aged}, real plugin picture/pen, raw stock and stale controls"
+        );
     }
     #[test]
-    fn actual_native_wet_paper_contact_closes_black_and_preserves_white_stock(){
+    fn actual_native_wet_paper_contact_closes_black_and_preserves_white_stock() {
         actual_wet_paper_pen_case(false);
     }
     #[test]
-    #[ignore="needs original local CIE references for actual bound spectral material"]
-    fn actual_native_aged_wet_paper_contact_preserves_real_cohort_stock(){
+    #[ignore = "needs original local CIE references for actual bound spectral material"]
+    fn actual_native_aged_wet_paper_contact_preserves_real_cohort_stock() {
         actual_wet_paper_pen_case(true);
     }
 
@@ -6327,7 +6385,7 @@ mod tests {
         s.use_plugins(Arc::clone(&plugins));
         let made = t.elapsed();
         let given = paper_of(&s).unwrap();
-        let n = procraft_engine::textures::TEXTURE_SIZE;
+        let n = menrva_engine::textures::TEXTURE_SIZE;
         assert_eq!(given.tile.len(), n * n);
         assert_eq!((given.tile[100 * n + 60], given.tile[100 * n + 200]), (0, 255));
         // made once: asked again, the same tile kept
@@ -6369,7 +6427,7 @@ mod tests {
     /// What drawing Paper's tile costs (paper 3, the first ask after it is chosen), the best of
     /// five, printed; fails past 150 ms (drawn point by point it took 200 ms here, four times as
     /// long on a tablet). Run alone (other work on the machine slows it):
-    /// `cargo test -p procraft-core paper_tile_cost -- --ignored --nocapture`
+    /// `cargo test -p menrva-core paper_tile_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn paper_tile_cost() {
@@ -6514,7 +6572,7 @@ mod tests {
         assert_ne!(now_version, "1.1.0");
         assert!(switch_of(&now, &format!("{VIEW_TOOLS}.values")));
         crate::plugin_migrate_tests::settled(&now);
-        assert_eq!(now.hooks().view_look(), Some(procraft_gpu::GREY_LOOK));
+        assert_eq!(now.hooks().view_look(), Some(menrva_gpu::GREY_LOOK));
         assert!(!switch_of(&now, &format!("{VIEW_TOOLS}.smooth_zoom")));
         crate::plugin_migrate_tests::settled(&now);
         assert!(!now.hooks().view_smooth());
@@ -7061,7 +7119,7 @@ mod tests {
 
     /// What Finger pressure costs a sample, on the hook, with it on and a finger moving; and with it
     /// off, the list on the session: printed, and failing past 20 µs a sample (a 240 Hz pen sends one
-    /// every 4,000). Run alone, in release: `cargo test --release -p procraft-core
+    /// every 4,000). Run alone, in release: `cargo test --release -p menrva-core
     /// finger_pressure_sample_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -7222,11 +7280,11 @@ mod tests {
             assert!(set.brushes.iter().all(|b| b.setting(&row) == 1.0), "{row}");
             // the solid one plain (its file has no grain: read as the blank one, white all over),
             // the rest with one of the app's grains
-            let blank = |b: &procraft_engine::brush::Brush| {
+            let blank = |b: &menrva_engine::brush::Brush| {
                 b.grain.image.is_none() && b.grain.source.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == 255))
             };
             let grained =
-                |b: &procraft_engine::brush::Brush| !blank(b) && (b.grain.image.is_some() || b.grain.source.is_some());
+                |b: &menrva_engine::brush::Brush| !blank(b) && (b.grain.image.is_some() || b.grain.source.is_some());
             assert!(blank(&set.brushes[0]) && set.brushes[1..].iter().all(grained));
         }
         // again: nothing given again, nothing to read again; off, the set goes (see
@@ -8284,7 +8342,7 @@ mod tests {
         assert!(s.adjustment_end(true));
         let grey = shown(&s);
         assert!(grey[..3].iter().all(|c| c.abs_diff(128) <= 1), "half inverted: {grey:?}");
-        let kept = s.shared.lock().doc.layer(procraft_engine::document::LayerId(layer)).unwrap().filter.clone();
+        let kept = s.shared.lock().doc.layer(menrva_engine::document::LayerId(layer)).unwrap().filter.clone();
         assert_eq!(kept.map(|f| f.filter).as_deref(), Some(OLD_INVERT));
         // the feature off: it shows nothing, as any filter layer whose filter is off
         assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), false));

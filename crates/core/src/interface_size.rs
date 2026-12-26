@@ -57,8 +57,8 @@ pub fn interface_parts_fit(width: f32, height: f32, drop: f32, bar_needs: f32, s
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::geom::Affine;
-    use procraft_engine::view::View;
+    use menrva_engine::geom::Affine;
+    use menrva_engine::view::View;
 
     use super::{interface_parts_fit, most_for};
     use crate::{CanvasSession, InterfacePart, PenSample, PointerKind, TransformTouch};
@@ -66,7 +66,7 @@ mod tests {
     /// A session shown 1:1 at twice the pixels a point, the interface at `size`, in a transform of
     /// a box from (100, 100) to (500, 500) whose corners move on their own.
     fn transforming(size: f32) -> std::sync::Arc<CanvasSession> {
-        use procraft_engine::transform::{Transform, TransformMode};
+        use menrva_engine::transform::{Transform, TransformMode};
         let s = CanvasSession::new(1024, 1024);
         s.set_display_scale(2.0);
         s.set_interface_size(size);

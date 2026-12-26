@@ -209,8 +209,8 @@ impl Interface {
             list.push(Command::new(&group, &name, "", Target::Act(act)));
         }
         list.push(Command::new("Scientific color", "Scientific Atelier", "", Target::Act(Act::ScientificAtelier)));
-        for m in procraft_core::ViewStudy::ALL {
-            if m == procraft_core::ViewStudy::Off || showing.study_available {
+        for m in menrva_core::ViewStudy::ALL {
+            if m == menrva_core::ViewStudy::Off || showing.study_available {
                 list.push(Command::new("View study", m.label(), "", Target::Act(Act::Study(m))));
             }
         }
@@ -250,7 +250,7 @@ impl Interface {
                         {
                             self.toggle_bars(session);
                         }
-                        let command = procraft_core::AppCommand::Key { shortcut };
+                        let command = menrva_core::AppCommand::Key { shortcut };
                         if self.prefs.plugins.dispatch(command.clone()) {
                             self.key_shortcut(ctx, session, &session.info(), shortcut);
                             self.prefs.plugins.command_done(command);

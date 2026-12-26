@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use procraft_core::{CanvasSession, Plugins, configure, screen_profile};
-use procraft_gpu::{Gpu, wgpu};
+use menrva_core::{CanvasSession, Plugins, configure, screen_profile};
+use menrva_gpu::{Gpu, wgpu};
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -82,7 +82,7 @@ fn make_canvases(gpu: &Gpu, wake: winit::event_loop::EventLoopProxy<()>) -> Opti
         let fine = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.prepare_canvases())) {
             Ok(()) => gpu.errors() == errors && !gpu.is_lost(),
             Err(panic) => {
-                log::error!("the canvases' pipelines panicked: {}", procraft_gpu::panic_message(panic.as_ref()));
+                log::error!("the canvases' pipelines panicked: {}", menrva_gpu::panic_message(panic.as_ref()));
                 false
             }
         };
@@ -165,7 +165,7 @@ impl Screen {
             let started = Instant::now();
             let made =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Screen::on(&window, display, backend, last)))
-                    .unwrap_or_else(|panic| Err(format!("panicked: {}", procraft_gpu::panic_message(panic.as_ref()))));
+                    .unwrap_or_else(|panic| Err(format!("panicked: {}", menrva_gpu::panic_message(panic.as_ref()))));
             let name = Gpu::backend_name(backend);
             match made {
                 Ok(mut screen) => {
@@ -191,7 +191,7 @@ impl Screen {
     /// [`Screen::new`] on backend `backend`; one that isn't the `last` to try fails on any GPU
     /// error, a lost device or a surface it can't show.
     fn on(window: &Arc<Window>, display: &OwnedDisplayHandle, backend: usize, last: bool) -> Result<Screen, String> {
-        use procraft_core::{tr, trf};
+        use menrva_core::{tr, trf};
 
         // each stage timed in the log: on a slow driver, where a start stopped shows
         let ms = |since: Instant| since.elapsed().as_millis();
@@ -203,7 +203,7 @@ impl Screen {
             instance.create_surface(Arc::clone(&window)).map_err(|e| trf("the window's surface: {0}", &[("0", &e)]))?;
         log::info!("the backend's instance and the window's surface made in {} ms", ms(started));
         let gpu = Gpu::for_surface(instance, &surface).map_err(|e| e.to_string())?;
-        procraft_core::keep_device(&gpu);
+        menrva_core::keep_device(&gpu);
         let size = window.inner_size();
         let configured = Instant::now();
         let config = configure(&gpu, &surface, (size.width, size.height), INTERFACE_WIDE);
@@ -366,7 +366,7 @@ impl Screen {
     pub fn draw_pad(&mut self, pad: &CanvasSession, size: (u32, u32), started: Instant) -> egui::TextureId {
         let size = (size.0.max(1), size.1.max(1));
         let config = self.config.as_ref();
-        let screen = config.map_or(procraft_engine::profile::Profile::Srgb, screen_profile);
+        let screen = config.map_or(menrva_engine::profile::Profile::Srgb, screen_profile);
         if self.pad.as_ref().is_none_or(|p| p.size != size) {
             let device = &self.gpu.device;
             let texture = device.create_texture(&wgpu::TextureDescriptor {

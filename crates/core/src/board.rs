@@ -1,7 +1,7 @@
 //! The pictures laid in the artwork's own space, over the art and anywhere around it, for a plugin
 //! to lay and a person to arrange (version 2's `pictures.*`, `docs/plugins/v2.md`; the calls are in
 //! `plugin_board.rs`, the touches in `board/arrange.rs`). Where each lies is in the document
-//! ([`procraft_engine::board`]), so undo, a crop and a flip of the canvas carry it; its pixels are a
+//! ([`menrva_engine::board`]), so undo, a crop and a flip of the canvas carry it; its pixels are a
 //! file beside the layers, named by what is in it and written once; the GPU draws them over the
 //! canvas (`board.rs` there). They are no part of the artwork's picture: no export, thumbnail,
 //! time-lapse or pixel read has them.
@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use procraft_engine::board::{self, BoardPicture};
-use procraft_engine::document::Document;
-use procraft_engine::geom::{Affine, Vec2};
-use procraft_engine::profile::Profile;
-use procraft_gpu::{BoardQuad, BoardShown, BoardTexture, Gpu, board_texture_bytes};
+use menrva_engine::board::{self, BoardPicture};
+use menrva_engine::document::Document;
+use menrva_engine::geom::{Affine, Vec2};
+use menrva_engine::profile::Profile;
+use menrva_gpu::{BoardQuad, BoardShown, BoardTexture, Gpu, board_texture_bytes};
 
 use crate::{CanvasSession, State};
 
@@ -175,8 +175,8 @@ pub(crate) fn decoded(bytes: &[u8], most: u32) -> Option<Decoded> {
 
 /// The table taking colours in profile `icc` to sRGB's; none for one that isn't an RGB profile, or
 /// whose colours are sRGB's already.
-fn to_srgb(icc: &[u8]) -> Option<procraft_engine::cms::Lut> {
-    use procraft_engine::cms;
+fn to_srgb(icc: &[u8]) -> Option<menrva_engine::cms::Lut> {
+    use menrva_engine::cms;
     let from = cms::IccProfile::parse(icc).filter(|p| p.space == cms::Space::Rgb)?;
     let to = cms::builtin(Profile::Srgb);
     let same = [[0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9], [0.5, 0.5, 0.5], [0.2, 0.6, 0.8]]
@@ -191,7 +191,7 @@ fn encoded(width: u32, height: u32, rgba: &[u8], photo: bool) -> Option<Vec<u8>>
     let pixels = rgba.as_chunks::<4>().0;
     if photo && pixels.iter().all(|p| p[3] == 255) {
         let rgb: Vec<u8> = pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        return Some(procraft_engine::jpeg::encode(&rgb, width, height, PHOTO_QUALITY));
+        return Some(menrva_engine::jpeg::encode(&rgb, width, height, PHOTO_QUALITY));
     }
     crate::project::png_of(width, height, rgba).ok()
 }
@@ -845,14 +845,14 @@ impl CanvasSession {
         };
         // (in the middle of what the interface leaves clear, not of the window)
         let by = Vec2::new((left - right) / 2.0, (top - bottom) / 2.0);
-        let to = procraft_engine::view::View::from_affine(to.to_screen().then(Affine::translate(by)));
+        let to = menrva_engine::view::View::from_affine(to.to_screen().then(Affine::translate(by)));
         st.view_motion = Some(crate::ViewMotion { from, to, start: Instant::now(), curve: crate::ViewCurve::Settle });
         self.shared.frame(&mut st);
     }
 
     /// What is painted of layer `id` as a picture to lay; none if nothing is.
     pub(crate) fn board_of_layer(&self, id: u64) -> Option<Kept> {
-        let layer = procraft_engine::document::LayerId(id);
+        let layer = menrva_engine::document::LayerId(id);
         let (doc, rect, part) = {
             let mut guard = self.shared.lock_finished();
             let st = &mut *guard;

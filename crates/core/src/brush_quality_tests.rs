@@ -244,8 +244,8 @@ fn a_round_tip_drawn_by_its_formula_edges_as_the_disc_picture_does() {
             b.shape.image = None;
             b.shape.source = None;
             b.hardness = 1.0;
-            b.max_size *= procraft_engine::textures::HARD_ROUND_SHARE;
-            b.min_size *= procraft_engine::textures::HARD_ROUND_SHARE;
+            b.max_size *= menrva_engine::textures::HARD_ROUND_SHARE;
+            b.min_size *= menrva_engine::textures::HARD_ROUND_SHARE;
         }
         assert!(s.select_brush(i, j));
         s.set_color(0.0, 0.0, 0.0);
@@ -388,11 +388,11 @@ fn pieces(a: &[u8], side: usize) -> (usize, usize) {
 /// 38 pieces, 51 and 31 specks turned; exactly, one piece each and no specks.)
 #[test]
 fn a_squashed_fur_shape_shows_no_more_specks_than_it_has() {
-    use procraft_engine::brushfile::{self, Texture};
-    use procraft_engine::document::Document;
-    use procraft_engine::geom::Vec2;
-    use procraft_engine::stroke::Stamp;
-    use procraft_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
+    use menrva_engine::brushfile::{self, Texture};
+    use menrva_engine::document::Document;
+    use menrva_engine::geom::Vec2;
+    use menrva_engine::stroke::Stamp;
+    use menrva_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
     const QUAD_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let Some(path) = std::env::var_os("PROCRAFT_FUR_BRUSH") else { return };
     let Ok(bytes) = std::fs::read(path) else { return };

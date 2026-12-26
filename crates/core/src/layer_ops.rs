@@ -1,9 +1,9 @@
 //! A layer's own actions from its options: selecting what is on it, copying it, filling it with the
 //! colour, inverting it, and making it the reference layer.
 
-use procraft_engine::document::LayerId;
-use procraft_engine::geom::IRect;
-use procraft_engine::selection::Mask;
+use menrva_engine::document::LayerId;
+use menrva_engine::geom::IRect;
+use menrva_engine::selection::Mask;
 
 use crate::layers::ThumbnailImage;
 use crate::{CanvasSession, State};
@@ -51,7 +51,7 @@ impl State {
 
     /// [`State::layer_part`] started: the copy queued (everything queued drawn first), its pixels
     /// waited for once the lock is let go.
-    pub(crate) fn start_layer_part(&mut self, id: LayerId, rect: IRect) -> Option<procraft_gpu::Readback> {
+    pub(crate) fn start_layer_part(&mut self, id: LayerId, rect: IRect) -> Option<menrva_gpu::Readback> {
         self.finish_stroke();
         self.settle();
         self.flush();
@@ -100,7 +100,7 @@ pub(crate) fn mask_rect(mask: &Mask) -> Option<IRect> {
 }
 
 /// The rectangle around the pixels of a picture `width` wide (RGBA) that aren't clear; none when
-/// all are (as the GPU's [`procraft_gpu::Canvas::painted_boxes`] finds a layer's).
+/// all are (as the GPU's [`menrva_gpu::Canvas::painted_boxes`] finds a layer's).
 pub(crate) fn painted_rect(pixels: &[u8], width: u32) -> Option<IRect> {
     let row_len = width as usize * 4;
     if row_len == 0 {

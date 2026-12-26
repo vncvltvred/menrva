@@ -30,15 +30,19 @@
 let
   release = lib.importJSON ./release.json;
   inherit (release) version;
+  assetStem = release.assetStem or "procraft";
+  repository = release.repository or "bearcraft-studios/procraft";
   arch = stdenv.hostPlatform.parsed.cpu.name;
 in
+assert builtins.elem assetStem [ "procraft" "menrva" ];
+assert builtins.match "[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}" repository != null;
 stdenv.mkDerivation {
-  pname = "procraft";
+  pname = assetStem;
   inherit version;
 
   src = fetchurl {
-    url = "https://github.com/bearcraft-studios/procraft/releases/download/v${version}/procraft-${version}-linux-${arch}.tar.gz";
-    sha256 = release.sha256.${arch} or (throw "ProCraft has no Linux release for ${arch}");
+    url = "https://github.com/${repository}/releases/download/v${version}/${assetStem}-${version}-linux-${arch}.tar.gz";
+    sha256 = release.sha256.${arch} or (throw "${assetStem} has no Linux release for ${arch}");
   };
 
   nativeBuildInputs = [
@@ -102,8 +106,8 @@ stdenv.mkDerivation {
 
   meta = {
     description = "Painting app with brushes, layers, adjustments, text and animation";
-    homepage = "https://github.com/bearcraft-studios/procraft";
-    changelog = "https://github.com/bearcraft-studios/procraft/releases/tag/v${version}";
+    homepage = "https://github.com/${repository}";
+    changelog = "https://github.com/${repository}/releases/tag/v${version}";
     license = with lib.licenses; [
       mit
       asl20
@@ -113,6 +117,6 @@ stdenv.mkDerivation {
       "x86_64-linux"
       "aarch64-linux"
     ];
-    mainProgram = "procraft";
+    mainProgram = assetStem;
   };
 }

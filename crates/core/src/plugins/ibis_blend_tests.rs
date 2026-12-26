@@ -21,7 +21,7 @@ fn blending(mix: f32, wet: f32, drag: f32) -> Vec<u8> {
 /// "Tears" made a brush of type `kind` in blend mode normal, its unpacked code (and where in it what
 /// follows its name starts) handed to `change`: a picture of its code.
 pub(super) fn tears(kind: u16, change: impl FnOnce(&mut [u8], usize)) -> Vec<u8> {
-    let code = procraft_engine::base64::decode(TEARS).unwrap();
+    let code = menrva_engine::base64::decode(TEARS).unwrap();
     let mut b = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
     let named = usize::from(u16::from_be_bytes([b[0xc4], b[0xc5]]));
     let blend_at = 0xc6 + named + if named > 0 { 2 } else { 0 };
@@ -46,15 +46,15 @@ pub(super) fn tears(kind: u16, change: impl FnOnce(&mut [u8], usize)) -> Vec<u8>
 /// A canvas on the GPU (as `kind` says: with compute passes, or without them), its brushes drawn by
 /// `plugins` if given (else as the app reads them).
 fn session(kind: &str, plugins: Option<&Arc<crate::Plugins>>) -> Option<Arc<crate::CanvasSession>> {
-    let gpu = procraft_gpu::Gpu::headless().ok()?;
+    let gpu = menrva_gpu::Gpu::headless().ok()?;
     if kind == "fragments" {
-        gpu.emulate_window_fault(procraft_gpu::WindowFault::ComputeIdle);
+        gpu.emulate_window_fault(menrva_gpu::WindowFault::ComputeIdle);
     }
     let s = crate::CanvasSession::new(200, 120);
     {
         let mut st = s.shared.lock();
         st.window_size = (200, 120);
-        st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+        st.view = Some(menrva_engine::view::View::fit((200, 120), (200, 120)));
         st.gpu = Some(gpu);
         st.ensure_canvas();
     }
@@ -82,11 +82,11 @@ fn drawn(s: &crate::CanvasSession, colour: [f32; 3], halves: [bool; 2]) -> Vec<[
     let layer = s.add_layer();
     {
         let mut st = s.shared.lock();
-        let id = procraft_engine::document::LayerId(layer);
+        let id = menrva_engine::document::LayerId(layer);
         let half = |c: [u8; 3]| [c[0], c[1], c[2], 255].repeat(100 * 120);
         for (painted, colour, x) in [(halves[0], RED, 0), (halves[1], BLUE, 100)] {
             if painted {
-                st.rewrite_layer(id, procraft_engine::geom::IRect::new(x, 0, x + 100, 120), half(colour));
+                st.rewrite_layer(id, menrva_engine::geom::IRect::new(x, 0, x + 100, 120), half(colour));
             }
         }
     }
@@ -105,7 +105,7 @@ fn drawn(s: &crate::CanvasSession, colour: [f32; 3], halves: [bool; 2]) -> Vec<[
         s.stroke_add((x..x + 3).map(|x| at(x as f32)).collect());
     }
     s.stroke_end(vec![]);
-    let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+    let px = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
     (0..200).map(|x| [0, 1, 2, 3].map(|k| px[(60 * 200 + x) * 4 + k])).collect()
 }
 

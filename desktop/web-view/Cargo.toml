@@ -1,5 +1,5 @@
 [package]
-name = "procraft-web-view"
+name = "menrva-web-view"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -44,13 +44,13 @@ impl Held {
 /// ordinary opener's historical fail-open lock behavior. Hold the same
 /// artwork lock from before reading through final archive publication.
 pub(crate) fn hold_native_backup(dir:&str,locks:&Path)->Result<File,String>{
-    let refuse=|e:std::io::Error|format!("{}: {e}",procraft_core::tr("Can't lock the saved artwork for native backup"));
+    let refuse=|e:std::io::Error|format!("{}: {e}",menrva_core::tr("Can't lock the saved artwork for native backup"));
     std::fs::create_dir_all(locks).map_err(refuse)?;
     let lock=File::options().read(true).write(true).create(true).truncate(false)
         .open(locks.join(lock_name(dir))).map_err(refuse)?;
     match lock.try_lock(){
         Ok(())=>Ok(lock),
-        Err(TryLockError::WouldBlock)=>Err(procraft_core::tr("Close the artwork in the other ProCraft window before making its native backup.").to_owned()),
+        Err(TryLockError::WouldBlock)=>Err(menrva_core::tr("Close the artwork in the other Menrva window before making its native backup.").to_owned()),
         Err(TryLockError::Error(e))=>Err(refuse(e)),
     }
 }
@@ -155,7 +155,7 @@ impl Brushes {
                 if let Err(e) = copy_folder(&dir, &copy) {
                     log::warn!("the brush library couldn't be copied whole for this window: {e}");
                 }
-                log::info!("the brush library is another ProCraft's: this one paints with a copy of it");
+                log::info!("the brush library is another Menrva's: this one paints with a copy of it");
                 return Self { dir: copy, copied: true, _lock: own };
             }
             Ok((Err(TryLockError::Error(e)), _)) | Err(e) => {

@@ -50,7 +50,7 @@ enum Waits {
 /// What a stroke is drawn with, as it was when its pen came down.
 #[derive(Clone, Copy)]
 struct PenDown {
-    view: Option<procraft_engine::view::View>,
+    view: Option<menrva_engine::view::View>,
     tool: ToolKind,
     assist: bool,
     color: [f32; 3],

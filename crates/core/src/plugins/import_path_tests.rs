@@ -34,7 +34,7 @@ fn changed(name: &str, change: impl FnOnce(&mut Value)) -> Vec<u8> {
     // unchanged, its text as it was, byte for byte
     let text =
         if manifest == was { package.manifest_text().to_vec() } else { serde_json::to_vec_pretty(&manifest).unwrap() };
-    let mut zip = procraft_engine::zip::ZipWriter::new();
+    let mut zip = menrva_engine::zip::ZipWriter::new();
     let name = if package.manifest.api > 0 { crate::plugin_v2::MANIFEST } else { plugin_file::MANIFEST };
     zip.add(name, &text);
     for (path, data) in &package.files {

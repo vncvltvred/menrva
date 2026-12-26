@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use procraft_core::{PluginHeader, PluginRequest, PluginResponse, RegistryNetwork};
+use menrva_core::{PluginHeader, PluginRequest, PluginResponse, RegistryNetwork};
 
 /// The most bytes of an answer: a plugin file's most.
 const MOST_BODY: u64 = 32 << 20;
@@ -108,9 +108,9 @@ pub(crate) mod fixture {
     use std::sync::Mutex;
 
     /// Nowhere to read the store from: nothing leaves this computer.
-    pub fn nowhere() -> procraft_core::RegistrySources {
+    pub fn nowhere() -> menrva_core::RegistrySources {
         let nowhere = "http://127.0.0.1:9".to_owned();
-        procraft_core::RegistrySources {
+        menrva_core::RegistrySources {
             repo: "example/list".to_owned(),
             web: nowhere.clone(),
             list: format!("{nowhere}/plugins.json"),

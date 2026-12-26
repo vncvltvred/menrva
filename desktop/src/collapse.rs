@@ -3,7 +3,7 @@
 //! where each goes and what is collapsed; this draws it and hears the taps.
 
 use egui::{Id, Rect, Sense, Vec2, pos2, vec2};
-use procraft_core::{EdgeCollapse, LayoutRect, WindowEdge};
+use menrva_core::{EdgeCollapse, LayoutRect, WindowEdge};
 
 use crate::look::{argb, pc};
 

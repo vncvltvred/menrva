@@ -1,6 +1,6 @@
 """Draws ProCraft's own interface icons from plain geometry (docs/icons/STYLE_GUIDE.md), takes in the
 ones contributors drew (assets/icons/contributed/), and puts them in place: an SVG master per icon
-(assets/icons/procraft/<name>.svg, a 24-unit grid), and its path data, scaled into its slot
+(assets/icons/menrva/<name>.svg, a 24-unit grid), and its path data, scaled into its slot
 (assets/icons/slots.tsv), in Icons.kt. The plugins' own icons (PLUGIN_ICONS) go the same way into
 their folders: a master in plugins/<plugin>/icons/<key>.svg, and its path data, on the grid, into the
 manifest's menu choice of that key.
@@ -19,7 +19,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MASTERS = os.path.join(ROOT, 'assets', 'icons', 'procraft')
+MASTERS = os.path.join(ROOT, 'assets', 'icons', 'menrva')
 SLOTS = os.path.join(ROOT, 'assets', 'icons', 'slots.tsv')
 ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'io', 'github',
                      'artcraftandroid', 'procraft', 'ui', 'Icons.kt')

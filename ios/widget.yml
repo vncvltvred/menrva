@@ -18,11 +18,11 @@
 # Without the widget's profile, sign-ipa.sh signs the app without its widget. Without the group,
 # the app keeps no picture and the widget shows the app's mark.
 targets:
-  ProCraft:
+  Menrva:
     dependencies:
       - target: RecentWidget
     entitlements:
-      path: Generated/ProCraft.entitlements
+      path: Generated/Menrva.entitlements
       properties:
         com.apple.security.application-groups:
           - group.io.github.artcraftandroid.procraft

@@ -1,6 +1,6 @@
 use egui::scroll_area::{DragScroll, ScrollAreaOutput, ScrollBarVisibility, ScrollSource};
 use egui::{AsIdSalt, IdSalt, MouseWheelSource, PointerButton, Rect, Sense, Ui, UiKind, Vec2, Vec2b};
-use procraft_core::{
+use menrva_core::{
     ScrollMotion, scroll_drag, scroll_drag_velocity, scroll_fling_velocity, scroll_motion, scroll_motion_at,
 };
 

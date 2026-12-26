@@ -4,7 +4,7 @@
 //! slider dragged, a size typed) is one step until another kind of change is made or the touch is
 //! let go ([`CanvasSession::editor_let_go`]).
 
-use procraft_engine::guide::Guide;
+use menrva_engine::guide::Guide;
 
 use crate::{CanvasSession, State};
 

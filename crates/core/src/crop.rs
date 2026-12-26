@@ -2,9 +2,9 @@
 //! resampled; the canvas from before is kept, history and all, and undoing past the new canvas's
 //! first step puts it back.
 
-use procraft_engine::crop::{crop, resample};
-use procraft_engine::view::View;
-use procraft_gpu::{Canvas, Gpu};
+use menrva_engine::crop::{crop, resample};
+use menrva_engine::view::View;
+use menrva_gpu::{Canvas, Gpu};
 
 use crate::layers::CANVAS_LAYERS;
 use crate::{CanvasSession, State};
@@ -21,9 +21,9 @@ const LOST_SAID: &str = crate::message!(
 const SMUDGE_SAID: &str = crate::message!("There isn't enough graphics memory to smudge on this canvas.");
 
 /// What the apps tell when a crop couldn't be made.
-fn crop_failure_said(e: &procraft_gpu::GpuError) -> String {
+fn crop_failure_said(e: &menrva_gpu::GpuError) -> String {
     match e {
-        procraft_gpu::GpuError::Lost => crate::tr(LOST_SAID),
+        menrva_gpu::GpuError::Lost => crate::tr(LOST_SAID),
         _ => crate::tr("The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed."),
     }
     .to_owned()
@@ -46,13 +46,13 @@ enum Across {
 fn cropped(
     gpu: &Gpu,
     old: &Canvas,
-    doc: &procraft_engine::document::Document,
-    ids: &[procraft_engine::document::LayerId],
-    c: &procraft_engine::crop::Crop,
+    doc: &menrva_engine::document::Document,
+    ids: &[menrva_engine::document::LayerId],
+    c: &menrva_engine::crop::Crop,
     (sw, sh): (u32, u32),
     budget: u64,
     across: Across,
-) -> Result<Box<Canvas>, procraft_gpu::GpuError> {
+) -> Result<Box<Canvas>, menrva_gpu::GpuError> {
     let mut canvas = Box::new(Canvas::unfilled(gpu, doc)?);
     canvas.set_resident_budget(budget);
     for &id in ids {
@@ -147,7 +147,7 @@ impl CanvasSession {
         // CPU and kept compressed until needed
         let budget = old.resident_budget();
         let per = u64::from(c.width) * u64::from(c.height) * 4;
-        let resident = ids.len().min(procraft_gpu::most_resident(budget, c.width, c.height)) as u64;
+        let resident = ids.len().min(menrva_gpu::most_resident(budget, c.width, c.height)) as u64;
         let short = |layers: u64| crate::device::short_of_memory((layers + CANVAS_LAYERS) * per);
         let ways: Vec<Across> = [(Across::Gpu, !short(resident)), (Across::Compressed, !short(0))]
             .into_iter()
@@ -156,16 +156,16 @@ impl CanvasSession {
             .collect();
         if ways.is_empty() {
             log::error!("cropping: {} layers of {per} bytes won't fit in the memory free", resident);
-            st.crop_edit.failure = Some(crop_failure_said(&procraft_gpu::GpuError::OutOfMemory(String::new())));
+            st.crop_edit.failure = Some(crop_failure_said(&menrva_gpu::GpuError::OutOfMemory(String::new())));
             return false;
         }
         // the new canvas made beside the old, which stays as it is unless every layer went across
         // as it should: a texture the GPU had no memory for would otherwise come over empty
-        let mut made = Err(procraft_gpu::GpuError::Failed("not tried".to_owned()));
+        let mut made = Err(menrva_gpu::GpuError::Failed("not tried".to_owned()));
         for way in ways {
             made = gpu.checked(|| cropped(gpu, old, &doc, &ids, &c, (sw, sh), budget, way)).and_then(|made| made);
             match &made {
-                Ok(_) | Err(procraft_gpu::GpuError::Lost) => break,
+                Ok(_) | Err(menrva_gpu::GpuError::Lost) => break,
                 Err(e) => {
                     log::warn!("cropping {way:?}: {e}");
                     // memory may be short: the buffers kept for reads go
@@ -293,7 +293,7 @@ impl CanvasSession {
     /// window's middle, as crop does so its frame's handles can be reached. The canvas shrinks
     /// into place over [`CROP_SHRINK_SECONDS`], slowing to a stop.
     pub fn fit_canvas_scaled(&self, scale: f32) {
-        use procraft_engine::geom::{Affine, Vec2};
+        use menrva_engine::geom::{Affine, Vec2};
         let scale = if scale.is_finite() { scale.clamp(0.05, 1.0) } else { 1.0 };
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -376,8 +376,8 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::view::View;
-    use procraft_gpu::{Gpu, wgpu};
+    use menrva_engine::view::View;
+    use menrva_gpu::{Gpu, wgpu};
 
     use crate::{CanvasSession, PenSample, PointerKind};
 
@@ -595,7 +595,7 @@ mod tests {
             }
             assert!(fits.crop_canvas(x, 10.0, 80.0, 70.0, angle, false, 0, 0));
             assert!(parks.crop_canvas(x, 10.0, 80.0, 70.0, angle, false, 0, 0));
-            assert_eq!(parks.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(2));
+            assert_eq!(parks.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::parked_layers), Some(2));
             let ((parked, size), (resident, resident_size)) = (contents(&parks), contents(&fits));
             assert_eq!((parked.len(), size), (resident.len(), resident_size));
             for (a, b) in parked.iter().zip(&resident) {
@@ -630,7 +630,7 @@ mod tests {
             assert!(FAILING.with(|f| f.borrow().is_empty()), "the GPU's way was tried first");
             assert!(gpu_way.crop_canvas(x, 10.0, 80.0, 70.0, angle, false, 0, 0));
             assert_eq!(cpu_way.take_failure(), None);
-            assert_eq!(cpu_way.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(3));
+            assert_eq!(cpu_way.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::parked_layers), Some(3));
             alike(&cpu_way, &gpu_way, most);
             assert!(cpu_way.undo().is_some() && gpu_way.undo().is_some());
             assert_eq!(contents(&cpu_way), contents(&gpu_way));
@@ -649,7 +649,7 @@ mod tests {
         crate::device::MEMORY_FREE.with(|f| f.set(None));
         assert!(roomy.crop_canvas(10.0, 10.0, 60.0, 50.0, 0.0, true, 2000, 2000));
         assert_eq!(short.take_failure(), None);
-        assert_eq!(short.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(3));
+        assert_eq!(short.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::parked_layers), Some(3));
         alike(&short, &roomy, 1);
     }
 
@@ -661,8 +661,8 @@ mod tests {
     /// with them. Undone, the guide is as it was; redone, moved again.
     #[test]
     fn a_crop_takes_the_drawing_guide_with_the_picture() {
-        use procraft_engine::geom::Vec2;
-        use procraft_engine::guide::GuideKind;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::guide::GuideKind;
         let Some(s) = painted(120) else { return };
         {
             let mut st = s.shared.lock();
@@ -678,7 +678,7 @@ mod tests {
         let (rect, turn, size) = ([20.0, 30.0, 80.0, 60.0], 0.25, (160, 120));
         assert!(s.crop_canvas(rect[0], rect[1], rect[2], rect[3], turn, true, size.0, size.1));
         assert_eq!(contents(&s).1, size);
-        let c = procraft_engine::crop::crop(rect, turn, Some(size));
+        let c = menrva_engine::crop::crop(rect, turn, Some(size));
         let after = s.shared.lock().doc.guide.clone();
         let back = |[x, y]: [f32; 2]| {
             let p = c.to_old.apply(Vec2::new(x, y));
@@ -735,16 +735,16 @@ mod tests {
             (-20.0, 0.0, Some((40, 30)), 1),
         ];
         for (x, angle, size, most) in crops {
-            let c = procraft_engine::crop::crop([x, 10.0, 80.0, 70.0], angle, size);
+            let c = menrva_engine::crop::crop([x, 10.0, 80.0, 70.0], angle, size);
             let (w, h) = size.unwrap_or((0, 0));
             assert!(s.crop_canvas(x, 10.0, 80.0, 70.0, angle, size.is_some(), w, h));
             assert_eq!(s.take_failure(), None);
             // made on the GPU, every layer there: not the way through the CPU kept for when that fails
-            assert_eq!(s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::parked_layers), Some(0));
+            assert_eq!(s.shared.lock().canvas.as_deref().map(menrva_gpu::Canvas::parked_layers), Some(0));
             let (after, made) = contents(&s);
             assert_eq!(made, (c.width, c.height));
             for (was, is) in before.0.iter().zip(&after) {
-                let expected = procraft_engine::crop::resample(was, 120, 120, &c);
+                let expected = menrva_engine::crop::resample(was, 120, 120, &c);
                 assert_eq!(expected.len(), is.len());
                 let off = expected.iter().zip(is).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
                 assert!(off <= most, "{off} levels off at {x}, {angle}, {size:?}");

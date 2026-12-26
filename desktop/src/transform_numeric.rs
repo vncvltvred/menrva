@@ -2,10 +2,10 @@
 //! on a node, "Dimensions" (the box's width and height, linked or not) or "Rotation" (its angle),
 //! typed on a keypad. Each key changes the box at once; a tap outside closes it.
 
-use procraft_core::tr;
+use menrva_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Ui, pos2, vec2};
-use procraft_core::{CanvasSession, TransformBox};
+use menrva_core::{CanvasSession, TransformBox};
 
 use crate::icons;
 use crate::look::{Look, Weight, argb, pc, text};

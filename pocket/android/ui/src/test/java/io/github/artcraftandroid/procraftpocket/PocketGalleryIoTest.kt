@@ -14,6 +14,8 @@ class PocketGalleryIoTest {
         assertEquals("Untitled_Artwork", sharedArtworkName("  "))
         assertEquals("Sky_at_dusk", sharedArtworkName("Sky at dusk/"))
         assertEquals(listOf("ProCraft", "PSD", "PDF", "JPEG", "PNG", "TIFF"), GALLERY_SHARE_FORMATS)
+        assertEquals(listOf("Menrva", "PSD", "PDF", "JPEG", "PNG", "TIFF"),
+            GALLERY_SHARE_FORMATS.map { io.github.artcraftandroid.procraft.brandFormatLabel(it) })
         assertEquals(listOf("procraft", "psd", "pdf", "jpg", "png", "tiff"), GALLERY_SHARE_FORMATS.map(::shareExtension))
         // two artworks of one name don't overwrite each other
         val first = freeName("Untitled_Artwork", "png", emptySet())

@@ -1,7 +1,7 @@
 //! Artworks on GPUs that offer less than most: an old Mali's limits (#412).
 
-use procraft_engine::brush::{Brush, Rendering};
-use procraft_gpu::{Gpu, wgpu};
+use menrva_engine::brush::{Brush, Rendering};
+use menrva_gpu::{Gpu, wgpu};
 
 use crate::tests::sample;
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
@@ -189,7 +189,7 @@ fn a_layer_s_opacity_dragged_on_an_old_mali_keeps_its_device_and_its_memory() {
     let started = std::time::Instant::now();
     let draw = |s: &CanvasSession| {
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        s.draw(&view, format, size, procraft_engine::profile::Profile::Srgb, started);
+        s.draw(&view, format, size, menrva_engine::profile::Profile::Srgb, started);
     };
     let dir = std::env::temp_dir().join(format!("procraft-opacity-lapse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use procraft_gpu::{Gpu, GpuError};
+use menrva_gpu::{Gpu, GpuError};
 
 use crate::{CanvasSession, Shared, device};
 
@@ -86,7 +86,7 @@ impl Shared {
         let started = std::time::Instant::now();
         // a panic (in a driver's wrapper, say) is what went wrong making it, for the window to take
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_canvas_untold_on(Some(gpu))))
-            .unwrap_or_else(|panic| Err(GpuError::Failed(procraft_gpu::panic_message(panic.as_ref()).to_owned())));
+            .unwrap_or_else(|panic| Err(GpuError::Failed(menrva_gpu::panic_message(panic.as_ref()).to_owned())));
         match &made {
             Ok(()) => log::info!("the canvas made ahead of its window in {} ms", started.elapsed().as_millis()),
             Err(e) => log::warn!("the canvas couldn't be made ahead of its window: {e}"),
@@ -141,8 +141,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use procraft_engine::view::View;
-    use procraft_gpu::{Gpu, GpuError, wgpu};
+    use menrva_engine::view::View;
+    use menrva_gpu::{Gpu, GpuError, wgpu};
 
     use crate::{CanvasSession, Shared};
 

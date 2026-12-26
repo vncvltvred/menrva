@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 
-use procraft_engine::geom::{IRect, Vec2};
+use menrva_engine::geom::{IRect, Vec2};
 
 use super::{
     Canvas, Kept, LAYER_FORMAT, SLOT, SMUDGE_UNIFORM_SIZE, SmudgeUniform, StampInstance, UniformData, copy_at, extent,
@@ -1689,7 +1689,7 @@ impl Canvas {
 
     /// The textures the open smudge stroke changes besides the one it works in: laying paint into
     /// its layer's store, the layer itself and the store's height.
-    pub(super) fn smudge_also(&self) -> Vec<procraft_engine::document::LayerId> {
+    pub(super) fn smudge_also(&self) -> Vec<menrva_engine::document::LayerId> {
         let Some(smudge) = self.smudge.as_ref() else { return Vec::new() };
         smudge.store.as_ref().map_or_else(Vec::new, |s| vec![smudge.layer, s.planes[1]])
     }
