@@ -103,10 +103,23 @@ fn exact_routes(p:Option<Arc<crate::spectral_palette::Palette>>){
     assert_eq!(actual(&s,upper),Some(wet.clone()));assert!(s.wet_material_settings().is_some());
     assert!(s.ungroup(group));assert_eq!(actual(&s,upper),Some(wet.clone()));
     assert!(s.wet_material_settings().is_some());
-    let group=s.combine_down(upper).unwrap();let flat=s.flatten_group(group).unwrap();
+    let group=s.combine_down(upper).unwrap();assert_eq!(active(&s),vec![upper]);
+    let grouped=s.layers();
+    let history=|s:&CanvasSession|s.shared.lock().canvas.as_ref().unwrap().history_at();
+    let before=history(&s);assert_eq!(before.1,0);
+    let flat=s.flatten_group(group).unwrap();
     assert!(active(&s).is_empty());close_assert(&s);assert!(actual(&s,flat).is_none());
-    assert!(s.undo().is_some());assert_eq!(active(&s),vec![upper]);assert_eq!(actual(&s,upper),Some(wet.clone()));
-    assert!(s.redo().is_some());assert!(active(&s).is_empty());
+    let flattened=s.layers();let flat_pixels=s.copy_layer_contents(flat).unwrap();
+    let made=history(&s);assert_eq!(made,(before.0+1,0,before.2+1));
+    // Flatten used to queue an unnamed GPU step; undo could move history
+    // while returning None. Require the actual localized action name as
+    // well as the independent step, row and complete material receipts.
+    assert_eq!(s.undo().as_deref(),Some("Flatten"));
+    assert_eq!(active(&s),vec![upper]);assert_eq!(actual(&s,upper),Some(wet.clone()));
+    assert_eq!(s.layers(),grouped);assert_eq!(history(&s),(before.0,1,made.2));
+    assert_eq!(s.redo().as_deref(),Some("Flatten"));assert!(active(&s).is_empty());
+    assert_eq!(s.layers(),flattened);assert_eq!(s.copy_layer_contents(flat).unwrap(),flat_pixels);
+    assert_eq!(history(&s),made);
 
     // Actual row Delete, and picked group deletion; no material gets
     // transferred merely because a layer next to it has become current.

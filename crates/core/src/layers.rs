@@ -889,6 +889,7 @@ impl CanvasSession {
         let prior_current = before.current();
         let layer = st.doc.flatten(LayerId(id))?;
         if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("Flatten"));
             canvas.flatten_group(LayerId(id), layer, before);
         }
         st.finish_oil_layer_structure(&affected, prior_current);

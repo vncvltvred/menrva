@@ -93,7 +93,18 @@ fn locked_routes(p:Option<Arc<crate::spectral_palette::Palette>>){
     // its active store while absent.
     let before=snapshot(&s,child);
     let flattened=s.flatten_group(outer).unwrap();assert!(![a,b,child,mask,inner,outer].contains(&flattened));
-    assert!(s.undo().is_some());equal_material(&snapshot(&s,child),&before);
+    let flat_pixels=s.copy_layer_contents(flattened).unwrap();
+    {let st=s.shared.lock();let c=st.canvas.as_ref().unwrap();
+        assert!(c.store(LayerId(child)).is_none());assert_eq!(c.steps_made(),before.steps+1);
+        assert_eq!(c.undo_steps(),before.undo+1);}
+    assert_eq!(s.undo().as_deref(),Some("Flatten"));
+    let restored=snapshot(&s,child);equal_material(&restored,&before);
+    assert_eq!(restored.document,before.document);assert_eq!(restored.undo,before.undo);
+    assert_eq!(restored.steps,before.steps+1);
+    assert_eq!(s.redo().as_deref(),Some("Flatten"));
+    assert_eq!(s.copy_layer_contents(flattened).unwrap(),flat_pixels);
+    assert_eq!(s.undo().as_deref(),Some("Flatten"));
+    equal_material(&snapshot(&s,child),&before);
     assert!(s.delete_layer(outer));
     let rows=s.layers();assert_eq!(rows.len(),1);assert_eq!(rows[0].kind,LayerType::Paint);
     assert!(![a,b,child,mask,inner,outer].contains(&rows[0].id));
