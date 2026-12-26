@@ -226,7 +226,7 @@ impl State {
         if folded {
             self.revision += 1;
         } else {
-            self.record_selection(Some(before), "clear selection");
+            self.record_selection(Some(before), crate::message!("clear selection"));
         }
     }
 
@@ -253,8 +253,8 @@ impl State {
     /// `fresh` when it makes a new one.
     fn join_name(how: SelectionJoin, before: bool, fresh: &str) -> &str {
         match (how, before) {
-            (SelectionJoin::Remove, _) => "subtract from selection",
-            (SelectionJoin::Add, true) => "add to selection",
+            (SelectionJoin::Remove, _) => crate::message!("subtract from selection"),
+            (SelectionJoin::Add, true) => crate::message!("add to selection"),
             (SelectionJoin::Add, false) => fresh,
         }
     }
@@ -497,7 +497,7 @@ impl CanvasSession {
         let st = &mut *guard;
         st.feather_edge = false;
         if let Some((base, _)) = st.feather_base.take() {
-            st.record_selection(Some(base), "feather");
+            st.record_selection(Some(base), crate::message!("feather"));
             self.shared.frame(st);
         }
     }

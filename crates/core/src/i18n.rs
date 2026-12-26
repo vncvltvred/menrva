@@ -114,15 +114,24 @@ pub fn app_language() -> &'static str {
     with_languages(|languages| catalogs(languages, CATALOGS).next().map_or("en", |(language, _)| language))
 }
 
+/// The same catalog resolution used by native hosts. Kept separate so a
+/// test can select actual locales without mutating global app language.
+pub(crate) fn messages_for(preferred:&[String])->HashMap<&'static str,&'static str>{
+    let mut messages=HashMap::new();
+    for (_,catalog) in catalogs(preferred,CATALOGS){
+        for &(key,text) in catalog{messages.entry(key).or_insert(text);}
+    }
+    messages
+}
+
+pub(crate) fn with_messages<T>(read:impl FnOnce(&HashMap<&'static str,&'static str>)->T)->T{
+    read(&LANGUAGE.read().unwrap_or_else(|e|e.into_inner()).messages)
+}
+
 #[uniffi::export]
 pub fn configure_app_language(preferred: Vec<String>) -> HashMap<String, String> {
     let preferred = preferred.iter().map(|tag| language_tag(tag)).filter(|tag| !tag.is_empty()).collect::<Vec<_>>();
-    let mut messages = HashMap::new();
-    for (_, catalog) in catalogs(&preferred, CATALOGS) {
-        for &(key, text) in catalog {
-            messages.entry(key).or_insert(text);
-        }
-    }
+    let messages=messages_for(&preferred);
     let native = messages.iter().map(|(&key, &text)| (key.to_owned(), text.to_owned())).collect();
     let brush_names = brush_names::BrushNames::for_languages(&preferred);
     *LANGUAGE.write().unwrap_or_else(|e| e.into_inner()) = Language { preferred, messages, brush_names };
@@ -320,7 +329,7 @@ pub fn trf(source: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
     })
 }
 
-fn format_message(template: &str, mut append: impl FnMut(&str, &mut String) -> bool) -> String {
+pub(crate) fn format_message(template: &str, mut append: impl FnMut(&str, &mut String) -> bool) -> String {
     let mut message = String::new();
     let mut rest = template;
     while let Some((before, argument)) = rest.split_once('{') {

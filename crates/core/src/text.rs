@@ -211,7 +211,7 @@ pub enum TextPress {
 }
 
 /// The name of a change to the box's width, undone inside the edit.
-const WIDTH_STEP: &str = "Transform";
+const WIDTH_STEP: &str = crate::message!("Transform");
 /// The narrowest a side's drag makes the box: a letter or so (the text's size).
 const NARROWEST: f32 = 1.0;
 

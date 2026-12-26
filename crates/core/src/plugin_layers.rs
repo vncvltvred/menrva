@@ -681,9 +681,9 @@ impl Item {
     /// Its tool's step name, as undo calls a stroke of it.
     fn step_name(&self) -> &'static str {
         match self.tool {
-            ToolKind::Erase => "Erase stroke",
-            ToolKind::Smudge => "Smudge stroke",
-            ToolKind::Paint => "Paint stroke",
+            ToolKind::Erase => crate::message!("Erase stroke"),
+            ToolKind::Smudge => crate::message!("Smudge stroke"),
+            ToolKind::Paint => crate::message!("Paint stroke"),
         }
     }
 }
@@ -2273,7 +2273,7 @@ impl State {
         area.field(3, &w.to_le_bytes()).field(4, &h.to_le_bytes()).field(5, &coverage);
         r.field(6, &area.bytes());
         let record = r.bytes();
-        self.items_changed_by(layer, "ColorDrop", |running| running.layer_fill(&record))
+        self.items_changed_by(layer, crate::message!("ColorDrop"), |running| running.layer_fill(&record))
     }
 
     /// A tap of the selection tool at canvas point `at` on `layer`, `reach` canvas pixels about it:
@@ -2325,7 +2325,7 @@ impl State {
         let Some(items) = self.taken_items(layer) else { return false };
         let changes: Vec<Change> =
             items.iter().filter_map(|i| Some(Change { id: i.id?, delete: true, fields: Vec::new() })).collect();
-        self.change_items(layer, &changes, "Delete strokes")
+        self.change_items(layer, &changes, crate::message!("Delete strokes"))
     }
 
     /// `layer`'s data with each of its items moved by `t` after where it is (its pixels left as they
@@ -2710,8 +2710,8 @@ impl CanvasSession {
         }
         let shift = Vec2::new(dx, dy);
         st.selection = Some(before.moved(|p| Some(p - shift)));
-        st.record_selection(Some(before), "Move strokes");
-        let done = st.change_items(current, &changes, "Move strokes");
+        st.record_selection(Some(before), crate::message!("Move strokes"));
+        let done = st.change_items(current, &changes, crate::message!("Move strokes"));
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.collapse_steps();
         }
@@ -2743,13 +2743,13 @@ impl CanvasSession {
         if !t.is_finite() || t.inverse().is_none() {
             return false;
         }
-        self.on_taken_items("Move strokes", |_, items| items.iter().filter_map(|i| moved_change(i, t)).collect())
+        self.on_taken_items(crate::message!("Move strokes"), |_, items| items.iter().filter_map(|i| moved_change(i, t)).collect())
     }
 
     /// Gives those items (masks aside) the paint tool's colour (`colour`), brush (`brush`), size
     /// (`size`) and opacity (`opacity`) as they are now, as one step. False if none changed.
     pub fn restyle_plugin_items(&self, colour: bool, brush: bool, size: bool, opacity: bool) -> bool {
-        self.on_taken_items("Restyle strokes", |st, items| st.restyled(items, colour, brush, size, opacity))
+        self.on_taken_items(crate::message!("Restyle strokes"), |st, items| st.restyled(items, colour, brush, size, opacity))
     }
 
     /// Lays those items with `amount` of smoothing (0..1) in place of their brushes' own, as one
@@ -2758,7 +2758,7 @@ impl CanvasSession {
         if !amount.is_finite() {
             return false;
         }
-        self.on_taken_items("Smooth strokes", |_, items| {
+        self.on_taken_items(crate::message!("Smooth strokes"), |_, items| {
             let mut r = Record::default();
             r.floats(field::SMOOTHING, &[amount.clamp(0.0, 1.0)]);
             let fields = r.bytes();

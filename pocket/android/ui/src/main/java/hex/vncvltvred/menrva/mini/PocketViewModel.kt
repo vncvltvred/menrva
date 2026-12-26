@@ -45,6 +45,7 @@ import hex.vncvltvred.menrva.core.TransformKind
 import hex.vncvltvred.menrva.core.addSystemTextFonts
 import hex.vncvltvred.menrva.core.autoBarsStep
 import hex.vncvltvred.menrva.core.convertColor
+import hex.vncvltvred.menrva.core.localizedHistoryStepName
 import hex.vncvltvred.menrva.core.presetHeight
 import hex.vncvltvred.menrva.core.presetWidth
 import hex.vncvltvred.menrva.core.saveFailureToTell
@@ -1974,7 +1975,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             refreshView()
         }
         if (name == null || !noticeShows(plugins.plugins, hex.vncvltvred.menrva.core.NoticeKind.STEP)) return
-        message = verb to name
+        // The immutable raw history ID is translated only for this notice.
+        message = verb to localizedHistoryStepName(name)
         messageJob?.cancel()
         messageJob = viewModelScope.launch {
             delay(MESSAGE_MS)

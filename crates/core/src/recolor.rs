@@ -13,7 +13,7 @@ use menrva_engine::geom::Vec2;
 use crate::CanvasSession;
 
 /// The undo step a kept fill makes.
-pub(crate) const STEP: &str = "Recolor";
+pub(crate) const STEP: &str = crate::message!("Recolor");
 
 /// Recolor while it is on: where the reticle is (canvas pixels; none off the canvas), whether a
 /// fill is open under it, and the colour and Flood it fills with.

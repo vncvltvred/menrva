@@ -1277,7 +1277,7 @@ impl CanvasSession {
             t.freehand.extend(points);
             tapped
         };
-        Some(if tapped { "draw polygon" } else { "draw selection" }.to_owned())
+        Some(if tapped { crate::message!("draw polygon") } else { crate::message!("draw selection") }.to_owned())
     }
 
     /// Undo with the selection tool open and no freehand path open, the step that closed the last

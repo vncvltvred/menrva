@@ -839,7 +839,7 @@ impl CanvasSession {
     /// A copy just above `id` (a layer with its mask, a group with everything in it), made
     /// current; returns its id.
     pub fn duplicate_layer(&self, id: u64) -> Option<u64> {
-        self.duplicated(id, "duplicate layer", |_, _| {})
+        self.duplicated(id, crate::message!("duplicate layer"), |_, _| {})
     }
 
     /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
@@ -963,9 +963,9 @@ impl CanvasSession {
         let combined =
             matches!(place, Place::Onto(t) if layers.iter().any(|l| l.id == t.0 && l.kind == LayerType::Paint));
         let name = match (combined, together) {
-            (true, _) => "combine down",
-            (false, true) => "move layers",
-            (false, false) => "move layer",
+            (true, _) => crate::message!("combine down"),
+            (false, true) => crate::message!("move layers"),
+            (false, false) => crate::message!("move layer"),
         };
         let moved = self
             .change_noted(name, Some(Some(LayerId(id))), |d| {
@@ -1253,7 +1253,7 @@ impl CanvasSession {
     }
 
     pub fn set_layer_clipped(&self, id: u64, on: bool) -> bool {
-        self.change(if on { "clip layer" } else { "unclip layer" }, |d| {
+        self.change(if on { crate::message!("clip layer") } else { crate::message!("unclip layer") }, |d| {
             changed(d, id, |l| l.clipped != on).then(|| d.set_clipped(LayerId(id), on)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
@@ -1317,7 +1317,7 @@ impl CanvasSession {
     }
 
     pub fn set_background_visible(&self, visible: bool) -> bool {
-        self.change(if visible { "show background" } else { "hide background" }, |d| {
+        self.change(if visible { crate::message!("show background") } else { crate::message!("hide background") }, |d| {
             (d.background_visible != visible).then(|| {
                 d.background_visible = visible;
             })

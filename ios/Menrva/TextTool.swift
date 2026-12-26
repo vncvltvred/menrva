@@ -512,7 +512,8 @@ final class TextTool {
             info = text
         }
         render()
-        model.showNotice(undo ? tr("Undo {0}", tr(name)) : tr("Redo {0}", tr(name)), kind: .step)
+        let shown = localizedHistoryStepName(source: name)
+        model.showNotice(undo ? tr("Undo {0}", shown) : tr("Redo {0}", shown), kind: .step)
         model.refresh()
         return true
     }

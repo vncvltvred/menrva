@@ -15,9 +15,9 @@ use crate::liquify::LiquifyRun;
 use crate::{CanvasSession, State};
 
 /// What an undo or redo of Liquify's opening and closing is called.
-pub(crate) const LIQUIFY_STEP: &str = "Liquify";
-const ADJUST_STEP: &str = "Adjust";
-const RESET_STEP: &str = "Reset";
+pub(crate) const LIQUIFY_STEP: &str = crate::message!("Liquify");
+const ADJUST_STEP: &str = crate::message!("Adjust");
+const RESET_STEP: &str = crate::message!("Reset");
 
 /// The kinds of step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

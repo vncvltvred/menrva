@@ -369,7 +369,7 @@ fn end_pour(shared: &Shared, st: &mut State, keep: bool, name: Option<&str>) {
     let keep = keep && pour.flood.is_some();
     if let Some(canvas) = st.canvas.as_mut() {
         if keep {
-            canvas.name_next_step(name.unwrap_or("ColorDrop"));
+            canvas.name_next_step(name.unwrap_or(crate::message!("ColorDrop")));
         }
         canvas.release_layer(keep, None);
     }

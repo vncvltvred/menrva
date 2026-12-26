@@ -107,6 +107,7 @@ mod history;
 mod history_kept_tests;
 #[cfg(test)]
 mod history_size_tests;
+mod history_steps;
 mod hooks;
 mod host;
 mod hues;
@@ -438,6 +439,7 @@ pub use gestures::{
 pub use gradients::{GradientInfo, GradientStop, Gradients, colour_at as gradient_colour_at};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
+pub use history_steps::localized_history_step_name;
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
 pub use i18n::{
     LanguageChoice, app_language, configure_app_language, language_choices, language_chosen, languages_to_follow, tr,
@@ -5868,14 +5870,14 @@ impl CanvasSession {
         // a picture being placed on a model goes first
         if self.model_picture_box().is_some() {
             self.model_picture_end(false);
-            return Some("new layer".to_owned());
+            return Some(crate::message!("new layer").to_owned());
         }
         // editing text, a change to its box's width goes back first, the text still edited
         if let Some(name) = self.text_box_undo() {
             return Some(name);
         }
         if self.swap_crop(true) {
-            return Some("Crop canvas".to_owned());
+            return Some(crate::message!("Crop canvas").to_owned());
         }
         // recoloring, the fill open under the reticle is taken back first
         if self.recolor_step_aside() {
@@ -5959,7 +5961,7 @@ impl CanvasSession {
             return Some(name);
         }
         if self.swap_crop(false) {
-            return Some("Crop canvas".to_owned());
+            return Some(crate::message!("Crop canvas").to_owned());
         }
         if let Some(name) = self.step_liquify(false) {
             return name;

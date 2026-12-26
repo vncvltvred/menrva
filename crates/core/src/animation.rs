@@ -482,10 +482,10 @@ impl CanvasSession {
         let changed = self
             .change(
                 match (on, pages) {
-                    (true, false) => "show Animation Assist",
-                    (false, false) => "hide Animation Assist",
-                    (true, true) => "show Page Assist",
-                    (false, true) => "hide Page Assist",
+                    (true, false) => crate::message!("show Animation Assist"),
+                    (false, false) => crate::message!("hide Animation Assist"),
+                    (true, true) => crate::message!("show Page Assist"),
+                    (false, true) => crate::message!("hide Page Assist"),
                 },
                 |d| {
                     let now = d.animation.as_ref().is_some_and(|a| a.pages == pages);
@@ -676,7 +676,7 @@ impl CanvasSession {
         if at == 0 || at > hold {
             return None;
         }
-        self.duplicated(id, "split held frame", |doc, copy| {
+        self.duplicated(id, crate::message!("split held frame"), |doc, copy| {
             if let Some(a) = doc.animation.as_mut() {
                 a.set_hold(LayerId(id), at - 1);
                 a.set_hold(copy, hold - at);

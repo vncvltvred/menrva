@@ -329,7 +329,7 @@ impl CanvasSession {
     pub fn change_profile(&self, name: String) -> bool {
         let Some((to, icc)) = crate::colour::resolve(&name) else { return false };
         self.text_end(true);
-        self.change(&format!("Set color profile \"{name}\""), |d| {
+        self.change(&crate::history_steps::profile_step_name(&name), |d| {
             (d.profile_name() != name).then(|| d.assign_profile(to, icc))
         })
         .is_some()

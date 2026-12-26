@@ -1735,12 +1735,7 @@ impl CanvasSession {
         if hooks.is_some_and(|hooks| hooks.hide_undo_notice() || hooks.hide_notice(step)) {
             return None;
         }
-        Some(match (undo, name) {
-            (true, Some(name)) => crate::trf("Undo {0}", &[("0", &crate::tr(&name))]),
-            (false, Some(name)) => crate::trf("Redo {0}", &[("0", &crate::tr(&name))]),
-            (true, None) => crate::tr("Undo").to_owned(),
-            (false, None) => crate::tr("Redo").to_owned(),
-        })
+        Some(crate::history_steps::notice(undo,name.as_deref()))
     }
 }
 

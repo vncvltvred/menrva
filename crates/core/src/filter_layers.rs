@@ -24,7 +24,7 @@ use crate::plugins::PluginControl;
 use crate::{CanvasSession, State};
 
 /// What an undo step of a filter layer's settings is called.
-const SETTINGS_STEP: &str = "Filter Settings";
+const SETTINGS_STEP: &str = crate::message!("Filter Settings");
 /// What adding one is called.
 const NEW_STEP: &str = crate::message!("new layer");
 
