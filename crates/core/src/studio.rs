@@ -351,17 +351,57 @@ pub struct NativeTipOwner {
     before: Brush,
 }
 
-/// Preserve the legacy control write, including manual spacing's current format, for both
-/// the platform setter and the desktop's combined spacing edit/readback.
-fn move_studio_control(brush: &mut Brush, key: &str, value: f32) {
+/// The actual physical fields changed by the bounded Properties controls and spacing. Comparing a
+/// slider's displayed value would miss physical rounding, the coupled minimum, or a first write
+/// of an explicit extra value (even if the old display supplied the same default). Keep bitwise
+/// identities, not a whole brush clone or a speculative inverse of a size/spacing control.
+fn bounded_studio_control(brush: &Brush, key: &str) -> Option<([u32; 5], Option<u32>)> {
+    if !matches!(key, "spacing" | "max_size" | "min_size" | "max_opacity" | "min_opacity" | "smudge_pull" | "orient_to_screen")
+        && !key.starts_with("plugin:") {
+        return None;
+    }
+    let extra = if key == "spacing" { "spacing_version" } else { key };
+    Some((
+        [brush.spacing, brush.max_size, brush.min_size, brush.max_opacity, brush.min_opacity].map(f32::to_bits),
+        brush.extra.get(extra).map(|v| v.to_bits()),
+    ))
+}
+
+/// Apply the existing engine control write and report a real change of the bounded control's
+/// exact physical/explicit state. Other finite controls retain their previous conservative
+/// invalidation behavior. Manual spacing's initial conversion remains a genuine write even
+/// when its displayed value stays put.
+fn move_studio_control(brush: &mut Brush, key: &str, value: f32) -> bool {
+    let before = bounded_studio_control(brush, key);
     brush.set_setting(key, value);
-    // spacing set by hand is spaced the current way, as a new brush is
-    if key == "spacing" {
+    // Spacing set by hand is spaced the current way, as a new brush is. An absent extra is not
+    // the same stored state as an explicitly written one, even if setting() supplies its default.
+    if key == "spacing" && brush.extra.get("spacing_version").map(|v| v.to_bits()) != Some(1.0f32.to_bits()) {
         brush.set_setting("spacing_version", 1.0);
     }
+    before.map_or(value.is_finite(), |before| bounded_studio_control(brush, key) != Some(before))
+}
+
+/// An edit on the active part, with its receipt read at the same owner. Invalidate the actual
+/// combined/part thumbnail only for an effective write; a no-op leaves their exact Arc intact.
+fn move_studio_bench<T>(bench: &mut Bench<'_>, key: &str, value: f32, read: impl FnOnce(&Brush) -> T) -> Option<(T, bool)> {
+    let (receipt, changed) = {
+        let brush = bench.part()?;
+        let changed = move_studio_control(brush, key, value);
+        (read(brush), changed)
+    };
+    if changed { bench.change()?; }
+    Some((receipt, changed))
 }
 
 impl CanvasSession {
+    /// Native measurement of actual pad redraw asks, including those coalesced by its existing
+    /// worker (not a count of confirmed drawings). For owner/cost witnesses without a GPU wait.
+    #[doc(hidden)]
+    pub fn studio_pad_sync_requests(&self) -> u64 {
+        self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner).asks
+    }
+
     /// Moves Spacing and returns the three dependent size controls (max, min, most) from
     /// that same active brush part. A queued edit still runs on the actual canvas brush
     /// in order. Desktop only: the existing exported setters and getters are unchanged.
@@ -374,27 +414,36 @@ impl CanvasSession {
     /// desk (queued for the real State). None if the active owner could not be edited.
     /// No second canvas admission or stronger claim about the pad's eventual rendering.
     pub fn set_studio_spacing_view(&self, value: f32) -> Option<(f32, [f32; 3], bool)> {
-        self.shared.studio_edit_with_origin(move |b| {
-            let brush = b.change()?;
-            move_studio_control(brush, "spacing", value);
-            Some((brush.setting("spacing"), ["max_size", "min_size", "most_size"].map(|key| brush.setting(key))))
-        }).and_then(|(receipt, deferred)| receipt.map(|(value, sizes)| (value, sizes, deferred)))
+        self.set_studio_spacing_view_changed(value).map(|(actual, sizes, deferred, _)| (actual, sizes, deferred))
+    }
+
+    /// Same view receipt plus whether this exact control write changed the brush. The raw request
+    /// remains the interface's drag origin, including while the real engine is already clamped.
+    pub fn set_studio_spacing_view_changed(&self, value: f32) -> Option<(f32, [f32; 3], bool, bool)> {
+        self.shared.studio_edit_if_changed(move |b| {
+            move_studio_bench(b, "spacing", value, |brush| {
+                (brush.setting("spacing"), ["max_size", "min_size", "most_size"].map(|key| brush.setting(key)))
+            })
+        }).map(|((actual, sizes), deferred, changed)| (actual, sizes, deferred, changed))
     }
 
     /// Rust-only desktop size edit receipt. The engine may floor Maximum size or
     /// clamp Minimum size to Maximum; read both and their common scale from the same
     /// accepted part, including ordered provisional desk edits, not a second admission.
     pub fn set_studio_size_view(&self, key: &str, value: f32) -> Option<([f32; 3], bool)> {
+        self.set_studio_size_view_changed(key, value).map(|(sizes, deferred, _)| (sizes, deferred))
+    }
+
+    /// Exact size pair/scale, desk origin and changed flag from a single admission.
+    pub fn set_studio_size_view_changed(&self, key: &str, value: f32) -> Option<([f32; 3], bool, bool)> {
         let key = match key {
             "max_size" => "max_size",
             "min_size" => "min_size",
             _ => return None,
         };
-        self.shared.studio_edit_with_origin(move |b| {
-            let brush = b.change()?;
-            move_studio_control(brush, key, value);
-            Some(["max_size", "min_size", "most_size"].map(|key| brush.setting(key)))
-        }).and_then(|(receipt, deferred)| receipt.map(|sizes| (sizes, deferred)))
+        self.shared.studio_edit_if_changed(move |b| {
+            move_studio_bench(b, key, value, |brush| ["max_size", "min_size", "most_size"].map(|key| brush.setting(key)))
+        })
     }
 
     pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {
@@ -540,13 +589,17 @@ impl CanvasSession {
         values.flatten().unwrap_or_else(|| vec![0.0; keys.len()])
     }
 
-    /// Moves the control `key` to `value`.
+    /// Moves the control `key` to `value` (compatibility entry).
     pub fn set_studio_setting(&self, key: String, value: f32) {
-        self.shared.studio_edit(move |b| {
-            if let Some(brush) = b.change() {
-                move_studio_control(brush, &key, value);
-            }
-        });
+        let _ = self.set_studio_setting_changed(key, value);
+    }
+
+    /// Moves the control, returning whether a new preview/pad sample is needed. Bounded Properties
+    /// controls, plugin choices and spacing can return false when their exact effective values
+    /// are unchanged. Other finite controls conservatively keep the original invalidation.
+    pub fn set_studio_setting_changed(&self, key: String, value: f32) -> bool {
+        self.shared.studio_edit_if_changed(move |b| move_studio_bench(b, &key, value, |_| ()))
+            .is_some_and(|(_, _, changed)| changed)
     }
 
     /// The image the brush's `kind` of source uses now: its own, else the shipped one

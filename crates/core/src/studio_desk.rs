@@ -24,6 +24,8 @@ pub(crate) struct Desk {
     later: Vec<Later>,
     /// The folder the brushes' big images are in.
     grains: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    actual_copies: u64,
 }
 
 /// The studio's brush, whole, whether a dual brush's second is the part shown, the name it shows,
@@ -68,6 +70,7 @@ impl Shared {
         if let (Some(name), Some(bench)) = (name, st.bench()) {
             let opened_name = opened_name.unwrap_or_else(|| name.clone());
             desk.open = Some(Box::new(OnDesk { whole: bench.whole.clone(), second: *bench.second, name, opened_name }));
+            #[cfg(test)] { desk.actual_copies += 1; }
         }
     }
 
@@ -109,6 +112,36 @@ impl Shared {
         });
         self.keep_for_later(&mut desk, set);
         Some((made, true))
+    }
+
+    /// Like the ordinary owner admission, but its exact control edit reports whether it changed
+    /// the actual/provisional brush. A no-op still returns its authoritative view receipt and
+    /// origin; it needs neither a whole-brush desk refresh nor another boxed queued mutation.
+    /// Real edits keep the existing ordered replay and refresh of the active owner.
+    #[track_caller]
+    pub(crate) fn studio_edit_if_changed<T>(&self, edit: impl Fn(&mut Bench<'_>) -> Option<(T, bool)> + Send + 'static) -> Option<(T, bool, bool)> {
+        if let Some(mut st) = self.studio_lock() {
+            let (value, changed) = {
+                let mut bench = st.bench()?;
+                edit(&mut bench)?
+            };
+            if changed { self.desk_seen(&mut st); }
+            return Some((value, false, changed));
+        }
+        let mut desk = self.desk.lock();
+        let (value, changed) = {
+            let open = desk.open.as_mut()?;
+            edit(&mut Bench { whole: &mut open.whole, second: &mut open.second })?
+        };
+        if changed {
+            let set = Box::new(move |st: &mut State| {
+                if let Some(mut bench) = st.bench() {
+                    let _ = edit(&mut bench);
+                }
+            });
+            self.keep_for_later(&mut desk, set);
+        }
+        Some((value, true, changed))
     }
 
     /// The studio's brush named `name` by `set` once the canvas is free, it being held now (see
@@ -443,7 +476,7 @@ mod tests {
         assert_eq!(unchanged.to_bits(), value.to_bits());
         // Receipt is the current Studio view, not a claim that State has been edited already.
         assert_eq!(held.studio_part(false).unwrap().setting("spacing").to_bits(), before);
-        assert_eq!(s.shared.desk.lock().later.len(), 2);
+        assert_eq!(s.shared.desk.lock().later.len(), 1, "NaN did not change spacing or its already-current legacy version");
         drop(held);
         s.await_canvas();
         assert_eq!(s.shared.lock().studio_part(false).unwrap().setting("spacing").to_bits(), value.to_bits());
@@ -483,12 +516,151 @@ mod tests {
             assert_eq!(s.studio_settings(KEYS.map(str::to_owned).to_vec()), sizes);
         }
         assert_eq!(bits(&held.studio_part(false).unwrap()), held_before);
-        assert_eq!(s.shared.desk.lock().later.len(), 4, "exactly one queued engine write per size edit");
+        assert_eq!(s.shared.desk.lock().later.len(), 2, "the already-capped minimum and NaN made no effective write");
         drop(held);
         s.await_canvas();
         assert_eq!(bits(&s.shared.lock().studio_part(false).unwrap()), bits(&oracle));
         s.studio_end(false);
         assert!(s.set_studio_size_view("min_size", 0.3).is_none());
+    }
+
+    #[test]
+    fn native_studio_properties_effective_clamps_preserve_dual_brush_and_discard_only_noop_work() {
+        use menrva_engine::brush::Brush;
+        let s = CanvasSession::new(64,64);
+        let id = s.brush_library().into_iter().flat_map(|set|set.brushes)
+            .find(|b|b.name=="Shorewalker").expect("actual stock dual brush").id;
+        assert!(s.select_brush_by_id(id));
+        s.studio_begin();
+        assert!(s.studio_is_dual());
+        let baseline = s.saved_brush_library();
+
+        // Give each actually edited part known physical starting extrema, a legacy spacing
+        // value with its explicit version absent, and uninitialized Properties extra keys.
+        // The old no-op-looking first write must still create the real stored extra/version.
+        let prepare = |st:&mut crate::State| {
+            let mut bench=st.bench().unwrap();
+            let part=bench.part().unwrap();
+            part.set_setting("spacing",0.35);
+            part.extra.remove("spacing_version");
+            part.set_setting("max_size",0.8);
+            part.set_setting("min_size",0.6);
+            part.set_setting("max_opacity",0.6);
+            part.set_setting("min_opacity",0.2);
+            for key in ["smudge_pull","orient_to_screen","plugin:org.example.control"] {
+                part.extra.remove(key);
+            }
+            bench.whole.thumbnail=Some(Arc::<[u8]>::from(vec![1,2,3]));
+            bench.whole.secondary.as_mut().unwrap().thumbnail=Some(Arc::<[u8]>::from(vec![7,8,9]));
+        };
+        // Independent oracle: apply the old engine setter/spacing-version write to a complete
+        // cloned test brush, compare the actual entire brush before invalidating thumbnails.
+        // Production deliberately does *not* clone/compare a complete brush per input.
+        let oracle_write = |b:&mut Brush, second:bool,key:&str,value:f32| {
+            let before=b.clone();
+            {
+                let part=if second{b.secondary.as_deref_mut().unwrap()}else{&mut *b};
+                part.set_setting(key,value);
+                if key=="spacing"{part.set_setting("spacing_version",1.0);}
+            }
+            let changed=before!=*b;
+            if changed {
+                b.thumbnail=None;
+                if second { b.secondary.as_deref_mut().unwrap().thumbnail=None; }
+            }
+            changed
+        };
+        let requests=[
+            ("spacing",0.35),("spacing",0.35),("spacing",f32::NAN),
+            ("max_size",0.0),("max_size",-0.4),("max_size",0.0000001),
+            ("min_size",1.0),("min_size",0.8),("min_size",0.0),("min_size",1.0),
+            ("min_size",0.9),("max_size",0.4),("max_size",f32::NAN),
+            ("max_opacity",1.0),("max_opacity",1.3),("max_opacity",0.4),
+            ("min_opacity",0.0),("min_opacity",-0.2),("min_opacity",0.25),
+            ("smudge_pull",0.0),("smudge_pull",0.0),("smudge_pull",1.0),
+            ("smudge_pull",1.7),("smudge_pull",0.3),
+            ("orient_to_screen",0.0),("orient_to_screen",0.0),("orient_to_screen",1.0),
+            ("orient_to_screen",1.0),("plugin:org.example.control",0.0),
+            ("plugin:org.example.control",0.4),("plugin:org.example.control",0.6),
+            ("plugin:org.example.control",1.0),("spacing",0.0),("spacing",-1.0),("spacing",0.3),
+        ];
+        let send=|key:&str,value:f32|->(bool,Option<bool>,Option<[f32;3]>) {
+            if key=="spacing"{
+                let (_,sizes,deferred,changed)=s.set_studio_spacing_view_changed(value).unwrap();
+                (changed,Some(deferred),Some(sizes))
+            } else if matches!(key,"max_size"|"min_size") {
+                let (sizes,deferred,changed)=s.set_studio_size_view_changed(key,value).unwrap();
+                (changed,Some(deferred),Some(sizes))
+            } else {
+                (s.set_studio_setting_changed(key.into(),value),None,None)
+            }
+        };
+        let check_sizes=|receipt:Option<[f32;3]>,part:&Brush| {
+            if let Some(sizes)=receipt {
+                assert_eq!(sizes.map(f32::to_bits),["max_size","min_size","most_size"].map(|k|part.setting(k).to_bits()));
+            }
+        };
+
+        let mut first={
+            let mut st=s.shared.lock();
+            prepare(&mut st);
+            let whole=st.bench().unwrap().whole.clone();
+            s.shared.desk_seen(&mut st);
+            whole
+        };
+        let copies=s.shared.desk.lock().actual_copies;
+        let mut real=0;
+        let mut skipped=0;
+        for (key,value) in requests {
+            let expected=oracle_write(&mut first,false,key,value);
+            let (changed,deferred,receipt)=send(key,value);
+            assert_eq!(changed,expected,"free {key}={value}");
+            assert!(deferred.is_none_or(|v|!v));
+            check_sizes(receipt,&first);
+            if expected{real+=1;}else{skipped+=1;}
+            assert_eq!(s.shared.desk.lock().actual_copies,copies+real,"one full desk copy only per effective write");
+            assert!(s.shared.desk.lock().later.is_empty());
+            assert_eq!(&*s.shared.lock().bench().unwrap().whole,&first,"preserve every physical and extra field");
+        }
+        assert!(real>0&&skipped>0);
+        assert_eq!(first.secondary.as_ref().unwrap().thumbnail.as_deref(),Some([7u8,8,9].as_slice()),
+            "first-part changes never invalidate the other part's own thumbnail");
+
+        // The second actual dual part through the held-canvas desk route: same oracle, exact
+        // queue count and complete stored brush; do_later must still replay every genuine edit
+        // in order, with no extra clone and no loss of the real first endpoint or reversal.
+        s.studio_show_second(true);
+        let mut held=s.shared.lock();
+        prepare(&mut held);
+        let untouched=held.bench().unwrap().whole.clone();
+        let mut second=untouched.clone();
+        s.shared.desk_seen(&mut held);
+        let copies=s.shared.desk.lock().actual_copies;
+        let mut pending=0;
+        let mut omitted=0;
+        for (key,value) in requests {
+            let expected=oracle_write(&mut second,true,key,value);
+            let (changed,deferred,receipt)=send(key,value);
+            assert_eq!(changed,expected,"held {key}={value}");
+            assert!(deferred.is_none_or(|v|v));
+            check_sizes(receipt,second.secondary.as_deref().unwrap());
+            if expected{pending+=1;}else{omitted+=1;}
+            let desk=s.shared.desk.lock();
+            assert_eq!(desk.later.len(),pending,"one boxed deferred mutation only per effective write");
+            assert_eq!(desk.actual_copies,copies);
+            assert_eq!(&desk.open.as_ref().unwrap().whole,&second);
+        }
+        assert!(pending>0&&omitted>0);
+        assert_eq!(&*held.bench().unwrap().whole,&untouched,"provisional receipt never implies early State mutation");
+        drop(held);
+        s.await_canvas();
+        assert_eq!(&*s.shared.lock().bench().unwrap().whole,&second);
+        assert!(s.shared.desk.lock().later.is_empty());
+        assert_eq!(s.shared.desk.lock().actual_copies,copies);
+        s.studio_end(false);
+        assert_eq!(s.saved_brush_library(),baseline,"Cancel is the historical exact library restore");
+        assert!(!s.set_studio_setting_changed("smudge_pull".into(),0.3),"no active owner");
+        println!("NATIVE STUDIO PROPERTIES EXACT ENDPOINT NOOP DESK COPY QUEUE AND DUAL SMUDGE EXECUTED");
     }
 
     /// The studio's controls never wait for the canvas: with another thread holding it for two

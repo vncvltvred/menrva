@@ -182,8 +182,10 @@ final class StudioModel {
     // MARK: the controls
 
     func set(_ key: String, _ value: Float) {
+        // Keep the existing requested slider place. The actual active brush reports if its
+        // effective state changed, rather than repainting the same clamped size again.
         values[key] = value
-        session.setStudioSetting(key: key, value: value)
+        let changed = session.setStudioSettingChanged(key: key, value: value)
         // the spacing sets how big the brush may be, so where the size controls sit
         if key == "spacing" {
             let keys = ["max_size", "min_size", "most_size"]
@@ -191,8 +193,10 @@ final class StudioModel {
                 values[key] = value
             }
         }
-        refreshPreview()
-        syncPad()
+        if changed {
+            refreshPreview()
+            syncPad()
+        }
     }
 
     /// Control `key`'s own pressure curve (none while it has none).

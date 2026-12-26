@@ -1020,9 +1020,9 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
     when (row) {
         is StudioRow.Slider -> {
             val v = values[row.key] ?: 0f
-            StudioSlider(row.label, v, studioText(v, row.shown), studioBothWays(row.shown)) { session.setStudioSetting(row.key, it); changed() }
+            StudioSlider(row.label, v, studioText(v, row.shown), studioBothWays(row.shown)) { if (session.setStudioSettingChanged(row.key, it)) changed() }
         }
-        is StudioRow.Kinds -> StudioKinds(row.options, kotlin.math.round(values[row.key] ?: 0f).toInt()) { session.setStudioSetting(row.key, it.toFloat()); changed() }
+        is StudioRow.Kinds -> StudioKinds(row.options, kotlin.math.round(values[row.key] ?: 0f).toInt()) { if (session.setStudioSettingChanged(row.key, it.toFloat())) changed() }
         // its name and switch centred 9 under its top, standing over it
         is StudioRow.Toggle -> Box(Modifier.height(StudioPageSize.ToggleRow)) {
             Row(
@@ -1030,13 +1030,13 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(row.label, Modifier.weight(1f), color = studioColors().switchName, fontSize = 15.sp)
-                PocketSwitch((values[row.key] ?: 0f) >= 0.5f) { session.setStudioSetting(row.key, if (it) 1f else 0f); changed() }
+                PocketSwitch((values[row.key] ?: 0f) >= 0.5f) { if (session.setStudioSettingChanged(row.key, if (it) 1f else 0f)) changed() }
             }
         }
         is StudioRow.Choice -> Column {
             val chosen = kotlin.math.round(values[row.key] ?: 0f).toInt()
             row.options.forEachIndexed { i, o ->
-                Row(Modifier.width(stretched(PocketSize.StudioRowWidth, LocalWidthExtra.current)).height(StudioPageSize.ChoiceRow).clickable { session.setStudioSetting(row.key, i.toFloat()); changed() }, verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.width(stretched(PocketSize.StudioRowWidth, LocalWidthExtra.current)).height(StudioPageSize.ChoiceRow).clickable { if (session.setStudioSettingChanged(row.key, i.toFloat())) changed() }, verticalAlignment = Alignment.CenterVertically) {
                     Text(o, Modifier.weight(1f).padding(start = StudioPageSize.ChoiceX), color = if (i == chosen) c.accent else c.rowText, fontSize = 15.sp)
                     if (i == chosen) Icon(PcIcons.Tick, null, Modifier.size(20.dp), tint = c.accent)
                 }
@@ -1048,9 +1048,11 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
         is StudioRow.TaperBar -> {
             val linked = (values[row.link] ?: 0f) >= 0.5f
             TaperBarRow(values[row.start] ?: 0f, values[row.end] ?: 0f) { start, v ->
-                if (start || linked) session.setStudioSetting(row.start, v)
-                if (!start || linked) session.setStudioSetting(row.end, v)
-                changed()
+                // Evaluate both linked writes in their original order, without short-circuiting
+                // the second. Only a real change asks for a new sample.
+                val firstChanged = if (start || linked) session.setStudioSettingChanged(row.start, v) else false
+                val lastChanged = if (!start || linked) session.setStudioSettingChanged(row.end, v) else false
+                if (firstChanged || lastChanged) changed()
             }
         }
         StudioRow.About -> AboutBrush(vm, session, tick, typedName, changed)

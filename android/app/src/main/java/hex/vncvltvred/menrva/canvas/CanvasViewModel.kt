@@ -8322,15 +8322,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setStudio(key: String, value: Float) {
+        // Keep the interface's requested slider place and existing dependent size read; the
+        // native brush decides whether the exact effective control state changed.
         studioValues[key] = value
-        session?.setStudioSetting(key, value)
+        val changed = session?.setStudioSettingChanged(key, value) == true
         // the spacing sets how big the brush may be, so where the size controls sit
         if (key == "spacing") session?.let { s ->
             val keys = listOf("max_size", "min_size", "most_size")
             s.studioSettings(keys).forEachIndexed { i, v -> studioValues[keys[i]] = v }
         }
-        refreshStudioPreview()
-        syncPad()
+        if (changed) {
+            refreshStudioPreview()
+            syncPad()
+        }
     }
 
     /** Studio control [key]'s own pressure curve (none while it has none). */

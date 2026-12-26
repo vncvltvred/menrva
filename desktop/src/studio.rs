@@ -1214,25 +1214,30 @@ impl Studio {
     }
 
     fn set(&mut self, session: &Arc<CanvasSession>, key: &str, value: f32) {
-        if key == "spacing" {
+        let changed = if key == "spacing" {
             // Confirm the view's actual value and sizes at the same edit. The accepted
             // desk result can be provisional until ordered replay on the canvas.
-            let receipt = session.set_studio_spacing_view(value);
-            self.spacing_display = receipt.map(|(actual, _, _)| actual);
+            let receipt = session.set_studio_spacing_view_changed(value);
+            self.spacing_display = receipt.map(|(actual, _, _, _)| actual);
             if receipt.is_some() {
-                // Preserve the exact raw request as the next drag's arithmetic origin.
+                // Preserve the exact raw request as the next drag's arithmetic origin, even
+                // while the real engine is already clamped to the same effective value.
                 self.values.insert(key.to_owned(), value);
             }
-            self.accept_sizes(receipt.map(|(_, sizes, _)| sizes), None);
+            self.accept_sizes(receipt.map(|(_, sizes, _, _)| sizes), None);
+            receipt.is_some_and(|(_, _, _, changed)| changed)
         } else if matches!(key, "max_size" | "min_size") {
-            let receipt = session.set_studio_size_view(key, value);
-            self.accept_sizes(receipt.map(|(sizes, _)| sizes), Some((key, value)));
+            let receipt = session.set_studio_size_view_changed(key, value);
+            self.accept_sizes(receipt.map(|(sizes, _, _)| sizes), Some((key, value)));
+            receipt.is_some_and(|(_, _, changed)| changed)
         } else {
             self.values.insert(key.to_owned(), value);
-            session.set_studio_setting(key.to_owned(), value);
+            session.set_studio_setting_changed(key.to_owned(), value)
+        };
+        if changed {
+            self.mark_previews(Instant::now() + PREVIEW_DELAY);
+            self.sync_pad(session);
         }
-        self.mark_previews(Instant::now() + PREVIEW_DELAY);
-        self.sync_pad(session);
     }
 
     /// The pad's canvas is made: dark, painting with the brush being edited, keeping its strokes.
@@ -3524,7 +3529,24 @@ mod tests {
         let capped = check(&open, &shapes);
         assert_eq!(capped[0].to_bits(), capped[1].to_bits());
         assert!(open.studio.value("min_size") > capped[1]);
-        let shapes = open.frame(vec![button(next, false)]);
+        // The raw gesture keeps moving while the actual coupled minimum is
+        // unchanged. Neither the installed-generation owner nor pending due
+        // time may be invalidated again. Reversal above the cap stays a no-op.
+        let at_cap = open.studio.preview_generation;
+        let due = open.studio.preview_due;
+        let mut point = next;
+        let mut raw = open.studio.value("min_size");
+        for dx in [12.0, -3.0, -4.0] {
+            let next = point + vec2(dx, 0.0);
+            raw = (raw + dx / travels[1]).clamp(0.0, 1.0);
+            let shapes = open.frame(vec![Event::PointerMoved(next)]);
+            assert_eq!(open.studio.value("min_size").to_bits(), raw.to_bits());
+            assert_eq!(check(&open, &shapes).map(f32::to_bits), capped.map(f32::to_bits));
+            assert_eq!(open.studio.preview_generation, at_cap, "effective no-op",);
+            assert_eq!(open.studio.preview_due, due);
+            point = next;
+        }
+        let shapes = open.frame(vec![button(point, false)]);
         let point = knob_at(&shapes, tracks[1].0.y).unwrap().center();
         open.frame(vec![Event::PointerMoved(point)]);
         open.frame(vec![button(point, true)]);
@@ -3610,6 +3632,89 @@ mod tests {
         open.studio.close(&open.session,false);
         assert!(open.session.saved_brush_library()==before,"Cancel or preview changed the exact post-open saved brush owner");
         assert_eq!(gpu.errors(),0);
+    }
+
+    #[test]
+    fn native_studio_properties_repeated_endpoint_keeps_native_sample_and_pad_request_until_reversal() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        let plain = session.brush_library().into_iter().flat_map(|s| s.brushes)
+            .find(|b| b.name == "Round Pen").expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        session.studio_begin();
+        session.set_studio_setting("max_size".into(), 0.4);
+        session.set_studio_setting("min_size".into(), 0.05);
+        session.studio_end(true);
+        let mut open = Open { ctx: egui::Context::default(), look: Look::default(),
+            prefs: crate::prefs::Prefs::default(), studio: Studio::default(), session, time: 0.0 };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        let before = open.session.saved_brush_library();
+        let pad = CanvasSession::new(320, 240);
+        pad.use_gpu(gpu.clone());
+        pad.show_in(320, 240);
+        open.studio.start_pad(Arc::clone(&pad), &open.session);
+        let preview_page = PAGES.iter().position(|p| p.name == "Preview").unwrap();
+        let properties_page = PAGES.iter().position(|p| p.name == "Properties").unwrap();
+        let wait_current = |open: &mut Open| {
+            open.studio.tab = preview_page;
+            let start = Instant::now();
+            loop {
+                open.frame(Vec::new());
+                if let Some(texture) = open.studio.preview.as_ref()
+                    && open.studio.preview_presented == Some(open.studio.preview_generation)
+                    && !pad.pad_syncing()
+                {
+                    assert_eq!(texture.size(), [1060, 324]);
+                    assert!(open.studio.preview_due.is_none());
+                    assert!(open.studio.preview_drawing.is_none());
+                    return texture.id();
+                }
+                assert!(start.elapsed() < Duration::from_secs(60),
+                    "current native sample/pad request did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let initial_id = wait_current(&mut open);
+        // A real retained sample stroke makes the later asks actual replay work.
+        pad.draw_sample_scribble();
+        let initial_generation = open.studio.preview_generation;
+        let initial_asks = pad.studio_pad_sync_requests();
+        open.studio.tab = properties_page;
+        open.studio.set(&open.session, "min_size", 1.0);
+        assert_eq!(open.studio.preview_generation, initial_generation + 1);
+        assert_eq!(pad.studio_pad_sync_requests(), initial_asks + 1);
+        assert!(open.studio.preview.is_none());
+        let cap = open.studio.size_display.expect("actual coupled size receipt");
+        assert_eq!(cap[0].to_bits(), cap[1].to_bits());
+        let cap_id = wait_current(&mut open);
+        assert_ne!(cap_id, initial_id);
+        let generation = open.studio.preview_generation;
+        let asks = pad.studio_pad_sync_requests();
+        open.studio.tab = properties_page;
+        for raw in [1.0, 0.95, 0.8, 0.75] {
+            open.studio.set(&open.session, "min_size", raw);
+            assert_eq!(open.studio.value("min_size").to_bits(), raw.to_bits());
+            open.frame(Vec::new());
+            assert_eq!(open.studio.size_display.unwrap().map(f32::to_bits), cap.map(f32::to_bits));
+            assert_eq!(open.studio.preview_generation, generation);
+            assert_eq!(open.studio.preview_presented, Some(generation));
+            assert_eq!(open.studio.preview.as_ref().unwrap().id(), cap_id,
+                "same actual full-quality installed sample, not a regenerated replacement");
+            assert!(open.studio.preview_due.is_none() && open.studio.preview_drawing.is_none());
+            assert_eq!(pad.studio_pad_sync_requests(), asks, "no duplicate native pad replay");
+        }
+        open.studio.set(&open.session, "min_size", 0.1);
+        assert!(open.studio.size_display.unwrap()[1] < cap[1]);
+        assert_eq!(open.studio.preview_generation, generation + 1);
+        assert_eq!(pad.studio_pad_sync_requests(), asks + 1);
+        assert!(open.studio.preview.is_none());
+        assert_ne!(wait_current(&mut open), cap_id, "real reversal gets a new native sample");
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), before);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE STUDIO PROPERTIES SAME SAMPLE PAD REQUEST CLAMP AND REAL REVERSAL EXECUTED");
     }
 
     #[test]
