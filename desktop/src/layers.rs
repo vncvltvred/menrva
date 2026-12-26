@@ -84,6 +84,23 @@ const CHANNELS: [&str; 3] = ["Color", "Roughness", "Metallic"];
 /// Thumbnails are read this many pixels on their longer side, a few a frame.
 const THUMB_SIDE: u32 = 192;
 const THUMBS_A_FRAME: usize = 4;
+const THUMB_RETRY: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Shared by the ordinary rows, nested group miniatures, mesh and material-channel tiles.
+/// One snapshot, at most THUMBS_A_FRAME synchronous read attempts in a presented UI frame.
+#[derive(Default)]
+struct ThumbnailFrame {
+    frame: Option<u64>,
+    scope: (u32,u32),
+    versions: HashMap<u64,u64>,
+    ready: bool,
+    attempted: usize,
+    missing: HashMap<ThumbKey,Instant>,
+}
+#[derive(Clone,Copy,Hash,PartialEq,Eq)]
+enum ThumbKey { Layer(u64,u64), Mesh(usize), Channel(u32,u64,Option<u64>) }
+const THUMB_MISSING_COOLDOWN: std::time::Duration=std::time::Duration::from_millis(250);
+
 /// The options sit this far left of the panel's left edge, as wide as this, never higher than this
 /// from the window's top.
 const OPTIONS_LEFT: f32 = -183.0;
@@ -226,6 +243,7 @@ pub struct Layers {
     pub undock: Option<(egui::Pos2, egui::Pos2)>,
     /// Each layer's thumbnail and the pixels' version it shows.
     thumbnails: HashMap<u64, (u64, TextureHandle)>,
+    thumb_frame: ThumbnailFrame,
     /// The current layer's options: whose (kept while they fade), and their coming and going.
     options: Option<u64>,
     options_menu: Menu,
@@ -403,6 +421,8 @@ impl Layers {
     /// Another artwork is shown: its thumbnails are read anew.
     pub fn forget(&mut self) {
         self.thumbnails.clear();
+        self.thumb_frame=ThumbnailFrame::default();
+        self.channel_pictured=None;
         self.options = None;
         self.options_menu.close();
         self.title_menu.close();
@@ -418,6 +438,64 @@ impl Layers {
         self.channel_colours = [None; 3];
         self.mesh_pictures.clear();
         self.channel_pictures.clear();
+    }
+
+    /// Scope is the actual selected texture/channel owner, whose distinct canvases can
+    /// have equal layer ids and version counters. A different scope never reuses their pictures.
+    fn thumbnail_frame(&mut self, ctx:&egui::Context, session:&CanvasSession) {
+        let frame=ctx.cumulative_frame_nr();
+        let scope=(session.texture_set(),session.model_channel());
+        if self.thumb_frame.frame==Some(frame) && self.thumb_frame.scope==scope { return; }
+        // Even if navigation changes its source inside a multi-pass UI frame, do not
+        // replenish that frame's read allowance.
+        let new_frame=self.thumb_frame.frame!=Some(frame);
+        if self.thumb_frame.scope!=scope {
+            self.thumbnails.clear();
+            self.channel_pictures.clear();
+            self.channel_pictured=None;
+            self.thumb_frame.missing.clear();
+        }
+        if new_frame { self.thumb_frame.attempted=0; }
+        self.thumb_frame.frame=Some(frame);
+        self.thumb_frame.missing.retain(|_,when|when.elapsed()<THUMB_MISSING_COOLDOWN);
+        self.thumb_frame.scope=scope;
+        self.thumb_frame.ready=new_frame && session.desktop_thumbnail_work_allowed();
+        self.thumb_frame.versions.clear();
+        if self.thumb_frame.ready {
+            self.thumb_frame.versions=session.layer_versions().into_iter().map(|v|(v.id,v.version)).collect();
+            self.thumbnails.retain(|id,_|self.thumb_frame.versions.contains_key(id));
+        } else {
+            ctx.request_repaint_after(THUMB_RETRY);
+        }
+    }
+
+    fn admit_thumbnail(&mut self, ctx:&egui::Context, session:&CanvasSession, key:ThumbKey)->bool {
+        // Already attempted this exact missing source recently. Skip it so later
+        // visible rows can get the budget. No idle timer merely for an absent map.
+        if self.thumb_frame.missing.get(&key).is_some_and(|when|when.elapsed()<THUMB_MISSING_COOLDOWN){
+            return false;
+        }
+        if !self.thumb_frame.ready
+            || self.thumb_frame.scope!=(session.texture_set(),session.model_channel())
+            || !session.desktop_thumbnail_work_allowed()
+        {
+            ctx.request_repaint_after(THUMB_RETRY);
+            return false;
+        }
+        if self.thumb_frame.attempted>=THUMBS_A_FRAME {
+            ctx.request_repaint();
+            return false;
+        }
+        self.thumb_frame.attempted+=1;
+        true
+    }
+
+    fn thumbnail_missing(&mut self,key:ThumbKey){
+        // Bounded admission history, no full-image or per-document unbounded cache.
+        if self.thumb_frame.missing.len()>=32
+            && let Some(oldest)=self.thumb_frame.missing.iter().min_by_key(|(_,when)|**when).map(|(key,_)|*key)
+        { self.thumb_frame.missing.remove(&oldest); }
+        self.thumb_frame.missing.insert(key,Instant::now());
     }
 
     /// A menu of the panel's is open: a press elsewhere only closes it.
@@ -457,7 +535,10 @@ impl Layers {
         self.last_frame = frame;
         let top = screen.top() + pc::BAR_HEIGHT;
         let layers = session.layers();
-        let versions: HashMap<u64, u64> = session.layer_versions().into_iter().map(|v| (v.id, v.version)).collect();
+        self.thumbnail_frame(ctx,session);
+        // The ordinary row loop may mutate self as it draws; own this one metadata
+        // snapshot. Nested miniatures and the channel tray use the same snapshot.
+        let versions=self.thumb_frame.versions.clone();
         let modes = procraft_core::blend_modes();
         // a closed group's layers are left out
         let collapsed: Vec<u64> =
@@ -1025,11 +1106,13 @@ impl Layers {
         ui.painter().rect_filled(tile, 4, argb(SUBMESH_TILE));
         if !self.mesh_pictures.contains_key(&index)
             && ui.is_rect_visible(tile)
-            && let Some(t) = session.submesh_thumbnail(index as u32, THUMB_SIDE)
+            && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Mesh(index))
         {
-            let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-            let texture = ui.ctx().load_texture(format!("mesh {index}"), image, TextureOptions::LINEAR);
-            self.mesh_pictures.insert(index, texture);
+            if let Some(t)=session.submesh_thumbnail(index as u32,THUMB_SIDE){
+                let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
+                let texture=ui.ctx().load_texture(format!("mesh {index}"),image,TextureOptions::LINEAR);
+                self.mesh_pictures.insert(index,texture);
+            }else{self.thumbnail_missing(ThumbKey::Mesh(index));}
         }
         if let Some(texture) = self.mesh_pictures.get(&index) {
             fit_picture(ui, texture, tile.shrink(4.0));
@@ -1143,10 +1226,12 @@ impl Layers {
         let w = (inner.width() - 12.0) / 3.0;
         let painted = session.model_channel();
         let tile_chosen = session.channel_tile_chosen();
-        let now = session.layer_versions().into_iter().find(|v| v.id == l.id).map(|v| (l.id, v.version));
-        if now != self.channel_pictured {
-            self.channel_pictured = now;
-            self.channel_pictures.retain(|(_, id), _| *id != l.id);
+        let now=self.thumb_frame.versions.get(&l.id).map(|v|(l.id,*v));
+        // If admission was deferred, keep the existing approximate-age picture until
+        // its true owner can be checked. Never label a deferred snapshot as new.
+        if self.thumb_frame.ready && now != self.channel_pictured {
+            self.channel_pictured=now;
+            self.channel_pictures.retain(|(_,id),_|*id!=l.id);
         }
         for (c, label) in CHANNELS.iter().enumerate() {
             let c = c as u32;
@@ -1160,11 +1245,14 @@ impl Layers {
             let picture = Rect::from_min_size(tile.min + vec2(6.0, 6.0), vec2(w - 12.0, 102.0));
             ui.painter().rect_filled(picture, 3, argb(THUMB_BACKGROUND));
             if !self.channel_pictures.contains_key(&(c, l.id))
-                && let Some(t) = session.channel_layer_thumbnail(c, l.id, THUMB_SIDE)
+                && ui.is_rect_visible(picture)
+                && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Channel(c,l.id,now.map(|(_,v)|v)))
             {
-                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-                let texture = ui.ctx().load_texture(format!("channel {c} {}", l.id), image, TextureOptions::LINEAR);
-                self.channel_pictures.insert((c, l.id), texture);
+                if let Some(t)=session.channel_layer_thumbnail(c,l.id,THUMB_SIDE){
+                    let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
+                    let texture=ui.ctx().load_texture(format!("channel {c} {}",l.id),image,TextureOptions::LINEAR);
+                    self.channel_pictures.insert((c,l.id),texture);
+                }else{self.thumbnail_missing(ThumbKey::Channel(c,l.id,now.map(|(_,v)|v)));}
             }
             if let Some(texture) = self.channel_pictures.get(&(c, l.id)) {
                 fit_picture(ui, texture, picture);
@@ -2059,7 +2147,6 @@ impl Layers {
         mini.set_clip_rect(window.intersect(ui.clip_rect()));
         let width = self.list.map_or(LAYERS_WIDTH - 24.0, |l| l.width());
         let scale = (window.width() - 2.0) / width;
-        let versions: HashMap<u64, u64> = session.layer_versions().into_iter().map(|v| (v.id, v.version)).collect();
         let modes = procraft_core::blend_modes();
         let masked = |l: &LayerInfo| rows.iter().any(|(m, _)| m.kind == LayerType::Mask && m.parent == Some(l.id));
         let mut y = window.top() + 1.0;
@@ -2108,7 +2195,8 @@ impl Layers {
                     pos2(left + THUMB.0 * scale / 2.0, row.center().y + shift * scale),
                     vec2(THUMB.0, THUMB.1) * scale,
                 );
-                self.thumbnail(&mini, look, session, l, thumb, versions.get(&l.id).copied(), &mut read);
+                let version=self.thumb_frame.versions.get(&l.id).copied();
+                self.thumbnail(&mini, look, session, l, thumb, version, &mut read);
             }
             let name = galley(
                 &mini,
@@ -2186,19 +2274,17 @@ impl Layers {
             return;
         }
         let stale = version.is_some_and(|v| self.thumbnails.get(&l.id).is_none_or(|(at, _)| *at != v));
-        if stale && ui.is_rect_visible(rect) {
-            if *read < THUMBS_A_FRAME {
-                *read += 1;
-                if let (Some(t), Some(v)) = (session.layer_thumbnail(l.id, THUMB_SIDE), version) {
-                    let image =
-                        egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-                    // small drawings show their pixels
-                    let texture = ui.ctx().load_texture(format!("layer {}", l.id), image, TextureOptions::NEAREST);
-                    self.thumbnails.insert(l.id, (v, texture));
-                }
-            } else {
-                ui.ctx().request_repaint();
-            }
+        if stale && ui.is_rect_visible(rect)
+            && let Some(v)=version
+            && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Layer(l.id,v))
+        {
+            *read+=1;
+            if let Some(t)=session.layer_thumbnail(l.id,THUMB_SIDE){
+                let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
+                // small drawings show their pixels
+                let texture=ui.ctx().load_texture(format!("layer {}",l.id),image,TextureOptions::NEAREST);
+                self.thumbnails.insert(l.id,(v,texture));
+            }else{self.thumbnail_missing(ThumbKey::Layer(l.id,v));}
         }
         if let Some((_, t)) = self.thumbnails.get(&l.id) {
             let size = t.size_vec2();
@@ -3534,6 +3620,83 @@ mod tests {
         let stack = run.session.layers();
         let group = stack.iter().find(|l| l.id == c).and_then(|l| l.parent);
         assert!(group.is_some() && stack.iter().find(|l| l.id == d).and_then(|l| l.parent) == group);
+    }
+
+    #[test]
+    fn native_layer_thumbnails_share_one_frame_budget_and_defer_actual_pen_work(){
+        let Ok(gpu)=procraft_gpu::Gpu::headless() else{return eprintln!("skipped: no GPU")};
+        let session=CanvasSession::new(64,64);
+        let upper=session.add_layer();
+        let group=session.combine_down(upper).unwrap();
+        assert!(session.set_group_collapsed(group,true));
+        assert!(session.select_layer(group));
+        for _ in 0..7 { assert_ne!(session.add_layer(),0); }
+        assert!(session.layers().iter().filter(|l|l.parent.is_none()&&l.kind==LayerType::Paint).count()>=7);
+        let current=session.layers().into_iter().find(|l|l.current).unwrap().id;
+        session.use_gpu(gpu.clone());
+        session.show_in(200,200);
+        let mut run=PanelRun::new(session);
+        assert!(run.layers.thumb_frame.ready);
+        assert!(run.layers.thumb_frame.versions.contains_key(&current));
+        // The same admission used by all routes skips an exact failed key but never
+        // suppresses a new version or another tile. No GPU read is simulated as success.
+        let failed=ThumbKey::Layer(current,0);
+        run.layers.thumbnail_missing(failed);
+        let used=run.layers.thumb_frame.attempted;
+        assert!(!run.layers.admit_thumbnail(&run.ctx,&run.session,failed));
+        assert_eq!(run.layers.thumb_frame.attempted,used);
+        run.layers.thumb_frame.missing.clear();
+        // Force actual missing native thumbnail work, not a mock counter.
+        run.layers.thumbnails.clear();
+        let mut most=0;
+        for _ in 0..12 {
+            run.frame(Vec::new());
+            assert!(run.layers.thumb_frame.attempted<=THUMBS_A_FRAME);
+            most=most.max(run.layers.thumb_frame.attempted);
+        }
+        assert_eq!(most,THUMBS_A_FRAME,"native rows reach the shared budget");
+        assert!(run.layers.thumbnails.contains_key(&current));
+        let before=run.layers.thumbnails.get(&current).unwrap().0;
+        let at=|x:f32,t:f64|procraft_core::PenSample{x,y:100.0,pressure:1.,tilt:0.,orientation:0.,roll:0.,time_ms:t};
+        run.session.stroke_begin(procraft_core::PointerKind::Stylus,vec![at(60.,0.)]);
+        run.session.stroke_add(vec![at(100.,8.)]);
+        assert!(!run.session.desktop_thumbnail_work_allowed(),"actual pen owner is busy");
+        run.frame(Vec::new());
+        assert!(!run.layers.thumb_frame.ready);
+        assert!(run.layers.thumb_frame.versions.is_empty());
+        assert_eq!(run.layers.thumb_frame.attempted,0);
+        assert_eq!(run.layers.thumbnails.get(&current).unwrap().0,before);
+        run.session.stroke_end(vec![at(140.,16.)]);
+        // PanelRun draws only the egui layer panel, not the canvas. Pump
+        // the actual canvas frame owner just as the desktop screen does:
+        // otherwise queued pen completion has no rendering opportunity.
+        use procraft_gpu::wgpu;
+        let format=wgpu::TextureFormat::Rgba8Unorm;
+        let target=gpu.device.create_texture(&wgpu::TextureDescriptor{
+            label:Some("native layer thumbnail pen completion"),
+            size:wgpu::Extent3d{width:200,height:200,depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,
+            usage:wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[],
+        });
+        let view=target.create_view(&Default::default());
+        let until=Instant::now()+std::time::Duration::from_secs(30);
+        while Instant::now()<until {
+            run.session.draw(&view,format,(200,200),procraft_engine::profile::Profile::Srgb,Instant::now());
+            gpu.flush();
+            run.frame(Vec::new());
+            assert!(run.layers.thumb_frame.attempted<=THUMBS_A_FRAME);
+            if run.layers.thumb_frame.ready && run.layers.thumbnails.get(&current).is_some_and(|t|t.0!=before){
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(run.layers.thumb_frame.ready,"native canvas did not become idle");
+        let kept=run.layers.thumbnails.get(&current).unwrap();
+        assert_ne!(kept.0,before,"exact version refresh after pen lift");
+        let actual=run.session.layer_thumbnail(current,THUMB_SIDE).unwrap();
+        assert_eq!(kept.1.size(),[actual.width as usize,actual.height as usize]);
+        assert_eq!(gpu.errors(),0);
+        eprintln!("LAYER THUMBNAIL FRAME BUDGET NATIVE EXECUTED");
     }
 
     #[test]

@@ -1509,6 +1509,19 @@ fn changed(d: &Document, id: u64, differs: impl FnOnce(&procraft_engine::documen
 }
 
 impl CanvasSession {
+    /// Optional desktop thumbnails may wait until the real stroke owner is idle.
+    /// This is an admission hint, not a fence: the thumbnail's own synchronization
+    /// still applies if work begins after this check. Never wait for the canvas here.
+    pub fn desktop_thumbnail_work_allowed(&self) -> bool {
+        if self.laying_stroke() { return false; }
+        self.shared.try_lock().is_some_and(|st| {
+            !st.closed && st.stroke.is_none() && st.second.is_none()
+                && !st.stamps_for_frames() && !st.paced_work_waiting()
+                && st.canvas.as_deref().is_none_or(|c|
+                    !c.relaying() && !c.catching_up() && !c.lays_over_frames())
+        })
+    }
+
     /// A copy of layer `id` above it, and made current: an undo step called `name`, `then` seeing
     /// to the document with the copy in it. None if there is no room.
     pub(crate) fn duplicated(&self, id: u64, name: &str, then: impl FnOnce(&mut Document, LayerId)) -> Option<u64> {
