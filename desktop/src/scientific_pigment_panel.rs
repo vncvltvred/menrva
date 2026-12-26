@@ -539,4 +539,3 @@ mod tests{
         assert_eq!(click(&ctx,&mut p,true,r).0,Some(d.rgb));
     }
 }
-

@@ -527,4 +527,3 @@ mod tests{
         assert_eq!(proposal.target_fixed_q16(),0,"volatile setting alone is not network");
     }
 }
-

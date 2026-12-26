@@ -691,4 +691,3 @@ pub fn authored_virtual_coefficients(index:usize)->Option<(&'static str,Coeffici
     });
     Some((name,Coefficients::new(terms.map(|(k,_)|k),terms.map(|(_,s)|s)).ok()?))
 }
-
