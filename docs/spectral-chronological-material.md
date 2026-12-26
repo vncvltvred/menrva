@@ -33,8 +33,9 @@ identity, spectrum or age of existing RGB pixels or older material stores.
    Actual mobile and fixed stock remains separate from display RGB. Existing
    palette-only material retains the finite wet transport rules. An age-tracked
    stroke can pick up different aged mobile lots and redeposit them on later
-   contact, carrying their original age. Earlier fixed paint cannot be moved.
-   Older paint left on the brush at lift is recorded as export, never quietly
+   contact, carrying their original age. Earlier fixed paint cannot be moved. Actual signed cardinal drag and
+   leveling can transfer mobile stock while retaining each cohort's original
+   age and fixed material. Older paint left on the brush at lift is recorded as export, never quietly
    treated as new supply.
 
 A bound palette is immutable for the life of the layer. Preparing another
@@ -67,10 +68,10 @@ unavailable in chronological mode.
 The bounded sparse ledger permits at most 64 cohorts, four different cohorts
 in any one cell, 65,536 nonempty cell/cohort fragments, and at most 4096 time
 ticks per action, with a tighter actual work cap. Age-paint strokes have a
-512-dab / 1,048,576 contact-cell budget. Untracked directional advection and
-leveling are deliberately disabled in chronological mode until they can
-transport every age lot exactly. Palette-only wet material still supports
-those operations. Exceeding a budget or failing a validation refuses the
+512-dab / 1,048,576 contact-cell budget. The age-aware directional and leveling route uses synchronous bounded
+cardinal transfers from each actual dab, preserving pre-flux donor stock and
+receiver headroom. It never relays just-arrived paint twice in the same dab
+or moves fixed material. Palette-only wet material retains its own route. Exceeding a budget or failing a validation refuses the
 whole operation rather than thinning, replacing or discarding material.
 
 ## Optical, scientific and performance limits
