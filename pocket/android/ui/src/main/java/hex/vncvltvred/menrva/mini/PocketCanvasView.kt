@@ -12,7 +12,7 @@ import android.view.SurfaceView
 import androidx.compose.ui.geometry.Offset
 import hex.vncvltvred.menrva.canvas.NativeWindows
 import hex.vncvltvred.menrva.canvas.JoinedTouch
-import hex.vncvltvred.menrva.canvas.palmContact
+import hex.vncvltvred.menrva.canvas.PenContacts
 import hex.vncvltvred.menrva.canvas.penSamples
 import hex.vncvltvred.menrva.canvas.pointerKindOf
 import hex.vncvltvred.menrva.canvas.tiltKnown
@@ -110,6 +110,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
 
     /** Pointers the screen took for palms: the shared touches never see them. */
     private val palms = mutableSetOf<Int>()
+    private val penContacts = PenContacts()
 
     private val touchTick = Runnable {
         guardTouch(session) {
@@ -207,6 +208,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                 // what the shared touches still hold of a pointer no longer down lost its lift
                 val lost = s.touchPointers((0 until e.pointerCount).map { e.getPointerId(it).toULong() })
                 val kind = pointerKindOf(e, i)
+                penContacts.landed(e, i, kind)
                 lost + if (isPalm(e, i, kind)) {
                     palms += e.getPointerId(i)
                     emptyList()
@@ -219,6 +221,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
                 val grown = (0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms && isPalm(e, i, pointerKindOf(e, i)) }
                 val back = grown.flatMap { i ->
                     palms += e.getPointerId(i)
+                    penContacts.ended(e.getPointerId(i))
                     s.touchCancelOne(e.getPointerId(i).toULong())
                 }
                 back + s.touchMoves(
@@ -227,6 +230,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
                 val i = e.actionIndex
+                penContacts.ended(e.getPointerId(i))
                 when {
                     palms.remove(e.getPointerId(i)) -> emptyList()
                     // the system took the pointer back: what it did is undone, not ended
@@ -238,6 +242,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
             }
             MotionEvent.ACTION_CANCEL -> {
                 palms.clear()
+                penContacts.clear()
                 s.touchCancel()
             }
             else -> emptyList()
@@ -261,7 +266,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     }
 
     private fun isPalm(e: MotionEvent, i: Int, kind: PointerKind): Boolean =
-        palmContact(e.getToolType(i), kind, e.getTouchMajor(i), resources.displayMetrics.xdpi)
+        penContacts.palm(e, i, kind, resources.displayMetrics.xdpi)
 
     /** Does what the shared touches asked, of what Pocket has so far. */
     private fun obey(out: List<TouchCommand>) {

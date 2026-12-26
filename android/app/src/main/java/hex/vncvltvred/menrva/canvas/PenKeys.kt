@@ -159,6 +159,32 @@ internal fun palmContact(toolType: Int, kind: PointerKind, touchMajor: Float, xd
     else -> touchMajor / xdpi * 25.4f >= PALM_MM
 }
 
+/**
+ * An admitted pen contact retains its landing tool kind until that pointer ID
+ * lifts or is taken back. MOVE packets can be mislabeled by a driver; don't
+ * reinterpret an already-owned stylus/eraser as a large inferred finger palm.
+ * An explicit TOOL_TYPE_PALM remains authoritative, as does FLAG_CANCELED in
+ * the host's normal up/cancel routing. No pressure or actual tool mapping is
+ * changed: this is only the admission of a move to the existing stroke.
+ */
+internal class PenContacts {
+    private val pens = mutableMapOf<Int, PointerKind>()
+
+    fun landed(e: MotionEvent, i: Int, kind: PointerKind) {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) clear()
+        else pens.keys.retainAll((0 until e.pointerCount).map { e.getPointerId(it) }.toSet())
+        val id = e.getPointerId(i)
+        if (kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER) pens[id] = kind
+        else pens.remove(id)
+    }
+
+    fun palm(e: MotionEvent, i: Int, reported: PointerKind, xdpi: Float): Boolean =
+        palmContact(e.getToolType(i), pens[e.getPointerId(i)] ?: reported, e.getTouchMajor(i), xdpi)
+
+    fun ended(id: Int) { pens.remove(id) }
+    fun clear() { pens.clear() }
+}
+
 /** What pointer [index] of [e] is to the canvas (see [pointerKind]), its device a pen tablet or not ([PenTablets]). */
 internal fun pointerKindOf(e: MotionEvent, index: Int): PointerKind = pointerKind(
     e.getToolType(index),

@@ -56,9 +56,10 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
 
     /** Contacts the screen says are palms, or too big for a fingertip (see [palmContact]). */
     private val palms = mutableSetOf<Int>()
+    private val penContacts = PenContacts()
 
     private fun isPalm(e: MotionEvent, i: Int): Boolean =
-        palmContact(e.getToolType(i), pointerKindOf(e, i), e.getTouchMajor(i), resources.displayMetrics.xdpi)
+        penContacts.palm(e, i, pointerKindOf(e, i), resources.displayMetrics.xdpi)
 
     init {
         // over the canvas's own surface, under the studio's controls
@@ -129,11 +130,12 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
                     strokePointer = -1
                     palms.clear()
                 }
+                val kind = pointerKindOf(e, i)
+                penContacts.landed(e, i, kind)
                 if (isPalm(e, i)) {
                     palms += e.getPointerId(i)
                     return true
                 }
-                val kind = pointerKindOf(e, i)
                 val pen = kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER
                 when (padLanding(strokePointer >= 0, strokeByPen, pen)) {
                     PadLanding.IGNORED -> return true
@@ -153,6 +155,7 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
                 // a contact that has grown into a palm paints no more: its stroke is undone
                 if (i >= 0 && isPalm(e, i)) {
                     palms += strokePointer
+                    penContacts.ended(strokePointer)
                     strokePointer = -1
                     pad.strokeCancel()
                 } else if (i >= 0) {
@@ -162,6 +165,7 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
                 val i = e.actionIndex
                 val id = e.getPointerId(i)
+                penContacts.ended(id)
                 palms -= id
                 if (id == strokePointer) {
                     strokePointer = -1
@@ -173,6 +177,7 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
                 if (strokePointer >= 0) pad.strokeCancel()
                 strokePointer = -1
                 palms.clear()
+                penContacts.clear()
             }
         }
         return true

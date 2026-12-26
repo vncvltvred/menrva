@@ -2872,6 +2872,38 @@ fn eraser_end_and_erase_tool_erase() {
 }
 
 #[test]
+fn an_admitted_pen_or_eraser_move_is_kept_but_explicit_cancellation_still_rolls_back() {
+    let Some(s) = session(100, 100) else { return };
+    let pen = ours(&s, (1, 0));
+    s.set_tool(ToolKind::Erase);
+    assert!(s.select_brush(pen.0, pen.1));
+    s.set_brush_size(1.0);
+    s.set_tool(ToolKind::Paint);
+    assert!(s.select_brush(pen.0, pen.1));
+    s.set_brush_size(1.0);
+
+    // Once the Android contact owner admits a stylus, the native touch is the same
+    // pointer through all of its moves, until its own actual up or explicit cancel.
+    s.touch_down(7, PointerKind::Stylus, vec![sample(30.0, 50.0, 1000.0)]);
+    s.touch_move(7, vec![sample(40.0, 50.0, 1016.0), sample(50.0, 50.0, 1032.0)]);
+    s.touch_up(7, vec![sample(60.0, 50.0, 1048.0)]);
+    assert_eq!(pixel(&s, 50, 50), [0, 0, 0, 255]);
+    let current = s.layers().iter().find(|l| l.current).unwrap().id;
+    let painted = s.copy_layer_contents(current).unwrap().rgba;
+
+    s.touch_down(7, PointerKind::StylusEraser, vec![sample(30.0, 50.0, 2000.0)]);
+    s.touch_move(7, vec![sample(40.0, 50.0, 2016.0), sample(50.0, 50.0, 2032.0)]);
+    s.touch_cancel_one(7); // explicit platform palm/cancel still takes the stroke back
+    assert_eq!(s.copy_layer_contents(current).unwrap().rgba, painted);
+    assert_eq!(pixel(&s, 50, 50), [0, 0, 0, 255]);
+
+    s.touch_down(7, PointerKind::StylusEraser, vec![sample(30.0, 50.0, 3000.0)]);
+    s.touch_move(7, vec![sample(40.0, 50.0, 3016.0), sample(50.0, 50.0, 3032.0)]);
+    s.touch_up(7, vec![sample(60.0, 50.0, 3048.0)]);
+    assert_eq!(pixel(&s, 50, 50), [255, 255, 255, 255]);
+}
+
+#[test]
 fn cancel_colour_opacity_and_clear() {
     let Some(s) = session(100, 100) else { return };
     s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 30.0, 0.0)]);

@@ -211,6 +211,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      * big a touch is): the shared touches never see them, and one that becomes one is taken back.
      */
     private val palms = mutableSetOf<Int>()
+    private val penContacts = PenContacts()
 
     /** When the last pointer landed on the canvas (event time, ms). */
     private var landedAt = 0L
@@ -226,7 +227,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     private fun isPalm(e: MotionEvent, i: Int): Boolean {
         val major = e.getTouchMajor(i)
         val xdpi = resources.displayMetrics.xdpi
-        val palm = palmContact(e.getToolType(i), kindOf(e, i), major, xdpi)
+        val palm = penContacts.palm(e, i, kindOf(e, i), xdpi)
         if (palm && !palmTold) {
             palmTold = true
             AppLog.i(TAG, "a touch taken for a palm: tool %d, %.1f px across (%.1f mm at %.0f dpi)".format(java.util.Locale.ROOT, e.getToolType(i), major, major / xdpi.coerceAtLeast(1f) * 25.4f, xdpi))
@@ -251,11 +252,12 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 // what the shared touches still hold of a pointer this event no longer has down lost
                 // its lift on the way (one that landed on a bar can lift where the canvas never hears)
                 val lost = s.touchPointers((0 until e.pointerCount).map { e.getPointerId(it).toULong() })
+                val kind = kindOf(e, i)
+                penContacts.landed(e, i, kind)
                 held + lost + if (isPalm(e, i)) {
                     palms += e.getPointerId(i)
                     emptyList<TouchCommand>()
                 } else {
-                    val kind = kindOf(e, i)
                     // a pen's stroke goes by its lean only if its device says how it leans
                     if (kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER) {
                         s.setPenTiltKnown(tiltKnown(e))
@@ -280,6 +282,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 val grown =(0 until e.pointerCount).filter { i -> e.getPointerId(i) !in palms && isPalm(e, i) }
                 val back = grown.flatMap { i ->
                     palms += e.getPointerId(i)
+                    penContacts.ended(e.getPointerId(i))
                     if (edgeSwipes.takes(e.getPointerId(i))) edgeSwipes.forget()
                     s.touchCancelOne(e.getPointerId(i).toULong())
                 }
@@ -300,6 +303,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     penStrokes.lifted()?.let { AppLog.i(TAG, it) }
                 }
                 val id = e.getPointerId(i)
+                penContacts.ended(id)
                 val cancelled = e.flags and MotionEvent.FLAG_CANCELED != 0
                 when {
                     palms.remove(id) -> emptyList()
@@ -324,6 +328,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 if (systemTookFingers(fingers, e.eventTime - landedAt, hasWindowFocus())) vm.systemTookFingers()
                 penStrokes.lifted()?.let { AppLog.i(TAG, "$it (called off by the system)") }
                 palms.clear()
+                penContacts.clear()
                 s.touchCancel()
             }
             else -> emptyList()
@@ -750,6 +755,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     private fun letGoTouches() {
         removeCallbacks(touchTick)
         palms.clear()
+        penContacts.clear()
         vm.selectTouchEnded()
         val s = session ?: return
         try {
