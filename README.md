@@ -36,6 +36,12 @@ They preserve exact retained state rather than silently converting ordinary RGB
 or unsupported legacy material. The linked documentation states the admitted
 canvas sizes, source requirements, physics approximations and platform limits.
 
+See [Supplemental research and implementation roadmap](docs/supplemental-research.md)
+for the primary research, exact ownership boundaries, verification gates and
+prioritized further work across painting, brushes, 3D, color, and file exchange.
+The [native interoperability notes](docs/readme-interoperability.md) describe
+current file/brush behavior and the boundaries of platform qualification.
+
 <p align="center">
   <a href="https://github.com/bearcraft-studios/procraft/releases"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60"></a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/bearcraft-studios/procraft"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60"></a>
@@ -113,10 +119,12 @@ Brushes come in from a file manager (open with ProCraft) or from the brush libra
 |---|---|---|
 | `.brush`, `.brushset`, `.brushlibrary` | read as they are, every setting kept; edited in the Brush Studio | not needed |
 | `.abr` (Photoshop) | tips, textures and dynamics made into ProCraft brushes | not yet |
-| `.gbr`, `.gih`, `.vbr` (GIMP) | tips (each image of a pipe, the shape of a generated brush) made into ProCraft brushes | not yet |
-| `.kpp`, `.bundle` (Krita) | made into ProCraft brushes | **Krita tools** plugin: drawn as Krita draws them, with a Krita brush studio of its own |
+| `.gbr`, `.vbr` (GIMP) | native tip import, including generated brush shape | no separate full GIMP engine |
+| `.gih` (GIMP) | individual static tips remain available | optional bundled Krita-style animated pipe for admitted one-dimensional incremental, random or pressure-selected files; other files retain native static fallback |
+| `.kpp`, `.bundle` (Krita) | made into ProCraft brushes | bundled **Krita tools** plugin: supported brush engines and its own studio; not exact parity for all Krita presets |
+| `.myb` (MyPaint) | strict admitted standalone JSON source | bundled Krita tools plugin required; no guessed ordinary fallback |
 | `.sut`, `.sutg` (Clip Studio Paint) | made into ProCraft brushes; textures it keeps encrypted come in as their previews | not yet |
-| A picture (`.png`, `.jpg`) of ibisPaint brush QR codes, through **Add from File** | each code's settings made into a ProCraft brush on a round tip; a code holds no pictures, so patterns and textures don't come | not yet |
+| A picture (`.png`, `.jpg`) of ibisPaint brush QR codes, through **Add from File** | compatible code settings can be converted into native brushes; codes do not contain arbitrary image assets | bundled **ibis brushes** engine and its own studio for admitted QR settings; unavailable assets cannot be reconstructed |
 
 <sub>A brush made from another app's file keeps its look as closely as ProCraft's engine allows; a plugin engine draws it the way that app does. Plugins are off until you turn them on in Actions › Plugins.</sub>
 
@@ -168,13 +176,13 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 | Selection (automatic, freehand, shapes, feather) and transform (freeform, uniform, distort, warp, snapping) | ✅ |
 | Shapes that snap clean, drawing guides and drawing assist (2D, isometric, perspective, symmetry), text | ✅ |
 | Animation and page assists, the reference window | ✅ |
-| Gallery: stacks, new-canvas presets, import and share (PNG, JPEG, PSD, PDF, TIFF, GIF, MP4), time-lapse | 🚧 nearly done |
-| 3D painting: OBJ and USDZ models, texture sets, painting on the mesh, lights and environments | 🚧 |
-| Desktop: Windows and Linux, the same interface with a mouse, a pen tablet and keyboard shortcuts; an installer, an AppImage and a .deb | 🚧 beta |
+| Gallery: stacks, presets, file import, share, animation and time-lapse; destination-bound multi-file import and explicit model-companion grouping | 🚧 working native workflows; further search, exchange and portable native-history backup work |
+| 3D painting: actual OBJ/USDZ models, texture sets, projected paint and flat UV tools, PBR texture channels, lights/environments and selected-set albedo study | 🚧 working native workflows; further UV, color, export and material fidelity work |
+| Desktop: Windows and Linux, opt-in native workspaces, keyboard and pen interface, installer, AppImage and .deb; optional macOS release build | 🚧 beta · native Linux software-Vulkan regression and package checks; platform input/installer proof still needed |
 | iPad: the same app in SwiftUI over the shared engine, with the Apple Pencil's hover, squeeze and barrel roll; an unsigned .ipa to sideload | 🚧 beta |
 | Plugins: `.procraft-plugin` files you import in Actions › Plugins, each off until you turn it on and gone without a trace when you turn it off. Filters (a few lines of WGSL, under Adjustments) and sandboxed WebAssembly that changes how the app behaves, such as Interface, Touch offset and ColorDrop tools. How to write one: [docs/plugins.md](docs/plugins.md) | ✅ |
 | More for plugins: buttons that change the artwork (asking permission first), panels of their own, the colour picker drawn their way, kinds of artwork and of layer of their own, such as Vector layers | ✅ |
-| Brush engines in plugins: brush files another app's engine draws, drawn by a plugin as that app draws them, with a brush studio of its own, such as Krita tools (Krita's pixel brush) | 🚧 |
+| Brush engines in plugins: supported Krita/MyPaint material and GIMP animated pipe imports, ibis QR engine with its own studio | 🚧 native supported subsets; unsupported resources, parameters and full foreign-app parity remain explicit limitations |
 | Reference pictures on the canvas and round it, never part of the artwork, with Krita's sets of them (`.krf`): the Krita tools plugin (on the iPad they show, without its pickers yet) | ✅ |
 | Phones: ProCraft Pocket, the Pocket UI, in both downloads and switched in Prefs › Interface (alpha) | 🚧 |
 
@@ -239,7 +247,13 @@ Build time dependencies:
 | `ios` | the iPad app (SwiftUI over `crates/core`) |
 | `packaging` | the desktop app's Windows installer and Linux packages, as the release workflow builds them |
 
-*Builds are only tested on Windows 11.*
+The original platform table is a beta roadmap, not a cross-platform test
+certificate. The fork's selected native tests run on a software Vulkan Linux
+device. Windows/macOS package build checks and Android/Pocket/iPad shared-core
+source changes are distinct from installed-device, tablet/pen, accessibility,
+and actual platform UI verification. See
+[release workflow](docs/release-workflow.md) and
+[supplemental research](docs/supplemental-research.md).
 
 ## Translations
 
