@@ -167,7 +167,7 @@ struct RegionRead {
     chroma: f32,
 }
 impl RegionRead {
-    fn of(r: &Report) -> Self {
+    fn of(r: &analysis::RegionSummary) -> Self {
         Self {
             n: r.included,
             weight: r.contrasts.weight,
@@ -196,9 +196,13 @@ fn compute(source: &ScientificSnapshot, config: &Config) -> AnalysisSet {
     let [ra, rb] = regs;
     // Compare one same explicit source and alpha policy. Keep only region
     // numeric summaries, not two more persistent full-size pyramids.
-    let (a, b) = (run(ra), run(rb));
+    let summary = |r| {
+        analysis::analyze_summary(w, h, &source.pixels.rgba, source.encoding, &options(r, config))
+            .map_err(|e| e.to_string())
+    };
+    let (a, b) = (summary(ra), summary(rb));
     let compare = match (&a, &b) {
-        (Ok(a), Ok(b)) => Some(analysis::compare_regions(a, b)),
+        (Ok(a), Ok(b)) => Some(analysis::compare_contrasts(&a.contrasts, &b.contrasts)),
         _ => None,
     };
     AnalysisSet {
@@ -334,6 +338,8 @@ pub(crate) struct Atelier {
     pigment: crate::scientific_pigment_panel::PigmentPanel,
     pigment_preview_allowed: bool,
     pigment_preview: Option<u32>,
+    region_palette: Option<(RegionBox, procraft_core::ScientificRegionPalette)>,
+    region_palette_status: String,
 }
 impl Default for Atelier {
     fn default() -> Self {
@@ -367,6 +373,8 @@ impl Default for Atelier {
             pigment: Default::default(),
             pigment_preview_allowed: false,
             pigment_preview: None,
+            region_palette: None,
+            region_palette_status: String::new(),
         }
     }
 }
@@ -387,6 +395,8 @@ impl Atelier {
             self.snapshot = None;
         }
         self.ready = None;
+        self.region_palette = None;
+        self.region_palette_status.clear();
     }
     fn source(&mut self, s: ScientificSource) {
         if s != self.source {
@@ -546,7 +556,12 @@ impl Atelier {
 
     /// Full-screen native tool; Close returns to the unchanged artwork. An
     /// explicit pigment preview request may set the ordinary brush color.
-    pub(crate) fn show(&mut self, ctx: &Context, session: &Arc<CanvasSession>) -> bool {
+    pub(crate) fn show(
+        &mut self,
+        ctx: &Context,
+        session: &Arc<CanvasSession>,
+        palettes: Option<&procraft_core::Palettes>,
+    ) -> bool {
         self.read(ctx, session);
         let screen = ctx.content_rect();
         let mut close = !ctx.egui_wants_keyboard_input() && crate::ui::escape(ctx);
@@ -592,6 +607,9 @@ impl Atelier {
                     let src=&ready.work.snapshot;
                     ui.separator();
                     ui.label(tr(src.stamp.route.label()));
+                    if let Some(set)=src.stamp.model_texture_set(){
+                        ui.small(format!("{} {}",tr("Texture set"),set+1));
+                    }
                     let [sw,sh]=src.source_dimensions;
                     ui.small(format!("{}  ·  {}×{} → {}×{}",
                         src.stamp.profile,sw,sh,src.pixels.width,src.pixels.height));
@@ -600,7 +618,7 @@ impl Atelier {
                         Tab::Scale=>self.scale_page(ui),
                         Tab::Values=>self.value_page(ui),
                         Tab::Edges=>self.edge_page(ui),
-                        Tab::Regions=>self.region_page(ui),
+                        Tab::Regions=>self.region_page(ui,session,palettes),
                         Tab::Structure=>{
                             let source=ready.work.snapshot.clone();
                             let full=options(RegionBox{x:0,y:0,w:source.pixels.width,h:source.pixels.height},&self.config);
@@ -625,8 +643,29 @@ impl Atelier {
     }
     fn source_bar(&mut self, ui: &mut Ui, session: &CanvasSession) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.source == ScientificSource::Canvas, tr("Canvas")).clicked() {
+            let model = session.model_info().is_some();
+            if ui
+                .add_enabled_ui(!model, |ui| ui.selectable_label(self.source == ScientificSource::Canvas, tr("Canvas")))
+                .inner
+                .clicked()
+            {
                 self.source(ScientificSource::Canvas);
+            }
+            if model {
+                let src = ScientificSource::ModelAlbedo;
+                let admitted = session.scientific_stamp(src).is_ok();
+                if ui
+                    .add_enabled_ui(admitted, |ui| ui.selectable_label(self.source == src, tr("Model albedo")))
+                    .inner
+                    .clicked()
+                {
+                    self.source(src);
+                }
+                if session.model_channel() != 0 {
+                    ui.weak(tr("Select the Color channel to study model albedo."));
+                } else {
+                    ui.small(tr("Unlit selected texture set; independent of the 3D camera and lights."));
+                }
             }
             for i in 0..session.reference_window_count() {
                 let src = ScientificSource::Reference(i);
@@ -784,7 +823,7 @@ impl Atelier {
             picture(ui, img, 600., 250., Sense::hover());
         }
     }
-    fn region_page(&mut self, ui: &mut Ui) {
+    fn region_page(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, palettes: Option<&procraft_core::Palettes>) {
         let Some(ready) = &self.ready else {
             return;
         };
@@ -875,6 +914,73 @@ impl Atelier {
                 ));
             }
             ui.small(tr("Descriptive metrics for artist-selected areas; not perceptual causation, a score, or a claim about viewer gaze."));
+        }
+        // Explicit palette draft, tied to the chosen A or B current report.
+        let [ra, rb] = regs;
+        let chosen = match self.pick {
+            PickRegion::A => ra,
+            PickRegion::B => rb,
+        };
+        if pending || self.region_palette.as_ref().is_some_and(|(r, _)| *r != chosen) {
+            self.region_palette = None;
+            self.region_palette_status.clear();
+        }
+        if !pending && self.drag.is_none() {
+            ui.separator();
+            ui.small(tr("Region palette: up to 8 interpreted RGB values ranked by actual coverage; no clustering. Atlas matches are exact existing display references."));
+            if ui.button(tr("Prepare selected region palette")).clicked() {
+                match session.prepare_scientific_region_palette(&ready.work.snapshot, &options(chosen, &self.config)) {
+                    Ok(draft) => {
+                        self.region_palette = Some((chosen, draft));
+                        self.region_palette_status.clear();
+                    }
+                    Err(e) => {
+                        self.region_palette = None;
+                        self.region_palette_status = e;
+                    }
+                }
+            }
+            if let Some((_, draft)) = &self.region_palette {
+                for entry in draft.entries() {
+                    if let Some(c) = procraft_core::munsell::chips().get(entry.nearest) {
+                        ui.horizontal_wrapped(|ui| {
+                            for rgb in [entry.rgb, c.rgb] {
+                                let (rect, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.,
+                                    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
+                                );
+                            }
+                            ui.label(format!(
+                                "#{:06X} · w{} → {} #{:06X} · ΔE00 {:.3}",
+                                entry.rgb,
+                                entry.weight,
+                                procraft_core::munsell::notation(c),
+                                c.rgb,
+                                entry.delta_e00
+                            ));
+                        });
+                    }
+                }
+                if let Some(owner) = palettes {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, atlas) in
+                            [("Save source RGB palette", false), ("Save nearest Munsell palette", true)]
+                        {
+                            if ui.button(tr(label)).clicked() {
+                                self.region_palette_status =
+                                    match session.save_scientific_region_palette(owner, draft, atlas) {
+                                        Ok(r) if r.added => tr("Added to native palettes.").into(),
+                                        Ok(_) => tr("Exact palette already present.").into(),
+                                        Err(e) => e,
+                                    };
+                            }
+                        }
+                    });
+                }
+            }
+            ui.label(&self.region_palette_status);
         }
         if changed {
             self.config.regions = Some(regs);
@@ -991,7 +1097,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!a.show(ui.ctx(), &session));
+                assert!(!a.show(ui.ctx(), &session, None));
             },
         );
         out.textures_delta.clear();
@@ -1022,7 +1128,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| assert!(!a.show(ui.ctx(), &session)),
+                |ui| assert!(!a.show(ui.ctx(), &session, None)),
             );
             out.textures_delta.clear();
             out
@@ -1075,7 +1181,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!a.show(ui.ctx(), &session));
+                assert!(!a.show(ui.ctx(), &session, None));
             },
         );
         out.textures_delta.clear();
@@ -1112,7 +1218,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(!a.show(ui.ctx(), &session));
+                    assert!(!a.show(ui.ctx(), &session, None));
                 },
             );
             output.textures_delta.clear();
@@ -1176,7 +1282,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(!a.show(ui.ctx(), &session));
+                    assert!(!a.show(ui.ctx(), &session, None));
                 },
             );
             output.textures_delta.clear();

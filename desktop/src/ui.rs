@@ -806,7 +806,7 @@ impl Interface {
             input.hover_shown = false;
             let (close, preview) = if let Some(atelier) = self.scientific_atelier.as_mut() {
                 atelier.allow_pigment_preview(allowed);
-                let close = atelier.show(&ctx, session);
+                let close = atelier.show(&ctx, session, Some(self.colours.palettes.as_ref()));
                 (close, atelier.take_pigment_preview())
             } else {
                 (true, None)
@@ -7506,6 +7506,129 @@ mod tests {
         assert_eq!(w.session.bound_wet_material_info().unwrap().clock, info.clock);
         assert_eq!(w.gpu.errors(), 0);
         eprintln!("SPECTRAL CHRONOLOGY UI EXECUTED: actual preparation, explicit mode, pen, time, undo");
+    }
+
+    #[test]
+    fn native_scientific_region_palette_ui_actual_source_and_explicit_native_save() {
+        let mut w = Window::open(vec2(1200., 2400.), false).expect("native GPU required");
+        let dir = std::env::temp_dir().join(format!(
+            "procraft-region-palette-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        w.ui.colours.palettes = procraft_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
+        w.session.set_color(0.29, 0.57, 0.12);
+        w.stroke();
+        for _ in 0..3 {
+            w.frame();
+        }
+        assert!(w.painted() > 0);
+        let original = w.session.color();
+        let edits = w.session.edits();
+        let painted = w.painted();
+        let palettes = w.ui.colours.palettes.list().len();
+        let selected = w.ui.colours.palettes.default_palette();
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.click(w.text_at(tr("Regions")).expect("actual Regions tab"));
+        w.frame();
+        let ready = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                w.frame();
+                w.text_at(tr("Prepare selected region palette"))
+            })
+            .expect("actual settled native analysis on canvas");
+        w.click(ready);
+        w.frame();
+        assert_eq!(w.ui.colours.palettes.list().len(), palettes);
+        let rgb = w.text_at(tr("Save source RGB palette")).expect("explicit native palette save");
+        w.click(rgb);
+        w.frame();
+        assert_eq!(w.ui.colours.palettes.list().len(), palettes + 1);
+        let atlas = w.text_at(tr("Save nearest Munsell palette")).expect("explicit atlas palette save");
+        w.click(atlas);
+        w.frame();
+        assert_eq!(w.ui.colours.palettes.list().len(), palettes + 2);
+        w.click(atlas);
+        w.frame();
+        assert_eq!(w.ui.colours.palettes.list().len(), palettes + 2, "identical study does not duplicate");
+        assert_eq!(w.ui.colours.palettes.default_palette(), selected);
+        assert_eq!(w.session.color(), original);
+        assert_eq!(w.session.edits(), edits);
+        assert_eq!(w.painted(), painted);
+        assert_eq!(w.gpu.errors(), 0);
+        drop(w);
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("SCIENTIFIC REGION PALETTE UI EXECUTED: actual native analysis, explicit RGB and Munsell save");
+    }
+
+    #[test]
+    fn native_oil_catalogue_draft_selector_actual_ui_no_mutation_until_explicit_paint() {
+        let mut w = Window::open(vec2(1100., 1600.), false).expect("native GPU required");
+        let original = w.session.current_brush();
+        let before = w.session.edits();
+        assert_eq!(w.painted(), 0);
+        w.ui.scientific_atelier = Some(Default::default());
+        for _ in 0..3 {
+            w.frame();
+        }
+        let tab = w.text_at(tr("Wet Material")).unwrap();
+        w.click(tab);
+        w.frame();
+        let group = w.text_at(tr("Oil Studio material studies")).unwrap();
+        w.click(group);
+        for _ in 0..5 {
+            w.frame();
+        }
+        let selector = w.text_at("OIL-001 · Panel Seal").expect("real canonical study selector");
+        w.click(selector);
+        w.frame();
+        let candidate = w.text_at("OIL-002 · Umber Map").expect("actual different stable study ID");
+        w.click(candidate);
+        w.frame();
+        let apply = w.text_at(tr("Use material study as draft")).expect("explicit draft-only action");
+        w.click(apply);
+        w.frame();
+        assert!(w.session.wet_material_settings().is_none());
+        assert_eq!(w.session.current_brush(), original);
+        assert_eq!(w.session.edits(), before);
+        assert_eq!(w.painted(), 0);
+        // Close collapsed study details so the ordinary activation controls
+        // remain reachable on the native bounded panel.
+        let group = w.text_at(tr("Oil Studio material studies")).unwrap();
+        w.click(group);
+        for _ in 0..5 {
+            w.frame();
+        }
+        let enable = w.text_at(tr("Activate / apply draft")).expect("actual material-mode control");
+        w.click(enable);
+        w.frame();
+        let expected = procraft_core::wet_material::WetSettings::default().with_oil_study(2, false).unwrap();
+        assert_eq!(w.session.wet_material_settings(), Some(expected));
+        assert_eq!(w.session.current_brush(), original);
+        assert_eq!(w.session.edits(), before);
+        assert_eq!(w.painted(), 0);
+        let close = w.text_at(tr("Close")).unwrap();
+        w.click(close);
+        w.frame();
+        w.session.set_brush_size(0.18);
+        let c = w.paper().center();
+        w.pen_stroke(c - vec2(45., 0.), c + vec2(45., 0.), 12);
+        for _ in 0..3 {
+            w.frame();
+        }
+        assert!(w.painted() > 0);
+        assert!(
+            w.session.wet_material_receipt().is_some_and(|r| r.introduced == expected.stroke_load && r.deposited > 0)
+        );
+        assert!(w.session.undo().is_some());
+        w.frame();
+        assert_eq!(w.painted(), 0);
+        assert_eq!(w.gpu.errors(), 0);
     }
 
     #[test]

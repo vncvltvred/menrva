@@ -10,13 +10,53 @@ pub(crate) struct WetMaterialPanel {
     draft:WetSettings, notice:Option<(String,bool)>,
     bound:bool, chronological:bool, cure:CureSettings, initialized:bool,
     temperature:f64, humidity:f64, oxygen:f64, exposure:f64, ticks:u32,
+    study_id:u16,
 }
 impl Default for WetMaterialPanel {
     fn default()->Self{Self{draft:WetSettings::default(),notice:None,bound:false,
         chronological:false,cure:CureSettings::default(),initialized:false,temperature:20.,humidity:0.5,oxygen:1.,
-        exposure:1.,ticks:8}}
+        exposure:1.,ticks:8,study_id:1}}
 }
 impl WetMaterialPanel {
+    fn oil_study(&mut self,ui:&mut Ui){
+        use procraft_core::oil_studio::{self,FAMILIES,PRESETS};
+        ui.collapsing(tr("Oil Studio material studies"),|ui|{
+            ui.small(tr("Choose an original catalogue study, independent of the current editable RGB brush. This only sets draft virtual transport controls."));
+            let mut family=oil_studio::preset(self.study_id).map_or(0,|p|p.family);
+            let prior=family;
+            ComboBox::from_id_salt("wet oil study family")
+                .selected_text(FAMILIES.get(family).map_or("",|f|f.name)).show_ui(ui,|ui|{
+                    for (i,f) in FAMILIES.iter().enumerate(){ui.selectable_value(&mut family,i,f.name);}
+                });
+            if family!=prior{
+                if let Some(first)=PRESETS.iter().find(|p|p.family==family){self.study_id=first.id;}
+            }
+            let label=|p:&oil_studio::OilPreset|format!("{} · {}",p.key(),p.name);
+            ComboBox::from_id_salt("wet oil study id")
+                .selected_text(oil_studio::preset(self.study_id).map_or_else(String::new,label))
+                .show_ui(ui,|ui|{
+                    for p in PRESETS.iter().filter(|p|p.family==family){
+                        ui.selectable_value(&mut self.study_id,p.id,label(p));
+                    }
+                });
+            let chronological=self.bound&&self.chronological;
+            if let Some(mapped)=self.draft.with_oil_study(self.study_id,chronological){
+                ui.label(format!("{} {} · {} {} · {} {}",
+                    tr("Load"),mapped.stroke_load,tr("Deposit"),mapped.deposit,tr("Pickup"),mapped.pickup));
+                ui.label(format!("{} {} · {} {}",
+                    tr("Viscosity"),mapped.viscosity,tr("Leveling"),mapped.leveling));
+                if chronological{
+                    ui.small(tr("For this age-tracked route, untracked drag and leveling remain zero."));
+                }
+                ui.small(tr("Adhesion, setting mobility and transmission hints are not applied. The selected pigment, binder, bristle and optical sources are preserved."));
+                if ui.button(tr("Use material study as draft")).clicked(){
+                    self.draft=mapped;
+                    self.notice=Some((tr("Material study copied to editable draft. Activate to use it; no painting or brush change yet.").to_owned(),false));
+                }
+            }
+        });
+    }
+
     pub(crate) fn show(&mut self,ui:&mut Ui,session:&CanvasSession,proposal:Option<SettingProposal>,prepared:Option<Arc<Palette>>){
         let current=session.bound_wet_material_info();
         let active_palette=session.wet_prepared_palette();
@@ -28,9 +68,12 @@ impl WetMaterialPanel {
         }
         // The retained layer, not the current Pigment Lab draft, owns identity.
         if let Some(info)=&current {
+            // Keep flow genuinely opt-in for a newly selected retained age
+            // mode, but never zero the user's chosen controls every frame.
+            let entering_age=info.aged&&!self.chronological;
             self.bound=true;self.chronological=info.aged;
+            if entering_age{self.draft.drag=0;self.draft.leveling=0;}
         }
-        if self.bound&&self.chronological{self.draft.drag=0;self.draft.leveling=0;}
         let palette=current.as_ref().map(|i|i.palette.clone()).or(prepared).or_else(||active_palette.clone());
         ui.heading(tr("Wet Material"));
         ui.label(tr("Paint on a blank built-in sRGB layer with explicit finite pigment and binder stock. Separate native owners provide illustrative three-band or 81-band spectral projection. Contact and mobile/fixed quantities are retained."));
@@ -47,7 +90,11 @@ impl WetMaterialPanel {
         ui.horizontal_wrapped(|ui|{
             ui.add_enabled_ui(current.is_none(),|ui|{
                 ui.checkbox(&mut self.bound,tr("Full spectral material"));
-                ui.add_enabled_ui(self.bound,|ui|{ui.checkbox(&mut self.chronological,tr("Track chronological curing"));});
+                ui.add_enabled_ui(self.bound,|ui|{
+                    if ui.checkbox(&mut self.chronological,tr("Track chronological curing")).changed()&&self.chronological{
+                        self.draft.drag=0;self.draft.leveling=0;
+                    }
+                });
             });
             if current.is_some(){ui.weak(tr("Retained layer identity and age mode are locked"));}
         });
@@ -57,7 +104,6 @@ impl WetMaterialPanel {
                 ui.small(tr("The four exact source spectra and reference tables live in the saved material. Applying a new Pigment Lab draft never rebinds existing paint."));
             }else{ui.colored_label(ui.visuals().warn_fg_color,tr("Prepare an immutable four-slot palette in Pigment Lab first."));}
         }else{ui.small(tr("Legacy material uses three illustrative optical bands."));}
-        if self.bound&&self.chronological{self.draft.drag=0;self.draft.leveling=0;}
         let display_palette=if self.bound{palette.as_deref()}else{None};
         ui.horizontal_wrapped(|ui|{
             ui.label(tr("Pigment"));
@@ -69,6 +115,7 @@ impl WetMaterialPanel {
                 for b in WetBristle::ALL{ui.selectable_value(&mut self.draft.bristle,b,b.label());}
             });
         });
+        self.oil_study(ui);
         ui.strong(tr("Finite brush charge"));
         ui.horizontal_wrapped(|ui|{
             for (name,load) in [("Pickup only",0),("Light",100_000),("Body",350_000),("Impasto",850_000)]{
@@ -83,12 +130,10 @@ impl WetMaterialPanel {
         ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
         control(ui,&mut self.draft.mobility,tr("Mobility"));
         control(ui,&mut self.draft.viscosity,tr("Viscosity"));
-        ui.add_enabled_ui(!(self.bound&&self.chronological),|ui|{
-            control(ui,&mut self.draft.drag,tr("Directional drag"));
-            control(ui,&mut self.draft.leveling,tr("Leveling"));
-        });
+        control(ui,&mut self.draft.drag,tr("Directional drag"));
+        control(ui,&mut self.draft.leveling,tr("Leveling"));
         if self.bound&&self.chronological{
-            ui.small(tr("Age-tracked contact supports age-preserving pickup and redeposition; untracked drag and leveling are disabled."));
+            ui.small(tr("Age-tracked motion transfers only mobile material between adjacent cells, preserving its recorded age. Directional drag follows settled brush contact; leveling uses local film-height differences inside the stroke. Fixed material stays in place. These are bounded virtual controls, not calibrated fluid dynamics."));
             ui.collapsing(tr("Fresh supply chemistry"),|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ComboBox::from_id_salt("wet cure oil").selected_text(self.cure.formulation.oil.label()).show_ui(ui,|ui|{
@@ -156,6 +201,11 @@ impl WetMaterialPanel {
                     if let Some(a)=r.advance{ui.label(format!("{} {} · {} {:?}",tr("Advanced ticks"),a.ticks,tr("Fixed gains"),a.fixed_gain));}
                     if let Some(a)=r.stroke{
                         ui.small(format!("{}: {:?} · {}: {:?}",tr("Returned fresh"),a.returned_fresh,tr("Returned older"),a.returned_existing));
+                    }
+                    if let Some(f)=r.flow{
+                        ui.small(format!("{}: {} · {}: {} · {}: {}",tr("Mobile face transfers"),f.moved,tr("Accepted faces"),f.edges,tr("Transported cohorts"),f.cohorts.len()));
+                        ui.monospace(format!("{}: {:?}\n{}: [{}, {}]",tr("North / East / South / West"),f.directions.map(|a|a.iter().sum::<u64>()),
+                            tr("Signed net cell movement"),f.signed[0],f.signed[1]));
                     }
                 }
             }
