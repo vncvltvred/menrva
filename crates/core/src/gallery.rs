@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// Linux Finder receipts use O_PATH and procfs; other platforms have no Finder route.
+#[cfg(target_os = "linux")]
+pub mod finder;
+
 const ARTWORK_FILE: &str = "artwork.json";
 /// An artwork's time-lapse's folder, in its own (see `timelapse.rs`).
 const TIME_LAPSE: &str = "timelapse";

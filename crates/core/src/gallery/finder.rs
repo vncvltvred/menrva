@@ -1,0 +1,926 @@
+//! Read-only, Linux-only Gallery Finder index. No Gallery recovery, ordering writes,
+//! thumbnail decode, or artwork session open happens here.
+//!
+//! This component intentionally returns a manifest receipt, NOT an openable path.
+//! Native artwork opening still needs a handle-aware loader for layer/auxiliary data.
+
+use super::{ARTWORK_FILE, GONE, IMPORTING, MAKING, ORDER_FILE, STACK, STACK_FILE, UNTITLED};
+use rustix::fs::{Dir, Mode, OFlags, open, openat};
+use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+const MAX_ROWS: usize = 50_000;
+const MAX_VISITS: usize = 100_000;
+const MAX_RETAINED: usize = 64 * 1024 * 1024;
+const MAX_READ: usize = 512 * 1024 * 1024;
+const MAX_MANIFEST: usize = 16 * 1024 * 1024;
+const MAX_ORDER: usize = 1024 * 1024;
+const MAX_STACK: usize = 64 * 1024;
+const MAX_TITLE: usize = 4096;
+const MAX_QUERY: usize = 1024;
+const MAX_QUERY_TERMS: usize = 32;
+
+#[cfg(test)]
+std::thread_local! {
+    static ENUMERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity(u64, u64);
+impl Identity {
+    fn from(meta: &Metadata) -> Self {
+        Self(meta.dev(), meta.ino())
+    }
+
+    fn of(file: &File) -> io::Result<Self> {
+        Ok(Self::from(&file.metadata()?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    id: Identity,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            id: Identity::from(meta),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Evidence {
+    stamp: Stamp,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadFailure {
+    Missing,
+    Refused,
+    Limit,
+    Cancelled,
+}
+
+type ReadResult<T> = Result<T, ReadFailure>;
+
+fn io_failure(err: rustix::io::Errno) -> ReadFailure {
+    if err == rustix::io::Errno::NOENT { ReadFailure::Missing } else { ReadFailure::Refused }
+}
+
+fn open_directory(parent: &File, name: &OsStr) -> ReadResult<File> {
+    openat(parent, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map(File::from)
+        .map_err(io_failure)
+}
+
+// The caller supplies the configured Gallery root, not arbitrary user input.
+// Reject any linked ancestor rather than resolving/canonicalizing through it.
+fn open_root(path: &Path) -> ReadResult<File> {
+    if !path.is_absolute() || path.as_os_str().len() > 4096 {
+        return Err(ReadFailure::Refused);
+    }
+    let mut dir = File::from(
+        open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io_failure)?,
+    );
+    let mut found = false;
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                dir = open_directory(&dir, name)?;
+                found = true;
+            }
+            _ => return Err(ReadFailure::Refused),
+        }
+    }
+    if found { Ok(dir) } else { Err(ReadFailure::Refused) }
+}
+
+// O_PATH | O_NOFOLLOW pins the named entry without opening a device, pipe,
+// or symlink target. Only a single-link regular inode can proceed.
+fn pin(parent: &File, name: &str) -> ReadResult<File> {
+    openat(parent, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map(File::from)
+        .map_err(io_failure)
+}
+
+fn stamp(file: &File) -> ReadResult<Stamp> {
+    let m = file.metadata().map_err(|_| ReadFailure::Refused)?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(ReadFailure::Refused);
+    }
+    Ok(Stamp::from(&m))
+}
+
+fn check_cancel(cancelled: &impl Fn() -> bool) -> ReadResult<()> {
+    if cancelled() { Err(ReadFailure::Cancelled) } else { Ok(()) }
+}
+
+// Read via the pinned Linux inode rather than reopening an attacker-swappable
+// pathname. The procfs self-fd path is generated from our own live descriptor;
+// if procfs or identity verification is unavailable the read refuses. Keep the
+// original descriptor alive throughout. No symlink from a gallery is followed.
+fn bounded_read(
+    parent: &File,
+    name: &str,
+    cap: usize,
+    remaining: &mut usize,
+    cancelled: &impl Fn() -> bool,
+) -> ReadResult<(Vec<u8>, Evidence)> {
+    check_cancel(cancelled)?;
+    let pinned = pin(parent, name)?;
+    let before = stamp(&pinned)?;
+    let len = usize::try_from(before.len).map_err(|_| ReadFailure::Limit)?;
+    if len > cap || len > *remaining {
+        return Err(ReadFailure::Limit);
+    }
+    let proc = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let mut reader = File::from(open(proc.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|_| ReadFailure::Refused)?);
+    if stamp(&reader)? != before {
+        return Err(ReadFailure::Refused);
+    }
+    let mut bytes = Vec::with_capacity(len);
+    let mut chunk = [0u8; 32 * 1024];
+    let mut hash = Sha256::new();
+    while bytes.len() < len {
+        check_cancel(cancelled)?;
+        let take = chunk.len().min(len - bytes.len());
+        let n = reader.read(&mut chunk[..take]).map_err(|_| ReadFailure::Refused)?;
+        if n == 0 {
+            return Err(ReadFailure::Refused);
+        }
+        *remaining -= n;
+        hash.update(&chunk[..n]);
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    // Validate both the open inode and the entry currently at this name.
+    // A non-cooperating concurrent writer can still change the file afterwards;
+    // this is a byte receipt, not authorization for a later pathname open.
+    if stamp(&reader)? != before || stamp(&pin(parent, name).map_err(|_| ReadFailure::Refused)?)? != before {
+        return Err(ReadFailure::Refused);
+    }
+    check_cancel(cancelled)?;
+    Ok((bytes, Evidence { stamp: before, digest: hash.finalize().into() }))
+}
+
+fn being_imported(dir: &File) -> bool {
+    [MAKING, IMPORTING].iter().any(|name| !matches!(pin(dir, name), Err(ReadFailure::Missing)))
+}
+
+fn valid_component(name: &str) -> bool {
+    name != "." && name != ".." && !name.is_empty() && !name.contains('/') && !name.contains('\0')
+        && !super::is_deleted(Path::new(name)) && !name.ends_with(GONE)
+        && !matches!(name, "previous" | "previous.making" | "previous.replaced" | "previous.restoring")
+}
+
+// Read only the existing gallery metadata projection. Invalid non-string titles
+// or non-integer turns refuse rather than allocate an arbitrary JSON value tree.
+#[derive(serde::Deserialize)]
+struct Header {
+    document: Dimensions,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    turns: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct Dimensions {
+    #[serde(default)]
+    width: Option<u64>,
+    #[serde(default)]
+    height: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct StackHeader {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StackReceipt {
+    component: String,
+    id: Identity,
+    descriptor: Evidence,
+    title: String,
+    searchable: String,
+}
+
+#[derive(Debug)]
+struct RowIdentity {
+    directory: String,
+    id: Identity,
+    manifest: Evidence,
+    stack: Option<Arc<StackReceipt>>,
+}
+
+/// Presentation-only row. No unvalidated filesystem path is exposed.
+#[derive(Debug)]
+pub struct FinderRow {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub modified_ms: i64,
+    pub turns: u32,
+    searchable: String,
+    identity: RowIdentity,
+}
+
+impl FinderRow {
+    pub fn stack_title(&self) -> Option<&str> {
+        self.identity.stack.as_ref().map(|stack| stack.title.as_str())
+    }
+}
+
+/// Explicit partial-result reporting. The index may omit malformed, linked,
+/// transient, over-limit, or unrepresentable entries without changing storage.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FinderCoverage {
+    pub visited: usize,
+    pub omitted: usize,
+    pub bytes_read: usize,
+    pub budget_limited: bool,
+}
+
+impl FinderCoverage {
+    pub fn incomplete(self) -> bool {
+        self.budget_limited || self.omitted != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderError {
+    RootUnavailable,
+    Cancelled,
+    ForeignSelection,
+    StaleSelection,
+    QueryTooLong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderSort {
+    GalleryOrder,
+    MostRecent,
+    Title,
+}
+
+#[derive(Clone)]
+pub struct FinderSelection {
+    owner: Arc<()>,
+    row: usize,
+}
+
+/// Immutable snapshot with row-index based queries/selections.
+pub struct FinderIndex {
+    root: PathBuf,
+    root_id: Identity,
+    rows: Vec<FinderRow>,
+    token: Arc<()>,
+    epoch: Option<(Arc<AtomicU64>, u64)>,
+    coverage: FinderCoverage,
+}
+
+/// Bytes that matched the selected manifest receipt. This cannot be
+/// converted into a path or used to authorize a later normal project open.
+/// In particular it proves nothing about layer/auxiliary files.
+pub struct ValidatedFinderManifest {
+    bytes: Vec<u8>,
+}
+impl ValidatedFinderManifest {
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+}
+
+struct Entry {
+    component: String,
+    modified: i64,
+    rows: Vec<FinderRow>,
+}
+
+struct Scan<'a, F> {
+    cancelled: &'a F,
+    coverage: FinderCoverage,
+    remaining: usize,
+    used: usize,
+    count: usize,
+}
+
+impl<F: Fn() -> bool> Scan<'_, F> {
+    fn live(&mut self) -> bool {
+        if self.coverage.visited >= MAX_VISITS || self.count >= MAX_ROWS || self.used >= MAX_RETAINED {
+            self.coverage.budget_limited = true;
+            return false;
+        }
+        !(self.cancelled)()
+    }
+
+    fn read(&mut self, parent: &File, name: &str, cap: usize) -> ReadResult<(Vec<u8>, Evidence)> {
+        let result = bounded_read(parent, name, cap, &mut self.remaining, self.cancelled);
+        self.coverage.bytes_read = MAX_READ - self.remaining;
+        if matches!(result, Err(ReadFailure::Limit)) {
+            self.coverage.budget_limited = true;
+        }
+        result
+    }
+
+    fn note(&mut self, failure: ReadFailure) {
+        if matches!(failure, ReadFailure::Limit) {
+            self.coverage.budget_limited = true;
+        }
+        if !matches!(failure, ReadFailure::Missing | ReadFailure::Cancelled) {
+            self.coverage.omitted += 1;
+        }
+    }
+
+    fn make_row(&mut self, dir: &File, component: &str, stack: Option<Arc<StackReceipt>>) -> ReadResult<FinderRow> {
+        let (bytes, manifest) = self.read(dir, ARTWORK_FILE, MAX_MANIFEST)?;
+        if being_imported(dir) { return Err(ReadFailure::Refused); }
+        let header: Header = serde_json::from_slice(&bytes).map_err(|_| ReadFailure::Refused)?;
+        let title = header.name.unwrap_or_else(|| crate::tr(UNTITLED).to_owned());
+        if title.len() > MAX_TITLE {
+            return Err(ReadFailure::Limit);
+        }
+        check_cancel(self.cancelled)?;
+        let searchable = title.to_lowercase();
+        // Conservative retained-memory accounting: per row struct, Vec spare
+        // capacity, strings, shared-stack payload (charged AGAIN for each row),
+        // query index and sort scratch. A bounded cloned directory name is
+        // also charged. No retained document bytes or pixel data.
+        let stack_bytes = stack.as_ref().map_or(0, |s| s.component.len() + s.title.len() + s.searchable.len());
+        let charged = 768 + 4 * (component.len() + title.len() + searchable.len() + stack_bytes);
+        if self.count >= MAX_ROWS || charged > MAX_RETAINED - self.used {
+            return Err(ReadFailure::Limit);
+        }
+        let id = Identity::of(dir).map_err(|_| ReadFailure::Refused)?;
+        let (seconds, nanos) = manifest.stamp.modified;
+        let modified_ms = if seconds < 0 { 0 } else { seconds.saturating_mul(1000)
+            .saturating_add(nanos.max(0) / 1_000_000) };
+        self.count += 1;
+        self.used += charged;
+        Ok(FinderRow {
+            title, width: header.document.width.unwrap_or(0) as u32, height: header.document.height.unwrap_or(0) as u32,
+            modified_ms, turns: (header.turns.unwrap_or(0) % 4) as u32, searchable,
+            identity: RowIdentity { directory: component.to_owned(), id, manifest, stack },
+        })
+    }
+
+    fn stack(&mut self, dir: &File, component: &str) -> ReadResult<Entry> {
+        let (bytes, descriptor) = self.read(dir, STACK_FILE, MAX_STACK)?;
+        let meta: StackHeader = serde_json::from_slice(&bytes).map_err(|_| ReadFailure::Refused)?;
+        let title = meta.name.unwrap_or_else(|| STACK.to_owned());
+        if title.len() > MAX_TITLE {
+            return Err(ReadFailure::Limit);
+        }
+        let receipt = Arc::new(StackReceipt {
+            component: component.to_owned(), id: Identity::of(dir).map_err(|_| ReadFailure::Refused)?,
+            descriptor, searchable: title.to_lowercase(), title,
+        });
+        let entries = self.enumerate(dir, Some(receipt));
+        let rows: Vec<_> = entries.into_iter().flat_map(|entry| entry.rows).collect();
+        // Empty stacks stay on disk but contribute no result.
+        let modified = rows.iter().map(|row| row.modified_ms).max().unwrap_or(0);
+        Ok(Entry { component: component.to_owned(), modified, rows })
+    }
+
+    fn enumerate(&mut self, parent: &File, stack: Option<Arc<StackReceipt>>) -> Vec<Entry> {
+        #[cfg(test)]
+        ENUMERATION_CALLS.with(|count| count.set(count.get() + 1));
+        let mut results = Vec::new();
+        let entries = match Dir::read_from(parent) {
+            Ok(entries) => entries,
+            Err(_) => { self.note(ReadFailure::Refused); return results; }
+        };
+        for entry in entries {
+            if !self.live() { break; }
+            self.coverage.visited += 1;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => { self.note(ReadFailure::Refused); break; }
+            };
+            let Ok(component) = entry.file_name().to_str() else {
+                self.note(ReadFailure::Refused);
+                continue;
+            };
+            if !valid_component(component) { continue; }
+            // Directory enumeration may report unknown type. Opening every
+            // candidate through its actual parent still refuses symlinks.
+            match entry.file_type() {
+                rustix::fs::FileType::Directory | rustix::fs::FileType::Unknown => {}
+                rustix::fs::FileType::Symlink => { self.note(ReadFailure::Refused); continue; }
+                _ => continue,
+            }
+            let dir = match open_directory(parent, OsStr::new(component)) {
+                Ok(dir) => dir,
+                Err(failure) => { self.note(failure); continue; }
+            };
+            if being_imported(&dir) {
+                self.coverage.omitted += 1;
+                continue;
+            }
+            match self.make_row(&dir, component, stack.clone()) {
+                Ok(row) => results.push(Entry {
+                    component: component.to_owned(), modified: row.modified_ms, rows: vec![row],
+                }),
+                // A missing artwork file may designate a valid direct stack.
+                // A damaged/refused artwork is never treated as a stack.
+                Err(ReadFailure::Missing) if stack.is_none() => match self.stack(&dir, component) {
+                    Ok(entry) if !entry.rows.is_empty() => results.push(entry),
+                    Ok(_) => {}
+                    Err(failure) => self.note(failure),
+                },
+                Err(failure) => self.note(failure),
+            }
+        }
+        // Same visible ordering as Gallery's arrange(): unplaced first,
+        // newest first with directory iteration as stable equal-time tie,
+        // then the first occurrence of each saved name. No on-disk writes.
+        let mut saved = HashMap::new();
+        if !results.is_empty() {
+            match self.read(parent, ORDER_FILE, MAX_ORDER) {
+                Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
+                    Ok(order) => {
+                        // Keep only present names; repeated lines cannot
+                        // amplify retained state.
+                        let present: std::collections::HashSet<_> = results.iter().map(|e| e.component.as_str()).collect();
+                        for (index, line) in order.lines().enumerate() {
+                            if !line.trim().is_empty() && present.contains(line) { saved.entry(line.to_owned()).or_insert(index); }
+                        }
+                    }
+                    Err(_) => self.note(ReadFailure::Refused),
+                },
+                Err(failure) => self.note(failure),
+            }
+        }
+        results.sort_by_key(|e| match saved.get(&e.component) {
+            Some(&index) => (true, Reverse(0), index),
+            None => (false, Reverse(e.modified), 0),
+        });
+        results
+    }
+}
+
+impl FinderIndex {
+    /// Blocking, bounded construction. Use the asynchronous owner for the GUI.
+    /// Linux with an available procfs self-fd path only.
+    pub fn capture(root: PathBuf, cancelled: impl Fn() -> bool) -> Result<Self, FinderError> {
+        if cancelled() { return Err(FinderError::Cancelled); }
+        let opened = open_root(&root).map_err(|_| FinderError::RootUnavailable)?;
+        let root_id = Identity::of(&opened).map_err(|_| FinderError::RootUnavailable)?;
+        let mut scan = Scan {
+            cancelled: &cancelled, coverage: FinderCoverage::default(), remaining: MAX_READ, used: 0, count: 0,
+        };
+        let entries = scan.enumerate(&opened, None);
+        if cancelled() { return Err(FinderError::Cancelled); }
+        if Identity::of(&open_root(&root).map_err(|_| FinderError::RootUnavailable)?)
+            .map_err(|_| FinderError::RootUnavailable)? != root_id
+        {
+            return Err(FinderError::RootUnavailable);
+        }
+        let rows = entries.into_iter().flat_map(|entry| entry.rows).collect();
+        Ok(Self { root, root_id, rows, token: Arc::new(()), epoch: None, coverage: scan.coverage })
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.epoch.as_ref().is_none_or(|(current, generation)| current.load(Ordering::Acquire) == *generation)
+    }
+
+    pub fn rows(&self) -> &[FinderRow] { &self.rows }
+    pub fn coverage(&self) -> FinderCoverage { self.coverage }
+
+    /// In-memory only. The returned indices refer to this exact immutable snapshot.
+    /// Empty text matches all; tokens may match either artwork or stack title.
+    /// Dimensions, when supplied, are exact, independent of text matching.
+    pub fn query(
+        &self, text: &str, dimensions: Option<(u32, u32)>, sort: FinderSort,
+    ) -> Result<Vec<usize>, FinderError> {
+        if text.len() > MAX_QUERY { return Err(FinderError::QueryTooLong); }
+        let lowered = text.to_lowercase();
+        let mut words: Vec<_> = lowered.split_whitespace().collect();
+        words.sort_unstable();
+        words.dedup();
+        if words.len() > MAX_QUERY_TERMS { return Err(FinderError::QueryTooLong); }
+        if !self.is_current() { return Err(FinderError::StaleSelection); }
+        let mut matches: Vec<_> = self.rows.iter().enumerate().filter_map(|(index, row)| {
+            let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
+            (dimensions.is_none_or(|d| d == (row.width, row.height)) &&
+                words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))).then_some(index)
+        }).collect();
+        match sort {
+            FinderSort::GalleryOrder => {}
+            FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(self.rows[i].modified_ms)),
+            FinderSort::Title => matches.sort_by(|&a, &b| self.rows[a].searchable.cmp(&self.rows[b].searchable)),
+        }
+        Ok(matches)
+    }
+
+    pub fn select(&self, row: usize) -> Option<FinderSelection> {
+        (self.is_current() && row < self.rows.len()).then(|| FinderSelection { owner: self.token.clone(), row })
+    }
+
+    /// Targeted verification, never enumerates the directory tree. This should
+    /// run off the GUI thread; Layer/auxiliary-path validation and session
+    /// adoption are OUT OF SCOPE, so don't pass a normal path to project open.
+    pub fn validate(&self, selected: &FinderSelection) -> Result<ValidatedFinderManifest, FinderError> {
+        if !Arc::ptr_eq(&self.token, &selected.owner) {
+            return Err(FinderError::ForeignSelection);
+        }
+        if !self.is_current() { return Err(FinderError::StaleSelection); }
+        let cancelled = || !self.is_current();
+        let stale = |_| FinderError::StaleSelection;
+        let row = self.rows.get(selected.row).ok_or(FinderError::ForeignSelection)?;
+        let root = open_root(&self.root).map_err(stale)?;
+        if Identity::of(&root).map_err(|_| FinderError::StaleSelection)? != self.root_id {
+            return Err(FinderError::StaleSelection);
+        }
+        let mut remaining = MAX_STACK + MAX_MANIFEST;
+        let stack_dir = if let Some(stack) = &row.identity.stack {
+            let dir = open_directory(&root, OsStr::new(&stack.component)).map_err(stale)?;
+            if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != stack.id || being_imported(&dir) {
+                return Err(FinderError::StaleSelection);
+            }
+            let (_, evidence) = bounded_read(&dir, STACK_FILE, MAX_STACK, &mut remaining, &cancelled).map_err(stale)?;
+            if evidence != stack.descriptor { return Err(FinderError::StaleSelection); }
+            Some(dir)
+        } else { None };
+        let parent = stack_dir.as_ref().unwrap_or(&root);
+        let dir = open_directory(parent, OsStr::new(&row.identity.directory)).map_err(stale)?;
+        if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != row.identity.id || being_imported(&dir) {
+            return Err(FinderError::StaleSelection);
+        }
+        let (bytes, evidence) = bounded_read(&dir, ARTWORK_FILE, MAX_MANIFEST, &mut remaining, &cancelled).map_err(stale)?;
+        if evidence != row.identity.manifest || being_imported(&dir) {
+            return Err(FinderError::StaleSelection);
+        }
+        // Verify the current ancestry once more. This rejects ordinary
+        // renames/replacements during receipt preparation; no claim that an
+        // independently mutable filesystem can be frozen after this check.
+        let now = open_root(&self.root).map_err(stale)?;
+        if Identity::of(&now).map_err(|_| FinderError::StaleSelection)? != self.root_id {
+            return Err(FinderError::StaleSelection);
+        }
+        let now_stack = if let Some(stack) = &row.identity.stack {
+            let dir = open_directory(&now, OsStr::new(&stack.component)).map_err(stale)?;
+            if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != stack.id ||
+                stamp(&pin(&dir, STACK_FILE).map_err(stale)?).map_err(stale)? != stack.descriptor.stamp ||
+                being_imported(&dir)
+            {
+                return Err(FinderError::StaleSelection);
+            }
+            Some(dir)
+        } else { None };
+        let now_dir = open_directory(now_stack.as_ref().unwrap_or(&now), OsStr::new(&row.identity.directory)).map_err(stale)?;
+        if Identity::of(&now_dir).map_err(|_| FinderError::StaleSelection)? != row.identity.id ||
+            stamp(&pin(&now_dir, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != evidence.stamp ||
+            being_imported(&now_dir)
+        {
+            return Err(FinderError::StaleSelection);
+        }
+        if cancelled() { return Err(FinderError::StaleSelection); }
+        Ok(ValidatedFinderManifest { bytes })
+    }
+}
+
+/// One worker, one replaceable pending job, one current result. No unbounded
+/// channel. The owner must be long-lived (e.g. one Gallery), not per query.
+pub struct FinderWorker {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    generation: Arc<AtomicU64>,
+    slots: Mutex<Slots>,
+    work: Condvar,
+}
+struct Slots {
+    next: u64,
+    stopped: bool,
+    pending: Option<(u64, PathBuf)>,
+    completed: Option<FinderCompletion>,
+}
+
+pub struct FinderCompletion {
+    pub generation: u64,
+    pub result: Result<Arc<FinderIndex>, FinderError>,
+}
+
+impl FinderWorker {
+    pub fn new() -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            generation: Arc::new(AtomicU64::new(0)),
+            slots: Mutex::new(Slots { next: 0, stopped: false, pending: None, completed: None }),
+            work: Condvar::new(),
+        });
+        let runner = shared.clone();
+        let _worker = thread::Builder::new().name("gallery-finder".into()).spawn(move || {
+            loop {
+                let (generation, root) = {
+                    let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                    while !slots.stopped && slots.pending.is_none() {
+                        slots = runner.work.wait(slots).unwrap_or_else(|p| p.into_inner());
+                    }
+                    if slots.stopped { break; }
+                    slots.pending.take().expect("pending finder request")
+                };
+                let cancelled = || runner.generation.load(Ordering::Acquire) != generation;
+                let result = FinderIndex::capture(root, cancelled).map(|mut index| {
+                    index.epoch = Some((runner.generation.clone(), generation));
+                    Arc::new(index)
+                });
+                let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                if !slots.stopped && !cancelled() {
+                    slots.completed = Some(FinderCompletion { generation, result });
+                }
+            }
+        })?;
+        Ok(Self { shared })
+    }
+
+    pub fn request(&self, root: PathBuf) -> Option<u64> {
+        let mut slots = self.shared.slots.lock().unwrap_or_else(|p| p.into_inner());
+        if slots.stopped { return None; }
+        let generation = slots.next.checked_add(1)?;
+        slots.next = generation;
+        self.shared.generation.store(generation, Ordering::Release);
+        slots.pending = Some((generation, root));
+        slots.completed = None;
+        self.shared.work.notify_one();
+        Some(generation)
+    }
+
+    /// Invalidate any outstanding work on leaving Finder without joining the UI
+    /// thread to a filesystem operation.
+    pub fn cancel(&self) {
+        let mut slots = self.shared.slots.lock().unwrap_or_else(|p| p.into_inner());
+        self.shared.generation.store(0, Ordering::Release);
+        slots.pending = None;
+        slots.completed = None;
+    }
+
+    pub fn poll(&self) -> Option<FinderCompletion> {
+        self.shared.slots.lock().unwrap_or_else(|p| p.into_inner()).completed.take()
+    }
+}
+
+impl Drop for FinderWorker {
+    fn drop(&mut self) {
+        let mut slots = self.shared.slots.lock().unwrap_or_else(|p| p.into_inner());
+        self.shared.generation.store(0, Ordering::Release);
+        slots.stopped = true;
+        slots.pending = None;
+        slots.completed = None;
+        self.shared.work.notify_one();
+        // Worker exits after an outstanding bounded I/O operation returns.
+        // Do not block UI on slow/unavailable storage.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("procraft-finder-{}", super::super::fresh_name()));
+            fs::create_dir(&p).unwrap();
+            Self(fs::canonicalize(p).unwrap())
+        }
+        fn write(&self, relative: &str, bytes: &[u8]) {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        fn artwork(&self, relative: &str, name: &str, width: u32) {
+            self.write(&format!("{relative}/{ARTWORK_FILE}"), &serde_json::to_vec(&serde_json::json!({
+                "name": name, "turns": 6, "document": {"width": width, "height": 32, "layers": []}
+            })).unwrap());
+        }
+        fn capture(&self) -> FinderIndex {
+            FinderIndex::capture(self.0.clone(), || false).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn recurse(root: &Path, at: &Path, result: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(at).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                let ty = entry.file_type().unwrap();
+                if ty.is_dir() {
+                    result.push((relative, b"directory".to_vec()));
+                    recurse(root, &path, result);
+                } else if ty.is_symlink() {
+                    result.push((relative, fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes()));
+                } else {
+                    result.push((relative, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut result = Vec::new();
+        recurse(root, root, &mut result);
+        result.sort();
+        result
+    }
+
+    #[test]
+    fn finder_read_only_order_duplicates_and_query() {
+        let f = Fixture::new();
+        f.artwork("a", "Duplicate", 8);
+        f.artwork("b", "Duplicate", 16);
+        f.artwork("stack/s1", "Duplicate", 32);
+        f.artwork("stack/s2", "Other", 64);
+        f.write("stack/stack.json", br#"{"name":"Ink Lab"}"#);
+        f.write("stack/order.txt", b"s2\ns1\ns2\n");
+        f.write("order.txt", b"stack\nb\nb\nnot-present\n");
+        f.write("empty/stack.json", br#"{"name":"Empty"}"#);
+        f.artwork("import", "Not ready", 96);
+        f.write("import/making.run", b"interrupted");
+        f.write("interrupted/artwork.1.tmp", b"leave alone");
+        f.artwork("previous", "Not current", 128);
+
+        let before = tree(&f.0);
+        let index = f.capture();
+        assert_eq!(index.rows.iter().map(|r| r.width).collect::<Vec<_>>(), [8, 64, 32, 16]);
+        assert_eq!(index.rows[1].stack_title(), Some("Ink Lab"));
+        assert_eq!(index.rows[0].turns, 2);
+        assert_eq!(index.query("DUPLICATE lab", None, FinderSort::GalleryOrder).unwrap(), [2]);
+        assert_eq!(index.query("duplicate", Some((16, 32)), FinderSort::Title).unwrap(), [3]);
+        assert_eq!(index.query("", None, FinderSort::Title).unwrap(), [0, 2, 3, 1]);
+        assert_eq!(index.query(&"x".repeat(MAX_QUERY + 1), None, FinderSort::Title), Err(FinderError::QueryTooLong));
+        let selected = index.select(2).unwrap();
+        let manifest = index.validate(&selected).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(manifest.bytes()).unwrap();
+        assert_eq!(parsed["document"]["width"], 32);
+        assert_eq!(tree(&f.0), before);
+        assert!(index.coverage().incomplete()); // transient import explicitly omitted
+    }
+
+    #[test]
+    fn finder_refuses_linked_or_foreign_paths_and_stale_manifests() {
+        let f = Fixture::new();
+        let outside = Fixture::new();
+        outside.artwork("real", "Outside", 99);
+        f.artwork("original", "Original", 12);
+        symlink(outside.0.join("real"), f.0.join("linked")).unwrap();
+        fs::create_dir(f.0.join("linked-manifest")).unwrap();
+        symlink(outside.0.join("real/artwork.json"), f.0.join("linked-manifest/artwork.json")).unwrap();
+        fs::create_dir(f.0.join("hard-manifest")).unwrap();
+        fs::hard_link(outside.0.join("real/artwork.json"), f.0.join("hard-manifest/artwork.json")).unwrap();
+        symlink(&outside.0, f.0.join("foreign-root")).unwrap();
+        assert!(matches!(FinderIndex::capture(f.0.join("foreign-root"), || false), Err(FinderError::RootUnavailable)));
+
+        let index = f.capture();
+        assert_eq!(index.rows().len(), 1);
+        assert!(index.coverage().incomplete());
+        let selection = index.select(0).unwrap();
+        let other = f.capture();
+        assert_eq!(other.validate(&selection).err(), Some(FinderError::ForeignSelection));
+
+        let path = f.0.join("original/artwork.json");
+        let before = fs::read(&path).unwrap();
+        let old_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut altered = before.clone();
+        let offset = altered.windows(b"Original".len()).position(|w| w == b"Original").unwrap();
+        altered[offset] = b'o';
+        fs::write(&path, &altered).unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_mtime)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_mtime);
+        assert_eq!(before.len(), altered.len());
+        assert_ne!(Sha256::digest(before), Sha256::digest(altered));
+        assert_eq!(index.validate(&selection).err(), Some(FinderError::StaleSelection));
+
+        let fresh = f.capture();
+        let selection = fresh.select(0).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(outside.0.join("real/artwork.json"), &path).unwrap();
+        assert_eq!(fresh.validate(&selection).err(), Some(FinderError::StaleSelection));
+        assert_eq!(outside.capture().rows().len(), 0); // hard-linked manifest remains refused
+    }
+
+    #[test]
+    fn finder_refuses_replaced_root_stack_and_import_after_lookup() {
+        let f = Fixture::new();
+        f.write("stack/stack.json", br#"{"name":"Stack"}"#);
+        f.artwork("stack/a", "Target", 10);
+        let index = f.capture();
+        let selection = index.select(0).unwrap();
+        f.write("stack/a/import.run", b"making");
+        assert_eq!(index.validate(&selection).err(), Some(FinderError::StaleSelection));
+        fs::remove_file(f.0.join("stack/a/import.run")).unwrap();
+
+        // Move the stack away; a new directory holding identically named
+        // content is still a different identity.
+        fs::rename(f.0.join("stack"), f.0.join("previous")).unwrap();
+        f.write("stack/stack.json", br#"{"name":"Stack"}"#);
+        f.artwork("stack/a", "Target", 10);
+        assert_eq!(index.validate(&selection).err(), Some(FinderError::StaleSelection));
+        let index = f.capture();
+        let selection = index.select(0).unwrap();
+
+        let holder = Fixture::new();
+        fs::rename(&f.0, holder.0.join("old")).unwrap();
+        fs::create_dir(&f.0).unwrap();
+        f.write("stack/stack.json", br#"{"name":"Stack"}"#);
+        f.artwork("stack/a", "Target", 10);
+        assert_eq!(index.validate(&selection).err(), Some(FinderError::StaleSelection));
+    }
+
+    #[test]
+    fn finder_caps_inputs_and_never_enumerates_when_selecting() {
+        let f = Fixture::new();
+        f.artwork("a", "Target", 100);
+        f.write("oversize/artwork.json", b"");
+        fs::OpenOptions::new().write(true).open(f.0.join("oversize/artwork.json")).unwrap()
+            .set_len((MAX_MANIFEST + 1) as u64).unwrap();
+        let mut index = f.capture();
+        assert!(index.coverage().budget_limited);
+        assert_eq!(index.rows().len(), 1);
+        assert!(index.coverage().bytes_read < MAX_MANIFEST);
+        let exact = index.rows.pop().unwrap();
+        // Ten thousand in-memory rows, each with an unrelated (nonexistent)
+        // relative identity. No enormous fixture or repeated filesystem scan.
+        let manifest = exact.identity.manifest;
+        for n in 0..10_000 {
+            index.rows.push(FinderRow {
+                title: format!("Book {n}"), width: 1, height: 1, modified_ms: 0, turns: 0,
+                searchable: format!("book {n}"),
+                identity: RowIdentity { directory: format!("not-found-{n}"), id: Identity(0, 0), manifest, stack: None },
+            });
+        }
+        index.rows.push(exact);
+        let [hit] = index.query("target", None, FinderSort::GalleryOrder).unwrap()[..] else { panic!("unique match") };
+        assert_eq!(hit, 10_000);
+        let calls = ENUMERATION_CALLS.with(|count| count.get());
+        let selection = index.select(hit).unwrap();
+        assert!(index.validate(&selection).is_ok());
+        assert_eq!(ENUMERATION_CALLS.with(|count| count.get()), calls);
+        assert!(matches!(FinderIndex::capture(f.0.clone(), || true), Err(FinderError::Cancelled)));
+    }
+
+    fn wait(worker: &FinderWorker) -> FinderCompletion {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(done) = worker.poll() { return done; }
+            assert!(Instant::now() < deadline, "finder worker did not finish");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn finder_worker_only_publishes_latest_and_revokes_old_snapshot() {
+        let f = Fixture::new();
+        f.artwork("a", "First", 1);
+        let second = Fixture::new();
+        second.artwork("b", "Second", 2);
+        let worker = FinderWorker::new().unwrap();
+        let first_request = worker.request(f.0.clone()).unwrap();
+        let first = wait(&worker);
+        assert_eq!(first.generation, first_request);
+        let first = first.result.unwrap();
+        let selection = first.select(0).unwrap();
+        let mut last = 0;
+        for n in 0..64 {
+            last = worker.request(if n % 2 == 0 { f.0.clone() } else { second.0.clone() }).unwrap();
+        }
+        assert!(!first.is_current());
+        assert_eq!(first.validate(&selection).err(), Some(FinderError::StaleSelection));
+        let latest = wait(&worker);
+        assert_eq!(latest.generation, last);
+        let latest = latest.result.unwrap();
+        assert_eq!(latest.rows()[0].title, "Second");
+        assert!(latest.is_current());
+        worker.cancel();
+        assert!(!latest.is_current());
+        assert!(worker.poll().is_none());
+        assert!(latest.select(0).is_none());
+    }
+}

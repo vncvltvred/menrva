@@ -424,6 +424,11 @@ pub use gallery::{
     GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
     gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
+#[cfg(target_os = "linux")]
+pub use gallery::finder::{
+    FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderRow, FinderSelection, FinderSort,
+    FinderWorker, ValidatedFinderManifest,
+};
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
     gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
