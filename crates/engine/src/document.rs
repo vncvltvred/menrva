@@ -940,6 +940,40 @@ impl Document {
         doc
     }
 
+    /// A detached picture of these exact layer owners using another channel's shared
+    /// compositing settings. Nothing about the receiver's selection, solo, profile,
+    /// document settings, layer numbering, or non-picture layer metadata is adopted.
+    ///
+    /// Only identical dimensions and ordered layer IDs/kinds/parents are admitted.
+    /// Returns none for a different topology or already-identical picture settings.
+    pub fn with_matching_layer_composite_settings(&self, shared: &Document) -> Option<Document> {
+        if self.width != shared.width
+            || self.height != shared.height
+            || self.layers.len() != shared.layers.len()
+            || self.layers.iter().zip(&shared.layers).any(|(a, b)| (a.id, a.kind, a.parent) != (b.id, b.kind, b.parent))
+        {
+            return None;
+        }
+        if !self.layers.iter().zip(&shared.layers).any(|(a, b)| {
+            a.visible != b.visible
+                || a.opacity != b.opacity
+                || a.blend != b.blend
+                || a.clipped != b.clipped
+                || a.filter != b.filter
+        }) {
+            return None;
+        }
+        let mut picture = self.clone();
+        for (layer, shared) in picture.layers.iter_mut().zip(&shared.layers) {
+            layer.visible = shared.visible;
+            layer.opacity = shared.opacity;
+            layer.blend = shared.blend;
+            layer.clipped = shared.clipped;
+            layer.filter.clone_from(&shared.filter);
+        }
+        Some(picture)
+    }
+
     /// Takes on `other`'s layer numbering where it has gone further, so that no id it handed out
     /// is handed out again here (this document put back in its place by undo, or made to follow
     /// another's layers): a canvas may still hold pixels for that id.
@@ -3818,6 +3852,68 @@ mod tests {
         d.set_current(b);
         assert_eq!(d.picked(), [a, c]);
         assert!(d.clear_picks() && !d.clear_picks());
+    }
+
+    #[test]
+    fn detached_matching_channel_composite_settings_keep_exact_document_and_layer_owners() {
+        let mut waiting = Document::new(32, 32);
+        let base = waiting.current();
+        let upper = waiting.add_layer();
+        let filter = waiting.add_filter_layer(LayerFilter::new("test.levels", [("gain".into(), 0.1)]), "Filter");
+        assert!(waiting.set_current(upper) && waiting.toggle_pick(base));
+        waiting.solo = Some(upper);
+        waiting.profile = crate::profile::Profile::DisplayP3;
+        waiting.background_visible = false;
+        waiting.background = [0.2, 0.3, 0.4];
+        waiting.take_id();
+        let before = waiting.clone();
+        let mut shared = waiting.clone();
+        assert!(shared.set_visible(base, false));
+        assert!(shared.set_opacity(upper, 0.25));
+        assert!(shared.set_blend(upper, BlendMode::Multiply));
+        assert!(shared.set_clipped(upper, true));
+        assert!(shared.set_filter_value(filter, "gain", 0.8));
+        assert!(shared.rename(upper, "A different name"));
+        assert!(shared.set_locked(upper, true));
+        shared.set_current(base);
+        shared.clear_picks();
+        shared.solo = None;
+        shared.profile = crate::profile::Profile::Srgb;
+        shared.background_visible = true;
+        shared.background = [0.8, 0.3, 0.1];
+        shared.take_id();
+        let shared_before = shared.clone();
+
+        let picture = waiting.with_matching_layer_composite_settings(&shared).unwrap();
+        let mut expected = waiting.clone();
+        assert!(expected.set_visible(base, false));
+        assert!(expected.set_opacity(upper, 0.25));
+        assert!(expected.set_blend(upper, BlendMode::Multiply));
+        assert!(expected.set_clipped(upper, true));
+        assert!(expected.set_filter_value(filter, "gain", 0.8));
+        assert_eq!(picture, expected);
+        assert_eq!(picture.layer_panel_choices(), before.layer_panel_choices());
+        assert_eq!(waiting, before);
+        assert_eq!(shared, shared_before);
+        assert!(picture.with_matching_layer_composite_settings(&shared).is_none());
+        // Removing a filter setting is adopted exactly rather than leaving a stale effect.
+        shared.layer_mut(filter).unwrap().filter = None;
+        assert!(
+            picture.with_matching_layer_composite_settings(&shared).unwrap().layer(filter).unwrap().filter.is_none()
+        );
+
+        let mut different = shared.clone();
+        different.layers.swap(0, 1);
+        assert!(waiting.with_matching_layer_composite_settings(&different).is_none());
+        let mut different = shared.clone();
+        different.layer_mut(upper).unwrap().parent = Some(base);
+        assert!(waiting.with_matching_layer_composite_settings(&different).is_none());
+        let mut different = shared.clone();
+        different.width += 1;
+        assert!(waiting.with_matching_layer_composite_settings(&different).is_none());
+        let mut different = shared.clone();
+        different.add_layer();
+        assert!(waiting.with_matching_layer_composite_settings(&different).is_none());
     }
 
     #[test]

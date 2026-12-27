@@ -2454,8 +2454,21 @@ impl State {
                     Some(canvas.read_composite(gpu).map_err(|e| failed(e.to_string()))?)
                 } else {
                     let stroke = scene.stroke(gpu, channel != 0);
-                    match scene.slot(part, channel).and_then(Option::as_mut) {
-                        Some(set) => Some(waiting_picture(gpu, set, &stroke).map_err(failed)?),
+                    // The active document owns the current part's shared layer settings;
+                    // when leaving a part, choose_texture_set first returns to Color,
+                    // making that parked document the other part's authority.
+                    let (set, shared) = if channel == 0 {
+                        (scene.sets.get_mut(part).and_then(Option::as_mut), (part == current).then_some(&self.doc))
+                    } else {
+                        let shared = if part == current {
+                            Some(&self.doc)
+                        } else {
+                            scene.sets.get(part).and_then(Option::as_ref).map(|set| &set.doc)
+                        };
+                        (scene.channels.get_mut(part).and_then(|pair| pair[channel - 1].as_mut()), shared)
+                    };
+                    match set {
+                        Some(set) => Some(waiting_picture(gpu, set, &stroke, shared).map_err(failed)?),
                         None => None,
                     }
                 };
@@ -2467,12 +2480,28 @@ impl State {
 }
 
 /// A waiting texture set's picture, drawn now (its canvas made first, drawing in `stroke`, if
-/// the model hasn't been drawn since it was opened).
-fn waiting_picture(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<Vec<u8>, String> {
+/// the model hasn't been drawn since it was opened). An exact matching topology can use the
+/// shared visual layer settings without switching to it, altering its document or taking steps.
+fn waiting_picture(
+    gpu: &Gpu,
+    set: &mut TextureSet,
+    stroke: &SharedStroke,
+    shared: Option<&Document>,
+) -> Result<Vec<u8>, String> {
     set_canvas(gpu, set, stroke)?;
     let TextureSet { canvas: Some(canvas), doc, .. } = set else { return Err("no canvas".to_owned()) };
     canvas.render_finished(gpu, doc);
-    canvas.read_composite(gpu).map_err(|e| e.to_string())
+    let Some(mut picture) = shared.and_then(|shared| doc.with_matching_layer_composite_settings(shared)) else {
+        return canvas.read_composite(gpu).map_err(|e| e.to_string());
+    };
+    // As with a private-layer or background-free read, the temporary composite
+    // must not replace the actual waiting channel's picture, even on read failure.
+    canvas.invalidate();
+    canvas.render_finished(gpu, &mut picture);
+    let read = canvas.read_composite(gpu).map_err(|e| e.to_string());
+    canvas.invalidate();
+    canvas.render_finished(gpu, doc);
+    read
 }
 
 /// Makes `set`'s canvas if it has none (with the pixels it waits with): one that takes the
@@ -6690,6 +6719,135 @@ f 1/1 2/2",
             export(&format!("step-{i}"), if shown { &raw } else { &under });
             assert_eq!(history(), before);
         }
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_model_export_adopts_matching_settings_without_switching_or_altering_owners() {
+        use std::path::PathBuf;
+
+        let two = CUBE.replacen("f 1/1", "usemtl front\nf 1/1", 1).replacen("f 1/1 2/2", "usemtl sides\nf 1/1 2/2", 1);
+        let s = CanvasSession::open_model(two.into_bytes(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();
+        let raw = [
+            [[23, 67, 123, 255], [41, 41, 41, 255], [111, 111, 111, 255]],
+            [[171, 42, 13, 255], [78, 78, 78, 255], [201, 201, 201, 255]],
+        ]
+        .map(|part| part.map(|p| p.repeat(64 * 64)));
+        assert_eq!(s.model_info().unwrap().texture_sets, ["front", "sides"]);
+        for (part, maps) in raw.iter().enumerate() {
+            for (channel, pixels) in maps.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, channel as u32, pixels.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL EXPORT SHARED SETTINGS GPU");
+        }
+        let base = s.shared.lock().doc.current();
+        // Warm all six exact owners and let each retain real document steps. Their
+        // unchanged topology then permits only the read-only composite path.
+        for part in 0..2 {
+            s.choose_texture_set(part);
+            for channel in 0..3 {
+                s.set_model_channel(channel);
+                assert!(s.set_layer_opacity(base.0, 0.0, true));
+                assert!(s.set_layer_opacity(base.0, 1.0, true));
+                frame(&s, 200);
+            }
+        }
+        s.choose_texture_set(0);
+        s.set_model_channel(0);
+        assert!(s.set_layer_visible(base.0, false));
+        // Inactive part 0 has a parked Color authority while its grey maps still
+        // show their former visible layer. Part 1 instead has active Roughness.
+        s.choose_texture_set(1);
+        s.set_model_channel(1);
+        assert!(s.set_layer_opacity(base.0, 0.0, true));
+
+        #[derive(Debug, PartialEq)]
+        struct Owner {
+            doc: super::Document,
+            id: u64,
+            history: (u64, u64, (usize, usize), Option<u64>, Option<u64>),
+            raw: Vec<u8>,
+            composite: Vec<u8>,
+        }
+        let owners = |settle: bool| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let scene = st.scene.as_mut().unwrap();
+            let (current, channel) = (scene.current, scene.channel);
+            let keep = |doc: &mut super::Document, c: &mut super::Canvas| {
+                if settle {
+                    c.render_finished(&gpu, doc);
+                }
+                Owner {
+                    doc: doc.clone(),
+                    id: c.id(),
+                    history: (c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step()),
+                    raw: c.read_layer(&gpu, base).unwrap(),
+                    composite: c.read_composite(&gpu).unwrap(),
+                }
+            };
+            let mut out = Vec::new();
+            for p in 0..2 {
+                for k in 0..3 {
+                    let entry = if (p, k) == (current, channel) {
+                        keep(&mut st.doc, st.canvas.as_deref_mut().unwrap())
+                    } else {
+                        let set = scene.slot(p, k).unwrap().as_mut().unwrap();
+                        keep(&mut set.doc, set.canvas.as_deref_mut().unwrap())
+                    };
+                    assert_eq!(entry.raw, raw[p][k]);
+                    assert!(entry.history.3.is_some(), "real retained step on every map");
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        let before = owners(true);
+        let clear = vec![0; 64 * 64 * 4];
+        assert_eq!(before[0].composite, clear);
+        assert_eq!(before[1].composite, raw[0][1]);
+        assert_eq!(before[2].composite, raw[0][2]);
+        assert_eq!(before[3].composite, raw[1][0]);
+        assert_eq!(before[4].composite, clear);
+        assert_eq!(before[5].composite, raw[1][2]);
+        let selection = (s.texture_set(), s.model_channel(), s.channel_tile_chosen(), s.edits());
+        assert_eq!((selection.0, selection.1), (1, 1));
+        let under = [[255, 255, 255, 255], [255, 255, 255, 255], [0, 0, 0, 255]].map(|p| p.repeat(64 * 64));
+        let dir = std::env::temp_dir().join(format!("menrva-model-shared-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let export = |folder: &str, second: &[Vec<u8>; 3]| {
+            let output = dir.join(folder);
+            let paths = s.export_model_textures(output.to_string_lossy().into_owned()).unwrap();
+            assert_eq!(paths.len(), 6);
+            for (part, name) in ["front", "sides"].into_iter().enumerate() {
+                for (channel, label) in ["Color", "Roughness", "Metallic"].into_iter().enumerate() {
+                    let p = output.join(format!("{name}-{label}.png"));
+                    let bytes = std::fs::read(p).unwrap();
+                    let want = if part == 0 { &under[channel] } else { &second[channel] };
+                    assert_eq!(&crate::project::layer_png(&bytes, 64, 64).unwrap(), want);
+                }
+            }
+        };
+        export("hidden", &under);
+        assert_eq!((s.texture_set(), s.model_channel(), s.channel_tile_chosen(), s.edits()), selection);
+        // No rendering in this read: even the pre-existing parked composites
+        // themselves must already have been restored, not only their documents.
+        assert_eq!(owners(false), before);
+        assert!(s.set_layer_opacity(base.0, 1.0, true));
+        let before = owners(true);
+        export("second-visible", &raw[1]);
+        assert_eq!(owners(false), before);
+        assert_eq!((s.texture_set(), s.model_channel()), (1, 1));
         assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
