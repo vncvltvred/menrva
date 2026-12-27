@@ -3247,6 +3247,7 @@ impl State {
         let Some(held) = self.scene.as_mut().and_then(|s| s.held_selection.take()) else { return };
         self.flush();
         self.selection = held;
+        self.feather_base = None;
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.set_selection(gpu, self.selection.as_ref().map(|m| m.data.as_slice()));
         }

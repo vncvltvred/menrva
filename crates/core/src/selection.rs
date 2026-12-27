@@ -1,6 +1,8 @@
 //! Selections: shapes drawn on the window become a selection on the canvas, which painting keeps
 //! inside, and which can be inverted, feathered, saved, filled or copied to a layer of its own.
 
+use std::sync::Arc;
+
 use menrva_engine::document::LayerId;
 use menrva_engine::geom::Vec2;
 use menrva_engine::selection::{ColourFlood, Combine, Mask, feather_radius};
@@ -90,6 +92,10 @@ impl State {
 
     /// The selection as it is now becomes one undo step, called `name`, that puts `before` back.
     pub(crate) fn record_selection(&mut self, before: Option<Mask>, name: &str) {
+        // Even replacing a selection with the same bytes retires its feather owner. Callers
+        // such as selecting layer contents and moving plugin items need this before the equality
+        // shortcut below; the feather's own Done has already taken its base.
+        self.feather_base = None;
         self.let_go_of_colour_drag();
         self.finish_stroke();
         self.settle_but_beside();
@@ -214,8 +220,8 @@ impl State {
     pub(crate) fn drop_selection_with_step(&mut self, made: Option<u64>) {
         self.finish_stroke();
         self.settle_but_beside();
-        let Some(before) = self.selection.take() else { return };
         self.feather_base = None;
+        let Some(before) = self.selection.take() else { return };
         self.settle_shapes();
         let folded = match (made, self.canvas.as_mut(), self.gpu.as_ref()) {
             (Some(made), Some(canvas), Some(gpu)) => {
@@ -385,6 +391,7 @@ impl CanvasSession {
                 // what a drag left unfinished showed goes, as it was never kept
                 if let Some(before) = st.selection_before.take() {
                     st.selection = before;
+                    st.feather_base = None;
                 }
                 let Some(px) = st.layer_pixels(layer) else { return };
                 st.selection_before = Some(st.selection.clone());
@@ -456,30 +463,10 @@ impl CanvasSession {
     /// off its main thread, one call at a time); a selection changed some other way meanwhile
     /// stays as it was changed.
     pub fn select_feather(&self, amount: f32) {
-        let (base, mut room) = {
-            let mut guard = self.shared.lock();
-            let st = &mut *guard;
-            // the selection as it was before the first, kept once (the shapes waiting settled)
-            if st.feather_base.is_none() {
-                if st.settle_shapes() {
-                    self.shared.frame(st);
-                }
-                st.feather_base = st.selection.clone().map(|m| (m, Vec::new()));
-            }
-            let Some((base, room)) = st.feather_base.as_mut() else { return };
-            (base.clone(), std::mem::take(room))
-        };
-        let mut m = base.clone();
+        let Some((base, mut room)) = self.begin_feather() else { return };
+        let mut m = copy_feather_mask(&base);
         m.feather_in(feather_radius(amount), &mut room);
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        let Some((_, kept)) = st.feather_base.as_mut().filter(|(now, _)| *now == base) else { return };
-        *kept = room;
-        st.selection = Some(m);
-        // while the slider is held, the line where it now fades out to a tenth shows
-        st.feather_edge = true;
-        st.show_selection();
-        self.shared.frame(st);
+        self.publish_feather(&base, m, room);
     }
 
     /// The feather's slider let go of: the line where the selection fades out goes.
@@ -497,7 +484,11 @@ impl CanvasSession {
         let st = &mut *guard;
         st.feather_edge = false;
         if let Some((base, _)) = st.feather_base.take() {
-            st.record_selection(Some(base), crate::message!("feather"));
+            // Usually the host has drained its slider queue, so take the original allocation.
+            // If a worker still holds that immutable base, copy it once for undo; the worker
+            // can no longer publish to the owner removed above.
+            let before = Arc::try_unwrap(base).unwrap_or_else(|base| copy_feather_mask(&base));
+            st.record_selection(Some(before), crate::message!("feather"));
             self.shared.frame(st);
         }
     }
@@ -716,7 +707,59 @@ impl CanvasSession {
     }
 }
 
+// Count only explicit mask payload copies in the feather owner, not the engine's blur scratch,
+// renderer, or unrelated selection history allocations.
+#[cfg(test)]
+thread_local! {
+    static FEATHER_MASK_COPIES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn copy_feather_mask(base: &Mask) -> Mask {
+    let copied = base.clone();
+    #[cfg(test)]
+    FEATHER_MASK_COPIES.with(|counts| {
+        let (copies, bytes) = counts.get();
+        counts.set((copies + 1, bytes + copied.data.len()));
+    });
+    copied
+}
+
 impl CanvasSession {
+    /// Get the immutable popover owner and reusable blur room while holding the canvas only
+    /// briefly. The host serializes the slider calls as before. The output mask alone needs a
+    /// full copy outside the lock; the Arc also identifies this particular popover base.
+    fn begin_feather(&self) -> Option<(Arc<Mask>, Vec<f32>)> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        // the selection as it was before the first, kept once (the shapes waiting settled)
+        if st.feather_base.is_none() {
+            if st.settle_shapes() {
+                self.shared.frame(st);
+            }
+            st.feather_base = st.selection.as_ref().map(|m| (Arc::new(copy_feather_mask(m)), Vec::new()));
+        }
+        let (base, room) = st.feather_base.as_mut()?;
+        Some((Arc::clone(base), std::mem::take(room)))
+    }
+
+    /// Accept a finished blur only for the same still-open owner. Another selection can have
+    /// identical mask bytes; it must never acquire the older worker's output or scratch room.
+    fn publish_feather(&self, base: &Arc<Mask>, m: Mask, room: Vec<f32>) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some((_, kept)) = st.feather_base.as_mut().filter(|(now, _)| Arc::ptr_eq(now, base)) else {
+            return false;
+        };
+        *kept = room;
+        st.selection = Some(m);
+        // while the slider is held, the line where it now fades out to a tenth shows
+        st.feather_edge = true;
+        st.show_selection();
+        self.shared.frame(st);
+        true
+    }
+
     /// The polygon through `window` (window points) joins the selection `join`'s way, as an undo
     /// step called `fresh` when it makes a new one. A `freehand` shape waits to be settled while
     /// the selection tool is open, its path shown dashed (see
@@ -829,5 +872,175 @@ impl CanvasSession {
     /// The box round what is selected, canvas pixels (x, y, width, height); none with nothing.
     pub(crate) fn plugin_selection_bounds(&self) -> Option<[u32; 4]> {
         self.shared.lock().selection.as_ref().and_then(Mask::bounds)
+    }
+}
+
+#[cfg(test)]
+mod feather_tests {
+    use super::*;
+
+    fn take_copies() -> (usize, usize) {
+        FEATHER_MASK_COPIES.with(|counts| counts.replace((0, 0)))
+    }
+
+    /// The former per-step owner path (the kept mask was copied out of the lock, and copied again
+    /// to blur). Exercise both paths in one native test with the exact same engine kernel.
+    fn former_step(base: &Mask, amount: f32, room: &mut Vec<f32>) -> Mask {
+        let snapshot = copy_feather_mask(base);
+        let mut output = copy_feather_mask(&snapshot);
+        output.feather_in(feather_radius(amount), room);
+        output
+    }
+
+    #[test]
+    fn native_feather_repeated_steps_copy_one_full_mask_and_preserve_exact_bytes() {
+        const EDGE: u32 = 4096;
+        const BYTES: usize = EDGE as usize * EDGE as usize;
+        // No GPU required for this CPU owner test; do not allocate 4K renderer textures or let
+        // another test's smaller global GPU edge limit silently turn it into a smaller witness.
+        let s = CanvasSession::with_document(
+            menrva_engine::document::Document::new(EDGE, EDGE),
+            "feather copy fixture".to_owned(),
+            Vec::new(),
+        );
+        let original = Mask::rect(EDGE, EDGE, Vec2::new(1950.25, 1940.5), Vec2::new(2075.5, 2060.25));
+        assert_eq!(original.data.len(), BYTES);
+        s.plugin_set_selection(Some(original.clone()));
+        take_copies();
+
+        s.select_feather(0.0);
+        // One-time kept original plus one output; no extra snapshot copy.
+        assert_eq!(take_copies(), (2, 2 * BYTES));
+        assert!(s.shared.lock().selection.as_ref() == Some(&original));
+        let owner = {
+            let st = s.shared.lock();
+            Arc::as_ptr(&st.feather_base.as_ref().unwrap().0)
+        };
+
+        let mut old_room = Vec::new();
+        for amount in [0.04, 0.01, 0.15, 0.0, 0.025] {
+            let expected = former_step(&original, amount, &mut old_room);
+            assert_eq!(take_copies(), (2, 2 * BYTES), "former snapshot + output at {amount}");
+            s.select_feather(amount);
+            assert_eq!(take_copies(), (1, BYTES), "only the output at {amount}");
+            let st = s.shared.lock();
+            let (base, room) = st.feather_base.as_ref().unwrap();
+            assert_eq!(Arc::as_ptr(base), owner);
+            assert!(**base == original);
+            assert!(st.selection.as_ref() == Some(&expected), "mask bytes at {amount}");
+            assert_eq!(room.len(), old_room.len(), "identical blur scratch at {amount}");
+        }
+
+        s.select_feather_done();
+        assert_eq!(take_copies(), (0, 0), "normal Done takes the unique immutable original");
+        assert!(s.shared.lock().feather_base.is_none());
+    }
+
+    #[test]
+    fn native_feather_equal_pixels_replacement_and_close_revoke_delayed_worker() {
+        let s = CanvasSession::new(64, 64);
+        let original = Mask::rect(64, 64, Vec2::new(13.25, 12.5), Vec2::new(43.5, 45.25));
+        s.plugin_set_selection(Some(original.clone()));
+        // Suspend the actual native worker in the unlocked interval. A different selection
+        // with byte-for-byte equal coverage opens a new feather owner.
+        let (old, mut old_room) = s.begin_feather().unwrap();
+        let mut old_output = copy_feather_mask(&old);
+        old_output.feather_in(feather_radius(0.20), &mut old_room);
+        s.plugin_set_selection(Some(original.clone()));
+        s.select_feather(0.03);
+        s.select_feather_let_go();
+        let (visible, version, scratch) = {
+            let st = s.shared.lock();
+            let (new, room) = st.feather_base.as_ref().unwrap();
+            assert!(**new == *old, "the former equality gate would accept this stale result");
+            assert!(!Arc::ptr_eq(new, &old));
+            assert!(!room.is_empty());
+            assert!(!st.feather_edge);
+            (st.selection.clone(), st.selection_version, room.clone())
+        };
+        assert_ne!(visible.as_ref(), Some(&old_output), "stale and current results are different");
+        assert!(!s.publish_feather(&old, old_output, old_room));
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.selection, visible);
+            assert_eq!(st.selection_version, version);
+            assert_eq!(&st.feather_base.as_ref().unwrap().1, &scratch);
+            assert!(!st.feather_edge);
+        }
+
+        // Closing while a worker still holds the base must keep the current preview, transfer
+        // the original into undo (one necessary copy in this exceptional shared-owner case),
+        // and never admit that worker afterward.
+        let (closing, mut closing_room) = s.begin_feather().unwrap();
+        let mut closing_output = copy_feather_mask(&closing);
+        closing_output.feather_in(feather_radius(0.11), &mut closing_room);
+        take_copies();
+        s.select_feather_done();
+        assert_eq!(take_copies(), (1, original.data.len()), "closed base still shared by worker");
+        assert!(!s.publish_feather(&closing, closing_output, closing_room));
+        let st = s.shared.lock();
+        assert!(st.feather_base.is_none());
+        assert!(!st.feather_edge);
+        assert_eq!(st.selection, visible);
+    }
+
+    #[test]
+    fn native_feather_commit_has_one_undo_and_crop_or_layer_replacement_revokes_workers() {
+        let s = crate::tests::session(96, 96).expect("native feather history needs a headless GPU");
+        let original = Mask::rect(96, 96, Vec2::new(20.25, 18.5), Vec2::new(70.75, 75.0));
+        s.plugin_set_selection(Some(original.clone()));
+        let steps = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            st.canvas.as_ref().unwrap().steps_ahead()
+        };
+        let before = steps();
+        for amount in [0.03, 0.15, 0.0, 0.08] {
+            s.select_feather(amount);
+            assert_eq!(steps(), before, "live amount must not make its own undo step");
+        }
+        let mut expected = original.clone();
+        expected.feather(feather_radius(0.08));
+        s.select_feather_done();
+        assert_eq!(steps(), (before.0 + 1, 0));
+        let check = |mask: &Mask| {
+            let st = s.shared.lock();
+            assert_eq!(st.selection.as_ref(), Some(mask));
+            assert_eq!(st.canvas.as_ref().unwrap().selection(), Some(mask.data.as_slice()));
+            assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+        };
+        check(&expected);
+        assert_eq!(s.undo().as_deref(), Some(crate::message!("feather")));
+        check(&original);
+        assert_eq!(s.redo().as_deref(), Some(crate::message!("feather")));
+        check(&expected);
+
+        s.select_none();
+        let layer = s.layers()[0].id;
+        assert!(s.fill_layer(layer));
+        assert!(s.select_layer_contents(layer));
+        let (previous, mut room) = s.begin_feather().unwrap();
+        let mut output = copy_feather_mask(&previous);
+        output.feather_in(feather_radius(0.1), &mut room);
+        // select_layer_contents records a replacement from a separate source file. The new
+        // selection is equal to the old one, so its undo equality shortcut is exercised.
+        assert!(s.select_layer_contents(layer));
+        {
+            let st = s.shared.lock();
+            assert!(st.selection.as_ref() == Some(previous.as_ref()));
+            assert!(st.feather_base.is_none(), "the non-feather record path retires the owner");
+        }
+        assert!(!s.publish_feather(&previous, output, room));
+
+        s.plugin_set_selection(Some(original));
+        let (pre_crop, mut room) = s.begin_feather().unwrap();
+        let mut output = copy_feather_mask(&pre_crop);
+        output.feather_in(feather_radius(0.1), &mut room);
+        assert!(s.crop_canvas(10.0, 10.0, 64.0, 60.0, 0.0, false, 0, 0));
+        assert!(!s.publish_feather(&pre_crop, output, room));
+        let st = s.shared.lock();
+        assert_eq!((st.doc.width(), st.doc.height()), (64, 60));
+        assert!(st.selection.is_none());
+        assert!(st.feather_base.is_none());
     }
 }

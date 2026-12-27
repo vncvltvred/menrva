@@ -1418,9 +1418,9 @@ pub(crate) struct State {
     clone_sliders: Sliders,
     clone_source: Option<Vec2>,
     clone_offset: Option<Vec2>,
-    /// The selection before the feather popover softened it, and the room its feathering works
-    /// in (kept while the popover is open, so each step doesn't ask the system for it again).
-    feather_base: Option<(menrva_engine::selection::Mask, Vec<f32>)>,
+    /// The immutable selection before the feather popover softened it (its Arc identifies the
+    /// owner across unlocked work), and the room kept while the popover stays open.
+    feather_base: Option<(Arc<menrva_engine::selection::Mask>, Vec<f32>)>,
     /// The feather's slider is held: the line where the selection fades out shows.
     feather_edge: bool,
     /// The freehand shapes joined to the selection and not yet settled (canvas pixels, each a

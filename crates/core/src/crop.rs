@@ -258,6 +258,7 @@ impl CanvasSession {
         st.crop_redo = None;
         st.opened_crop = None;
         st.selection = None;
+        st.feather_base = None;
         // Keep the last save as a version too, even after this crop leaves the undo history.
         self.shared.previous_due.store(crate::previous::DUE_CROP, std::sync::atomic::Ordering::Relaxed);
         st.view = Some(st.fitted_view());
@@ -424,6 +425,7 @@ impl CanvasSession {
             st.crop_undo = before.map(|c| (c, before_doc));
         }
         st.selection = None;
+        st.feather_base = None;
         st.view = Some(st.fitted_view());
         st.reconfigure = true;
         // the files saved are the other canvas's, at its size: every layer is saved again
