@@ -525,7 +525,7 @@ impl MunsellPicker {
                             "{} {} · {} {}\n{} {}",
                             tr("Palettes added:"),
                             r.palettes_added,
-                            r.swatches,
+                            r.swatches_added,
                             tr("swatches"),
                             r.excluded_out_of_gamut,
                             tr("outside sRGB omitted")
@@ -988,6 +988,26 @@ mod tests {
         frame(&mut colours, vec![]);
         assert_eq!(palettes.list(), list);
         assert!(colours.munsell.study.receipt.as_deref().is_some_and(|s| s.contains(tr("Already in palettes"))));
+        // Remove only the ten occupied slots on the second page. The
+        // actual Save action reports those ten restored slots, not the
+        // forty displayable swatches in the complete study.
+        palettes.delete((original_palettes.len() + 1) as u32);
+        assert_eq!(palettes.list().as_slice(), &list[..list.len() - 1]);
+        frame(&mut colours, pointer(save.center(), true));
+        frame(&mut colours, pointer(save.center(), false));
+        frame(&mut colours, vec![]);
+        let partial = format!("{} 1 · 10 {}", tr("Palettes added:"), tr("swatches"));
+        let receipt = colours.munsell.study.receipt.as_deref().unwrap();
+        assert_eq!(receipt.lines().next(), Some(partial.as_str()));
+        assert_eq!(palettes.list(), list);
+        assert_eq!(palettes.default_palette(), default);
+        assert_eq!(Palettes::open(file.to_string_lossy().into_owned()).list(), list);
+        frame(&mut colours, pointer(save.center(), true));
+        frame(&mut colours, pointer(save.center(), false));
+        frame(&mut colours, vec![]);
+        let duplicate = format!("{} · 40 {}", tr("Already in palettes"), tr("swatches"));
+        assert_eq!(colours.munsell.study.receipt.as_deref().unwrap().lines().next(), Some(duplicate.as_str()));
+        assert_eq!(palettes.list(), list);
         // Save a second, genuinely mixed displayable/outside-gamut
         // chroma ladder. Selection and export are still not color commits.
         colours.munsell.study.query = "10RP 1/12".into();

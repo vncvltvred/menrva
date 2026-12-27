@@ -329,7 +329,12 @@ pub struct MunsellPaletteReceipt {
     /// Check persistence before claiming the changes were kept on disk.
     pub added: bool,
     pub persistence: PaletteSaveStatus,
+    /// Total displayable swatches in the complete requested study.
     pub swatches: usize,
+    /// Occupied slots on newly appended pages in this owner, not slots
+    /// already present in an exact surviving page. Zero on a no-op retry.
+    /// Persistence remains separate.
+    pub swatches_added: usize,
     pub excluded_out_of_gamut: usize,
     /// Number of new palette pages; a forty-hue study can require two.
     pub palettes_added: usize,
@@ -706,9 +711,11 @@ impl Palettes {
             candidates.push(p);
         }
         let mut added = 0;
+        let mut swatches_added = 0;
         let persistence = self.change_study_if(|list, _| {
             for p in candidates {
                 if !list.iter().any(|q| same_study_page(q, &p)) {
+                    swatches_added += p.colors.iter().flatten().count();
                     list.push(p);
                     added += 1;
                 }
@@ -719,6 +726,7 @@ impl Palettes {
             added: added != 0,
             persistence,
             swatches: colors.len(),
+            swatches_added,
             excluded_out_of_gamut: samples.len() - colors.len(),
             palettes_added: added,
         })
@@ -777,10 +785,12 @@ impl Palettes {
         let mut p = Palette::new(title, colors);
         p.note = Some(note);
         let mut added = false;
+        let mut swatches_added = 0;
         let persistence = self.change_study_if(|list, _| {
             if list.contains(&p) {
                 return false;
             }
+            swatches_added = p.colors.iter().flatten().count();
             list.push(p);
             added = true;
             true
@@ -789,6 +799,7 @@ impl Palettes {
             added,
             persistence,
             swatches: entries.len(),
+            swatches_added,
             excluded_out_of_gamut: 0,
             palettes_added: usize::from(added),
         })
@@ -1116,6 +1127,7 @@ mod tests {
                 added: true,
                 persistence: PaletteSaveStatus::Saved,
                 swatches: 40,
+                swatches_added: 40,
                 excluded_out_of_gamut: 0,
                 palettes_added: 2
             }
@@ -1132,8 +1144,36 @@ mod tests {
         let again = lookup_notation("5B 5/2").unwrap();
         let r = p.add_munsell_study(again, Reference::Hue).unwrap();
         assert!(!r.added);
-        assert_eq!(r.palettes_added, 0);
+        assert_eq!((r.palettes_added, r.swatches_added, r.swatches), (0, 0, 40));
         assert_eq!(p.list(), list);
+    }
+
+    #[test]
+    fn native_scientific_region_palette_receipt_counts_occupied_slots_not_duplicates() {
+        use crate::scientific_analysis::{AlphaPolicy, AnalysisOptions, Encoding, Region, region_swatches};
+        let owner = Palettes::in_memory();
+        let before = owner.list();
+        let mut options = AnalysisOptions::new(Region { x: 0, y: 0, width: 2, height: 1 });
+        options.alpha = AlphaPolicy::ExcludeTransparent;
+        let entries =
+            region_swatches(2, 1, &[64, 128, 192, 255, 32, 64, 96, 255], Encoding::SrgbStraightRgba8, &options, 8)
+                .unwrap();
+        assert_eq!(entries.len(), 2);
+        for atlas in [false, true] {
+            let receipt =
+                owner.add_scientific_region_palette(&entries, "Exact source region", atlas, options.alpha).unwrap();
+            assert_eq!((receipt.palettes_added, receipt.swatches_added, receipt.swatches), (1, 2, 2));
+            assert!(receipt.added && receipt.persistence == PaletteSaveStatus::Saved);
+            let kept = owner.list();
+            assert_eq!(kept.last().unwrap().colors.iter().flatten().count(), 2);
+            let repeated =
+                owner.add_scientific_region_palette(&entries, "Exact source region", atlas, options.alpha).unwrap();
+            assert_eq!((repeated.palettes_added, repeated.swatches_added, repeated.swatches), (0, 0, 2));
+            assert!(!repeated.added && repeated.persistence == PaletteSaveStatus::Unchanged);
+            assert_eq!(owner.list(), kept);
+        }
+        assert_eq!(owner.list().len(), before.len() + 2);
+        assert_eq!(owner.default_palette(), 0);
     }
 
     #[test]
@@ -1159,6 +1199,7 @@ mod tests {
         let r = p.add_munsell_study(anchor, Reference::Chroma).unwrap();
         assert_eq!(r.excluded_out_of_gamut, ids.len() - expected.len());
         assert_eq!(r.swatches, expected.len());
+        assert_eq!(r.swatches_added, expected.len());
         assert!(r.added);
         let kept = p.list();
         assert_eq!(kept.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>(), expected);
@@ -1214,6 +1255,7 @@ mod tests {
                 added: true,
                 persistence: PaletteSaveStatus::Saved,
                 swatches: 40,
+                swatches_added: 40,
                 excluded_out_of_gamut: 0,
                 palettes_added: 2
             }
@@ -1273,16 +1315,24 @@ mod tests {
         // Repair only the removed original page. A changed artist page
         // survives, but no longer stands for the exact original RGB page.
         reopen.delete(5);
-        assert_eq!(reopen.add_munsell_study(anchor, Reference::Hue).unwrap().palettes_added, 1);
+        let restored_tail = reopen.add_munsell_study(anchor, Reference::Hue).unwrap();
+        assert_eq!((restored_tail.palettes_added, restored_tail.swatches_added, restored_tail.swatches), (1, 10, 40));
+        assert_eq!(restored_tail.persistence, PaletteSaveStatus::Saved);
+        assert_eq!(reopen.kept().0, kept);
         let changed = kept[3].colors[0].unwrap() ^ 0xFF_FFFF;
         reopen.set_swatch(3, 0, Some(changed));
-        assert_eq!(reopen.add_munsell_study(other, Reference::Hue).unwrap().palettes_added, 1);
+        let restored_head = reopen.add_munsell_study(other, Reference::Hue).unwrap();
+        assert_eq!((restored_head.palettes_added, restored_head.swatches_added, restored_head.swatches), (1, 30, 40));
+        assert_eq!(restored_head.persistence, PaletteSaveStatus::Saved);
         assert_eq!(reopen.kept().0[3].name, artist);
         assert_eq!(reopen.kept().0[3].colors[0], Some(changed));
         assert_eq!(reopen.note_draft(3).unwrap().note(), "our actual artist annotation");
         assert_eq!(reopen.kept().0.last().unwrap().colors, kept[3].colors);
         assert_eq!(reopen.default_palette(), 1);
-        assert!(!reopen.add_munsell_study(anchor, Reference::Hue).unwrap().added);
+        let no_op = reopen.add_munsell_study(anchor, Reference::Hue).unwrap();
+        assert!(!no_op.added);
+        assert_eq!((no_op.palettes_added, no_op.swatches_added, no_op.swatches), (0, 0, 40));
+        assert_eq!(no_op.persistence, PaletteSaveStatus::Unchanged);
         assert!(reopen.take_failure().is_none());
         let _ = std::fs::remove_file(path);
     }
@@ -1510,6 +1560,7 @@ mod tests {
                 added: true,
                 persistence: PaletteSaveStatus::Saved,
                 swatches: 2,
+                swatches_added: 2,
                 excluded_out_of_gamut: 0,
                 palettes_added: 1
             }
@@ -1664,7 +1715,10 @@ mod tests {
         let b = lookup_notation("5B 5/2").unwrap();
         let disk = FullDisk::at(&dir, 64);
         let first = owner.add_munsell_study(a, Reference::Hue).unwrap();
-        assert_eq!((first.persistence, first.palettes_added), (PaletteSaveStatus::Pending, 2));
+        assert_eq!(
+            (first.persistence, first.palettes_added, first.swatches_added),
+            (PaletteSaveStatus::Pending, 2, 40)
+        );
         assert!(first.added && first.persistence_notice().is_some());
         assert!(disk.taken() > 0 && disk.refused() > 0, "actual partial temporary write denied");
         assert_eq!(std::fs::read(&file).unwrap(), original);
@@ -1677,7 +1731,10 @@ mod tests {
         let staged = owner.kept().0.clone();
         assert_eq!(staged.len(), 4);
         let repeated = owner.add_munsell_study(b, Reference::Hue).unwrap();
-        assert_eq!((repeated.persistence, repeated.palettes_added), (PaletteSaveStatus::Pending, 0));
+        assert_eq!(
+            (repeated.persistence, repeated.palettes_added, repeated.swatches_added),
+            (PaletteSaveStatus::Pending, 0, 0)
+        );
         assert!(!repeated.added && repeated.persistence_notice().is_some());
         assert_eq!(owner.kept().0, staged);
         assert_eq!(owner.take_failure(), None, "one warning while failing");
@@ -1697,7 +1754,7 @@ mod tests {
         assert_eq!(owner.kept().0, staged);
         assert!(no_tmp(), "late sync refused temporary reclaimed");
         let saved = owner.add_munsell_study(b, Reference::Hue).unwrap();
-        assert_eq!((saved.persistence, saved.palettes_added), (PaletteSaveStatus::Saved, 0));
+        assert_eq!((saved.persistence, saved.palettes_added, saved.swatches_added), (PaletteSaveStatus::Saved, 0, 0));
         assert!(!saved.added && saved.persistence_notice().is_some());
         assert_eq!(owner.take_failure(), None);
         assert_ne!(std::fs::read(&file).unwrap(), original);
@@ -1784,7 +1841,7 @@ mod tests {
         assert!(!dir.join("palettes.json.unreadable").exists());
         drop(held);
         let saved = owner.add_munsell_study(a, Reference::Hue).unwrap();
-        assert_eq!((saved.persistence, saved.palettes_added), (PaletteSaveStatus::Saved, 0));
+        assert_eq!((saved.persistence, saved.palettes_added, saved.swatches_added), (PaletteSaveStatus::Saved, 0, 0));
         assert_eq!(std::fs::read(dir.join("palettes.json.unreadable")).unwrap(), damaged);
         let reopen = Palettes::open(file.to_string_lossy().into_owned());
         assert_eq!(reopen.kept().0.iter().filter(|p| p.munsell_study.is_some()).count(), 2);
