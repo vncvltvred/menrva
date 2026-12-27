@@ -61,6 +61,130 @@ fn the_nearer_surface_hides_the_farther() {
 }
 
 #[test]
+fn actual_direct_ggx_gloss_has_the_correct_low_roughness_peak_and_grazing_limit() {
+    use menrva_gpu::{Light, SurfaceMap};
+    let Some(gpu) = gpu() else {
+        return eprintln!("SKIPPED NATIVE DIRECT GGX: no headless GPU");
+    };
+    let square = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+                  f 1/1/1 2/2/1 3/3/1 4/4/1\n";
+    let mesh = read_obj(square, None).unwrap();
+    // One actual fragment sample at the geometric centre of an odd-sized
+    // image; avoid averaging a subpixel-wide highlight. This is the normal
+    // mesh shader/pipeline, with the documented deterministic sample count.
+    const SIZE: u32 = 65;
+    let mut view = MeshView::with_samples(&gpu, &mesh, 4, wgpu::TextureFormat::Rgba8Unorm, 1);
+    view.orbit = Orbit { target: [0.0, 0.0, 0.0], rotation: Orbit::rotation_of(0.0, 0.0), distance: 6.0, fov: 0.9 };
+    view.set_base(&gpu, 0, [1.0; 3]);
+    view.show_environment(&gpu, false);
+    // The white conductor has F=1, no diffuse light. This actual ambient
+    // occlusion map leaves only the direct light, without changing its shader.
+    view.set_surface_map(&gpu, 0, SurfaceMap::Occlusion, Some((4, &[0, 0, 0, 255].repeat(16))));
+    view.set_exposure(1.0);
+    let centre = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+    let draw = |view: &mut MeshView, roughness: f32, place: [f32; 3], intensity: f32| {
+        view.set_material(&gpu, 0, roughness, 1.0);
+        view.lights = vec![Light { place, color: [1.0; 3], intensity }];
+        let pixels = view.picture(&gpu, SIZE, SIZE, [0.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(pixels.len(), (SIZE * SIZE * 4) as usize);
+        assert_eq!(pixels[3], 0, "clear corner");
+        assert_eq!(pixels[centre + 3], 255, "actual quad, not a clear pixel");
+        pixels
+    };
+
+    // Independent f64 angular form of Walter et al. eq. 33, rather than
+    // the rearranged cosine polynomial in the GPU. At the centre v=n and
+    // cos(theta_h)^2=(1+cos(theta_l))/2. Keep the shader's established
+    // roughness floor, visibility approximation, radiance and display curve.
+    let want = |roughness: f32, place: [f32; 3], intensity: f32| {
+        let [x, y, z] = place.map(f64::from);
+        let nl = z / (x * x + y * y + z * z).sqrt();
+        if nl <= 0.0 || intensity == 0.0 {
+            return 0;
+        }
+        let r = f64::from(roughness.max(0.045));
+        let a2 = r.powi(4);
+        let cos2 = (1.0 + nl) / 2.0;
+        let tan2 = (1.0 - nl) / (1.0 + nl);
+        let d = a2 / (std::f64::consts::PI * cos2.powi(2) * (a2 + tan2).powi(2));
+        let k = (r + 1.0).powi(2) / 8.0;
+        let g = nl / (nl * (1.0 - k) + k);
+        let radiance = f64::from(intensity).powi(4) * 50.0;
+        let reflected = radiance * d * g * nl / (4.0 * nl).max(1e-6);
+        (255.0 * reflected.powf(1.0 / 2.2).clamp(0.0, 1.0)).round() as u8
+    };
+    let sample = |pixels: &[u8], roughness, place, intensity| {
+        let expected = want(roughness, place, intensity);
+        for &channel in &pixels[centre..centre + 3] {
+            assert!(
+                channel.abs_diff(expected) <= 2,
+                "r={roughness}, light={place:?}, intensity={intensity}: {channel}, want {expected}"
+            );
+        }
+        pixels[centre]
+    };
+    let axial = [0.0, 0.0, 8.0];
+    let dark = 0.025;
+    let zero = draw(&mut view, 0.0, axial, dark);
+    let floor = draw(&mut view, 0.045, axial, dark);
+    assert_eq!(zero, floor, "virtual mirror retains its existing .045 roughness floor");
+    let peak = sample(&floor, 0.045, axial, dark);
+    assert!(peak > 145 && peak < 180, "peak must be visible and unsaturated: {peak}");
+    let mut last = peak;
+    for roughness in [0.06, 0.10, 0.16, 0.20] {
+        let image = draw(&mut view, roughness, axial, dark);
+        let value = sample(&image, roughness, axial, dark);
+        assert!(value > 0 && value < last, "smoother must have the brighter axial peak: {last}, {value}");
+        last = value;
+    }
+
+    // The same shader reads painted roughness over the material. Full black
+    // coverage reaches the existing floor; half black over .2 is about .1.
+    for (coverage, base) in [(255u8, 1.0f32), (128, 0.2)] {
+        let map = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("direct GGX painted roughness"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0, 0, 0, coverage],
+        );
+        view.set_channel_view(&gpu, 0, 1, Some(&map.create_view(&wgpu::TextureViewDescriptor::default())));
+        let painted = draw(&mut view, base, axial, dark);
+        sample(&painted, base * (1.0 - f32::from(coverage) / 255.0), axial, dark);
+        if coverage == 255 {
+            assert_eq!(painted, floor, "painted mirror and minimum material roughness agree");
+        }
+    }
+    view.set_channel_view(&gpu, 0, 1, None);
+
+    // Ordinary and grazing angles, using enough light to avoid measuring
+    // only quantized black. Broad roughness cases were above the old floor
+    // already, so the angular equation also controls their prior appearance.
+    for roughness in [0.2, 0.5, 1.0] {
+        for angle in [0.0f64, 0.3, 0.9, 1.4, 1.55] {
+            let place = [(8.0 * angle.sin()) as f32, 0.0, (8.0 * angle.cos()) as f32];
+            let intensity = if roughness == 0.2 && angle < 0.3 { 0.1 } else { 0.2 };
+            let image = draw(&mut view, roughness, place, intensity);
+            sample(&image, roughness, place, intensity);
+        }
+    }
+    for (place, intensity) in [(axial, 0.0), ([8.0, 0.0, 0.0], 0.2), ([0.0, 0.0, -8.0], 0.2)] {
+        let image = draw(&mut view, 0.045, place, intensity);
+        assert_eq!(&image[centre..centre + 4], &[0, 0, 0, 255], "zero incident light: {place:?}");
+    }
+    assert_eq!(gpu.errors(), 0);
+    eprintln!("ACTUAL DIRECT GGX NATIVE EXECUTED: gloss peak, zero floor, broad/grazing and zero light");
+}
+
+#[test]
 fn a_painted_texture_shows_over_the_base_colour() {
     let Some(gpu) = gpu() else { return };
     let mesh = read_obj(QUADS, None).unwrap();

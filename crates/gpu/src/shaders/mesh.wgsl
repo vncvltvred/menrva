@@ -117,15 +117,25 @@ fn irradiance(n: vec3<f32>) -> vec3<f32> {
 
 // the light one source sends back toward the eye
 fn direct(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance_in: vec3<f32>, albedo_lin: vec3<f32>, f0: vec3<f32>, r: f32, metallic: f32) -> vec3<f32> {
-    let h = normalize(v + l);
     let nl = max(dot(n, l), 0.0);
-    let nh = max(dot(n, h), 0.0);
-    let hv = max(dot(h, v), 0.0);
+    // There is no incoming direct light at or below the surface. Skip the
+    // undefined half-vector there, including a light opposite the viewer.
+    if (!(nl > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l);
+    let nh = clamp(dot(n, h), 0.0, 1.0);
+    let hv = clamp(dot(h, v), 0.0, 1.0);
     let nv = clamp(dot(n, v), 1e-5, 1.0);
     let a = r * r;
     let a2 = a * a;
     let f = f0 + (1.0 - f0) * pow(1.0 - hv, 5.0);
-    let d = a2 / max(PI * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0), 1e-6);
+    // GGX (Walter et al. 2007, eq. 33). This nonnegative sum avoids
+    // cancelling a2 against one near the mirror direction. r is already at
+    // least 0.045: the true minimum denominator is about 5.28e-11 in f32.
+    // Flooring it at 1e-6 incorrectly dims and reverses smooth highlights.
+    let shape = (1.0 - nh) * (1.0 + nh) + a2 * nh * nh;
+    let d = a2 / (PI * (shape * shape));
     let k = (r + 1.0) * (r + 1.0) / 8.0;
     let g = (nl / max(nl * (1.0 - k) + k, 1e-5)) * (nv / max(nv * (1.0 - k) + k, 1e-5));
     let spec = d * g * f / max(4.0 * nv * nl, 1e-6);
