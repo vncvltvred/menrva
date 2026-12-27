@@ -1,0 +1,583 @@
+//! Detached evaporative annular pigment redistribution. Numerical
+//! density diagrams are not actual artwork or pigment optics.
+use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use menrva_core::{
+    paint_film_lab::rim_deposit::{self as lab, Field, Rates, Study},
+    tr,
+};
+
+const ACTIVE: Color32 = Color32::from_rgb(218, 158, 88);
+const NO_FLOW: Color32 = Color32::from_rgb(104, 174, 198);
+const SEED: Color32 = Color32::from_rgb(150, 150, 150);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shape {
+    Flat,
+    #[default]
+    Tapered,
+}
+impl Shape {
+    const ALL: [Self; 2] = [Self::Flat, Self::Tapered];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flat => tr("Uniform-height reference"),
+            Self::Tapered => tr("Tapered reference"),
+        }
+    }
+    fn height(self, peak: u16, i: usize, n: usize) -> u16 {
+        match self {
+            Self::Flat => peak,
+            Self::Tapered => (u32::from(peak) * (n * n - i * i) as u32 / (n * n) as u32) as u16,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pigment {
+    #[default]
+    Uniform,
+    Center,
+    Rim,
+}
+impl Pigment {
+    const ALL: [Self; 3] = [Self::Uniform, Self::Center, Self::Rim];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uniform => tr("Uniform pigment ratio"),
+            Self::Center => tr("Pigment-rich center"),
+            Self::Rim => tr("Pigment-rich rim"),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Draft {
+    count: u16,
+    shape: Shape,
+    peak: u16,
+    pigment: Pigment,
+    rich: u16,
+    other: u16,
+    retention: u16,
+    rates: Rates,
+}
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            count: 16,
+            shape: Shape::Tapered,
+            peak: 768,
+            pigment: Pigment::Uniform,
+            rich: 96,
+            other: 32,
+            retention: 256,
+            rates: Rates::default(),
+        }
+    }
+}
+impl Draft {
+    fn seed(self) -> Result<Field, lab::Error> {
+        let n = usize::from(self.count);
+        if !(2..=lab::MAX_CELLS).contains(&n) {
+            return Err(lab::Error::Extent);
+        }
+        let mut hs = Vec::with_capacity(n);
+        let mut ps = Vec::with_capacity(n);
+        for i in 0..n {
+            hs.push(self.shape.height(self.peak, i, n));
+            let rich = match self.pigment {
+                Pigment::Uniform => true,
+                Pigment::Center => i < n.div_ceil(2),
+                Pigment::Rim => i >= n.div_ceil(2),
+            };
+            ps.push(if rich { self.rich } else { self.other });
+        }
+        Field::from_profile(&hs, &ps, self.retention)
+    }
+}
+pub(super) struct RimDepositPanel {
+    draft: Draft,
+    loaded: Draft,
+    seed: Field,
+    current: Study,
+    control: Study,
+    requested: u16,
+    notice: Option<lab::Error>,
+    #[cfg(test)]
+    buttons: [Option<Rect>; 5],
+}
+impl Default for RimDepositPanel {
+    fn default() -> Self {
+        let draft = Draft::default();
+        let seed = draft.seed().expect("bounded evaporative reference"); // i18n: literal
+        let (current, control) = Self::pair(&seed, draft.rates, 0).expect("bounded evaporative replay"); // i18n: literal
+        Self {
+            draft,
+            loaded: draft,
+            seed,
+            current,
+            control,
+            requested: 0,
+            notice: None,
+            #[cfg(test)]
+            buttons: [None; 5],
+        }
+    }
+}
+impl RimDepositPanel {
+    fn pair(seed: &Field, rates: Rates, n: u16) -> Result<(Study, Study), lab::Error> {
+        Ok((seed.replay(rates, n)?, seed.replay(rates.without_replenishment(), n)?))
+    }
+    fn load(&mut self) {
+        let result = (|| {
+            let seed = self.draft.seed()?;
+            let (current, control) = Self::pair(&seed, self.draft.rates, self.requested)?;
+            Ok::<_, lab::Error>((seed, current, control))
+        })();
+        match result {
+            Ok((seed, current, control)) => {
+                self.seed = seed;
+                self.current = current;
+                self.control = control;
+                self.loaded = self.draft;
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+    fn replay(&mut self, n: u16) {
+        match Self::pair(&self.seed, self.loaded.rates, n) {
+            Ok((current, control)) => {
+                self.current = current;
+                self.control = control;
+                self.requested = n;
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> (Field, Rates, Study, Study) {
+        (self.seed.clone(), self.loaded.rates, self.current.clone(), self.control.clone())
+    }
+    #[cfg(test)]
+    pub(super) fn button_rect(&self, i: usize) -> Option<Rect> {
+        self.buttons.get(i).copied().flatten()
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        ui.strong(tr("Evaporative pigment rim · fixed footprint"));
+        ui.small(tr("A detached annular experiment inspired by the coffee-ring phenomenon. Differential solvent loss can request radial replenishment, transporting mobile pigment before local capture. The comparison removes replenishment alone. Neither column solves an actual pinned meniscus, vapor field, coating preparation, measured drying time, or a painting layer."));
+        ui.separator();
+        ui.strong(tr("Virtual footprint draft"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Annuli"));
+            ui.add(egui::DragValue::new(&mut self.draft.count).range(2..=lab::MAX_CELLS as u16));
+            for s in Shape::ALL {
+                ui.selectable_value(&mut self.draft.shape, s, s.name());
+            }
+            ui.label(tr("Reference peak height"));
+            ui.add(egui::DragValue::new(&mut self.draft.peak).range(0..=lab::MAX_HEIGHT).speed(4));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for p in Pigment::ALL {
+                ui.selectable_value(&mut self.draft.pigment, p, p.name());
+            }
+            ui.label(tr("Rich / uniform pigment ratio"));
+            ui.add(egui::DragValue::new(&mut self.draft.rich).range(0..=lab::ONE));
+            ui.add_enabled_ui(self.draft.pigment != Pigment::Uniform, |ui| {
+                ui.label(tr("Other pigment ratio"));
+                ui.add(egui::DragValue::new(&mut self.draft.other).range(0..=lab::ONE));
+            });
+            ui.label(tr("Mobile retention ratio"));
+            ui.add(egui::DragValue::new(&mut self.draft.retention).range(0..=lab::ONE));
+        });
+        ui.small(tr("Annulus i, from zero, has projected area 2i+1 with the common π factor omitted. Solvent height is stock divided by area. Pigment ratios are virtual stock per 1024 solvent; after each pulse any mobile excess above the local solvent-dependent retention limit is placed in its immutable deposit."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Uniform loss demand / area"));
+            ui.add(egui::DragValue::new(&mut self.draft.rates.base).range(0..=lab::MAX_EVAPORATION));
+            ui.label(tr("Added rim loss demand / area"));
+            ui.add(egui::DragValue::new(&mut self.draft.rates.edge).range(0..=lab::MAX_EVAPORATION));
+            ui.label(tr("Reference replenishment response"));
+            ui.add(egui::DragValue::new(&mut self.draft.rates.replenishment).range(0..=lab::ONE));
+        });
+        ui.small(tr("The loss demand rises linearly toward the rim, not a singular physical flux. Replenishment uses the prefix difference between reference-proportional loss and admitted local loss; it can point outward or inward. Prior-stock transport quotas can restrain it, so the reference shape is a tendency, not an enforced equilibrium."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Replay draft to model pulse"));
+            ui.add(egui::DragValue::new(&mut self.requested).range(0..=lab::MAX_PULSES));
+            let r = ui.button(tr("Load / replay rim draft"));
+            #[cfg(test)]
+            {
+                self.buttons[0] = Some(r.rect);
+            }
+            if r.clicked() {
+                self.load();
+            }
+        });
+        if self.draft != self.loaded {
+            ui.small(tr("Draft changed; load explicitly. Both results still retain the loaded profile."));
+        }
+        ui.separator();
+        let n = self.current.receipts.len() as u16;
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add_enabled(n > 0, egui::Button::new(tr("Return one pulse")));
+            #[cfg(test)]
+            {
+                self.buttons[2] = Some(r.rect);
+            }
+            if r.clicked() {
+                self.replay(n - 1);
+            }
+            let r = ui.add_enabled(n < lab::MAX_PULSES, egui::Button::new(tr("Advance one pulse")));
+            #[cfg(test)]
+            {
+                self.buttons[1] = Some(r.rect);
+            }
+            if r.clicked() {
+                self.replay(n + 1);
+            }
+            let r = ui.add_enabled(n < lab::MAX_PULSES, egui::Button::new(tr("Advance eight pulses")));
+            #[cfg(test)]
+            {
+                self.buttons[3] = Some(r.rect);
+            }
+            if r.clicked() {
+                self.replay((n + 8).min(lab::MAX_PULSES));
+            }
+            let r = ui.button(tr("Reset loaded rim sample"));
+            #[cfg(test)]
+            {
+                self.buttons[4] = Some(r.rect);
+            }
+            if r.clicked() {
+                self.replay(0);
+            }
+        });
+        if let Some(e) = self.notice {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{}: {}", tr("No virtual rim sample changed"), error_label(e)),
+            );
+        }
+        let a = self.current.after.inventory();
+        let b = self.control.after.inventory();
+        ui.monospace(format!(
+            "{} {}/{} · {} · {} {}",
+            tr("Loaded pulses"),
+            self.current.receipts.len(),
+            lab::MAX_PULSES,
+            self.loaded.shape.name(),
+            tr("Projected total area"),
+            self.seed.total_area()
+        ));
+        ui.monospace(format!(
+            "{} {} / {} · {} {}",
+            tr("Base / additional edge demand"),
+            self.loaded.rates.base,
+            self.loaded.rates.edge,
+            tr("Replenishment"),
+            self.loaded.rates.replenishment
+        ));
+        ui.small(tr("The second sample retains the same seed, virtual capture rule and authored loss demand with replenishment zero. Actual admitted evaporation can differ because local solvent stocks differ. This is not a model of a receding contact line."));
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(SEED, tr("Reference seed"));
+            ui.colored_label(ACTIVE, tr("With requested replenishment"));
+            ui.colored_label(NO_FLOW, tr("Without replenishment"));
+        });
+        ui.label(tr("Solvent height · fixed 0–1024 scale"));
+        chart(ui, self, false, f64::from(lab::MAX_HEIGHT));
+        let deposit_scale = shared_deposit_scale(&self.current.after, &self.control.after);
+        ui.label(format!("{} 0–{deposit_scale:.0}", tr("Deposited pigment density · shared scale")));
+        chart(ui, self, true, deposit_scale);
+        deposit_maps(ui, self, deposit_scale);
+        ui.small(tr("The discs assign the same numeric density scale to both actual annular deposit fields. Colors indicate virtual data, not opacity or pigment color."));
+        ui.monospace(format!(
+            "{} {} / {} · {} {} / {}",
+            tr("Retained solvent"),
+            a.retained_solvent,
+            b.retained_solvent,
+            tr("Emitted solvent"),
+            a.emitted_solvent,
+            b.emitted_solvent
+        ));
+        ui.monospace(format!(
+            "{} {} / {} · {} {} / {}",
+            tr("Mobile pigment"),
+            a.mobile_pigment,
+            b.mobile_pigment,
+            tr("Captured pigment"),
+            a.deposited_pigment,
+            b.deposited_pigment
+        ));
+        ui.small(format!(
+            "{} {} · {} {}",
+            tr("Initial solvent"),
+            a.initial_solvent,
+            tr("Initial pigment"),
+            a.initial_pigment
+        ));
+        let ratio = |f: &Field| f.rim_enrichment().map_or_else(|| tr("Undefined").to_owned(), |v| format!("{v:.3}"));
+        ui.monospace(format!(
+            "{} {} / {}",
+            tr("Outermost annulus enrichment"),
+            ratio(&self.current.after),
+            ratio(&self.control.after)
+        ));
+        ui.small(tr("Enrichment is outermost deposited density divided by the entire footprint's mean deposited density. Undefined before any capture. Both stock ledgers remain exact; filling the rim is not a measured stain prediction."));
+        if let (Some(a), Some(b)) = (self.current.receipts.last(), self.control.receipts.last()) {
+            ui.separator();
+            ui.strong(tr("Last model pulse · replenishment / none"));
+            ui.monospace(format!(
+                "{} {} / {} · {} {} / {}",
+                tr("Evaporated"),
+                a.evaporated,
+                b.evaporated,
+                tr("Newly captured"),
+                a.captured,
+                b.captured
+            ));
+            ui.monospace(format!(
+                "{} {} / {} · {} {} / {}",
+                tr("Solvent outward / inward"),
+                a.solvent_outward,
+                a.solvent_inward,
+                tr("Pigment outward / inward"),
+                a.pigment_outward,
+                a.pigment_inward
+            ));
+            ui.monospace(format!("{} {} / {}", tr("Requested / restrained exchange"), a.requested, a.restrained()));
+        }
+        ui.small(tr("Only prior-stock solvent can evaporate or move, and only prior mobile pigment can accompany it. No reused newly freed capacity or within-pulse relay. Captured pigment cannot return to suspension. No solute diffusion, Marangoni flow, actual wetting angle, meniscus geometry, pinning dynamics, chemistry, particle size or physical time."));
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to(tr("Capillary-flow ring study (1997)"), "https://doi.org/10.1038/39827");
+            ui.hyperlink_to(tr("Contact-line deposit experiments (2000)"), "https://doi.org/10.1103/PhysRevE.62.756");
+            ui.hyperlink_to(
+                tr("Contact-line mobility experiment (2022)"),
+                "https://doi.org/10.1016/j.jcis.2021.10.066",
+            );
+        });
+    }
+}
+fn error_label(e: lab::Error) -> &'static str {
+    match e {
+        lab::Error::Extent => tr("Virtual rim profile must contain 2–64 matching annuli"),
+        lab::Error::Height => tr("Virtual solvent height outside its bounded range"),
+        lab::Error::Concentration => tr("Virtual mobile pigment ratio exceeds its retention cap"),
+        lab::Error::Rates => tr("Virtual evaporation or replenishment response outside its range"),
+        lab::Error::Pulses => tr("Virtual replay exceeds 256 pulses"),
+        lab::Error::Custody => tr("Virtual solvent or pigment stock conservation failed"),
+    }
+}
+fn shared_deposit_scale(a: &Field, b: &Field) -> f64 {
+    [a, b]
+        .into_iter()
+        .flat_map(|f| {
+            f.cells()
+                .iter()
+                .enumerate()
+                .map(move |(i, c)| f64::from(c.deposited) / f64::from(f.annular_area(i).unwrap()))
+        })
+        .fold(1., f64::max)
+        .ceil()
+}
+fn chart(ui: &mut Ui, p: &RimDepositPanel, deposit: bool, scale: f64) {
+    let width = ui.available_width().clamp(1., 640.);
+    let (r, response) = ui.allocate_exact_size(vec2(width, 90.), Sense::hover());
+    let n = p.seed.cells().len();
+    let painter = ui.painter_at(r);
+    painter.rect_filled(r, 0., ui.visuals().extreme_bg_color);
+    let x = |i: usize| r.left() + r.width() * i as f32 / n as f32;
+    let y = |f: &Field, i: usize| {
+        let cell = f.cells()[i];
+        let value = if deposit { cell.deposited } else { cell.solvent };
+        r.bottom() - r.height() * (f64::from(value) / f64::from(f.annular_area(i).unwrap()) / scale) as f32
+    };
+    for (f, color) in [(&p.seed, SEED), (&p.control.after, NO_FLOW), (&p.current.after, ACTIVE)] {
+        if deposit && color == SEED {
+            continue;
+        }
+        let mut previous = None;
+        for i in 0..n {
+            let start = pos2(x(i), y(f, i));
+            if let Some(prev) = previous {
+                painter.line_segment([prev, start], Stroke::new(1.6, color));
+            }
+            let end = pos2(x(i + 1), y(f, i));
+            painter.line_segment([start, end], Stroke::new(1.6, color));
+            previous = Some(end);
+        }
+    }
+    if let Some(at) = response.hover_pos().filter(|a| r.contains(*a)) {
+        let i = ((((at.x - r.left()) / r.width()).clamp(0., 1.) * n as f32).floor() as usize).min(n - 1);
+        let mut tip = format!(
+            "{} {} / {} · {} {}",
+            tr("Annulus from center"),
+            i + 1,
+            n,
+            tr("Area"),
+            p.seed.annular_area(i).unwrap()
+        );
+        for (label, f) in [
+            (tr("Reference seed"), &p.seed),
+            (tr("With requested replenishment"), &p.current.after),
+            (tr("Without replenishment"), &p.control.after),
+        ] {
+            let c = f.cells()[i];
+            tip.push_str(&format!(
+                "\n{label}: {} {} · {} {} · {} {}",
+                tr("Solvent"),
+                c.solvent,
+                tr("Mobile pigment"),
+                c.mobile,
+                tr("Deposit"),
+                c.deposited
+            )); // i18n: literal
+        }
+        if let Some(f) = p.current.last_faces.get(i) {
+            tip.push_str(&format!(
+                "\n{} {:+} · {} {:+} · {} {:+}",
+                tr("Outward reference mismatch"),
+                f.reference_mismatch,
+                tr("Accepted solvent"),
+                f.admitted_solvent,
+                tr("Accepted pigment"),
+                f.admitted_pigment
+            )); // i18n: literal
+        }
+        if let Some(e) = p.current.last_evaporation.get(i) {
+            tip.push_str(&format!("\n{} {e}", tr("Actual local evaporation")));
+        } // i18n: literal
+        let marker = (x(i) + x(i + 1)) / 2.;
+        painter.line_segment(
+            [pos2(marker, r.top()), pos2(marker, r.bottom())],
+            Stroke::new(1., ui.visuals().text_color()),
+        );
+        response.on_hover_text(tip);
+    }
+    ui.horizontal(|ui| {
+        ui.small(tr("Center"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.small(tr("Fixed rim"));
+        });
+    });
+}
+fn deposit_maps(ui: &mut Ui, p: &RimDepositPanel, scale: f64) {
+    if ui.available_width() < 220. {
+        return;
+    }
+    let size = (ui.available_width() / 2. - 16.).min(144.);
+    ui.horizontal_wrapped(|ui| {
+        for (label, field) in
+            [(tr("With requested replenishment"), &p.current.after), (tr("Without replenishment"), &p.control.after)]
+        {
+            ui.vertical(|ui| {
+                ui.small(label);
+                let (r, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+                let painter = ui.painter_at(r);
+                let radius = size / 2.;
+                painter.circle_filled(r.center(), radius, ui.visuals().extreme_bg_color);
+                let n = field.cells().len();
+                // O(N) concentric disks, from outermost to innermost.
+                // Backing composited into each ring independently, rather
+                // than overlapping translucent disks accumulating color.
+                let base = ui.visuals().extreme_bg_color;
+                for i in (0..n).rev() {
+                    let c = field.cells()[i];
+                    let t = (f64::from(c.deposited) / f64::from(field.annular_area(i).unwrap()) / scale).clamp(0., 1.)
+                        as f32;
+                    let channel = |a: u8, b: u8| (f32::from(a) * (1. - t) + f32::from(b) * t).round() as u8;
+                    let color = Color32::from_rgb(
+                        channel(base.r(), ACTIVE.r()),
+                        channel(base.g(), ACTIVE.g()),
+                        channel(base.b(), ACTIVE.b()),
+                    );
+                    painter.circle_filled(r.center(), radius * (i + 1) as f32 / n as f32, color);
+                }
+                painter.circle_stroke(r.center(), radius, Stroke::new(0.75, ui.visuals().weak_text_color()));
+                if let Some(at) = response.hover_pos() {
+                    let d = at.distance(r.center());
+                    if d <= radius {
+                        let i = ((d / radius * n as f32).floor() as usize).min(n - 1);
+                        let c = field.cells()[i];
+                        response.on_hover_text(format!(
+                            "{} {} · {} {} · {} {:.6}",
+                            tr("Annulus"),
+                            i + 1,
+                            tr("Deposit"),
+                            c.deposited,
+                            tr("Deposit density"),
+                            f64::from(c.deposited) / f64::from(field.annular_area(i).unwrap())
+                        )); // i18n: literal
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_rim_replay_exact_comparator_refusal_and_reset() {
+        let mut p = RimDepositPanel::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 1700.));
+        let mut time = 0.;
+        let mut frame = |p: &mut RimDepositPanel, events: Vec<egui::Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| p.show(ui),
+            );
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+        };
+        let click =
+            |p: &mut RimDepositPanel, button: usize, frame: &mut dyn FnMut(&mut RimDepositPanel, Vec<egui::Event>)| {
+                frame(p, vec![]);
+                let at = p.button_rect(button).unwrap().center();
+                assert!(screen.contains(at));
+                let pointer = |pressed| {
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ]
+                };
+                frame(p, pointer(true));
+                frame(p, pointer(false));
+                frame(p, vec![]);
+            };
+        frame(&mut p, vec![]);
+        let initial = p.evidence();
+        click(&mut p, 1, &mut frame);
+        let one = p.evidence();
+        assert_eq!(one.2.receipts.len(), 1);
+        assert_ne!(one.2.after, one.3.after);
+        assert_eq!(one.2.after.inventory().emitted_solvent, one.3.after.inventory().emitted_solvent);
+        click(&mut p, 1, &mut frame);
+        click(&mut p, 2, &mut frame);
+        assert_eq!(p.evidence(), one);
+        p.draft.retention = 0;
+        click(&mut p, 0, &mut frame);
+        assert_eq!(p.notice, Some(lab::Error::Concentration));
+        assert_eq!(p.evidence(), one);
+        click(&mut p, 4, &mut frame);
+        assert_eq!(p.evidence(), initial);
+        p.draft = Draft { count: 8, shape: Shape::Flat, ..Draft::default() };
+        p.requested = 128;
+        click(&mut p, 0, &mut frame);
+        assert_eq!(p.current.after.cells()[7].deposited, 1700);
+        assert_eq!(p.control.after.cells()[7].deposited, 1080);
+        assert!(shared_deposit_scale(&p.current.after, &p.control.after) > 0.);
+        let loaded = p.evidence();
+        p.draft.rates.edge = 0;
+        frame(&mut p, vec![]);
+        assert_eq!(p.evidence(), loaded);
+        click(&mut p, 3, &mut frame);
+        assert_eq!(p.current.after, loaded.2.after);
+        assert_eq!(p.current.receipts.len(), 136);
+    }
+}

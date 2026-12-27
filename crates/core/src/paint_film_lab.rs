@@ -12,6 +12,8 @@ pub mod directional_gloss;
 pub mod drying_skin;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
+/// Detached evaporative radial pigment redistribution and deposition.
+pub mod rim_deposit;
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
 /// Detached pigment sedimentation and counter-displacement storage column.

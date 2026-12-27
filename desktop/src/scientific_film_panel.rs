@@ -13,6 +13,8 @@ mod drying_skin;
 use drying_skin::DryingSkinPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
+mod rim_deposit;
+use rim_deposit::RimDepositPanel;
 mod sag;
 use sag::SagPanel;
 mod settling;
@@ -43,9 +45,10 @@ enum Page {
     DirectionalGloss,
     Settling,
     DryingSkin,
+    RimDeposit,
 }
 impl Page {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -60,6 +63,7 @@ impl Page {
         Self::DirectionalGloss,
         Self::Settling,
         Self::DryingSkin,
+        Self::RimDeposit,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -77,6 +81,7 @@ impl Page {
             Self::DirectionalGloss => tr("Directional gloss"),
             Self::Settling => tr("Pigment settling"),
             Self::DryingSkin => tr("Drying skin"),
+            Self::RimDeposit => tr("Evaporative rim"),
         }
     }
 }
@@ -102,6 +107,7 @@ pub(crate) struct FilmPanel {
     directional_gloss: DirectionalGlossPanel,
     settling: SettlingPanel,
     drying_skin: DryingSkinPanel,
+    rim_deposit: RimDepositPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -131,6 +137,7 @@ impl Default for FilmPanel {
             directional_gloss: DirectionalGlossPanel::default(),
             settling: SettlingPanel::default(),
             drying_skin: DryingSkinPanel::default(),
+            rim_deposit: RimDepositPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -190,6 +197,7 @@ impl FilmPanel {
             Page::DirectionalGloss => self.directional_gloss.show(ui),
             Page::Settling => self.settling.show(ui),
             Page::DryingSkin => self.drying_skin.show(ui),
+            Page::RimDeposit => self.rim_deposit.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -584,7 +592,15 @@ mod tests {
         let drying_after = panel.drying_skin.evidence();
         assert_ne!(drying_after, drying_before);
         assert_eq!(panel.settling.evidence(), settled);
+        let rim_before = panel.rim_deposit.evidence();
+        page(&mut panel, Page::RimDeposit, &mut frame);
+        let at = panel.rim_deposit.button_rect(1).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let rim_after = panel.rim_deposit.evidence();
+        assert_ne!(rim_after, rim_before);
+        assert_eq!(panel.drying_skin.evidence(), drying_after);
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.rim_deposit.evidence(), rim_after);
         assert_eq!(panel.drying_skin.evidence(), drying_after);
         assert_eq!(panel.settling.evidence(), settled);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
@@ -600,6 +616,7 @@ mod tests {
         );
         assert_eq!(panel.settling.evidence(), initial_settling, "virtual storage study resets with other examples");
         assert_eq!(panel.drying_skin.evidence(), drying_before, "detached drying resets with other examples");
+        assert_eq!(panel.rim_deposit.evidence(), rim_before, "detached rim study resets with other examples");
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
