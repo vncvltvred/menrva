@@ -389,12 +389,13 @@ fn late_age_shadow(
     let preset = p.settings.bristle.preset();
     let bank = preset.contact_bank().unwrap().1;
     let model = menrva_engine::oil_bristle::BrushContact::new(preset.bristle_parameters().unwrap()).unwrap();
-    let mut builder = StrokeBuilder::with_seed(live_oil::brush(preset), p.diameter, p.pointer, 17)
+    let builder = StrokeBuilder::with_seed(live_oil::brush(preset), p.diameter, p.pointer, 17)
         .scaled(p.scale)
         .with_input(p.input.clone())
         .on_view_turned(p.rotation)
         .on_canvas_made_turned(p.turns)
         .with_oil_bristle(model);
+    let mut builder = p.pressed(builder);
     let stamps = settled_material_stamps(&mut builder, &p.samples, StrokeBuilder::add_quietly).unwrap();
     let dabs: Vec<_> = stamps
         .iter()
@@ -671,4 +672,165 @@ fn actual_aged_late_fifth_cohort_refusal_preserves_preexisting_redo_and_last_rec
         assert_eq!(s.color(), original_color);
         assert_eq!(gpu.errors(), 0);
     }
+}
+
+// Actual native samples are deliberately inconsistent with the side-bar
+// setting. The shared pressure hook, not the raw finger field, owns them.
+#[test]
+fn actual_wet_finger_pressure_is_frozen_at_pen_down_and_changes_contact() {
+    let gpu = gpu().expect("native supplied wet pressure requires GPU"); // i18n: literal
+    let run = |continuous_contact: bool, pointer: PointerKind, supplied: bool, slider: f32, raw: f32, change: bool| {
+        let s = new_canvas(&gpu, 96, 96);
+        let settings = WetSettings {
+            continuous_contact,
+            drag: 0,
+            leveling: 0,
+            pickup: 0,
+            deposit: t::ONE,
+            stroke_load: 350_000,
+            ..WetSettings::default()
+        };
+        assert!(s.set_wet_material_settings(Some(settings)));
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.8);
+        s.set_finger_pressure(supplied);
+        s.set_brush_pressure(slider);
+        let before = actual(&s);
+        let before_history = s.shared.lock().canvas.as_ref().unwrap().history_at();
+        let pen = PenSample { x: 44., y: 48., pressure: raw, tilt: 0., orientation: 0., roll: 0., time_ms: 100. };
+        s.stroke_begin(pointer, vec![pen]);
+        let captured = {
+            let st = s.shared.lock();
+            let p = st.wet_pending.as_ref().unwrap();
+            assert_eq!(p.pressing, st.pressing);
+            assert_eq!(p.pressing.given, supplied && pointer == PointerKind::Finger);
+            assert_eq!(p.samples[0].pressure, if p.pressing.given { slider } else { raw });
+            p.pressing
+        };
+        if change {
+            // Preferences may be edited while a real stroke is pending.
+            // They govern the next pen down, not the accepted current one.
+            s.set_brush_pressure(1.);
+            s.set_finger_pressure(false);
+        }
+        s.shared.set_frames_take_pen(true);
+        s.stroke_add(vec![PenSample { x: 48., time_ms: 110., ..pen }]);
+        s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., time_ms: 120., ..pen }]);
+        {
+            let mut st = s.shared.lock();
+            s.shared.take_queued_input(&mut st);
+            let p = st.wet_pending.as_ref().unwrap();
+            assert_eq!(p.pressing, captured);
+            assert_eq!(p.samples.len(), 2);
+            assert_eq!(p.samples[1].pressure, if p.pressing.given { slider } else { raw });
+        }
+        s.shared.set_frames_take_pen(false);
+        s.stroke_end(Vec::new());
+        let after = actual(&s);
+        let receipt = s.wet_material_receipt();
+        assert!(s.shared.lock().wet_pending.is_none());
+        if supplied && pointer == PointerKind::Finger && slider == 0. {
+            assert_eq!(after, before);
+            assert!(receipt.is_none());
+            assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at(), before_history);
+        } else {
+            let receipt = receipt.unwrap();
+            assert!(receipt.deposited > 0);
+            assert_eq!((receipt.picked, receipt.moved, receipt.fixed), (0, 0, 0));
+            let extent = planes::Extent::new(96, 96).unwrap();
+            let stock = planes::validate_full(extent, after.raw.as_ref().unwrap()).unwrap();
+            for i in 0..t::CHANNELS {
+                assert_eq!(
+                    stock.mobile[i] + stock.fixed[i] + u64::from(receipt.returned_stock[i]),
+                    u64::from(receipt.source[i])
+                );
+            }
+            assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at().0, before_history.0 + 1);
+            assert!(s.undo().is_some());
+            assert_eq!(actual(&s), before);
+            assert!(s.redo().is_some());
+            assert_eq!(actual(&s), after);
+        }
+        (after, receipt)
+    };
+    for continuous in [false, true] {
+        let low = run(continuous, PointerKind::Finger, true, 0.25, 0.77, false);
+        assert_eq!(run(continuous, PointerKind::Finger, true, 0.25, 0.77, true), low);
+        let full = run(continuous, PointerKind::Finger, true, 1., 0.77, false);
+        assert_ne!(low.0, full.0);
+        assert!(low.1.unwrap().deposited < full.1.unwrap().deposited);
+        assert_eq!(run(continuous, PointerKind::Finger, false, 0.25, 0.77, false), full);
+        assert_eq!(
+            run(continuous, PointerKind::Mouse, true, 0.25, 0.15, false),
+            run(continuous, PointerKind::Mouse, false, 1., 1., false)
+        );
+        assert_eq!(
+            run(continuous, PointerKind::Stylus, true, 0.25, 0.77, false),
+            run(continuous, PointerKind::Stylus, false, 1., 0.77, false)
+        );
+        run(continuous, PointerKind::Finger, true, 0., 0.77, false);
+    }
+}
+
+#[test]
+fn actual_wet_given_finger_pressure_obeys_protected_paper_reach() {
+    let gpu = gpu().expect("native supplied pressure paper requires GPU"); // i18n: literal
+    let s = new_canvas(&gpu, 256, 256);
+    // Synthetic source owned by the actual native paper adapter, not a
+    // physical measurement. Wide exact plateau isolates the load threshold.
+    let tile = (0..256 * 256)
+        .map(|i| match i % 256 {
+            0..=47 => 0,
+            48..=207 => 128,
+            _ => 255,
+        })
+        .collect::<Vec<u8>>();
+    s.shared.lock().plugin_paper =
+        Some(menrva_gpu::CanvasPaper { tile, scale: 1., strength: 1., tooth: 1., depth: 0., colour: None });
+    let settings = WetSettings {
+        continuous_contact: true,
+        native_paper_contact: true,
+        pressure_paper_reach: true,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: t::ONE,
+        ..WetSettings::default()
+    };
+    assert!(s.set_wet_material_settings(Some(settings)));
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.8);
+    s.set_finger_pressure(true);
+    let before = actual(&s);
+    let history = s.shared.lock().canvas.as_ref().unwrap().history_at();
+    let pen = PenSample { x: 128., y: 80., pressure: 0.77, tilt: 0.8, orientation: 0.7, roll: 0.3, time_ms: 100. };
+    s.set_brush_pressure(0.25);
+    s.stroke_begin(PointerKind::Finger, vec![pen]);
+    s.set_brush_pressure(1.);
+    let (count, min, max) = s.wet_pending_paper_contact_support().unwrap();
+    assert!(count > 0, "real positive pre-gate footprint");
+    assert_eq!((min, max), (0, 0), "the admitted quarter load cannot reach the original middle plateau");
+    s.stroke_end(Vec::new());
+    assert_eq!(actual(&s), before);
+    assert!(s.wet_material_receipt().is_none());
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at(), history);
+    s.stroke_begin(PointerKind::Finger, vec![PenSample { time_ms: 200., ..pen }]);
+    let (count, min, max) = s.wet_pending_paper_contact_support().unwrap();
+    assert!(count > 0);
+    assert_eq!((min, max), (t::ONE, t::ONE));
+    s.stroke_end(Vec::new());
+    let after = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    assert!(receipt.deposited > 0 && receipt.continuous_dabs > 0);
+    let stock = planes::validate_full(planes::Extent::new(256, 256).unwrap(), after.raw.as_ref().unwrap()).unwrap();
+    for i in 0..t::CHANNELS {
+        assert_eq!(
+            stock.mobile[i] + stock.fixed[i] + u64::from(receipt.returned_stock[i]),
+            u64::from(receipt.source[i])
+        );
+    }
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), before);
+    assert!(s.redo().is_some());
+    assert_eq!(actual(&s), after);
 }

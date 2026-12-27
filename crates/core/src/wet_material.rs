@@ -372,10 +372,20 @@ pub(crate) struct Pending {
     rotation: f32,
     turns: u8,
     input: InputSettings,
+    pressing: crate::pressure::Pressing,
+    canvas_per_point: f32,
     samples: Vec<Sample>,
     refused: bool,
     view: Option<menrva_engine::view::View>,
     travel: f32,
+}
+impl Pending {
+    // The ordinary input owner already pressed every real sample before
+    // admission. Preserve how that pressure and its tapers were supplied at
+    // pen down; the settled builder is created only at lift.
+    fn pressed(&self, builder: StrokeBuilder) -> StrokeBuilder {
+        self.pressing.applied(builder, self.canvas_per_point)
+    }
 }
 /// This owner only publishes final settled stamps. Do not construct the
 /// native engine's provisional Stamp output and provisional screen bounds
@@ -747,6 +757,8 @@ impl State {
             rotation: self.view.map_or(0., |v| v.rotation()),
             turns: self.doc.made_turns,
             input: self.input.clone(),
+            pressing: self.pressing,
+            canvas_per_point: self.canvas_per_point(),
             samples: Vec::new(),
             refused: false,
             view: self.view,
@@ -858,6 +870,7 @@ impl State {
             .with_input(p.input.clone())
             .on_view_turned(p.rotation)
             .on_canvas_made_turned(p.turns);
+        let builder = p.pressed(builder);
         let mut builder = if p.settings.continuous_contact {
             builder
                 .with_continuous_oil_ribbon(model, p.settings.ribbon_strain)
@@ -1033,13 +1046,14 @@ impl CanvasSession {
         let model = menrva_engine::oil_bristle::BrushContact::new(parameters).ok()?;
         let mut brush = live_oil::brush(preset);
         brush.shape.follow = 0.;
-        let mut builder = StrokeBuilder::with_seed(brush, p.diameter, p.pointer, 17)
+        let builder = StrokeBuilder::with_seed(brush, p.diameter, p.pointer, 17)
             .scaled(p.scale)
             .with_input(p.input.clone())
             .on_view_turned(p.rotation)
             .on_canvas_made_turned(p.turns)
             .with_continuous_oil_ribbon(model, p.settings.ribbon_strain)
             .ok()?;
+        let mut builder = p.pressed(builder);
         let stamps = settled_material_stamps(&mut builder, &p.samples, StrokeBuilder::add_quietly).ok()?;
         let footprints = builder.settled_oil_footprints().ok()?;
         let (mut count, mut min, mut max) = (0usize, t::ONE, 0u16);

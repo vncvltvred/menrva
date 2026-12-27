@@ -4038,7 +4038,10 @@ impl StrokeBuilder {
                 let pose = Pose {
                     position: [f64::from(center.x), f64::from(center.y)],
                     radius_px: f64::from((self.diameter * 0.5).clamp(0.25, 512.0)),
-                    pressure: if pen { f64::from(p.soft[4].clamp(0.0, 1.0)) } else { 1.0 },
+                    // An explicitly supplied pressure is a normal load, not
+                    // evidence of stylus tilt or azimuth. Ordinary touch/mouse
+                    // still have full geometry unless pressure was given.
+                    pressure: if pen || self.given_pressure { f64::from(p.soft[4].clamp(0.0, 1.0)) } else { 1.0 },
                     tilt: if pen && self.input.tilt_known {
                         f64::from(p.tilt.clamp(0.0, std::f32::consts::FRAC_PI_2))
                     } else {
@@ -9030,6 +9033,62 @@ mod actual_bristle_stroke_tests {
         partitioned.finish();
         assert_eq!(partitioned.stamps(), stamps);
         assert_eq!(partitioned.settled_oil_footprints().unwrap(), journal);
+    }
+
+    #[test]
+    fn native_bristle_given_pressure_does_not_invent_pen_tilt() {
+        let render = |pointer: Pointer, given: bool, continuous: bool, pressure: f32, tilt: f32| {
+            let mut brush = Brush::round_pen();
+            brush.spacing = 0.20;
+            brush.pressure_size = 0.;
+            brush.pressure_opacity = 0.;
+            brush.set_setting("pressure_flow", 1.);
+            brush.set_setting("input_style", 2.);
+            brush.shape.follow = 0.;
+            brush.pen_taper = Taper::NONE;
+            brush.touch_taper = Taper::NONE;
+            let builder = StrokeBuilder::with_seed(brush, 20., pointer, 53).exact_path();
+            let builder = if given { builder.with_given_pressure() } else { builder };
+            let model = BrushContact::new(Parameters { layout: Layout::Flat, ..Parameters::default() }).unwrap();
+            let mut builder =
+                if continuous { builder.with_continuous_oil_bristle(model) } else { builder.with_oil_bristle(model) };
+            let sample = Sample { tilt, azimuth: 1.1, roll: 0.7, ..Sample::at(Vec2::new(48., 48.), pressure, 100.) };
+            builder.add(&[sample]);
+            let stamps = builder.finish();
+            assert!(!stamps.is_empty());
+            let footprints = continuous.then(|| builder.settled_oil_footprints().unwrap());
+            (stamps, footprints)
+        };
+        for continuous in [false, true] {
+            let low = render(Pointer::Finger, true, continuous, 0.25, 0.);
+            let high = render(Pointer::Finger, true, continuous, 1., 0.);
+            assert!(low.0[0].alpha > 0. && low.0[0].alpha < high.0[0].alpha);
+            // A supplied touch pressure does not make bogus tilt/roll fields valid.
+            assert_eq!(render(Pointer::Finger, true, continuous, 0.25, 1.2), low);
+            // With no pressure owner, the platform's touch/mouse pressure
+            // numbers and lean fields continue to be ignored.
+            for pointer in [Pointer::Finger, Pointer::Mouse] {
+                let full = render(pointer, false, continuous, 1., 0.);
+                assert_eq!(render(pointer, false, continuous, 0.25, 1.2), full);
+                assert_eq!(render(pointer, true, continuous, 1., 0.), full);
+            }
+            // Actual stylus pressure and tilt remain independently admitted.
+            let pen_low = render(Pointer::Stylus, false, continuous, 0.25, 0.);
+            assert_eq!(render(Pointer::Stylus, true, continuous, 0.25, 0.), pen_low);
+            let pen_high = render(Pointer::Stylus, false, continuous, 1., 0.);
+            if continuous {
+                for (case, pressure) in [(&low, 0.25), (&high, 1.), (&pen_low, 0.25), (&pen_high, 1.)] {
+                    let footprints = case.1.as_ref().unwrap();
+                    for stamp in &case.0 {
+                        assert!((footprints[stamp.tip as usize].pressure() - pressure).abs() < 1e-6);
+                    }
+                }
+                assert_ne!(low.1, high.1);
+            } else {
+                assert_eq!((low.0[0].tip / 9, high.0[0].tip / 9), (0, 3));
+                assert_eq!((pen_low.0[0].tip / 9, pen_high.0[0].tip / 9), (0, 3));
+            }
+        }
     }
 
     #[test]
