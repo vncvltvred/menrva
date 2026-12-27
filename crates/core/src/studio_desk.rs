@@ -733,6 +733,121 @@ mod tests {
         println!("NATIVE STUDIO PROPERTIES EXACT ENDPOINT NOOP DESK COPY QUEUE AND DUAL SMUDGE EXECUTED");
     }
 
+    #[test]
+    fn native_linked_taper_preserves_every_endpoint_with_one_real_desk_admission() {
+        let s = CanvasSession::new(64, 64);
+        let id = s
+            .brush_library()
+            .into_iter()
+            .flat_map(|set| set.brushes)
+            .find(|b| b.name == "Shorewalker")
+            .expect("actual stock dual brush")
+            .id;
+        assert!(s.select_brush_by_id(id));
+        // Actual varying interior values, both grabbed ends, both taper kinds and reversals.
+        // The old path is run against the same brush, not a simulated counter.
+        let steps = [
+            ("pen_taper_start", "pen_taper_end", 0.18),
+            ("pen_taper_start", "pen_taper_end", 0.34),
+            ("pen_taper_start", "pen_taper_end", 0.61),
+            ("pen_taper_start", "pen_taper_end", 0.43),
+            ("pen_taper_end", "pen_taper_start", 0.73),
+            ("pen_taper_end", "pen_taper_start", 0.29),
+            ("touch_taper_end", "touch_taper_start", 0.35),
+            ("touch_taper_end", "touch_taper_start", 0.76),
+            ("touch_taper_start", "touch_taper_end", 0.54),
+            ("touch_taper_start", "touch_taper_end", 0.21),
+        ];
+        s.studio_begin();
+        assert!(s.studio_is_dual());
+        for second in [false, true] {
+            s.studio_show_second(second);
+            for (key, value) in [
+                ("pen_taper_start", 0.11),
+                ("pen_taper_end", 0.22),
+                ("touch_taper_start", 0.13),
+                ("touch_taper_end", 0.24),
+            ] {
+                s.set_studio_setting(key.into(), value);
+            }
+        }
+        s.studio_end(true);
+        s.studio_begin();
+        let baseline = s.saved_brush_library();
+        let copy_count = || s.shared.desk.lock().actual_copies;
+        let pair = |key: &str, other: &str| s.studio_settings(vec![key.into(), other.into()]);
+        let run_free = |old: bool| {
+            let copies = copy_count();
+            for (i, (key, other, value)) in steps.into_iter().enumerate() {
+                let prior = pair(key, other);
+                assert!(prior.into_iter().any(|v| v != value), "fixture uses real changes");
+                if old {
+                    assert!(s.set_studio_setting_changed(key.into(), value));
+                    assert!(s.set_studio_setting_changed(other.into(), value));
+                } else {
+                    assert!(s.set_studio_linked_taper_changed(key, value));
+                }
+                assert_eq!(pair(key, other), [value, value].to_vec());
+                assert_eq!(copy_count() - copies, (i as u64 + 1) * if old { 2 } else { 1 });
+                assert!(s.shared.desk.lock().later.is_empty());
+            }
+            let mut st = s.shared.lock();
+            st.bench().unwrap().whole.clone()
+        };
+        let current = run_free(false);
+        let copies = copy_count();
+        assert!(!s.set_studio_linked_taper_changed("max_size", 0.7));
+        assert!(!s.set_studio_linked_taper_changed("pen_taper_start", f32::NAN));
+        assert_eq!(copy_count(), copies);
+        assert_eq!(&*s.shared.lock().bench().unwrap().whole, &current);
+        s.studio_end(false);
+        assert_eq!(s.saved_brush_library(), baseline);
+        s.studio_begin();
+        let previous = run_free(true);
+        assert_eq!(current, previous, "entire actual dual brush, not only the dragged values");
+        s.studio_end(false);
+        assert_eq!(s.saved_brush_library(), baseline);
+
+        let run_held = |old: bool| {
+            s.studio_begin();
+            s.studio_show_second(true);
+            let mut held = s.shared.lock();
+            let untouched = held.bench().unwrap().whole.clone();
+            let copies = copy_count();
+            let mut states = Vec::new();
+            for (i, (key, other, value)) in steps.into_iter().enumerate() {
+                if old {
+                    assert!(s.set_studio_setting_changed(key.into(), value));
+                    assert!(s.set_studio_setting_changed(other.into(), value));
+                } else {
+                    assert!(s.set_studio_linked_taper_changed(key, value));
+                }
+                // An unrelated real mutation between successive pairs must keep its place.
+                assert!(s.set_studio_setting_changed("pressure_flow".into(), value));
+                assert_eq!(pair(key, other), [value, value].to_vec());
+                let desk = s.shared.desk.lock();
+                assert_eq!(desk.later.len(), (i + 1) * if old { 3 } else { 2 });
+                assert_eq!(desk.actual_copies, copies);
+                states.push(desk.open.as_ref().unwrap().whole.clone());
+            }
+            assert_eq!(&*held.bench().unwrap().whole, &untouched, "provisional edits haven't mutated live State early");
+            drop(held);
+            s.await_canvas();
+            let actual = s.shared.lock().bench().unwrap().whole.clone();
+            assert_eq!(&actual, states.last().unwrap());
+            assert!(s.shared.desk.lock().later.is_empty());
+            s.studio_end(false);
+            assert_eq!(s.saved_brush_library(), baseline);
+            (states, actual)
+        };
+        let (new_steps, new_final) = run_held(false);
+        let (old_steps, old_final) = run_held(true);
+        assert_eq!(new_steps, old_steps, "exact full dual brush after each real input sample");
+        assert_eq!(new_final, old_final, "ordered replay retained every real edit and the other part");
+        assert!(!s.set_studio_linked_taper_changed("touch_taper_end", 0.4), "no open owner");
+        println!("NATIVE LINKED TAPER SAME BRUSH ONE DESK COPY ONE HELD ADMISSION PER GESTURE EXECUTED");
+    }
+
     /// The studio's controls never wait for the canvas: with another thread holding it for two
     /// seconds (a tablet's autosave held it more than ten, and the app was ended as not responding),
     /// every call returns within [`CALL_MOST`] and reads what was last set, and the brush has every

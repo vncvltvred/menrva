@@ -1997,9 +1997,16 @@ impl Studio {
                 let (s0, e0) = (self.value(start), self.value(end));
                 if let Some((at_start, v)) = taper_bar(ui, bar, s0, e0, start) {
                     let (key, other) = if at_start { (start, end) } else { (end, start) };
-                    self.set(session, key, v);
                     if linked {
-                        self.set(session, other, v);
+                        // One real linked gesture sets the two endpoints in one native desk
+                        // admission, then asks for one preview/pad update of that whole pair.
+                        self.values.insert((*key).to_owned(), v);
+                        self.values.insert((*other).to_owned(), v);
+                        if session.set_studio_linked_taper_changed(key, v) {
+                            self.changed(session);
+                        }
+                    } else {
+                        self.set(session, key, v);
                     }
                 }
                 ui.add_space(4.5);
@@ -3938,6 +3945,213 @@ mod tests {
         assert_eq!(open.session.saved_brush_library(), before);
         assert_eq!(gpu.errors(), 0);
         println!("NATIVE STUDIO PROPERTIES SAME SAMPLE PAD REQUEST CLAMP AND REAL REVERSAL EXECUTED");
+    }
+
+    #[test]
+    fn native_studio_linked_taper_drag_admits_one_pad_request_and_keeps_full_preview_bytes() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        let plain = session
+            .brush_library()
+            .into_iter()
+            .flat_map(|s| s.brushes)
+            .find(|b| b.name == "Round Pen")
+            .expect("actual stock Round Pen");
+        assert!(session.select_brush_by_id(plain.id));
+        session.studio_begin();
+        for (key, value) in [
+            ("pen_taper_start", 0.15),
+            ("pen_taper_end", 0.15),
+            ("pen_taper_link", 1.0),
+            ("pen_taper_size", 1.0),
+            ("pen_taper_opacity", 1.0),
+            ("preview_stamp", 0.0),
+            ("max_size", 0.55),
+            ("min_size", 0.05),
+            ("preview_size", 0.6),
+        ] {
+            session.set_studio_setting(key.into(), value);
+        }
+        session.studio_end(true);
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        let before = open.session.saved_brush_library();
+        assert!(!open.studio.dual);
+        let taper_page = PAGES.iter().position(|p| p.name == "Taper").unwrap();
+        open.studio.tab = taper_page;
+
+        fn wait_pad(pad: &CanvasSession) {
+            let began = Instant::now();
+            while pad.pad_syncing() {
+                assert!(began.elapsed() < Duration::from_secs(60), "actual pad replay never settled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let pad = CanvasSession::new(320, 240);
+        pad.use_gpu(gpu.clone());
+        pad.show_in(320, 240);
+        open.studio.start_pad(Arc::clone(&pad), &open.session);
+        wait_pad(&pad);
+        // Actual retained stylus samples, with changing pressure, lean and roll. No smoothing,
+        // resolution or event sampling is changed by this edit to the linked control itself.
+        let point = |x, y, pressure, time_ms, tilt, orientation, roll| PenSample {
+            x,
+            y,
+            pressure,
+            time_ms,
+            tilt,
+            orientation,
+            roll,
+        };
+        pad.begin_own_stroke();
+        pad.stroke_begin(PointerKind::Stylus, vec![point(32.0, 100.0, 0.22, 0.0, 0.15, 0.2, 0.1)]);
+        pad.stroke_add(vec![
+            point(85.0, 90.0, 0.48, 16.0, 0.3, 0.4, 0.2),
+            point(150.0, 106.0, 0.92, 32.0, 0.5, 0.8, 0.4),
+            point(215.0, 118.0, 0.68, 48.0, 0.35, 0.9, 0.6),
+        ]);
+        pad.stroke_end(vec![point(288.0, 104.0, 0.3, 64.0, 0.2, 1.0, 0.7)]);
+        open.studio.sync_pad(&open.session);
+        wait_pad(&pad);
+
+        // Find the actual rendered Pressure taper bar, not a guessed coordinate.
+        fn visit(shape: &egui::Shape, f: &mut impl FnMut(&egui::Shape)) {
+            if let egui::Shape::Vec(all) = shape {
+                for s in all {
+                    visit(s, f);
+                }
+            } else {
+                f(shape);
+            }
+        }
+        let taper_box = |open: &mut Open| {
+            for _ in 0..(open.ctx.global_style().animation_time * 60.0).ceil() as usize + 3 {
+                open.frame(Vec::new());
+            }
+            let shapes = open.frame(Vec::new());
+            let title = drawn(&shapes, tr("Pressure taper")).expect("actual Pressure taper section");
+            let mut found = None;
+            for clipped in &shapes {
+                visit(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(r) = shape
+                        && r.fill == argb(TAPER_BOX)
+                        && (r.rect.height() - 72.0).abs() < 0.01
+                        && r.rect.top() > title.y
+                        && r.rect.top() < title.y + 65.0
+                        && clipped.clip_rect.contains(r.rect.center())
+                    {
+                        found = Some(r.rect);
+                    }
+                });
+            }
+            found.expect("visible rendered taper bar")
+        };
+        let bar = taper_box(&mut open);
+        // taper_bar paints its background one point beyond the real handle travel.
+        let from = bar.left() + 1.0;
+        let half = (bar.right() - 1.0 - from) / 2.0;
+        assert!(half > 60.0);
+        let at = |v: f32| pos2(from + half * v, bar.center().y);
+        let button = |p, pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let baseline_preview = open.session.studio_preview(1060, 324).expect("native initial full preview");
+        assert!(baseline_preview.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        let press = at(open.studio.value("pen_taper_start"));
+        open.frame(vec![Event::PointerMoved(press)]);
+        open.frame(vec![button(press, true)]);
+        // Sense::drag may start on press; compare sustained varying input after that
+        // admission, not the separately conservative stationary/endpoint contract.
+        let asks = pad.studio_pad_sync_requests();
+        let generation = open.studio.preview_generation;
+        let mut last = press;
+        let mut accepted = Vec::new();
+        for (i, v) in [0.38, 0.49, 0.63, 0.57, 0.42, 0.27, 0.51, 0.72].into_iter().enumerate() {
+            last = at(v);
+            let want = ((last.x - from) / half).clamp(0.0, 1.0);
+            assert_ne!(want.to_bits(), open.studio.value("pen_taper_start").to_bits());
+            open.frame(vec![Event::PointerMoved(last)]);
+            assert_eq!(open.studio.value("pen_taper_start").to_bits(), want.to_bits());
+            assert_eq!(open.studio.value("pen_taper_end").to_bits(), want.to_bits());
+            assert_eq!(
+                open.session.studio_settings(vec!["pen_taper_start".into(), "pen_taper_end".into()]),
+                [want, want].to_vec()
+            );
+            assert_eq!(open.studio.preview_generation - generation, i as u64 + 1);
+            assert_eq!(
+                pad.studio_pad_sync_requests() - asks,
+                i as u64 + 1,
+                "one pad redraw request for each real linked pointer motion"
+            );
+            accepted.push(want);
+        }
+        open.frame(vec![button(last, false)]);
+        assert_eq!(pad.studio_pad_sync_requests() - asks, accepted.len() as u64);
+        wait_pad(&pad);
+        let linked = open.session.studio_preview(1060, 324).expect("native paired full preview");
+        assert_eq!((linked.width, linked.height), (1060, 324));
+        assert_ne!(linked.rgba, baseline_preview.rgba, "real taper motion must affect the native sample");
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), before);
+
+        // Same artifact and full-quality renderer, same prior brush and every accepted pointer
+        // value: the old actual per-control Studio::set path, not an invented work counter.
+        open.studio.begin(&open.ctx, &open.session, None);
+        open.studio.tab = taper_page;
+        open.studio.start_pad(Arc::clone(&pad), &open.session);
+        wait_pad(&pad);
+        let asks = pad.studio_pad_sync_requests();
+        let generation = open.studio.preview_generation;
+        for value in &accepted {
+            open.studio.set(&open.session, "pen_taper_start", *value);
+            open.studio.set(&open.session, "pen_taper_end", *value);
+        }
+        assert_eq!(pad.studio_pad_sync_requests() - asks, 2 * accepted.len() as u64);
+        assert_eq!(open.studio.preview_generation - generation, 2 * accepted.len() as u64);
+        wait_pad(&pad);
+        let sequential = open.session.studio_preview(1060, 324).expect("native old-sequence full preview");
+        assert_eq!(
+            linked.rgba, sequential.rgba,
+            "same exact full-resolution native render for identical accepted brush states"
+        );
+
+        // Unlink and use the same live control; an ordinary single-ended move still updates
+        // only its near endpoint with one redraw request.
+        open.studio.set(&open.session, "pen_taper_link", 0.0);
+        let far = open.studio.value("pen_taper_end");
+        let bar = taper_box(&mut open);
+        let from = bar.left() + 1.0;
+        let half = (bar.right() - 1.0 - from) / 2.0;
+        let at = |v: f32| pos2(from + half * v, bar.center().y);
+        let press = at(open.studio.value("pen_taper_start"));
+        open.frame(vec![Event::PointerMoved(press)]);
+        open.frame(vec![button(press, true)]);
+        let asks = pad.studio_pad_sync_requests();
+        let generation = open.studio.preview_generation;
+        let end = at(0.36);
+        open.frame(vec![Event::PointerMoved(end)]);
+        open.frame(vec![button(end, false)]);
+        assert_ne!(open.studio.value("pen_taper_start"), far);
+        assert_eq!(open.studio.value("pen_taper_end").to_bits(), far.to_bits());
+        assert_eq!(pad.studio_pad_sync_requests() - asks, 1);
+        assert_eq!(open.studio.preview_generation - generation, 1);
+        wait_pad(&pad);
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), before);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE LINKED TAPER REAL POINTER DRAG 8 VS 16 REQUESTS FULL PREVIEW BYTES EXECUTED");
     }
 
     #[test]

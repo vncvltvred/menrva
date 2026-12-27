@@ -460,6 +460,36 @@ impl CanvasSession {
         })
     }
 
+    /// Rust-only desktop linked taper gesture. Both explicit native endpoint writes belong to
+    /// one input sample: keep the original near-end-then-other-end order, but admit them together.
+    /// There is no intermediate half-linked brush for a pad worker to copy, and no second
+    /// whole-brush desk refresh or deferred closure. Ordinary unlinked controls are unchanged.
+    pub fn set_studio_linked_taper_changed(&self, key: &str, value: f32) -> bool {
+        let (key, other) = match key {
+            "pen_taper_start" => ("pen_taper_start", "pen_taper_end"),
+            "pen_taper_end" => ("pen_taper_end", "pen_taper_start"),
+            "touch_taper_start" => ("touch_taper_start", "touch_taper_end"),
+            "touch_taper_end" => ("touch_taper_end", "touch_taper_start"),
+            _ => return false,
+        };
+        self.shared
+            .studio_edit_if_changed(move |b| {
+                let changed = {
+                    let brush = b.part()?;
+                    // Each existing setter still runs; using short-circuit || here would lose
+                    // the linked endpoint on an effective first write.
+                    let first = move_studio_control(brush, key, value);
+                    let second = move_studio_control(brush, other, value);
+                    first || second
+                };
+                if changed {
+                    b.change()?;
+                }
+                Some(((), changed))
+            })
+            .is_some_and(|(_, _, changed)| changed)
+    }
+
     pub fn studio_native_tip_owner(&self) -> Option<NativeTipOwner> {
         let st = self.shared.lock();
         let at = st.studio_at()?;
