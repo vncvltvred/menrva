@@ -837,8 +837,8 @@ mod tests {
                 assert_eq!(session.model_light_at(start.x * scale, start.y * scale), grabbed.then_some(0));
                 let mut frame = |events| {
                     let mut out =
-                        ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
-                            studio.show(ctx, &mut look, &session);
+                        ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                            studio.show(ui.ctx(), &mut look, &session);
                         });
                     out.textures_delta.clear();
                 };
@@ -887,8 +887,8 @@ mod tests {
         let before = light_at();
         let start = pos2(before[0], before[1]);
         let mut frame = |studio: &mut LightingStudio, events| {
-            let mut out = ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
-                studio.show(ctx, &mut look, &session);
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                studio.show(ui.ctx(), &mut look, &session);
             });
             out.textures_delta.clear();
         };
