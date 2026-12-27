@@ -95,25 +95,35 @@ struct Port {
     front: f64,
     back: f64,
     t: f64,
+    front_loss: f64,
+    back_loss: f64,
 }
 fn unit(x: f64) -> Result<f64, Error> {
     if !x.is_finite() || !(-EPS..=1. + EPS).contains(&x) { return Err(Error::Passive); }
     Ok(x.clamp(0., 1.))
 }
 impl Port {
-    fn new(front: f64, back: f64, t: f64) -> Result<Self, Error> {
+    fn admit_rt(front: f64, back: f64, t: f64) -> Result<(f64, f64, f64), Error> {
         let (front, back, t) = (unit(front)?, unit(back)?, unit(t)?);
         if front + t > 1. + EPS || back + t > 1. + EPS { return Err(Error::Passive); }
         // Only bounded floating-point excess permitted; choose the same reciprocal T in
         // both directions. No independent spectral component clipping.
-        Ok(Self { front, back, t: t.min(1. - front).min(1. - back) })
+        Ok((front, back, t.min(1. - front).min(1. - back)))
+    }
+    // Synthetic asymmetric test ports supply R/T only, not a physical K/S
+    // loss. Native homogeneous spectral bands always supply direct loss.
+    #[cfg(test)]
+    fn new(front: f64, back: f64, t: f64) -> Result<Self, Error> {
+        let (front, back, t) = Self::admit_rt(front, back, t)?;
+        Ok(Self { front, back, t, front_loss: unit(1. - front - t)?, back_loss: unit(1. - back - t)? })
     }
     fn from_band(b: mix::Band) -> Result<Self, Error> {
-        let p = Self::new(b.reflectance, b.reflectance, b.transmittance)?;
-        if (unit(b.absorption)? - (1. - p.front - p.t)).abs() > EPS {
-            return Err(Error::Passive);
-        }
-        Ok(p)
+        let (front, back, t) = Self::admit_rt(b.reflectance, b.reflectance, b.transmittance)?;
+        let loss = unit(b.absorption)?;
+        if (loss - (1. - front - t)).abs() > EPS { return Err(Error::Passive); }
+        // The subtraction above is only the existing absolute passivity
+        // check. Never discard the actual stable loss into that residual.
+        Ok(Self { front, back, t, front_loss: loss, back_loss: loss })
     }
 }
 
@@ -157,7 +167,7 @@ fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
         let p = layers[i];
         let down = d * reach[i];
         let up = returned[i + 1] * down;
-        loss[i] = unit((1. - p.front - p.t) * d + (1. - p.back - p.t) * up)?;
+        loss[i] = unit(p.front_loss * d + p.back_loss * up)?;
         d = down;
     }
     let ground = unit((1. - rho) * d)?;
@@ -297,6 +307,38 @@ mod tests {
             }
         }
         eprintln!("WET STRATA TWO PORT EXECUTED analytic passive/order/singular cases");
+    }
+
+    #[test]
+    fn wet_strata_direct_band_absorption_survives_repeated_return(){
+        let c=mix::Coefficients::new([0.;mix::N],[0.1;mix::N]).unwrap();
+        let tiny=mix::Coefficients::new([1e-20;mix::N],[0.1;mix::N]).unwrap();
+        let pure=mix::film(&c,7.,&[0.;mix::N]).unwrap().bands[0];
+        let slight=mix::film(&tiny,7.,&[0.;mix::N]).unwrap().bands[0];
+        assert_eq!(pure.absorption,0.);
+        assert_eq!(1.-pure.reflectance-pure.transmittance,f64::EPSILON/2.);
+        assert!((slight.absorption-7e-20).abs()<2e-34);
+        let p=Port::from_band(pure).unwrap();
+        let q=Port::from_band(slight).unwrap();
+        for rho in [0.,0.1,0.37,0.999999999999,1.]{
+            let stack=trace(&[p,p],rho).unwrap();
+            assert_eq!(stack.loss,[0.,0.]);
+            near(stack.reflected+stack.ground,1.);
+            // The same actual two-port route is used by finite backing
+            // studies; exact band loss is retained, not rebuilt from R/T.
+            let f=trace_symmetric(slight,Some(pure),rho).unwrap();
+            assert_eq!(f.loss[1],0.);
+            let lower=mix::film(&c,7.,&[rho;mix::N]).unwrap();
+            let upper=mix::film(&tiny,7.,&lower.reflectance).unwrap();
+            let expected=upper.film_absorption[0];
+            assert!(expected>0.&&expected<3e-19);
+            assert!((f.loss[0]-expected).abs()<4e-34);
+            let reverse=trace(&[p,q],rho).unwrap();
+            assert_eq!(reverse.loss[0],0.);
+            assert!(reverse.loss[1]>0.&&reverse.loss[1]<3e-19);
+            near(f.reflected+f.loss.iter().sum::<f64>()+f.ground,1.);
+        }
+        eprintln!("WET STRATA DIRECT ABSORPTION EXECUTED exact zero and tiny nonzero losses");
     }
 
     #[test]

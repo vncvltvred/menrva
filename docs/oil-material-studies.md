@@ -21,6 +21,16 @@ without altering the admitted coefficient sources or preparing material. The
 independently selected K/S sources over the actual chosen opaque support,
 compares ideal white and the analytical infinite lower-layer limit, and
 keeps distinct per-layer power shares without preparing or applying paint.
+Both the spectral and three-band illustrative film models use the same
+stable direct absorbed fraction. For x=d√(K(K+2S)), u=tanh(x)/√(K(K+2S))
+(with its continuous zero limit), e=exp(−x), D=1+(K+S)u,
+A=(K u+(1−e)²/(1+e²))/D; small x uses the accurate expm1 difference.
+This is algebraically 1−R−T but avoids numerical cancellation. Exactly
+lossless scattering (K=0) and zero thickness give exactly zero absorption;
+tiny positive physical model losses retain their scale. Reflection,
+transmission, backed reflection, source admissions and inverse equations
+retain the original arithmetic. Per-layer passive traces carry admitted
+direct loss rather than rebuilding it from rounded R/T.
 
 For an sRGB preview import original CIE standard illuminant D65 and 1931 2°
 matching-function CSVs from their source pages. Exact original byte digests and

@@ -69,7 +69,7 @@ pub struct OpticalBand {
     pub reflectance: f64,
     /// Diffuse transmission through that slab once.
     pub transmittance: f64,
-    /// Remaining incident energy after reflection and transmission.
+    /// Direct absorbed incident energy, not a subtractive R/T residual.
     pub absorption: f64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,16 +163,6 @@ fn ratio(dark: [f64; 3], light: [f64; 3]) -> Option<f64> {
 fn bounded(v: f64) -> Result<f64, LabError> {
     if inside(v, -EPS, 1. + EPS) { Ok(v.clamp(0., 1.)) } else { Err(LabError::NonPhysicalResult) }
 }
-fn finite_band(r: f64, t: f64) -> Result<OpticalBand, LabError> {
-    let r = bounded(r)?;
-    let t = bounded(t)?;
-    if r + t > 1. + EPS {
-        return Err(LabError::NonPhysicalResult);
-    }
-    // Numerical roundoff only; never correct a materially invalid model.
-    let t = t.min(1. - r);
-    Ok(OpticalBand { reflectance: r, transmittance: t, absorption: (1. - r - t).max(0.) })
-}
 impl Film {
     pub fn validate(self) -> Result<(), LabError> {
         if !self.absorption.into_iter().chain(self.scattering).all(|v| inside(v, 0., MAX_COEFFICIENT)) {
@@ -198,15 +188,13 @@ impl Film {
     }
 }
 fn slab(k: f64, s: f64, d: f64) -> Result<OpticalBand, LabError> {
-    // sqrt factors avoid ever forming a potentially underflowing product.
-    let q = k.sqrt() * (k + 2. * s).sqrt();
-    let x = q * d;
-    let u = if x.abs() < 1e-6 { d * (1. - x * x / 3.) } else { x.tanh() / q };
-    let e = (-x).exp();
-    // sech without cosh overflow (even extreme bounded synthetic optical depth).
-    let sech = 2. * e / (1. + e * e);
-    let denom = 1. + (k + s) * u;
-    finite_band(s * u / denom, sech / denom)
+    // Same bounded diffuse mathematics, not shared spectral source data.
+    // Film::validate has already admitted this smaller virtual domain.
+    let b = crate::pigment_mixture::slab(k, s, d).map_err(|_| LabError::NonPhysicalResult)?;
+    if (b.reflectance + b.transmittance + b.absorption - 1.).abs() > EPS {
+        return Err(LabError::NonPhysicalResult);
+    }
+    Ok(OpticalBand { reflectance: b.reflectance, transmittance: b.transmittance, absorption: b.absorption })
 }
 fn backed(b: OpticalBand, rho: f64) -> Result<f64, LabError> {
     // Symmetric diffuse layer on an opaque backing, including the internal
@@ -388,6 +376,23 @@ mod tests {
         each(a.light_full, (-1.0_f64).exp());
         near(a.hiding_ratio_full.unwrap(), 0.);
     }
+    #[test]
+    fn film_lab_direct_absorption_shares_exact_slab_without_spectral_inference() {
+        let pure = hiding_study(film(0., 0.1, 7., 1.)).unwrap();
+        for b in pure.bands {
+            assert_eq!(1. - b.reflectance - b.transmittance, f64::EPSILON / 2.);
+            assert_eq!(b.absorption, 0.);
+        }
+        let tiny = hiding_study(film(1e-20, 0.1, 7., 1.)).unwrap();
+        for b in tiny.bands {
+            assert!((b.absorption - 7e-20).abs() < 2e-34);
+            let exact = crate::pigment_mixture::slab(1e-20, 0.1, 7.).unwrap();
+            assert_eq!(b.reflectance.to_bits(), exact.reflectance.to_bits());
+            assert_eq!(b.transmittance.to_bits(), exact.transmittance.to_bits());
+            assert_eq!(b.absorption.to_bits(), exact.absorption.to_bits());
+        }
+    }
+
     #[test]
     fn scattering_hiding_and_coverage_are_distinct() {
         let a = hiding_study(film(0., 2., 0.5, 0.5)).unwrap();

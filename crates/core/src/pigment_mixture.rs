@@ -304,9 +304,11 @@ pub struct Band{
     /// Isolated slab reciprocal diffuse reflectance and transmission.
     pub reflectance:f64,
     pub transmittance:f64,
+    /// Direct absorbed incident fraction, not a subtractive R/T residual.
     pub absorption:f64,
 }
-fn slab(k:f64,s:f64,d:f64)->Result<Band,Error>{
+/// Shared optical kernel; callers have already admitted finite nonnegative K/S and d.
+pub(crate) fn slab(k:f64,s:f64,d:f64)->Result<Band,Error>{
     // Equivalent to hyperbolic two-flux solution, but no cosh overflow
     // and continuous at K=S=0, pure scattering, or zero thickness.
     let q=k.sqrt()*(k+2.*s).sqrt();
@@ -318,8 +320,19 @@ fn slab(k:f64,s:f64,d:f64)->Result<Band,Error>{
     let r=unit(s*u/denom)?;
     let t=unit(sech/denom)?;
     if r+t>1.+EPS{return Err(Error::NonPhysical);}
+    // Preserve the existing R/T arithmetic and passivity correction exactly.
     let t=t.min(1.-r);
-    Ok(Band{reflectance:r,transmittance:t,absorption:1.-r-t})
+    // Algebraically A = (K*u + 1 - sech(x))/denom, but 1-sech(x) and
+    // 1-R-T both lose small physical absorption through cancellation.
+    // (1-e)^2/(1+e^2) is exactly 1-sech(x). For small x use expm1
+    // rather than subtracting two nearly equal values; otherwise reuse e.
+    // The lossless K=0 and zero-thickness cases have exact positive zero.
+    let absorption=if k==0.||d==0.{0.}else{
+        let m=if x<0.5{-(-x).exp_m1()}else{1.-e};
+        unit((k*u+m*m/(1.+e*e))/denom)?
+    };
+    if (r+t+absorption-1.).abs()>EPS{return Err(Error::NonPhysical);}
+    Ok(Band{reflectance:r,transmittance:t,absorption})
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
 struct Backed{reflected:f64,film_loss:f64,ground_loss:f64}
@@ -570,6 +583,58 @@ mod tests{
         assert_eq!(coeff(0.,0.).infinite_reflectance(),[None;N]);
         assert!(film(&c,f64::NAN,&[0.;N]).is_err());
         assert!(film(&c,1.,&[1.01;N]).is_err());
+    }
+
+    #[test]
+    fn pigment_spectral_direct_absorption_preserves_exact_zero_tiny_loss_and_legacy_rt(){
+        let legacy=|k:f64,s:f64,d:f64|{
+            let q=k.sqrt()*(k+2.*s).sqrt();
+            let x=q*d;
+            let u=if x.abs()<1e-6{d*(1.-x*x/3.)}else{x.tanh()/q};
+            let e=(-x).exp();
+            let sech=2.*e/(1.+e*e);
+            let denom=1.+(k+s)*u;
+            let r=unit(s*u/denom).unwrap();
+            let t=unit(sech/denom).unwrap().min(1.-r);
+            (r,t)
+        };
+        let min=f64::from_bits(1);
+        for k in [0.,min,1e-300,1e-20,1e-12,0.1,1.,1e6]{
+            for s in [0.,min,1e-300,1e-20,1e-12,0.1,1.7,1e6]{
+                for d in [0.,min,1e-300,1e-20,1e-6,0.37,7.,64.]{
+                    let f=film(&coeff(k,s),d,&[0.37;N]).unwrap();
+                    let old=legacy(k,s,d);
+                    let band=f.bands[0];
+                    assert_eq!(band.reflectance.to_bits(),old.0.to_bits());
+                    assert_eq!(band.transmittance.to_bits(),old.1.to_bits());
+                    let old_reflection=unit(old.0+old.1*(old.1*0.37/(1.-old.0*0.37))).unwrap();
+                    assert_eq!(f.reflectance[0].to_bits(),old_reflection.to_bits());
+                    near(band.reflectance+band.transmittance+band.absorption,1.,EPS);
+                    near(f.reflectance[0]+f.film_absorption[0]+f.backing_absorption[0],1.,8.*EPS);
+                    if k==0.||d==0.{
+                        assert_eq!(band.absorption.to_bits(),0_f64.to_bits());
+                        assert_eq!(f.film_absorption[0].to_bits(),0_f64.to_bits());
+                    }
+                }
+            }
+        }
+        let (r,t)=legacy(0.,0.1,7.);
+        assert_eq!(1.-r-t,f64::EPSILON/2.,"old residual creates a loss in an exactly conservative slab");
+        for rho in [0.,0.1,0.37,1.]{
+            let pure=film(&coeff(0.,0.1),7.,&[rho;N]).unwrap();
+            assert_eq!(pure.bands[0].absorption,0.);
+            assert_eq!(pure.film_absorption[0],0.);
+            let tiny=film(&coeff(1e-20,0.1),7.,&[rho;N]).unwrap();
+            near(tiny.bands[0].absorption,7e-20,2e-34);
+            let return_flux=tiny.bands[0].transmittance*rho/(1.-tiny.bands[0].reflectance*rho);
+            near(tiny.film_absorption[0],7e-20*(1.+return_flux),4e-34);
+        }
+        let tiny_absorber=film(&coeff(1e-20,0.),1.,&[0.;N]).unwrap();
+        assert_eq!(tiny_absorber.bands[0].transmittance,1.);
+        near(tiny_absorber.bands[0].absorption,1e-20,1e-35);
+        let min_absorber=film(&coeff(min,0.),1.,&[0.;N]).unwrap();
+        assert_eq!(min_absorber.bands[0].absorption,min);
+        eprintln!("PIGMENT DIRECT ABSORPTION EXECUTED zero, subnormal, exact prior R/T and backed reflection");
     }
 
     fn drawdown(c:&Coefficients,thickness:f64,dark:Spectrum,light:Spectrum)->Drawdown{
