@@ -2064,6 +2064,7 @@ final class CanvasModel {
     /// The layers' rows read again (a plugin turned on or off may label them).
     func readLayers() {
         layers = session.layers()
+        scene.followLayerRows()
     }
 
     func refresh() {
@@ -2088,7 +2089,7 @@ final class CanvasModel {
                 quickShapeEditing = false
             }
         }
-        layers = session.layers()
+        readLayers()
         followMaskColour()
         guide.followStep()
         background = session.background()
@@ -3124,9 +3125,11 @@ final class CanvasModel {
         reopenedSeen = count
         thumbnails.removeAll()
         thumbnailVersions.removeAll()
+        scene.resetMaterialThumbnails()
         refresh()
         refreshView()
         refreshThumbnails()
+        scene.refreshMaterialThumbnails()
     }
 
     /// A save failed, for `reason`: said the first time since one last succeeded (the storage full

@@ -34,6 +34,38 @@ let turntableSizes: [(width: Int, height: Int)] = [(1280, 720), (1920, 1080), (3
 /// The side the pictures of a model's meshes and channels are read at, in pixels.
 private let modelThumbSide: UInt32 = 192
 
+/// One request for the material tray in the current texture-set visit. Even returning
+/// to the same part and layer cannot make an older request current again.
+final class MaterialThumbnailOwner {
+    final class Request {
+        let session: AnyObject
+        let part: Int
+        let layer: UInt64
+
+        init(session: AnyObject, part: Int, layer: UInt64) {
+            self.session = session
+            self.part = part
+            self.layer = layer
+        }
+    }
+
+    private var requested: Request?
+
+    func begin(session: AnyObject, part: Int, layer: UInt64) -> Request {
+        let request = Request(session: session, part: part, layer: layer)
+        requested = request
+        return request
+    }
+
+    func revoke() {
+        requested = nil
+    }
+
+    func accepts(_ request: Request, session: AnyObject, part: Int, layer: UInt64?) -> Bool {
+        requested === request && request.session === session && request.part == part && request.layer == layer
+    }
+}
+
 /// The model an artwork paints on, if it is one: its texture sets and meshes, the channel painted,
 /// how it is lit, and a picture being placed on it. The core keeps all of it with the artwork;
 /// this reads it for the interface and changes it through the core.
@@ -69,6 +101,7 @@ final class ModelScene {
     /// by "channel-layer".
     private(set) var trayFor: UInt64?
     private(set) var channelThumbnails: [String: UIImage] = [:]
+    @ObservationIgnored private let materialThumbnailOwner = MaterialThumbnailOwner()
 
     /// The Lighting Studio is open over the model.
     private(set) var studioOpen = false
@@ -116,8 +149,7 @@ final class ModelScene {
         channel = Int(session.modelChannel())
         tileChosen = false
         channelColors = [nil, nil, nil]
-        trayFor = nil
-        channelThumbnails = [:]
+        closeTray()
         exposure = session.modelExposure()
         environmentShown = session.modelEnvironmentShown()
         lights = session.modelLights()
@@ -200,7 +232,7 @@ final class ModelScene {
         guard let said = session.pickSubmeshAt(x: x, y: y) else { return }
         readMeshes()
         openSubmesh = activeMeshes.first
-        textureSet = Int(session.textureSet())
+        followTextureSet()
         model.refresh()
         model.showNotice(said)
     }
@@ -210,10 +242,9 @@ final class ModelScene {
         guard index != textureSet, textureSets.indices.contains(index) else { return }
         // a texture set is opened on its colour, no tile chosen
         chooseChannel(0)
-        trayFor = nil
         session.chooseTextureSet(index: UInt32(index))
         tileChosen = session.channelTileChosen()
-        textureSet = index
+        followTextureSet()
         model.refresh()
         model.refreshThumbnails()
     }
@@ -273,10 +304,50 @@ final class ModelScene {
         follow()
     }
 
+    private func revokeChannelThumbnails() {
+        materialThumbnailOwner.revoke()
+        channelThumbnails.removeAll()
+    }
+
+    private func closeTray() {
+        trayFor = nil
+        revokeChannelThumbnails()
+    }
+
+    /// A mesh pick can also turn to a different texture set, not only its explicit chooser.
+    func followTextureSet() {
+        guard open else { return }
+        let actual = Int(session.textureSet())
+        guard actual != textureSet else { return }
+        closeTray()
+        textureSet = actual
+    }
+
+    /// The row removed by a layer edit or recovery cannot keep a tray open.
+    func followLayerRows() {
+        if let id = trayFor, !model.layers.contains(where: { $0.id == id }) {
+            closeTray()
+        }
+    }
+
+    /// The same session can have its canvases replaced after a graphics failure.
+    func resetMaterialThumbnails() {
+        followTextureSet()
+        revokeChannelThumbnails()
+    }
+
+    func refreshMaterialThumbnails() {
+        if let id = trayFor, model.layersShown {
+            refreshChannelThumbnails(id)
+        }
+    }
+
     /// Shows layer `id`'s channels under its row (or hides them), drawn afresh.
     func toggleTray(_ id: UInt64) {
-        trayFor = trayFor == id ? nil : id
-        if trayFor == id {
+        let opening = trayFor != id
+        closeTray()
+        if opening {
+            trayFor = id
             refreshChannelThumbnails(id)
         }
     }
@@ -331,17 +402,21 @@ final class ModelScene {
     }
 
     private func refreshChannelThumbnails(_ id: UInt64) {
+        guard open, trayFor == id, model.layers.contains(where: { $0.id == id }) else { return }
         let session = session
+        let request = materialThumbnailOwner.begin(session: session, part: textureSet, layer: id)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var read: [String: UIImage] = [:]
             for c in 0 ..< 3 {
-                if let t = session.channelLayerThumbnail(channel: UInt32(c), id: id, maxSide: modelThumbSide),
+                if let t = session.mobileChannelLayerThumbnail(part: UInt32(request.part), channel: UInt32(c), id: id, maxSide: modelThumbSide),
                    let image = CanvasModel.image(t) {
                     read["\(c)-\(id)"] = image
                 }
             }
             DispatchQueue.main.async {
-                guard let self, self.model.session === session else { return }
+                guard let self,
+                      self.materialThumbnailOwner.accepts(request, session: self.session, part: self.textureSet, layer: self.trayFor),
+                      self.model.layers.contains(where: { $0.id == id }) else { return }
                 self.channelThumbnails.merge(read) { _, new in new }
             }
         }
