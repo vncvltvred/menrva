@@ -191,7 +191,20 @@ impl GradientMap {
             let left = (tip.x - size.x / 2.0).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
             let top = (tip.y - size.y).clamp(screen.top(), (screen.bottom() - size.y).max(screen.top()));
             let rect = Rect::from_min_size(pos2(left, top), size);
-            let p3 = menrva_core::colours_in_p3(session.profile());
+            // The explicit nonlinear interpolation modes own the encoding
+            // of their stops, independently of the document's colour space.
+            // The legacy encoded/linear modes keep their previous canvas policy.
+            let p3 = match list.get(*index as usize) {
+                Some(g) if self.editing == Some(*index) && (*stop as usize) < g.stops.len() => match g.interpolation {
+                    2 => false,
+                    3 => true,
+                    _ => menrva_core::colours_in_p3(session.profile()),
+                },
+                _ => {
+                    self.colouring = None;
+                    return;
+                }
+            };
             match pick.show(ctx, look, rect, tip.x, &colours.palettes, colours.harmony, p3) {
                 Some(Picked::Colour(rgb)) => {
                     gradients.set_stop_colour(*index, *stop, rgb);
@@ -301,6 +314,9 @@ impl GradientMap {
         let mode_rect =
             Rect::from_min_size(pos2(body.right() - 14. - mode_width, name_rect.top()), vec2(mode_width, 28.));
         if let Some(mode) = interpolation_button(ui, mode_rect, g.interpolation) {
+            // The interpolation button explicitly reinterprets the same raw
+            // stops. End any open picker before its old-basis frame can edit.
+            self.colouring = None;
             gradients.set_interpolation(index, mode);
             session.adjustment_gradient(index);
             ui.ctx().request_repaint();
@@ -656,5 +672,162 @@ mod interpolation_tests {
         assert_eq!(edited.stops[2], menrva_core::GradientStop { position: 0.5, rgb: raw_middle });
         assert_eq!(Gradients::open(path).list()[index as usize], edited);
         assert_eq!(session.color(), brush_before);
+    }
+
+    #[test]
+    fn gradient_native_harmony_uses_declared_basis_not_artwork_profile() {
+        use crate::colours::{Colours, MODE_TABS, Mode};
+        use crate::compact_colours::{TABS, TITLE};
+        use egui::{Context, Event, FullOutput, Modifiers, PointerButton, RawInput};
+        use menrva_core::Palettes;
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn stop_point(shape: &egui::Shape, clip: Rect, fill: Color32) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Circle(c) if c.radius == STOP / 2. - 2. && c.fill == fill && clip.contains(c.center) => {
+                    Some(c.center)
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|s| stop_point(s, clip, fill)),
+                _ => None,
+            }
+        }
+        fn click(run: &mut impl FnMut(&mut GradientMap, Vec<Event>) -> FullOutput, map: &mut GradientMap, at: Pos2) {
+            for pressed in [true, false] {
+                run(
+                    map,
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            run(map, vec![]);
+        }
+        fn popup(map: &GradientMap, screen: Rect) -> Rect {
+            let (_, _, picker, tip) = map.colouring.as_ref().expect("actual stop popover");
+            let size = picker.size();
+            Rect::from_min_size(
+                pos2(
+                    (tip.x - size.x / 2.).clamp(screen.left(), (screen.right() - size.x).max(screen.left())),
+                    (tip.y - size.y).clamp(screen.top(), (screen.bottom() - size.y).max(screen.top())),
+                ),
+                size,
+            )
+        }
+        fn harmony_tab(map: &GradientMap, screen: Rect) -> Pos2 {
+            let rect = popup(map, screen);
+            let index = MODE_TABS.iter().position(|(_, _, mode)| *mode == Mode::Harmony).unwrap();
+            let width = rect.width() / MODE_TABS.len() as f32;
+            pos2(rect.left() + (index as f32 + 0.5) * width, rect.bottom() - crate::panel::ARROW_HEIGHT - TABS / 2.)
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-gradient-harmony-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let seed = 0x80A050;
+        let other = 0x2040AE;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 760.));
+        let mut colours = Colours::default();
+        colours.palettes = Palettes::open(dir.0.join("palettes.json").to_string_lossy().into_owned());
+        let paint_hsv = colours.hsv;
+        for profile in [Profile::Srgb, Profile::DisplayP3] {
+            for mode in 0..4 {
+                let file = dir.0.join(format!("{}-{mode}.json", u8::from(profile.is_p3())));
+                let path = file.to_string_lossy().into_owned();
+                let library = Gradients::open(path.clone());
+                let index = library.add_first();
+                library.set_stop_colour(index, 0, seed);
+                library.set_stop_colour(index, 1, other);
+                library.set_interpolation(index, mode);
+                let original = library.list();
+                let session = CanvasSession::new(8, 8);
+                assert!(session.set_new_profile(profile.name().to_owned()));
+                assert_eq!(session.profile(), profile.name());
+                let paint_before = session.color();
+                session.use_gradients(library.clone());
+                let mut shown = session.adjustment_shown();
+                shown.gradient = index;
+                let ctx = Context::default();
+                crate::look::install_fonts(&ctx);
+                let mut look = Look::default();
+                let mut backdrop = Vec::new();
+                let mut time = 0.;
+                let mut map = GradientMap::default();
+                map.edit(index, &library);
+                let mut frame = |map: &mut GradientMap, events: Vec<Event>| {
+                    time += 1. / 60.;
+                    backdrop.clear();
+                    let mut out = ctx.run_ui(
+                        RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                        |ui| map.show(ui.ctx(), &mut look, &session, &shown, &library, &colours, &mut backdrop),
+                    );
+                    out.textures_delta.clear();
+                    out
+                };
+                frame(&mut map, vec![]);
+                let out = frame(&mut map, vec![]);
+                let fill = display_colour(seed, mode);
+                let stop =
+                    out.shapes.iter().find_map(|s| stop_point(&s.shape, s.clip_rect, fill)).expect("real editor stop");
+                click(&mut frame, &mut map, stop);
+                let (owner, slot, picker, _) = map.colouring.as_ref().expect("opened actual seed");
+                assert_eq!((*owner, *slot, picker.rgb()), (index, 0, seed));
+                let tab = harmony_tab(&map, screen);
+                click(&mut frame, &mut map, tab);
+                assert_eq!(
+                    popup(&map, screen).height(),
+                    TITLE + 10. + 200. + 8. + 36. + TABS + crate::panel::ARROW_HEIGHT,
+                    "actual Harmony tab opened"
+                );
+                // Merely opening and dismissing the Harmony picker cannot
+                // rewrite encoded coordinates or choose a different preset.
+                click(&mut frame, &mut map, pos2(8., 8.));
+                assert!(map.colouring.is_none());
+                assert_eq!(library.list(), original);
+                assert_eq!(map.editing, Some(index));
+
+                click(&mut frame, &mut map, stop);
+                let tab = harmony_tab(&map, screen);
+                click(&mut frame, &mut map, tab);
+                let rect = popup(&map, screen);
+                assert_eq!(rect.height(), TITLE + 10. + 200. + 8. + 36. + TABS + crate::panel::ARROW_HEIGHT);
+                // The real 200-point Harmony wheel: hue 0, saturation 0.6,
+                // using initial P3 brightness. Then set its brightness to 0.8.
+                let wheel_top = rect.top() + TITLE + 10.;
+                let at = pos2(rect.left() + 30. + 100. + 60., wheel_top + 100.);
+                click(&mut frame, &mut map, at);
+                // Independent D65-primary + sRGB transfer oracle, confirmed
+                // by the exact pinned Harmony's rounded f32 matrices.
+                let p3 = match mode {
+                    2 => false,
+                    3 => true,
+                    _ => profile.is_p3(),
+                };
+                let (wheel_rgb, brightness_rgb) = if p3 { (0xA04040, 0xCC5252) } else { (0xAC373C, 0xDD464D) };
+                assert_eq!(library.list()[index as usize].stops[0].rgb, wheel_rgb, "mode {mode}, {profile:?}");
+                let at = pos2(rect.left() + 10. + 240. * 0.8, wheel_top + 200. + 8. + 18.);
+                click(&mut frame, &mut map, at);
+                assert_eq!(library.list()[index as usize].stops[0].rgb, brightness_rgb, "mode {mode}, {profile:?}");
+                click(&mut frame, &mut map, pos2(8., 8.));
+                assert!(map.colouring.is_none());
+                assert_eq!(map.editing, Some(index));
+                let mut expected = original.clone();
+                expected[index as usize].stops[0].rgb = brightness_rgb;
+                assert_eq!(library.list(), expected);
+                assert_eq!(Gradients::open(path).list(), expected);
+                assert_eq!(session.profile(), profile.name());
+                assert_eq!(session.color(), paint_before);
+                assert_eq!(colours.hsv, paint_hsv);
+            }
+        }
     }
 }
