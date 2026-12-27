@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.mini
 
+import androidx.compose.runtime.mutableStateOf
 import hex.vncvltvred.menrva.core.CanvasSessionInterface
 import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.ui.PcIcons
@@ -81,13 +82,54 @@ suspend fun untilPlacesFree(held: () -> Boolean) {
 /** How often [untilPlacesFree] looks. */
 private const val PLACES_FREE_MS = 100L
 
-/** The studio on [session]'s brush ends, its settings and the name [typed] over [name] kept ([keep], Done) or not (Cancel). */
-fun endStudio(session: CanvasSessionInterface, adding: LibraryAdding, keep: Boolean, name: String, typed: String) {
-    session.studioEnd(keep)
-    val renamed = typed.trim()
-    if (keep && renamed.isNotEmpty() && renamed != name.trim()) {
-        session.renameBrushById(session.currentBrush().id, renamed)
+/** A native studio visit belongs to the retained model, not one composition of its view. */
+internal class StudioVisit(val session: CanvasSessionInterface, val name: String) {
+    val typedName = mutableStateOf(name)
+    val taperOwner = TaperPartOwner()
+}
+
+/** Back/another panel keeps the edits as before. Teardown cannot approve a still-typed name. */
+internal enum class StudioExit(val keep: Boolean, val approveName: Boolean) {
+    Done(true, true),
+    Cancel(false, false),
+    PanelClose(true, true),
+    Teardown(true, false),
+}
+
+/** One explicit panel visit; reattaching its view neither opens nor ends the native studio. */
+internal class StudioVisits(private val adding: LibraryAdding) {
+    private var active: StudioVisit? = null
+
+    fun current(session: CanvasSessionInterface?): StudioVisit? = active?.takeIf { it.session === session }
+
+    fun begin(session: CanvasSessionInterface): StudioVisit? {
+        active?.let { return it.takeIf { visit -> visit.session === session } }
+        return StudioVisit(session, session.studioBegin()).also { active = it }
     }
-    // a brush just made and cancelled goes again
-    adding.studioClosed(session, keep)
+
+    fun finish(visit: StudioVisit, exit: StudioExit): Boolean {
+        if (active !== visit) return false
+        active = null
+        visit.taperOwner.revoke()
+        endStudio(visit, adding, exit)
+        return true
+    }
+}
+
+/**
+ * Publish an approved name while the exact native studio owner is still held.
+ * In particular, changing tools must not rename the newly selected brush.
+ */
+private fun endStudio(visit: StudioVisit, adding: LibraryAdding, exit: StudioExit) {
+    val session = visit.session
+    val renamed = visit.typedName.value.trim()
+    try {
+        if (exit.approveName && renamed.isNotEmpty() && renamed != visit.name.trim()) {
+            session.setStudioName(renamed)
+        }
+    } finally {
+        session.studioEnd(exit.keep)
+        // a brush just made and cancelled goes again
+        adding.studioClosed(session, exit.keep)
+    }
 }

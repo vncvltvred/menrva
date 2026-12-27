@@ -17,7 +17,6 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
-import hex.vncvltvred.menrva.core.BrushInfo
 import hex.vncvltvred.menrva.core.CanvasSessionInterface
 import hex.vncvltvred.menrva.core.InternalException
 import hex.vncvltvred.menrva.trimSession
@@ -155,11 +154,17 @@ class PocketKeptTest {
 
     @Test
     fun aNameTypedInTheStudioIsKeptAsItCloses() {
-        val s = session { if (it == "currentBrush") BrushInfo(1u, 2u, "Ink", 7uL) else if (it == "renameBrushById" || it == "deleteBrushById") true else null }
-        endStudio(s, LibraryAdding(), true, "Ink", " Wet Ink ")
-        assertTrue("$calls", calls.contains("renameBrushById(7, Wet Ink)"))
+        val s = session { if (it == "studioBegin") "Ink" else if (it == "setStudioName") "Wet Ink" else null }
+        val visits = StudioVisits(LibraryAdding())
+        val done = visits.begin(s)!!
+        done.typedName.value = " Wet Ink "
         calls.clear()
-        endStudio(s, LibraryAdding(), false, "Ink", "Wet Ink")
+        assertTrue(visits.finish(done, StudioExit.Done))
+        assertEquals(listOf("setStudioName(Wet Ink)", "studioEnd(true)"), calls)
+        val cancel = visits.begin(s)!!
+        cancel.typedName.value = "Wet Ink"
+        calls.clear()
+        assertTrue(visits.finish(cancel, StudioExit.Cancel))
         assertEquals(listOf("studioEnd(false)"), calls)
     }
 

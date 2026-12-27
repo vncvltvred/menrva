@@ -918,20 +918,19 @@ internal class TaperPartOwner {
  * right, the pages' icons down the left, the chosen page's settings below the pad.
  */
 @Composable
-fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
+internal fun BrushStudio(vm: PocketViewModel, session: CanvasSession, visit: StudioVisit) {
     val c = LocalPocketColors.current
-    val name = remember { session.studioBegin() }
-    // About's name field: the brush is renamed so as the studio closes with Done
-    val typedName = remember { mutableStateOf(name) }
+    val name = visit.name
+    // About's draft belongs to the model's visit, including a recreated view.
+    val typedName = visit.typedName
     var page by remember { mutableIntStateOf(0) }
     var tick by remember { mutableIntStateOf(0) }
-    var closed by remember { mutableStateOf(false) }
     // the Shape or Grain editor open over the studio
     var editing by remember { mutableStateOf<SourceKind?>(null) }
     // a dual brush: which of its parts the pages show
     val dual = remember { session.studioIsDual() }
     var second by remember { mutableStateOf(session.studioShowsSecond()) }
-    val taperOwner = remember(session) { TaperPartOwner() }
+    val taperOwner = visit.taperOwner
     // a plugin's: Randomise beside Cancel, the brush's settings set at random
     val randomises = remember { studioRandomises(vm.plugins.plugins) }
     // the pages with the rows plugins add, as the studio opens
@@ -939,22 +938,11 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
     val keys = remember { studioKeys(pages) }
     val values = remember(tick) { keys.zip(session.studioSettings(keys)).toMap() }
     fun close(keep: Boolean) {
-        taperOwner.revoke()
-        closed = true
-        endStudio(session, vm.libraryAdding, keep, name, typedName.value)
-        vm.open(null)
-        vm.libraryChanged()
+        vm.closeStudio(visit, keep)
     }
-    // closed by Back or another panel: kept, as Done keeps it (a brush just made, or its new name, too)
-    DisposableEffect(Unit) {
-        onDispose {
-            taperOwner.revoke()
-            if (!closed) {
-                // (the canvas left with the studio open: its session may be closed)
-                runCatching { endStudio(session, vm.libraryAdding, true, name, typedName.value) }
-                if (vm.session === session) vm.libraryChanged()
-            }
-        }
+    // Disposing a view ends its contact only. The model owns closing the native studio.
+    DisposableEffect(visit) {
+        onDispose { taperOwner.revoke() }
     }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val s = studioColors()

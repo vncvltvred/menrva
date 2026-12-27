@@ -398,9 +398,17 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var cursor by mutableStateOf<BrushCursorAt?>(null)
         private set
 
-    /** The panel open over the canvas, if any. */
-    var panel by mutableStateOf<Panel?>(null)
-        private set
+    /** The panel open over the canvas, if any. A studio closes on an actual panel transition, not a view disposal. */
+    private var shownPanel by mutableStateOf<Panel?>(null)
+    var panel: Panel?
+        get() = shownPanel
+        private set(value) {
+            val closesStudio = shownPanel == Panel.Studio && value != Panel.Studio
+            shownPanel = value
+            if (closesStudio) studioVisits.current(session)?.let {
+                if (finishStudioVisit(it, StudioExit.PanelClose)) libraryChanged()
+            }
+        }
 
     /** The tool cluster shows both rows. */
     var clusterExpanded by mutableStateOf(false)
@@ -767,6 +775,25 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The library page's "+": a brush or set made, the studio open on a new brush. */
     val libraryAdding = LibraryAdding()
+    private val studioVisits = StudioVisits(libraryAdding)
+
+    /** The retained visit that the current Studio panel may draw. */
+    internal fun studioVisit(s: CanvasSession): StudioVisit? =
+        if (session === s && panel == Panel.Studio) studioVisits.current(s) else null
+
+    /** Dispose of the native owner once, even if an obsolete view calls back later. */
+    private fun finishStudioVisit(visit: StudioVisit, exit: StudioExit): Boolean {
+        if (studioVisits.current(visit.session) !== visit) return false
+        runCatching { studioVisits.finish(visit, exit) }.onFailure { Log.e(TAG, "closing the brush studio", it) }
+        return true
+    }
+
+    internal fun closeStudio(visit: StudioVisit, keep: Boolean) {
+        if (panel != Panel.Studio || studioVisits.current(session) !== visit) return
+        val finished = finishStudioVisit(visit, if (keep) StudioExit.Done else StudioExit.Cancel)
+        open(null)
+        if (finished) libraryChanged()
+    }
 
     /** "+" › Create new brush: a new brush at the top of set [set] (its number, if one is shown), opened in the studio; told why not if it can't be. */
     fun newBrush(set: ULong?) {
@@ -902,6 +929,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun open(p: Panel?) {
         // text being edited is kept as another panel opens (Colours stays beside it: the letters chosen take its colour)
         if (p != null && textEndsFor(p)) text.end(true)
+        if (p == Panel.Studio) {
+            val s = session ?: return
+            if (studioVisits.begin(s) == null) return
+        }
         panel = p
         // what opens over a panel goes with it
         menu = null
@@ -2566,6 +2597,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * saved there or left without saving: its brushes kept, its memory let go.
      */
     private fun leaveCanvas(canvas: PocketScreen.Canvas, s: CanvasSession?, after: (() -> Unit)? = null) {
+        // A session leaving underneath the studio has not approved its typed draft.
+        studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }
+        if (panel == Panel.Studio) panel = null
         // a colour set without a change heard of yet, kept as the canvas goes
         if (s != null) keepColour(s)
         val waitFor = released
@@ -2656,6 +2690,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         strokeSound.follow(null, false)
         val s = session ?: return
+        studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }
         val dir = (screen as? PocketScreen.Canvas)?.dir ?: return
         runCatching { s.save(dir) }.onFailure { Log.e(TAG, "saving the artwork", it) }
     }
