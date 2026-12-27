@@ -908,16 +908,7 @@ impl CanvasSession {
     /// drawn, one after another, a weak GPU's seconds each, and the strokes asked for after waited
     /// behind them.
     pub fn studio_part_preview(&self, second: bool, width: u32, height: u32) -> Option<ThumbnailImage> {
-        use std::sync::atomic::Ordering::SeqCst;
-        let (first_asks, second_asks) = &self.shared.studio_part_previews;
-        let asks = if second { second_asks } else { first_asks };
-        let ask = asks.fetch_add(1, SeqCst).wrapping_add(1);
-        let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if asks.load(SeqCst) != ask {
-            return None;
-        }
-        let brush = self.shared.lock().studio_part(second)?;
-        self.sample_stroke(brush, width, height, false, None)
+        self.studio_part_preview_with_cancel(second, width, height, None)
     }
 
     /// Lets go of the canvas the brushes' sample strokes are drawn on, with all it holds (100 MB
@@ -949,6 +940,55 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Native Studio owners can retire one optional component request before its turn.
+    /// A token belongs to just one job and is never reset. No already-admitted sample
+    /// stroke is interrupted: its independent renderer may finish safely.
+    #[doc(hidden)]
+    pub fn studio_part_preview_cancellable(
+        &self,
+        second: bool,
+        width: u32,
+        height: u32,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Option<ThumbnailImage> {
+        self.studio_part_preview_with_cancel(second, width, height, Some(cancelled))
+    }
+
+    fn studio_part_preview_with_cancel(
+        &self,
+        second: bool,
+        width: u32,
+        height: u32,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<ThumbnailImage> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let retired = || cancelled.is_some_and(|c| c.load(SeqCst));
+        if retired() {
+            return None;
+        }
+        let (first_asks, second_asks) = &self.shared.studio_part_previews;
+        let asks = if second { second_asks } else { first_asks };
+        let ask = asks.fetch_add(1, SeqCst).wrapping_add(1);
+        let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if retired() || asks.load(SeqCst) != ask {
+            return None;
+        }
+        let brush = {
+            let mut st = self.shared.lock();
+            if retired() {
+                return None;
+            }
+            st.studio_part(second)?
+        };
+        if retired() {
+            return None;
+        }
+        let image = self.sample_stroke(brush, width, height, false, None);
+        // Work admitted before cancellation can settle its own private preview canvas,
+        // but a caller that has since left this owner gets none of its pixels.
+        if retired() { None } else { image }
+    }
+
     /// Brush `index` of `set`, to draw its sample stroke with (see [`preview_twins`]): as it is now,
     /// one open in the studio with its changes (the studio's Preview card follows them; the
     /// picture a brush came with is put back if the studio is cancelled, or closed with the brush
@@ -1700,6 +1740,67 @@ mod tests {
     use menrva_engine::brush::Brush;
 
     use crate::CanvasSession;
+
+    #[test]
+    fn native_studio_part_preview_cancelled_while_waiting_never_admits_the_sample() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        let gpu = menrva_gpu::Gpu::headless().expect("actual native Studio preview GPU required");
+        let s = CanvasSession::new(64, 64);
+        s.use_gpu(gpu.clone());
+        let set = s.brush_library().last().unwrap().id;
+        let [second, first] = [(); 2].map(|()| s.new_brush_by_id(set).unwrap());
+        assert!(s.select_brush_by_id(first) && s.combine_brushes_by_id(first, second));
+        s.studio_begin();
+        for part in [false, true] {
+            s.studio_show_second(part);
+            s.set_studio_setting("preview_stamp".into(), 1.0);
+            s.set_studio_setting("max_size".into(), 0.30);
+            s.set_studio_setting("min_size".into(), 0.02);
+            s.set_studio_setting("preview_size".into(), if part { 0.42 } else { 0.21 });
+        }
+        s.studio_show_second(false);
+        let brush = s.saved_brush_library();
+        let misses = s.shared.lock().drawn_previews.missed;
+        let asks = s.shared.studio_part_previews.0.load(SeqCst);
+        let retired = AtomicBool::new(true);
+        assert!(s.studio_part_preview_cancellable(false, 96, 32, &retired).is_none());
+        assert_eq!(s.shared.studio_part_previews.0.load(SeqCst), asks, "retired owner never queues a request");
+
+        // Hold the exact global Studio turn. The worker registers an ordinary first-part
+        // ask, but cannot capture a brush or enter the renderer before that turn.
+        let turn = super::STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = {
+            let s = Arc::clone(&s);
+            let c = Arc::clone(&cancelled);
+            std::thread::spawn(move || s.studio_part_preview_cancellable(false, 96, 32, &c))
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.shared.studio_part_previews.0.load(SeqCst) == asks && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.shared.studio_part_previews.0.load(SeqCst), asks.wrapping_add(1), "real queued request");
+        cancelled.store(true, SeqCst);
+        drop(turn);
+        assert!(job.join().unwrap().is_none(), "obsolete owner stops at its native turn");
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses, "no native sample admitted");
+        assert_eq!(s.shared.previews_pending.load(SeqCst), 0);
+
+        // A valid later request reaches exactly the same original sample renderer as
+        // the generated-binding-compatible entry; a retired one did not poison the turn.
+        let live = AtomicBool::new(false);
+        let actual = s.studio_part_preview_cancellable(false, 96, 32, &live).expect("current native sample");
+        let former = s.studio_part_preview(false, 96, 32).expect("ordinary native sample");
+        assert_eq!((actual.width, actual.height), (former.width, former.height));
+        assert_eq!(actual.rgba, former.rgba);
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses + 2);
+        assert_eq!(s.saved_brush_library(), brush);
+        assert_eq!(gpu.errors(), 0);
+        s.studio_end(false);
+        println!("NATIVE STUDIO PART CANCELLED BEFORE RENDER TURN EXECUTED");
+    }
 
     /// GPU custody fixtures use two independently created devices (the same adapter is the
     /// important negative case: a matching persistent disk key does not make their textures

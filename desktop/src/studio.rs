@@ -11,6 +11,7 @@ mod stroke_lab;
 use crate::scroll::ScrollArea;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -830,6 +831,19 @@ pub enum Asked {
     Closed,
 }
 
+type PartImages = [Option<egui::ColorImage>; 2];
+
+/// One dual preview job. Keep its receiver until the worker actually finishes, even
+/// after cancelling it, so a new owner cannot stack more preview work behind it.
+struct PartPreviewJob {
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Option<PartImages>>,
+}
+
+#[cfg(test)]
+type PartPreviewProbe = Box<dyn FnMut(bool, Option<&menrva_core::ThumbnailImage>) + Send>;
+
 #[derive(Default)]
 pub struct Studio {
     pub open: bool,
@@ -871,7 +885,11 @@ pub struct Studio {
     preview_generation: u64,
     #[cfg(test)]
     preview_presented: Option<u64>,
-    parts_drawing: Option<(u64, std::sync::mpsc::Receiver<[Option<egui::ColorImage>; 2]>)>,
+    parts_drawing: Option<PartPreviewJob>,
+    #[cfg(test)]
+    part_preview_probe: Option<PartPreviewProbe>,
+    #[cfg(test)]
+    parts_presented: Option<u64>,
     stroke_lab: stroke_lab::Panel,
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
@@ -916,6 +934,7 @@ impl Studio {
     /// Opens the studio on the current tool's brush (`new`: one just made, which Cancel throws
     /// away).
     pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, new: Option<u64>) {
+        self.cancel_part_previews();
         self.preview = None;
         self.part_previews = [None, None];
         self.spacing_display = None;
@@ -923,6 +942,7 @@ impl Studio {
         #[cfg(test)]
         {
             self.preview_presented = None;
+            self.parts_presented = None;
         }
         self.name = session.studio_begin();
         self.stroke_lab.close();
@@ -1014,9 +1034,18 @@ impl Studio {
         }
     }
 
+    /// Retire optional dual-preview work as soon as its owner changes. A native
+    /// sample already drawing finishes; the independently drawn next part need not.
+    fn cancel_part_previews(&self) {
+        if let Some(job) = &self.parts_drawing {
+            job.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// All sample textures are secondary views of the current studio brush. They never
     /// block the window, compete with an active pad redraw, or publish an old generation.
     fn mark_previews(&mut self, due: Instant) {
+        self.cancel_part_previews();
         self.preview_generation = self.preview_generation.wrapping_add(1);
         // The installed combined texture is a result of its previous revision too.
         // Worker acceptance alone cannot make that old image fit the new controls.
@@ -1049,10 +1078,17 @@ impl Studio {
                 Err(TryRecvError::Disconnected) => self.preview_drawing = None,
             }
         }
-        if let Some((generation, rx)) = &self.parts_drawing {
-            match rx.try_recv() {
+        if let Some(job) = &self.parts_drawing {
+            match job.result.try_recv() {
                 Ok(images) => {
-                    if *generation == self.preview_generation {
+                    if job.generation == self.preview_generation
+                        && !job.cancelled.load(Ordering::SeqCst)
+                        && let Some(images) = images
+                    {
+                        #[cfg(test)]
+                        if images.iter().all(Option::is_some) {
+                            self.parts_presented = Some(job.generation);
+                        }
                         for (i, image) in images.into_iter().enumerate() {
                             if let Some(image) = image {
                                 self.part_previews[i] = Some(ctx.load_texture(
@@ -1103,7 +1139,14 @@ impl Studio {
             // Cards use the same revision, same full sample resolutions and actual native
             // brush renderer, not a synthetic thumbnail. Both are drawn on one worker.
             self.parts_stale = false;
-            self.parts_drawing = part_previews(session).map(|rx| (self.preview_generation, rx));
+            #[cfg(not(test))]
+            let job = part_previews(session, self.preview_generation);
+            #[cfg(test)]
+            let job = match self.part_preview_probe.take() {
+                Some(probe) => part_previews_observed(session, self.preview_generation, probe),
+                None => part_previews(session, self.preview_generation),
+            };
+            self.parts_drawing = job;
         }
         if self.preview_drawing.is_some() || self.parts_drawing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1304,6 +1347,7 @@ impl Studio {
     /// Closes the studio: `keep` keeps the edits, otherwise the brush goes back to how it opened
     /// (a new brush cancelled goes).
     pub fn close(&mut self, session: &CanvasSession, keep: bool) {
+        self.cancel_part_previews();
         session.studio_end(keep);
         if !keep && let Some(brush) = self.new_brush {
             session.delete_brush_by_id(brush);
@@ -1320,6 +1364,10 @@ impl Studio {
         self.about = None;
         self.preview = None;
         self.part_previews = [None, None];
+        #[cfg(test)]
+        {
+            self.parts_presented = None;
+        }
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_due = None;
         self.parts_stale = false;
@@ -2501,21 +2549,46 @@ fn brush_preview(session: &Arc<CanvasSession>) -> Option<std::sync::mpsc::Receiv
     started.ok().map(|_| drawing)
 }
 
-fn part_previews(session: &Arc<CanvasSession>) -> Option<std::sync::mpsc::Receiver<[Option<egui::ColorImage>; 2]>> {
-    let (done, rx) = std::sync::mpsc::channel();
+fn part_previews(session: &Arc<CanvasSession>, generation: u64) -> Option<PartPreviewJob> {
+    part_previews_observed(session, generation, |_, _| {})
+}
+
+/// Each component still uses the actual native full-resolution renderer and its
+/// serialized turn. The observer is a no-op outside the deterministic native test.
+fn part_previews_observed(
+    session: &Arc<CanvasSession>,
+    generation: u64,
+    mut after_part: impl FnMut(bool, Option<&menrva_core::ThumbnailImage>) + Send + 'static,
+) -> Option<PartPreviewJob> {
+    let (done, result) = std::sync::mpsc::channel();
     let session = Arc::clone(session);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
     std::thread::Builder::new()
         .name("studio parts preview".into())
         .spawn(move || {
-            let images = [false, true].map(|second| {
-                session
-                    .studio_part_preview(second, 680, 222)
-                    .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba))
-            });
-            let _ = done.send(images);
+            let retired = || worker_cancelled.load(Ordering::SeqCst);
+            let mut images = [None, None];
+            for (i, second) in [false, true].into_iter().enumerate() {
+                if retired() {
+                    let _ = done.send(None);
+                    return;
+                }
+                let native = session.studio_part_preview_cancellable(second, 680, 222, &worker_cancelled);
+                after_part(second, native.as_ref());
+                if retired() {
+                    // Never expose a partly completed obsolete pair, nor spend the
+                    // next independent native render or this image conversion on it.
+                    let _ = done.send(None);
+                    return;
+                }
+                images[i] = native
+                    .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba));
+            }
+            let _ = done.send((!retired()).then_some(images));
         })
         .ok()
-        .map(|_| rx)
+        .map(|_| PartPreviewJob { generation, cancelled, result })
 }
 
 /// A blend mode's name, as the picker shows it (a file may give the grain a layer mode its list
@@ -3327,7 +3400,7 @@ mod tests {
 
     impl Open {
         /// A frame, and what it drew.
-        fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+        fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -3336,9 +3409,13 @@ mod tests {
                 ..RawInput::default()
             };
             let Open { ctx, look, prefs, studio, session, .. } = self;
-            let mut output = ctx.clone().run_ui(raw, |ui| {
+            ctx.clone().run_ui(raw, |ui| {
                 studio.show(ui.ctx(), look, session, prefs);
-            });
+            })
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+            let mut output = self.frame_output(events);
             output.textures_delta.clear();
             output.shapes
         }
@@ -4170,6 +4247,281 @@ mod tests {
         open.studio.close(&open.session, false);
         assert_eq!(history(&open.session), original_history);
         assert_eq!(gpu.errors(), 0);
+    }
+
+    type NativePartReceipt = (bool, u32, u32, Vec<u8>);
+    type PartTexels = ([usize; 2], Vec<Color32>);
+
+    fn native_part_receipt(second: bool, image: Option<&menrva_core::ThumbnailImage>) -> NativePartReceipt {
+        let t = image.expect("actual native part renderer");
+        (second, t.width, t.height, t.rgba.clone())
+    }
+
+    fn installed_part_ids(studio: &Studio) -> [TextureId; 2] {
+        [0, 1].map(|i| studio.part_previews[i].as_ref().expect("installed complete pair").id())
+    }
+
+    fn wait_installed_parts(open: &mut Open, generation: u64) -> [PartTexels; 2] {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = open.frame_output(Vec::new());
+            if let Some(job) = &open.studio.parts_drawing {
+                assert_eq!(job.generation, generation);
+            }
+            if open.studio.parts_presented == Some(generation) && open.studio.parts_drawing.is_none() {
+                return installed_part_ids(&open.studio).map(|id| {
+                    let deltas = output.textures_delta.set.get(&id).expect("actual current part texture upload");
+                    assert_eq!(deltas.len(), 1);
+                    assert!(deltas[0].is_whole());
+                    assert_eq!(deltas[0].options, egui::TextureOptions::LINEAR);
+                    let egui::ImageData::Color(image) = &deltas[0].image;
+                    assert_eq!(image.size, [680, 222]);
+                    (image.size, image.pixels.clone())
+                });
+            }
+            assert!(Instant::now() < until, "current native pair did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The test pauses after the actual native first part returned and before converting
+    /// its pixels or attempting the next independent component. The real read_previews
+    /// scheduler launches this otherwise identical worker; no mock result is published.
+    fn hold_first_part(open: &mut Open) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<NativePartReceipt>) {
+        let (reported, reports) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        open.studio.part_preview_probe = Some(Box::new(move |second, image| {
+            reported.send(native_part_receipt(second, image)).unwrap();
+            if !second {
+                resume.recv_timeout(Duration::from_secs(60)).expect("resume held native primary");
+            }
+        }));
+        (release, reports)
+    }
+
+    // Consume an actual completed obsolete receiver while a held pointer suppresses
+    // scheduling another worker, exactly as read_previews does during a slider drag.
+    // This lets the test inspect the preceding complete installed pair separately.
+    fn poll_parts(open: &mut Open, events: Vec<Event>) {
+        open.time += 1.0 / 60.0;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+            time: Some(open.time),
+            events,
+            ..RawInput::default()
+        };
+        let Open { ctx, studio, session, .. } = open;
+        let mut output = ctx.clone().run_ui(raw, |ui| studio.read_previews(ui.ctx(), session));
+        output.textures_delta.clear();
+    }
+
+    fn drain_cancelled_parts(open: &mut Open) {
+        let at = pos2(4.0, 4.0);
+        let mut events = vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            poll_parts(open, std::mem::take(&mut events));
+            assert!(open.ctx.input(|i| i.pointer.any_down()));
+            if open.studio.parts_drawing.is_none() {
+                return;
+            }
+            assert!(Instant::now() < until, "cancelled worker still pending");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn release_parts_gate(open: &mut Open) {
+        let pos = pos2(4.0, 4.0);
+        open.time += 1.0 / 60.0;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+            time: Some(open.time),
+            events: vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..RawInput::default()
+        };
+        // Only release the pointer here: the subsequent actual Studio frame launches
+        // the next pair and collects all of its texture deltas even if it is fast.
+        let mut output = open.ctx.clone().run_ui(raw, |_| {});
+        output.textures_delta.clear();
+        assert!(!open.ctx.input(|i| i.pointer.any_down()));
+    }
+
+    #[test]
+    fn native_studio_obsolete_dual_preview_stops_before_secondary_and_preserves_committed_stroke() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual Studio dual preview GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        // An actual previously committed artwork stroke must not be changed by any
+        // sample-renderer cancellation, brush edit, or Studio's private canvas.
+        let layer = session.layers()[0].id;
+        let at = |x: f32, t: f64| PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            roll: 0.0,
+            time_ms: t,
+        };
+        session.stroke_begin(PointerKind::Stylus, vec![at(60.0, 0.0)]);
+        session.stroke_add(vec![at(100.0, 8.0)]);
+        session.stroke_end(vec![at(140.0, 16.0)]);
+        let committed = session.copy_layer_contents(layer).expect("committed native artwork layer");
+        assert!(committed.rgba.chunks_exact(4).any(|p| p[3] != 0));
+
+        // Two genuine user brushes combined through the library. Their simple
+        // single-stamp samples are deterministic, with distinguishable sizes.
+        let set = session.brush_library().last().unwrap().id;
+        let [second, first] = [(); 2].map(|()| session.new_brush_by_id(set).unwrap());
+        assert!(session.select_brush_by_id(first) && session.combine_brushes_by_id(first, second));
+        session.studio_begin();
+        for second in [false, true] {
+            session.studio_show_second(second);
+            session.set_studio_setting("preview_stamp".into(), 1.0);
+            session.set_studio_setting("max_size".into(), 0.30);
+            session.set_studio_setting("min_size".into(), 0.02);
+            session.set_studio_setting("preview_size".into(), if second { 0.45 } else { 0.16 });
+        }
+        session.studio_end(true);
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        open.studio.tab = 0;
+        assert!(open.studio.dual && !open.studio.second);
+        let library = open.session.saved_brush_library();
+        let edits = open.session.edits();
+        let undo = open.session.info().can_undo;
+        let layers = open.session.layers();
+        let prior_generation = open.studio.preview_generation;
+        let prior_pixels = wait_installed_parts(&mut open, prior_generation);
+        let prior_ids = installed_part_ids(&open.studio);
+
+        let (release, reports) = hold_first_part(&mut open);
+        open.studio.set(&open.session, "preview_size", 0.33);
+        let obsolete_gen = open.studio.preview_generation;
+        assert_ne!(obsolete_gen, prior_generation);
+        open.frame(Vec::new());
+        let job = open.studio.parts_drawing.as_ref().expect("actual launched dual worker");
+        assert_eq!(job.generation, obsolete_gen);
+        let old_token = Arc::clone(&job.cancelled);
+        assert!(!old_token.load(Ordering::SeqCst));
+        let first_receipt = reports.recv_timeout(Duration::from_secs(60)).expect("first actual native part completed");
+        assert!(!first_receipt.0);
+        assert_eq!((first_receipt.1, first_receipt.2), (680, 222));
+
+        // A real accepted newer Studio setting while that first native result is held
+        // makes the other independent render unnecessary. The old worker still owns
+        // the one receiver until it exits; another frame must not stack work.
+        open.studio.set(&open.session, "preview_size", 0.66);
+        let newest_gen = open.studio.preview_generation;
+        assert_ne!(newest_gen, obsolete_gen);
+        assert!(old_token.load(Ordering::SeqCst));
+        open.frame(Vec::new());
+        assert_eq!(open.studio.parts_drawing.as_ref().unwrap().generation, obsolete_gen);
+        assert_eq!(installed_part_ids(&open.studio), prior_ids);
+        assert_eq!(open.studio.parts_presented, Some(prior_generation));
+        release.send(()).unwrap();
+        drain_cancelled_parts(&mut open);
+        assert!(
+            matches!(
+                reports.recv_timeout(Duration::from_secs(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "obsolete worker must never invoke the secondary native component"
+        );
+        assert!(open.studio.parts_stale);
+        assert_eq!(installed_part_ids(&open.studio), prior_ids, "obsolete partial result never mixes generations");
+        assert_eq!(open.studio.parts_presented, Some(prior_generation));
+
+        // Releasing the ordinary scheduling admission allows exactly the latest pair.
+        let (reported, latest_reports) = std::sync::mpsc::channel();
+        open.studio.part_preview_probe = Some(Box::new(move |second, image| {
+            reported.send(native_part_receipt(second, image)).unwrap();
+        }));
+        release_parts_gate(&mut open);
+        assert!(open.studio.parts_drawing.is_none());
+        assert_eq!(open.studio.preview_generation, newest_gen);
+        let latest_pixels = wait_installed_parts(&mut open, newest_gen);
+        let latest_ids = installed_part_ids(&open.studio);
+        assert_ne!(latest_ids[0], prior_ids[0]);
+        assert_ne!(latest_ids[1], prior_ids[1]);
+        let primary = latest_reports.recv_timeout(Duration::from_secs(60)).expect("latest primary receipt");
+        let secondary = latest_reports.recv_timeout(Duration::from_secs(60)).expect("latest secondary receipt");
+        assert!(!primary.0 && secondary.0);
+        assert_ne!(primary.3, first_receipt.3, "real accepted edit changes the native primary sample");
+        for (i, actual) in [primary, secondary].into_iter().enumerate() {
+            let image = egui::ColorImage::from_rgba_premultiplied([actual.1 as usize, actual.2 as usize], &actual.3);
+            assert_eq!(latest_pixels[i], (image.size, image.pixels));
+            // Same native artifact, independently rendered through the ordinary legacy
+            // API: the cancellable admission has not changed valid sample output.
+            let former = open.session.studio_part_preview(i == 1, actual.1, actual.2).expect("legacy native part");
+            assert_eq!(actual.3, former.rgba);
+        }
+        assert_eq!(latest_pixels[1], prior_pixels[1], "unchanged secondary exact pixels");
+        assert_eq!(open.studio.parts_presented, Some(newest_gen));
+
+        // Close and reopen before another held optional pair completes. The cancelled job
+        // is still the sole receiver until its actual worker leaves; neither cancelled
+        // component can install a picture into the newly opened owner.
+        let (release, reports) = hold_first_part(&mut open);
+        open.studio.set(&open.session, "preview_size", 0.24);
+        open.frame(Vec::new());
+        let closing_job = open.studio.parts_drawing.as_ref().unwrap();
+        let closing_gen = closing_job.generation;
+        let closing_token = Arc::clone(&closing_job.cancelled);
+        assert!(!reports.recv_timeout(Duration::from_secs(60)).expect("first actual closing part").0);
+        open.studio.close(&open.session, false);
+        assert!(closing_token.load(Ordering::SeqCst));
+        assert!(open.studio.part_previews.iter().all(Option::is_none));
+        assert_eq!(open.studio.parts_presented, None);
+        assert_eq!(open.session.saved_brush_library(), library);
+        open.studio.begin(&open.ctx, &open.session, None);
+        open.studio.tab = 0;
+        open.frame(Vec::new());
+        assert_eq!(open.studio.parts_drawing.as_ref().unwrap().generation, closing_gen);
+        release.send(()).unwrap();
+        drain_cancelled_parts(&mut open);
+        assert!(matches!(
+            reports.recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(open.studio.parts_stale);
+        assert!(open.studio.part_previews.iter().all(Option::is_none));
+        assert_eq!(open.studio.parts_presented, None);
+        open.studio.close(&open.session, false);
+
+        assert_eq!(open.session.saved_brush_library(), library);
+        assert_eq!(open.session.layers(), layers);
+        assert_eq!(open.session.edits(), edits);
+        assert_eq!(open.session.info().can_undo, undo);
+        let still_committed = open.session.copy_layer_contents(layer).expect("native artwork layer after cancellation");
+        assert_eq!(
+            (committed.width, committed.height, committed.rgba),
+            (still_committed.width, still_committed.height, still_committed.rgba)
+        );
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE STUDIO DUAL CANCELLED BETWEEN PARTS LATEST PAIR AND COMMITTED STROKE EXECUTED");
     }
 
     #[test]
