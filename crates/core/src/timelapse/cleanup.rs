@@ -2,7 +2,7 @@
 //! recovery. Every actual decoded frame must be accepted in order, with
 //! successful EOF, before the particular captured stills can be removed.
 
-use super::{FRAME_SIDE,RENUMBERING,TIME_LAPSE_FORMAT,TimeLapse,TimeLapseClip,frame_index,mp4_frames_from};
+use super::{FRAME_SIDE,TIME_LAPSE_FORMAT,TimeLapse,TimeLapseClip,frame_index,mp4_frames_from,renumber};
 use parking_lot::Mutex;
 use sha2::{Digest,Sha256};
 use std::{collections::BTreeMap,fs,io::{self,Read},path::{Path,PathBuf},sync::Arc,time::SystemTime};
@@ -61,35 +61,36 @@ fn regular(path:&Path,write:bool)->io::Result<fs::File>{
     #[cfg(not(any(unix,windows)))]
     {let _=write;Err(refused())}
 }
-struct ExactFile{
-    path:PathBuf,stamp:Stamp,
+pub(super) struct ExactFile{
+    pub(super) path:PathBuf,stamp:Stamp,
     #[cfg(windows)]identity:same_file::Handle,
 }
 impl ExactFile{
-    fn capture(path:PathBuf)->io::Result<Self>{
+    pub(super) fn capture(path:PathBuf)->io::Result<Self>{
         let file=regular(&path,false)?;
         let pinned=Self{path,stamp:Stamp::of(file.metadata()?)?,
             #[cfg(windows)]identity:same_file::Handle::from_file(file.try_clone()?)?};
         pinned.check_file(&file)?;pinned.verify()?;Ok(pinned)
     }
-    fn check_file(&self,file:&fs::File)->io::Result<()>{
+    pub(super) fn check_file(&self,file:&fs::File)->io::Result<()>{
         if Stamp::of(file.metadata()?)?!=self.stamp{return Err(changed());}
         #[cfg(windows)]
         if same_file::Handle::from_file(file.try_clone()?)?!=self.identity{return Err(changed());}
         Ok(())
     }
-    fn opened(&self,write:bool)->io::Result<fs::File>{
+    pub(super) fn opened(&self,write:bool)->io::Result<fs::File>{
         let file=regular(&self.path,write)?;self.check_file(&file)?;Ok(file)
     }
-    fn verify(&self)->io::Result<()>{self.opened(false).map(drop)}
-    fn bytes(&self,limit:u64)->io::Result<Vec<u8>>{
+    pub(super) fn verify(&self)->io::Result<()>{self.opened(false).map(drop)}
+    pub(super) fn len(&self)->u64{self.stamp.len}
+    pub(super) fn bytes(&self,limit:u64)->io::Result<Vec<u8>>{
         if self.stamp.len>limit{return Err(refused());}
         let mut file=self.opened(false)?;let mut bytes=Vec::new();
         (&mut file).take(limit+1).read_to_end(&mut bytes)?;
         if bytes.len()as u64!=self.stamp.len{return Err(changed());}
         self.check_file(&file)?;self.verify()?;Ok(bytes)
     }
-    fn digest(&self,sync:bool)->io::Result<[u8;32]>{
+    pub(super) fn digest(&self,sync:bool)->io::Result<[u8;32]>{
         let mut file=self.opened(sync)?;
         let mut hash=Sha256::new();let mut block=[0u8;64*1024];let mut read=0u64;
         loop{
@@ -103,12 +104,12 @@ impl ExactFile{
         self.check_file(&file)?;self.verify()?;Ok(hash.finalize().into())
     }
 }
-struct Directory{
-    requested:PathBuf,path:PathBuf,file:fs::File,
+pub(super) struct Directory{
+    requested:PathBuf,pub(super) path:PathBuf,file:fs::File,
     #[cfg(windows)]identity:same_file::Handle,
 }
 impl Directory{
-    fn capture(requested:&Path)->io::Result<Self>{
+    pub(super) fn capture(requested:&Path)->io::Result<Self>{
         if !fs::symlink_metadata(requested)?.is_dir(){return Err(refused());}
         let path=fs::canonicalize(requested)?;
         #[cfg(unix)]
@@ -131,7 +132,7 @@ impl Directory{
             dir.verify()?;Ok(dir)
         }
     }
-    fn verify(&self)->io::Result<()>{
+    pub(super) fn verify(&self)->io::Result<()>{
         if fs::canonicalize(&self.requested)?!=self.path{return Err(changed());}
         let m=fs::symlink_metadata(&self.path)?;
         if !m.is_dir()||!self.file.metadata()?.is_dir(){return Err(changed());}
@@ -150,13 +151,47 @@ impl Directory{
         }
         Ok(())
     }
-    fn sync(&self)->io::Result<()>{
+    pub(super) fn sync(&self)->io::Result<()>{
         self.verify()?;
         #[cfg(unix)]
         self.file.sync_all()?;
         Ok(())
     }
-    fn remove(&self,picture:&ExactFile)->io::Result<()>{
+    /// Same-directory exclusive native rename. No hard-link/unlink
+    /// fallback here: a recovery rename must not invent an ambiguous
+    /// two-name state if interrupted between link and unlink.
+    #[cfg_attr(windows,allow(unsafe_code))]
+    pub(super) fn move_exclusive(&self,source:&ExactFile,destination:&Path)->io::Result<()>{
+        self.verify()?;source.verify()?;
+        if source.path.parent()!=Some(self.path.as_path())||destination.parent()!=Some(self.path.as_path()){
+            return Err(refused());
+        }
+        let from=source.path.file_name().ok_or_else(refused)?;
+        let to=destination.file_name().ok_or_else(refused)?;
+        #[cfg(any(target_os="linux",target_os="android",target_os="macos",target_os="ios"))]
+        {
+            use rustix::fs::{renameat_with,RenameFlags};
+            renameat_with(&self.file,from,&self.file,to,RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name="kernel32")]
+            unsafe extern "system"{fn MoveFileExW(existing:*const u16,new:*const u16,flags:u32)->i32;}
+            let wide=|leaf:&std::ffi::OsStr|->io::Result<Vec<u16>>{
+                let mut p:Vec<u16>=self.path.join(leaf).as_os_str().encode_wide().collect();
+                if p.contains(&0){return Err(refused());}p.push(0);Ok(p)
+            };
+            let a=wide(from)?;let b=wide(to)?;self.verify()?;
+            // SAFETY: live NUL-terminated paths, synchronous same-volume
+            // rename, flags 0 prohibit replacing or copying a destination.
+            if unsafe{MoveFileExW(a.as_ptr(),b.as_ptr(),0)}==0{return Err(io::Error::last_os_error());}
+        }
+        #[cfg(not(any(target_os="linux",target_os="android",target_os="macos",target_os="ios",windows)))]
+        return Err(refused());
+        self.verify()
+    }
+    pub(super) fn remove(&self,picture:&ExactFile)->io::Result<()>{
         self.verify()?;picture.verify()?;
         let leaf=picture.path.file_name().ok_or_else(refused)?;
         if picture.path.parent()!=Some(self.path.as_path()){return Err(refused());}
@@ -243,10 +278,7 @@ fn apart(a:&[u8],b:&[u8])->bool{
 }
 
 fn no_renumbering(dir:&Directory)->io::Result<()>{
-    match fs::symlink_metadata(dir.path.join(RENUMBERING)){
-        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
-        _=>Err(refused()),
-    }
+    if renumber::unresolved(&dir.path){Err(refused())}else{Ok(())}
 }
 
 /// Snapshot the actual note, every canonical retained still, and just the
@@ -254,7 +286,7 @@ fn no_renumbering(dir:&Directory)->io::Result<()>{
 /// the common noting lock; all receipts are rechecked before deletion.
 fn capture(lapse:&TimeLapse)->io::Result<Option<Plan>>{
     let _noting=lapse.noting.lock();
-    if lapse.state.lock().taking.is_some(){return Err(refused());}
+    {let state=lapse.state.lock();if state.taking.is_some()||state.recovery_blocked{return Err(refused());}}
     let directory=Directory::capture(&lapse.dir)?;
     no_renumbering(&directory)?;
     let note=match ExactFile::capture(directory.path.join("segments.json")){

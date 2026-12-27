@@ -27,6 +27,7 @@ use crate::layers::ThumbnailImage;
 use crate::project::{PackageTimeLapse, file_error, write_atomically};
 
 mod cleanup;
+mod renumber;
 pub use cleanup::{TimeLapseCleanup,TimeLapseCleanupClip,time_lapse_verification_cells};
 
 /// The replay's and the video's frames a second.
@@ -401,11 +402,16 @@ enum Problem {
     Told = 2,
     /// The storage was full: told as the storage's notice is, once for every write that meets it.
     UntoldFull = 3,
+    RecoveryUntold = 4,
+    RecoveryTold = 5,
 }
 
 /// What [`TimeLapse::take_problem`] says.
 const PROBLEM_TEXT: &str = crate::message!(
     "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept."
+);
+const RECOVERY_TEXT:&str=crate::message!(
+    "Time-lapse recovery is unfinished. Its originals and recovery record were kept. Recording and changes to this time-lapse are paused until its recovery can be completed."
 );
 
 struct State {
@@ -416,6 +422,9 @@ struct State {
     taking: Option<Taking>,
     /// The count from which [`TimeLapse::pack_due`] looks again (before it, it can't be due).
     pack_from: u32,
+    /// A failed reconciliation is not an empty or complete timeline.
+    /// Reopen to retry against the retained source/journal.
+    recovery_blocked:bool,
 }
 
 /// Taking a package's time-lapse in: its videos are kept (to go back into a package as they are)
@@ -442,16 +451,17 @@ impl TimeLapse {
         let lapse = TimeLapse {
             dir,
             noting,
-            state: Mutex::new(State { count: 0, last: None, taking: None, pack_from: 0 }),
+            state: Mutex::new(State { count: 0, last: None, taking: None, pack_from: 0,recovery_blocked:false }),
             problem: std::sync::atomic::AtomicU8::new(Problem::Fine as u8),
             full_at: Mutex::new(None),
         };
-        let count = {
-            let _noting = lapse.noting.lock();
-            lapse.bring_up_to_date();
-            lapse.counted()
+        let ready={
+            let _noting=lapse.noting.lock();
+            if lapse.bring_up_to_date(){
+                lapse.state.lock().count=lapse.counted();true
+            }else{false}
         };
-        lapse.state.lock().count = count;
+        if !ready{lapse.block_recovery();}
         Arc::new(lapse)
     }
 
@@ -470,6 +480,12 @@ impl TimeLapse {
     }
 
     pub fn set_settings(&self, s: TimeLapseSettings) {
+        let _noting=self.noting.lock();
+        if self.can_mutate_locked(){self.write_settings(s);}
+    }
+}
+impl TimeLapse {
+    fn write_settings(&self,s:TimeLapseSettings){
         let json = serde_json::json!({ "resolution": s.resolution, "quality": s.quality, "hevc": s.hevc });
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
             write_atomically(&self.dir.join("settings.json"), |p| {
@@ -482,12 +498,22 @@ impl TimeLapse {
         }
     }
 
-    /// Whether changes are recorded (on unless turned off for this artwork).
+ }
+#[uniffi::export]
+impl TimeLapse{
+    /// Whether changes are effectively recorded. During unresolved recovery
+    /// the stored preference is retained but recording is paused.
     pub fn recording(&self) -> bool {
-        !self.dir.join("off").exists()
+        !self.state.lock().recovery_blocked&&!self.dir.join("off").exists()
     }
 
     pub fn set_recording(&self, on: bool) {
+        let _noting=self.noting.lock();
+        if self.can_mutate_locked(){self.write_recording(on);}
+    }
+}
+impl TimeLapse{
+    fn write_recording(&self,on:bool){
         let off = self.dir.join("off");
         let done = if on {
             match fs::remove_file(&off) {
@@ -502,21 +528,41 @@ impl TimeLapse {
         }
     }
 
-    /// Frames recorded so far.
+    fn block_recovery(&self){
+        let mut state=self.state.lock();
+        if !state.recovery_blocked{
+            state.recovery_blocked=true;
+            self.problem.store(Problem::RecoveryUntold as u8,std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// All modifying owners call this with the shared folder noting held.
+    /// Once this owner observed a failed recovery, reopen to obtain a new
+    /// reconciled frame count, even if another object later fixes it.
+    fn can_mutate_locked(&self)->bool{
+        let blocked=self.state.lock().recovery_blocked;
+        if blocked||renumber::journal_pending(&self.dir){self.block_recovery();false}else{true}
+    }
+}
+#[uniffi::export]
+impl TimeLapse {
+    /// Frames recorded so far, only after the recovery state is reconciled.
     pub fn count(&self) -> u32 {
-        self.state.lock().count
+        let state=self.state.lock();
+        if state.recovery_blocked{0}else{state.count}
     }
 
     /// Deletes what has been recorded (its pictures and videos), as asked when recording is
     /// turned off; the settings, and whether it records, stay.
     pub fn purge(&self) {
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return;}
+        if renumber::unresolved(&self.dir){self.block_recovery();return;}
         let mut st = self.state.lock();
         for f in frame_files(&self.dir) {
             let _ = fs::remove_file(f);
         }
         let _ = fs::remove_file(self.dir.join("segments.json"));
-        let _ = fs::remove_file(self.dir.join(RENUMBERING));
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for path in entries.filter_map(|e| e.ok()).map(|e| e.path()) {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -550,6 +596,8 @@ impl TimeLapse {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         rgba.hash(&mut hasher);
         let hash = hasher.finish();
+        let _noting=self.noting.lock();
+        if !self.can_mutate_locked(){return false;}
         let mut st = self.state.lock();
         if st.last == Some(hash) {
             return false;
@@ -573,13 +621,14 @@ impl TimeLapse {
     /// gives its videos' frames ([`Self::keep_frame`], [`Self::take_video`]) and ends with
     /// [`Self::take_end`].
     pub fn take_begin(&self, t: PackageTimeLapse) {
-        self.set_settings(TimeLapseSettings {
+        let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return;}
+        self.write_settings(TimeLapseSettings {
             resolution: u32::from(t.resolution),
             quality: u32::from(t.quality),
             hevc: t.hevc,
         });
-        self.set_recording(t.recording);
-        let _noting = self.noting.lock();
+        self.write_recording(t.recording);
         self.drop_segments();
         let mut st = self.state.lock();
         st.taking = Some(Taking {
@@ -597,6 +646,8 @@ impl TimeLapse {
     pub fn keep_frame(&self, rgba: Vec<u8>, width: u32, height: u32) -> bool {
         let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
         let Some(picture) = image::RgbImage::from_raw(width, height, rgb) else { return false };
+        let _noting=self.noting.lock();
+        if !self.can_mutate_locked(){return false;}
         let mut st = self.state.lock();
         self.keep(&mut st, picture)
     }
@@ -605,6 +656,7 @@ impl TimeLapse {
     /// every frame of every video so far came in.
     pub fn take_video(&self, path: String, frames: u32) {
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return;}
         let mut st = self.state.lock();
         let count = st.count;
         let Some(t) = st.taking.as_mut() else { return };
@@ -620,6 +672,7 @@ impl TimeLapse {
     /// The package's time-lapse is in: its videos noted, if they were all kept.
     pub fn take_end(&self) {
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return;}
         let Some(t) = self.state.lock().taking.take() else { return };
         if t.whole && !t.ends.is_empty() && t.ends.len() < MOST_SEGMENTS {
             let s = self.settings();
@@ -730,6 +783,9 @@ impl TimeLapse {
     pub fn take_problem(&self) -> Option<String> {
         use std::sync::atomic::Ordering::Relaxed;
         let told = Problem::Told as u8;
+        if self.problem.compare_exchange(Problem::RecoveryUntold as u8,Problem::RecoveryTold as u8,Relaxed,Relaxed).is_ok(){
+            return Some(crate::tr(RECOVERY_TEXT).to_owned());
+        }
         if self.problem.compare_exchange(Problem::UntoldFull as u8, told, Relaxed, Relaxed).is_ok() {
             // the storage full is told once, by this or a save, whichever meets it first
             return crate::storage::tell_full().then(|| crate::tr(crate::storage::NO_ROOM).to_owned());
@@ -742,6 +798,7 @@ impl TimeLapse {
 
     /// Frame `i`, straight RGBA (opaque); none if there is no such frame.
     pub fn frame(&self, i: u32) -> Option<ThumbnailImage> {
+        if self.state.lock().recovery_blocked{return None;}
         let picture = image::open(self.frame_path(i)).ok()?.to_rgba8();
         Some(ThumbnailImage { width: picture.width(), height: picture.height(), rgba: picture.into_raw() })
     }
@@ -749,6 +806,7 @@ impl TimeLapse {
     /// Frame `i`'s file (a JPEG), for an app that reads it with its own decoder; none if there is
     /// no such frame.
     pub fn frame_file(&self, i: u32) -> Option<String> {
+        if self.state.lock().recovery_blocked{return None;}
         let path = self.frame_path(i);
         path.exists().then(|| path.to_string_lossy().into_owned())
     }
@@ -756,11 +814,13 @@ impl TimeLapse {
     /// Whether frame `i` is kept: as a picture, or in a video (which a device may not decode). An
     /// app that can't read a frame says by this whether it is gone or only can't be decoded there.
     pub fn frame_kept(&self, i: u32) -> bool {
+        if self.state.lock().recovery_blocked{return false;}
         self.frame_path(i).exists() || self.clips().iter().any(|c| i >= c.first && i - c.first < c.frames)
     }
 
     /// Every frame is in a video noted already, so a full-length video is those joined.
     pub fn all_in_videos(&self) -> bool {
+        if self.state.lock().recovery_blocked{return false;}
         let end = self.note().and_then(|k| k.ends.last().copied()).unwrap_or(0);
         let holes = self.clips().iter().map(|c| c.frames).sum::<u32>() != end;
         !holes && end >= self.count()
@@ -794,7 +854,8 @@ pub struct TimeLapseClip {
 /// The videos made of the frames for packages: the layout they are noted in, the settings they
 /// were made with, their size and bit rate, and the frame each ends before (`ends`, rising), their
 /// files numbered from 1.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Segments {
     version: u32,
     resolution: u32,
@@ -882,6 +943,7 @@ impl TimeLapse {
             return None;
         }
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return None;}
         self.plan()
     }
 
@@ -898,7 +960,7 @@ impl TimeLapse {
     pub fn pack_due(&self) -> bool {
         {
             let st = self.state.lock();
-            if st.count < st.pack_from || st.taking.is_some() {
+            if st.recovery_blocked||st.count < st.pack_from || st.taking.is_some() {
                 return false;
             }
         }
@@ -906,6 +968,7 @@ impl TimeLapse {
             return false;
         }
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return false;}
         let done = self.kept_segments().and_then(|k| k.ends.last().copied()).unwrap_or(0);
         let mut st = self.state.lock();
         let due = st.count.saturating_sub(done) >= PACK_AT;
@@ -925,6 +988,7 @@ impl TimeLapse {
     /// nothing is planned.
     pub fn segment_made(&self, plan: SegmentPlan, width: u32, height: u32, made: bool) -> Option<SegmentPlan> {
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked(){return None;}
         let at = Path::new(&plan.path);
         if plan.frames.last().is_some_and(|&last| last >= self.count()) {
             log::info!("a time-lapse video was made of frames deleted meanwhile: it goes");
@@ -1014,6 +1078,7 @@ impl TimeLapse {
     /// The videos the frames are in, in order, each where its frames are (the frames after the
     /// last are pictures; a video noted that is gone leaves out only its own frames).
     pub fn clips(&self) -> Vec<TimeLapseClip> {
+        if self.state.lock().recovery_blocked{return Vec::new();}
         let Some(k) = self.note() else { return Vec::new() };
         let mut first = 0;
         let mut clips = Vec::with_capacity(k.ends.len());
@@ -1043,6 +1108,7 @@ impl TimeLapse {
             }
         }
         let _noting = self.noting.lock();
+        if !self.can_mutate_locked()||self.count()>0{return false;}
         if fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
@@ -1067,12 +1133,12 @@ impl TimeLapse {
             Some(m) => (m.width, m.height),
             None => (0, 0),
         };
-        self.set_settings(TimeLapseSettings {
+        self.write_settings(TimeLapseSettings {
             resolution: u32::from(t.resolution),
             quality: u32::from(t.quality),
             hevc: t.hevc,
         });
-        self.set_recording(t.recording);
+        self.write_recording(t.recording);
         self.write_segments(&Segments {
             version: TIME_LAPSE_FORMAT,
             resolution: u32::from(t.resolution),
@@ -1120,7 +1186,7 @@ impl TimeLapse {
     /// The time-lapse as a package keeps it: its settings, and its videos once made.
     pub fn for_package(&self) -> PackageTimeLapse {
         let s = self.settings();
-        let kept = self.kept_segments();
+        let kept=if self.state.lock().recovery_blocked{None}else{self.kept_segments()};
         let segments = if kept.is_some() { self.clips().into_iter().map(|c| c.path).collect() } else { Vec::new() };
         PackageTimeLapse {
             recording: self.recording(),
@@ -1244,8 +1310,15 @@ impl TimeLapse {
     /// half written, a video half made) gone; a note in an earlier layout, or naming videos at its
     /// end that were never made, written again (whole, beside, then renamed in); and with no note,
     /// videos whose frames are nowhere else taken back ([`Self::take_back`]).
-    fn bring_up_to_date(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return };
+    fn bring_up_to_date(&self)->bool {
+        // Do not sweep a single old temporary, count, or start another
+        // migration until the earlier journal is actually reconciled.
+        if !self.finish_renumbering(){return false;}
+        let entries=match fs::read_dir(&self.dir){
+            Ok(entries)=>entries,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return true,
+            Err(_)=>return false,
+        };
         let stale = |p: &Path, after: std::time::Duration| {
             fs::metadata(p)
                 .and_then(|m| m.modified())
@@ -1262,10 +1335,6 @@ impl TimeLapse {
                 let _ = fs::remove_file(&path);
             }
         }
-        // a renumbering cut short, finished before anything is read
-        if !self.finish_renumbering() {
-            return;
-        }
         let text = fs::read_to_string(self.dir.join("segments.json")).ok();
         match (text.as_deref().and_then(Segments::read), self.note()) {
             (Some(read), Some(note)) => {
@@ -1278,9 +1347,9 @@ impl TimeLapse {
                         read.ends.len(),
                         note.ends.len()
                     );
-                    self.write_segments(&Segments { version: TIME_LAPSE_FORMAT, ..note });
+                    if !self.write_segments(&Segments { version: TIME_LAPSE_FORMAT, ..note }){return false;}
                 }
-                self.put_back_before();
+                self.put_back_before()
             }
             _ => self.take_back(),
         }
@@ -1290,11 +1359,11 @@ impl TimeLapse {
     /// were all made before anything the time-lapse holds now: the frames before it, which that
     /// version went on without. Put back in front of it, the newest set first, its videos and
     /// pictures numbered on after them (moves written down first, as [`Self::renumber`]'s).
-    fn put_back_before(&self) {
+    fn put_back_before(&self)->bool {
         for group in (0..64u32).rev() {
             let run = self.aside_run(group);
             let Some(made) = run.iter().filter_map(|(p, _)| written(p)).max() else { continue };
-            let Some(note) = self.note() else { return };
+            let Some(note) = self.note() else { return false };
             let now: Vec<PathBuf> = (0..note.ends.len())
                 .map(|i| PathBuf::from(self.segment_path(i)))
                 .chain(frame_files(&self.dir).into_iter().filter(|f| frame_index(f).is_some()))
@@ -1305,13 +1374,13 @@ impl TimeLapse {
             // (what that version set aside is two videos or more; one alone is what a stop
             // mid-close left, and its frames are in the first noted; and the frames noted since are
             // new ones: a video made again of the same frames would hold all of them)
-            let total = run.iter().fold(0u32, |n, (_, v)| n.saturating_add(v.frames));
+            let Some(total)=run.iter().try_fold(0u32,|n,(_,v)|n.checked_add(v.frames))else{return false;};
             if run.len() < 2 || note.ends.first().is_none_or(|&first| first >= total) {
                 continue;
             }
             let m = run.len();
             let pictures: Vec<u32> = frame_files(&self.dir).iter().filter_map(|f| frame_index(f)).collect();
-            let moves: Vec<(u32, u32)> = pictures.iter().map(|&i| (i, i.saturating_add(total))).collect();
+            let Some(moves)=pictures.iter().map(|&i|i.checked_add(total).map(|to|(i,to))).collect::<Option<Vec<_>>>()else{return false;};
             let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // the videos noted now one place on for each put back (the last first), then those
             let mut videos: Vec<(String, String)> = (0..note.ends.len())
@@ -1322,20 +1391,16 @@ impl TimeLapse {
             let mut ends = Vec::with_capacity(m + note.ends.len());
             let mut end = 0u32;
             for (_, v) in &run {
-                end = end.saturating_add(v.frames);
+                let Some(next)=end.checked_add(v.frames)else{return false;};end=next;
                 ends.push(end);
             }
-            ends.extend(note.ends.iter().map(|e| e.saturating_add(total)));
+            let Some(later)=note.ends.iter().map(|e|e.checked_add(total)).collect::<Option<Vec<_>>>()else{return false;};
+            ends.extend(later);
             let after = Segments { version: TIME_LAPSE_FORMAT, ends, ..note };
-            let plan = serde_json::json!({ "moves": moves, "placing": false, "videos": videos, "note": after });
             log::info!("a time-lapse's {m} videos set aside, {total} frames made before it, put back in front of it");
-            let kept = write_atomically(&self.dir.join(RENUMBERING), |p| {
-                crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
-            });
-            if kept.is_err() || !self.finish_renumbering() {
-                return;
-            }
+            if !renumber::begin(self,moves,Some(videos),Some(after)){return false;}
         }
+        true
     }
 
     /// The videos set aside together as group `group` (`set-aside-0-segment-1.mp4` on), in order,
@@ -1355,10 +1420,10 @@ impl TimeLapse {
     /// picture, the pictures were numbered afresh after the note was lost (an earlier version
     /// counted only them): they are numbered again after the videos, in the order they were
     /// recorded ([`Self::renumber`]).
-    fn take_back(&self) {
+    fn take_back(&self)->bool {
         let first_picture = frame_files(&self.dir).iter().filter_map(|f| frame_index(f)).min().unwrap_or(u32::MAX);
         if first_picture == 0 {
-            return;
+            return true;
         }
         let run = |name: &dyn Fn(usize) -> PathBuf| -> Vec<(PathBuf, Mp4)> {
             (0..256)
@@ -1376,13 +1441,13 @@ impl TimeLapse {
             found = videos;
             aside = true;
         }
-        let Some(&(_, m)) = found.first() else { return };
-        let total = found.iter().fold(0u32, |n, (_, v)| n.saturating_add(v.frames));
+        let Some(&(_, m)) = found.first() else { return true };
+        let Some(total)=found.iter().try_fold(0u32,|n,(_,v)|n.checked_add(v.frames))else{return false;};
         if total > first_picture && first_picture != u32::MAX && !self.renumber(&found) {
             log::warn!(
                 "a time-lapse's videos with no note of them can't be put back before its pictures: left as they are"
             );
-            return;
+            return false;
         }
         let mut ends = Vec::with_capacity(found.len());
         let mut end = 0u32;
@@ -1390,15 +1455,15 @@ impl TimeLapse {
             let to = self.segment_path(i);
             if aside {
                 self.set_aside(Path::new(&to));
-                if fs::rename(path, &to).is_err() {
-                    break;
+                if fs::symlink_metadata(&to).is_ok()||fs::rename(path, &to).is_err() {
+                    return false;
                 }
             }
             end = end.saturating_add(video.frames);
             ends.push(end);
         }
         if ends.is_empty() {
-            return;
+            return false;
         }
         let s = self.settings();
         log::info!("a time-lapse's {} videos with no note of them noted again: frames 0 to {end}", ends.len());
@@ -1414,7 +1479,7 @@ impl TimeLapse {
             ends,
             clip_size: None,
             clip_hevc: Some(m.hevc),
-        });
+        })
     }
 
     /// The pictures numbered again after `videos` (the frames from the first on), in the order they
@@ -1427,7 +1492,7 @@ impl TimeLapse {
         let mut spans = Vec::with_capacity(videos.len());
         let mut from = 0u32;
         for (path, video) in videos {
-            let end = from.saturating_add(video.frames);
+            let Some(end)=from.checked_add(video.frames)else{return false;};
             spans.push((from, end, written(path)));
             from = end;
         }
@@ -1440,77 +1505,20 @@ impl TimeLapse {
             })
             .collect();
         pictures.sort_unstable();
-        let moves: Vec<(u32, u32)> = pictures.iter().zip(from..).map(|(&(_, was), now)| (was, now)).collect();
-        let plan = serde_json::json!({ "moves": moves, "placing": false });
-        let written = write_atomically(&self.dir.join(RENUMBERING), |p| {
-            crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
-        });
-        if let Err(e) = written {
-            log::warn!("numbering a time-lapse's pictures again: {e}");
-            return false;
-        }
+        let Some(moves)=pictures.iter().enumerate().map(|(i,&(_,was))|
+            u32::try_from(i).ok().and_then(|i|from.checked_add(i)).map(|now|(was,now))).collect::<Option<Vec<_>>>()else{return false;};
         log::info!("a time-lapse's {} pictures numbered again from {from}, after its videos", moves.len());
-        self.finish_renumbering()
+        renumber::begin(self,moves,None,None)
     }
 
     /// A renumbering written down ([`Self::renumber`]) carried out, from where it was cut short:
     /// each picture first out of the way under its new number, then (that done, and written
     /// down) each into its place. True when there is none left to do.
-    fn finish_renumbering(&self) -> bool {
-        let note = self.dir.join(RENUMBERING);
-        let Ok(text) = fs::read_to_string(&note) else { return true };
-        let plan: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        let moves: Vec<(u32, u32)> =
-            plan.get("moves").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
-        let out_of_the_way = |to: u32| self.dir.join(format!("frame-{to:06}.jpg.renumbered"));
-        if !plan.get("placing").and_then(serde_json::Value::as_bool).unwrap_or(false) {
-            for &(was, to) in &moves {
-                let from = self.frame_path(was);
-                if from.exists() && !out_of_the_way(to).exists() && fs::rename(&from, out_of_the_way(to)).is_err() {
-                    return false;
-                }
-            }
-            let mut placing = plan.clone();
-            if let Some(p) = placing.as_object_mut() {
-                p.insert("placing".to_owned(), serde_json::Value::Bool(true));
-            }
-            let written = write_atomically(&note, |p| {
-                crate::storage::write(p, placing.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
-            });
-            if written.is_err() {
-                return false;
-            }
-        }
-        for &(_, to) in &moves {
-            let aside = out_of_the_way(to);
-            if aside.exists() && fs::rename(&aside, self.frame_path(to)).is_err() {
-                return false;
-            }
-        }
-        // videos moved (each once: where it goes is taken when it has), then their note
-        let videos: Vec<(String, String)> =
-            plan.get("videos").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        for (from, to) in &videos {
-            let (from, to) = (self.dir.join(from), self.dir.join(to));
-            if from.exists() && !to.exists() && fs::rename(&from, &to).is_err() {
-                return false;
-            }
-        }
-        if let Some(after) = plan.get("note") {
-            let kept = write_atomically(&self.dir.join("segments.json"), |p| {
-                crate::storage::write(p, after.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
-            });
-            if kept.is_err() {
-                return false;
-            }
-        }
-        let _ = fs::remove_file(&note);
-        true
-    }
+    fn finish_renumbering(&self) -> bool { renumber::finish(self) }
 
     /// Notes the videos made (an imported package's are its time-lapse's only copy), in place of
     /// the note before only once written whole.
-    fn write_segments(&self, k: &Segments) {
+    fn write_segments(&self, k: &Segments)->bool {
         let written = serde_json::to_string(k).map_err(|e| e.to_string()).and_then(|text| {
             write_atomically(&self.dir.join("segments.json"), |p| {
                 crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving"), e))
@@ -1519,8 +1527,8 @@ impl TimeLapse {
         });
         if let Err(e) = written {
             log::warn!("keeping the time-lapse's videos: {e}");
-            self.failed();
-        }
+            self.failed();false
+        }else{true}
     }
 
     /// A video at `path` with no note of it moved aside, kept, out of the way of one going there.
@@ -2683,6 +2691,150 @@ pub(crate) mod tests {
         let t = opened(&artwork);
         assert_eq!((t.count(), spans(&t)), (5, vec![(0, 3), (3, 2)]));
         let _ = fs::remove_dir_all(&artwork);
+    }
+
+    fn recovery_inventory(dir:&Path)->Vec<(String,Vec<u8>)>{
+        let mut all:Vec<_>=fs::read_dir(dir).unwrap().map(|e|{
+            let entry=e.unwrap();(entry.file_name().to_string_lossy().into_owned(),fs::read(entry.path()).unwrap())
+        }).collect();
+        all.sort_by(|a,b|a.0.cmp(&b.0));all
+    }
+
+    #[test]
+    fn native_pending_renumber_malformed_keeps_every_original_until_exact_restart(){
+        let (artwork,dir)=recording("pending-malformed");
+        fake_mp4(&dir.join("set-aside-0-segment-1.mp4"),4,4,4);
+        picture(&dir,1);picture(&dir,2);
+        let first=fs::read(dir.join("frame-000001.jpg")).unwrap();
+        let second=fs::read(dir.join("frame-000002.jpg")).unwrap();
+        fs::rename(dir.join("frame-000001.jpg"),dir.join("frame-000004.jpg.renumbered")).unwrap();
+        fs::write(dir.join("settings.json"),r#"{"quality":2}"#).unwrap();
+        fs::write(dir.join(RENUMBERING),b"{\"moves\":[[1,4],[2,5]],\"placing\":").unwrap();
+        let old=recovery_inventory(&dir);
+        let t=opened(&artwork);
+        assert_eq!(t.count(),0);assert!(!t.recording());
+        assert!(t.take_problem().is_some());assert!(t.take_problem().is_none());
+        assert!(!t.record([20,10,5,255].repeat(16),4,4));
+        assert!(!t.keep_frame([20,10,5,255].repeat(16),4,4));
+        assert!(t.segment_plan().is_none());assert!(!t.pack_due());assert!(t.clip_cleanup().is_none());
+        assert!(t.frame_file(2).is_none()&&t.frame(2).is_none()&&!t.frame_kept(2));
+        assert!(!t.all_in_videos()&&t.clips().is_empty()&&t.for_package().segments.is_empty());
+        t.set_recording(false);t.set_settings(TimeLapseSettings::default());t.purge();
+        assert_eq!(recovery_inventory(&dir),old);
+
+        // Another open retries the repaired original journal, not a guessed
+        // count. The already-disabled owner remains inert with its stale
+        // count rather than writing over the recovered first frame.
+        fs::write(dir.join(RENUMBERING),r#"{"moves":[[1,4],[2,5]],"placing":false}"#).unwrap();
+        let recovered=opened(&artwork);
+        assert_eq!((recovered.count(),spans(&recovered)),(6,vec![(0,4)]));
+        assert!(recovered.recording()&&!dir.join(RENUMBERING).exists());
+        assert_eq!(fs::read(dir.join("frame-000004.jpg")).unwrap(),first);
+        assert_eq!(fs::read(dir.join("frame-000005.jpg")).unwrap(),second);
+        assert!(!dir.join("frame-000004.jpg.renumbered").exists());
+        let complete=recovery_inventory(&dir);
+        t.purge();assert!(!t.record([80,0,0,255].repeat(16),4,4));
+        assert_eq!(recovery_inventory(&dir),complete);
+        assert!(recovered.record([80,0,0,255].repeat(16),4,4));
+        assert!(recovered.frame_file(6).is_some());
+        let _=fs::remove_dir_all(&artwork);
+    }
+
+    #[test]
+    fn native_pending_renumber_missing_ambiguous_or_unowned_stage_never_counts(){
+        for (i,journal,source,stage,extra) in [
+            (0,Some(r#"{"moves":[[1,4],[2,5]],"placing":false}"#),false,true,false),
+            (1,Some(r#"{"moves":[[1,4],[2,4]],"placing":false}"#),true,true,false),
+            (2,Some(r#"{"moves":[[1,4]],"placing":true}"#),false,false,false),
+            (3,Some(r#"{"moves":[[1,4]],"placing":false}"#),true,true,false),
+            (4,None,false,true,false),
+            (5,Some(r#"{"moves":[[1,4]],"placing":false}"#),true,false,true),
+            (6,Some(r#"{"moves":[[1,4]],"moves":[[2,5]],"placing":false}"#),true,false,false),
+            (7,Some(r#"{"moves":[[1,4]],"placing":false,"videos":[["../segment-1.mp4","segment-1.mp4"]]}"#),true,false,false),
+        ]{
+            let (artwork,dir)=recording(&format!("pending-invalid-{i}"));
+            if source{picture(&dir,1);}
+            if stage{
+                picture(&dir,4);
+                fs::rename(dir.join("frame-000004.jpg"),dir.join("frame-000004.jpg.renumbered")).unwrap();
+            }
+            if extra{
+                picture(&dir,9);
+                fs::rename(dir.join("frame-000009.jpg"),dir.join("frame-000009.jpg.renumbered")).unwrap();
+            }
+            // A real unrelated canonical still must never make the
+            // incomplete timeline look reconciled.
+            picture(&dir,7);
+            if let Some(journal)=journal{fs::write(dir.join(RENUMBERING),journal).unwrap();}
+            let before=recovery_inventory(&dir);
+            let t=opened(&artwork);
+            assert_eq!(t.count(),0,"case {i}");assert!(!t.recording(),"case {i}");
+            assert!(t.take_problem().is_some(),"case {i}");
+            assert!(!t.keep_frame([10,20,30,255].repeat(16),4,4));
+            t.purge();
+            assert_eq!(recovery_inventory(&dir),before,"case {i}");
+            let _=fs::remove_dir_all(&artwork);
+        }
+    }
+
+    #[test]
+    fn native_pending_renumber_receipt_rejects_valid_substitution_and_retries_after_sync_refusal(){
+        use sha2::{Digest,Sha256};
+        let (artwork,dir)=recording("pending-exact");
+        fake_mp4(&dir.join("set-aside-0-segment-1.mp4"),4,4,4);
+        picture(&dir,1);picture(&dir,42);
+        let first=fs::read(dir.join("frame-000001.jpg")).unwrap();
+        let second=fs::read(dir.join("frame-000042.jpg")).unwrap();
+        assert_ne!(first,second);
+        let first_hash:[u8;32]=Sha256::digest(&first).into();
+        let second_hash:[u8;32]=Sha256::digest(&second).into();
+        fs::remove_file(dir.join("frame-000001.jpg")).unwrap();
+        fs::write(dir.join("frame-000004.jpg.renumbered"),&second).unwrap();
+        let journal=serde_json::json!({
+            "version":2,"moves":[[1,4],[42,5]],"placing":false,
+            "receipts":{"pictures":[first_hash,second_hash],"videos":[],"previous_note":null}
+        });
+        fs::write(dir.join(RENUMBERING),journal.to_string()).unwrap();
+        let initial=recovery_inventory(&dir);
+        let t=opened(&artwork);
+        assert_eq!(t.count(),0);assert!(!t.recording());
+        assert_eq!(recovery_inventory(&dir),initial);
+        fs::write(dir.join("frame-000004.jpg.renumbered"),&first).unwrap();
+        // An actual strict journal rewrite refusal during legacy upgrade
+        // must leave the original journal and both stills intact.
+        fs::write(dir.join(RENUMBERING),r#"{"moves":[[1,4],[42,5]],"placing":false}"#).unwrap();
+        let before=recovery_inventory(&dir);
+        let root=fs::canonicalize(&artwork).unwrap();
+        let disk=crate::storage::FullDisk::at(&root,1<<20);
+        disk.refuse_next_sync();
+        let failed=opened(&artwork);
+        assert_eq!(failed.count(),0);assert!(!failed.recording());
+        assert_eq!(recovery_inventory(&dir),before);
+        drop(disk);
+        let recovered=opened(&artwork);
+        assert_eq!((recovered.count(),spans(&recovered)),(6,vec![(0,4)]));
+        assert_eq!(fs::read(dir.join("frame-000004.jpg")).unwrap(),first);
+        assert_eq!(fs::read(dir.join("frame-000005.jpg")).unwrap(),second);
+        assert!(!dir.join(RENUMBERING).exists());
+        let _=fs::remove_dir_all(&artwork);
+    }
+
+    #[test]
+    fn native_pending_renumber_ambiguous_video_occupancy_retains_the_actual_note(){
+        let (artwork,dir)=recording("pending-ambiguous-video");
+        fake_mp4(&dir.join("segment-1.mp4"),4,2,2);
+        fake_mp4(&dir.join("segment-3.mp4"),2,2,2);
+        fake_mp4(&dir.join("set-aside-0-segment-1.mp4"),4,2,2);
+        fake_mp4(&dir.join("set-aside-0-segment-2.mp4"),2,2,2);
+        fs::write(dir.join("segments.json"),r#"{"width":2,"height":2,"ends":[2]}"#).unwrap();
+        picture(&dir,8);
+        fs::write(dir.join(RENUMBERING),
+            r#"{"moves":[[2,8]],"placing":true,"videos":[["segment-1.mp4","segment-3.mp4"],["set-aside-0-segment-1.mp4","segment-1.mp4"],["set-aside-0-segment-2.mp4","segment-2.mp4"]],"note":{"version":2,"resolution":0,"quality":1,"hevc":false,"width":2,"height":2,"bitrate":0,"ends":[4,6,8],"clip_size":null,"clip_hevc":null}}"#).unwrap();
+        let before=recovery_inventory(&dir);
+        let t=opened(&artwork);
+        assert_eq!(t.count(),0);assert!(!t.recording());assert!(t.take_problem().is_some());
+        t.purge();assert_eq!(recovery_inventory(&dir),before);
+        let _=fs::remove_dir_all(&artwork);
     }
 
     #[test]
