@@ -568,6 +568,8 @@ pub(crate) struct Saved {
     dir: PathBuf,
     layers: std::collections::HashMap<LayerId, u64>,
     sets: crate::scene3d::SavedSets,
+    /// Exact immutable normal/occlusion map owners last read or successfully placed here.
+    surface_maps: crate::scene3d::SavedSurfaceMaps,
     /// Which autosave may save: one started under another number has been stopped.
     autosave: u64,
     /// A hash of the Reference window's picture as the folder has it, if it has one, and of each
@@ -658,6 +660,7 @@ impl Saved {
         self.dir = dir.to_path_buf();
         self.autosave_baseline = Some(AutosaveBaseline::Opened(dir.to_path_buf()));
         self.layers.clear();
+        self.surface_maps.clear();
         self.reference_picture = None;
         self.more_pictures.clear();
         self.layer_data.clear();
@@ -2107,6 +2110,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         saved.dir = dir.to_path_buf();
         saved.layers.clear();
         saved.sets.clear();
+        saved.surface_maps.clear();
         saved.reference_picture = None;
         saved.more_pictures.clear();
         saved.layer_data.clear();
@@ -2187,7 +2191,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             )?;
         }
         if let Some(model) = model.as_ref() {
-            crate::scene3d::write_model(&mut saved.sets, dir, model)?;
+            crate::scene3d::write_model(&mut saved.sets, &mut saved.surface_maps, dir, model)?;
         }
         // a model's thumbnail is the model as last shown
         let thumb = dir.join("thumbnail.png");
@@ -2711,6 +2715,9 @@ impl CanvasSession {
             let edits = session.shared.lock().edits();
             let mut saving = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saving.opened(&dir);
+            if let Some(scene) = scene.as_ref() {
+                saving.surface_maps = scene.opened_surface_map_receipts();
+            }
             saving.changed = Some((dir.clone(), changes, edits));
             saving.plus_opened.clone_from(&history);
             saving.reference_picture = reference_picture.as_deref().map(pixels_hash);

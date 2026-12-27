@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use menrva_engine::document::{Document, LayerId, LayerKind, LayerPanelChoices};
 use menrva_engine::geom::{IRect, Vec2};
@@ -1629,10 +1629,18 @@ impl CanvasSession {
         // the maps shown as they are
         if channel >= 3 {
             scene.surface_maps.resize(scene.mesh.parts.len(), [None, None]);
-            if let Some(slot) = scene.surface_maps.get_mut(set).and_then(|m| m.get_mut(channel - 3)) {
-                *slot = Some(Arc::new(rgba));
+            let Some(slot) = scene.surface_maps.get_mut(set).and_then(|m| m.get_mut(channel - 3)) else {
+                return false;
+            };
+            if slot.as_deref().is_some_and(|old| old.as_slice() == rgba.as_slice()) {
+                // Keep the exact immutable owner and its saved file on a redundant assignment.
+                return true;
             }
+            *slot = Some(Arc::new(rgba));
             scene.surface_shown = false;
+            // The map is not an undo step, but replacing it is an artwork edit.
+            // Autosave/leave must not mistake an old publication for these new pixels.
+            st.revision += 1;
             self.shared.frame(st);
             return true;
         }
@@ -2600,6 +2608,27 @@ pub(crate) struct ModelSnapshot {
 /// channel (0 its colour) and layer.
 pub(crate) type SavedSets = HashMap<(usize, usize, LayerId), u64>;
 
+/// Exact immutable map allocations represented by the files read or successfully written in
+/// this save destination. A weak identity holds no pixel buffer alive, cannot be reused while
+/// the receipt exists, and needs no full-map comparison or hash on another ordinary save.
+pub(crate) type SavedSurfaceMaps = HashMap<(usize, &'static str), Weak<Vec<u8>>>;
+
+impl Scene {
+    /// Only for the model just opened from its saved artwork folder: each of these
+    /// immutable maps was decoded from its exact destination file, not newly imported.
+    pub(crate) fn opened_surface_map_receipts(&self) -> SavedSurfaceMaps {
+        self.surface_maps
+            .iter()
+            .enumerate()
+            .flat_map(|(part, maps)| {
+                maps.iter()
+                    .zip(MAP_FILES)
+                    .filter_map(move |(map, name)| map.as_ref().map(|map| ((part, name), Arc::downgrade(map))))
+            })
+            .collect()
+    }
+}
+
 /// A waiting texture set's layers' pixels: read from its canvas, those changed since they were
 /// opened (the others are their files), or as opened if not drawn yet.
 fn set_pixels(set: &mut TextureSet, gpu: Option<&menrva_gpu::Gpu>) -> Result<Pixels, MobileError> {
@@ -2706,8 +2735,13 @@ impl State {
 }
 
 /// Writes a model's files into its artwork folder `dir`: the model (once), and the waiting texture
-/// sets' layers that changed since the last save there.
-pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapshot) -> Result<(), MobileError> {
+/// sets' layers and surface maps that changed since the last save there.
+pub(crate) fn write_model(
+    saved: &mut SavedSets,
+    saved_maps: &mut SavedSurfaceMaps,
+    dir: &Path,
+    model: &ModelSnapshot,
+) -> Result<(), MobileError> {
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
         write_atomically(&file, |p| {
@@ -2724,13 +2758,20 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
         })?;
     }
     let side = model.saved.texture_size;
-    // the maps, written once: they don't change
+    // A supplied map may replace an earlier one. The exact immutable owner read
+    // or written here can keep its original encoded bytes, not merely any file
+    // that happens to occupy the same part's map path.
     for (part, name, rgba) in &model.maps {
+        let owner = (*part, *name);
         let path = dir.join("maps").join(format!("{part}-{name}.png"));
-        if !path.exists() {
-            fs::create_dir_all(dir.join("maps")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
-            write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
+        if saved_maps.get(&owner).is_some_and(|old| old.as_ptr() == Arc::as_ptr(rgba)) && path.is_file() {
+            continue;
         }
+        fs::create_dir_all(dir.join("maps")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
+        write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
+        // Write_model places these files independently before the document. The
+        // receipt reflects this actual successful rename even if a later write fails.
+        saved_maps.insert(owner, Arc::downgrade(rgba));
     }
     let colour = model.layers.iter().map(|(part, pixels)| (*part, 0, pixels));
     let channels = model.channel_layers.iter().map(|(part, k, pixels)| (*part, *k, pixels));
@@ -6176,6 +6217,160 @@ f 1/1 2/2",
         frame(s, 200);
     }
 
+    /// The model maps are allowed to change after publication. Exercise the same
+    /// actual storage path used by explicit and idle saves, with no GPU dependency.
+    #[test]
+    fn actual_replaced_surface_maps_save_retry_and_reopen_exact_owners() {
+        use std::path::PathBuf;
+        let two = CUBE.replacen("f 1/1", "usemtl first\nf 1/1", 1).replacen("f 1/1 2/2", "usemtl second\nf 1/1 2/2", 1);
+        let s = CanvasSession::open_model(two.into_bytes(), "two.obj".into(), Vec::new(), "Maps".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["first", "second"]);
+        let pattern = |part, kind, version| -> Vec<u8> {
+            (0..64 * 64)
+                .flat_map(|i| {
+                    let v = (i * 7 + part * 53 + kind * 29 + version * 31) % 256;
+                    if kind == 0 {
+                        [(96 + v % 63) as u8, (96 + (i * 3 + part * 41 + version * 19) % 63) as u8, 255, 255]
+                    } else {
+                        [v as u8, v as u8, v as u8, 255]
+                    }
+                })
+                .collect()
+        };
+        let old: [[Vec<u8>; 2]; 2] = std::array::from_fn(|part| std::array::from_fn(|kind| pattern(part, kind, 0)));
+        let next: [Vec<u8>; 2] = std::array::from_fn(|kind| pattern(0, kind, 1));
+        for (part, maps) in old.iter().enumerate() {
+            for (kind, rgba) in maps.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, (kind + 3) as u32, rgba.clone()));
+            }
+        }
+        let base = s.shared.lock().doc.current();
+        s.pick_submesh(1);
+        s.set_model_channel(1);
+        assert!(s.shared.lock().canvas.is_none(), "storage regression is independent of GPU availability");
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-replaced-surface-maps-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let map_path = |part, kind| dir.join("maps").join(format!("{part}-{}.png", super::MAP_FILES[kind]));
+        let read = |part, kind| crate::project::read_png(&map_path(part, kind), 64, 64).unwrap();
+        s.save(path.clone()).unwrap();
+        for (part, maps) in old.iter().enumerate() {
+            for (kind, want) in maps.iter().enumerate() {
+                assert_eq!(&read(part, kind), want);
+            }
+        }
+        drop(s);
+
+        // The unrelated map has a valid, distinguishable original PNG encoding;
+        // reopening it and saving other maps must not discard its ancillary data.
+        let original_other = std::fs::read(map_path(1, 0)).unwrap();
+        let mut marked = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut marked, 64, 64);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.add_text_chunk("Comment".to_owned(), "retain this exact untouched map".to_owned()).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&old[1][0]).unwrap();
+            writer.finish().unwrap();
+        }
+        assert_ne!(marked, original_other);
+        std::fs::write(map_path(1, 0), &marked).unwrap();
+        assert_eq!(read(1, 0), old[1][0]);
+        let old_other_occlusion = std::fs::read(map_path(1, 1)).unwrap();
+        let old_active_color = std::fs::read(crate::project::layer_path(&dir, base)).unwrap();
+        let other_color_path = dir.join("sets/0").join(format!("{}.png", base.0));
+        let old_waiting_color = std::fs::read(&other_color_path).unwrap();
+        let old_active_roughness_path = dir.join("sets/1/c1").join(format!("{}.png", base.0));
+        let old_active_roughness = std::fs::read(&old_active_roughness_path).unwrap();
+
+        let again = CanvasSession::open(path.clone()).unwrap();
+        assert_eq!(again.texture_set(), 1);
+        assert_eq!(again.active_submeshes(), [1]);
+        again.set_model_channel(1);
+        let before_edits = again.edits();
+        let steps = again.steps_ahead();
+        let previous = again.edits_saved();
+        let old_receipts = again.shared.lock().scene.as_ref().unwrap().opened_surface_map_receipts();
+        // Identical reassignment is not a new map owner and must retain its source file.
+        assert!(again.set_model_texture(1, 3, old[1][0].clone()));
+        assert!(!again.set_model_texture(1, 3, vec![0; 4]));
+        assert!(!again.set_model_texture(1, 5, old[1][0].clone()));
+        assert_eq!(again.edits(), before_edits);
+        let same = again.shared.lock().scene.as_ref().unwrap().opened_surface_map_receipts();
+        assert!(std::sync::Weak::ptr_eq(&old_receipts[&(1, "normal")], &same[&(1, "normal")]));
+        // Both new maps belong to a waiting part, not the one currently painted.
+        for (kind, rgba) in next.iter().enumerate() {
+            assert_ne!(rgba, &old[0][kind]);
+            assert!(again.set_model_texture(0, (kind + 3) as u32, rgba.clone()));
+        }
+        assert_eq!(again.edits(), before_edits + 2, "map edits are visible to autosave");
+        assert_eq!(again.steps_ahead(), steps, "map replacement is not an undo step");
+        assert!(old_receipts[&(0, "normal")].upgrade().is_none());
+        assert!(old_receipts[&(0, "occlusion")].upgrade().is_none(), "old pixel buffers are not retained by receipts");
+
+        // Actual partial write: the new normal map's atomic rename succeeds, the
+        // following occlusion map's fails against this directory. Restore only the
+        // fixture's real destination and retry without any new artwork edit.
+        let old_occlusion = dir.join("fixture-held-occlusion.png");
+        std::fs::rename(map_path(0, 1), &old_occlusion).unwrap();
+        std::fs::create_dir(map_path(0, 1)).unwrap();
+        assert!(again.save(path.clone()).is_err());
+        assert_eq!(read(0, 0), next[0], "first actual map write succeeded");
+        assert!(map_path(0, 1).is_dir());
+        assert_eq!(crate::project::read_png(&old_occlusion, 64, 64).unwrap(), old[0][1]);
+        assert_eq!(again.edits_saved(), previous);
+        assert_eq!((again.texture_set(), again.model_channel()), (1, 1));
+        assert_eq!(again.steps_ahead(), steps);
+        std::fs::remove_dir(map_path(0, 1)).unwrap();
+        std::fs::rename(&old_occlusion, map_path(0, 1)).unwrap();
+        let normal_bytes = std::fs::read(map_path(0, 0)).unwrap();
+        assert!(again.save_if_idle(path.clone()).unwrap());
+        assert_eq!(again.edits_saved(), Some(before_edits + 2));
+        assert_eq!(again.steps_ahead(), steps);
+        assert_eq!((again.texture_set(), again.model_channel()), (1, 1));
+        assert_eq!(std::fs::read(map_path(0, 0)).unwrap(), normal_bytes);
+        assert_eq!(read(0, 0), next[0]);
+        assert_eq!(read(0, 1), next[1]);
+        assert_eq!(std::fs::read(map_path(1, 0)).unwrap(), marked);
+        assert_eq!(std::fs::read(map_path(1, 1)).unwrap(), old_other_occlusion);
+        assert_eq!(std::fs::read(crate::project::layer_path(&dir, base)).unwrap(), old_active_color);
+        assert_eq!(std::fs::read(&other_color_path).unwrap(), old_waiting_color);
+        assert_eq!(std::fs::read(&old_active_roughness_path).unwrap(), old_active_roughness);
+        // A different existing destination cannot inherit the previous folder's
+        // exact-owner receipt, even if an older map already occupies that path.
+        let copy = dir.join("fixture-copy");
+        std::fs::create_dir_all(copy.join("maps")).unwrap();
+        crate::project::write_png(&copy.join("maps/0-normal.png"), 64, 64, &old[0][0], &[]).unwrap();
+        again.save(copy.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(crate::project::read_png(&copy.join("maps/0-normal.png"), 64, 64).unwrap(), next[0]);
+        assert_eq!(crate::project::read_png(&copy.join("maps/0-occlusion.png"), 64, 64).unwrap(), next[1]);
+        assert_eq!(std::fs::read(map_path(1, 0)).unwrap(), marked, "the original untouched PNG remains exact");
+        drop(again);
+
+        let reopened = CanvasSession::open(path).unwrap();
+        assert_eq!((reopened.texture_set(), reopened.model_channel()), (1, 0));
+        assert_eq!(reopened.active_submeshes(), [1]);
+        let st = reopened.shared.lock();
+        let maps = &st.scene.as_ref().unwrap().surface_maps;
+        for (part, pair) in maps.iter().enumerate() {
+            for (kind, map) in pair.iter().enumerate() {
+                let want = if part == 0 { &next[kind] } else { &old[part][kind] };
+                assert_eq!(map.as_deref(), Some(want), "actual reopened raw map {part}/{kind}");
+            }
+        }
+    }
+
     #[test]
     fn a_models_normal_and_occlusion_maps_are_kept_and_exported() {
         let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
@@ -6188,6 +6383,26 @@ f 1/1 2/2",
             return;
         }
         frame(&s, 200);
+        dab(&s);
+        let history = || {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step())
+        };
+        let before = history();
+        assert!(before.3.is_some(), "genuine pre-existing paint undo");
+        let edits = s.edits();
+        assert!(s.set_model_texture(0, 3, [142, 116, 252, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 4, [173, 173, 173, 255].repeat(64 * 64)));
+        assert_eq!(s.edits(), edits + 2);
+        assert_eq!(history(), before, "surface map edits must not add or consume a paint step");
+        assert!(s.undo().is_some());
+        {
+            let st = s.shared.lock();
+            let maps = &st.scene.as_ref().unwrap().surface_maps;
+            assert_eq!(maps[0][0].as_deref().map(|m| m[..4].to_vec()), Some(vec![142, 116, 252, 255]));
+            assert_eq!(maps[0][1].as_deref().map(|m| m[..4].to_vec()), Some(vec![173, 173, 173, 255]));
+        }
         let set = super::file_stem(&s.model_info().unwrap().texture_sets[0], "Material");
         let dir = std::env::temp_dir().join(format!("procraft-maps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6211,8 +6426,8 @@ f 1/1 2/2",
         assert!(dir.join("a").join("maps").join("0-normal.png").exists());
         let again = CanvasSession::open(dir.join("a").to_string_lossy().into_owned()).unwrap();
         let kept = again.shared.lock().scene.as_ref().unwrap().surface_maps.clone();
-        assert_eq!(kept[0][0].as_deref().map(|m| m[..4].to_vec()), Some(vec![128, 128, 255, 255]));
-        assert_eq!(kept[0][1].as_deref().map(|m| m[..4].to_vec()), Some(vec![200, 200, 200, 255]));
+        assert_eq!(kept[0][0].as_deref().map(|m| m[..4].to_vec()), Some(vec![142, 116, 252, 255]));
+        assert_eq!(kept[0][1].as_deref().map(|m| m[..4].to_vec()), Some(vec![173, 173, 173, 255]));
         // a USDZ carries them, and brings them in again
         let usdz = dir.join("cube.usdz");
         s.export_model_usdz(usdz.to_string_lossy().into_owned()).unwrap();
