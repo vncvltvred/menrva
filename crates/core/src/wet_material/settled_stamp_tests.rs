@@ -26,42 +26,68 @@ fn samples()->Vec<Sample>{
         time_ms:100.+f64::from(i/2)*8., // duplicate times and actual order
     }).collect()
 }
+fn compare_settled_engine_fixture(settings:WetSettings,pointer:Pointer,input:InputSettings,a:&[Sample])->(usize,usize){
+    let mut earlier=builder(settings,14.,pointer,input.clone());
+    let mut quiet=builder(settings,14.,pointer,input);
+    let(mut prior_counts,mut actual_counts)=(Vec::new(),Vec::new());
+    let mut provisional=0usize;
+    let before=settled_material_stamps(&mut earlier,a,|b,s|{
+        assert_eq!(s.len(),1);
+        provisional+=b.add(s).len();prior_counts.push(b.stamp_count());
+    }).unwrap();
+    let after=settled_material_stamps(&mut quiet,a,|b,s|{
+        assert_eq!(s.len(),1);
+        b.add_quietly(s);actual_counts.push(b.stamp_count());
+    }).unwrap();
+    assert_eq!(prior_counts,actual_counts);
+    assert_eq!(prior_counts.len(),a.len());
+    assert_eq!(before,after);
+    assert_eq!(before.iter().map(bits).collect::<Vec<_>>(),after.iter().map(bits).collect::<Vec<_>>());
+    assert_eq!(quiet.bounds(),earlier.bounds());assert_eq!(quiet.length().to_bits(),earlier.length().to_bits());
+    if settings.continuous_contact{
+        assert_eq!(earlier.settled_oil_footprints().unwrap(),quiet.settled_oil_footprints().unwrap());
+    }
+    (provisional,before.len())
+}
+
 #[test]
 fn wet_settled_stamp_quiet_exact_every_engine_field_and_footprint(){
     let input=InputSettings{stabilization:0.18,motion_filtering:0.22,pressure_smoothing:0.26,..InputSettings::default()};
-    let mut count=0;
+    let modes=[(false,0),(true,0),(true,736)];
+    let mut a=samples();a.insert(7,Sample::at(Vec2::new(f32::NAN,0.),0.7,123.));
+    // Engine skips a nonfinite input in both sinks; native Pending separately
+    // refuses invalid mapped real input. Filtering/streamline may also hold
+    // the entire short input until finish, so add() need not emit a stamp.
+    let mut filtered_provisional=[0usize;3];
+    let mut filtered_final=[0usize;3];
+    let mut cases=0;
     for bristle in WetBristle::ALL{
-        for (enabled,strain) in [(false,0),(true,0),(true,736)]{
+        for (mode,(enabled,strain)) in modes.into_iter().enumerate(){
             for pointer in [Pointer::Stylus,Pointer::Finger,Pointer::Mouse]{
                 let settings=WetSettings{bristle,continuous_contact:enabled,ribbon_strain:strain,..WetSettings::default()};
-                let mut earlier=builder(settings,14.,pointer,input.clone());
-                let mut quiet=builder(settings,14.,pointer,input.clone());
-                let mut a=samples();a.insert(7,Sample::at(Vec2::new(f32::NAN,0.),0.7,123.));
-                // Engine skips a nonfinite input in both sinks; native
-                // Pending separately refuses invalid mapped real input.
-                let(mut prior_counts,mut actual_counts)=(Vec::new(),Vec::new());
-                let mut provisional=0usize;
-                let before=settled_material_stamps(&mut earlier,&a,|b,s|{
-                    assert_eq!(s.len(),1);
-                    provisional+=b.add(s).len();prior_counts.push(b.stamp_count());
-                }).unwrap();
-                let after=settled_material_stamps(&mut quiet,&a,|b,s|{
-                    assert_eq!(s.len(),1);
-                    b.add_quietly(s);actual_counts.push(b.stamp_count());
-                }).unwrap();
-                assert!(provisional>0);count+=provisional;
-                assert_eq!(prior_counts,actual_counts);
-                assert_eq!(prior_counts.len(),a.len());
-                assert_eq!(before,after);
-                assert_eq!(before.iter().map(bits).collect::<Vec<_>>(),after.iter().map(bits).collect::<Vec<_>>());
-                assert_eq!(quiet.bounds(),earlier.bounds());assert_eq!(quiet.length().to_bits(),earlier.length().to_bits());
-                if enabled{
-                    assert_eq!(earlier.settled_oil_footprints().unwrap(),quiet.settled_oil_footprints().unwrap());
-                }
+                let (provisional,settled)=compare_settled_engine_fixture(settings,pointer,input.clone(),&a);
+                filtered_provisional[mode]+=provisional;
+                filtered_final[mode]+=settled;
+                cases+=1;
             }
         }
     }
-    assert!(count>0);eprintln!("WET QUIET: exact final engine fixtures omit {count} original provisional stamp outputs");
+    assert_eq!(cases,27,"every original layout, mode and pointer combination");
+    assert!(filtered_final.into_iter().all(|n|n>0),"each mode has real final contact");
+
+    // Independent positive controls for avoided work: a longer moving pen
+    // with ordinary default input smoothing emits provisional output in each
+    // mode. Keep the same exact final-field, count and footprint comparisons.
+    let long:Vec<_>=(0..72).map(|i|Sample::at(Vec2::new(20.+i as f32*1.6,46.),0.85,100.+i as f64*8.)).collect();
+    let mut controls=[0usize;3];
+    for (mode,(enabled,strain)) in modes.into_iter().enumerate(){
+        let settings=WetSettings{bristle:WetBristle::Round,continuous_contact:enabled,ribbon_strain:strain,..WetSettings::default()};
+        let(provisional,settled)=compare_settled_engine_fixture(settings,Pointer::Stylus,InputSettings::default(),&long);
+        assert!(provisional>0&&settled>0,"long positive control mode {mode}");
+        controls[mode]=provisional;
+    }
+    eprintln!("WET QUIET: 27 exact original engine fixtures; filtered provisional {:?}, final {:?}; positive controls {:?}",
+        filtered_provisional,filtered_final,controls);
 }
 #[test]
 fn wet_settled_stamp_quiet_retains_per_sample_and_raster_sum_admission(){
