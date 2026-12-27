@@ -233,7 +233,7 @@ struct LightingStudio: View {
                 .foregroundStyle(studioTitle)
                 .lineLimit(1)
                 .accessibilityIdentifier("lighting.studio.title")
-                .accessibilityValue(Text(verbatim: "\(scene.lights.count)"))
+                .accessibilityValue(Text(verbatim: "\(scene.lights.count)")) // i18n: literal (numeric accessibility count)
                 .offset(x: 32, y: 27)
             HStack(spacing: 13) {
                 HStack(spacing: 0) {

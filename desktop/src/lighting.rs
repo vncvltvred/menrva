@@ -755,7 +755,7 @@ impl LightingStudio {
                 };
                 let (_viewport, _offset) = if body.height() < SETTINGS_BODY_HEIGHT - 0.01 {
                     let mut scroll = ScrollArea::vertical()
-                        .id_salt(("light settings rows", index))
+                        .id_salt(("light settings rows", index)) // i18n: literal (internal scroll owner)
                         .auto_shrink([false, false])
                         .min_scrolled_height(0.0)
                         .scroll_child_drags(true);

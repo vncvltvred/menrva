@@ -992,7 +992,7 @@ enum ScreenCapture {
             let session: CanvasSession
             if name == "model-light-settings" {
                 let obj = Data("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n".utf8)
-                guard let fixture = try? CanvasSession.openModel(file: obj, fileName: "sheet.obj", files: [], name: "Light Settings Fixture", textureSize: 64) else { return }
+                guard let fixture = try? CanvasSession.openModel(file: obj, fileName: "sheet.obj", files: [], name: "Light Settings Fixture", textureSize: 64) else { return } // i18n: literal (DEBUG-only test fixture title)
                 _ = fixture.loadModelTextures()
                 fixture.setModelLights(lights: [ModelLight(x: 0, y: 0, z: 0, hue: 0.23, saturation: 0.41, intensity: 0.67)])
                 session = fixture
