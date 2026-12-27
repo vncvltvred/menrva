@@ -730,10 +730,13 @@ def nix_checksum_fixtures(base):
     # are not that basename. Generate real GNU tagged rows for these too.
     selected = names["menrva"][0]
     unrelated = ("extra-" + selected, selected + ".sig", "*" + selected,
-                 "(" + selected + ")", "prefix " + selected + " suffix")
+                 "(" + selected + ")", "prefix " + selected + " suffix",
+                 "prefix \\ " + selected + " suffix", "prefix\n " + selected + " suffix",
+                 "prefix\r " + selected + " suffix", "prefix) = " + selected + " (suffix")
     for name in unrelated:
         (base / name).write_bytes(b"unrelated checksum subject")
     unrelated_tagged = subprocess.check_output(["sha256sum", "--tag", "--", *unrelated], cwd=base)
+    assert sum(row.startswith(b"\\SHA256 (") for row in unrelated_tagged.splitlines()) == 3
     source = base / "update.sh"
     shutil.copyfile(P.parent / "nix/update.sh", source)
     receipt = base / "release.json"
@@ -804,6 +807,11 @@ def nix_checksum_fixtures(base):
         ("unused-legacy-tagged-pair", new + old_tagged, "menrva"),
         ("unused-legacy-tagged-duplicate", new + old + old_tagged_row, "menrva"),
         ("unrelated-tagged-names", old + unrelated_tagged, "procraft"),
+        ("unclosed-unrelated-tagged-name",
+         old + b"SHA256 (prefix " + modern_x86 + b" suffix\n", "procraft"),
+        ("unclosed-escaped-unrelated-tagged-name",
+         old + b"\\SHA256 (prefix\\\\ " + modern_x86 + b" suffix\n", "procraft"),
+        ("unused-legacy-unclosed-tagged", new + b"SHA256 (" + old_x86 + b"\n", "menrva"),
         ("unrelated-stems", old + digest + b"  extra-" + modern_x86 + b"\n"
          + digest + b"  " + modern_x86 + b".sig\n"
          + b"unrelated malformed entry\n", "procraft"),
@@ -830,6 +838,10 @@ def nix_checksum_fixtures(base):
         "gnu-tagged": new_tagged_row,
         "gnu-tagged-missing-digest": b"SHA256 (" + modern_x86 + b") =\n",
         "gnu-tagged-missing-separator": b"SHA256 (" + modern_x86 + b")\n",
+        "gnu-tagged-unclosed-exact-name": b"SHA256 (" + modern_x86 + b"\n",
+        "gnu-tagged-unclosed-exact-name-no-eol": b"SHA256 (" + modern_x86,
+        "gnu-tagged-escaped-unclosed-exact-name": b"\\SHA256 (" + modern_x86 + b"\n",
+        "gnu-tagged-escaped-selected-name": b"\\" + new_tagged_row,
     }
     for label, row in malformed.items():
         run("no-legacy-fallback-" + label, old + row)
@@ -843,6 +855,9 @@ def nix_checksum_fixtures(base):
         ("tagged-legacy-pair-alone", old_tagged),
         ("tagged-legacy-duplicate", old + old_tagged_row),
         ("tagged-modern-second-architecture", old + new_tagged.splitlines()[1] + b"\n"),
+        ("unclosed-tagged-modern-second-architecture",
+         old + b"SHA256 (" + names["menrva"][1].encode() + b"\n"),
+        ("unclosed-tagged-legacy-duplicate", old + b"SHA256 (" + old_x86 + b"\n"),
         ("modern-missing-arch", new_row),
         ("legacy-missing-arch", old_row),
         ("mixed-incomplete-pairs", old_row + new.splitlines()[1] + b"\n"),

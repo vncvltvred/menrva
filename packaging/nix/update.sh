@@ -37,9 +37,12 @@ trap - EXIT
 checksum_line='^([0-9a-f]{64}) [ *](.+)$'
 # GNU --tag uses SHA256 (filename) = digest, which the producer does not
 # emit. Recognize the complete tagged filename as an unsupported candidate,
-# not as a digest or a loose token (a literal * or parentheses in another
-# tagged filename are not untagged-mode syntax).
-tagged_name='^[[:blank:]]*SHA256[[:blank:]]+\((.*)\)([[:blank:]]*=|[[:blank:]]*$)'
+# not as a digest or a loose token. GNU may prefix the line with a backslash
+# when escaping a filename containing a backslash, newline or carriage return.
+# Even an incomplete tagged record belongs to this grammar, not the
+# whitespace-token scan for malformed untagged records.
+tagged_prefix='^[[:blank:]]*(\\)?SHA256[[:blank:]]+\((.*)$'
+tagged_name='^(.*)\)([[:blank:]]*=|[[:blank:]]*$)'
 candidate() {
   case "$1" in
     "menrva-$VERSION-linux-x86_64.tar.gz"|"menrva-$VERSION-linux-aarch64.tar.gz"|\
@@ -50,8 +53,13 @@ candidate() {
 declare -A seen=() digests=() invalid=()
 while IFS= read -r line; do
   line="${line%$'\r'}"
-  if [[ "$line" =~ $tagged_name ]]; then
-    file="${BASH_REMATCH[1]}"
+  if [[ "$line" =~ $tagged_prefix ]]; then
+    file="${BASH_REMATCH[2]}"
+    if [[ "$file" =~ $tagged_name ]]; then
+      file="${BASH_REMATCH[1]}"
+    fi
+    # With no complete closing delimiter, only an exact remaining basename
+    # identifies a candidate; do not guess the subject from internal words.
     if candidate "$file"; then
       seen["$file"]=1
       invalid["$file"]=1
