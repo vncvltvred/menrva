@@ -65,9 +65,10 @@ jobs:
       - name: Linux desktop integration (isolated XDG, real GLib)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream python3-yaml
           python3 packaging/linux/desktop-integration-test.py
           python3 -B packaging/linux/appstream-test.py --native
+          /usr/bin/python3 -B packaging/linux/snap/output-test.py
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter

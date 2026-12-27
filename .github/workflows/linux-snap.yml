@@ -31,7 +31,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .menrva-workflow-admission
-          sparse-checkout: packaging/linux/release_input.py
+          sparse-checkout: |
+            packaging/linux/release_input.py
+            packaging/linux/snap/verify-output.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Admit pinned release payload
@@ -65,18 +67,77 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools python3-yaml
+          verifier="$GITHUB_WORKSPACE/.menrva-workflow-admission/packaging/linux/snap/verify-output.py"
+          snap_state() {
+            # Include inactive revisions; a failed query is not absence.
+            curl --fail --silent --show-error --max-time 30 --noproxy '*' --unix-socket /run/snapd.socket \
+              'http://localhost/v2/snaps?select=all&snaps=menrva'
+          }
+          require_absent() {
+            snap_state | /usr/bin/python3 -B "$verifier" absent
+          }
+          require_absent
           sudo snap install snapcraft --classic
           snap version > artifacts/snapd-version.txt
           snapcraft version > artifacts/snapcraft-version.txt
-          cd recipe
-          snapcraft pack --destructive-mode --output "$GITHUB_WORKSPACE/artifacts/menrva-$MENRVA_SNAP_VERSION-$ARCH.snap"
-          cd "$GITHUB_WORKSPACE"
-          sudo snap install --dangerous "artifacts/menrva-$MENRVA_SNAP_VERSION-$ARCH.snap"
-          trap 'sudo snap remove --purge menrva' EXIT
+          bundle="$GITHUB_WORKSPACE/artifacts/menrva-$MENRVA_SNAP_VERSION-$ARCH.snap"
+          [[ ! -e "$bundle" && ! -L "$bundle" ]]
+          (cd recipe && snapcraft pack --destructive-mode --output "$bundle")
+          [[ -f "$bundle" && ! -L "$bundle" && -s "$bundle" ]]
+          unsquashfs -cat "$bundle" meta/snap.yaml > artifacts/snap-metadata.yaml
+          /usr/bin/python3 -B "$verifier" packed "$MENRVA_SNAP_VERSION" "$ARCH" < artifacts/snap-metadata.yaml
+          packed_sum="$(sha256sum < "$bundle")"
+          packed_sha="${packed_sum%% *}"
+          [[ "$packed_sha" =~ ^[0-9a-f]{64}$ && "$packed_sum" == "$packed_sha  -" ]]
+          require_absent
+          owned_revision=""
+          qualify_active() {
+            local revision path observed
+            revision="$(snap_state | /usr/bin/python3 -B "$verifier" active "$MENRVA_SNAP_VERSION")" || return 1
+            if [[ -n "$owned_revision" && "$revision" != "$owned_revision" ]]; then
+              echo 'Active Menrva revision changed' >&2
+              return 1
+            fi
+            path="/var/lib/snapd/snaps/menrva_$revision.snap"
+            observed="$(sudo sha256sum -- "$path")" || return 1
+            if [[ "$observed" != "$packed_sha  $path" ]]; then
+              echo 'Installed Snap bytes do not match the built package' >&2
+              return 1
+            fi
+            printf '%s\n' "$revision"
+          }
+          sudo snap install --dangerous "$bundle"
+          owned_revision="$(qualify_active)"
+          cleanup_owned() {
+            local status=$?
+            trap - EXIT
+            # snap remove --revision cannot remove an active revision.
+            # Purge the name only when the same sole local revision and
+            # backing bytes are still observed on this disposable runner.
+            if qualify_active >/dev/null; then
+              sudo snap remove --purge menrva && require_absent || status=1
+            else
+              echo 'Menrva installation changed; leaving it untouched' >&2
+              status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup_owned EXIT
           snap list menrva > artifacts/installed-package.txt
           snap connections menrva > artifacts/connections.txt
           snap run menrva --verify-release "$MENRVA_SNAP_VERSION"
-          printf 'Native private unsigned Snap build, strict installation and exact release-version check passed. GUI, GPU and helper closure remain unqualified.\n' > artifacts/qualification.txt
+          qualify_active >/dev/null
+          test "$(sha256sum < "$bundle")" = "$packed_sum"
+          # Ownership was just rechecked. Remove once; failure is not qualified.
+          trap - EXIT
+          sudo snap remove --purge menrva
+          require_absent
+          printf '%s\n' "$owned_revision" > artifacts/installed-revision.txt
+          printf '%s\n' "$packed_sha" > artifacts/snap-sha256.txt
+          printf 'Native private unsigned Snap build, strict installation of the exact package and exact release-version check passed. GUI, GPU and helper closure remain unqualified.\n' > artifacts/qualification.txt
       - uses: actions/upload-artifact@v4
         with:
           name: snap-baseline-${{ matrix.arch }}
