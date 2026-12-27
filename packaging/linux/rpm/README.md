@@ -8,7 +8,8 @@ python3 packaging/linux/rpm/build.py --version 1.2.3 --arch x86_64 \
 `--check` validates metadata and payload without compiling or installing.
 Before the build, RPM's spec query resolves the exact native distribution release
 suffix, and before output publication both binary headers and standard filenames
-must match that version, release and architecture. Unexpected or incomplete pairs
+must match that version, release and architecture, with the recipe's zero
+epoch (omitted and explicit zero are equivalent). Unexpected or incomplete pairs
 are refused. The main app and optional same-version WebKit adapter are separate packages;
 restart Menrva after installing the adapter. The RPM owns neither the historical
 `procraft` executable nor its old desktop file. Existing artwork format remains.

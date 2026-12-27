@@ -8,7 +8,9 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from release_input import ARCH, EDGES, checksum, digest, inspect
 
 RPM_NAMES = {"menrva", "menrva-webview"}
-RPM_QUERY = r"%{NAME}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"
+# EPOCHNUM normalizes absent and explicit zero epochs. The Menrva recipe
+# deliberately has no nonzero epoch; it must not acquire one in a rebuild.
+RPM_QUERY = r"%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"
 
 def version_info(version):
     m=re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9]+)*)?",version)
@@ -17,7 +19,7 @@ def version_info(version):
 
 def query_rows(command):
     rows = [tuple(line.split("\t")) for line in subprocess.check_output(command, text=True).splitlines()]
-    if any(len(row) != 4 or not all(row) for row in rows):
+    if any(len(row) != 5 or not all(row) for row in rows):
         raise ValueError("malformed RPM header query")
     return rows
 
@@ -28,12 +30,13 @@ def expected_release(spec, options, version, arch):
     rows = query_rows(["rpmspec", "-q", "--rpms", "--qf", RPM_QUERY, *options, str(spec)])
     if len(rows) != 2 or {row[0] for row in rows} != RPM_NAMES:
         raise ValueError("spec does not describe the expected RPM pair")
-    releases = {release for _, _, release, _ in rows}
+    releases = {release for _, _, _, release, _ in rows}
     if (len(releases) != 1 or
-            any(ver != version or target != arch for _, ver, _, target in rows) or
-            not re.fullmatch(r"[A-Za-z0-9._+~^]+", rows[0][2])):
-        raise ValueError("unexpected RPM spec version, release or architecture")
-    return rows[0][2]
+            any(epoch != "0" or ver != version or target != arch
+                for _, epoch, ver, _, target in rows) or
+            not re.fullmatch(r"[A-Za-z0-9._+~^]+", rows[0][3])):
+        raise ValueError("unexpected RPM spec epoch, version, release or architecture")
+    return rows[0][3]
 
 
 def verify_rpm_pair(paths, version, release, arch):
@@ -44,8 +47,9 @@ def verify_rpm_pair(paths, version, release, arch):
         rows = query_rows(["rpm", "-qp", "--qf", RPM_QUERY, str(f)])
         if len(rows) != 1:
             raise ValueError("expected exactly one RPM package header")
-        name, ver, rel, target = rows[0]
-        if name in names or name not in RPM_NAMES or (ver, rel, target) != (version, release, arch):
+        name, epoch, ver, rel, target = rows[0]
+        if (name in names or name not in RPM_NAMES or
+                (epoch, ver, rel, target) != ("0", version, release, arch)):
             raise ValueError(f"unexpected RPM header: {f.name}")
         expected = f"{name}-{version}-{release}.{arch}.rpm"
         if f.name != expected:

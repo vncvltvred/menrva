@@ -50,15 +50,15 @@ with tempfile.TemporaryDirectory() as temp:
     create()
     sums.write_text(m.digest(archive)+"  "+archive.name+"\n")
     v=m.version_info(version)
-    query_format=r"%{NAME}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"
-    def row(name, release, arch="x86_64", ver=v):
-        return (name, ver, release, arch)
+    query_format=r"%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"
+    def row(name, release, arch="x86_64", ver=v, epoch="0"):
+        return (name, epoch, ver, release, arch)
     def encode(*rows):
         return "".join("\t".join(fields)+"\n" for fields in rows)
     def pair(release, arch="x86_64"):
         return [row(name, release, arch) for name in ("menrva", "menrva-webview")]
     def artifact(fields, filename=None):
-        name, ver, rel, arch=fields
+        name, _, ver, rel, arch=fields
         return (filename or f"{name}-{ver}-{rel}.{arch}.rpm", encode(fields))
     def attempt(label, expected, produced, success=False, preflight_failure=False):
         out=t/label
@@ -120,6 +120,14 @@ with tempfile.TemporaryDirectory() as temp:
         cases+=1
     fields=pair("1.fc43"); expected=encode(*fields); good=[artifact(x) for x in fields]
     for label, produced in {
+        # A nonzero epoch changes upgrade ordering without changing any
+        # of the otherwise-correct versioned artifact names.
+        "wrong-epoch-both":[artifact(row(name,"1.fc43",epoch="1")) for name in m.RPM_NAMES],
+        "wrong-epoch-webview":[good[0],artifact(row("menrva-webview","1.fc43",epoch="1"))],
+        "wrong-epoch-main":[artifact(row("menrva","1.fc43",epoch="99")),good[1]],
+        "missing-epoch":[good[0],artifact(row("menrva-webview","1.fc43",epoch=""))],
+        "unavailable-epoch":[good[0],artifact(row("menrva-webview","1.fc43",epoch="(none)"))],
+        "malformed-epoch":[good[0],artifact(row("menrva-webview","1.fc43",epoch="-1"))],
         "wrong-release-both":[artifact(x) for x in pair("999.fc43")],
         "wrong-release-webview":[good[0],artifact(row("menrva-webview","1.fc42"))],
         "wrong-basename":[good[0],artifact(fields[1],"unexpected.rpm")],
@@ -138,6 +146,10 @@ with tempfile.TemporaryDirectory() as temp:
         attempt(label,expected,produced)
         cases+=1
     for label, invalid in {
+        "spec-nonzero-epoch":encode(*(row(name,"1.fc43",epoch="1") for name in m.RPM_NAMES)),
+        "spec-mismatched-epoch":encode(fields[0],row("menrva-webview","1.fc43",epoch="1")),
+        "spec-missing-epoch":encode(fields[0],row("menrva-webview","1.fc43",epoch="")),
+        "spec-unavailable-epoch":encode(fields[0],row("menrva-webview","1.fc43",epoch="(none)")),
         "spec-mismatched-release":encode(fields[0],row("menrva-webview","1.fc42")),
         "spec-bad-release":encode(*pair("../bad")),
         "spec-wrong-arch":encode(*pair("1.fc43","aarch64")),
