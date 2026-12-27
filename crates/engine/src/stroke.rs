@@ -875,6 +875,62 @@ impl Averaged {
     }
 }
 
+// Same-artifact source-work witness. Counts only the actual lane Vecs in
+// average_to and their capacities, not allocator overhead or timing.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct MotionWindowWork {
+    force_vec: bool,
+    one_calls: usize,
+    multi_calls: usize,
+    direct_calls: usize,
+    windows: usize,
+    lane_reads: usize,
+    single_lane_reads: usize,
+    vectors: usize,
+    materialized_lanes: usize,
+    vector_bytes: usize,
+    single_vector_bytes: usize,
+    multi_vectors: usize,
+    multi_materialized: usize,
+    multi_vector_bytes: usize,
+}
+#[cfg(test)]
+std::thread_local! {
+    static MOTION_WINDOW_WORK: std::cell::Cell<Option<MotionWindowWork>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn note_motion_windows(single: bool, reads: usize, windows: usize, vector_capacity: Option<usize>) {
+    MOTION_WINDOW_WORK.with(|probe| {
+        let Some(mut work) = probe.get() else { return };
+        work.windows += windows;
+        work.lane_reads += reads;
+        if single {
+            work.one_calls += 1;
+            work.single_lane_reads += reads;
+        } else {
+            work.multi_calls += 1;
+        }
+        if let Some(capacity) = vector_capacity {
+            let bytes = capacity * std::mem::size_of::<[f32; 8]>();
+            work.vectors += 1;
+            work.materialized_lanes += reads;
+            work.vector_bytes += bytes;
+            if single {
+                work.single_vector_bytes += bytes;
+            } else {
+                work.multi_vectors += 1;
+                work.multi_materialized += reads;
+                work.multi_vector_bytes += bytes;
+            }
+        } else {
+            work.direct_calls += 1;
+        }
+        probe.set(Some(work));
+    });
+}
+
 /// Streamline is tuned for input at this interval; other rates are scaled to match.
 const REFERENCE_INTERVAL_MS: f64 = 1000.0 / 120.0;
 /// The most samples at the tuned rate one sample stands for (after a pause, the filters catch up
@@ -2815,7 +2871,43 @@ impl StrokeBuilder {
         let mut i = self.averaged.settled;
         let Some(weights) = self.weights.clone().filter(|w| !w.is_empty() && i < to) else { return };
         let (from, end) = (self.averaged.place(i) - half as isize, self.averaged.place(to - 1) + half as isize);
+        // One output point and its exact odd kernel: none of these lanes
+        // can be reused by another window. Visit them in the same order,
+        // with the same eight multiply/adds per weight; finish the sum
+        // before any mutation of the stroke, exactly like the Vec route.
+        let single = i == to - 1 && weights.len() % 2 == 1 && weights.len() / 2 == half;
+        #[cfg(not(test))]
+        let direct = single;
+        #[cfg(test)]
+        let direct = single && !MOTION_WINDOW_WORK.with(|probe| probe.get().is_some_and(|work| work.force_vec));
+        if direct {
+            let mut sum = [0.0f32; 8];
+            #[cfg(test)]
+            let mut reads = 0;
+            for (w, j) in weights.iter().zip(from..=end) {
+                let point = self.averaged.lanes(j);
+                for (s, v) in sum.iter_mut().zip(&point) {
+                    *s += w * v;
+                }
+                #[cfg(test)]
+                {
+                    reads += 1;
+                }
+            }
+            #[cfg(test)]
+            note_motion_windows(single, reads, 1, None);
+            if let Some(next) = self.averaged.at_lanes(i, sum) {
+                let next = self.still_where_it_was(&self.averaged, next);
+                self.go_on(next, Some(interval), false, 1.0, out);
+            }
+            self.averaged.settled = i + 1;
+            return;
+        }
+        // Several windows share lanes; retain the original materialization
+        // and accumulation for that route (and the same-artifact old test).
         let lanes: Vec<[f32; 8]> = (from..=end).map(|j| self.averaged.lanes(j)).collect();
+        #[cfg(test)]
+        note_motion_windows(single, lanes.len(), lanes.windows(weights.len()).len(), Some(lanes.capacity()));
         for around in lanes.windows(weights.len()) {
             let mut sum = [0.0f32; 8];
             for (w, point) in weights.iter().zip(around) {
@@ -7854,6 +7946,257 @@ mod tests {
         let ahead = b.preview(&[Sample::at(Vec2::new(80.0, 50.0), 1.0, 100.0)]);
         assert!(!ahead.is_empty());
         assert_eq!(b.stamp_count(), before);
+    }
+
+    // Every floating member of a native Stamp is compared by bits (not an
+    // epsilon, and not only the center). Compare the option discriminants
+    // and ordinary nonfloating members as well.
+    fn assert_motion_stamp_bits(a: &Stamp, b: &Stamp) {
+        let bits = |s: &Stamp| {
+            [
+                s.center.x,
+                s.center.y,
+                s.radius,
+                s.alpha,
+                s.angle,
+                s.roundness,
+                s.grain_offset.x,
+                s.grain_offset.y,
+                s.grain_turn,
+                s.grain_press,
+                s.grain_bleed,
+                s.tint.hue,
+                s.tint.saturation[0],
+                s.tint.saturation[1],
+                s.tint.brightness[0],
+                s.tint.brightness[1],
+                s.secondary,
+                s.grain_depth,
+                s.grain_size,
+                s.gradation,
+                s.taper,
+                s.transfer,
+                s.attack,
+                s.distance,
+                s.overlap,
+                s.lightness,
+                s.threshold[0],
+                s.threshold[1],
+            ]
+            .map(f32::to_bits)
+        };
+        assert_eq!(bits(a), bits(b));
+        assert_eq!(a.wet.map(f32::to_bits), b.wet.map(f32::to_bits));
+        assert_eq!(a.time_ms.to_bits(), b.time_ms.to_bits());
+        assert_eq!(
+            (a.flip, a.grain_mirrored, a.tip, a.copy, a.behind),
+            (b.flip, b.grain_mirrored, b.tip, b.copy, b.behind)
+        );
+        match (a.pick_up, b.pick_up) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(
+                    [a.paint_share, a.thin, a.blur, a.sharpen].map(f32::to_bits),
+                    [b.paint_share, b.thin, b.blur, b.sharpen].map(f32::to_bits)
+                );
+                assert_eq!(a.paint.map(|v| v.map(f32::to_bits)), b.paint.map(|v| v.map(f32::to_bits)));
+                assert_eq!(a.dull.map(|(v, flag)| (v.to_bits(), flag)), b.dull.map(|(v, flag)| (v.to_bits(), flag)));
+                assert_eq!(a.height.map(f32::to_bits), b.height.map(f32::to_bits));
+                assert_eq!(a.from.map(|v| v.map(f32::to_bits)), b.from.map(|v| v.map(f32::to_bits)));
+                assert_eq!((a.clear, a.over, a.here, a.before), (b.clear, b.over, b.here, b.before));
+                let warp = |w: Warp| (w.kind, w.amount.to_bits(), w.shift.map(f32::to_bits), w.nearest);
+                assert_eq!(a.warp.map(warp), b.warp.map(warp));
+            }
+            _ => panic!("different native pickup ownership"),
+        }
+    }
+
+    fn assert_motion_trace_bits(a: &[Stamp], b: &[Stamp]) {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert_motion_stamp_bits(a, b);
+        }
+    }
+
+    fn with_motion_window_work<R>(force_vec: bool, run: impl FnOnce() -> R) -> (R, MotionWindowWork) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                MOTION_WINDOW_WORK.with(|probe| probe.set(None));
+            }
+        }
+        MOTION_WINDOW_WORK.with(|probe| {
+            assert!(probe.get().is_none());
+            probe.set(Some(MotionWindowWork { force_vec, ..MotionWindowWork::default() }));
+        });
+        let _reset = Reset;
+        let value = run();
+        let work = MOTION_WINDOW_WORK.with(|probe| probe.get().unwrap());
+        (value, work)
+    }
+
+    #[test]
+    fn native_motion_filter_single_window_streams_identical_stamp_bits_and_retains_multi_windows() {
+        struct Trace {
+            handed: Vec<Vec<Stamp>>,
+            previews: Vec<Vec<Stamp>>,
+            final_stamps: Vec<Stamp>,
+            mirrored: bool,
+        }
+        // Long real inputs even for the largest 1025-weight kernel. The final
+        // portion includes native-rate, faster, late, and batched timestamps.
+        fn samples(pointer: Pointer, stationary: bool) -> Vec<Sample> {
+            let interval = 1000.0 / if pointer.has_pressure() { PEN_RATE } else { FINGER_RATE };
+            let mut ms = 1200.0;
+            (0..840)
+                .map(|i| {
+                    if i != 0 {
+                        ms += if stationary || i < 620 {
+                            interval
+                        } else {
+                            [interval, 0.0, interval / 3.0, interval, interval * 3.0, 17.0, 49.0][i % 7]
+                        };
+                    }
+                    let pos = if stationary {
+                        Vec2::new(123.5, -17.25)
+                    } else {
+                        Vec2::new(
+                            36.0 + i as f32 * 0.72,
+                            95.0 + ((i % 13) as f32 - 6.0) * 0.4 + (i as f32 / 35.0).sin() * 15.0,
+                        )
+                    };
+                    Sample {
+                        pos,
+                        pressure: 0.08 + ((i * 37) % 83) as f32 / 100.0,
+                        tilt: 0.13 + (i % 29) as f32 * 0.019,
+                        azimuth: (i % 41) as f32 * 0.13,
+                        roll: (i % 37) as f32 * -0.08,
+                        time_ms: ms,
+                    }
+                })
+                .collect()
+        }
+        fn trace(pointer: Pointer, stationary: bool, tip_attached: bool, amount: f32, samples: &[Sample]) -> Trace {
+            let mut brush = plain();
+            // Explicitly turn off brush-local motion filtering; the tested
+            // app-control amount, including zero, is the actual admitted one.
+            for (key, value) in [
+                ("motion_filtering", 0.0),
+                ("motion_expression", 0.0),
+                ("pressure_size", 0.75),
+                ("pressure_opacity", 0.45),
+                ("pressure_flow", 0.5),
+                ("pressure_bleed", 0.7),
+                ("pressure_roundness", 0.35),
+                ("input_style", 2.0),
+                ("relative_to_stroke", 1.0),
+                ("shape_rotation", 0.4),
+            ] {
+                brush.set_setting(key, value);
+            }
+            if !stationary {
+                for (key, value) in [
+                    ("pen_taper_start", 0.28),
+                    ("pen_taper_end", 0.43),
+                    ("pen_taper_size", 0.6),
+                    ("pen_taper_opacity", 0.55),
+                    ("touch_taper_start", 0.3),
+                    ("touch_taper_end", 0.5),
+                    ("touch_taper_size", 0.6),
+                ] {
+                    brush.set_setting(key, value);
+                }
+            }
+            let input = InputSettings {
+                motion_filtering: amount,
+                motion_expression: if stationary { 0.0 } else { 0.6 },
+                stabilization: if stationary { 0.0 } else { 0.18 },
+                pressure_smoothing: 0.31,
+                tip_attached,
+                ..InputSettings::default()
+            };
+            let mut stroke = StrokeBuilder::with_seed(brush, 12.0, pointer, 0x1234_5678).with_input(input);
+            let mut handed = Vec::new();
+            let mut previews = Vec::new();
+            let mut at = 0;
+            let mut event = 0;
+            while at < samples.len() {
+                let size = if stationary { 1 } else { [1, 2, 9, 4, 1, 13][event % 6] };
+                let end = (at + size).min(samples.len());
+                handed.push(stroke.add(&samples[at..end]));
+                if at == 0 || (at < 720 && end >= 720) {
+                    // Also compare actual finite-tail prediction, without
+                    // replacing the authoritative incoming samples.
+                    previews.push(stroke.preview(&[]));
+                }
+                at = end;
+                event += 1;
+            }
+            let mirrored = stroke.averaged.mirrored;
+            let final_stamps = stroke.finish();
+            Trace { handed, previews, final_stamps, mirrored }
+        }
+        let mut avoided = 0;
+        let mut avoided_lanes = 0;
+        let mut avoided_bytes = 0;
+        for amount in [0.0, 0.25, 1.0] {
+            for tip_attached in [true, false] {
+                for (pointer, stationary) in
+                    [(Pointer::Stylus, true), (Pointer::Stylus, false), (Pointer::Finger, false)]
+                {
+                    let input = samples(pointer, stationary);
+                    let (new, yes) =
+                        with_motion_window_work(false, || trace(pointer, stationary, tip_attached, amount, &input));
+                    let (old, no) =
+                        with_motion_window_work(true, || trace(pointer, stationary, tip_attached, amount, &input));
+                    assert_eq!(new.mirrored, old.mirrored);
+                    assert_eq!(new.mirrored, !tip_attached && amount > 0.0);
+                    assert_eq!(new.handed.len(), old.handed.len());
+                    for (a, b) in new.handed.iter().zip(&old.handed) {
+                        assert_motion_trace_bits(a, b);
+                    }
+                    assert_eq!(new.previews.len(), old.previews.len());
+                    for (a, b) in new.previews.iter().zip(&old.previews) {
+                        assert_motion_trace_bits(a, b);
+                    }
+                    assert!(!new.final_stamps.is_empty(), "actual final native marks");
+                    assert_motion_trace_bits(&new.final_stamps, &old.final_stamps);
+                    if stationary {
+                        assert!(
+                            new.final_stamps.iter().all(|s| s.center.x.to_bits() == 123.5f32.to_bits()
+                                && s.center.y.to_bits() == (-17.25f32).to_bits()),
+                            "a stationary pen never moves by filter rounding"
+                        );
+                    }
+                    assert_eq!(
+                        (yes.one_calls, yes.multi_calls, yes.windows, yes.lane_reads, yes.single_lane_reads),
+                        (no.one_calls, no.multi_calls, no.windows, no.lane_reads, no.single_lane_reads)
+                    );
+                    assert_eq!(
+                        (yes.multi_vectors, yes.multi_materialized, yes.multi_vector_bytes),
+                        (no.multi_vectors, no.multi_materialized, no.multi_vector_bytes)
+                    );
+                    assert_eq!(no.direct_calls, 0);
+                    if amount == 0.0 {
+                        assert_eq!(yes.one_calls + yes.multi_calls, 0, "filter-off control");
+                        assert_eq!(yes.vectors + no.vectors, 0);
+                    } else {
+                        assert!(yes.one_calls > 0 && yes.multi_calls > 0, "exercise both native paths incl. end");
+                        assert_eq!(yes.direct_calls, yes.one_calls);
+                        assert_eq!(no.vectors - yes.vectors, yes.one_calls);
+                        assert_eq!(no.materialized_lanes - yes.materialized_lanes, yes.single_lane_reads);
+                        assert_eq!(no.vector_bytes - yes.vector_bytes, no.single_vector_bytes);
+                        avoided += no.vectors - yes.vectors;
+                        avoided_lanes += no.materialized_lanes - yes.materialized_lanes;
+                        avoided_bytes += no.vector_bytes - yes.vector_bytes;
+                    }
+                }
+            }
+        }
+        assert!(avoided > 0);
+        eprintln!(
+            "NATIVE MOTION WINDOW exact old/new stamps: avoided {avoided} lane Vecs, {avoided_lanes} materialized lanes, {avoided_bytes} cumulative Vec capacity bytes"
+        );
     }
 
     #[test]
