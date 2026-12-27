@@ -440,7 +440,10 @@ pub use gestures::{
     gesture_options, gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
     modify_lit, stroke_turned_notice, tool_after_pick,
 };
-pub use gradients::{GradientInfo, GradientStop, Gradients, colour_at as gradient_colour_at, gradient_preview_row};
+pub use gradients::{
+    GradientEditSnapshot, GradientInfo, GradientStop, GradientStopColourEdit, Gradients,
+    colour_at as gradient_colour_at, gradient_preview_row,
+};
 pub use guide::{GuideInfo, GuideSliderField, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use history_steps::localized_history_step_name;

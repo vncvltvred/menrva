@@ -10,7 +10,7 @@ use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use menrva_core::{AdjustShown, CanvasSession, GradientInfo, Gradients};
+use menrva_core::{AdjustShown, CanvasSession, GradientEditSnapshot, GradientInfo, GradientStopColourEdit, Gradients};
 use menrva_engine::profile::Profile;
 
 use crate::compact_colours::{CompactColours, Picked};
@@ -52,9 +52,8 @@ pub struct GradientMap {
     /// The hold menu, and what it is for (and where that is).
     menu: menu::Menu,
     menu_for: Option<(Pressed, Rect)>,
-    /// A stop's colour being picked: the gradient's, the stop's, and the top of the stop, which
-    /// the picker's arrow points at.
-    colouring: Option<(u32, u32, CompactColours, Pos2)>,
+    /// A live stop-colour ticket, its picker, and the arrow's point.
+    colouring: Option<(GradientStopColourEdit, CompactColours, Pos2)>,
 }
 
 /// Encoded stop/sample coordinates as display sRGB for the desktop's egui surface.
@@ -105,7 +104,7 @@ fn strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32)
 
 impl GradientMap {
     pub(crate) fn takes_keys(&self) -> bool {
-        self.colouring.as_ref().is_some_and(|(_, _, picker, _)| picker.takes_keys())
+        self.colouring.as_ref().is_some_and(|(_, picker, _)| picker.takes_keys())
     }
     /// The panel, while Gradient Map is open.
     #[allow(clippy::too_many_arguments)]
@@ -126,7 +125,8 @@ impl GradientMap {
             pos2(screen.center().x - width / 2.0, screen.bottom() - PANEL_RISE - 159.0),
             vec2(width, 159.0),
         );
-        let list = gradients.list();
+        let snapshot = gradients.edit_snapshot();
+        let list = snapshot.entries();
         if shown.gradient == u32::MAX || self.editing.is_some_and(|i| i as usize >= list.len()) {
             self.editing = None;
         }
@@ -176,9 +176,9 @@ impl GradientMap {
                 }
             }
             let body = Rect::from_min_size(pos2(inner.left(), header.bottom() + 11.0), vec2(inner.width(), 81.0));
-            match self.editing.and_then(|i| list.get(i as usize).map(|g| (i, g))) {
-                Some((i, g)) => self.editor(ui, session, gradients, body, i, g),
-                None => self.cards(ui, session, gradients, body, &list, shown.gradient),
+            match self.editing.filter(|i| (*i as usize) < list.len()) {
+                Some(i) => self.editor(ui, session, gradients, body, i, &snapshot),
+                None => self.cards(ui, session, gradients, body, list, shown.gradient),
             }
         });
         self.hold_menu(ctx, look, session, gradients, shown, backdrops);
@@ -186,7 +186,13 @@ impl GradientMap {
             self.colouring = None;
         }
         // a stop's colour, over it and kept inside the window
-        if let Some((index, stop, pick, tip)) = &mut self.colouring {
+        if let Some((edit, pick, tip)) = &mut self.colouring {
+            // Never repaint an old picker using a newly reinterpreted stop.
+            if self.editing != Some(edit.index()) || !gradients.stop_colour_edit_current(edit) {
+                self.colouring = None;
+                ctx.request_repaint();
+                return;
+            }
             let size = pick.size();
             let left = (tip.x - size.x / 2.0).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
             let top = (tip.y - size.y).clamp(screen.top(), (screen.bottom() - size.y).max(screen.top()));
@@ -194,21 +200,22 @@ impl GradientMap {
             // The explicit nonlinear interpolation modes own the encoding
             // of their stops, independently of the document's colour space.
             // The legacy encoded/linear modes keep their previous canvas policy.
-            let p3 = match list.get(*index as usize) {
-                Some(g) if self.editing == Some(*index) && (*stop as usize) < g.stops.len() => match g.interpolation {
-                    2 => false,
-                    3 => true,
-                    _ => menrva_core::colours_in_p3(session.profile()),
-                },
-                _ => {
-                    self.colouring = None;
-                    return;
-                }
+            let p3 = match edit.interpolation() {
+                2 => false,
+                3 => true,
+                _ => menrva_core::colours_in_p3(session.profile()),
             };
             match pick.show(ctx, look, rect, tip.x, &colours.palettes, colours.harmony, p3) {
                 Some(Picked::Colour(rgb)) => {
-                    gradients.set_stop_colour(*index, *stop, rgb);
-                    session.adjustment_gradient(*index);
+                    // The library can change after this frame's precheck
+                    // and before a real pointer callback; compare and set
+                    // the exact owner under the native list lock.
+                    if gradients.set_stop_colour_checked(edit, rgb) {
+                        session.adjustment_gradient(edit.index());
+                    } else {
+                        self.colouring = None;
+                        ctx.request_repaint();
+                    }
                 }
                 Some(Picked::Closed) => self.colouring = None,
                 None => {}
@@ -306,8 +313,9 @@ impl GradientMap {
         gradients: &Gradients,
         body: Rect,
         index: u32,
-        g: &GradientInfo,
+        snapshot: &GradientEditSnapshot,
     ) {
+        let Some(g) = snapshot.entries().get(index as usize) else { return };
         ui.painter().rect_filled(body, 12, argb(EDITOR_CARD));
         let mode_width = 205.;
         let name_rect = Rect::from_min_size(body.min + vec2(14.0, 8.0), vec2(body.width() - 36.0 - mode_width, 28.0));
@@ -391,11 +399,17 @@ impl GradientMap {
         {
             match stop_at(p.x) {
                 Some(i) => {
-                    let s = g.stops.get(i as usize);
-                    // The editor owns the raw stop coordinates, not the clipped display pixel.
-                    let rgb = s.map_or(0, |s| s.rgb & 0xFF_FFFF);
-                    let tip = pos2(x_of(s.map_or(0.0, |s| s.position)), bar.center().y - r);
-                    self.colouring = Some((index, i, CompactColours::new(rgb, 0.5), tip));
+                    // The ticket belongs to the actual rendered revision and
+                    // raw stop, not the clipped display pixel or its position
+                    // in a later, possibly reordered library.
+                    self.colouring = snapshot
+                        .stop_colour_edit(index, i)
+                        .filter(|edit| gradients.stop_colour_edit_current(edit))
+                        .map(|edit| {
+                            let s = edit.expected();
+                            let tip = pos2(x_of(s.position), bar.center().y - r);
+                            (edit, CompactColours::new(s.rgb, 0.5), tip)
+                        });
                 }
                 None => {
                     gradients.add_stop(index, position_at(p.x));
@@ -615,7 +629,7 @@ mod interpolation_tests {
         let mut time = 0.;
         let mut frame = |editor: &mut GradientMap, events| {
             time += 1. / 60.;
-            let current = grades.list()[index as usize].clone();
+            let current = grades.edit_snapshot();
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
                 |ui| editor.editor(ui, &session, &grades, body, index, &current),
@@ -656,8 +670,8 @@ mod interpolation_tests {
         // coordinate even though the displayed disc is clipped to sRGB.
         frame(&mut editor, pointer(b, true));
         frame(&mut editor, pointer(b, false));
-        let (owner, stop, picker, _) = editor.colouring.as_ref().expect("actual stop tap opens picker");
-        assert_eq!((*owner, *stop, picker.rgb()), (index, 1, raw_b));
+        let (edit, picker, _) = editor.colouring.as_ref().expect("actual stop tap opens picker");
+        assert_eq!((edit.index(), edit.stop(), picker.rgb()), (index, 1, raw_b));
         assert_eq!(grades.list()[index as usize], original);
         editor.shut();
 
@@ -714,7 +728,7 @@ mod interpolation_tests {
             run(map, vec![]);
         }
         fn popup(map: &GradientMap, screen: Rect) -> Rect {
-            let (_, _, picker, tip) = map.colouring.as_ref().expect("actual stop popover");
+            let (_, picker, tip) = map.colouring.as_ref().expect("actual stop popover");
             let size = picker.size();
             Rect::from_min_size(
                 pos2(
@@ -779,8 +793,8 @@ mod interpolation_tests {
                 let stop =
                     out.shapes.iter().find_map(|s| stop_point(&s.shape, s.clip_rect, fill)).expect("real editor stop");
                 click(&mut frame, &mut map, stop);
-                let (owner, slot, picker, _) = map.colouring.as_ref().expect("opened actual seed");
-                assert_eq!((*owner, *slot, picker.rgb()), (index, 0, seed));
+                let (edit, picker, _) = map.colouring.as_ref().expect("opened actual seed");
+                assert_eq!((edit.index(), edit.stop(), picker.rgb(), edit.interpolation()), (index, 0, seed, mode));
                 let tab = harmony_tab(&map, screen);
                 click(&mut frame, &mut map, tab);
                 assert_eq!(
@@ -817,11 +831,35 @@ mod interpolation_tests {
                 let at = pos2(rect.left() + 10. + 240. * 0.8, wheel_top + 200. + 8. + 18.);
                 click(&mut frame, &mut map, at);
                 assert_eq!(library.list()[index as usize].stops[0].rgb, brightness_rgb, "mode {mode}, {profile:?}");
+                let mut expected = original.clone();
+                expected[index as usize].stops[0].rgb = brightness_rgb;
+                if mode == 3 && profile == Profile::Srgb {
+                    // A separate native caller switches the same preset's
+                    // basis while two live P3 edits remain in its popup.
+                    library.set_interpolation(index, 2);
+                    expected[index as usize].interpolation = 2;
+                    let bytes = std::fs::read(&file).unwrap();
+                    click(&mut frame, &mut map, at);
+                    assert!(map.colouring.is_none(), "the old-basis edit was dismissed");
+                    assert_eq!(library.list(), expected);
+                    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+                    // Reopen the actual stop in its new sRGB basis and
+                    // exercise two more ordinary live edits successfully.
+                    click(&mut frame, &mut map, stop);
+                    let (ticket, picker, _) = map.colouring.as_ref().expect("reopened current stop");
+                    assert_eq!((ticket.interpolation(), picker.rgb()), (2, 0xCC5252));
+                    let tab = harmony_tab(&map, screen);
+                    click(&mut frame, &mut map, tab);
+                    let rect = popup(&map, screen);
+                    let top = rect.top() + TITLE + 10.;
+                    click(&mut frame, &mut map, pos2(rect.left() + 190., top + 100.));
+                    assert_eq!(library.list()[index as usize].stops[0].rgb, 0xCD4147);
+                    click(&mut frame, &mut map, pos2(rect.left() + 10. + 240. * 0.8, top + 226.));
+                    expected[index as usize].stops[0].rgb = 0xDD464D;
+                }
                 click(&mut frame, &mut map, pos2(8., 8.));
                 assert!(map.colouring.is_none());
                 assert_eq!(map.editing, Some(index));
-                let mut expected = original.clone();
-                expected[index as usize].stops[0].rgb = brightness_rgb;
                 assert_eq!(library.list(), expected);
                 assert_eq!(Gradients::open(path).list(), expected);
                 assert_eq!(session.profile(), profile.name());

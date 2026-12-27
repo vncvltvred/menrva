@@ -162,10 +162,96 @@ pub struct Gradients {
     library: Arc<Library>,
 }
 
+/// A frame's exact native library revision. Private fields prevent a
+/// caller from substituting a different library or revision after rendering.
+pub struct GradientEditSnapshot {
+    owner: Arc<Library>,
+    generation: u64,
+    entries: Vec<GradientInfo>,
+}
+
+impl GradientEditSnapshot {
+    pub fn entries(&self) -> &[GradientInfo] {
+        &self.entries
+    }
+
+    /// Open a draft for the stop actually displayed by this snapshot.
+    pub fn stop_colour_edit(&self, index: u32, stop: u32) -> Option<GradientStopColourEdit> {
+        if self.generation == u64::MAX {
+            return None;
+        }
+        let gradient = self.entries.get(index as usize)?;
+        let expected = *gradient.stops.get(stop as usize)?;
+        if !(0.0..=1.0).contains(&expected.position) || expected.rgb > 0xFF_FFFF || gradient.interpolation > 3 {
+            return None;
+        }
+        Some(GradientStopColourEdit {
+            owner: self.owner.clone(),
+            generation: self.generation,
+            index,
+            stop,
+            interpolation: gradient.interpolation,
+            expected,
+        })
+    }
+}
+
+/// A Rust-native live stop edit, bound to the originating library revision,
+/// opening interpolation, exact stop position and expected raw RGB. The
+/// checked setter advances it only on an accepted edit.
+pub struct GradientStopColourEdit {
+    owner: Arc<Library>,
+    generation: u64,
+    index: u32,
+    stop: u32,
+    interpolation: u32,
+    expected: GradientStop,
+}
+
+impl GradientStopColourEdit {
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+    pub fn stop(&self) -> u32 {
+        self.stop
+    }
+    pub fn interpolation(&self) -> u32 {
+        self.interpolation
+    }
+    pub fn expected(&self) -> GradientStop {
+        self.expected
+    }
+
+    fn matches(&self, owner: &Arc<Library>, list: &LibraryList) -> bool {
+        Arc::ptr_eq(&self.owner, owner)
+            && self.generation != u64::MAX
+            && list.generation == self.generation
+            && list.entries.get(self.index as usize).is_some_and(|gradient| {
+                gradient.interpolation == self.interpolation
+                    && gradient.stops.get(self.stop as usize).is_some_and(|s| {
+                        s.position.to_bits() == self.expected.position.to_bits() && s.rgb == self.expected.rgb
+                    })
+            })
+    }
+}
+
+/// Generation is guarded by the same mutex as the actual list. Never
+/// recycle it, even if a duplicate/delete or mode toggling restores the
+/// same values. Ordinary edits still work at exhaustion; new tickets refuse.
+struct LibraryList {
+    entries: Vec<GradientInfo>,
+    generation: u64,
+}
+impl LibraryList {
+    fn changed(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+}
+
 /// The gradients and the file they are kept in.
 struct Library {
     file: Option<PathBuf>,
-    list: Mutex<Vec<GradientInfo>>,
+    list: Mutex<LibraryList>,
     /// What was kept as the file was last read or written: another run of the app (two windows on a
     /// computer) may have changed it since ([`merged_lists`]).
     held: Mutex<Vec<GradientInfo>>,
@@ -190,12 +276,12 @@ impl Gradients {
     }
 
     pub fn list(&self) -> Vec<GradientInfo> {
-        self.kept().clone()
+        self.kept().entries.clone()
     }
 
     /// The colour gradient `index` has at `p` (0..1), 0xRRGGBB.
     pub fn colour_at(&self, index: u32, p: f32) -> u32 {
-        self.kept().get(index as usize).map_or(0, |g| colour_at(g, p))
+        self.kept().entries.get(index as usize).map_or(0, |g| colour_at(g, p))
     }
 
     /// A new gradient, black to white, just after `after`; returns where it went.
@@ -275,9 +361,12 @@ impl Gradients {
     }
 
     pub fn move_stop(&self, index: u32, stop: u32, position: f32) {
-        if let Some(s) = self.kept().get_mut(index as usize).and_then(|g| g.stops.get_mut(stop as usize)) {
+        let mut kept = self.kept();
+        if let Some(s) = kept.entries.get_mut(index as usize).and_then(|g| g.stops.get_mut(stop as usize)) {
             s.position = position.clamp(0.0, 1.0);
+            kept.changed();
         }
+        drop(kept);
         self.library.keep_soon();
     }
 
@@ -303,13 +392,49 @@ impl Gradients {
 }
 
 impl Gradients {
-    fn kept(&self) -> std::sync::MutexGuard<'_, Vec<GradientInfo>> {
+    /// Exact value snapshot and revision taken together under the list mutex.
+    /// No file I/O or additional copy beyond a normal list call.
+    pub fn edit_snapshot(&self) -> GradientEditSnapshot {
+        let kept = self.kept();
+        GradientEditSnapshot { owner: self.library.clone(), generation: kept.generation, entries: kept.entries.clone() }
+    }
+
+    /// Close an obsolete popup before using its opening color-space basis.
+    pub fn stop_colour_edit_current(&self, edit: &GradientStopColourEdit) -> bool {
+        edit.matches(&self.library, &self.kept())
+    }
+
+    /// Compare the exact opening owner and expected live coordinate, then
+    /// update the stop and advance its ticket under one list mutex. Refused
+    /// or same-RGB attempts neither publish nor redraw a different stop.
+    /// Successful changes retain the library's existing persistence policy.
+    pub fn set_stop_colour_checked(&self, edit: &mut GradientStopColourEdit, rgb: u32) -> bool {
+        let mut kept = self.kept();
+        if !edit.matches(&self.library, &kept) || rgb > 0xFF_FFFF {
+            return false;
+        }
+        if edit.expected.rgb == rgb {
+            return true;
+        }
+        kept.entries[edit.index as usize].stops[edit.stop as usize].rgb = rgb;
+        kept.changed();
+        edit.expected.rgb = rgb;
+        edit.generation = kept.generation;
+        drop(kept);
+        self.library.write_out();
+        true
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, LibraryList> {
         self.library.list()
     }
 
     /// Changes the library and writes it out at once.
     fn change(&self, f: impl FnOnce(&mut Vec<GradientInfo>)) {
-        f(&mut self.kept());
+        let mut kept = self.kept();
+        f(&mut kept.entries);
+        kept.changed();
+        drop(kept);
         self.library.write_out();
     }
 
@@ -330,10 +455,16 @@ impl Gradients {
 impl Library {
     fn holding(file: Option<PathBuf>, list: Vec<GradientInfo>) -> Arc<Library> {
         let held = Mutex::new(list.clone());
-        Arc::new(Library { file, held, list: Mutex::new(list), moved: false.into(), keeping: false.into() })
+        Arc::new(Library {
+            file,
+            held,
+            list: Mutex::new(LibraryList { entries: list, generation: 0 }),
+            moved: false.into(),
+            keeping: false.into(),
+        })
     }
 
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<GradientInfo>> {
+    fn list(&self) -> std::sync::MutexGuard<'_, LibraryList> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -366,7 +497,7 @@ impl Library {
     fn write_out(&self) {
         let Some(file) = &self.file else { return };
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let list = self.list().clone();
+        let list = self.list().entries.clone();
         // with what another run changed there; not while the file can't be read just now (its gradients
         // would be gone: ours only stand in for them then)
         let all = match storage::read_soon(|| read_file(file)) {
@@ -472,6 +603,151 @@ mod tests {
         assert_eq!(lib.colour_at(0, 0.5), 0x7F7F7F);
         assert_eq!(Gradients::open(path.to_string_lossy().into_owned()).list(), lib.list());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gradient_checked_stop_live_edit_mode_and_duplicate_aba_refuse() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-gradient-ticket-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("gradients.json");
+        let open = || Gradients::open(path.to_string_lossy().into_owned());
+        let lib = open();
+        let index = lib.add_first();
+        lib.set_interpolation(index, 3);
+        lib.set_stop_colour(index, 0, 0x80A050);
+        let snapshot = lib.edit_snapshot();
+        let mut edit = snapshot.stop_colour_edit(index, 0).unwrap();
+        assert_eq!(edit.interpolation(), 3);
+        assert_eq!(edit.expected(), GradientStop { position: 0., rgb: 0x80A050 });
+        assert!(lib.stop_colour_edit_current(&edit));
+        // Two actual successive edits from the same open picker.
+        for rgb in [0xA04040, 0xCC5252] {
+            assert!(lib.set_stop_colour_checked(&mut edit, rgb));
+            assert!(lib.stop_colour_edit_current(&edit));
+            assert_eq!(edit.expected().rgb, rgb);
+            assert_eq!(open().list()[index as usize].stops[0].rgb, rgb);
+        }
+        // Another native setter changes the declared interpolation while
+        // this edit is open. It must not mutate either memory or disk.
+        lib.set_interpolation(index, 2);
+        let after_mode = lib.list();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!lib.stop_colour_edit_current(&edit));
+        assert!(!lib.set_stop_colour_checked(&mut edit, 0xDD464D));
+        assert_eq!(edit.interpolation(), 3);
+        assert_eq!(edit.expected().rgb, 0xCC5252);
+        assert_eq!(lib.list(), after_mode);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut reopened = lib.edit_snapshot().stop_colour_edit(index, 0).unwrap();
+        assert_eq!(reopened.interpolation(), 2);
+        assert!(lib.set_stop_colour_checked(&mut reopened, 0xDD464D));
+        assert_eq!(open().list(), lib.list());
+
+        // The raw RGB expected by the open editor is also a live witness.
+        let mut stale_rgb = lib.edit_snapshot().stop_colour_edit(index, 0).unwrap();
+        lib.set_stop_colour(index, 0, 0x31547B);
+        let changed = lib.list();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!lib.set_stop_colour_checked(&mut stale_rgb, 0xDD464D));
+        assert_eq!(lib.list(), changed);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Same exact ordered values can disguise a replacement of the
+        // gradient with its identical duplicate. Neither a structural ABA
+        // nor a mode ABA revalidates a stale ticket.
+        let snapshot = lib.edit_snapshot();
+        let mut replaced = snapshot.stop_colour_edit(index, 0).unwrap();
+        lib.duplicate(index);
+        lib.delete(index);
+        assert_eq!(lib.list().as_slice(), snapshot.entries());
+        assert!(!lib.set_stop_colour_checked(&mut replaced, 0x112233));
+        // Delay opening until after the identical replacement. The
+        // previously rendered frame cannot mint a current ticket.
+        let mut delayed = snapshot.stop_colour_edit(index, 0).unwrap();
+        assert!(!lib.stop_colour_edit_current(&delayed));
+        assert!(!lib.set_stop_colour_checked(&mut delayed, 0x112233));
+        let snapshot = lib.edit_snapshot();
+        let mut mode_aba = snapshot.stop_colour_edit(index, 0).unwrap();
+        lib.set_interpolation(index, 3);
+        lib.set_interpolation(index, 2);
+        assert_eq!(lib.list().as_slice(), snapshot.entries());
+        assert!(!lib.set_stop_colour_checked(&mut mode_aba, 0x112233));
+        assert_eq!(open().list(), lib.list());
+
+        // Even an exact ordered-value snapshot from an independent library
+        // object does not confer ownership of this native object.
+        let unrelated = open();
+        let mut foreign = unrelated.edit_snapshot().stop_colour_edit(index, 0).unwrap();
+        assert_eq!(unrelated.list(), lib.list());
+        assert!(!lib.set_stop_colour_checked(&mut foreign, 0x123456));
+        assert_eq!(open().list(), lib.list());
+    }
+
+    #[test]
+    fn gradient_checked_stop_same_lock_competing_tickets_and_stop_replacement() {
+        let lib = Arc::new(Gradients { library: Library::holding(None, ours()) });
+        let index = lib.add_first();
+        lib.set_interpolation(index, 3);
+        let slot = lib.add_stop(index, 0.5);
+        let snapshot = lib.edit_snapshot();
+        let mut stale = snapshot.stop_colour_edit(index, slot).unwrap();
+        lib.delete_stop(index, slot);
+        assert_eq!(lib.add_stop(index, 0.5), slot);
+        assert_eq!(lib.list().as_slice(), snapshot.entries());
+        assert!(!lib.stop_colour_edit_current(&stale));
+        assert!(!lib.set_stop_colour_checked(&mut stale, 0x010203));
+        let mut displaced = lib.edit_snapshot().stop_colour_edit(index, slot).unwrap();
+        lib.move_stop(index, slot, 0.75);
+        assert!(!lib.set_stop_colour_checked(&mut displaced, 0x010203));
+        assert_eq!(lib.list()[index as usize].stops[slot as usize].position, 0.75);
+
+        // Both callers begin with the identical revision and expected stop.
+        // A one-lock compare+write admits exactly one, not both.
+        let snapshot = lib.edit_snapshot();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = [0x123456, 0x654321]
+            .into_iter()
+            .map(|rgb| {
+                let mut ticket = snapshot.stop_colour_edit(index, slot).unwrap();
+                let library = lib.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (rgb, library.set_stop_colour_checked(&mut ticket, rgb), ticket.expected().rgb)
+                })
+            })
+            .collect();
+        barrier.wait();
+        let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter(|r| r.1).collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].0, winners[0].2);
+        assert_eq!(lib.list()[index as usize].stops[slot as usize].rgb, winners[0].0);
+        assert!(
+            results.iter().filter(|r| !r.1).all(|r| r.2 == snapshot.entries()[index as usize].stops[slot as usize].rgb)
+        );
+
+        // Conservatively invalidate even if unrelated structure changed;
+        // the existing generic edit APIs remain usable.
+        let mut draft = lib.edit_snapshot().stop_colour_edit(index, slot).unwrap();
+        lib.add_first();
+        assert!(!lib.set_stop_colour_checked(&mut draft, 0xABCDEF));
+        lib.set_stop_colour(index + 1, slot, 0xABCDEF);
+        assert_eq!(lib.list()[(index + 1) as usize].stops[slot as usize].rgb, 0xABCDEF);
+
+        // Revision exhaustion must not recycle a formerly valid ticket.
+        lib.kept().generation = u64::MAX - 1;
+        let mut last = lib.edit_snapshot().stop_colour_edit(index + 1, slot).unwrap();
+        assert!(lib.set_stop_colour_checked(&mut last, 0x102030));
+        assert!(!lib.stop_colour_edit_current(&last));
+        assert!(lib.edit_snapshot().stop_colour_edit(index + 1, slot).is_none());
     }
 
     #[test]
