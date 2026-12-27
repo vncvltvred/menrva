@@ -203,7 +203,7 @@ impl CanvasSession {
         st.flush();
         let step = st.canvas.as_deref().and_then(Canvas::undo_step);
         if let (Some(step), Some(scene)) = (step, st.scene.as_mut()) {
-            if scene.look_steps.len() >= MOST_JOINT_STEPS {
+            if scene.look_steps.len() >= MOST_CHOICE_STEPS {
                 scene.look_steps.remove(0);
             }
             scene.look_steps.push(LookStep { part, channel, step, before, after });
@@ -684,9 +684,10 @@ pub(crate) struct Scene {
     material_paint: Option<[MaterialPaint; 2]>,
     /// The brush's roughness and metalness sources as textures, with their keys.
     material_sources: [Option<(u64, wgpu::TextureView)>; 2],
-    /// Strokes that painted the colour, roughness and metalness together: the step each made in
-    /// each one's canvas, so undo and redo take them together.
-    joint_steps: Vec<JointStep>,
+    /// Strokes that painted the colour, roughness and metalness together, indexed by texture
+    /// part. Each record names the exact canvas and step of its channels; it stays while any
+    /// of those owners still keeps its step, independently of paint on other parts.
+    joint_steps: HashMap<usize, Vec<JointStep>>,
     /// The brush's grain as a texture, with its key (its own image's, or its built-in one's with
     /// the top bit set), for a stroke's grain read along the model's axes.
     grain_source: Option<(u64, wgpu::TextureView)>,
@@ -708,17 +709,32 @@ struct MaterialPaint {
     follows_camera: bool,
 }
 
-/// A stroke that painted part `part`'s colour, roughness and metalness: the step it made in each
-/// (as [`Canvas::undo_step`] numbers them), if it made one there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct JointStep {
-    part: usize,
-    steps: [Option<u64>; 3],
+/// A material channel's actual history owner. Step counters are local to a canvas, so another
+/// canvas with the same step number must not acquire this stroke's linked history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JointChannelStep {
+    canvas: u64,
+    made: u64,
+}
+impl JointChannelStep {
+    fn matches(self, canvas: &Canvas, made: u64) -> bool {
+        self.canvas == canvas.id() && self.made == made
+    }
+    fn kept_by(self, canvas: &Canvas) -> bool {
+        self.canvas == canvas.id() && canvas.keeps_step(self.made)
+    }
 }
 
-/// The most strokes remembered as painting every channel (older ones are long out of the undo
-/// history).
-const MOST_JOINT_STEPS: usize = 512;
+/// A stroke that painted one part's colour, roughness and metalness: each actual owner and its
+/// step (as [`Canvas::undo_step`] numbers them), if the stroke made one there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JointStep {
+    steps: [Option<JointChannelStep>; 3],
+}
+
+/// The existing limit on recorded tile and mesh-look choices. Linked painting records instead
+/// follow the exact per-canvas undo/redo lifetimes.
+const MOST_CHOICE_STEPS: usize = 512;
 
 /// A tile chosen under part `part`'s current layer, or its row chosen again: the channel painted
 /// and whether a tile was chosen, before and after, and the step it left in the canvas of each
@@ -983,7 +999,7 @@ impl Scene {
             ending: false,
             material_paint: None,
             material_sources: [None, None],
-            joint_steps: Vec::new(),
+            joint_steps: HashMap::new(),
             grain_source: None,
             strokes: [None, None],
         }
@@ -2914,6 +2930,40 @@ impl Scene {
         self.mesh.parts.iter().map(|p| material(p).and_then(|m| m.color_map.as_deref()).is_some_and(found)).collect()
     }
 
+    /// Retire a linked record only when none of its actual canvas owners can undo or redo
+    /// the step any more. A part's history never competes with another part's drawing.
+    /// This part-local pass is bounded by the retained history of its three canvases
+    /// (one original step belongs to at most one record), not by total model stroke count.
+    fn prune_joint_steps(&mut self, part: usize, active: Option<&Canvas>) {
+        let Some(joints) = self.joint_steps.get_mut(&part) else { return };
+        let (current, channel) = (self.current, self.channel);
+        let sets = &self.sets;
+        let channels = &self.channels;
+        let owner = |k: usize| {
+            if (part, k) == (current, channel) {
+                active
+            } else if k == 0 {
+                sets.get(part).and_then(Option::as_ref).and_then(|set| set.canvas.as_deref())
+            } else {
+                channels
+                    .get(part)
+                    .and_then(|pair| pair.get(k - 1))
+                    .and_then(Option::as_ref)
+                    .and_then(|set| set.canvas.as_deref())
+            }
+        };
+        joints.retain(|joint| {
+            joint
+                .steps
+                .iter()
+                .enumerate()
+                .any(|(k, step)| step.is_some_and(|step| owner(k).is_some_and(|canvas| step.kept_by(canvas))))
+        });
+        if joints.is_empty() {
+            self.joint_steps.remove(&part);
+        }
+    }
+
     /// Where part `part`'s `channel` document waits (0 colour, 1 roughness, 2 metalness).
     fn slot(&mut self, part: usize, channel: usize) -> Option<&mut Option<TextureSet>> {
         if channel == 0 {
@@ -3064,7 +3114,7 @@ impl State {
         let Some(scene) = self.scene.as_mut() else { return };
         scene.tile_chosen = to.1;
         if steps.iter().any(Option::is_some) {
-            if scene.tile_steps.len() >= MOST_JOINT_STEPS {
+            if scene.tile_steps.len() >= MOST_CHOICE_STEPS {
                 scene.tile_steps.remove(0);
             }
             scene.tile_steps.push(TileStep { part, from, to, steps });
@@ -3721,7 +3771,9 @@ impl State {
                 None => c.end_stroke(),
             }
             c.render(gpu, doc, None);
-            (c.steps_made() > before).then(|| c.undo_step()).flatten()
+            (c.steps_made() > before)
+                .then(|| c.undo_step().map(|made| JointChannelStep { canvas: c.id(), made }))
+                .flatten()
         };
         // the roughness and metalness take the colour's coverage as it is now, one after the
         // other through the stroke texture they share: each drawn there, then shown (or kept)
@@ -3770,17 +3822,18 @@ impl State {
         if scene.ending {
             // the colour last: its stroke is what the others were drawn from
             steps[0] = made(canvas, &mut self.doc);
-            if scene.material_paint.take().is_some() && steps.iter().flatten().count() > 1 {
-                if scene.joint_steps.len() >= MOST_JOINT_STEPS {
-                    scene.joint_steps.remove(0);
-                }
-                scene.joint_steps.push(JointStep { part, steps });
-            }
+            let joint = scene.material_paint.take().is_some() && steps.iter().flatten().count() > 1;
             screen.cancel_stroke();
             screen.render(gpu, screen_doc, None);
             scene.stroking = false;
             scene.ending = false;
             scene.laying = None;
+            // The real canvases have committed/trimmed their steps. Do not evict a different
+            // part or a step retained only in a material channel (including redo).
+            scene.prune_joint_steps(part, Some(canvas));
+            if joint {
+                scene.joint_steps.entry(part).or_default().push(JointStep { steps });
+            }
         }
     }
 
@@ -3788,30 +3841,38 @@ impl State {
     /// it), the rest of a stroke that painted every channel follows: the step it made in each
     /// other channel is undone or redone too, if that is that channel's next step.
     pub(crate) fn follow_joint_step(&mut self, before: (Option<u64>, Option<u64>)) {
-        let Some((step, undone)) = self.canvas.as_ref().and_then(|c| stepped(before, c)) else { return };
+        let Some(active) = self.canvas.as_deref() else { return };
+        let Some((step, undone)) = stepped(before, active) else { return };
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
         let (part, channel) = (scene.current, scene.channel);
-        let Some(joint) =
-            scene.joint_steps.iter().find(|j| j.part == part && j.steps.get(channel) == Some(&Some(step))).copied()
-        else {
-            return;
-        };
-        for (k, want) in joint.steps.iter().enumerate() {
-            let Some(want) = *want else { continue };
-            if k == channel {
-                continue;
+        let joint = scene.joint_steps.get(&part).and_then(|joints| {
+            joints
+                .iter()
+                .find(|j| j.steps.get(channel).copied().flatten().is_some_and(|want| want.matches(active, step)))
+                .copied()
+        });
+        if let Some(joint) = joint {
+            for (k, want) in joint.steps.iter().enumerate() {
+                let Some(want) = *want else { continue };
+                if k == channel {
+                    continue;
+                }
+                let Some(set) = scene.slot(part, k).and_then(Option::as_mut) else { continue };
+                let Some(c) = set.canvas.as_mut() else { continue };
+                if want.canvas != c.id() {
+                    continue; // a replacement canvas cannot inherit the old step number
+                }
+                if undone && c.undo_step() == Some(want.made) {
+                    c.undo();
+                } else if !undone && c.redo_step() == Some(want.made) {
+                    c.redo();
+                } else {
+                    continue;
+                }
+                c.render(gpu, &mut set.doc, None);
             }
-            let Some(set) = scene.slot(part, k).and_then(Option::as_mut) else { continue };
-            let Some(c) = set.canvas.as_mut() else { continue };
-            if undone && c.undo_step() == Some(want) {
-                c.undo();
-            } else if !undone && c.redo_step() == Some(want) {
-                c.redo();
-            } else {
-                continue;
-            }
-            c.render(gpu, &mut set.doc, None);
         }
+        scene.prune_joint_steps(part, Some(active));
     }
 
     /// Draws a frame of the model into `target` (the window's size): the stroke carried onto it,
@@ -6561,6 +6622,229 @@ f 1/1 2/2",
         assert_eq!(chosen(&s), (0, false));
         s.redo();
         assert_eq!(chosen(&s), (2, true));
+    }
+
+    /// The old global FIFO forgot a still-reachable linked A step after 512 commits on B,
+    /// despite B's canvases themselves having dropped almost all of those older steps.
+    /// Exercise real scene projection, linked map commits and native undo/redo, not synthetic
+    /// joint records or a fabricated history. The small B history limit makes pruning explicit.
+    #[test]
+    fn actual_linked_model_history_survives_other_part_churn_and_retires_only_dead_owners() {
+        use menrva_engine::document::Document;
+        use menrva_gpu::Canvas;
+        const PAIR: &str = "v -2 -1 0\nv -0.15 -1 0\nv -0.15 1 0\nv -2 1 0\n\
+                            v 0.15 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.15 1 0\n\
+                            vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                            usemtl left\nf 1/1 2/2 3/3 4/4\nusemtl right\nf 5/1 6/2 7/3 8/4\n";
+        let s = CanvasSession::open_model(PAIR.as_bytes().to_vec(), "pair.obj".into(), Vec::new(), "Pair".into(), 64)
+            .unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["left", "right"]);
+        if !shown(&s) {
+            return eprintln!("SKIPPED MODEL LINKED HISTORY NATIVE");
+        }
+        s.shared.lock().window_size = (64, 64);
+        frame(&s, 64);
+        // The actual chosen brush stamps six screen pixels, small enough to stay
+        // inside the ray-tested part; suppress unrelated pressure taper/dynamics.
+        let slider = {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_ref(st.tool);
+            let b = &mut st.library[set].brushes[index];
+            for (key, value) in [
+                ("streamline", 0.0),
+                ("stabilization", 0.0),
+                ("pen_taper_start", 0.0),
+                ("pen_taper_end", 0.0),
+                ("flow", 1.0),
+                ("jitter_size", 0.0),
+            ] {
+                b.set_setting(key, value);
+            }
+            b.pressure_size = 0.0;
+            b.pressure_opacity = 0.0;
+            b.slider_at(6.0).unwrap()
+        };
+        s.set_brush_size(slider);
+        let hit = |part: usize| {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            for y in 6..58 {
+                for x in 6..58 {
+                    let (x, y) = (x as f32, y as f32);
+                    if [(0.0, 0.0), (-4.0, 0.0), (4.0, 0.0), (0.0, -4.0), (0.0, 4.0)].iter().all(|&(dx, dy)| {
+                        scene.surface_at(x + dx, y + dy, st.window_size).is_some_and(|h| h.part == part)
+                    }) {
+                        return (x, y);
+                    }
+                }
+            }
+            panic!("no actual interior hit on part {part}");
+        };
+        fn view(c: &mut Canvas, doc: &mut Document, gpu: &Gpu) -> Vec<u8> {
+            c.render_finished(gpu, doc);
+            c.read_composite(gpu).unwrap()
+        }
+        fn pictures(s: &CanvasSession) -> [Vec<u8>; 3] {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let (part, channel) = st.scene.as_ref().map(|m| (m.current, m.channel)).unwrap();
+            let mut result: [Vec<u8>; 3] = std::array::from_fn(|_| Vec::new());
+            result[channel] = view(st.canvas.as_mut().unwrap(), &mut st.doc, &gpu);
+            for (k, px) in result.iter_mut().enumerate().filter(|(k, _)| *k != channel) {
+                let set = st.scene.as_mut().unwrap().slot(part, k).unwrap().as_mut().unwrap();
+                *px = view(set.canvas.as_mut().unwrap(), &mut set.doc, &gpu);
+            }
+            assert_eq!(gpu.errors(), 0);
+            result
+        }
+        let make_channels = || {
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+        };
+        let paint = |at: (f32, f32), i: usize| {
+            let alternate = i % 2 == 0;
+            let (rgb, rough, metal) =
+                if alternate { ((0.8, 0.15, 0.1), 0.2, 0.8) } else { ((0.12, 0.2, 0.85), 0.8, 0.2) };
+            s.set_color(rgb.0, rgb.1, rgb.2);
+            {
+                let mut st = s.shared.lock();
+                let (set, index) = st.brush_ref(st.tool);
+                let brush = &mut st.library[set].brushes[index];
+                brush.set_setting("roughness_amount", rough);
+                brush.set_setting("metallic_amount", metal);
+            }
+            let t = i as f64 * 100.0;
+            s.stroke_begin(PointerKind::Stylus, vec![sample(at.0 - 1.0, at.1, t)]);
+            // A real lift carries/commits all three maps synchronously. No separate model
+            // frame per stroke is needed for this history stress test.
+            s.stroke_end(vec![sample(at.0 + 1.0, at.1, t + 30.0)]);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(!scene.stroking && st.stroke.is_none());
+            let latest = *scene.joint_steps.get(&scene.current).and_then(|joints| joints.last()).unwrap();
+            assert!(latest.steps.iter().all(Option::is_some));
+            for (k, step) in latest.steps.iter().enumerate() {
+                let want = step.unwrap();
+                let c = if k == 0 {
+                    st.canvas.as_deref().unwrap()
+                } else {
+                    scene.channels[scene.current][k - 1].as_ref().unwrap().canvas.as_deref().unwrap()
+                };
+                assert!(want.kept_by(c));
+                assert_eq!(c.undo_step(), Some(want.made));
+            }
+            latest
+        };
+        make_channels();
+        let a_at = hit(0);
+        let a0 = pictures(&s);
+        let a_first = paint(a_at, 0);
+        let a1 = pictures(&s);
+        let a_second = paint(a_at, 1);
+        let a2 = pictures(&s);
+        assert!((0..3).all(|k| a0[k] != a1[k] && a1[k] != a2[k]));
+        // Keep one link in undo and a second link only in redo while visiting B.
+        assert!(s.undo().is_some());
+        assert!(pictures(&s) == a1, "all three maps undid the second A stroke");
+
+        s.choose_texture_set(1);
+        make_channels();
+        let b_at = hit(1);
+        {
+            let mut st = s.shared.lock();
+            st.canvas.as_mut().unwrap().keep_steps(3);
+            let scene = st.scene.as_mut().unwrap();
+            for set in scene.channels[1].iter_mut().flatten() {
+                set.canvas.as_mut().unwrap().keep_steps(3);
+            }
+        }
+        let mut previous = None;
+        let mut b_prior = None;
+        let mut b_last = None;
+        // 513 genuine three-channel strokes, more than the former global 512
+        // receipt cap. Only three links can remain in B's actual histories.
+        for i in 0..513 {
+            let link = paint(b_at, i + 2);
+            if let Some(old) = previous {
+                assert_ne!(old, link, "each B stroke made a new real linked step");
+            }
+            previous = Some(link);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.joint_steps[&1].len() <= 3);
+            assert!(scene.joint_steps[&0].contains(&a_first));
+            assert!(scene.joint_steps[&0].contains(&a_second));
+            drop(st);
+            if i == 511 {
+                b_prior = Some(pictures(&s));
+            }
+            if i == 512 {
+                b_last = Some(pictures(&s));
+            }
+        }
+        let (b_prior, b_last) = (b_prior.unwrap(), b_last.unwrap());
+        assert!((0..3).all(|k| b_prior[k] != b_last[k]));
+        assert!(s.undo().is_some());
+        assert!(pictures(&s) == b_prior, "B's own linked history remains intact");
+        assert!(s.redo().is_some());
+        assert!(pictures(&s) == b_last);
+
+        s.choose_texture_set(0);
+        assert!(pictures(&s) == a1);
+        assert!(s.redo().is_some());
+        assert!(pictures(&s) == a2, "A's retained redo still follows both material maps after B churn");
+        assert!(s.undo().is_some());
+        assert!(pictures(&s) == a1);
+        assert!(s.undo().is_some());
+        assert!(pictures(&s) == a0, "A's retained undo still follows both material maps");
+        assert!(s.redo().is_some());
+        assert!(pictures(&s) == a1);
+        // No additional step was inserted by retaining or following the links.
+        assert!(s.redo().is_some());
+        assert!(pictures(&s) == a2);
+        assert!(!s.info().can_redo);
+
+        s.choose_texture_set(1);
+        assert!(pictures(&s) == b_last);
+        // Actual owner lifetime discriminator. One missing canvas is not enough
+        // to retire a receipt: a material owner can still undo or redo its step.
+        // When all three histories lose the steps, the part's records are removed.
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let c = st.canvas.as_mut().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let last = *scene.joint_steps[&1].last().unwrap();
+            let color = last.steps[0].unwrap();
+            let rough = last.steps[1].unwrap();
+            // Recombining an actual other canvas ID with this canvas's retained
+            // step number is a collision, not a history owner.
+            let collision = super::JointChannelStep { canvas: rough.canvas, made: color.made };
+            assert!(c.keeps_step(color.made));
+            assert!(!collision.matches(c, color.made));
+            assert!(!collision.kept_by(c));
+            assert!(color.kept_by(c));
+            c.forget_undo();
+            c.forget_redo();
+            assert!(!color.kept_by(c));
+            scene.prune_joint_steps(1, Some(c));
+            assert!(scene.joint_steps[&1].contains(&last));
+            for set in scene.channels[1].iter_mut().flatten() {
+                let c = set.canvas.as_mut().unwrap();
+                c.forget_undo();
+                c.forget_redo();
+            }
+            scene.prune_joint_steps(1, Some(c));
+            assert!(!scene.joint_steps.contains_key(&1));
+            assert!(scene.joint_steps[&0].contains(&a_first));
+            assert!(scene.joint_steps[&0].contains(&a_second));
+            assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+        }
+        eprintln!(
+            "ACTUAL MODEL LINKED HISTORY NATIVE: two parts, 513 genuine B commits, A undo+redo, all three maps, exact owner retirement"
+        );
     }
 
     #[test]
