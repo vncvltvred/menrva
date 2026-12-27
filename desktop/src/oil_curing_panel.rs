@@ -155,7 +155,7 @@ impl Setup {
     fn film(self) -> Result<Film, Error> {
         Film::new(self.formulation, self.depth, self.oxygen, self.conditioning)
     }
-    fn show(&mut self, ui: &mut Ui, id: Sample) {
+    fn show(&mut self, ui: &mut Ui, id: Sample) -> [Rect; 2] {
         egui::ComboBox::from_id_salt(("curing oil", id)).selected_text(tr(self.formulation.oil.label())).show_ui(
             ui,
             |ui| {
@@ -173,8 +173,9 @@ impl Setup {
             },
         );
         number(ui, tr("Virtual film depth"), &mut self.depth, MIN_DEPTH..=MAX_DEPTH, 0.05);
-        number(ui, tr("Starting oxygen activity"), &mut self.oxygen, 0.0..=1.0, 0.01);
-        number(ui, tr("Starting conditioning proxy"), &mut self.conditioning, 0.0..=1.0, 0.01);
+        let oxygen = number_rect(ui, tr("Starting oxygen activity"), &mut self.oxygen, 0.0..=1.0, 0.01);
+        let conditioning = number_rect(ui, tr("Starting conditioning proxy"), &mut self.conditioning, 0.0..=1.0, 0.01);
+        [oxygen, conditioning]
     }
 }
 
@@ -269,10 +270,15 @@ impl Climate {
     }
 }
 fn number(ui: &mut Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64) {
+    let _ = number_rect(ui, label, value, range, speed);
+}
+fn number_rect(ui: &mut Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64) -> Rect {
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
-        ui.add(egui::DragValue::new(value).range(range).speed(speed).max_decimals(3));
-    });
+        ui.add(egui::DragValue::new(value).range(range).speed(speed).max_decimals(3))
+    })
+    .inner
+    .rect
 }
 #[derive(Clone, Copy, Default)]
 struct CardAction {
@@ -281,6 +287,9 @@ struct CardAction {
 }
 struct Study {
     setup: Setup,
+    /// Exact admitted starting values that created the current film.
+    /// Current oxygen and conditioning evolve; neither is an initial setup receipt.
+    loaded_setup: Option<Setup>,
     climate: Climate,
     film: Option<Film>,
     last: Option<Advance>,
@@ -289,16 +298,19 @@ struct Study {
     reset_rect: Option<Rect>,
     #[cfg(test)]
     proposal_rect: Option<Rect>,
+    #[cfg(test)]
+    setup_rects: Option<[Rect; 2]>,
 }
 impl Study {
     fn new(depth: f64) -> Self {
         let setup = Setup::fresh(depth);
-        let (film, error) = match setup.film() {
-            Ok(f) => (Some(f), None),
-            Err(e) => (None, Some(e.to_string())),
+        let (film, loaded_setup, error) = match setup.film() {
+            Ok(f) => (Some(f), Some(setup), None),
+            Err(e) => (None, None, Some(e.to_string())),
         };
         Self {
             setup,
+            loaded_setup,
             climate: Climate::default(),
             film,
             last: None,
@@ -307,7 +319,12 @@ impl Study {
             reset_rect: None,
             #[cfg(test)]
             proposal_rect: None,
+            #[cfg(test)]
+            setup_rects: None,
         }
+    }
+    fn has_setup_draft(&self) -> bool {
+        self.film.is_some() && self.loaded_setup != Some(self.setup)
     }
     fn advanced(&self, ticks: u32) -> Result<(Film, Advance), Error> {
         let mut f = self.film.ok_or(Error::InvalidState)?;
@@ -323,6 +340,7 @@ impl Study {
         match self.setup.film() {
             Ok(f) => {
                 self.film = Some(f);
+                self.loaded_setup = Some(self.setup);
                 self.last = None;
                 self.error = None;
                 true
@@ -342,7 +360,11 @@ impl Study {
             egui::CollapsingHeader::new(tr("New sample setup")).id_salt(("curing setup", id)).default_open(true).show(
                 ui,
                 |ui| {
-                    self.setup.show(ui, id);
+                    let _setup_rects = self.setup.show(ui, id);
+                    #[cfg(test)]
+                    {
+                        self.setup_rects = Some(_setup_rects);
+                    }
                     let reset = ui.button(format!("{} {}", tr("Reset film"), id.label()));
                     #[cfg(test)]
                     {
@@ -376,7 +398,25 @@ impl Study {
                 tr("Ticks"),
                 film.ticks()
             ));
-            if actual != self.setup.formulation || (film.depth() - self.setup.depth).abs() > 1.0e-12 {
+            if let Some(loaded) = self.loaded_setup {
+                ui.small(format!(
+                    "{} {:.3} · {} {:.3}",
+                    tr("Loaded starting oxygen activity"),
+                    loaded.oxygen,
+                    tr("Loaded starting conditioning proxy"),
+                    loaded.conditioning
+                ))
+                .on_hover_text(format!(
+                    "{} {:.17e}\n{} {:.17e}",
+                    tr("Loaded starting oxygen activity"),
+                    loaded.oxygen,
+                    tr("Loaded starting conditioning proxy"),
+                    loaded.conditioning
+                ));
+            }
+            // Compare to the admitted setup, not evolving film chemistry or
+            // next-advance climate. Returning exactly to it clears the warning.
+            if self.has_setup_draft() {
                 ui.small(tr("New setup is a draft; Reset film is required to replace this sample."));
             }
             let summary = film.summary();
@@ -907,6 +947,226 @@ mod tests {
         assert_eq!(a.film.unwrap().ticks(), 0);
         assert_eq!(b.film.unwrap().encode(), expected_b.encode());
         assert!(panel.prepared_proposal().is_none(), "reset invalidates only that sample's prepared proposal");
+    }
+
+    #[test]
+    fn loaded_setup_is_admitted_only_with_film_and_tracks_all_initial_fields() {
+        let mut blank = Study::new(f64::NAN);
+        assert!(blank.film.is_none() && blank.loaded_setup.is_none());
+        assert!(!blank.has_setup_draft(), "there is no admitted film to compare");
+        assert!(!blank.reset());
+        assert!(blank.loaded_setup.is_none());
+        blank.setup = Setup::fresh(0.75);
+        blank.setup.oxygen = 0.25;
+        blank.setup.conditioning = 0.625;
+        assert!(blank.reset());
+        let loaded = blank.setup;
+        assert_eq!(blank.loaded_setup, Some(loaded));
+        let film = blank.film.unwrap();
+        assert_eq!(film.encode(), loaded.film().unwrap().encode());
+        assert!(!blank.has_setup_draft());
+        for draft in [
+            Setup { formulation: Formulation { medium: Medium::VolatileBearing, ..loaded.formulation }, ..loaded },
+            Setup { depth: 1.25, ..loaded },
+            Setup { oxygen: 0.625, ..loaded },
+            Setup { conditioning: 0.25, ..loaded },
+        ] {
+            blank.setup = draft;
+            assert!(blank.has_setup_draft());
+            assert_eq!(blank.loaded_setup, Some(loaded));
+            assert_eq!(blank.film.unwrap().encode(), film.encode());
+            blank.setup = loaded;
+            assert!(!blank.has_setup_draft());
+        }
+        blank.climate.rh = 0.75;
+        let next = blank.advanced(TICKS_PER_MODEL_HOUR).unwrap();
+        blank.install(next);
+        assert_ne!(blank.film.unwrap().encode(), film.encode());
+        assert_eq!(blank.loaded_setup, Some(loaded));
+        assert!(
+            !blank.has_setup_draft(),
+            "changed current chemistry and future climate are not changed starting values"
+        );
+    }
+
+    #[test]
+    fn native_curing_oxygen_conditioning_drafts_warn_and_reset_admits_only_actual_success() {
+        let mut panel = CuringPanel::default();
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1800.));
+        let mut time = 0.;
+        let mut frame = |p: &mut CuringPanel, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let click = |p: &mut CuringPanel,
+                     action: FixtureAction,
+                     frame: &mut dyn FnMut(&mut CuringPanel, Vec<Event>) -> egui::FullOutput| {
+            frame(p, vec![]);
+            let at = p.fixture_action_rect(action).expect("actual native curing widget").center();
+            assert!(screen.contains(at));
+            frame(p, pointer(at, true));
+            frame(p, pointer(at, false));
+            frame(p, vec![])
+        };
+        // Exercise the actual starting-oxygen and conditioning numeric
+        // controls, not the future climate control that happens to use a
+        // similar label. The DragValue rounds artist input; test the
+        // actual admitted result instead of assuming a particular delta.
+        let drag = |p: &mut CuringPanel,
+                    control: usize,
+                    dx: f32,
+                    frame: &mut dyn FnMut(&mut CuringPanel, Vec<Event>) -> egui::FullOutput| {
+            frame(p, vec![]);
+            let at = p.samples[0].setup_rects.expect("actual starting controls")[control].center();
+            assert!(screen.contains(at));
+            let dx = (at.x + dx).clamp(screen.left() + 1., screen.right() - 1.) - at.x;
+            assert!(dx.abs() > 20., "actual drag has usable screen extent");
+            frame(p, pointer(at, true));
+            for fraction in [0.33, 0.66, 1.] {
+                frame(p, vec![Event::PointerMoved(at + vec2(dx * fraction, 0.))]);
+            }
+            frame(p, pointer(at + vec2(dx, 0.), false));
+            frame(p, vec![])
+        };
+        fn occurrences(s: &egui::Shape, words: &str, clip: Rect) -> usize {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == words && clip.contains(t.pos + t.galley.size() / 2.) => 1,
+                egui::Shape::Vec(v) => v.iter().map(|s| occurrences(s, words, clip)).sum(),
+                _ => 0,
+            }
+        }
+        let count = |out: &egui::FullOutput, words: &str| {
+            out.shapes.iter().map(|s| occurrences(&s.shape, words, s.clip_rect)).sum::<usize>()
+        };
+        let warning = tr("New setup is a draft; Reset film is required to replace this sample.");
+        let label = |setup: Setup| {
+            format!(
+                "{} {:.3} · {} {:.3}",
+                tr("Loaded starting oxygen activity"),
+                setup.oxygen,
+                tr("Loaded starting conditioning proxy"),
+                setup.conditioning
+            )
+        };
+        let default_a = panel.samples[0].loaded_setup.unwrap();
+        let default_b = panel.samples[1].loaded_setup.unwrap();
+        let a0 = panel.samples[0].film.unwrap();
+        let b0 = panel.samples[1].film.unwrap();
+        let out = frame(&mut panel, vec![]);
+        assert_eq!(count(&out, warning), 0);
+        assert_eq!(count(&out, &label(default_a)), 2);
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        let proposal = panel.prepared_proposal().unwrap();
+        assert_eq!(proposal.sample, Sample::A);
+
+        // Only the starting oxygen control changes. It must be marked
+        // as pending without changing either admitted film or A proposal.
+        let out = drag(&mut panel, 0, 36., &mut frame);
+        let oxygen = panel.samples[0].setup.oxygen;
+        assert!(oxygen > default_a.oxygen);
+        assert_eq!(panel.samples[0].setup, Setup { oxygen, ..default_a });
+        assert_eq!(panel.samples[0].loaded_setup, Some(default_a));
+        assert!(panel.samples[0].has_setup_draft());
+        assert_eq!(count(&out, warning), 1, "oxygen-only draft is visibly pending");
+        assert_eq!(count(&out, &label(default_a)), 2, "actual initial values remain distinct from the draft");
+        assert_eq!(panel.samples[0].film.unwrap().encode(), a0.encode());
+        assert_eq!(panel.samples[1].film.unwrap().encode(), b0.encode());
+        assert_eq!(panel.prepared_proposal(), Some(proposal));
+
+        // Drag back to the native lower endpoint: the exact original
+        // setting is restored through the real widget, not a sticky dirty flag.
+        let out = drag(&mut panel, 0, -150., &mut frame);
+        assert_eq!(panel.samples[0].setup, default_a);
+        assert!(!panel.samples[0].has_setup_draft());
+        assert_eq!(count(&out, warning), 0);
+        assert_eq!(panel.prepared_proposal(), Some(proposal));
+        assert_eq!(panel.samples[0].film.unwrap().encode(), a0.encode());
+
+        let out = drag(&mut panel, 1, 30., &mut frame);
+        let conditioning = panel.samples[0].setup.conditioning;
+        assert!(conditioning > default_a.conditioning);
+        assert_eq!(panel.samples[0].setup, Setup { conditioning, ..default_a });
+        assert_eq!(count(&out, warning), 1, "conditioning-only draft is visibly pending");
+        assert_eq!(panel.samples[0].loaded_setup, Some(default_a));
+        assert_eq!(panel.samples[0].film.unwrap().encode(), a0.encode());
+        assert_eq!(panel.prepared_proposal(), Some(proposal));
+
+        // Advance B first, then A. Actual time changes only the selected
+        // admitted film; its evolving oxygen/conditioning cannot adopt or
+        // clear the pending setup. Existing authoritative proposal behavior stays exact.
+        click(&mut panel, FixtureAction::Target(Some(Sample::B)), &mut frame);
+        let out = click(&mut panel, FixtureAction::Day, &mut frame);
+        let mut expected_b = b0;
+        expected_b.advance(panel.samples[1].climate.environment().unwrap(), 24 * TICKS_PER_MODEL_HOUR).unwrap();
+        assert_eq!(panel.samples[1].film.unwrap().encode(), expected_b.encode());
+        assert_eq!(panel.samples[1].loaded_setup, Some(default_b));
+        assert_eq!(panel.samples[0].film.unwrap().encode(), a0.encode());
+        assert_eq!(panel.prepared_proposal(), Some(proposal));
+        assert_eq!(count(&out, warning), 1);
+        click(&mut panel, FixtureAction::Target(Some(Sample::A)), &mut frame);
+        let out = click(&mut panel, FixtureAction::Day, &mut frame);
+        let mut expected_a = a0;
+        expected_a.advance(panel.samples[0].climate.environment().unwrap(), 24 * TICKS_PER_MODEL_HOUR).unwrap();
+        assert_eq!(panel.samples[0].film.unwrap().encode(), expected_a.encode());
+        assert_eq!(panel.samples[0].loaded_setup, Some(default_a));
+        assert_eq!(panel.samples[0].setup, Setup { conditioning, ..default_a });
+        assert_eq!(count(&out, warning), 1, "advance cannot clear the pending starting conditions");
+        assert!(panel.prepared_proposal().is_none());
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        let prepared = panel.prepared_proposal().unwrap();
+        assert!(prepared.model_ticks() > proposal.model_ticks());
+
+        // Construct an invalid draft directly because the native numeric
+        // controls are bounded. Call the exact reset/action methods used
+        // by the Reset film button. Failed admission must preserve every
+        // previous part of the film, its initial identity and proposal.
+        let out = drag(&mut panel, 0, 36., &mut frame);
+        assert_eq!(count(&out, warning), 1);
+        assert_eq!(panel.prepared_proposal(), Some(prepared));
+        let pending = panel.samples[0].setup;
+        assert!(pending.oxygen > default_a.oxygen && pending.conditioning > default_a.conditioning);
+        let last = panel.samples[0].last;
+        panel.samples[0].setup.oxygen = f64::NAN;
+        let reset = panel.samples[0].reset();
+        assert!(!reset);
+        panel.accept_card_action(Sample::A, CardAction { reset, ..Default::default() });
+        assert_eq!(panel.samples[0].film.unwrap().encode(), expected_a.encode());
+        assert_eq!(panel.samples[0].loaded_setup, Some(default_a));
+        assert_eq!(panel.samples[0].last, last);
+        assert_eq!(panel.prepared_proposal(), Some(prepared));
+        assert!(panel.samples[0].error.is_some());
+        panel.samples[0].setup = pending;
+        let out = frame(&mut panel, vec![]);
+        assert_eq!(count(&out, warning), 1);
+        assert_eq!(count(&out, &label(default_a)), 2);
+        assert_eq!(panel.samples[1].film.unwrap().encode(), expected_b.encode());
+
+        // A successful actual reset installs precisely that draft, not the
+        // last evolved current conditioning or the displayed rounded value.
+        let out = click(&mut panel, FixtureAction::Reset(Sample::A), &mut frame);
+        assert_eq!(panel.samples[0].film.unwrap().encode(), pending.film().unwrap().encode());
+        assert_eq!(panel.samples[0].loaded_setup, Some(pending));
+        assert_eq!(panel.samples[0].last, None);
+        assert!(panel.samples[0].error.is_none());
+        assert_eq!(count(&out, warning), 0);
+        assert_eq!(count(&out, &label(pending)), 1);
+        assert_eq!(count(&out, &label(default_b)), 1);
+        assert!(panel.prepared_proposal().is_none());
+        assert_eq!(panel.samples[1].film.unwrap().encode(), expected_b.encode());
+        assert_eq!(panel.samples[1].loaded_setup, Some(default_b));
     }
 
     #[test]
