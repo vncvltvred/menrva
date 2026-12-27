@@ -7,12 +7,14 @@ use menrva_core::{
     oil_curing::{self as chemistry, Medium, OilFamily},
     spectral_palette::Palette,
     tr,
-    wet_material::{CureSettings, WetBristle, WetPigment, WetSettings},
+    wet_material::{CureSettings, WetBristle, WetPigment, WetReceipt, WetSettings},
 };
 use std::sync::Arc;
 
 #[cfg(test)]
 mod draft_mode_tests;
+#[cfg(test)]
+mod receipt_tests;
 mod strata_study;
 
 pub(crate) struct WetMaterialPanel {
@@ -364,26 +366,7 @@ impl WetMaterialPanel {
         });
         if let Some(r) = session.wet_material_receipt() {
             ui.separator();
-            ui.strong(tr("Last committed material operation"));
-            ui.label(format!("{}: {} | {}: {}", tr("Introduced"), r.introduced, tr("Returned"), r.returned));
-            ui.label(format!(
-                "{}: {} | {}: {} | {}: {} | {}: {}",
-                tr("Deposited"),
-                r.deposited,
-                tr("Picked up"),
-                r.picked,
-                tr("Moved"),
-                r.moved,
-                tr("Fixed"),
-                r.fixed
-            ));
-            ui.monospace(format!("Source: {:?}\nReturned: {:?}", r.source, r.returned_stock));
-            if r.continuous_dabs > 0 {
-                ui.label(format!("{}: {}", tr("Continuous settled dabs"), r.continuous_dabs));
-            }
-            if r.full_spectral {
-                ui.label(tr("81-band spectral projection"));
-            }
+            show_material_receipt(ui, r);
         }
         ui.separator();
         if let Some(info) = &current {
@@ -521,6 +504,31 @@ impl WetMaterialPanel {
         }
     }
 }
+// Transfer amounts in a receipt are gross: already picked-up stock can
+// be redeposited by a later dab. Use a signed wide delta without saturation,
+// and never treat zero net exchange as no history or spatial/setting change.
+fn net_canvas_exchange(r: WetReceipt) -> i128 {
+    i128::from(r.deposited) - i128::from(r.picked)
+}
+
+fn show_material_receipt(ui: &mut Ui, r: WetReceipt) {
+    ui.strong(tr("Last committed material operation"));
+    ui.label(format!("{}: {} | {}: {}", tr("Introduced"), r.introduced, tr("Returned"), r.returned));
+    ui.label(format!("{}: {} | {}: {}", tr("Gross deposited"), r.deposited, tr("Gross picked up"), r.picked));
+    let net = net_canvas_exchange(r);
+    let signed = if net > 0 { format!("+{net}") } else { net.to_string() };
+    ui.label(format!("{}: {}", tr("Net canvas stock exchange"), signed));
+    ui.label(format!("{}: {} | {}: {}", tr("Moved within canvas"), r.moved, tr("Fixed"), r.fixed));
+    ui.small(tr("Net is deposited minus picked up, in virtual stock units. Gross counts can include the same material more than once. Zero net does not mean unchanged pixels, position, or curing state."));
+    ui.monospace(format!("{}: {:?}\n{}: {:?}", tr("Source"), r.source, tr("Returned"), r.returned_stock));
+    if r.continuous_dabs > 0 {
+        ui.label(format!("{}: {}", tr("Continuous settled dabs"), r.continuous_dabs));
+    }
+    if r.full_spectral {
+        ui.label(tr("81-band spectral projection"));
+    }
+}
+
 fn control(ui: &mut Ui, n: &mut u16, label: &str) {
     ui.add(egui::Slider::new(n, 0..=1024).text(label));
 }
