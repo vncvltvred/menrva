@@ -3673,6 +3673,11 @@ impl State {
         // the window drawn once for all the moves of one pick
         let stale = scene.seen.as_ref().is_none_or(|f| f.size != size || f.orbit != orbit || f.revision != revision);
         if stale {
+            scene.view.as_ref()?;
+            // The CPU hit above already uses the current look. A visibility edit or undo may
+            // have requested a frame that has not drawn yet. Give the retained view the same
+            // visibility before certifying its picture with this revision, not on cache hits.
+            scene.tell_view_what_shows();
             let view = scene.view.as_mut()?;
             let pixels = view.picture(gpu, size.0, size.1, clear).ok()?;
             scene.seen = Some(SeenFrame { size, orbit, revision, pixels });
@@ -5855,6 +5860,143 @@ mod tests {
     const FRONT_AND_BACK: &str = "v -2 -2 0\nv 2 -2 0\nv 2 2 0\nv -2 2 0\nv -2 -2 -1\nv 2 -2 -1\nv 2 2 -1\nv -2 2 -1\n\
                                   vt 0 0\nvt 0.5 0\nvt 0.5 1\nvt 0 1\nvt 0.5 0\nvt 1 0\nvt 1 1\nvt 0.5 1\n\
                                   o Near\nf 1/1 2/2 3/3 4/4\no Far\nf 5/5 6/6 7/7 8/8\n";
+
+    #[test]
+    fn actual_model_loupe_visibility_cache_matches_hit_before_window_frame_and_after_undo() {
+        // Two overlapping surfaces with different colour AND roughness. Reading a rear hit
+        // must not switch the currently painted front Roughness tile or its layer ownership.
+        let obj =
+            FRONT_AND_BACK.replacen("o Near", "usemtl Front\no Near", 1).replacen("o Far", "usemtl Back\no Far", 1);
+        let s =
+            CanvasSession::open_model(obj.into_bytes(), "overlap.obj".into(), Vec::new(), "Loupe".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["Front", "Back"]);
+        assert!(s.set_model_texture(0, 0, [220u8, 35, 54, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(1, 0, [25u8, 129, 220, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [47u8, 47, 47, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(1, 1, [182u8, 182, 182, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL VISIBILITY LOUPE GPU");
+        }
+        frame(&s, 200);
+        s.pick_submesh(0);
+        s.set_model_channel(1);
+        frame(&s, 200);
+        assert_eq!(s.submesh_at(100.0, 100.0), Some(0));
+        let maps = s.model_pixels().unwrap().pixels;
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.look.active.clone(),
+                st.doc.layer_panel_choices(),
+                st.canvas.as_ref().unwrap().id(),
+                st.color,
+                scene.orbit().unwrap(),
+            )
+        };
+        let own = owner();
+        assert_eq!((own.0, own.1, own.2.as_slice()), (0, 1, [0].as_slice()));
+        let near = Some(0x2f2f2f);
+        let far = Some(0xb6b6b6);
+        let side = 13;
+        let pick = |x, y, rgb| {
+            let (revision, history) = (s.info().revision, s.steps_ahead());
+            assert!(s.shared.lock().frame_thread.is_none(), "there is no implicit window frame");
+            let p = s.pick(x, y, side).expect("native model loupe");
+            assert_eq!(p.rgb, rgb);
+            assert_eq!(p.side, side);
+            assert_eq!(p.pixels.len(), (side * side * 4) as usize);
+            assert!(!p.from_layer);
+            assert_eq!(owner(), own);
+            assert_eq!((s.info().revision, s.steps_ahead()), (revision, history));
+            p
+        };
+        let center = |rgb| pick(100.0, 100.0, rgb);
+        let cache = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().expect("the actual SeenFrame");
+            assert_eq!(seen.revision, st.revision);
+            assert_eq!(seen.size, st.window_size);
+            assert_eq!(seen.orbit, scene.orbit().unwrap());
+            (seen.pixels.as_ptr() as usize, seen.revision, seen.size, seen.orbit)
+        };
+        let control = |p: &crate::pick::Pick| {
+            // This normal scene frame is deliberately AFTER the immediate pick. An
+            // independent actual renderer read, not a pick or model_snapshot, is the oracle.
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let size = st.window_size;
+            let scene = st.scene.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = scene
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, size.0, size.1, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            let scene_cache = scene.seen.as_ref().unwrap();
+            assert!(scene_cache.pixels == pixels, "the full cached window must match the current rendered visibility");
+            assert_eq!(p.pixels, super::window_round(&pixels, size, (100.0, 100.0), side));
+        };
+        let front = center(near);
+        let c0 = cache();
+        control(&front);
+        assert_eq!(cache(), c0);
+
+        s.set_submesh_hidden(0, true);
+        assert_eq!(s.submesh_at(100.0, 100.0), Some(1));
+        let back = center(far); // no window draw since Hide
+        assert_ne!(back.pixels, front.pixels, "the loupe must see the exposed rear surface immediately");
+        let c1 = cache();
+        assert_ne!(c1.1, c0.1);
+        assert_ne!(c1.0, c0.0, "a new picture owns the new revision");
+        let moved = pick(103.0, 97.0, far);
+        {
+            let st = s.shared.lock();
+            let seen = st.scene.as_ref().unwrap().seen.as_ref().unwrap();
+            assert_eq!(moved.pixels, super::window_round(&seen.pixels, seen.size, (103.0, 97.0), side));
+        }
+        assert_eq!(cache(), c1, "moving the loupe must reuse the same window picture");
+        control(&back);
+        assert_eq!(center(far).pixels, back.pixels);
+        assert_eq!(cache(), c1, "the later normal frame neither stale-reuses old pixels nor redraws the loupe");
+
+        assert_eq!(s.undo().as_deref(), Some("Hide Submesh"));
+        let returned = center(near); // undo, before a window frame
+        assert_eq!(returned.pixels, front.pixels);
+        assert_ne!(cache().1, c1.1);
+        control(&returned);
+
+        // The parent texture set's visibility must be reflected even though the
+        // mesh's own checkbox is unchanged. Both hidden means no RGB hit at all.
+        s.set_texture_set_hidden(0, true);
+        assert_eq!(s.submeshes_hidden(), [false, false]);
+        let parent = center(far);
+        assert_eq!(parent.pixels, back.pixels);
+        control(&parent);
+        s.set_submesh_hidden(1, true);
+        assert_eq!(s.submesh_at(100.0, 100.0), None);
+        let empty = center(None);
+        assert_ne!(empty.pixels, back.pixels);
+        control(&empty);
+        assert_eq!(s.undo().as_deref(), Some("Hide Submesh"));
+        let revealed = center(far);
+        assert_eq!(revealed.pixels, back.pixels);
+        control(&revealed);
+        assert_eq!(s.undo().as_deref(), Some("Hide Texture Set"));
+        let all = center(near);
+        assert_eq!(all.pixels, front.pixels);
+        control(&all);
+        assert_eq!(owner(), own);
+        assert_eq!(s.model_pixels().unwrap().pixels, maps);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        eprintln!("NATIVE MODEL VISIBILITY LOUPE EXECUTED: exact cached window and raw hits through hide/undo");
+    }
 
     /// How much of the selection lies on each half of the texture.
     fn selected_halves(s: &CanvasSession) -> (usize, usize) {
