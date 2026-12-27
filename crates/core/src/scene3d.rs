@@ -3382,6 +3382,31 @@ impl State {
         out
     }
 
+    /// A failed save must restore dirty IDs to the canvas that provided its snapshot,
+    /// never another channel or texture part that happens to have equal layer IDs.
+    /// The canvas may have moved from the session to a waiting model slot during publication.
+    pub(crate) fn restore_save_changed(&mut self, owner: u64, changed: Vec<LayerId>) {
+        if changed.is_empty() {
+            return;
+        }
+        if let Some(canvas) = self.canvas.as_mut().filter(|c| c.id() == owner) {
+            canvas.mark_changed(changed);
+            return;
+        }
+        if let Some(scene) = self.scene.as_mut()
+            && let Some(canvas) = scene
+                .sets
+                .iter_mut()
+                .chain(scene.channels.iter_mut().flatten())
+                .flatten()
+                .filter_map(|set| set.canvas.as_mut())
+                .find(|canvas| canvas.id() == owner)
+        {
+            canvas.mark_changed(changed);
+        }
+        // A retired canvas is not a certificate for a replacement's pixels.
+    }
+
     /// Exact currently admitted base-color texture, independent of the camera.
     /// A study cannot switch channels, select another set, or settle a live stroke.
     pub(crate) fn scientific_albedo_set(&self) -> Result<u32, crate::ScientificSnapshotError> {
@@ -6364,6 +6389,160 @@ f 1/1 2/2",
         again.choose_texture_set(1);
         assert!(base(&again) == side, "and the other");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real corrupted write must not consume the parked Color canvas's dirty ledger.
+    /// Retry both explicit save and the idle save path without an intervening paint or
+    /// channel change. Equal layer IDs in the other maps are deliberately not dirty.
+    #[test]
+    fn actual_failed_model_save_retries_parked_color_owner_without_another_edit() {
+        use menrva_engine::document::{Document, LayerId};
+        use menrva_gpu::Canvas;
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+
+        type History = (u64, u64, (usize, usize), Option<u64>, Option<u64>);
+        #[derive(Debug, PartialEq)]
+        struct Map {
+            owner: u64,
+            raw: Vec<u8>,
+            history: History,
+            changed: HashSet<LayerId>,
+        }
+        fn read(c: &mut Canvas, doc: &mut Document, gpu: &Gpu, id: LayerId) -> Map {
+            c.render_finished(gpu, doc);
+            Map {
+                owner: c.id(),
+                raw: c.read_layer(gpu, id).unwrap(),
+                history: (c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step()),
+                changed: c.changed().clone(),
+            }
+        }
+        #[derive(Debug, PartialEq)]
+        struct State {
+            channel: usize,
+            tile: bool,
+            current: LayerId,
+            revision: u64,
+            edits: u64,
+            maps: Vec<Map>,
+        }
+        fn captured(s: &CanvasSession, id: LayerId) -> State {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let scene = st.scene.as_ref().unwrap();
+            let (part, channel, tile) = (scene.current, scene.channel, scene.tile_chosen);
+            let mut active = Some(read(st.canvas.as_mut().unwrap(), &mut st.doc, &gpu, id));
+            let mut maps = Vec::new();
+            for k in 0..3 {
+                if k == channel {
+                    maps.push(active.take().unwrap());
+                } else {
+                    let set = st.scene.as_mut().unwrap().slot(part, k).unwrap().as_mut().unwrap();
+                    maps.push(read(set.canvas.as_mut().unwrap(), &mut set.doc, &gpu, id));
+                }
+            }
+            assert_eq!(gpu.errors(), 0);
+            State { channel, tile, current: st.doc.current(), revision: st.revision, edits: st.edits(), maps }
+        }
+        let s =
+            CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Dirty Color".into(), 64).unwrap();
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL DIRTY COLOR RETRY");
+        }
+        frame(&s, 200);
+        let id = s.shared.lock().doc.current();
+        let replace = |channel, color: [u8; 4]| {
+            assert!(s.replace_material_map(
+                id.0,
+                channel,
+                crate::layers::ThumbnailImage { width: 64, height: 64, rgba: color.repeat(64 * 64) },
+            ));
+        };
+        // Actual distinct layers and undo steps on every material channel.
+        replace(0, [210, 31, 57, 255]);
+        replace(1, [57, 57, 57, 255]);
+        replace(2, [137, 137, 137, 255]);
+        replace(2, [172, 172, 172, 255]);
+        assert!(s.undo().is_some(), "retain a genuine independent Metallic redo");
+        assert_eq!(s.model_channel(), 2);
+        s.set_model_channel(1);
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-dirty-color-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let color_path = crate::project::layer_path(&dir, id);
+        let disk_bytes = || std::fs::read(&color_path).unwrap();
+        let disk_raw = || crate::project::layer_png(&disk_bytes(), 64, 64).unwrap();
+        let known = || s.shared.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).known(&dir);
+
+        // Waiting maps normally keep their dirty sets even after success. The initial
+        // save really wrote them; clear only those test ledgers now so marking a wrong
+        // equal LayerId would be visible, without touching their pixels or histories.
+        {
+            let mut st = s.shared.lock();
+            let _ = st.canvas.as_mut().unwrap().take_changed();
+            let scene = st.scene.as_mut().unwrap();
+            let part = scene.current;
+            let waiting = scene.slot(part, 2).unwrap().as_mut().unwrap();
+            let _ = waiting.canvas.as_mut().unwrap().take_changed();
+        }
+        for (idle, color) in [(false, [8, 174, 92, 255]), (true, [45, 83, 231, 255])] {
+            let old_file = disk_bytes();
+            let old_doc = std::fs::read(dir.join("artwork.json")).unwrap();
+            let old_known = known();
+            let old_revision = s.edits_saved();
+            replace(0, color);
+            // The actual active owner has different pixels but the same numeric LayerId.
+            s.set_model_channel(1);
+            frame(&s, 200);
+            let before = captured(&s, id);
+            assert_eq!(before.channel, 1);
+            assert_eq!(before.maps[0].raw, color.repeat(64 * 64));
+            assert_ne!(disk_raw(), before.maps[0].raw);
+            assert!(before.maps[0].changed.contains(&id));
+            assert!(!before.maps[1].changed.contains(&id) && !before.maps[2].changed.contains(&id));
+            assert!(before.maps[0].history.0 > 0 && before.maps[1].history.0 > 0 && before.maps[2].history.0 > 0);
+            assert!(before.maps[2].history.4.is_some(), "unrelated real redo must remain reachable");
+            let failed = {
+                let _damaged = crate::project::damaged_writes::in_folder(&dir);
+                if idle { s.save_if_idle(path.clone()).map(|_| ()) } else { s.save(path.clone()) }
+            };
+            assert!(failed.is_err(), "a genuinely corrupted staged layer failed publication (idle={idle})");
+            assert_eq!(disk_bytes(), old_file, "the original Color PNG survived the failed write");
+            assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(), old_doc);
+            assert_eq!(known(), old_known, "old stored hashes are still correct before renames");
+            assert_eq!(s.edits_saved(), old_revision);
+            assert_eq!(captured(&s, id), before, "owner, dirty sets, bytes, and history all survive failure");
+
+            // Other maps must not be touched even if an old snapshot names a canvas
+            // that has been retired (no equivalent owner can be found).
+            s.shared.lock().restore_save_changed(u64::MAX, vec![id]);
+            assert_eq!(captured(&s, id), before);
+            if idle {
+                assert!(s.save_if_idle(path.clone()).unwrap());
+            } else {
+                s.save(path.clone()).unwrap();
+            }
+            assert_eq!(disk_raw(), before.maps[0].raw, "retry saved the actual parked Color bytes");
+            assert_eq!(known().get(&id), Some(&crate::project::pixels_hash(&before.maps[0].raw)));
+            assert_eq!(s.edits_saved(), Some(before.edits));
+            let mut expected = before;
+            expected.maps[0].changed.clear();
+            assert_eq!(captured(&s, id), expected, "only the successfully saved Color dirty ledger was consumed");
+        }
     }
 
     /// A save temporarily switches a material channel to Color, but is not an interactive

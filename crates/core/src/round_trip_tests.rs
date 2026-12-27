@@ -1205,9 +1205,10 @@ fn a_layer_file_written_wrong_fails_the_save_and_the_last_one_stays() {
         canvas.write_layer(LayerId(ids[1]), second[1].clone());
         canvas.render(gpu, &mut st.doc, None);
     }
-    crate::project::damaged_writes::in_folder(Some(&dir));
-    let failed = s.save(text(&dir));
-    crate::project::damaged_writes::in_folder(None);
+    let failed = {
+        let _damaged = crate::project::damaged_writes::in_folder(&dir);
+        s.save(text(&dir))
+    };
     assert!(failed.is_err(), "a layer file written wrong fails the save");
     assert!(files(&dir) == before, "the last save's files stay as they were, nothing left beside");
     let o = opened(&dir, &gpu, 0, false);

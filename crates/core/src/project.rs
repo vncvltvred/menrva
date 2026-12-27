@@ -431,8 +431,9 @@ pub(crate) fn file_error(context: &str, e: impl std::fmt::Display) -> MobileErro
 /// folder as they are (each with its hash) and the picture (if shown). What the GPU still copies
 /// back is waited for after the lock is let go.
 pub(crate) struct SaveSnapshot {
-    /// The layers that had changed, counted as changed again if the save fails.
-    changed: Vec<LayerId>,
+    /// The exact canvas and its changed layers, to count as changed again if the save fails.
+    /// A model's Color canvas can be parked while the live session paints another channel.
+    changed: Option<(u64, Vec<LayerId>)>,
     /// How many layers were laid again beside the canvas by then (see `laid_beside.rs`).
     laid: u64,
     file: ArtworkFile,
@@ -924,7 +925,7 @@ impl crate::State {
         let mut files = Vec::new();
         let mut composite = None;
         let mut unshown = None;
-        let mut changed_ids = Vec::new();
+        let mut changed_canvas = None;
         let (mut stores, mut stores_kept, mut store_files) = (Vec::new(), Vec::new(), Vec::new());
         // shown but its canvas not made yet: made now, so the save has its picture for the gallery.
         // Not while another thread makes it (as the artwork opens): it would be made twice over,
@@ -983,7 +984,7 @@ impl crate::State {
                 }
             }
             let changed_now = canvas.take_changed();
-            changed_ids = changed_now.iter().copied().collect();
+            let changed_ids: Vec<_> = changed_now.iter().copied().collect();
             let mut read_all = || -> Result<(), MobileError> {
                 // the layers with pixels (a group has none of its own)
                 for id in before.as_ref().unwrap_or(&self.doc).pixel_layer_ids() {
@@ -1060,6 +1061,7 @@ impl crate::State {
                     Some(canvas.start_composite_thumbnail_without(gpu, &mut self.doc, THUMBNAIL_SIDE, &private));
             }
             canvas.mark_changed(aside);
+            changed_canvas = Some((canvas.id(), changed_ids));
         } else {
             // not shown yet: what was opened is still what there is. A layer still its file isn't
             // decoded: it is written as it is, or not at all if that file is there
@@ -1140,7 +1142,7 @@ impl crate::State {
         #[cfg(test)]
         tests_took::note_history(began.elapsed());
         Ok(Some(SaveSnapshot {
-            changed: changed_ids,
+            changed: changed_canvas,
             laid: self.laid_beside.made,
             file,
             layers,
@@ -1257,9 +1259,9 @@ fn write_or_keep_changed(
         saved.plus_opened = None;
     }
     if result.is_err()
-        && let Some(canvas) = session.shared.lock().canvas.as_mut()
+        && let Some((owner, changed)) = changed
     {
-        canvas.mark_changed(changed);
+        session.shared.lock().restore_save_changed(owner, changed);
     }
     session.note_room(&result);
     if result.is_ok() {
@@ -4736,20 +4738,33 @@ mod written_layer_stream_tests {
 pub(crate) mod damaged_writes {
     use std::path::{Path, PathBuf};
 
-    static IN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    static IN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-    /// Layer files written into the artwork folder `dir` from now on come out with a byte changed
-    /// (none: written as they are).
-    pub(crate) fn in_folder(dir: Option<&Path>) {
-        *IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir.map(Path::to_path_buf);
+    pub(crate) struct DamagedFolder(PathBuf);
+
+    impl Drop for DamagedFolder {
+        fn drop(&mut self) {
+            let mut folders = IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(at) = folders.iter().rposition(|p| *p == self.0) {
+                folders.remove(at);
+            }
+        }
+    }
+
+    /// Layer files written into the artwork folder `dir` come out with a byte changed while
+    /// this guard is held. Parallel fixtures cannot stop each other's simulated damage.
+    pub(crate) fn in_folder(dir: &Path) -> DamagedFolder {
+        IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.to_path_buf());
+        DamagedFolder(dir.to_path_buf())
     }
 
     /// A layer file just written at `path` (in its folder's `layers`), changed if its folder is
     /// the one asked for: a byte in the middle of its pixels' data.
     pub(crate) fn after_writing(path: &Path) {
         let dir = path.parent().and_then(Path::parent);
-        let wanted = IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if wanted.is_none() || dir != wanted.as_deref() {
+        let wanted =
+            IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|p| Some(p.as_path()) == dir);
+        if !wanted {
             return;
         }
         if let Ok(mut bytes) = std::fs::read(path) {
