@@ -73,8 +73,14 @@ fn fs_prefilter(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let nl = dot(n, l);
         if (nl > 0.0) {
             // the sample's share of the sphere against a texel's: the level to read it at
-            let nh = max(dot(n, h), 0.0);
-            let d = a * a / max(PI * pow(nh * nh * (a * a - 1.0) + 1.0, 2.0), 1e-6);
+            let nh = clamp(dot(n, h), 0.0, 1.0);
+            // The mirror level has already returned. With the first nonzero
+            // cube roughness 1/7, the GGX denominator can be about 5.45e-7.
+            // Its true probability (Walter et al. 2007, eq. 33) must survive
+            // here, otherwise we fetch a needlessly blurry panorama level.
+            let a2 = a * a;
+            let shape = (1.0 - nh) * (1.0 + nh) + a2 * nh * nh;
+            let d = a2 / (PI * (shape * shape));
             let pdf = d / 4.0;
             let sample_share = 1.0 / (f32(SAMPLES) * pdf + 1e-4);
             let texel_share = 4.0 * PI / pf.texels;
