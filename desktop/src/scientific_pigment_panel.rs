@@ -18,6 +18,8 @@ use menrva_core::{
     tr,
 };
 
+mod conditioning;
+
 const SLOTS:usize=4;
 const MODEL_MEDIUM:&str="Authored virtual common medium (fixed state)";
 const MODEL_METHOD:&str="Same synthetic coefficient-volume basis";
@@ -87,6 +89,8 @@ pub(crate) struct PigmentPanel{
     ground_mode:GroundMode,ideal_ground:f64,ground:Option<Reflectance>,
     ground_geometry:Geometry,ground_uv:Uv,ground_setup:String,ground_origin:MeasureOrigin,ground_confirm:bool,
     light:Option<Illuminant>,observer:Option<Observer>,report:Option<Report>,status:Option<String>,
+    conditioning:conditioning::ConditioningPanel,
+    #[cfg(test)] conditioning_rect:Option<Rect>,
     #[cfg(test)] calculate_rect:Option<Rect>,
     #[cfg(test)] apply_rect:Option<Rect>,
     #[cfg(test)] copy_rect:Option<Rect>,
@@ -103,6 +107,7 @@ impl Default for PigmentPanel{
             ground_mode:GroundMode::Ideal,ideal_ground:0.90,ground:None,ground_geometry:Geometry::Unknown,
             ground_uv:Uv::Unknown,ground_setup:String::new(),ground_origin:MeasureOrigin::Synthetic,ground_confirm:false,
             light:None,observer:None,report:None,status:None,
+            conditioning:Default::default(),#[cfg(test)] conditioning_rect:None,
             light_bytes:None,observer_bytes:None,palette_depth:"1".into(),prepared:None,palette_status:None,
             #[cfg(test)] calculate_rect:None,#[cfg(test)] apply_rect:None,
             #[cfg(test)] copy_rect:None,#[cfg(test)] solo_rect:None,
@@ -330,6 +335,8 @@ impl PigmentPanel{
         ui.label(tr("Separate wavelength-dependent absorption K and scattering S, mixed as declared volume parts. Finite homogeneous diffuse films: not real paint identification, calibrated pigment chemistry, bristle or oil-storage state. Nothing is painted by this study."));
         ui.small(tr("The original synthetic set is a numerical illustration, not a catalog of physical artist pigments. For your own measured coefficients use an independently determined compatible preparation and separate K/S, never RGB or a single opaque reflectance."));
         if ui.button(tr("Load original synthetic set (replace pigment slots)")).clicked(){self.synthetic();}
+        let _conditioning=ui.collapsing(tr("Two-backing inverse conditioning"),|ui|self.conditioning.show(ui));
+        #[cfg(test)]{self.conditioning_rect=Some(_conditioning.header_response.rect);}
 
         ui.collapsing(tr("Create or change common pigment protocol"),|ui|{
             let mut dirty=false;
@@ -555,6 +562,24 @@ mod tests{
         let _=frame(ctx,p,allow,vec![]);
         result
     }
+    #[test]
+    fn native_inverse_conditioning_collapsed_route_preserves_pigment_owner(){
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut p=PigmentPanel::default();
+        for _ in 0..3{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        let r=p.calculate_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        let contents=p.pigments.clone();let weights=p.weights;let protocol=p.protocol.clone();
+        let before=p.report.as_ref().unwrap().film.clone();
+        assert!(p.conditioning.fixture_report().is_none());
+        let r=p.conditioning_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        for _ in 0..12{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        let r=p.conditioning.evaluate_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert_eq!(p.conditioning.fixture_report().unwrap().bands.len(),mix::N);
+        assert_eq!(p.pigments,contents);assert_eq!(p.weights,weights);assert_eq!(p.protocol,protocol);
+        assert_eq!(p.report.as_ref().unwrap().film,before);
+        assert!(p.prepared_palette().is_none());
+    }
+
     fn fake_light()->Vec<u8>{
         let mut s=String::from("wavelength_nm,relative_spd\n");
         for nm in mix::wavelengths(){s.push_str(&format!("{nm},1\n"));}

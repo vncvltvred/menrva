@@ -15,6 +15,8 @@
 
 use std::fmt;
 
+pub mod conditioning;
+
 pub const N: usize = 81;
 pub const FIRST_NM: u16 = 380;
 pub const STEP_NM: u16 = 5;
@@ -378,43 +380,49 @@ pub fn fit_drawdown(name:&str,protocol:Protocol,evidence:Drawdown)->Result<Pigme
     let mut k=[0.;N];let mut s=[0.;N];
     for ((((((nm,kk),ss),&g0),&g1),&y0),&y1) in wavelengths().into_iter().zip(&mut k).zip(&mut s)
         .zip(&evidence.dark).zip(&evidence.light).zip(&evidence.film_over_dark).zip(&evidence.film_over_light){
-        let invalid=||Error::DrawdownNonPhysical(nm);
-        let unknown=||Error::DrawdownIndeterminate(nm);
-        let contrast=g1-g0;
-        if contrast<MIN_BACKING_CONTRAST{return Err(Error::DrawdownContrast(nm));}
-        if y1<y0-EPS{return Err(invalid());}
-        let denom=contrast+g0*g1*(y0-y1);
-        if denom<=EPS{return Err(unknown());}
-        // Inverting R_i=r+t²*g_i/(1-r*g_i), two distinct known opaque grounds.
-        let r=unit((g1*y0-g0*y1)/denom).map_err(|_|invalid())?;
-        let t2=(y1-r)*(1.-r*g1)/g1;
-        if !t2.is_finite()||t2 < -EPS{return Err(invalid());}
-        let mut t=t2.max(0.).sqrt();
-        if t<MIN_FIT_TRANSMITTANCE{return Err(unknown());}
-        if r+t>1.+EPS{return Err(invalid());}
-        // Roundoff limited to passivity tolerance, never a measured-data fit.
-        t=t.min(1.-r);
-        if t<MIN_FIT_TRANSMITTANCE{return Err(unknown());}
-        let (kb,sb)=if r==0.{
-            (-t.ln()/d,0.)
-        }else{
-            // a−1 avoids subtracting nearly equal large terms near pure
-            // scattering; asinh(z)/z tends continuously to one.
-            let a_minus1=((1.-r)-t)*((1.-r)+t)/(2.*r);
-            let b=a_minus1.sqrt()*(a_minus1+2.).sqrt();
-            let z=b*r/t;
-            let factor=if z.abs()<1e-6{1.-z*z/6.}else{z.asinh()/z};
-            let scattering=(r/t)*factor/d;
-            (scattering*a_minus1,scattering)
-        };
-        if !bounded(kb,MAX_COEFFICIENT)||!bounded(sb,MAX_COEFFICIENT){return Err(unknown());}
-        let fitted=slab(kb,sb,d).map_err(|_|unknown())?;
-        let p0=backed(fitted,g0).map_err(|_|invalid())?.reflected;
-        let p1=backed(fitted,g1).map_err(|_|invalid())?.reflected;
-        if (p0-y0).abs()>FIT_EPS||(p1-y1).abs()>FIT_EPS{return Err(invalid());}
+        let (kb,sb)=fit_band(nm,d,g0,g1,y0,y1)?;
         *kk=kb;*ss=sb;
     }
     Ok(Pigment{name:label(name)?,protocol,coefficients:Coefficients::new(k,s)?,route:Route::FittedDrawdown(Box::new(evidence))})
+}
+
+// Shared unchanged strict point inverse used by the independent diagnostic.
+fn fit_band(nm:u16,d:f64,g0:f64,g1:f64,y0:f64,y1:f64)->Result<(f64,f64),Error>{
+    let invalid=||Error::DrawdownNonPhysical(nm);
+    let unknown=||Error::DrawdownIndeterminate(nm);
+    let contrast=g1-g0;
+    if contrast<MIN_BACKING_CONTRAST{return Err(Error::DrawdownContrast(nm));}
+    if y1<y0-EPS{return Err(invalid());}
+    let denom=contrast+g0*g1*(y0-y1);
+    if denom<=EPS{return Err(unknown());}
+    // Inverting R_i=r+t²*g_i/(1-r*g_i), two distinct known opaque grounds.
+    let r=unit((g1*y0-g0*y1)/denom).map_err(|_|invalid())?;
+    let t2=(y1-r)*(1.-r*g1)/g1;
+    if !t2.is_finite()||t2 < -EPS{return Err(invalid());}
+    let mut t=t2.max(0.).sqrt();
+    if t<MIN_FIT_TRANSMITTANCE{return Err(unknown());}
+    if r+t>1.+EPS{return Err(invalid());}
+    // Roundoff limited to passivity tolerance, never a measured-data fit.
+    t=t.min(1.-r);
+    if t<MIN_FIT_TRANSMITTANCE{return Err(unknown());}
+    let (kb,sb)=if r==0.{
+        (-t.ln()/d,0.)
+    }else{
+        // a−1 avoids subtracting nearly equal large terms near pure
+        // scattering; asinh(z)/z tends continuously to one.
+        let a_minus1=((1.-r)-t)*((1.-r)+t)/(2.*r);
+        let b=a_minus1.sqrt()*(a_minus1+2.).sqrt();
+        let z=b*r/t;
+        let factor=if z.abs()<1e-6{1.-z*z/6.}else{z.asinh()/z};
+        let scattering=(r/t)*factor/d;
+        (scattering*a_minus1,scattering)
+    };
+    if !bounded(kb,MAX_COEFFICIENT)||!bounded(sb,MAX_COEFFICIENT){return Err(unknown());}
+    let fitted=slab(kb,sb,d).map_err(|_|unknown())?;
+    let p0=backed(fitted,g0).map_err(|_|invalid())?.reflected;
+    let p1=backed(fitted,g1).map_err(|_|invalid())?.reflected;
+    if (p0-y0).abs()>FIT_EPS||(p1-y1).abs()>FIT_EPS{return Err(invalid());}
+    Ok((kb,sb))
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]

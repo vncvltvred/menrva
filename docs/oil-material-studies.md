@@ -13,7 +13,10 @@ CSV files. Set film thickness and an ideal or explicitly admitted backing
 spectrum. The model reports reflection, film absorption, backing absorption and
 the original coefficient curves. The kernel also supports constrained fitting
 from two contrasting known drawdowns; that inverse method is not exposed as
-a shortcut for identifying unknown pigments from RGB.
+a shortcut for identifying unknown pigments from RGB. The independent
+[Two-backing inverse conditioning study](pigment-inverse-conditioning.md)
+compares strict point fits and finite-resolution componentwise enclosures
+without altering the admitted coefficient sources or preparing material.
 
 For an sRGB preview import original CIE standard illuminant D65 and 1931 2°
 matching-function CSVs from their source pages. Exact original byte digests and
