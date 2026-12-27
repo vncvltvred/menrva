@@ -1,6 +1,7 @@
 //! Exact source substitution inside the accepted artist key. Selecting an
 //! alternative only stages the ordinary Munsell candidate. The anchored
 //! source reference is independent and changes only by explicit retarget.
+use super::super::super::outline;
 use super::super::{Action, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
@@ -27,6 +28,8 @@ pub(super) struct SubstituteState {
     #[cfg(test)]
     rank_rects: [Rect; 4],
     #[cfg(test)]
+    next_rect: Rect,
+    #[cfg(test)]
     visible: Vec<(usize, Rect)>,
 }
 impl Default for SubstituteState {
@@ -44,6 +47,8 @@ impl Default for SubstituteState {
             #[cfg(test)]
             rank_rects: [Rect::NOTHING; 4],
             #[cfg(test)]
+            next_rect: Rect::NOTHING,
+            #[cfg(test)]
             visible: Vec::new(),
         }
     }
@@ -57,16 +62,24 @@ impl SubstituteState {
         }
     }
     fn retarget(&mut self, candidate: Option<usize>) {
-        let selected = candidate.filter(|&i| chips().get(i).is_some());
-        if selected.is_some() {
-            self.anchor = selected;
+        if let Some((id, chip)) = candidate.and_then(|id| chips().get(id).map(|chip| (id, chip))) {
+            self.anchor = Some(id);
+            // Hue priority has no meaning for a neutral target. Do not keep
+            // an inadmissible rank selected but disabled after explicit
+            // retargeting. The artist's exact locks and other ranks survive.
+            if chip.hue.is_none() && self.rank == Rank::HueFirst {
+                self.rank = Rank::Source;
+            }
             self.page = 0;
             self.cache = None;
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui, body: Rect, base: Id, candidate: Option<usize>, key: Key) -> Action {
         #[cfg(test)]
-        self.visible.clear();
+        {
+            self.visible.clear();
+            self.next_rect = Rect::NOTHING;
+        }
         let row =
             |n: usize| Rect::from_min_size(pos2(body.left(), body.top() + n as f32 * 23.), vec2(body.width(), 22.));
         let ink = argb(PANEL_TITLE);
@@ -234,6 +247,10 @@ impl SubstituteState {
         let w = 30.;
         let next = Rect::from_min_size(pos2(summary.right() - w, summary.top()), vec2(w, summary.height()));
         let prev = Rect::from_min_size(pos2(next.left() - w - 1., summary.top()), vec2(w, summary.height()));
+        #[cfg(test)]
+        {
+            self.next_rect = next;
+        }
         if control(ui, prev, base.with("substitute prev"), "‹", false, self.page > 0).clicked() {
             self.page = self.page.saturating_sub(1);
         }
@@ -262,8 +279,20 @@ impl SubstituteState {
             #[cfg(test)]
             self.visible.push((a.index, r));
             let selected = candidate == Some(a.index);
+            let identity = format!("{}   #{:06X}", notation(c), c.rgb);
+            let axis = axis_line(a);
             let response = ui.interact(r, base.with(("substitute candidate", a.index)), Sense::click());
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &notation(c)));
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    true,
+                    selected,
+                    format!(
+                        "{identity}. {axis}. {}",
+                        tr("Click a row to stage, then use the ordinary footer. The target does not change.")
+                    ),
+                )
+            });
             if response.clicked() {
                 action = Action::Pick(a.index);
                 response.request_focus();
@@ -276,21 +305,26 @@ impl SubstituteState {
             ui.painter().rect_filled(r, 2., fill);
             let swatch = Rect::from_min_size(r.min + vec2(1., 2.), vec2(18., 18.));
             ui.painter().rect_filled(swatch, 2., srgb(of_hex(c.rgb)));
-            if selected || response.has_focus() {
+            if selected {
                 ui.painter().rect_stroke(r, 2., Stroke::new(1., ink), StrokeKind::Inside);
+            }
+            if response.has_focus() {
+                // Same two-tone keyboard focus ring as the atlas controls;
+                // focus alone never paints the staged selection fill.
+                outline(ui, r);
             }
             let first = Rect::from_min_size(pos2(swatch.right() + 3., r.top()), vec2((r.width() - 24.).max(1.), 11.));
             let second = first.translate(vec2(0., 10.8));
-            label(ui, first, &format!("{}   #{:06X}", notation(c), c.rgb), Weight::Medium, 10.2);
-            label(ui, second, &axis_line(a), Weight::Regular, 9.4);
+            label(ui, first, &identity, Weight::Medium, 10.2);
+            label(ui, second, &axis, Weight::Regular, 9.4);
             let display = a.display_delta.map_or_else(
                 || tr("Display ΔE₀₀ omitted for OOG anchor.").to_owned(),
                 |v| format!("{} {v:.5}", tr("Display preview ΔE₀₀")),
             );
             response.on_hover_text(format!(
                 "{}\n{}\n{}\n{}",
-                notation(c),
-                axis_line(a),
+                identity,
+                axis,
                 display,
                 tr("Source-reference ΔE₀₀ is an adapted D65 Lab comparison, not a pigment or calibrated visual match.")
             ));
@@ -451,6 +485,216 @@ mod tests {
         assert_eq!(run(&mut picker, ptr(use_at, false)), Some(chips()[next].rgb));
         assert_eq!(palettes.list(), before);
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn munsell_native_substitute_neutral_retarget_and_distinct_keyboard_focus() {
+        use egui::{FullOutput, Key as Keyboard, Shape, output::OutputEvent};
+        fn has_stroke(shape: &Shape, rect: Rect, stroke: Stroke) -> bool {
+            match shape {
+                Shape::Rect(r) => r.rect == rect && r.stroke == stroke,
+                Shape::Vec(shapes) => shapes.iter().any(|s| has_stroke(s, rect, stroke)),
+                _ => false,
+            }
+        }
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let file = std::env::temp_dir().join(format!(
+            "menrva-substitute-neutral-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let before = palettes.list();
+        let rgb = 0x35547B;
+        let rect = Rect::from_min_size(pos2(16., 16.), vec2(350., 440.));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(500., 550.));
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        let neutral = lookup_notation("N5").unwrap();
+        let mut picker = MunsellPicker::default();
+        picker.sync(rgb);
+        picker.page(chips()[anchor].hue);
+        picker.select(anchor);
+        picker.open_solid();
+        let mut time = 0.;
+        let mut run = |p: &mut MunsellPicker, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut selected = None;
+            let mut output = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    selected = p.show(ui, rect, rgb, palettes.as_ref())
+                });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            (selected, output)
+        };
+        let ptr = |pos: Pos2, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        let click =
+            |p: &mut MunsellPicker,
+             at: Pos2,
+             run: &mut dyn FnMut(&mut MunsellPicker, Vec<Event>) -> (Option<u32>, FullOutput)| {
+                assert_eq!(run(p, ptr(at, true)).0, None);
+                assert_eq!(run(p, ptr(at, false)).0, None);
+                assert_eq!(run(p, vec![]).0, None);
+                assert_eq!(p.current, Some(rgb));
+            };
+        let top = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 12.5);
+        let lower = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 39.5);
+        for _ in 0..3 {
+            assert_eq!(run(&mut picker, vec![]).0, None);
+        }
+        click(&mut picker, top(4), &mut run);
+        assert_eq!(picker.solid.view, View::Range);
+        click(&mut picker, lower(5), &mut run);
+        assert_eq!(picker.solid.range.pane, Pane::Match);
+        let at = picker.solid.range.substitute.rank_rects[3].center();
+        click(&mut picker, at, &mut run);
+        let state = &picker.solid.range.substitute;
+        let report = state.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_eq!(report.spec.anchor, anchor);
+        assert_eq!(report.spec.rank, Rank::HueFirst);
+        assert_eq!(report.spec.locks, Locks { value: true, ..Default::default() });
+        assert_eq!(report.alternatives.len(), 236);
+        assert_eq!(report.alternatives.last().unwrap().index, neutral);
+        let (first, first_rect) = state.visible[0];
+        let (second, second_rect) = state.visible[1];
+        assert_ne!(first, second);
+        click(&mut picker, first_rect.center(), &mut run);
+        assert_eq!(picker.candidate, Some(first));
+        // Actual Tab traverses to the next alternative without staging it.
+        let (changed, focused) = run(&mut picker, key(Keyboard::Tab, true));
+        assert_eq!(changed, None);
+        assert_eq!(picker.candidate, Some(first));
+        let (changed, settled) = run(&mut picker, key(Keyboard::Tab, false));
+        assert_eq!(changed, None);
+        let identity = format!("{}   #{:06X}", notation(&chips()[second]), chips()[second].rgb);
+        assert!(focused.platform_output.events.iter().chain(&settled.platform_output.events).any(|e| {
+            matches!(e, OutputEvent::FocusGained(info) if info.enabled && info.selected == Some(false)
+                && info.label.as_deref().is_some_and(|s| s.contains(&identity) && s.contains("ΔV")))
+        }));
+        // The selected first row still has its stage border, while the
+        // independently focused second row has the two-tone keyboard ring.
+        let has = |r, stroke| settled.shapes.iter().any(|s| has_stroke(&s.shape, r, stroke));
+        assert!(has(first_rect, Stroke::new(1., argb(PANEL_TITLE))));
+        assert!(!has(first_rect, Stroke::new(3., Color32::BLACK)));
+        assert!(has(second_rect, Stroke::new(3., Color32::BLACK)));
+        assert!(has(second_rect.shrink(1.), Stroke::new(1.5, Color32::WHITE)));
+        assert_eq!(run(&mut picker, key(Keyboard::Enter, true)).0, None);
+        assert_eq!(run(&mut picker, key(Keyboard::Enter, false)).0, None);
+        assert_eq!(picker.candidate, Some(second));
+        assert_eq!(picker.solid.range.substitute.anchor, Some(anchor));
+        assert_eq!(picker.current, Some(rgb));
+
+        // Reach the real neutral at the end of Hue-first ordering through
+        // actual next-page controls. Merely staging it must not retarget.
+        let max_pages = picker.solid.range.substitute.cache.as_ref().unwrap().1.as_ref().unwrap().alternatives.len();
+        for _ in 0..max_pages {
+            let state = &picker.solid.range.substitute;
+            if state.visible.iter().any(|(id, _)| *id == neutral) {
+                break;
+            }
+            let page = state.page;
+            let at = state.next_rect.center();
+            click(&mut picker, at, &mut run);
+            assert_eq!(picker.solid.range.substitute.page, page + 1);
+        }
+        let state = &picker.solid.range.substitute;
+        assert!(state.page > 0);
+        let neutral_rect = state.visible.iter().find(|(id, _)| *id == neutral).unwrap().1;
+        click(&mut picker, neutral_rect.center(), &mut run);
+        assert_eq!(picker.candidate, Some(neutral));
+        let state = &picker.solid.range.substitute;
+        assert_eq!(state.anchor, Some(anchor));
+        assert_eq!(state.rank, Rank::HueFirst);
+        assert!(state.page > 0);
+        let at = state.set_rect.center();
+        click(&mut picker, at, &mut run);
+        let state = &picker.solid.range.substitute;
+        assert_eq!(state.anchor, Some(neutral));
+        assert_eq!(state.rank, Rank::Source);
+        assert_eq!(state.page, 0);
+        let report = state.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_eq!(report.spec.anchor, neutral);
+        assert_eq!(report.spec.rank, Rank::Source);
+        assert_eq!(report.spec.locks, Locks { value: true, ..Default::default() });
+        assert_eq!(report.alternatives.len(), 236);
+        assert!(report.alternatives.iter().all(|a| a.value_tenths == 0 && a.hue_steps.is_none()));
+
+        // Hue-first is disabled for neutral anchors; exact Hue lock still
+        // admits neutrals only. V remains locked until explicitly changed.
+        let at = state.rank_rects[3].center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.solid.range.substitute.rank, Rank::Source);
+        let at = picker.solid.range.substitute.lock_rects[0].center();
+        click(&mut picker, at, &mut run);
+        let state = &picker.solid.range.substitute;
+        assert!(state.cache.as_ref().unwrap().1.as_ref().unwrap().alternatives.is_empty());
+        let at = state.lock_rects[1].center();
+        click(&mut picker, at, &mut run);
+        let state = &picker.solid.range.substitute;
+        let report = state.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_eq!(report.alternatives.len(), 10);
+        assert_eq!(report.spec.locks, Locks { hue: true, ..Default::default() });
+        assert!(
+            report
+                .alternatives
+                .iter()
+                .all(|a| a.index != neutral && chips()[a.index].hue.is_none() && a.hue_steps.is_none())
+        );
+        assert_eq!(picker.candidate, Some(neutral));
+        assert_eq!(picker.current, Some(rgb));
+        assert_eq!(palettes.list(), before);
+        let (next, at) = state.visible[0];
+        click(&mut picker, at.center(), &mut run);
+        assert_eq!(picker.candidate, Some(next));
+        assert_eq!(picker.solid.range.substitute.anchor, Some(neutral));
+        assert_eq!(picker.current, Some(rgb));
+        let use_at = picker.use_rect.unwrap().center();
+        assert_eq!(run(&mut picker, ptr(use_at, true)).0, None);
+        assert_eq!(run(&mut picker, ptr(use_at, false)).0, Some(chips()[next].rgb));
+        assert_eq!(picker.current, Some(chips()[next].rgb));
+        assert_eq!(palettes.list(), before);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn munsell_substitute_retarget_only_resets_inadmissible_hue_priority() {
+        let chromatic = lookup_notation("5R 5/2").unwrap();
+        let other = lookup_notation("5R 5/4").unwrap();
+        let neutral = lookup_notation("N5").unwrap();
+        for rank in [Rank::Source, Rank::ValueFirst, Rank::ChromaFirst, Rank::HueFirst] {
+            let mut state = SubstituteState::default();
+            state.begin(Some(chromatic));
+            state.rank = rank;
+            state.locks = Locks { hue: true, value: false, chroma: true };
+            state.page = 2;
+            let locks = state.locks;
+            let spec = Spec { anchor: chromatic, key: Key::default(), locks, rank };
+            state.cache = Some((spec, substitute::find(spec)));
+            state.retarget(Some(usize::MAX));
+            state.retarget(None);
+            assert_eq!(state.anchor, Some(chromatic));
+            assert_eq!(state.page, 2);
+            assert_eq!(state.rank, rank);
+            assert_eq!(state.cache.as_ref().unwrap().0, spec);
+            state.retarget(Some(other));
+            assert_eq!(state.anchor, Some(other));
+            assert_eq!(state.rank, rank);
+            assert_eq!(state.page, 0);
+            assert!(state.cache.is_none());
+            state.retarget(Some(neutral));
+            assert_eq!(state.anchor, Some(neutral));
+            assert_eq!(state.rank, if rank == Rank::HueFirst { Rank::Source } else { rank });
+            assert_eq!(state.locks, locks);
+        }
     }
     #[test]
     fn munsell_native_substitute_compact_paging_and_no_target_drift() {
