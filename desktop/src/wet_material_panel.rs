@@ -11,6 +11,8 @@ use menrva_core::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
+mod draft_mode_tests;
 mod strata_study;
 
 pub(crate) struct WetMaterialPanel {
@@ -48,6 +50,42 @@ impl Default for WetMaterialPanel {
     }
 }
 impl WetMaterialPanel {
+    fn effective_age_draft(&self) -> bool {
+        self.bound && self.chronological
+    }
+    fn clear_age_flow_draft(&mut self) {
+        self.draft.drag = 0;
+        self.draft.leveling = 0;
+        self.draft.pressure_squeeze = 0;
+    }
+    /// Both mode bits matter. The hidden chronological choice is retained
+    /// while full spectral material is disabled, but does not make legacy
+    /// transport chronological. Initialize each effective entry just once,
+    /// not each redraw or each individual checkbox change.
+    fn select_draft_mode(&mut self, bound: bool, chronological: bool) {
+        let was_age = self.effective_age_draft();
+        self.bound = bound;
+        self.chronological = chronological;
+        if !was_age && self.effective_age_draft() {
+            self.clear_age_flow_draft();
+        }
+    }
+    fn initialize_draft(&mut self, bound: bool, active: Option<WetSettings>, cure: Option<CureSettings>) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        self.select_draft_mode(bound, cure.is_some());
+        // Explicitly adopted active native settings are already admitted
+        // and may have deliberately enabled age-preserving flow. The
+        // entry defaults must never replace this actual active recipe.
+        if let Some(s) = active {
+            self.draft = s;
+        }
+        if let Some(c) = cure {
+            self.cure = c;
+        }
+    }
     fn oil_study(&mut self, ui: &mut Ui) {
         use menrva_core::oil_studio::{self, FAMILIES, PRESETS};
         ui.collapsing(tr("Oil Studio material studies"),|ui|{
@@ -69,7 +107,7 @@ impl WetMaterialPanel {
                         ui.selectable_value(&mut self.study_id,p.id,label(p));
                     }
                 });
-            let chronological=self.bound&&self.chronological;
+            let chronological=self.effective_age_draft();
             let mapped=if chronological{self.draft.with_oil_study_aged_flow(self.study_id)}
                 else{self.draft.with_oil_study(self.study_id,false)};
             if let Some(mapped)=mapped{
@@ -99,28 +137,15 @@ impl WetMaterialPanel {
         let current = session.bound_wet_material_info();
         let active_palette = session.wet_prepared_palette();
         if !self.initialized {
-            self.initialized = true;
-            self.bound = active_palette.is_some();
-            self.chronological = session.wet_cure_settings().is_some();
-            if let Some(s) = session.wet_material_settings() {
-                self.draft = s;
-            }
-            if let Some(c) = session.wet_cure_settings() {
-                self.cure = c;
-            }
+            self.initialize_draft(
+                active_palette.is_some(),
+                session.wet_material_settings(),
+                session.wet_cure_settings(),
+            );
         }
         // The retained layer, not the current Pigment Lab draft, owns identity.
         if let Some(info) = &current {
-            // Keep flow genuinely opt-in for a newly selected retained age
-            // mode, but never zero the user's chosen controls every frame.
-            let entering_age = info.aged && !self.chronological;
-            self.bound = true;
-            self.chronological = info.aged;
-            if entering_age {
-                self.draft.drag = 0;
-                self.draft.leveling = 0;
-                self.draft.pressure_squeeze = 0;
-            }
+            self.select_draft_mode(true, info.aged);
         }
         let palette = current.as_ref().map(|i| i.palette.clone()).or(prepared).or_else(|| active_palette.clone());
         ui.heading(tr("Wet Material"));
@@ -161,23 +186,22 @@ impl WetMaterialPanel {
             ui.weak(tr("Currently inactive"));
         }
         ui.separator();
+        let mut bound = self.bound;
+        let mut chronological = self.chronological;
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(current.is_none(), |ui| {
-                ui.checkbox(&mut self.bound, tr("Full spectral material"));
-                ui.add_enabled_ui(self.bound, |ui| {
-                    if ui.checkbox(&mut self.chronological, tr("Track chronological curing")).changed()
-                        && self.chronological
-                    {
-                        self.draft.drag = 0;
-                        self.draft.leveling = 0;
-                        self.draft.pressure_squeeze = 0;
-                    }
+                ui.checkbox(&mut bound, tr("Full spectral material"));
+                ui.add_enabled_ui(bound, |ui| {
+                    ui.checkbox(&mut chronological, tr("Track chronological curing"));
                 });
             });
             if current.is_some() {
                 ui.weak(tr("Retained layer identity and age mode are locked"));
             }
         });
+        // Apply the final effective checkbox state before catalogue mapping
+        // or transport controls can be edited during this same frame.
+        self.select_draft_mode(bound, chronological);
         if self.bound {
             if let Some(p) = &palette {
                 ui.small(format!("{}: {}…", tr("Exact palette"), &p.id().hex()[..16]));
@@ -270,7 +294,7 @@ impl WetMaterialPanel {
         ui.small(tr("Optional outward movement of existing mobile material from differences in actual settled bristle load and support contact. Continuous bristles are required. Zero retains the previous flow; the virtual force is not calibrated."));
         control(ui, &mut self.draft.yield_threshold, tr("Yield threshold (virtual)"));
         ui.small(tr("Optional local resistance to face flow: weak drag or shallow height-driven leveling can stop while stronger admitted drives can still move mobile material. Zero retains the original flow; pickup and deposit are independent. This is not measured yield stress."));
-        if self.bound && self.chronological {
+        if self.effective_age_draft() {
             ui.small(tr("Age-tracked motion transfers only mobile material between adjacent cells, preserving its recorded age. Directional drag follows settled brush contact; leveling uses local film-height differences inside the stroke. Fixed material stays in place. These are bounded virtual controls, not calibrated fluid dynamics."));
             ui.collapsing(tr("Fresh supply chemistry"),|ui|{
                 ui.horizontal_wrapped(|ui|{
@@ -316,12 +340,10 @@ impl WetMaterialPanel {
                 self.draft = WetSettings::default();
                 self.cure = CureSettings::default();
                 if current.is_none() {
-                    self.bound = false;
-                    self.chronological = false;
+                    self.select_draft_mode(false, false);
                 }
-                if self.bound && self.chronological {
-                    self.draft.drag = 0;
-                    self.draft.leveling = 0;
+                if self.effective_age_draft() {
+                    self.clear_age_flow_draft();
                 }
             }
         });

@@ -1,0 +1,241 @@
+//! Native draft mode entry, not a material commit. Drive actual widgets
+//! on an independent CanvasSession and verify its ordinary owners untouched.
+use super::*;
+use crate::oil_curing_panel::{FixtureAction, Sample};
+use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+fn flow(s: WetSettings) -> (u16, u16, u16) {
+    (s.drag, s.leveling, s.pressure_squeeze)
+}
+fn chosen() -> WetSettings {
+    WetSettings {
+        material: WetPigment::DeepBlue,
+        bristle: WetBristle::Fan,
+        continuous_contact: true,
+        ribbon_strain: 300,
+        stroke_load: 190_000,
+        binder_share: 512,
+        drag: 615,
+        leveling: 412,
+        pressure_squeeze: 789,
+        yield_threshold: 197,
+        ..WetSettings::default()
+    }
+}
+fn no_flow(s: WetSettings) -> WetSettings {
+    WetSettings { drag: 0, leveling: 0, pressure_squeeze: 0, ..s }
+}
+
+#[test]
+fn effective_mode_entry_is_one_transition_and_preserves_an_existing_active_recipe() {
+    let mut panel = WetMaterialPanel::default();
+    let active = chosen();
+    let cure = CureSettings { depth: 2.0, ..CureSettings::default() };
+    panel.initialize_draft(true, Some(active), Some(cure));
+    assert!(panel.effective_age_draft());
+    assert_eq!(panel.draft, active, "actual admitted active copy overrides scratch entry defaults");
+    assert_eq!(panel.cure, cure);
+    // Same retained age identity (the actual owner route in show):
+    panel.select_draft_mode(true, true);
+    assert_eq!(panel.draft, active);
+    // A later initialization attempt must not recopy active or reset.
+    panel.draft.leveling = 321;
+    panel.initialize_draft(false, Some(WetSettings::default()), None);
+    assert_eq!(panel.draft, WetSettings { leveling: 321, ..active });
+    let deliberate = panel.draft;
+    panel.select_draft_mode(false, true); // temporarily hidden chronological
+    assert!(!panel.effective_age_draft());
+    assert_eq!(panel.draft, deliberate);
+    panel.select_draft_mode(true, true); // newly retained chronological owner
+    assert!(panel.effective_age_draft());
+    assert_eq!(panel.draft, no_flow(deliberate));
+    panel.draft = active;
+    panel.select_draft_mode(true, true); // next frame, no edge
+    assert_eq!(panel.draft, active);
+    panel.select_draft_mode(true, false); // retained palette-only
+    assert!(!panel.effective_age_draft());
+    assert_eq!(panel.draft, active);
+    panel.select_draft_mode(true, true);
+    assert_eq!(panel.draft, no_flow(active));
+    assert_eq!(panel.cure, cure);
+
+    // First visit to an age-retained layer with no active recipe adopts
+    // contact-only entry defaults; a hidden age draft is never inferred.
+    let mut clean = WetMaterialPanel::default();
+    clean.initialize_draft(false, None, None);
+    clean.select_draft_mode(true, true);
+    assert_eq!(clean.draft, no_flow(WetSettings::default()));
+}
+
+fn visible(out: &egui::FullOutput, words: &str) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, words)),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|s| find(&s.shape, words).filter(|p| s.clip_rect.contains(*p)))
+}
+fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(at),
+        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+    ]
+}
+
+#[test]
+fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curing_controls() {
+    let session = CanvasSession::new(64, 64);
+    let before = session.info();
+    let layers = session.layers();
+    let edits = session.edits();
+    let active_brush = session.current_brush();
+    let mut panel = WetMaterialPanel::default();
+    let mut curing = CuringPanel::default();
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400., 2500.));
+    let mut now = 0.;
+    let mut frame = |p: &mut WetMaterialPanel, c: &CuringPanel, events: Vec<Event>| {
+        now += 1. / 60.;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                p.show(ui, &session, c, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    let click =
+        |p: &mut WetMaterialPanel,
+         c: &CuringPanel,
+         words: &str,
+         frame: &mut dyn FnMut(&mut WetMaterialPanel, &CuringPanel, Vec<Event>) -> egui::FullOutput| {
+            let out = frame(p, c, vec![]);
+            let at = visible(&out, words).unwrap_or_else(|| panic!("actual native draft widget {words:?} not visible"));
+            assert!(screen.contains(at));
+            frame(p, c, pointer(at, true));
+            frame(p, c, pointer(at, false));
+            frame(p, c, vec![])
+        };
+    frame(&mut panel, &curing, vec![]);
+    click(&mut panel, &curing, tr("Full spectral material"), &mut frame);
+    assert!(panel.bound && !panel.chronological);
+    assert_eq!(panel.draft, WetSettings::default());
+    click(&mut panel, &curing, tr("Track chronological curing"), &mut frame);
+    assert!(panel.effective_age_draft());
+    assert_eq!(flow(panel.draft), (0, 0, 0));
+
+    // Deliberately edited artist values; subsequent native frames must not
+    // reinitialize them. A real catalogue button later changes its own fields.
+    panel.draft = chosen();
+    panel.cure = CureSettings { depth: 2.0, ..CureSettings::default() };
+    let cure = panel.cure;
+    let deliberate = panel.draft;
+    frame(&mut panel, &curing, vec![]);
+    assert_eq!(panel.draft, deliberate);
+    click(&mut panel, &curing, tr("Full spectral material"), &mut frame);
+    assert!(!panel.bound && panel.chronological && !panel.effective_age_draft());
+    assert_eq!(panel.draft, deliberate);
+
+    click(&mut panel, &curing, tr("Oil Studio material studies"), &mut frame);
+    let expected = deliberate.with_oil_study(panel.study_id, false).unwrap();
+    assert!(expected.leveling > 0 && expected.drag > 0 && expected.pressure_squeeze > 0);
+    click(&mut panel, &curing, tr("Use material study as draft"), &mut frame);
+    assert_eq!(panel.draft, expected, "legacy mapping uses the effective mode, not a disabled hidden flag");
+    assert!(!panel.effective_age_draft());
+    let study_id = panel.study_id;
+
+    // Re-enabling Full spectral leaves the hidden checkbox already true;
+    // the previous change-only logic leaked the three nonzero flow rates.
+    click(&mut panel, &curing, tr("Full spectral material"), &mut frame);
+    assert!(panel.bound && panel.chronological && panel.effective_age_draft());
+    assert_eq!(panel.draft, no_flow(expected));
+    assert_eq!(panel.study_id, study_id);
+    assert_eq!(panel.cure, cure);
+    panel.draft.drag = 133;
+    panel.draft.leveling = 211;
+    panel.draft.pressure_squeeze = 317;
+    let accepted = panel.draft;
+    for _ in 0..3 {
+        frame(&mut panel, &curing, vec![]);
+    }
+    assert_eq!(panel.draft, accepted, "steady chronological redraw never overrides deliberate edits");
+
+    // The separate A/B sample proposals are actual CuringPanel owners (the
+    // model-only advance is explicit). No transport/brush/paint setting is
+    // copied from either sample, and navigating back reads current source.
+    curing.fixture_advance(24 * menrva_core::oil_curing::TICKS_PER_MODEL_HOUR);
+    let model_ctx = Context::default();
+    crate::look::install_fonts_now(&model_ctx);
+    let mut model_time = 0.;
+    let mut model_frame = |c: &mut CuringPanel, events: Vec<Event>| {
+        model_time += 1. / 60.;
+        let mut out = model_ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 1800.))),
+                time: Some(model_time),
+                events,
+                ..Default::default()
+            },
+            |ui| c.show(ui),
+        );
+        out.textures_delta.clear();
+    };
+    for sample in [Sample::A, Sample::B] {
+        model_frame(&mut curing, vec![]);
+        let at = curing.fixture_action_rect(FixtureAction::Prepare(sample)).unwrap().center();
+        model_frame(&mut curing, pointer(at, true));
+        model_frame(&mut curing, pointer(at, false));
+        let proposal = curing.prepared_proposal().expect("actual explicitly prepared sample");
+        assert_eq!(proposal.sample, sample);
+        let ticks = proposal.model_ticks();
+        frame(&mut panel, &curing, vec![]);
+        assert_eq!(panel.draft, accepted);
+        assert_eq!(panel.cure, cure);
+        assert_eq!(curing.prepared_proposal(), Some(proposal));
+        assert_eq!(curing.prepared_proposal().unwrap().model_ticks(), ticks);
+    }
+    // Original RGB brush/color are independent native owners; their
+    // explicitly requested ordinary changes cannot re-enter the age draft.
+    assert_eq!(session.current_brush(), active_brush);
+    let next = session
+        .brush_library()
+        .into_iter()
+        .flat_map(|set| set.brushes)
+        .find(|b| b.id != active_brush.id && b.id != 0)
+        .expect("another actual stock brush");
+    assert!(session.select_brush_by_id(next.id));
+    session.set_color(0.21, 0.47, 0.68);
+    let other_colour = session.color();
+    let other_brush = session.current_brush();
+    assert_eq!(other_brush.id, next.id);
+    frame(&mut panel, &curing, vec![]);
+    assert_eq!(panel.draft, accepted);
+    assert_eq!(panel.cure, cure);
+    assert_eq!(session.color(), other_colour);
+    assert_eq!(session.current_brush(), other_brush);
+
+    // The explicit aged catalogue control remains a legitimate deliberate
+    // opt-in after entry; its real leveling value survives subsequent frames.
+    let aged = accepted.with_oil_study_aged_flow(study_id).unwrap();
+    click(&mut panel, &curing, tr("Use material study as draft"), &mut frame);
+    assert_eq!(panel.draft, aged);
+    frame(&mut panel, &curing, vec![]);
+    assert_eq!(panel.draft, aged);
+    click(&mut panel, &curing, tr("Track chronological curing"), &mut frame);
+    assert!(!panel.effective_age_draft());
+    assert_eq!(panel.draft, aged);
+    click(&mut panel, &curing, tr("Track chronological curing"), &mut frame);
+    assert_eq!(panel.draft, no_flow(aged));
+    frame(&mut panel, &curing, vec![]);
+    assert_eq!(panel.draft, no_flow(aged));
+
+    let after = session.info();
+    assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));
+    assert_eq!(session.layers(), layers);
+    assert_eq!(session.edits(), edits);
+    assert!(session.wet_material_settings().is_none());
+    assert!(session.wet_cure_settings().is_none());
+    assert!(session.wet_cohort_receipt().is_none());
+}
