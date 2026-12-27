@@ -138,7 +138,12 @@ fn delta_e00([l1, a1, b1]: Triple, [l2, a2, b2]: Triple) -> f64 {
     let dl = l2 - l1;
     let dc = cp2 - cp1;
     let diff = h2 - h1;
-    let dh = if cp1 * cp2 == 0.0 {
+    // Only a truly zero chroma is neutral; the product can underflow
+    // even if both chromatic directions remain defined.
+    let neutral = cp1 == 0.0 || cp2 == 0.0;
+    let product = cp1 * cp2;
+    let geom_chroma = if product.is_normal() { product.sqrt() } else { cp1.sqrt() * cp2.sqrt() };
+    let dh = if neutral {
         0.0
     } else if diff.abs() <= 180.0 {
         diff
@@ -147,11 +152,11 @@ fn delta_e00([l1, a1, b1]: Triple, [l2, a2, b2]: Triple) -> f64 {
     } else {
         diff + 360.0
     };
-    let big_h = 2.0 * (cp1 * cp2).sqrt() * (dh * 0.5).to_radians().sin();
+    let big_h = 2.0 * geom_chroma * (dh * 0.5).to_radians().sin();
     let lbar = (l1 + l2) * 0.5;
     let cpbar = (cp1 + cp2) * 0.5;
     let sum = h1 + h2;
-    let hbar = if cp1 * cp2 == 0.0 {
+    let hbar = if neutral {
         sum
     } else if diff.abs() <= 180.0 {
         sum * 0.5
@@ -173,7 +178,78 @@ fn delta_e00([l1, a1, b1]: Triple, [l2, a2, b2]: Triple) -> f64 {
     let x = dl / sl;
     let y = dc / sc;
     let z = big_h / sh;
-    (x * x + y * y + z * z + rt * y * z).max(0.0).sqrt()
+    let q = x * x + y * y + z * z + rt * y * z;
+    if q > 0.0 && q.is_normal() {
+        // Keep the published/ordinary path and its original rounding.
+        return q.sqrt();
+    }
+    if !q.is_finite() {
+        // A finite weighted vector can have an overflowing square. An
+        // unsupported nonfinite model term must never masquerade as zero.
+        return ciede00_scaled_norm([x, y, z], rt);
+    }
+    // A nonzero representable difference may have an unrepresentable
+    // square (or the separately rounded chroma/hue increments may vanish).
+    // Scale the raw coordinate increments before any additional rounding.
+    let da = a2 - a1;
+    let db = b2 - b1;
+    let scale = dl.abs().max(da.abs()).max(db.abs());
+    if scale == 0.0 {
+        return 0.0;
+    }
+    if !scale.is_finite() {
+        return f64::NAN;
+    }
+    let x = (dl / scale) / sl;
+    let da = (1.0 + g) * (da / scale);
+    let db = db / scale;
+    if sc == 1.0 && sh == 1.0 && rt == 0.0 {
+        // With these actual rounded weights, ΔC'² + ΔH'² is exactly
+        // the adjusted chromatic chord squared. Neither chroma products
+        // nor subnormal intermediate norms need be formed.
+        return scale * x.hypot(da.hypot(db));
+    }
+    let sum = cp1 + cp2;
+    if !(sum > 0.0 && sum.is_finite()) {
+        return f64::NAN;
+    }
+    // Difference of squared radii divided by their sum: dot the adjusted
+    // increment with (p1+p2)/(C1'+C2'). Do not subtract rounded radii.
+    let y = (ap1 / sum + ap2 / sum).mul_add(da, (b1 / sum + b2 / sum) * db) / sc;
+    let z = if neutral {
+        0.0
+    } else {
+        // Let u1, u2 be unit chromatic directions. Cross the increment
+        // with their normalized sum, then multiply by 2√(C1'C2')/(C1'+C2').
+        // This gives the signed ΔH' without subtracting rounded angles,
+        // including differences at 0/360°. Exact antipodes retain the
+        // published hue branch (the unit vector sum has no direction).
+        let ux = ap1 / cp1 + ap2 / cp2;
+        let uy = b1 / cp1 + b2 / cp2;
+        let length = ux.hypot(uy);
+        if length > 0.0 {
+            let tangent = (ux / length).mul_add(db, -(uy / length) * da);
+            (2.0 * (geom_chroma / sum) * tangent) / sh
+        } else {
+            (big_h / scale) / sh
+        }
+    };
+    scale * ciede00_scaled_norm([x, y, z], rt)
+}
+
+// The same correlated quadratic norm, scaled before squaring. This does
+// not extend the color difference formula's psychophysical applicability.
+fn ciede00_scaled_norm([x, y, z]: Triple, rt: f64) -> f64 {
+    if ![x, y, z, rt].into_iter().all(f64::is_finite) {
+        return f64::NAN;
+    }
+    let scale = x.abs().max(y.abs()).max(z.abs());
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let [x, y, z] = [x / scale, y / scale, z / scale];
+    let q = x * x + y * y + z * z + rt * y * z;
+    if q >= 0.0 && q.is_finite() { scale * q.sqrt() } else { f64::NAN }
 }
 
 /// Inspect the actual unquantized reference data, separate from its
@@ -660,15 +736,99 @@ mod tests {
             ([50.0, 3.1571, -77.2803], [50.0, 0.0, -82.7485], 2.8615),
             ([50.0, 2.8361, -74.0200], [50.0, 0.0, -82.7485], 3.4412),
             ([50.0, -1.3802, -84.2814], [50.0, 0.0, -82.7485], 1.0000),
+            ([50.0, -1.1848, -84.8006], [50.0, 0.0, -82.7485], 1.0),
+            ([50.0, -0.9009, -85.5211], [50.0, 0.0, -82.7485], 1.0),
             ([50.0, 0.0, 0.0], [50.0, -1.0, 2.0], 2.3669),
+            ([50.0, -1.0, 2.0], [50.0, 0.0, 0.0], 2.3669),
             ([50.0, 2.49, -0.001], [50.0, -2.49, 0.0009], 7.1792),
+            ([50.0, 2.49, -0.001], [50.0, -2.49, 0.001], 7.1792),
             ([50.0, 2.49, -0.001], [50.0, -2.49, 0.0011], 7.2195),
+            ([50.0, 2.49, -0.001], [50.0, -2.49, 0.0012], 7.2195),
+            ([50.0, -0.001, 2.49], [50.0, 0.0009, -2.49], 4.8045),
+            ([50.0, -0.001, 2.49], [50.0, 0.001, -2.49], 4.8045),
+            ([50.0, -0.001, 2.49], [50.0, 0.0011, -2.49], 4.7461),
+            ([50.0, 2.5, 0.0], [50.0, 0.0, -2.5], 4.3065),
+            ([50.0, 2.5, 0.0], [73.0, 25.0, -18.0], 27.1492),
+            ([50.0, 2.5, 0.0], [61.0, -5.0, 29.0], 22.8977),
+            ([50.0, 2.5, 0.0], [56.0, -27.0, -3.0], 31.903),
+            ([50.0, 2.5, 0.0], [58.0, 24.0, 15.0], 19.4535),
+            ([50.0, 2.5, 0.0], [50.0, 3.1736, 0.5854], 1.0),
+            ([50.0, 2.5, 0.0], [50.0, 3.2972, 0.0], 1.0),
+            ([50.0, 2.5, 0.0], [50.0, 1.8634, 0.5757], 1.0),
+            ([50.0, 2.5, 0.0], [50.0, 3.2592, 0.335], 1.0),
+            ([60.2574, -34.0099, 36.2677], [60.4626, -34.1751, 39.4387], 1.2644),
+            ([63.0109, -31.0961, -5.8663], [62.8187, -29.7946, -4.0864], 1.263),
+            ([61.2901, 3.7196, -5.3901], [61.4292, 2.248, -4.962], 1.8731),
+            ([35.0831, -44.1164, 3.7933], [35.0232, -40.0716, 1.5901], 1.8645),
+            ([22.7233, 20.0904, -46.694], [23.0331, 14.973, -42.5619], 2.0373),
+            ([36.4612, 47.858, 18.3852], [36.2715, 50.5065, 21.2231], 1.4146),
+            ([90.8027, -2.0831, 1.441], [91.1528, -1.6435, 0.0447], 1.4441),
+            ([90.9257, -0.5406, -0.9208], [88.6381, -0.8985, -0.7239], 1.5381),
+            ([6.7747, -0.2908, -2.4247], [5.8714, -0.0985, -2.2286], 0.6377),
+            ([2.0776, 0.0795, -1.135], [0.9033, -0.0636, -0.5514], 0.9082),
         ] {
             let x = delta_e00(a, b);
             assert!((x - want).abs() < 0.0001, "{x} != {want}");
             assert!((delta_e00(b, a) - x).abs() < 1e-9);
             assert_eq!(delta_e00(a, a), 0.0);
         }
+    }
+    #[test]
+    fn ciede2000_nonzero_tiny_norm_chroma_and_hue_seam() {
+        // Independent 450-digit Sharma/Wu/Dalal arithmetic; these tiny
+        // numerical values are not a visibility or instrument claim.
+        for (a, b, expected) in [
+            ([50., 0., 0.], [50., 0., 1e-200], 1e-200),
+            ([50., 1e-200, 0.], [50., -1e-200, 0.], 3e-200),
+            ([50., 1e-200, 0.], [50., 0., 1.5e-200], 2.1213203435596425e-200),
+            ([50., 20., 0.], [50., 20., -1e-200], 6.615301385183898e-201),
+            ([50., 20., 0.], [50., 20., 1e-200], 6.615301385183898e-201),
+            ([50., 0., 20.], [50., 1e-200, 20.], 1.0898700896915999e-200),
+            ([0.; 3], [1e-300, 0., 0.], 5.724039867998474e-301),
+            ([50., 0., 0.], [50., 1e-300, 1e-300], 1.8027756377319947e-300),
+        ] {
+            for (a, b) in [(a, b), (b, a)] {
+                let actual = delta_e00(a, b);
+                assert!(actual.is_finite() && actual > 0., "{a:?}, {b:?}");
+                assert!((actual / expected - 1.0).abs() < 2e-13, "{actual:e} != {expected:e}");
+                assert_eq!(delta_e00(a, a), 0.);
+            }
+        }
+        // Near the squared-norm normal/subnormal boundary, there must be
+        // neither a zero plateau nor a new application tolerance.
+        for scale in [1e-150, 1e-154, 1e-160, 1e-162, 1e-200, 1e-300] {
+            let actual = delta_e00([50., 0., scale], [50., 0., -scale]);
+            assert!((actual / (2. * scale) - 1.).abs() < 2e-13, "{scale:e}");
+        }
+        let tiny = f64::from_bits(1);
+        // True representable subnormals, compared in exact binary64 units.
+        // Avoid half-unit ties in the oracle: the weights themselves are
+        // rounded binary64, not a claim of all-real exact precision.
+        for (b, bits) in [
+            ([0., 0., tiny], 1),
+            ([0., 2. * tiny, 0.], 3),
+            ([0., tiny, tiny], 2),
+            ([0., 3. * tiny, 4. * tiny], 6),
+            ([tiny, 0., 0.], 1),
+            ([2. * tiny, 2. * tiny, 2. * tiny], 4),
+        ] {
+            assert_eq!(delta_e00([0.; 3], b).to_bits(), bits);
+            assert_eq!(delta_e00(b, [0.; 3]).to_bits(), bits);
+        }
+        assert_eq!(delta_e00([0., -0., 0.], [-0., 0., -0.]).to_bits(), 0);
+    }
+
+    #[test]
+    fn ciede2000_scaled_norm_overflow_and_unsupported_inputs_not_zero() {
+        // The exact correlated quadratic is 2e600: its root is representable.
+        let result = ciede00_scaled_norm([1e300; 3], -1.);
+        assert!((result / 1e300 - 2f64.sqrt()).abs() < 1e-14);
+        assert!(ciede00_scaled_norm([f64::MAX, f64::MAX, 0.], 0.).is_infinite());
+        assert!(ciede00_scaled_norm([f64::NAN, 0., 0.], 0.).is_nan());
+        // Giant values outside all admitted object/display inputs can
+        // overflow other model terms; do not misreport an exact match.
+        assert!(delta_e00([50., 1e100, 0.], [50., 2e100, 0.]).is_nan());
+        assert!(delta_e00([50., f64::NAN, 0.], [50., 0., 0.]).is_nan());
     }
     #[test]
     fn malformed_packaged_atlas_rejected_entirely() {

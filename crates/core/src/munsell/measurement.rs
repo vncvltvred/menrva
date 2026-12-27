@@ -898,6 +898,27 @@ mod tests {
     }
 
     #[test]
+    fn measurement_native_nonzero_ciede2000_near_black_receipt() {
+        let black = sample(Input::Xyz([0.; 3]));
+        let dark = sample(Input::Xyz([1e-300, 2e-300, 3e-300]));
+        let result = compare(&black, &dark).unwrap();
+        assert!((result.de00 / 5.87793860397809e-299 - 1.).abs() < 2e-13);
+        assert!(result.de76 > 0. && result.hue.is_none());
+        assert!(result.receipt().contains("ΔE00 5.877939e-299"));
+        assert!(result.receipt().contains("Instrument uncertainty is not assessed"));
+        assert_eq!(compare(&dark, &dark).unwrap().de00.to_bits(), 0);
+        let reversed = compare(&dark, &black).unwrap();
+        assert!((reversed.de00 / result.de00 - 1.).abs() < 2e-13);
+        let tiny = f64::from_bits(1);
+        let sub = sample(Input::Xyz([tiny, 2. * tiny, 4. * tiny]));
+        let sub_result = compare(&black, &sub).unwrap();
+        assert_eq!(sub_result.de00.to_bits(), 62);
+        assert_eq!(compare(&sub, &black).unwrap().de00.to_bits(), 62);
+        assert_eq!(sub.xyz(), [tiny, 2. * tiny, 4. * tiny]);
+        assert!(sub_result.receipt().contains("ΔE00 3.063207e-322"));
+    }
+
+    #[test]
     fn measurement_ciellab_piecewise_knee_and_ordinary_source_regression() {
         let white = Condition::atlas_c2().white();
         let knee = 100. * D.powi(3);
