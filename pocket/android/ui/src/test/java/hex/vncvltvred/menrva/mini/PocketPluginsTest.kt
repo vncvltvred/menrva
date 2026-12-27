@@ -381,7 +381,8 @@ class PocketPluginsTest {
             .substringAfter("fun BrushStudio(").substringBefore("\n}\n")
         assertTrue(studio.contains("val randomises = remember { studioRandomises(vm.plugins.plugins) }"))
         assertTrue(studio.contains("if (randomises) {"))
-        assertTrue(studio.contains(".clickable { if (session.studioRandomise()) tick++ }"))
+        val random = studio.substringAfter("if (randomises) {").substringBefore("Spacer(Modifier.width(9.dp))")
+        assertTrue(random.contains("taperOwner.revoke()\n                            if (session.studioRandomise()) tick++"))
         assertTrue(studio.contains("val values = remember(tick) {"))
     }
 

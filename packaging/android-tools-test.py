@@ -132,8 +132,9 @@ exit 99
             args = self.assembly_marker.read_text().splitlines()
             if ci:
                 assert args == ["--no-daemon", ":app:lintFullRelease", ":app:lintMiniRelease",
-                                ":app:testFullDebugUnitTest", ":app:testMiniDebugUnitTest",
-                                "-Pprocraft.abis=x86_64"], args
+                                ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
+                                ":pocket-ui:testDebugUnitTest", "--rerun",
+                                "-Pprocraft.abis=x86_64", "-Pprocraft.pocket=true"], args
                 assert not (self.workspace / "dist").exists(), "CI staged package output"
             else:
                 assert ":app:assembleFullRelease" in args
@@ -141,6 +142,52 @@ exit 99
         else:
             assert result.returncode != 0 and not self.assembly_marker.exists(), (result.stdout, result.stderr)
             assert not (self.workspace / "dist").exists(), "staged output before the gate"
+
+
+    def check_ci_receipts(self, missing="none"):
+        # Feed the actual CI shell and verifier synthetic JUnit XML after a successful stub
+        # Gradle run. This proves the gate, not the native Android tests.
+        shutil.copyfile(ROOT / "packaging/android-ci-unit-receipts.py",
+                        self.workspace / "packaging/android-ci-unit-receipts.py")
+        executable(self.workdir / "gradlew", """#!/bin/sh
+set -eu
+printf '%s\\n' "$@" >"$ASSEMBLY_MARKER"
+python3 - <<'PY'
+import os
+from pathlib import Path
+import runpy
+import xml.etree.ElementTree as ET
+root = Path(os.environ["GITHUB_WORKSPACE"])
+tasks = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))["TASKS"]
+for task, (directory, classes) in tasks.items():
+    for index, (name, required) in enumerate(classes.items()):
+        first_library = task == ":pocket-ui:testDebugUnitTest" and index == 0
+        if first_library and os.environ["MOCK_RECEIPTS"] == "missing":
+            continue
+        suite = ET.Element("testsuite", name=name, tests=str(len(required.methods)),
+                           failures="0", errors="0", skipped="0")
+        for method in required.methods:
+            method = f"{method}[{required.sdk}]" if required.sdk else method
+            ET.SubElement(suite, "testcase", classname=name, name=method)
+        path = root / directory / f"TEST-{name}.xml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(ET.tostring(suite))
+        if first_library and os.environ["MOCK_RECEIPTS"] == "stale":
+            os.utime(path, ns=(1, 1))
+PY
+""")
+        result = subprocess.run(["bash", "-e", "-c", CI_BUILD], cwd=self.workdir,
+                                env=dict(self.env, MOCK_RECEIPTS=missing), capture_output=True, text=True)
+        assert self.assembly_marker.is_file(), result.stderr
+        assert (result.returncode == 0) == (missing == "none"), (result.stdout, result.stderr)
+        if missing == "none":
+            assert ":pocket-ui:testDebugUnitTest" in result.stdout
+            assert "required named local tests passed in fresh XML" in result.stdout
+        else:
+            assert ":pocket-ui:testDebugUnitTest" in result.stderr, result.stderr
+            assert "Android unit receipts refused" in result.stderr, result.stderr
+        assert not list(self.workspace.rglob("*.apk"))
+        assert not (self.workspace / "dist").exists()
 
 
 def main():
@@ -234,6 +281,11 @@ def main():
         assert not f.sdkmanager_marker.exists()
         f.check_assembly(want=True, ci=True)
         f.check_assembly(want=False)  # cannot reuse a CI receipt for release
+
+        for mode in ("none", "missing", "stale"):
+            f = fixture("ci-xml-" + mode)
+            f.prepare(ci=True)
+            f.check_ci_receipts(missing=mode)
 
         for mode in ("missing", "nonexec", "directory"):
             f = fixture("ci-compiler-" + mode)

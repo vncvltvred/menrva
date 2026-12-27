@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Verify fresh, named local Android JUnit receipts; never infer success from Gradle's exit alone."""
+import argparse
+from dataclasses import dataclass
+import hashlib
+from pathlib import Path
+import stat
+import sys
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_XML = 8 * 1024 * 1024
+MINI = "hex.vncvltvred.menrva.mini."
+UI = "hex.vncvltvred.menrva.ui."
+
+
+@dataclass(frozen=True)
+class Required:
+    methods: tuple[str, ...]
+    sdk: int | None = None
+
+
+# The library contains its own local tests, not the app's copy of Mini production sources.
+POCKET_UI = {
+    MINI + "PocketTaperPartOwnerTest": Required((
+        "linkedPrimaryDragCannotWriteUnlinkedSecondaryOrResurrectOnReturningPrimary",
+        "linkedWritesKeepTheirOrderAndReportOnlyEffectiveChange",
+    )),
+    MINI + "PocketPressureCurveOwnerTest": Required((
+        "staleContactCannotReadOrWriteAnotherPartOrReturnToItsOriginalPart",
+        "curveChangeWhileReadingCannotAdmitTheOldContact",
+    )),
+    MINI + "PocketGuideSliderContactsTest": Required((
+        "oldContactCannotWriteOrFinishAfterChangingKindAndReturning",
+        "delayedDisposalOfAReplacedViewCannotEndTheNewViewsContact",
+        "onlyLastCurrentSliderEndsTheGroupAndGridSizeRequiresAGrid",
+    )),
+    MINI + "PocketStudioVisitTest": Required((
+        "recreatingTheViewLeavesItsDraftAndNewBrushInTheSameVisitUntilDone",
+        "normalPanelCloseKeepsNameButCancelAndTeardownCannotApproveOne",
+        "staleVisitOrForeignSessionCannotCloseTheActiveOne",
+    )),
+    MINI + "PocketSignatureCustodyTest": Required((
+        "miniLibraryRetainsUntouchedSignatureAndExplicitClearIntent",
+    )),
+}
+
+# Both app variants compile the Mini interface, and both use the shared signature editor.
+# Robolectric may append its configured SDK marker, or preserve the plain method name.
+APP = {
+    MINI + "MiniTaperPartGestureTest": Required((
+        "heldTaperDragIsCancelledByPartSwitchAndCannotResumeAfterReturning",
+    ), sdk=35),
+    MINI + "MiniPressureCurveGestureTest": Required((
+        "heldCurveDragDoesNotWriteAnotherPartOrResumeAfterReturning",
+        "staleOrConsumedReleaseIsNotATapDeleteButFreshContactRemainsLegal",
+    ), sdk=35),
+    MINI + "MiniGuideSliderGestureTest": Required((
+        "heldSliderCannotEditAnotherGuideKindOrReviveAfterReturning",
+        "removingTheSliderEndsItsCurrentGroupOnceWithoutHandingOffTheContact",
+    ), sdk=35),
+    MINI + "MiniStudioUnitParityTest": Required((
+        "miniSizeScatterAndPreviewScaleMatchFullAcrossNormalizedTravel",
+    )),
+    UI + "CanvasSignatureDraftTest": Required((
+        "anEmptyOrUnavailableReadDoesNotBecomeAClearUntilAsked",
+        "staleSessionFolderOrReopenedVisitCannotApproveTheOldDraft",
+    )),
+    UI + "CanvasSignatureGestureTest": Required((
+        "explicitClearWhileHeldCannotBeUndoneByThatOldFinger",
+    ), sdk=35),
+}
+
+TASKS = {
+    ":app:testFullDebugUnitTest": ("android/app/build/test-results/testFullDebugUnitTest", APP),
+    ":app:testMiniDebugUnitTest": ("android/app/build/test-results/testMiniDebugUnitTest", APP),
+    ":pocket-ui:testDebugUnitTest": ("pocket/android/ui/build/test-results/testDebugUnitTest", POCKET_UI),
+}
+
+
+class ReceiptError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Report:
+    data: bytes
+    modified_ns: int
+    regular: bool = True
+
+
+def read_report(path):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        return Report(b"", before.st_mtime_ns, regular=False)
+    if before.st_size > MAX_XML:
+        raise ReceiptError(f"XML receipt too large: {path}")
+    with path.open("rb") as file:
+        data = file.read(MAX_XML + 1)
+    after = path.lstat()
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    if identity(before) != identity(after) or len(data) != before.st_size:
+        raise ReceiptError(f"XML receipt changed while reading: {path}")
+    return Report(data, before.st_mtime_ns)
+
+
+def check_suite(report, class_name, required, not_before_ns):
+    if not report.regular or report.modified_ns < not_before_ns:
+        raise ReceiptError("missing, non-regular or stale report")
+    if not report.data or len(report.data) > MAX_XML or b"<!DOCTYPE" in report.data:
+        raise ReceiptError("empty, oversized or unsupported XML")
+    try:
+        suite = ET.fromstring(report.data)
+    except ET.ParseError as error:
+        raise ReceiptError(f"malformed XML: {error}") from error
+    if suite.tag != "testsuite" or suite.get("name") != class_name:
+        raise ReceiptError("XML suite is not the required test class")
+    cases = suite.findall("testcase")
+    try:
+        counts = {key: int(suite.get(key, "")) for key in ("tests", "skipped", "failures", "errors")}
+    except ValueError as error:
+        raise ReceiptError("missing or invalid suite counters") from error
+    if counts != {"tests": len(cases), "skipped": 0, "failures": 0, "errors": 0}:
+        raise ReceiptError(f"unexecuted or failed cases: {counts}")
+    names = set()
+    for case in cases:
+        name = case.get("name")
+        if not name or case.get("classname") != class_name or name in names:
+            raise ReceiptError("wrong, unnamed or duplicate testcase")
+        if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+            raise ReceiptError(f"testcase is not a pass: {name}")
+        names.add(name)
+    passed = []
+    for method in required.methods:
+        choices = {method}
+        if required.sdk is not None:
+            choices.add(f"{method}[{required.sdk}]")
+        found = names & choices
+        if len(found) != 1:
+            raise ReceiptError(f"required test not uniquely executed: {method}")
+        passed.append(found.pop())
+    return passed
+
+
+def verify(root, not_before_ns, loader=read_report):
+    results = []
+    for task, (directory, classes) in TASKS.items():
+        for class_name, required in classes.items():
+            path = root / directory / f"TEST-{class_name}.xml"
+            try:
+                report = loader(path)
+                passed = check_suite(report, class_name, required, not_before_ns)
+            except (ReceiptError, OSError) as error:
+                raise ReceiptError(f"{task}: {path}: {error}") from error
+            results.append((task, class_name, passed, hashlib.sha256(report.data).hexdigest()))
+    return results
+
+
+def self_test():
+    # Synthetic XML, exclusively to test the verifier. Never report this as Android execution.
+    started = 100
+    root = Path("/fixture")
+
+    def xml(class_name, methods, *, counters=None, child=None, wrong_class=None):
+        suite = ET.Element("testsuite", name=class_name, tests=str(len(methods)), skipped="0", failures="0", errors="0")
+        if counters:
+            suite.attrib.update(counters)
+        for i, method in enumerate(methods):
+            case = ET.SubElement(suite, "testcase", classname=wrong_class or class_name, name=method)
+            if child and i == 0:
+                ET.SubElement(case, child)
+        return ET.tostring(suite)
+
+    reports = {}
+    for _, (directory, classes) in TASKS.items():
+        for class_name, required in classes.items():
+            names = [f"{m}[{required.sdk}]" if required.sdk else m for m in required.methods]
+            path = root / directory / f"TEST-{class_name}.xml"
+            reports[path] = Report(xml(class_name, names), started + 1)
+    want = sum(len(spec.methods) for _, (_, classes) in TASKS.items() for spec in classes.values())
+    assert sum(len(passed) for _, _, passed, _ in verify(root, started, reports.__getitem__)) == want
+
+    def refuse(path, changed):
+        invalid = dict(reports)
+        if changed is None:
+            del invalid[path]
+        else:
+            invalid[path] = changed
+
+        def load(wanted):
+            if wanted not in invalid:
+                raise FileNotFoundError(wanted)
+            return invalid[wanted]
+
+        try:
+            verify(root, started, load)
+        except ReceiptError:
+            return
+        raise AssertionError(f"invalid receipt accepted: {changed}")
+
+    path = root / TASKS[":pocket-ui:testDebugUnitTest"][0] / f"TEST-{MINI}PocketPressureCurveOwnerTest.xml"
+    cls = MINI + "PocketPressureCurveOwnerTest"
+    methods = list(POCKET_UI[cls].methods)
+    good = reports[path]
+    for bad in (
+        None, Report(good.data, started - 1), Report(good.data, started + 1, False),
+        Report(b"<broken>", started + 1), Report(b"<!DOCTYPE test><testsuite/>", started + 1),
+        Report(xml(cls, methods[:1]), started + 1),
+        Report(xml(cls, methods + [methods[0]]), started + 1),
+        Report(xml(cls, [], counters={"tests": "2"}), started + 1),
+        Report(xml(cls, methods, counters={"skipped": "1"}), started + 1),
+        Report(xml(cls, methods, counters={"errors": "1"}), started + 1),
+        Report(xml(cls, methods, child="skipped"), started + 1),
+        Report(xml(cls, methods, child="failure"), started + 1),
+        Report(xml(cls, methods, wrong_class="other.Class"), started + 1),
+        Report(xml("other.Class", methods), started + 1),
+    ):
+        refuse(path, bad)
+    # A Full/Mini receipt cannot stand in for the standalone library, and the wrong SDK
+    # suffix cannot stand in for the explicitly configured gesture recognizer.
+    cls = MINI + "MiniPressureCurveGestureTest"
+    path = root / TASKS[":app:testMiniDebugUnitTest"][0] / f"TEST-{cls}.xml"
+    methods = list(APP[cls].methods)
+    refuse(path, Report(xml(cls, [f"{m}[34]" for m in methods]), started + 1))
+    refuse(path, Report(xml(cls, methods + [f"{methods[0]}[35]"]), started + 1))
+    assert check_suite(Report(xml(cls, methods), started + 1), cls, APP[cls], started) == methods
+    print(f"Unit receipt verifier synthetic fixtures passed ({want} required cases across three task roots).")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--not-before-ns", type=int)
+    mode.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return
+    if args.not_before_ns <= 0:
+        parser.error("positive CI start timestamp required")
+    try:
+        results = verify(ROOT, args.not_before_ns)
+    except ReceiptError as error:
+        print(f"Android unit receipts refused: {error}", file=sys.stderr)
+        raise SystemExit(1)
+    for task, name, passed, digest in results:
+        print(f"{task} {name}: {', '.join(passed)} (XML SHA-256 {digest})")
+    print(f"All {sum(len(passed) for _, _, passed, _ in results)} required named local tests passed in fresh XML.")
+
+
+if __name__ == "__main__":
+    main()

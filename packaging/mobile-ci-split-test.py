@@ -34,6 +34,14 @@ assert "    env:\n      IPAD_CI_DERIVED:" not in IPAD
 assert "name: Plugin filters on Metal" in IPAD and "name: iPad screens (simulator)" in IPAD
 assert "xcrun simctl install" in IPAD and "name: ipad-screens" in IPAD
 assert "bash ios/test-mini.sh" in MINI and "MenrvaMini.xcresult" in MINI
+assert ":pocket-ui:testDebugUnitTest --rerun" in CI
+assert "-Pprocraft.pocket=true" in CI
+assert "android-ci-unit-receipts.py --not-before-ns" in CI
+settings = (ROOT / "android/settings.gradle.kts").read_text()
+assert settings.count('if (providers.gradleProperty("procraft.pocket").orNull == "true")') == 2
+assert 'listOf("pocket-core" to "core", "pocket-ui" to "ui")' in settings
+assert ":pocket-ui:testDebugUnitTest" not in RELEASE
+assert "android-ci-unit-receipts.py" not in RELEASE
 assert RELEASE.count("  ipados:\n") == 1
 for command in ("bash ios/build-ipa.sh --edition ipad", "bash ios/build-ipa.sh --edition mini",
                 "bash ios/sign-ipa.sh --edition ipad", "bash ios/sign-ipa.sh --edition mini",
