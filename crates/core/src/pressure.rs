@@ -14,8 +14,8 @@ pub(crate) struct Pressing {
     /// (milliseconds, the input's clock).
     pointer: i32,
     first_ms: f64,
-    /// A plugin gave its first sample a pressure: the stroke draws with the pressure given though
-    /// its pointer reports none (a finger).
+    /// Its captured slider or a plugin gave its first sample a pressure: the stroke draws with
+    /// the pressure given though its pointer reports none (a finger or a mouse).
     pub(crate) given: bool,
     /// The last pressure given, which predicted input takes.
     last: Option<f32>,
@@ -92,21 +92,34 @@ impl State {
         if let Some(pointer) = pointer {
             let first_ms = samples.first().map_or(0.0, |s| s.time_ms);
             let slid = (pointer == PointerKind::Finger && self.finger_pressure).then(|| self.shown_sliders().pressure);
-            self.pressing = Pressing { pointer: pointer_number(pointer), first_ms, slid, ..Pressing::default() };
+            self.pressing = Pressing {
+                pointer: pointer_number(pointer),
+                first_ms,
+                given: slid.is_some(),
+                last: slid,
+                slid,
+                ..Pressing::default()
+            };
         }
-        // a finger on the phone presses as its Pressure slider stands, each sample alike (the
-        // plugins may press it otherwise after)
-        if let Some(pressure) = self.pressing.slid {
-            for s in samples.iter_mut() {
-                s.pressure = pressure;
+        // Seed the captured slider once, not once per delivered batch. A
+        // supplied stroke keeps its last resolved pressure across a missing
+        // answer, including where its hook has stopped or been removed.
+        let Some(hooks) = self.hooks.clone().filter(|h| h.listens(crate::plugin_run::Hook::Pressure)) else {
+            if let Some(pressure) = self.pressing.last.filter(|_| self.pressing.given) {
+                for s in samples {
+                    s.pressure = pressure;
+                }
             }
-            self.pressing.given = true;
-            self.pressing.last = Some(pressure);
-        }
-        let Some(hooks) = self.hooks.clone().filter(|h| h.listens(crate::plugin_run::Hook::Pressure)) else { return };
+            return;
+        };
         let per_point = if self.display_scale > 0.0 { 1.0 / self.display_scale } else { 1.0 };
         let p = &mut self.pressing;
         for (i, s) in samples.iter_mut().enumerate() {
+            // Every hook still sees the original captured slider on a
+            // finger, not the previous hook answer as its new input.
+            if let Some(pressure) = p.slid {
+                s.pressure = pressure;
+            }
             let first = pointer.is_some() && i == 0;
             let ms = (s.time_ms - p.first_ms) as f32;
             let asked = PressureAsked {

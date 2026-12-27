@@ -5078,6 +5078,174 @@ pub(crate) mod tests {
                 (then (i32.const 2))
                 (else (i32.const 0)))))"#;
 
+    // Explicit pressure now, absent answer later, a later response that
+    // depends on the actual original input, then an explicit zero. This
+    // runs the real WASM ABI, not a synthetic mocked State::press result.
+    fn supplied_pressure_batch_hook(stopping: bool) -> Arc<Hooks> {
+        let middle = if stopping { "(f32.const 2)" } else { "(f32.mul (local.get 5) (f32.const 0.5))" };
+        let body = format!(
+            r#"(if (result f32) (local.get 1)
+                (then (f32.const 0.25))
+                (else (if (result f32) (f32.eq (local.get 2) (f32.const 40))
+                    (then {middle})
+                    (else (if (result f32) (f32.eq (local.get 2) (f32.const 60))
+                        (then (f32.const 0))
+                        (else (f32.const -1)))))))"#
+        );
+        let hooks = Arc::new(Hooks::default());
+        hooks.put_on(
+            "partial-pressure".to_owned(),
+            Running::start(&pressure_module(&body, "(f32.const 0)"), &[]).unwrap(),
+            &[Hook::Pressure],
+        );
+        hooks
+    }
+
+    fn supplied_pressure_batch_samples() -> Vec<PenSample> {
+        [24., 28., 32., 40., 44., 60., 64.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| PenSample { pressure: 0.875, ..sample(x, 48., 100. + i as f64 * 8.) })
+            .collect()
+    }
+
+    #[test]
+    fn partial_pressure_hook_and_captured_slider_are_exact_across_input_batches() {
+        let trace = |pointer: PointerKind, slider: bool, split: bool, stopping: bool, hooked: bool| {
+            let s = CanvasSession::new(96, 96);
+            s.set_display_scale(1.);
+            s.set_finger_pressure(slider);
+            s.set_brush_pressure(0.75);
+            let hooks = supplied_pressure_batch_hook(stopping);
+            let mut actual = supplied_pressure_batch_samples();
+            let mut st = s.shared.lock();
+            if hooked {
+                st.hooks = Some(Arc::clone(&hooks));
+            }
+            if split {
+                st.press(Some(pointer), &mut actual[..1]);
+                for next in actual[1..].iter_mut() {
+                    // No real sample in the empty notification; it cannot
+                    // reset the last supplied pressure, including prediction.
+                    st.press(None, &mut []);
+                    st.press(None, std::slice::from_mut(next));
+                }
+            } else {
+                st.press(Some(pointer), &mut actual);
+            }
+            st.press(None, &mut []);
+            let mut predicted = [PenSample { pressure: 0.875, ..sample(40., 70., 300.) }];
+            st.press_predicted(&mut predicted);
+            let result =
+                (actual.iter().map(|s| s.pressure).collect::<Vec<_>>(), predicted[0].pressure, st.pressing.given);
+            assert_eq!(hooks.take_stopped().len(), usize::from(stopping && hooked));
+            result
+        };
+        for (pointer, slider, stopping, hooked, expected, prediction, given) in [
+            (PointerKind::Finger, true, false, true, [0.25, 0.25, 0.25, 0.375, 0.375, 0., 0.], 0., true),
+            (PointerKind::Finger, true, true, true, [0.25; 7], 0.25, true),
+            (PointerKind::Finger, false, false, true, [0.25, 0.25, 0.25, 0.4375, 0.4375, 0., 0.], 0., true),
+            (PointerKind::Mouse, true, false, true, [0.25, 0.25, 0.25, 0.4375, 0.4375, 0., 0.], 0., true),
+            (PointerKind::Stylus, true, false, true, [0.25, 0.875, 0.875, 0.4375, 0.875, 0., 0.875], 0., false),
+            (PointerKind::Stylus, true, true, true, [0.25, 0.875, 0.875, 0.875, 0.875, 0.875, 0.875], 0.25, false),
+            (PointerKind::Finger, true, false, false, [0.75; 7], 0.75, true),
+            (PointerKind::Finger, false, false, false, [0.875; 7], 0.875, false),
+            (PointerKind::Mouse, true, false, false, [0.875; 7], 0.875, false),
+        ] {
+            let batched = trace(pointer, slider, false, stopping, hooked);
+            assert_eq!(batched, (expected.to_vec(), prediction, given));
+            assert_eq!(trace(pointer, slider, true, stopping, hooked), batched);
+        }
+
+        // Removing the hook does not undo the current supplied authority;
+        // a genuinely new stroke captures the newly selected slider.
+        let s = CanvasSession::new(96, 96);
+        s.set_display_scale(1.);
+        s.set_finger_pressure(true);
+        s.set_brush_pressure(0.75);
+        let hooks = supplied_pressure_batch_hook(false);
+        {
+            let mut st = s.shared.lock();
+            st.hooks = Some(Arc::clone(&hooks));
+            let mut a = [sample(24., 48., 100.)];
+            st.press(Some(PointerKind::Finger), &mut a);
+            assert_eq!(a[0].pressure, 0.25);
+        }
+        hooks.take_off("partial-pressure");
+        s.set_brush_pressure(0.125);
+        let mut st = s.shared.lock();
+        let mut a = [sample(28., 48., 108.)];
+        st.press(None, &mut a);
+        assert_eq!(a[0].pressure, 0.25);
+        st.press(Some(PointerKind::Finger), &mut a);
+        assert_eq!(a[0].pressure, 0.125);
+    }
+
+    #[test]
+    fn partial_pressure_hook_native_wet_settled_bytes_are_partition_independent() {
+        use crate::{history_size_tests::new_canvas, oil_transport as t, wet_material::WetSettings};
+        let gpu = Gpu::headless().expect("native partial supplied pressure requires GPU"); // i18n: literal
+        let draw = |split: bool, hooked: bool| {
+            let s = new_canvas(&gpu, 96, 96);
+            s.set_display_scale(1.);
+            s.set_finger_pressure(true);
+            s.set_brush_pressure(0.75);
+            s.set_brush_size(0.19);
+            s.set_brush_opacity(0.8);
+            if hooked {
+                s.shared.lock().hooks = Some(supplied_pressure_batch_hook(false));
+            }
+            let settings = WetSettings {
+                continuous_contact: true,
+                drag: 0,
+                leveling: 0,
+                pickup: 0,
+                deposit: t::ONE,
+                ..WetSettings::default()
+            };
+            assert!(s.set_wet_material_settings(Some(settings)));
+            let points = supplied_pressure_batch_samples();
+            s.stroke_begin(PointerKind::Finger, vec![points[0]]);
+            if split {
+                for point in &points[1..] {
+                    s.stroke_add(vec![*point]);
+                    s.stroke_predict(vec![PenSample { x: 92., y: 92., pressure: 1., ..*point }]);
+                }
+            } else {
+                s.stroke_add(points[1..].to_vec());
+            }
+            // Settled Wet Material uses the same one-sample native builder
+            // after lift, not a comparison of intentionally different
+            // ordinary real-time motion smoothing across event batches.
+            s.stroke_end(Vec::new());
+            let receipt = s.wet_material_receipt().unwrap();
+            assert!(receipt.deposited > 0 && receipt.continuous_dabs > 0);
+            let mut st = s.shared.lock();
+            st.flush();
+            let id = st.doc.current();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            let store = c.store(id).unwrap();
+            let visible = c.read_layer(g, id).unwrap();
+            let raw = store.planes.iter().map(|&id| c.read_layer(g, id).unwrap()).collect::<Vec<_>>();
+            let stock = crate::oil_transport_planes::validate_full(
+                crate::oil_transport_planes::Extent::new(96, 96).unwrap(),
+                &raw,
+            )
+            .unwrap();
+            for i in 0..t::CHANNELS {
+                assert_eq!(
+                    stock.mobile[i] + stock.fixed[i] + u64::from(receipt.returned_stock[i]),
+                    u64::from(receipt.source[i])
+                );
+            }
+            (visible, raw, receipt)
+        };
+        let batched = draw(false, true);
+        assert_eq!(draw(true, true), batched);
+        assert_ne!(draw(false, false), batched, "actual supplied brush load differs from untouched slider control");
+        assert_eq!(gpu.errors(), 0);
+    }
+
     /// A plugin on the stroke-fill hook answering `answer` (a WAT body).
     fn stroke_fill_module(answer: &str) -> Vec<u8> {
         let text = format!(r#"(module (func (export "procraft_stroke_fill") (param i32 i32) (result i32) {answer}))"#);
