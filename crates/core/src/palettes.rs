@@ -1403,14 +1403,57 @@ mod tests {
         assert!(!list.last().unwrap().colors.contains(&Some(0x00FF00)));
         assert!(!p.add_from_pixels_perceptual(&[0x00_123456, 0x80_FFFFFF]));
         assert_eq!(p.list(), list);
-        // Old default remains independently available and intentionally
-        // keeps its own original frequency/truncation algorithm.
+        // The ordinary default remains independently available, with
+        // exact frequency-ranked admission rather than perceptual representatives.
         assert!(p.add_from_pixels(pixels));
         assert!(!p.list().last().unwrap().colors.contains(&Some(0x0010EE)));
         let final_list = p.list();
         drop(p);
         let reopened = Palettes::open(path.to_string_lossy().into_owned());
         assert_eq!(reopened.list(), final_list);
+        assert_eq!(reopened.default_palette(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_image_palette_keeps_dominant_neutral_and_authored_order_across_argb_reopen() {
+        let path = palette_test_path("dominant-neutral");
+        let owner = Palettes::open(path.to_string_lossy().into_owned());
+        owner.choose_default(1);
+        owner.add();
+        let authored = owner.list().len() as u32 - 1;
+        owner.rename(authored, "Artist's sequence".into());
+        owner.set_swatch(authored, 0, Some(0xffffff));
+        owner.set_swatch(authored, 3, Some(0xff0000));
+        owner.set_swatch(authored, 6, Some(0xffffff));
+        let before = owner.list();
+
+        let reds: Vec<u32> = (0..30).map(|v| 0xff0000 | (v << 8) | v).collect();
+        let mut pixels: Vec<u32> = vec![0xff_ffffff; 1000];
+        pixels.extend(reds.iter().map(|&rgb| 0xff_000000 | rgb));
+        // These colours are not admitted, even though there are more than the dominant white.
+        pixels.extend(std::iter::repeat_n(0x80_0010ff, 1500));
+        let mut expected: Vec<Option<u32>> = reds[..palette::SLOTS - 1].iter().copied().map(Some).collect();
+        expected.push(Some(0xffffff));
+        assert!(owner.add_from_pixels(pixels.clone()));
+        let list = owner.list();
+        assert_eq!(&list[..before.len()], &before);
+        assert_eq!(list.last().unwrap().colors, expected);
+        assert_eq!(owner.default_palette(), 1);
+
+        // Same source in reverse order, and the actual tablet ARGB-byte import route.
+        pixels.reverse();
+        let argb: Vec<u8> = pixels.iter().flat_map(|p| p.to_be_bytes()).collect();
+        assert!(owner.add_from_argb(argb));
+        let list = owner.list();
+        assert_eq!(&list[..before.len()], &before);
+        assert_eq!(list[before.len()].colors, expected);
+        assert_eq!(list[before.len() + 1].colors, expected);
+        assert_eq!(owner.default_palette(), 1);
+        assert!(owner.take_failure().is_none());
+        drop(owner);
+        let reopened = Palettes::open(path.to_string_lossy().into_owned());
+        assert_eq!(reopened.list(), list);
         assert_eq!(reopened.default_palette(), 1);
         let _ = std::fs::remove_file(path);
     }

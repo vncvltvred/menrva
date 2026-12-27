@@ -585,7 +585,7 @@ fn hsb_to_rgb(h: f32, s: f32, v: f32) -> u32 {
     hsb(f64::from(h), f64::from(s), f64::from(v))
 }
 
-/// How many colours a palette made from a picture is picked from: one more than it holds.
+/// Candidate ceiling for a palette made from a picture: one more than it holds.
 pub const PICTURE_COLOURS: usize = 31;
 /// A picture of no more different colours than this gives its own colours; one of more, colours
 /// standing for them.
@@ -593,23 +593,24 @@ const OWN_COLOURS_MOST: usize = 256;
 /// The rounds the colours standing for a picture of many are settled in.
 const SETTLING_ROUNDS: usize = 20;
 
-/// The colours of a palette made from a picture (`pixels` 0xRRGGBB), the first `count` of them by
-/// hue (greys first). A picture of up to 256 different colours gives its own, exactly (the
-/// [`PICTURE_COLOURS`] most used, where it has more); one of more gives that many colours standing
-/// for them: its colours grouped by a median cut, then each taken to the group whose mean is
-/// nearest, over [`SETTLING_ROUNDS`] rounds, each group's mean kept.
+/// The colours of a palette made from a picture (`pixels` 0xRRGGBB), shown in hue order.
+/// A picture of up to 256 different colours gives its own, exactly: select up to `count`
+/// (bounded by [`PICTURE_COLOURS`]) of the most used, ties by RGB number, before ordering them.
+/// One of more gives [`PICTURE_COLOURS`] colours standing for them: its colours grouped by a
+/// median cut, then each taken to the group whose mean is nearest, over [`SETTLING_ROUNDS`]
+/// rounds, each group's mean kept, with the existing hue-ordered cutoff.
 pub fn main_colours(pixels: &[u32], count: usize) -> Vec<u32> {
-    let mut colours = picture_colours(pixels);
+    let mut colours = picture_colours(pixels, count);
     colours.sort_unstable();
     colours.dedup();
-    // by hue, greys (hue 0) first, ties as they were (by their numbers)
+    // By hue, including greys at hue zero; ties retain their numeric RGB order.
     colours.sort_by(|a, b| rgb_to_hsb(*a)[0].total_cmp(&rgb_to_hsb(*b)[0]));
     colours.truncate(count);
     colours
 }
 
 /// A picture's colours as [`main_colours`] picks them, in no order.
-fn picture_colours(pixels: &[u32]) -> Vec<u32> {
+fn picture_colours(pixels: &[u32], count: usize) -> Vec<u32> {
     // each colour's count, until there are too many to give them all; and the picture's colours
     // in 32768 boxes (five bits a channel), each's sums and count
     let mut own: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
@@ -628,10 +629,12 @@ fn picture_colours(pixels: &[u32]) -> Vec<u32> {
         }
     }
     if !many {
-        // the most used first, ties by their numbers
+        // Frequency decides membership, not where a colour will be displayed.
+        // Taking one extra and discarding it after hue sorting lost even the
+        // dominant white of a nearly-red picture (hue-zero RGB ties).
         let mut counted: Vec<(u32, u64)> = own.into_iter().collect();
         counted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        return counted.into_iter().take(PICTURE_COLOURS).map(|(c, _)| c).collect();
+        return counted.into_iter().take(count.min(PICTURE_COLOURS)).map(|(c, _)| c).collect();
     }
     let points: Vec<[u64; 4]> = boxes.into_iter().filter(|s| s[3] > 0).collect();
     settled_colours(&points, PICTURE_COLOURS)
@@ -1002,11 +1005,69 @@ mod tests {
         assert!(main_colours(&[], SLOTS).is_empty());
     }
 
-    /// Between 32 and 256 colours: the 31 most used, exactly, the first 30 by hue kept; past 256:
+    #[test]
+    fn exact_picture_capacity_keeps_dominant_neutral_before_hue_ordering() {
+        // Both opposing values are dominant by actual area. All 30 red shades have
+        // the same hue as the neutral's default hue (zero), but precede its RGB number.
+        // The old extra-candidate cutoff discarded the dominant neutral at 30 swatches.
+        let bright: Vec<u32> = (0..30).map(|v| 0xff0000 | (v << 8) | v).collect();
+        let dark: Vec<u32> = (1..=30).map(|v| v << 16).collect();
+        for (neutral, reds) in [(0xffffff, bright), (0x202020, dark)] {
+            let mut pixels = vec![neutral; 1000];
+            pixels.extend(reds.iter().copied());
+            let mut expected = reds[..SLOTS - 1].to_vec();
+            expected.push(neutral);
+            assert_eq!(main_colours(&pixels, SLOTS), expected);
+            assert_eq!(main_colours(&pixels, 1), vec![neutral]);
+            assert!(main_colours(&pixels, 0).is_empty());
+            pixels.reverse();
+            assert_eq!(main_colours(&pixels, SLOTS), expected);
+            assert_eq!(main_colours(&pixels, 1), vec![neutral]);
+            // Larger requested capacities preserve the old ceiling and all exact values
+            // when they fit; never fabricate a representative or force an extra slot.
+            let mut all = reds.clone();
+            all.push(neutral);
+            assert_eq!(main_colours(&pixels, PICTURE_COLOURS), all);
+            assert_eq!(main_colours(&pixels, usize::MAX), all);
+
+            // Equal frequencies retain the existing RGB-number tie admission, even
+            // when that excludes a neutral. Being neutral alone isn't special priority.
+            assert_eq!(main_colours(&all, SLOTS), reds);
+            all.reverse();
+            assert_eq!(main_colours(&all, SLOTS), reds);
+        }
+    }
+
+    #[test]
+    fn exact_picture_frequency_cutoff_retains_numeric_ties_and_hue_display() {
+        // Equal counts: the smaller RGBs are blue and green, but green displays
+        // before blue. With all three admitted, red is still displayed first.
+        let mut equal = [0x001000, 0x0000ff, 0x100000];
+        assert_eq!(main_colours(&equal, 2), [0x001000, 0x0000ff].to_vec());
+        assert_eq!(main_colours(&equal, 3), [0x100000, 0x001000, 0x0000ff].to_vec());
+        equal.reverse();
+        assert_eq!(main_colours(&equal, 2), [0x001000, 0x0000ff].to_vec());
+        assert_eq!(main_colours(&equal, 3), [0x100000, 0x001000, 0x0000ff].to_vec());
+
+        // Exact histograms that exceed the historical 31-candidate ceiling keep
+        // that ceiling even if a caller passes a larger capacity.
+        let values: Vec<u32> = (1..=40).map(|v| v << 16).collect();
+        assert_eq!(main_colours(&values, usize::MAX), values[..PICTURE_COLOURS].to_vec());
+        assert_eq!(main_colours(&values, 30), values[..30].to_vec());
+        let mut more_used = values.clone();
+        more_used.extend(std::iter::repeat_n(values[39], 39));
+        let mut expected = values[..29].to_vec();
+        expected.push(values[39]);
+        assert_eq!(main_colours(&more_used, 30), expected);
+        more_used.reverse();
+        assert_eq!(main_colours(&more_used, 30), expected);
+    }
+
+    /// Between 32 and 256 colours: the 30 most used, exactly, shown by hue; past 256:
     /// 31 colours standing for them, each near a part of the picture.
     #[test]
     fn a_picture_of_many_colours_gives_colours_standing_for_them() {
-        // forty colours, the first thirty-one used more
+        // forty colours, the first thirty-one used more (ties by number)
         let forty: Vec<u32> = (0..40u32).map(|i| (i * 6) << 16 | (255 - i * 5) << 8 | (i * 3)).collect();
         let mut pixels = Vec::new();
         for (i, &c) in forty.iter().enumerate() {
@@ -1014,7 +1075,7 @@ mod tests {
         }
         let colours = main_colours(&pixels, SLOTS);
         assert_eq!(colours.len(), SLOTS);
-        assert!(colours.iter().all(|c| forty[..31].contains(c)), "{colours:06x?}");
+        assert!(colours.iter().all(|c| forty[..30].contains(c)), "{colours:06x?}");
         // five colours with a little noise each: thousands of colours, five places
         let places = [0xd03020u32, 0x2050c0, 0x30a040, 0xf0e0c0, 0x202020];
         let mut noisy = Vec::new();
