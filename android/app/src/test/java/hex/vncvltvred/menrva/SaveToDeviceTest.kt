@@ -1,62 +1,61 @@
 package hex.vncvltvred.menrva
 
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.io.IOException
-import java.io.OutputStream
+import android.app.Application
+import android.os.Bundle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
- * Save to device writes a file whole or takes it away again: one cut short (the storage full part
- * way) was left in the folder picked, looking like the export.
+ * Actual Bundle transport and frozen membership; Robolectric 4.16.1's Os.stat shadow returns
+ * inode zero and cannot qualify descriptor identity. DeviceSaveOwnershipSelfTest checks real
+ * descriptors on Android instead.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class SaveToDeviceTest {
+    private val fields = longArrayOf(8, 116, 5, 10, 23, 11, 24)
+
     @Test
-    fun aFileWrittenWholeStays() {
-        val out = ByteArrayOutputStream()
-        var removed = false
-        val written = SaveToDeviceActivity.copyWholeOrRemove({ out }, { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }, { false }, { removed = true })
-        assertTrue(written)
-        assertFalse(removed)
-        assertArrayEquals(byteArrayOf(1, 2, 3), out.toByteArray())
+    fun thePickerPlanRoundTripsExactMembershipMimeAndReceipt() {
+        val first = checkNotNull(DeviceSaveSource.restore("/cache/export/A.png", fields))
+        val second = checkNotNull(DeviceSaveSource.restore("/cache/export/B.png", fields.copyOf().apply { this[1]++ }))
+        val plan = DeviceSavePlan(listOf(first, second), 3, "image/png")
+        val restored = checkNotNull(DeviceSavePlan.restore(plan.toBundle()))
+        assertFalse(restored.single)
+        assertEquals(3, restored.requested)
+        assertEquals("image/png", restored.mime)
+        assertEquals(listOf("A.png", "B.png"), restored.sources.map { it.name })
+        assertArrayEquals(fields, restored.sources[0].fields())
+        assertEquals(117L, restored.sources[1].fields()[1])
+        assertEquals(5L, restored.sources[0].bytes)
     }
 
     @Test
-    fun aFileCutShortIsTakenAwayAndTheFailureHeard() {
-        // room for 4 bytes of 64 KB
-        val full = object : OutputStream() {
-            var count = 0
-            override fun write(b: Int) {
-                if (++count > 4) throw IOException("No space left on device")
-            }
-        }
-        var removed = 0
-        val heard = mutableListOf<Throwable>()
-        val written = SaveToDeviceActivity.copyWholeOrRemove({ full }, { ByteArrayInputStream(ByteArray(65_536)) }, { false }, { removed++ }, { heard += it })
-        assertFalse(written)
-        assertEquals(1, removed)
-        assertEquals("No space left on device", heard.single().message)
+    fun restoredSingleCannotRebindToOtherSourcesOrAnUnknownReceipt() {
+        val first = checkNotNull(DeviceSaveSource.restore("/cache/A.png", fields))
+        val single = DeviceSavePlan(listOf(first), 1, "image/png")
+        assertTrue(checkNotNull(DeviceSavePlan.restore(single.toBundle())).single)
+        assertNull(DeviceSavePlan.restore(null))
+        assertNull(DeviceSavePlan.restore(Bundle()))
+        assertNull(DeviceSavePlan.restore(single.toBundle().apply { putStringArray("paths", arrayOf("/cache/A.png", "/cache/B.png")) }))
+        assertNull(DeviceSavePlan.restore(single.toBundle().apply { putLongArray("receipts", longArrayOf(1, 0, 5, 1, 1, 1, 1)) }))
+        assertNull(DeviceSavePlan.restore(single.toBundle().apply { putInt("requested", 0) }))
+        assertNull(DeviceSavePlan.restore(single.toBundle().apply { putStringArray("paths", arrayOf("relative.png")) }))
     }
 
     @Test
-    fun anEmptyDocumentThatCantBeOpenedIsTakenAwayToo() {
-        var removed = 0
-        assertFalse(SaveToDeviceActivity.copyWholeOrRemove({ null }, { ByteArrayInputStream(byteArrayOf(1)) }, { true }, { removed++ }))
-        assertEquals(1, removed)
-    }
-
-    /** A file picked to be saved over is neither emptied nor taken away when the copy never began. */
-    @Test
-    fun aFileAlreadyThereStaysWhenNothingWasWrittenOverIt() {
-        var removed = 0
-        var opened = 0
-        assertFalse(SaveToDeviceActivity.copyWholeOrRemove({ null }, { ByteArrayInputStream(byteArrayOf(1)) }, { false }, { removed++ }))
-        val gone = { throw IOException("the export is gone") }
-        assertFalse(SaveToDeviceActivity.copyWholeOrRemove({ opened++; ByteArrayOutputStream() }, gone, { false }, { removed++ }))
-        assertEquals(0 to 0, opened to removed)
+    fun callersCannotMutateTheAdmittedReceiptThroughArrays() {
+        val writable = fields.copyOf()
+        val source = checkNotNull(DeviceSaveSource.restore("/cache/A.png", writable))
+        writable[1] = 0
+        source.fields()[1] = 0
+        assertEquals(116L, source.fields()[1])
     }
 }
