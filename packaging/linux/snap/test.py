@@ -96,6 +96,20 @@ decorated_expected = replace(decorated_expected, b"\nIcon[de]=menrva\n", b"\nIco
 decorated_expected = replace(decorated_expected, b"\nStartupWMClass = ProCraft\n",
                               b"\nStartupWMClass = menrva_menrva\n")
 
+visible_flags = b"Hidden = false\nNoDisplay\t=\tfalse\n"
+empty_exclusion = b"NotShowIn=\n"
+whitespace_exclusion = b"NotShowIn = \t  \n"
+# Restrictive text in a comment, an extension, or another group must not
+# change the primary launcher's admission or be rewritten by the adapter.
+visibility_groups = replace(decorated, b"[Desktop Action Preview]\nName=Preview\n",
+                            b"# Hidden=true\nX-Menrva-Visibility=OnlyShowIn=GNOME;\n"
+                            b"[Desktop Action Preview]\nName=Preview\n"
+                            b"Hidden=true\nNoDisplay=true\nOnlyShowIn=KDE;\nNotShowIn=GNOME;\n")
+visibility_groups_expected = replace(decorated_expected, b"[Desktop Action Preview]\nName=Preview\n",
+                                     b"# Hidden=true\nX-Menrva-Visibility=OnlyShowIn=GNOME;\n"
+                                     b"[Desktop Action Preview]\nName=Preview\n"
+                                     b"Hidden=true\nNoDisplay=true\nOnlyShowIn=KDE;\nNotShowIn=GNOME;\n")
+
 invalid = {
     "exec-extra": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec=menrva %F --other\n"), "Exec"),
     "exec-comment": (replace(SOURCE, b"Exec=menrva %F\n", b"# Exec=menrva %F\nExec=foreign %F\n"), "Exec"),
@@ -113,6 +127,27 @@ invalid = {
     "wrong-type": (replace(SOURCE, b"Type=Application\n", b"Type=Link\n"), "Type"),
     "wrong-tryexec": (SOURCE + b"TryExec=procraft\n", "TryExec"),
     "dbus-bypass": (SOURCE + b"DBusActivatable=true\n", "DBusActivatable"),
+    "hidden": (SOURCE + b"Hidden=true\n", "Hidden"),
+    "no-display": (SOURCE + b"NoDisplay=true\n", "NoDisplay"),
+    "hidden-uppercase": (SOURCE + b"Hidden=FALSE\n", "Hidden"),
+    "hidden-trailing-space": (SOURCE + b"Hidden=false \n", "Hidden"),
+    "no-display-legacy-zero": (SOURCE + b"NoDisplay=0\n", "NoDisplay"),
+    "no-display-empty": (SOURCE + b"NoDisplay=\n", "NoDisplay"),
+    "only-show": (SOURCE + b"OnlyShowIn=GNOME;KDE;\n", "OnlyShowIn"),
+    "only-show-empty": (SOURCE + b"OnlyShowIn=\n", "OnlyShowIn"),
+    "only-show-whitespace": (SOURCE + b"OnlyShowIn = \t \n", "OnlyShowIn"),
+    "not-show": (SOURCE + b"NotShowIn=GNOME;\n", "NotShowIn"),
+    "not-show-unterminated": (SOURCE + b"NotShowIn=KDE\n", "NotShowIn"),
+    "not-show-empty-item": (SOURCE + b"NotShowIn=;\n", "NotShowIn"),
+    "not-show-escaped-space": (SOURCE + b"NotShowIn=\\s\n", "NotShowIn"),
+    "restricted-both": (SOURCE + b"OnlyShowIn=GNOME;\nNotShowIn=KDE;\n", "OnlyShowIn"),
+    "localized-hidden": (SOURCE + b"Hidden=false\nHidden[fr]=true\n", "localized"),
+    "localized-no-display": (SOURCE + b"NoDisplay=false\nNoDisplay[de]=false\n", "localized"),
+    "localized-only-show": (SOURCE + b"OnlyShowIn[de]=GNOME;\n", "localized"),
+    "localized-not-show": (SOURCE + b"NotShowIn=\nNotShowIn[ja]=GNOME;\n", "localized"),
+    "duplicate-hidden": (SOURCE + b"Hidden=false\nHidden=true\n", "duplicate"),
+    "duplicate-no-display": (SOURCE + b"NoDisplay=false\nNoDisplay=false\n", "duplicate"),
+    "duplicate-not-show": (SOURCE + b"NotShowIn=\nNotShowIn=\n", "duplicate"),
     "missing-name": (replace(SOURCE, b"Name=Menrva\n", b""), "Name"),
     "wrong-case": (replace(SOURCE, b"Exec=menrva %F\n", b"exec=menrva %F\n"), "Exec"),
     "duplicate-exec": (SOURCE + b"Exec=foreign %F\n", "duplicate"),
@@ -149,6 +184,10 @@ with tempfile.TemporaryDirectory() as td:
             ("standard-fields", decorated, decorated_expected),
             ("crlf", decorated.replace(b"\n", b"\r\n"), decorated_expected),
             ("no-final-lf", SOURCE.rstrip(b"\n"), expected.rstrip(b"\n")),
+            ("visible-flags", SOURCE + visible_flags, expected + visible_flags),
+            ("empty-exclusion", SOURCE + empty_exclusion, expected + empty_exclusion),
+            ("whitespace-exclusion", SOURCE + whitespace_exclusion, expected + whitespace_exclusion),
+            ("other-group-visibility", visibility_groups, visibility_groups_expected),
         ):
             path, sums = archive(t / f"{arch}-{label}", arch, desktop)
             out = path.parent / "out"

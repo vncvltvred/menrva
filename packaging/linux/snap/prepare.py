@@ -83,13 +83,25 @@ def desktop_for_snap(data):
         # TryExec can hide this launcher. Neither is needed by the producer.
         if key in main and main[key][0] != expected:
             raise ValueError(f"unexpected desktop source {key}")
+    # Menrva is an ordinary visible application, not a hidden MIME-only
+    # handler or a desktop-specific launcher. Keep valid explicit false
+    # flags and an empty exclusion list unchanged. Any allowlist changes
+    # visibility's default to hidden, even if the list itself is empty.
+    for key in ("Hidden", "NoDisplay"):
+        if key in main and main[key][0] != "false":
+            raise ValueError(f"unexpected desktop source {key}")
+    if "OnlyShowIn" in main:
+        raise ValueError("unexpected desktop source OnlyShowIn")
+    if "NotShowIn" in main and main["NotShowIn"][0] != "":
+        raise ValueError("unexpected desktop source NotShowIn")
     changes = {"Icon": SNAP_ICON, "StartupWMClass": "menrva_menrva"}
     for key, field in main.items():
         match = DESKTOP_KEY.fullmatch(key)
         base = match["base"]
         if match["locale"] is None:
             continue
-        if (base in {"Type", "Exec", "StartupWMClass", "TryExec", "DBusActivatable"}
+        if (base in {"Type", "Exec", "StartupWMClass", "TryExec", "DBusActivatable",
+                     "Hidden", "NoDisplay", "OnlyShowIn", "NotShowIn"}
                 or base not in main):
             raise ValueError(f"invalid localized desktop key: {key}")
         if base == "Icon":
