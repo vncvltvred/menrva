@@ -241,7 +241,7 @@ impl TextureSet {
     /// `rgba` once it is drawn.
     fn filled(side: u32, structure: &Document, rgba: [u8; 4]) -> TextureSet {
         let mut set = TextureSet::empty(side);
-        follow_layers(&mut set, structure);
+        follow_layers(&mut set, structure, None);
         let base = base_layer();
         set.fill = set.doc.layer(base).is_some().then_some((base, rgba));
         set
@@ -1667,7 +1667,7 @@ impl CanvasSession {
             let Some(slot) = scene.slot(set, channel) else { return false };
             let target = slot.get_or_insert_with(|| {
                 let mut made = TextureSet::empty(side);
-                follow_layers(&mut made, &structure);
+                follow_layers(&mut made, &structure, None);
                 made
             });
             match target.canvas.as_mut() {
@@ -3014,8 +3014,9 @@ impl Scene {
 }
 
 /// `set`'s document made to have `structure`'s layers (their ids, order and settings, with its
-/// own pixels): layers new to it start empty, and its undo history goes if the layers changed.
-fn follow_layers(set: &mut TextureSet, structure: &Document) {
+/// own pixels): layers new to it start empty, and its document steps go if the topology changed.
+/// Same-topology compositing changes invalidate the picture without retiring its history.
+fn follow_layers(set: &mut TextureSet, structure: &Document, choices: Option<&LayerPanelChoices>) {
     let ids = |d: &Document| d.layers().iter().map(|l| (l.id, l.kind, l.parent)).collect::<Vec<_>>();
     let changed = ids(&set.doc) != ids(structure);
     let had: Vec<LayerId> = set.doc.layers().iter().map(|l| l.id).collect();
@@ -3026,16 +3027,34 @@ fn follow_layers(set: &mut TextureSet, structure: &Document) {
     // this channel's own steps left on it (undone away and back on the other channel)
     doc.keep_ids_from(structure);
     doc.keep_ids_from(&set.doc);
-    set.doc = doc;
-    if !changed {
-        return;
+    if let Some(choices) = choices {
+        doc.restore_layer_panel_choices(choices);
     }
-    set.pending.retain(|(id, _)| had.contains(id) && structure.layer(*id).is_some());
+    // The waiting canvas can have no caches around its current layer. Its existing
+    // composite is then reused unless explicitly dirtied, even though the new
+    // document has different layer settings. Compare the final solo owner too.
+    let picture_changed = changed
+        || set.doc.solo != doc.solo
+        || set.doc.background_visible != doc.background_visible
+        || set.doc.layers().iter().zip(doc.layers()).any(|(a, b)| {
+            a.visible != b.visible
+                || a.opacity != b.opacity
+                || a.blend != b.blend
+                || a.clipped != b.clipped
+                || a.filter != b.filter
+        });
+    set.doc = doc;
+    if changed {
+        set.pending.retain(|(id, _)| had.contains(id) && structure.layer(*id).is_some());
+    }
     if let Some(canvas) = set.canvas.as_mut() {
-        // its strokes' steps stay, to be undone with the colour's
-        canvas.forget_document_steps();
-        // composited again with the layers it has now
-        canvas.invalidate();
+        if changed {
+            // its strokes' steps stay, to be undone with the colour's
+            canvas.forget_document_steps();
+        }
+        if picture_changed {
+            canvas.invalidate();
+        }
     }
 }
 
@@ -3081,18 +3100,7 @@ impl State {
             .slot(part, channel)
             .and_then(Option::take)
             .unwrap_or_else(|| TextureSet::filled(side, &structure, opaque([value; 3])));
-        let previous_solo = new.doc.solo;
-        follow_layers(&mut new, &structure);
-        if let Some(choices) = choices {
-            new.doc.restore_layer_panel_choices(choices);
-            // Layer bytes have not changed, but a different solo owner needs a fresh composite
-            // even when the waiting channel's layer structure did not change.
-            if previous_solo != new.doc.solo
-                && let Some(canvas) = new.canvas.as_mut()
-            {
-                canvas.invalidate();
-            }
-        }
+        follow_layers(&mut new, &structure, choices);
         self.pending_pixels = new.take_pending();
         self.doc = new.doc;
         self.canvas = new.canvas;
@@ -3675,7 +3683,7 @@ impl State {
             let stroke = scene.stroke(gpu, true);
             let Some(slot) = scene.slot(part, k + 1) else { return };
             let set = slot.get_or_insert_with(|| TextureSet::filled(side, &structure, opaque([value; 3])));
-            follow_layers(set, &structure);
+            follow_layers(set, &structure, None);
             if set_canvas(gpu, set, &stroke).is_err() {
                 return;
             }
@@ -6589,6 +6597,100 @@ f 1/1 2/2",
         }
         assert_eq!((again.texture_set(), again.model_channel(), again.active_submeshes(), again.edits()), before);
         assert_eq!(again.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_model_channel_switch_recomposites_shared_settings_without_retiring_history() {
+        use std::path::PathBuf;
+
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+        let raw = [[44, 112, 200, 255], [73, 73, 73, 255], [181, 181, 181, 255]].map(|p| p.repeat(64 * 64));
+        for (channel, pixels) in raw.iter().enumerate() {
+            assert!(s.set_model_texture(0, channel as u32, pixels.clone()));
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL CHANNEL COMPOSITE GPU");
+        }
+        let base = s.shared.lock().doc.current();
+        let read = |channel: usize, expected: &[u8], visible: bool, opacity: f32| {
+            s.set_model_channel(channel as u32);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            assert_eq!(st.doc.layers().len(), 1, "one layer, so no surrounding composite caches");
+            let layer = st.doc.layer(base).unwrap();
+            assert_eq!((layer.visible, layer.opacity), (visible, opacity));
+            assert!(!st.doc.background_visible);
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let canvas = st.canvas.as_mut().unwrap();
+            canvas.render_finished(&gpu, &mut st.doc);
+            assert_eq!(canvas.read_layer(&gpu, base).unwrap(), raw[channel], "raw channel {channel}");
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), expected, "composited channel {channel}");
+        };
+        // Warm each actual waiting texture and leave genuine, independent document
+        // steps on it. No new layer ID or raw paint is introduced by these steps.
+        for channel in 0..3 {
+            read(channel, &raw[channel], true, 1.0);
+            assert!(s.set_layer_opacity(base.0, 0.0, true));
+            assert!(s.set_layer_opacity(base.0, 1.0, true));
+            read(channel, &raw[channel], true, 1.0);
+        }
+        type History = (u64, u64, u64, (usize, usize), Option<u64>, Option<u64>);
+        let history = || -> [History; 3] {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            std::array::from_fn(|k| {
+                let c = if k == scene.channel {
+                    st.canvas.as_deref().unwrap()
+                } else if k == 0 {
+                    scene.sets[0].as_ref().unwrap().canvas.as_deref().unwrap()
+                } else {
+                    scene.channels[0][k - 1].as_ref().unwrap().canvas.as_deref().unwrap()
+                };
+                (c.id(), c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step())
+            })
+        };
+        assert!(history().iter().all(|h| h.4.is_some()), "each native channel has actual retained history");
+        s.set_model_channel(0);
+        let clear = vec![0; 64 * 64 * 4];
+        let under = [[255, 255, 255, 255], [255, 255, 255, 255], [0, 0, 0, 255]].map(|p| p.repeat(64 * 64));
+        let dir = std::env::temp_dir().join(format!("menrva-model-shared-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let export = |folder: &str, expected: &[Vec<u8>; 3]| {
+            let paths = s.export_model_textures(dir.join(folder).to_string_lossy().into_owned()).unwrap();
+            assert_eq!(paths.len(), 3);
+            for (channel, label) in ["Color", "Roughness", "Metallic"].into_iter().enumerate() {
+                let path = paths.iter().find(|p| p.ends_with(&format!("-{label}.png"))).unwrap();
+                let pixels = crate::project::layer_png(&std::fs::read(path).unwrap(), 64, 64).unwrap();
+                assert_eq!(pixels, expected[channel], "exported channel {channel}");
+            }
+        };
+        // Hide and reveal by visibility, then hide and reveal again by opacity.
+        // In each case the same warm Canvas owners must recompose their old Raw
+        // bytes, retain their exact step identities, and export the adopted picture.
+        for (i, (visible, opacity)) in [(false, 1.0), (true, 1.0), (true, 0.0), (true, 1.0)].into_iter().enumerate() {
+            assert_eq!(s.model_channel(), 0);
+            if i < 2 {
+                assert!(s.set_layer_visible(base.0, visible));
+            } else {
+                assert!(s.set_layer_opacity(base.0, opacity, true));
+            }
+            let before = history();
+            let shown = visible && opacity > 0.0;
+            for channel in [1, 2, 0] {
+                read(channel, if shown { &raw[channel] } else { &clear }, visible, opacity);
+                assert_eq!(history(), before, "switching with identical topology must keep actual history owners");
+            }
+            export(&format!("step-{i}"), if shown { &raw } else { &under });
+            assert_eq!(history(), before);
+        }
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
     #[test]
