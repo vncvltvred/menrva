@@ -899,6 +899,7 @@ pub struct Studio {
     /// A wide window (the pages' card, sources as squares); the brush's About; the pad shown as a
     /// sphere (and since when it was told).
     wide: bool,
+    /// Loaded only when the current part's About page is actually drawn.
     about: Option<AboutShown>,
     sphere: Option<bool>,
     started: Option<Instant>,
@@ -960,8 +961,10 @@ impl Studio {
         self.values = keys.into_iter().zip(values).collect();
         self.spacing_display = self.values.get("spacing").copied();
         self.accept_sizes(Some(["max_size", "min_size", "most_size"].map(|key| self.value(key))), None);
+        // A full desk read (including a part switch) retires the old About owner.
+        // Its author PNGs are not inputs to any of the other Studio pages.
+        self.about = None;
         self.read_sources(ctx, session);
-        self.about = Some(AboutShown::read(ctx, session));
         let points = session.studio_curve();
         self.curve_points = points.as_chunks::<2>().0.to_vec();
         if self.curve_points.len() < 2 {
@@ -1314,12 +1317,20 @@ impl Studio {
         self.pad_texture = None;
         self.pad_menu = false;
         self.source_editor = None;
+        self.about = None;
         self.preview = None;
         self.part_previews = [None, None];
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_due = None;
         self.parts_stale = false;
         // Retain pending receivers until they finish so reopening cannot stack workers.
+    }
+
+    /// The confirmed new reset point changes the date the About page displays. Read
+    /// its complete current owner only if the page is drawn, just as on a fresh desk.
+    fn new_reset_point(&mut self, session: &CanvasSession) {
+        session.studio_new_reset_point();
+        self.about = None;
     }
 
     /// Shows the studio over everything while open.
@@ -1363,10 +1374,7 @@ impl Studio {
         // the About page's question, answered
         if self.reset_alert.show(ctx, look) == Some(crate::alert::Answer::Action) {
             match self.reset_asked.take() {
-                Some(true) => {
-                    session.studio_new_reset_point();
-                    self.about = Some(AboutShown::read(ctx, session));
-                }
+                Some(true) => self.new_reset_point(session),
                 Some(false) => {
                     session.studio_reset();
                     self.read(ctx, session);
@@ -1546,7 +1554,12 @@ impl Studio {
         let page = PAGES.get(self.tab)?;
         let mut preview_paint = None;
         // another page ends a name being typed, as it was typed
-        if !page.sections.iter().any(|s| matches!(s.controls.first(), Some(Control::About))) {
+        if page.sections.iter().any(|s| matches!(s.controls.first(), Some(Control::About))) {
+            // Load the correct part's complete metadata and textures before laying out its
+            // controls: the reset date also determines a row's height. Ordinary tab visits
+            // thereafter reuse this exact owner until a desk read or close invalidates it.
+            self.about.get_or_insert_with(|| AboutShown::read(ui.ctx(), session));
+        } else {
             self.renaming = None;
         }
         let column = Rect::from_min_max(pos2(area.left() + 20.0, area.top()), pos2(area.right() - 20.0, area.bottom()));
@@ -3216,16 +3229,56 @@ struct AboutShown {
     reset_made: Option<i64>,
 }
 
+// The core StudioAbout owner returns newly copied PNG Vecs. Count those actual returned
+// payloads, decoder calls and texture-manager uploads, not unrelated source/preview images.
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct AboutWork {
+    reads: usize,
+    png_copies: usize,
+    png_bytes: usize,
+    decodes: usize,
+    texture_sets: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ABOUT_WORK: std::cell::Cell<AboutWork> = std::cell::Cell::new(AboutWork::default());
+}
+
+#[cfg(test)]
+fn note_about_work(f: impl FnOnce(&mut AboutWork)) {
+    ABOUT_WORK.with(|counts| {
+        let mut work = counts.get();
+        f(&mut work);
+        counts.set(work);
+    });
+}
+
 impl AboutShown {
     fn read(ctx: &egui::Context, session: &CanvasSession) -> AboutShown {
         let a = session.studio_about();
+        #[cfg(test)]
+        note_about_work(|work| {
+            work.reads += 1;
+            for png in [&a.picture, &a.signature].into_iter().flatten() {
+                work.png_copies += 1;
+                work.png_bytes += png.len();
+            }
+        });
         let picture = |png: Option<Vec<u8>>, name: &str| {
-            let rgba = image::load_from_memory(&png?).ok()?.to_rgba8();
+            let png = png?;
+            #[cfg(test)]
+            note_about_work(|work| work.decodes += 1);
+            let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [rgba.width() as usize, rgba.height() as usize],
                 rgba.as_raw(),
             );
-            Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+            let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+            #[cfg(test)]
+            note_about_work(|work| work.texture_sets += 1);
+            Some(texture)
         };
         AboutShown {
             author: a.author,
@@ -3312,6 +3365,332 @@ mod tests {
             }
         }
         shapes.iter().find_map(|c| find(&c.shape, words))
+    }
+
+    fn take_about_work() -> AboutWork {
+        ABOUT_WORK.with(|counts| counts.replace(AboutWork::default()))
+    }
+
+    struct MakerImage {
+        png: Vec<u8>,
+        rgba: Vec<u8>,
+        size: [usize; 2],
+    }
+
+    impl MakerImage {
+        fn new(w: usize, h: usize, seed: u8) -> Self {
+            use image::ImageEncoder as _;
+            let rgba: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let i = i as u8;
+                    [
+                        seed.wrapping_add(i.wrapping_mul(7)),
+                        seed.wrapping_mul(3).wrapping_add(i.wrapping_mul(5)),
+                        233u8.wrapping_sub(i.wrapping_mul(11)),
+                        [0, 127, 255, 191][usize::from(i % 4)],
+                    ]
+                })
+                .collect();
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&rgba, w as u32, h as u32, image::ColorType::Rgba8.into())
+                .unwrap();
+            Self { png, rgba, size: [w, h] }
+        }
+
+        fn check_upload(&self, output: &egui::FullOutput, id: TextureId) {
+            let deltas = output.textures_delta.set.get(&id).expect("actual About texture upload");
+            assert_eq!(deltas.len(), 1);
+            assert!(deltas[0].is_whole());
+            assert_eq!(deltas[0].options, egui::TextureOptions::LINEAR);
+            let egui::ImageData::Color(image) = &deltas[0].image;
+            assert_eq!(image.size, self.size);
+            let expected: Vec<_> =
+                self.rgba.chunks_exact(4).map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+            assert_eq!(image.pixels, expected);
+        }
+    }
+
+    fn maker_work(images: &[&MakerImage]) -> AboutWork {
+        AboutWork {
+            reads: 1,
+            png_copies: images.len(),
+            png_bytes: images.iter().map(|i| i.png.len()).sum(),
+            decodes: images.len(),
+            texture_sets: images.len(),
+        }
+    }
+
+    /// The real Studio::settings path, on a native egui context. Unlike a synthetic widget
+    /// or isolated decode, this executes the actual page, layout, painter and texture-manager
+    /// owners. It leaves unrelated dual stroke-preview GPU workers out of the copy counts.
+    fn about_settings_frame(open: &mut Open) -> egui::FullOutput {
+        open.time += 1.0 / 60.0;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
+            time: Some(open.time),
+            ..RawInput::default()
+        };
+        let Open { ctx, look, studio, session, .. } = open;
+        ctx.clone().run_ui(raw, |ui| {
+            studio.settings(ui, look, session, Rect::from_min_max(pos2(330.0, 0.0), pos2(680.0, 700.0)));
+        })
+    }
+
+    type AboutMesh = (Rect, Vec<([u32; 2], [u32; 2], [u8; 4])>, Vec<u32>);
+
+    fn about_meshes(output: &egui::FullOutput, texture: TextureId) -> Vec<AboutMesh> {
+        fn collect(shape: &egui::Shape, clip: Rect, texture: TextureId, meshes: &mut Vec<AboutMesh>) {
+            match shape {
+                egui::Shape::Vec(all) => {
+                    for shape in all {
+                        collect(shape, clip, texture, meshes);
+                    }
+                }
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                    let vertices = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            (
+                                [v.pos.x.to_bits(), v.pos.y.to_bits()],
+                                [v.uv.x.to_bits(), v.uv.y.to_bits()],
+                                v.color.to_array(),
+                            )
+                        })
+                        .collect();
+                    meshes.push((clip, vertices, mesh.indices.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut meshes = Vec::new();
+        for s in &output.shapes {
+            collect(&s.shape, s.clip_rect, texture, &mut meshes);
+        }
+        meshes
+    }
+
+    fn maker_ids(studio: &Studio) -> [TextureId; 2] {
+        let about = studio.about.as_ref().expect("loaded About owner");
+        [about.picture.as_ref().unwrap().id(), about.signature.as_ref().unwrap().id()]
+    }
+
+    fn maker_geometry(output: &egui::FullOutput, ids: [TextureId; 2]) -> [Vec<AboutMesh>; 2] {
+        let meshes = ids.map(|id| about_meshes(output, id));
+        assert_eq!(meshes[0].len(), 1, "actual circular author mesh");
+        assert_eq!(meshes[0][0].1.len(), 66);
+        assert_eq!(meshes[0][0].2.len(), 192);
+        assert_eq!(meshes[1].len(), 1, "actual signature image");
+        assert_eq!(meshes[1][0].1.len(), 4);
+        assert_eq!(meshes[1][0].2.len(), 6);
+        meshes
+    }
+
+    #[test]
+    fn native_studio_about_loads_only_the_drawn_owner_and_preserves_exact_pixels_and_layout() {
+        use menrva_engine::brush::Brush;
+        use menrva_engine::brushfile::{self, Pictures};
+
+        let primary = MakerImage::new(17, 11, 21);
+        let primary_sign = MakerImage::new(13, 5, 74);
+        let secondary = MakerImage::new(17, 11, 153);
+        let secondary_sign = MakerImage::new(13, 5, 91);
+        let other = MakerImage::new(17, 11, 220);
+        let shape = MakerImage::new(4, 4, 166);
+        let a = Brush { name: "Primary About fixture".into(), ..Brush::round_pen() };
+        let b = Brush { name: "Secondary About fixture".into(), ..Brush::round_pen() };
+        let c = Brush { name: "Other About fixture".into(), ..Brush::round_pen() };
+        fn pictures<'a>(shape: &'a MakerImage, face: &'a MakerImage, sign: Option<&'a MakerImage>) -> Pictures<'a> {
+            // Same native brushfile path as Gallery/import, not fabricated StudioAbout data.
+            Pictures {
+                shape_png: &shape.png,
+                grain_png: None,
+                metallic_png: None,
+                roughness_png: None,
+                thumbnail_png: &shape.png,
+                author_png: Some(face.png.as_slice()),
+                signature_png: sign.map(|s| s.png.as_slice()),
+                secondary: None,
+            }
+        }
+        // Distinct authors are imported in the same set, then combined through the real
+        // library owner. The third remains an independent owner for the close/reopen test.
+        let bytes = brushfile::write_set(
+            "About fixtures",
+            &[
+                (&a, "Primary Maker", pictures(&shape, &primary, Some(&primary_sign))),
+                (&b, "Secondary Maker", pictures(&shape, &secondary, Some(&secondary_sign))),
+                (&c, "Other Maker", pictures(&shape, &other, None)),
+            ],
+            |n| format!("brush-{n}"),
+        );
+        let session = CanvasSession::new(64, 64);
+        let set = session.import_brushes(bytes).expect("native brush set importer") as usize;
+        let ids: Vec<_> = session.brush_library()[set].brushes.iter().map(|b| b.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(session.combine_brushes_by_id(ids[0], ids[1]));
+        assert!(session.select_brush_by_id(ids[0]));
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        crate::look::install_fonts(&open.ctx);
+        take_about_work();
+        open.studio.begin(&open.ctx, &open.session, None);
+        assert!(open.studio.dual);
+        open.studio.show_page(0);
+        about_settings_frame(&mut open);
+        assert!(open.studio.about.is_none());
+        assert_eq!(take_about_work(), AboutWork::default(), "no eager brush maker copy on opening");
+
+        open.studio.show_part(&open.ctx, &open.session, true);
+        assert!(open.session.studio_shows_second());
+        about_settings_frame(&mut open);
+        assert!(open.studio.about.is_none());
+        assert_eq!(take_about_work(), AboutWork::default(), "an unrelated secondary step does no About work");
+
+        // The former eager read was this exact call from read(), even when the part has no
+        // About page. Execute it in the same native product and verify its real wasted payload.
+        let former_secondary = AboutShown::read(&open.ctx, &open.session);
+        assert_eq!(former_secondary.author, "Secondary Maker");
+        assert!(former_secondary.reset_made.is_none());
+        let former_ids =
+            [former_secondary.picture.as_ref().unwrap().id(), former_secondary.signature.as_ref().unwrap().id()];
+        assert_eq!(take_about_work(), maker_work(&[&secondary, &secondary_sign]));
+        let unwitnessed = about_settings_frame(&mut open);
+        secondary.check_upload(&unwitnessed, former_ids[0]);
+        secondary_sign.check_upload(&unwitnessed, former_ids[1]);
+        for id in former_ids {
+            assert!(about_meshes(&unwitnessed, id).is_empty(), "secondary maker was never drawn");
+        }
+        drop(former_secondary);
+        let freed = about_settings_frame(&mut open);
+        assert!(former_ids.into_iter().all(|id| freed.textures_delta.free.contains(&id)));
+
+        open.studio.show_part(&open.ctx, &open.session, false);
+        about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), AboutWork::default());
+        assert!(open.studio.about.is_none());
+        let about_page = PAGES
+            .iter()
+            .position(|p| p.sections.iter().any(|s| matches!(s.controls.first(), Some(Control::About))))
+            .unwrap();
+        open.studio.show_page(about_page);
+        assert!(open.studio.about.is_none(), "changing the page alone is not a load");
+        let first = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), maker_work(&[&primary, &primary_sign]));
+        let first_ids = maker_ids(&open.studio);
+        assert_eq!(open.studio.about.as_ref().unwrap().author, "Primary Maker");
+        let reset_made = open.studio.about.as_ref().unwrap().reset_made.unwrap();
+        assert!(reset_made > 0);
+        primary.check_upload(&first, first_ids[0]);
+        primary_sign.check_upload(&first, first_ids[1]);
+        let first_geometry = maker_geometry(&first, first_ids);
+        let row = |out: &egui::FullOutput, words: &str| drawn(&out.shapes, words).expect("actual About row");
+        let first_rows = [row(&first, tr("Create new reset point")), row(&first, tr("Reset brush"))];
+        assert_eq!(open.studio.control_height(&Control::About, 310.0), 444.0);
+
+        // Same owner, different Studio tab and source-editor refresh. The actual native brush
+        // source changes, but none of the source textures can become an author's picture.
+        open.studio.show_page(0);
+        about_settings_frame(&mut open);
+        let n = menrva_core::source_size() as usize;
+        let source: Vec<u8> = (0..n * n).map(|i| if (i % n + i / n) % 2 == 0 { 0 } else { 255 }).collect();
+        assert!(open.session.set_studio_source(SourceKind::Shape, source));
+        open.studio.read_sources(&open.ctx, &open.session);
+        assert!(open.studio.sources.values().all(|t| !first_ids.contains(&t.id())));
+        open.studio.show_page(about_page);
+        let revisit = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), AboutWork::default());
+        assert_eq!(maker_ids(&open.studio), first_ids);
+        assert!(first_ids.into_iter().all(|id| !revisit.textures_delta.set.contains_key(&id)));
+        assert_eq!(maker_geometry(&revisit, first_ids), first_geometry);
+        assert_eq!([row(&revisit, tr("Create new reset point")), row(&revisit, tr("Reset brush"))], first_rows);
+
+        // The primary's About page is remembered as the other part's page is shown. The
+        // retired texture handles are actually freed; jumping back does not decode until
+        // that page is drawn. Emulate the old eager read for an identical native layout
+        // and exact texture/mesh comparison in the same artifact.
+        open.studio.show_part(&open.ctx, &open.session, true);
+        assert!(open.studio.about.is_none());
+        let freed = about_settings_frame(&mut open);
+        assert!(first_ids.into_iter().all(|id| freed.textures_delta.free.contains(&id)));
+        assert_eq!(take_about_work(), AboutWork::default());
+        open.studio.show_part(&open.ctx, &open.session, false);
+        assert_eq!(open.studio.tab, about_page);
+        assert!(open.studio.about.is_none());
+        assert_eq!(take_about_work(), AboutWork::default());
+        let returned = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), maker_work(&[&primary, &primary_sign]));
+        let returned_ids = maker_ids(&open.studio);
+        primary.check_upload(&returned, returned_ids[0]);
+        primary_sign.check_upload(&returned, returned_ids[1]);
+        assert_eq!(maker_geometry(&returned, returned_ids), first_geometry);
+        assert_eq!([row(&returned, tr("Create new reset point")), row(&returned, tr("Reset brush"))], first_rows);
+
+        open.studio.show_part(&open.ctx, &open.session, true);
+        let retired = about_settings_frame(&mut open);
+        assert!(returned_ids.into_iter().all(|id| retired.textures_delta.free.contains(&id)));
+        open.studio.show_part(&open.ctx, &open.session, false);
+        assert_eq!(open.studio.tab, about_page);
+        assert!(open.studio.about.is_none());
+        assert_eq!(take_about_work(), AboutWork::default());
+        open.studio.about = Some(AboutShown::read(&open.ctx, &open.session)); // former eager owner
+        assert_eq!(take_about_work(), maker_work(&[&primary, &primary_sign]));
+        let eager = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), AboutWork::default());
+        let eager_ids = maker_ids(&open.studio);
+        primary.check_upload(&eager, eager_ids[0]);
+        primary_sign.check_upload(&eager, eager_ids[1]);
+        assert_eq!(maker_geometry(&eager, eager_ids), first_geometry);
+        assert_eq!([row(&eager, tr("Create new reset point")), row(&eager, tr("Reset brush"))], first_rows);
+
+        // New reset point's real confirmed-action owner refreshes the timestamp on the next
+        // drawn About page, never while a different page is shown.
+        open.studio.show_page(0);
+        open.studio.new_reset_point(&open.session);
+        let hidden = about_settings_frame(&mut open);
+        assert!(open.studio.about.is_none());
+        assert_eq!(take_about_work(), AboutWork::default());
+        assert!(eager_ids.into_iter().all(|id| hidden.textures_delta.free.contains(&id)));
+        open.studio.show_page(about_page);
+        let reset = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), maker_work(&[&primary, &primary_sign]));
+        let reset_ids = maker_ids(&open.studio);
+        // Independent core receipt after the measured UI step (no assumption about clock drift).
+        assert_eq!(open.studio.about.as_ref().unwrap().reset_made, open.session.studio_about().reset_made);
+        primary.check_upload(&reset, reset_ids[0]);
+        primary_sign.check_upload(&reset, reset_ids[1]);
+        assert_eq!(maker_geometry(&reset, reset_ids), first_geometry);
+        assert_eq!([row(&reset, tr("Create new reset point")), row(&reset, tr("Reset brush"))], first_rows);
+
+        // Discarding this Studio retires both textures. Reopening a different actual brush
+        // cannot reuse their pixels, even at the same dimensions. A missing signature stays
+        // missing, and still reserves the original card and reset control layout.
+        open.studio.close(&open.session, false);
+        assert!(open.studio.about.is_none());
+        assert!(open.session.select_brush_by_id(ids[2]));
+        open.studio.show_page(0);
+        open.studio.begin(&open.ctx, &open.session, None);
+        let closed = about_settings_frame(&mut open);
+        assert!(reset_ids.into_iter().all(|id| closed.textures_delta.free.contains(&id)));
+        assert_eq!(take_about_work(), AboutWork::default());
+        open.studio.show_page(about_page);
+        let other_out = about_settings_frame(&mut open);
+        assert_eq!(take_about_work(), maker_work(&[&other]));
+        let own = open.studio.about.as_ref().unwrap();
+        assert_eq!(own.author, "Other Maker");
+        assert!(own.signature.is_none());
+        other.check_upload(&other_out, own.picture.as_ref().unwrap().id());
+        assert_eq!(open.studio.control_height(&Control::About, 310.0), 444.0);
+        assert_eq!([row(&other_out, tr("Create new reset point")), row(&other_out, tr("Reset brush"))], first_rows);
+        open.studio.close(&open.session, false);
+        println!("NATIVE STUDIO ABOUT LAZY OWNER EXACT PNG TEXTURES AND RESET ROWS EXECUTED");
     }
 
     #[test]
