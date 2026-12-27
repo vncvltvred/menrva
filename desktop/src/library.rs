@@ -333,6 +333,14 @@ enum Deleting {
     Reset(u64),
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct SlideWidthWork {
+    inspected: usize,
+    map_payload: usize,
+    repaints: usize,
+}
+
 #[derive(Default)]
 pub struct Library {
     /// Floating in a window of its own: what its strips had done to them this frame.
@@ -397,6 +405,10 @@ pub struct Library {
     /// How far each brush is slid (points, left negative), and the brush slid open.
     slid: HashMap<(u32, u32), f32>,
     swiped: Option<(u32, u32)>,
+    #[cfg(test)]
+    former_slide_widths: bool,
+    #[cfg(test)]
+    slide_width_work: SlideWidthWork,
     /// The brushes of the shown set picked by sliding them right.
     picked: Vec<(u32, u32)>,
     /// Words for the app to show over the canvas (Combine refused), taken by it.
@@ -1649,8 +1661,80 @@ impl Library {
 
     /// The brushes not being slid go back, or open to their buttons, as they were left.
     fn settle_slides(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        {
+            self.slide_width_work = SlideWidthWork::default();
+            if self.former_slide_widths {
+                self.settle_slides_former(ctx);
+                return;
+            }
+        }
+        if self.slid.is_empty() && self.swiped.is_none() {
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let held = self.press.filter(|p| p.way == Way::Swipe).map(|p| p.key);
+        // All closing slides target zero. Only the one open, non-held brush
+        // needs its last laid-out width. Search backwards: the old collected
+        // map replaced a duplicate key with the last row's width.
+        #[cfg(test)]
+        let mut inspected = 0;
+        let open_width = self
+            .swiped
+            .filter(|&key| held != Some(key))
+            .and_then(|open| {
+                self.brush_rects
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| {
+                        #[cfg(test)]
+                        {
+                            inspected += 1;
+                        }
+                        *key == open
+                    })
+                    .map(|(_, rect)| rect.width())
+            })
+            .unwrap_or(0.0);
+        #[cfg(test)]
+        {
+            self.slide_width_work.inspected = inspected;
+        }
+        let mut keys: Vec<(u32, u32)> = self.slid.keys().copied().collect();
+        if let Some(open) = self.swiped
+            && !keys.contains(&open)
+        {
+            keys.push(open);
+        }
+        for key in keys {
+            if held == Some(key) {
+                continue;
+            }
+            let to = if self.swiped == Some(key) { -open_width } else { 0.0 };
+            let v = self.slid.entry(key).or_insert(0.0);
+            *v += (to - *v) * (dt * 14.0).min(1.0);
+            if (to - *v).abs() < 0.5 {
+                *v = to;
+            } else {
+                #[cfg(test)]
+                {
+                    self.slide_width_work.repaints += 1;
+                }
+                ctx.request_repaint();
+            }
+            if *v == 0.0 {
+                self.slid.remove(&key);
+            }
+        }
+    }
+
+    /// The exact former width-map path for the same-artifact comparison.
+    #[cfg(test)]
+    fn settle_slides_former(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let widths: HashMap<(u32, u32), f32> = self.brush_rects.iter().map(|(k, r)| (*k, r.width())).collect();
+        self.slide_width_work.inspected = self.brush_rects.len();
+        self.slide_width_work.map_payload = widths.capacity() * std::mem::size_of::<((u32, u32), f32)>();
         let held = self.press.filter(|p| p.way == Way::Swipe).map(|p| p.key);
         let mut keys: Vec<(u32, u32)> = self.slid.keys().copied().collect();
         if let Some(open) = self.swiped
@@ -1668,6 +1752,7 @@ impl Library {
             if (to - *v).abs() < 0.5 {
                 *v = to;
             } else {
+                self.slide_width_work.repaints += 1;
                 ctx.request_repaint();
             }
             if *v == 0.0 {
@@ -2836,6 +2921,12 @@ mod tests {
 
         /// [`Finger::frame`], with what it painted.
         fn frame_shapes(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+            let mut output = self.frame_output(events);
+            output.textures_delta.clear();
+            output.shapes
+        }
+
+        fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -2844,12 +2935,10 @@ mod tests {
                 ..RawInput::default()
             };
             let Finger { ctx, look, library, session, .. } = self;
-            let mut output = ctx.clone().run_ui(raw, |ui| {
+            ctx.clone().run_ui(raw, |ui| {
                 let button = Rect::from_min_size(pos2(600.0, 10.0), vec2(40.0, 40.0));
                 library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
-            });
-            output.textures_delta.clear();
-            output.shapes
+            })
         }
 
         fn touch(phase: TouchPhase, pos: Pos2) -> Event {
@@ -3293,6 +3382,231 @@ mod tests {
         f.to(press + vec2(-90.0, -9.0));
         assert!((f.top() - held).abs() < 0.01, "moved from {held} to {}", f.top());
         f.up(press + vec2(-90.0, -9.0));
+    }
+
+    fn slide_bits(library: &Library) -> Vec<((u32, u32), u32)> {
+        let mut bits: Vec<_> = library.slid.iter().map(|(key, value)| (*key, value.to_bits())).collect();
+        bits.sort_unstable();
+        bits
+    }
+
+    fn same_slide_state(former: &Library, streamed: &Library) {
+        assert_eq!(slide_bits(former), slide_bits(streamed), "all easing states, bit for bit");
+        assert_eq!(former.swiped, streamed.swiped);
+        assert_eq!(former.slide_width_work.repaints, streamed.slide_width_work.repaints);
+        assert_eq!(streamed.slide_width_work.map_payload, 0);
+        assert_eq!(former.slide_width_work.inspected, former.brush_rects.len());
+        assert!(streamed.slide_width_work.inspected <= streamed.brush_rects.len());
+    }
+
+    #[test]
+    fn native_library_slide_width_lookup_eliminates_idle_map_and_matches_all_targets() {
+        const ROWS: u32 = 4096;
+        let duplicate = (0, 27);
+        let alternate = (0, 2);
+        let missing = (99, 99);
+        let rect = |width, y| Rect::from_min_size(pos2(5.0, y), vec2(width, 80.0));
+        let mut rows: Vec<_> = (0..ROWS).map(|i| ((0, i), rect(90.0 + (i % 17) as f32, i as f32 * 88.0))).collect();
+        rows.push((duplicate, rect(333.25, 90.0)));
+        let mut old = Library { former_slide_widths: true, brush_rects: rows.clone(), ..Library::default() };
+        let mut new = Library { brush_rects: rows, ..Library::default() };
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut pair = |old: &mut Library, new: &mut Library, step: f32| {
+            time += f64::from(step);
+            let raw = RawInput { time: Some(time), predicted_dt: step, ..RawInput::default() };
+            ctx.clone()
+                .run_ui(raw, |ui| {
+                    old.settle_slides(ui.ctx());
+                    new.settle_slides(ui.ctx());
+                })
+                .textures_delta
+                .clear();
+            same_slide_state(old, new);
+        };
+        pair(&mut old, &mut new, 1.0 / 60.0);
+        assert_eq!(new.slide_width_work.inspected, 0, "ordinary idle library does not even scan row widths");
+        assert_eq!(new.slide_width_work.repaints, 0);
+        let former_payload = old.slide_width_work.map_payload;
+        assert!(former_payload >= ROWS as usize * std::mem::size_of::<((u32, u32), f32)>());
+
+        // Closing only: no open brush needs a width. Preserve each original
+        // value, removal threshold and repaint count through varied frame steps.
+        old.slid = HashMap::from([(duplicate, -55.25), (alternate, 14.5), (missing, -42.0)]);
+        new.slid = old.slid.clone();
+        for i in 0..80 {
+            pair(&mut old, &mut new, [1.0 / 120.0, 1.0 / 60.0, 0.025, 0.1][i % 4]);
+            assert_eq!(new.slide_width_work.inspected, 0);
+        }
+        assert!(new.slid.is_empty());
+
+        // The one pointer-held open swipe is not settled or scanned.
+        let press = Press {
+            list: 0.0,
+            key: duplicate,
+            id: 1,
+            origin: Pos2::ZERO,
+            since: Instant::now(),
+            way: Way::Swipe,
+            start: -42.5,
+            grab: Vec2::ZERO,
+            last: Pos2::ZERO,
+        };
+        old.swiped = Some(duplicate);
+        new.swiped = old.swiped;
+        old.slid.insert(duplicate, -42.5);
+        new.slid = old.slid.clone();
+        old.press = Some(press);
+        new.press = Some(press);
+        pair(&mut old, &mut new, 1.0 / 60.0);
+        assert_eq!(new.slid[&duplicate].to_bits(), (-42.5f32).to_bits());
+        assert_eq!(new.slide_width_work.inspected, 0);
+
+        // Release to open: the earlier duplicate would give a quite different
+        // width. The pinned old HashMap's last value and reverse lookup agree.
+        old.press = None;
+        new.press = None;
+        for _ in 0..80 {
+            pair(&mut old, &mut new, 0.025);
+            assert_eq!(new.slide_width_work.inspected, 1);
+        }
+        assert_eq!(new.slid[&duplicate], -333.25);
+        assert_eq!(new.slide_width_work.repaints, 0);
+
+        // No sticky width cache: the next frame sees a changed prior rectangle,
+        // then reverses to another row while the former closes.
+        old.brush_rects.last_mut().unwrap().1 = rect(217.5, 90.0);
+        new.brush_rects = old.brush_rects.clone();
+        for _ in 0..80 {
+            pair(&mut old, &mut new, 0.025);
+        }
+        assert_eq!(new.slid[&duplicate], -217.5);
+        old.swiped = Some(alternate);
+        new.swiped = old.swiped;
+        for _ in 0..80 {
+            pair(&mut old, &mut new, 0.025);
+            assert!(new.slide_width_work.inspected > 0);
+        }
+        assert!(!new.slid.contains_key(&duplicate));
+        assert_eq!(new.slid[&alternate], -92.0);
+
+        // A removed/reindexed open brush uses the former missing-width zero
+        // fallback; its state closes, and no wrong row is treated as its owner.
+        old.swiped = Some(missing);
+        new.swiped = old.swiped;
+        for _ in 0..80 {
+            pair(&mut old, &mut new, 0.025);
+            assert_eq!(new.slide_width_work.inspected, new.brush_rects.len());
+        }
+        assert!(new.slid.is_empty());
+        assert_eq!(new.swiped, Some(missing));
+        old.swiped = None;
+        new.swiped = None;
+
+        // Scoped paired idle work on the exact actual settle functions, after
+        // warm-up. No timing threshold and no full-frame/device speed claim.
+        let mut timings = [Duration::ZERO; 2];
+        let raw = RawInput { time: Some(time + 1.0 / 60.0), ..RawInput::default() };
+        ctx.clone()
+            .run_ui(raw, |ui| {
+                for (i, library) in [&mut old, &mut new].into_iter().enumerate() {
+                    let started = Instant::now();
+                    for _ in 0..128 {
+                        std::hint::black_box(&mut *library).settle_slides(ui.ctx());
+                    }
+                    timings[i] = started.elapsed();
+                }
+            })
+            .textures_delta
+            .clear();
+        same_slide_state(&old, &new);
+        assert_eq!(new.slide_width_work.inspected, 0);
+        println!(
+            "NATIVE LIBRARY SLIDE WIDTH TARGETS: {ROWS} rows, former map logical capacity {former_payload} bytes, current zero; 128 actual idle calls {:?}",
+            timings
+        );
+    }
+
+    /// Draw the actual Library::show on two otherwise equivalent native egui
+    /// contexts; the old selector exists only in tests. Real button SVG texture
+    /// deltas and glyph/clip geometry must remain identical through easing.
+    #[test]
+    fn native_library_slide_width_lookup_preserves_actual_swipe_button_shapes_and_texels() {
+        let session = CanvasSession::new(64, 64);
+        let brushes = session.brush_library();
+        let make = |former| {
+            let ctx = egui::Context::default();
+            crate::look::install_fonts_now(&ctx);
+            let mut library = Library { former_slide_widths: former, ..Library::default() };
+            // This test compares the native swipe layout/texture path, not the
+            // independently scheduled stroke samples. Keep that route unavailable
+            // on both contexts so actual asynchronous replies cannot affect parity.
+            for b in brushes.iter().flat_map(|s| &s.brushes) {
+                library.previews.insert((b.set, b.index), None);
+            }
+            Finger { ctx, look: Look::default(), library, session: Arc::clone(&session), time: 0.0 }
+        };
+        let (mut old, mut new) = (make(true), make(false));
+        for _ in 0..3 {
+            old.frame(Vec::new());
+            new.frame(Vec::new());
+        }
+        let key = old
+            .library
+            .brush_rects
+            .iter()
+            .find(|(_, r)| (120.0..550.0).contains(&r.center().y))
+            .map(|(key, _)| *key)
+            .expect("actual visible brush row");
+        let initial = session.current_brush().id;
+        let compare = |old: &mut Finger, new: &mut Finger| {
+            let a = old.frame_output(Vec::new());
+            let b = new.frame_output(Vec::new());
+            same_slide_state(&old.library, &new.library);
+            assert_eq!(old.library.brush_rects, new.library.brush_rects);
+            assert_eq!(old.library.highlighted, new.library.highlighted);
+            assert_eq!(old.library.list_at.to_bits(), new.library.list_at.to_bits());
+            assert!(a.shapes == b.shapes, "exact actual native row, glyph, swipe geometry");
+            assert_eq!(a.textures_delta.set.len(), b.textures_delta.set.len());
+            for (id, deltas) in &a.textures_delta.set {
+                let other = b.textures_delta.set.get(id).expect("same actual texture ID");
+                assert_eq!(deltas.len(), other.len());
+                for (x, y) in deltas.iter().zip(other) {
+                    assert_eq!((x.options, x.pos), (y.options, y.pos));
+                    let (egui::ImageData::Color(x), egui::ImageData::Color(y)) = (&x.image, &y.image);
+                    assert_eq!(x.size, y.size);
+                    assert!(x.pixels == y.pixels, "exact uploaded native SVG/font texels");
+                }
+            }
+            assert_eq!(a.textures_delta.free, b.textures_delta.free);
+            b
+        };
+        old.library.slid.insert(key, -55.0);
+        new.library.slid = old.library.slid.clone();
+        old.library.swiped = Some(key);
+        new.library.swiped = Some(key);
+        let mut actual_buttons = false;
+        let mut uploaded = false;
+        for _ in 0..36 {
+            let frame = compare(&mut old, &mut new);
+            actual_buttons |= frame.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::Shape::Rect(r)
+                if [argb(SWIPE_FILL), argb(SWIPE_DELETE)].contains(&r.fill))
+            });
+            uploaded |= !frame.textures_delta.set.is_empty();
+        }
+        assert!(actual_buttons, "actual native swipe button painter ran");
+        assert!(uploaded, "actual swipe icons uploaded on first reveal");
+        assert!(new.library.slid[&key] < -100.0);
+        old.library.swiped = None;
+        new.library.swiped = None;
+        for _ in 0..36 {
+            compare(&mut old, &mut new);
+            assert_eq!(new.library.slide_width_work.inspected, 0);
+        }
+        assert!(new.library.slid.is_empty());
+        assert_eq!(session.current_brush().id, initial);
+        println!("NATIVE LIBRARY SLIDE WIDTH SWIPE SHAPE AND TEXEL PARITY EXECUTED");
     }
 
     #[test]
