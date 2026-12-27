@@ -12,6 +12,8 @@ use super::{MunsellPicker, control, label, line, row};
 use crate::colours::{of_hex, srgb};
 use crate::look::Weight;
 
+mod weave;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Centers {
     #[default]
@@ -62,6 +64,7 @@ pub(super) struct ContextState {
     side: Side,
     size: CenterSize,
     steps: Option<(usize, [Option<usize>; 6])>,
+    weave: weave::State,
     #[cfg(test)]
     hits: ContextHits,
 }
@@ -413,6 +416,9 @@ impl MunsellPicker {
             s.reset_grounds();
         }
         line(ui, width, 17.0, tr("Compare without changing paint or predicting an illusion."), 10.5, Weight::Regular);
+        if let (Some(a), Some(b)) = (s.a, s.b) {
+            s.weave.show(ui, width, base.with("patterned surround"), [a, b, index]); // i18n: literal — stable widget identity.
+        }
     }
 
     pub(super) fn appearance_lab(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, current: u32) {

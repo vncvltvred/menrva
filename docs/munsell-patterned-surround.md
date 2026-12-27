@@ -1,0 +1,11 @@
+# Patterned Surround Study
+
+In the Munsell Study Context Lab, set two displayable stored atlas grounds A/B. Stage a displayable center and expand **Patterned surround study**. Compare the split plate with rows, columns or checks and three static pitches. The same center occupies the same sixteen cells in both; the remaining 128 cells contain exactly sixty-four of each stored ground. The circle controls, selected brush, atlas reference and palette remain independent. A clipped/outside-sRGB center is not admitted; choose a valid atlas target.
+
+The paired plates are original static painter exercises inspired by evidence that perceived color can depend on the spatial distribution of surrounding chromaticities, not just their individual values or average. The studies below used controlled chromatic stimuli and observer measurements, not these plates. There is no predicted illusion, personal visibility threshold, individual equiluminance, flicker, psychophysical scoring or calibrated display claim.
+
+- Monnier & Shevell (2003), *Large shifts in color appearance from patterned chromatic backgrounds*, Nature Neuroscience 6, 801–802. [DOI](https://doi.org/10.1038/nn1099).
+- Monnier & Shevell (2004), *Chromatic induction from S-cone patterns*, Vision Research 44, 849–856. [PubMed](https://pubmed.ncbi.nlm.nih.gov/14992830/).
+- Shevell & Monnier (2005), *Color shifts from S-cone patterned backgrounds: contrast sensitivity and spatial frequency selectivity*, Vision Research (2005). [DOI](https://doi.org/10.1016/j.visres.2004.11.013).
+
+The arithmetic mean is a separate nominal display-code exercise. Decode each exact atlas display sRGB code to linear light (IEC sRGB transfer, [W3C precise linear RGB/D65 matrix](https://www.w3.org/TR/css-color-4/#color-conversion-code)). The mean equals (64 A + 64 B + 16 center)/144 per linear channel; relative Y is the corresponding CIE D65 Y on Yw=1, not Munsell Value. Encode this mean only for the separate swatch. This is not a pigment mixture, prediction of optical blending or perceptual match. Different viewer/display conditions can produce different observations. Copy records both plate roles, exact source notation/HEX, geometry/pitch, cell counts and the numerical mean.
