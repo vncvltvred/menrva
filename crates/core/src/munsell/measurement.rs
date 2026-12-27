@@ -7,6 +7,7 @@ use super::{C, chips, delta_e00, source_metrics, xyz};
 use std::sync::OnceLock;
 
 pub mod uncertainty;
+pub mod y_uncertainty;
 
 pub type Triple = [f64; 3];
 

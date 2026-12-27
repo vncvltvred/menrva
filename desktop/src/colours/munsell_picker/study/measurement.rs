@@ -14,6 +14,7 @@ use menrva_core::munsell::{
 };
 mod spectra;
 mod uncertainty;
+mod y_uncertainty;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Format {
@@ -194,6 +195,7 @@ pub(super) struct MeasurementState {
     spectral_open: bool,
     spectra: spectra::SpectralState,
     uncertainty: uncertainty::UncertaintyState,
+    y_uncertainty: y_uncertainty::State,
     #[cfg(test)]
     hits: Hits,
 }
@@ -534,14 +536,17 @@ impl MeasurementState {
                         }
                         ui.ctx().copy_text(receipt);
                     }
+                    self.y_uncertainty.show(ui, a, b);
                 }
                 Err(e) => {
                     self.uncertainty.clear_pair();
+                    self.y_uncertainty.clear_pair();
                     ui.label(e.message());
                 }
             },
             _ => {
                 self.uncertainty.clear_pair();
+                self.y_uncertainty.clear_pair();
                 ui.label("Record both samples to compare. No stale draft values are used.");
             }
         }
