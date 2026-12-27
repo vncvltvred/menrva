@@ -60,6 +60,69 @@ final class StudioTaperPartOwnerTests: XCTestCase {
         XCTAssertEqual(ends, [0.6, 0.5])
     }
 
+    func testCurveGestureAndDeferredNodeMenuCannotCrossPartEpochOrChangedPoints() {
+        let owner = StudioTaperPartOwner()
+        let original: [CGPoint] = [.zero, CGPoint(x: 0.5, y: 0.4), CGPoint(x: 1, y: 1)]
+        let secondary: [CGPoint] = [CGPoint(x: 0, y: 0.1), CGPoint(x: 0.4, y: 0.7), CGPoint(x: 1, y: 0.9)]
+        let moved: [CGPoint] = [.zero, CGPoint(x: 0.6, y: 0.3), CGPoint(x: 1, y: 1)]
+        let linear: [CGPoint] = [.zero, CGPoint(x: 1, y: 1)]
+        var primary = original
+        var other = secondary
+        var second = false
+        var writes = 0
+
+        func move(_ receipt: UUID, _ next: [CGPoint]) -> Bool {
+            owner.moveCurve(held: receipt, before: second ? other : primary, after: next) {
+                if second {
+                    other = $0
+                } else {
+                    primary = $0
+                }
+                writes += 1
+            }
+        }
+
+        func menu(_ receipt: UUID, _ shown: [CGPoint]) -> NodeMenuAsk {
+            NodeMenuAsk(points: shown, index: 1, box: .zero, admitted: {
+                owner.current(receipt) && (second ? other : primary) == shown
+            }) { next in
+                _ = move(receipt, next)
+            }
+        }
+
+        let held = owner.receipt
+        let oldMenu = menu(held, original)
+        XCTAssertTrue(move(held, moved))
+        XCTAssertFalse(oldMenu.apply(linear))
+        XCTAssertFalse(move(held, moved))
+        let currentMenu = menu(held, moved)
+        owner.revoke()
+        second = true
+        XCTAssertFalse(move(held, linear))
+        XCTAssertFalse(currentMenu.apply(linear))
+        XCTAssertEqual(other, secondary)
+        owner.revoke()
+        second = false
+        XCTAssertFalse(move(held, linear))
+        XCTAssertFalse(currentMenu.apply(linear))
+        XCTAssertEqual(primary, moved)
+        XCTAssertEqual(writes, 1)
+        let freshMenu = menu(owner.receipt, moved)
+        XCTAssertTrue(freshMenu.apply(linear))
+        XCTAssertEqual(primary, linear)
+        XCTAssertEqual(other, secondary)
+        XCTAssertEqual(writes, 2)
+    }
+
+    func testGenericNodeMenuRetainsItsDefaultIndependentAdmission() {
+        let points: [CGPoint] = [.zero, CGPoint(x: 0.5, y: 0.4), CGPoint(x: 1, y: 1)]
+        let linear: [CGPoint] = [.zero, CGPoint(x: 1, y: 1)]
+        var received: [CGPoint] = []
+        let menu = NodeMenuAsk(points: points, index: 1, box: .zero) { received = $0 }
+        XCTAssertTrue(menu.apply(linear))
+        XCTAssertEqual(received, linear)
+    }
+
     func testLinkedSecondWriteCannotCrossARevokedReceipt() {
         let owner = StudioTaperPartOwner()
         let held = owner.receipt

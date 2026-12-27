@@ -29,14 +29,26 @@ struct LibrarySource: Sendable {
     let image: UIImage?
 }
 
-/// A taper contact owns one visit to one brush part. A returned part's
-/// Boolean index does not renew an older contact. Accessed by the Studio UI.
+/// A taper or main pressure-curve contact owns one visit to one brush part.
+/// A returned part's Boolean index does not renew an older contact. Accessed by the Studio UI.
 @Observable
 final class StudioTaperPartOwner {
     private(set) var receipt = UUID()
 
     func revoke() {
         receipt = UUID()
+    }
+
+    func current(_ held: UUID) -> Bool {
+        receipt == held
+    }
+
+    /// A delayed graph or graph-menu callback must still own the same part.
+    @discardableResult
+    func moveCurve(held: UUID, before: [CGPoint], after: [CGPoint], write: ([CGPoint]) -> Void) -> Bool {
+        guard current(held), before != after else { return false }
+        write(after)
+        return true
     }
 
     /// The grabbed end first, then its linked partner, as iOS has always set them.
@@ -246,11 +258,26 @@ final class StudioModel {
         syncPad()
     }
 
-    func changeCurve(_ points: [CGPoint]) {
-        curve = points
-        session.setStudioCurve(points: Self.flat(points))
-        refreshPreview()
-        syncPad()
+    func ownsCurve(_ receipt: UUID) -> Bool {
+        isOpen && taperOwner.current(receipt)
+    }
+
+    func changeCurve(held: UUID, _ points: [CGPoint]) {
+        guard ownsCurve(held) else { return }
+        taperOwner.moveCurve(held: held, before: curve, after: points) { next in
+            self.curve = next
+            self.session.setStudioCurve(points: Self.flat(next))
+            self.refreshPreview()
+            self.syncPad()
+        }
+    }
+
+    /// Switching away and back is not a continuation of a held graph contact.
+    func chooseTab(_ index: Int) {
+        let settings = AppSettings.shared
+        guard settings.studioTab != index else { return }
+        taperOwner.revoke()
+        settings.studioTab = index
     }
 
     // MARK: what plugins add
@@ -269,6 +296,7 @@ final class StudioModel {
 
     /// The brush set at random, as a plugin says.
     func randomise() {
+        taperOwner.revoke()
         guard session.studioRandomise() else { return }
         read()
         syncPad()
@@ -276,6 +304,7 @@ final class StudioModel {
 
     /// Every control back to how the brush ships.
     func reset() {
+        taperOwner.revoke()
         session.studioReset()
         read()
         syncPad()

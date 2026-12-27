@@ -65,6 +65,7 @@ struct StudioControlView: View {
                 StudioToggle(studio: studio, key: link, label: tr("Link tip sizes"), enabled: true)
             }
         case .pressureCurve:
+            let receipt = studio.taperOwner.receipt
             PressureCurve(
                 points: studio.curve,
                 edge: themed(0xFF35_3535, 0xFFD8_D8D8),
@@ -74,8 +75,11 @@ struct StudioControlView: View {
                 lineWidth: 1,
                 ring: 5.5,
                 middle: 3.5,
-                ui: ui
-            ) { studio.changeCurve($0) }
+                ui: ui,
+                admitted: { studio.ownsCurve(receipt) },
+                pointsCurrent: { studio.curve == $0 }
+            ) { studio.changeCurve(held: receipt, $0) }
+                .id(receipt)
                 .aspectRatio(1, contentMode: .fit)
                 .padding(.horizontal, 8)
         case .tiltAngle:
@@ -966,6 +970,10 @@ struct PressureCurve: View {
     var ring: CGFloat = 7
     var middle: CGFloat = 5
     let ui: StudioUi
+    /// Only the Studio's main curve supplies a brush-part receipt. App input and
+    /// slider keypad graphs retain their existing independent behavior.
+    var admitted: () -> Bool = { true }
+    var pointsCurrent: ([CGPoint]) -> Bool = { _ in true }
     let onChange: ([CGPoint]) -> Void
 
     /// A touch on the curve: the nodes as it has made them, which it holds, whether it added that
@@ -984,10 +992,12 @@ struct PressureCurve: View {
     }
 
     private func touched(_ drag: DragGesture.Value, _ size: CGSize) {
+        guard admitted() else { hold = nil; return }
         ui.nodeMenu = nil
         // no curve (switched off): nothing to touch
         guard !points.isEmpty else { return }
         if hold == nil {
+            guard pointsCurrent(points) else { return }
             let at = toCurve(drag.startLocation, size)
             var list = points
             var index = list.firstIndex { hypot($0.x - at.x, $0.y - at.y) < 0.05 }
@@ -1017,9 +1027,13 @@ struct PressureCurve: View {
     /// A tap on a node shows what can be done with it.
     private func letGo(_ box: CGRect) {
         defer { hold = nil }
-        guard let held = hold, !held.moved, !held.added else { return }
+        guard admitted(), let held = hold, !held.moved, !held.added, pointsCurrent(held.list), pointsCurrent(points) else { return }
         let sorted = points.sorted { $0.x < $1.x }
-        ui.nodeMenu = NodeMenuAsk(points: sorted, index: held.index, box: box, onChange: onChange)
+        let owns = admitted
+        let samePoints = pointsCurrent
+        ui.nodeMenu = NodeMenuAsk(points: sorted, index: held.index, box: box, admitted: {
+            owns() && samePoints(sorted)
+        }, onChange: onChange)
     }
 
     var body: some View {
@@ -1085,7 +1099,15 @@ struct NodeMenuAsk {
     let index: Int
     /// The graph, on the screen.
     let box: CGRect
+    var admitted: () -> Bool = { true }
     let onChange: ([CGPoint]) -> Void
+
+    @discardableResult
+    func apply(_ next: [CGPoint]) -> Bool {
+        guard admitted() else { return false }
+        onChange(next)
+        return true
+    }
 }
 
 /// The menu over a node of a curve: Delete (a node between the ends) and Reset (the curve straight
@@ -1120,11 +1142,11 @@ struct NodeMenu: View {
                         .onTapGesture {
                             onClose()
                             if row == "Reset" {
-                                ask.onChange([.zero, CGPoint(x: 1, y: 1)])
+                                ask.apply([.zero, CGPoint(x: 1, y: 1)])
                             } else {
                                 var left = points
                                 left.remove(at: index)
-                                ask.onChange(left)
+                                ask.apply(left)
                             }
                         }
                 }

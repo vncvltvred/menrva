@@ -143,7 +143,7 @@ struct BrushStudio: View {
                     SliderKeypad(ask: ask, ui: ui, width: screen.size.width, height: screen.size.height) { ui.keypad = nil }
                         .id(ask.id)
                 }
-                if let ask = ui.nodeMenu {
+                if let ask = ui.nodeMenu, ask.admitted() {
                     NodeMenu(ask: ask) { ui.nodeMenu = nil }
                 }
                 if let kind = studio.sourceEditing {
@@ -210,7 +210,7 @@ private struct StudioRail: View {
                 }
                 .frame(width: 65, height: 45)
                 .contentShape(Rectangle())
-                .onTapGesture { settings.studioTab = i }
+                .onTapGesture { studio.chooseTab(i) }
                 .padding(.leading, 8)
             }
         }
@@ -257,7 +257,7 @@ private struct StudioPagesCard: View {
                         .frame(height: 44)
                         .background(Capsule().fill(on ? Pc.accent : Color.clear))
                         .contentShape(Rectangle())
-                        .onTapGesture { settings.studioTab = i }
+                        .onTapGesture { studio.chooseTab(i) }
                     }
                 }
                 .padding(.horizontal, 8)
