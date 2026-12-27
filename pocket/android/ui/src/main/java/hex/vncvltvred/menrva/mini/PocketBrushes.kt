@@ -751,14 +751,16 @@ object AboutDark {
 /**
  * How a studio slider's value reads. [Both] runs both ways from 0% in its middle (-100% to Max), as
  * do [Follow] (Max reads as following the stroke) and [Grade] (Max reads as smooth).
+ * [Twice] shows the doubled percent range with named ends; [Double] shows its numeric ends.
+ * [Size] reads the actual proportion of the current brush part's size ceiling, with its curve.
  */
-enum class Shown { Percent, Both, Follow, Grade, Count, Size, Tip, Movement, Zoom, Charge }
+enum class Shown { Percent, Both, Follow, Grade, Count, Size, Tip, Movement, Zoom, Charge, Twice, Double }
 
 /** Whether a slider shown as [shown] runs both ways (-1..1), filled from its middle. */
 fun studioBothWays(shown: Shown): Boolean = shown == Shown.Both || shown == Shown.Follow || shown == Shown.Grade
 
 /** A studio slider's value [v] (0..1) as it reads: a percentage between None and Max, or the setting's own words at its ends. */
-fun studioText(v: Float, shown: Shown): String {
+fun studioText(v: Float, shown: Shown, most: Float = 16f): String {
     val between = "${(v * 100f).roundToInt().coerceIn(1, 99)}%"
     val belowTop = "${(v * 100f).roundToInt().coerceAtMost(99)}%"
     return when (shown) {
@@ -771,13 +773,23 @@ fun studioText(v: Float, shown: Shown): String {
         Shown.Movement -> if (v <= 0f) tr("Stamp") else if (v >= 1f) tr("Rolling") else between
         Shown.Zoom -> if (v <= 0f) tr("Follow size") else if (v >= 1f) tr("Cropped") else between
         Shown.Charge -> if (v <= 0f) tr("Disabled") else if (v >= 1f) tr("Max") else between
-        // up to 16 times the brush's own size, on a curve
+        // The same normalized control units and endpoint words as Full's Brush Studio.
+        Shown.Twice -> when {
+            v <= 0f -> tr("None")
+            v >= 1f -> tr("Max")
+            else -> "${(v * 200f).roundToInt().coerceIn(1, 199)}%"
+        }
+        Shown.Double -> "${(v * 200f).roundToInt()}%"
         Shown.Size -> {
-            val size = 16f * v.coerceIn(0f, 1f).toDouble().pow(2.2).toFloat()
+            val size = most * v.coerceIn(0f, 1f).toDouble().pow(2.2).toFloat()
             if (v >= 1f) tr("Max") else if (size <= 0f) tr("None") else "${(size * 100f).roundToInt()}%"
         }
     }
 }
+
+/** Read the label and its read-only size ceiling from the current part's same values snapshot. */
+internal fun studioSliderText(row: StudioRow.Slider, values: Map<String, Float>, v: Float = values[row.key] ?: 0f): String =
+    studioText(v, row.shown, if (row.shown == Shown.Size) values["most_size"] ?: 0f else 16f)
 
 class StudioSection(val title: String?, val rows: List<StudioRow>)
 
@@ -803,7 +815,7 @@ val POCKET_STUDIO: List<StudioPage> by localized { listOf(
     StudioPage(tr("Shape"), listOf(
         StudioSection(null, listOf(StudioRow.Source(tr("Shape Source"), SourceKind.SHAPE))),
         StudioSection(tr("Touch properties"), listOf(sl("shape_rotation", tr("Rotation"), Shown.Follow))),
-        StudioSection(tr("Shape properties"), listOf(sl("scatter", tr("Scatter")), sl("count", tr("Count"), Shown.Count), sl("count_jitter", tr("Count jitter")))),
+        StudioSection(tr("Shape properties"), listOf(sl("scatter", tr("Scatter"), Shown.Twice), sl("count", tr("Count"), Shown.Count), sl("count_jitter", tr("Count jitter")))),
     )),
     StudioPage(tr("Grain"), listOf(
         StudioSection(null, listOf(StudioRow.Source(tr("Grain Source"), SourceKind.GRAIN))),
@@ -831,11 +843,11 @@ val POCKET_STUDIO: List<StudioPage> by localized { listOf(
     )))),
     StudioPage(tr("Properties"), listOf(
         StudioSection(tr("Brush properties"), listOf(StudioRow.Toggle("orient_to_screen", tr("Orient to screen")), sl("smudge_pull", tr("Smudge Pull")))),
-        StudioSection(tr("Brush behavior"), listOf(sl("max_size", tr("Maximum size"), Shown.Size), sl("min_size", tr("Minimum size")), sl("max_opacity", tr("Maximum opacity")))),
+        StudioSection(tr("Brush behavior"), listOf(sl("max_size", tr("Maximum size"), Shown.Size), sl("min_size", tr("Minimum size"), Shown.Size), sl("max_opacity", tr("Maximum opacity")))),
     )),
     StudioPage(tr("Preview"), listOf(StudioSection(tr("Preview properties"), listOf(
         StudioRow.Toggle("preview_stamp", tr("Use stamp preview")), sl("preview_size", tr("Size")), sl("preview_pressure_min", tr("Pressure Minimum")),
-        sl("preview_pressure_scale", tr("Pressure Scale")),
+        sl("preview_pressure_scale", tr("Pressure Scale"), Shown.Double),
     )))),
     StudioPage(tr("About this brush"), listOf(StudioSection(null, listOf(StudioRow.About)))),
 ) }
@@ -845,8 +857,8 @@ private val STUDIO_ICONS = listOf(
     PcIcons.StudioWet, PcIcons.StudioColor, PcIcons.StudioDynamics, PcIcons.PenPressure, PcIcons.StudioProperties, PcIcons.StudioPreview, PcIcons.StudioAbout,
 )
 
-/** Every key [pages] read. */
-fun studioKeys(pages: List<StudioPage>): List<String> = pages.flatMap { p -> p.sections.flatMap { it.rows } }.mapNotNull {
+/** Every key [pages] read, including the read-only ceiling shared by the size controls. */
+fun studioKeys(pages: List<StudioPage>): List<String> = (pages.flatMap { p -> p.sections.flatMap { it.rows } }.mapNotNull {
     when (it) {
         is StudioRow.Slider -> it.key
         is StudioRow.Toggle -> it.key
@@ -854,7 +866,7 @@ fun studioKeys(pages: List<StudioPage>): List<String> = pages.flatMap { p -> p.s
         is StudioRow.Kinds -> it.key
         else -> null
     }
-} + pages.flatMap { p -> p.sections.flatMap { it.rows } }.filterIsInstance<StudioRow.TaperBar>().flatMap { listOf(it.start, it.end) }
+} + pages.flatMap { p -> p.sections.flatMap { it.rows } }.filterIsInstance<StudioRow.TaperBar>().flatMap { listOf(it.start, it.end) } + "most_size").distinct()
 
 /** Every key the studio's own pages read. */
 val POCKET_STUDIO_KEYS: List<String> = studioKeys(POCKET_STUDIO)
@@ -1020,7 +1032,7 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
     when (row) {
         is StudioRow.Slider -> {
             val v = values[row.key] ?: 0f
-            StudioSlider(row.label, v, studioText(v, row.shown), studioBothWays(row.shown)) { if (session.setStudioSettingChanged(row.key, it)) changed() }
+            StudioSlider(row.label, v, studioSliderText(row, values, v), studioBothWays(row.shown)) { if (session.setStudioSettingChanged(row.key, it)) changed() }
         }
         is StudioRow.Kinds -> StudioKinds(row.options, kotlin.math.round(values[row.key] ?: 0f).toInt()) { if (session.setStudioSettingChanged(row.key, it.toFloat())) changed() }
         // its name and switch centred 9 under its top, standing over it

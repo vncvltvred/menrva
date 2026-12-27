@@ -1,6 +1,7 @@
 package hex.vncvltvred.menrva.mini
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,8 +31,8 @@ class PocketPanelsTest {
         // one brush's readings: Rotation Follow stroke, Count 2, Scatter 3%, Maximum size 306%, Movement 95%, Count jitter None
         assertEquals("Follow stroke", studioText(1f, Shown.Follow))
         assertEquals("2", studioText(1f / 15f, Shown.Count))
-        assertEquals("3%", studioText(0.03f, Shown.Percent))
-        assertEquals("306%", studioText(0.4718f, Shown.Size))
+        assertEquals("3%", studioText(0.015f, Shown.Twice))
+        assertEquals("306%", studioText(0.4718f, Shown.Size, 16f))
         assertEquals("95%", studioText(0.95f, Shown.Movement))
         assertEquals("None", studioText(0f, Shown.Percent))
         assertEquals("Max", studioText(1f, Shown.Percent))
@@ -46,6 +47,49 @@ class PocketPanelsTest {
         assertEquals(Shown.Follow, kinds["shape_rotation"])
         assertEquals(Shown.Count, kinds["count"])
         assertEquals(Shown.Size, kinds["max_size"])
+        assertEquals(Shown.Size, kinds["min_size"])
+        assertEquals(Shown.Twice, kinds["scatter"])
+        assertEquals(Shown.Double, kinds["preview_pressure_scale"])
+    }
+
+    @Test
+    fun scatterAndPreviewPressureScaleReadTheirDistinctDoubledRanges() {
+        val rows = POCKET_STUDIO.flatMap { p -> p.sections.flatMap { it.rows } }
+            .filterIsInstance<StudioRow.Slider>().associateBy { it.key }
+        val scatter = rows.getValue("scatter")
+        val scale = rows.getValue("preview_pressure_scale")
+        val normalized = listOf(0f, 0.002f, 0.015f, 0.25f, 0.5f, 0.75f, 0.998f, 1f)
+        assertEquals(listOf("None", "1%", "3%", "50%", "100%", "150%", "199%", "Max"),
+            normalized.map { studioSliderText(scatter, mapOf(scatter.key to it)) })
+        assertEquals(listOf("0%", "0%", "3%", "50%", "100%", "150%", "200%", "200%"),
+            normalized.map { studioSliderText(scale, mapOf(scale.key to it)) })
+        assertFalse(studioBothWays(scatter.shown))
+        assertFalse(studioBothWays(scale.shown))
+    }
+
+    @Test
+    fun bothSizeLabelsUseTheCurrentPartsReadOnlyCeilingAndTheSameNormalizedPlaces() {
+        val rows = POCKET_STUDIO.flatMap { p -> p.sections.flatMap { it.rows } }
+            .filterIsInstance<StudioRow.Slider>().associateBy { it.key }
+        val max = rows.getValue("max_size")
+        val min = rows.getValue("min_size")
+        // The ceiling is fetched once alongside the two controls, never a writable row.
+        assertEquals(1, studioKeys(POCKET_STUDIO).count { it == "most_size" })
+        assertFalse("most_size" in rows)
+        val tight = mapOf(max.key to 0.5f, min.key to 0.25f, "most_size" to 1f)
+        val medium = tight + ("most_size" to 4f)
+        val broad = tight + ("most_size" to 16f)
+        val pair = { values: Map<String, Float> -> listOf(studioSliderText(max, values), studioSliderText(min, values)) }
+        assertEquals(listOf("22%", "5%"), pair(tight))
+        assertEquals(listOf("87%", "19%"), pair(medium))
+        assertEquals(listOf("348%", "76%"), pair(broad))
+        assertEquals(listOf("Max", "None"), pair(medium + mapOf(max.key to 1f, min.key to 0f)))
+        assertEquals("Max", studioSliderText(max, medium + (max.key to 1f)))
+        assertEquals("None", studioSliderText(min, medium + (min.key to 0f)))
+        assertEquals("None", studioSliderText(max, mapOf(max.key to 0.5f)))
+        assertEquals(listOf(0.5f, 0.25f, 4f), listOf(medium[max.key], medium[min.key], medium["most_size"]))
+        assertFalse(studioBothWays(max.shown))
+        assertFalse(studioBothWays(min.shown))
     }
 
     @Test
