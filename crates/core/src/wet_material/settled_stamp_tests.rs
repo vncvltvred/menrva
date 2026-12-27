@@ -339,3 +339,336 @@ fn native_wet_settled_stamp_quiet_same_artifact_bound_and_aged() {
     native_fixture(Some(false), true);
     native_fixture(Some(true), true);
 }
+
+// A genuine chronology limit must refuse after accepted earlier dabs
+// without consuming a preexisting redo, publishing working raw planes, or
+// replacing last committed receipts. The exact same native settled dabs
+// are independently replayed against the same input/book before lift.
+fn late_age_book(snapshot: &Actual, layer: LayerId, extent: planes::Extent) -> crate::oil_curing_cohorts::Layer {
+    let binding = snapshot.binding.as_ref().unwrap();
+    let owner = planes::Owner::new(layer.0, binding.revision(), extent, planes::PALETTE_LAYOUT).unwrap();
+    crate::oil_curing_cohorts::Layer::decode_checked(
+        owner,
+        binding.cohorts().unwrap().bytes().unwrap(),
+        snapshot.raw.as_ref().unwrap(),
+    )
+    .unwrap()
+}
+
+fn late_age_snapshot(s: &CanvasSession) -> (Actual, crate::oil_curing_cohorts::Layer) {
+    let snapshot = actual(s);
+    let (layer, extent) = {
+        let st = s.shared.lock();
+        (st.doc.current(), planes::Extent::new(st.doc.width(), st.doc.height()).unwrap())
+    };
+    let book = late_age_book(&snapshot, layer, extent);
+    (snapshot, book)
+}
+
+// Reconstruct the actual cached-tip settled dabs from Pending using the
+// identical production builder parameters and stamp filtering. This does
+// not inject dabs in CanvasSession or publish either shadow result. It
+// establishes that actual early dabs deposit stock, and the complete same
+// stroke specifically fails inside the chronological book when the local
+// fifth cohort would be introduced. No different tip or synthetic opacity.
+fn late_age_shadow(
+    s: &CanvasSession,
+    old: &crate::oil_curing_cohorts::Layer,
+    points: usize,
+    refuse: bool,
+) -> (Option<path::cohort_path::CohortMaterialEdit>, Vec<Stamp>) {
+    use crate::oil_curing_cohorts as age;
+    let mut st = s.shared.lock();
+    s.shared.take_queued_input(&mut st);
+    let p = st.wet_pending.as_ref().unwrap();
+    assert_eq!(p.samples.len(), points);
+    assert!(!p.refused && !p.settings.continuous_contact);
+    assert!(p.paper.is_none() && p.settings.relief_contact == 0);
+    assert!(!p.settings.rates().flow_enabled());
+    assert_eq!(p.settings.pickup, 0);
+    let preset = p.settings.bristle.preset();
+    let bank = preset.contact_bank().unwrap().1;
+    let model = menrva_engine::oil_bristle::BrushContact::new(preset.bristle_parameters().unwrap()).unwrap();
+    let mut builder = StrokeBuilder::with_seed(live_oil::brush(preset), p.diameter, p.pointer, 17)
+        .scaled(p.scale)
+        .with_input(p.input.clone())
+        .on_view_turned(p.rotation)
+        .on_canvas_made_turned(p.turns)
+        .with_oil_bristle(model);
+    let stamps = settled_material_stamps(&mut builder, &p.samples, StrokeBuilder::add_quietly).unwrap();
+    let dabs: Vec<_> = stamps
+        .iter()
+        .filter(|s| s.alpha > 0.)
+        .map(|s| path::ContactDab {
+            dab: planes::Dab {
+                center: [s.center.x, s.center.y],
+                radius: s.radius,
+                roundness: s.roundness,
+                angle: s.angle,
+                alpha: s.alpha,
+                opacity: p.opacity,
+                flip: s.flip,
+            },
+            tip: planes::Tip::new(64, &bank.images[s.tip as usize]).unwrap(),
+        })
+        .collect();
+    assert!(dabs.len() > 3);
+    let prep = p.preparation.as_ref().unwrap();
+    let cure = prep.curing.unwrap();
+    let brush = p.settings.brush().unwrap();
+    let fresh =
+        old.fresh_supply(brush.stock(), cure.formulation, cure.depth, cure.initial_oxygen, cure.conditioning).unwrap();
+    let extent = old.owner().extent();
+    let before = old.encode();
+    let run = |dabs: &[path::ContactDab<'_>]| {
+        let bounds = path::bounds(extent, dabs).unwrap().unwrap();
+        let raw = old.projection(bounds.captured).unwrap();
+        let mut renderer = Renderer::for_palette(prep.palette.clone());
+        path::cohort_path::cohort_stroke(
+            extent,
+            bounds,
+            &raw,
+            old,
+            old.owner(),
+            Some(&fresh),
+            brush.capacity(),
+            dabs,
+            p.settings.rates(),
+            &mut renderer,
+        )
+    };
+    let original_cells = old.fragments().len();
+    assert!(original_cells < age::MAX_FRAGMENTS / 8 && old.cohorts().len() == 4);
+    let raster_cells: usize =
+        dabs.iter().filter_map(|d| planes::dab_roi(extent, d.dab).unwrap()).map(|r| r.pixels()).sum();
+    let work_bound = raster_cells as u64 * 256 + dabs.len() as u64 * 384;
+    assert!(dabs.len() <= age::stroke::MAX_DABS && raster_cells <= age::stroke::MAX_CONTACT_CELLS);
+    assert!(work_bound < age::stroke::MAX_STROKE_WORK);
+    // Both layouts contain the same four chronological identities globally.
+    // Their sole difference for contact is whether the fourth is in the
+    // later target or far outside the stroke. Check actual raster locality.
+    let mut first_saturated = None;
+    for (i, d) in dabs.iter().enumerate() {
+        let Some(rect) = planes::dab_roi(extent, d.dab).unwrap() else { continue };
+        let (x, y, w, _) = rect.xywh();
+        let allowed = vec![true; rect.pixels()];
+        let contact = planes::raster_contact(extent, rect, d.dab, d.tip, &allowed, t::Motion::default()).unwrap();
+        if contact.touch().iter().enumerate().any(|(j, &q)| {
+            let cell = old.index(x + j as u32 % w, y + j as u32 / w).unwrap();
+            q > 0 && old.cell_fragments(cell).unwrap().len() == age::MAX_COHORTS_PER_CELL
+        }) {
+            first_saturated = Some(i);
+            break;
+        }
+    }
+    let prefix_len = if refuse {
+        let i = first_saturated.unwrap();
+        assert!(i > 2 && i < dabs.len());
+        i
+    } else {
+        assert!(first_saturated.is_none());
+        3
+    };
+    let early = run(&dabs[..prefix_len]).unwrap().unwrap();
+    let receipt = early.prepared.receipt();
+    assert!(receipt.pulses >= 2 && receipt.deposited > 0);
+    assert!(receipt.returned_fresh.iter().sum::<u32>() > 0);
+    assert_eq!(early.prepared.after().cohorts().len(), 5);
+    assert_ne!(early.prepared.after().encode(), before);
+    assert_eq!(old.encode(), before);
+    assert_eq!(fresh.stock(), brush.stock());
+    // Late failure in the exact full path (not a bounds/stale/render error).
+    // The corresponding three-local-cohort control succeeds with the same
+    // global age count, actual input and recipe, excluding a preflight limit.
+    let full = run(&dabs);
+    let result = if refuse {
+        assert!(matches!(full, Err(path::cohort_path::Error::Book(age::Error::Limit))));
+        None
+    } else {
+        let full = full.unwrap().unwrap();
+        assert!(full.prepared.receipt().pulses >= receipt.pulses);
+        assert!(full.prepared.receipt().deposited > receipt.deposited);
+        assert_eq!(full.prepared.after().cohorts().len(), 5);
+        Some(full)
+    };
+    assert_eq!(old.encode(), before);
+    assert_eq!(fresh.stock(), brush.stock());
+    (result, stamps)
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_aged_late_fifth_cohort_refusal_preserves_preexisting_redo_and_last_receipts() {
+    use crate::oil_curing::Environment;
+    use crate::oil_curing_cohorts as age;
+    let gpu = gpu().expect("native chronology refusal requires GPU"); // i18n: literal
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    let mut refused_stamps = None;
+    for refuse in [true, false] {
+        let s = new_canvas(&gpu, 96, 96);
+        let extent = planes::Extent::new(96, 96).unwrap();
+        s.set_brush_size(0.13);
+        s.set_brush_opacity(0.9);
+        let original_brush = s.current_brush();
+        let original_color = s.color();
+        let seed = WetSettings {
+            bristle: WetBristle::Round,
+            continuous_contact: false,
+            stroke_load: 8000,
+            binder_share: t::ONE / 2,
+            mobility: t::ONE,
+            viscosity: 0,
+            drag: 0,
+            leveling: 0,
+            pickup: 0,
+            deposit: t::ONE / 2,
+            ..WetSettings::default()
+        };
+        let pen = |x, y, time_ms| PenSample { x, y, pressure: 1., tilt: 0.2, orientation: 0.4, roll: 0., time_ms };
+        // Identical native stamps at the target, distinct exact cohort
+        // identities by explicit depth. In the control ONLY the fourth
+        // identity is deposited on a remote cell, not in the target.
+        for (i, depth) in [0.5, 1., 2., 3.].into_iter().enumerate() {
+            let cure = CureSettings { depth, initial_oxygen: 1., ..CureSettings::default() };
+            assert!(s.set_bound_wet_material_settings(seed, Some(palette.clone()), Some(cure)));
+            let (x, y) = if i == 3 && !refuse { (83., 83.) } else { (64., 48.) };
+            s.stroke_begin(PointerKind::Stylus, vec![pen(x, y, 100. + i as f64 * 100.)]);
+            s.stroke_end(Vec::new());
+            let (_, book) = late_age_snapshot(&s);
+            assert_eq!(book.cohorts().len(), i + 1);
+            assert!(s.wet_material_receipt().unwrap().deposited > 0);
+        }
+        let (base, base_book) = late_age_snapshot(&s);
+        let maximum =
+            base_book.fragments().iter().map(|f| base_book.cell_fragments(f.cell()).unwrap().len()).max().unwrap();
+        assert_eq!(maximum, if refuse { age::MAX_COHORTS_PER_CELL } else { age::MAX_COHORTS_PER_CELL - 1 });
+        assert_eq!(base_book.clock(), 0);
+
+        // Create a real previously committed age-only step, then undo it
+        // before the attempted new stroke. Refusal must not discard it.
+        assert!(s.advance_bound_wet_material(Environment::default(), 1));
+        let (future, future_book) = late_age_snapshot(&s);
+        assert_eq!(future_book.clock(), base_book.clock() + 1);
+        assert_eq!(future_book.owner().revision(), base_book.owner().revision() + 1);
+        assert!(s.undo().is_some());
+        assert_eq!(late_age_snapshot(&s).0, base);
+        assert!(s.info().can_redo);
+
+        let attempted =
+            WetSettings { material: WetPigment::DeepBlue, stroke_load: 350_000, deposit: t::ONE / 32, ..seed };
+        let cure = CureSettings { depth: 4., initial_oxygen: 1., ..CureSettings::default() };
+        assert!(s.set_bound_wet_material_settings(attempted, Some(palette.clone()), Some(cure)));
+        // Capture the actual previously committed receipts AS THEY STAND
+        // after undo and explicit activation, not a fabricated redo receipt.
+        let prior_receipt = s.wet_material_receipt();
+        let prior_age_receipt = s.wet_cohort_receipt();
+        assert!(prior_receipt.is_some());
+        assert!(prior_age_receipt.as_ref().is_some_and(|r| r.advance.is_some()));
+        let _ = s.take_wet_material_notice();
+        let before_info = s.info();
+        let before_edits = s.edits();
+        let history = {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.history_at(), c.steps_made(), c.steps_ahead(), c.layer_version(st.doc.current()), st.info.strokes)
+        };
+        assert!(before_info.can_redo && history.2.1 > 0);
+        let points: Vec<_> = (0..27).map(|i| pen(18. + 2. * i as f32, 48., 1000. + f64::from(i) * 10.)).collect();
+        s.stroke_begin(PointerKind::Stylus, vec![points[0]]);
+        s.stroke_predict(vec![pen(91., 90., 1005.)]);
+        s.stroke_add(points[1..].to_vec());
+        let (expected, stamps) = late_age_shadow(&s, &base_book, points.len(), refuse);
+        if refuse {
+            refused_stamps = Some(stamps);
+        } else {
+            assert_eq!(&stamps, refused_stamps.as_ref().unwrap());
+        }
+        // The actual original native lift runs the same accepted Pending,
+        // not the test's independently staged shadows.
+        s.stroke_end(Vec::new());
+        let (after, after_book) = late_age_snapshot(&s);
+        let notice = s.take_wet_material_notice().unwrap();
+        assert_eq!(s.wet_material_settings(), Some(attempted));
+        assert_eq!(s.wet_cure_settings(), Some(cure));
+        if refuse {
+            assert_eq!(notice, ("Age-tracked stroke refused: Book(Limit)".to_owned(), true));
+            assert_eq!(after, base);
+            assert_eq!(after_book.encode(), base_book.encode());
+            assert_eq!(s.wet_material_receipt(), prior_receipt);
+            assert_eq!(s.wet_cohort_receipt(), prior_age_receipt);
+            let after_info = s.info();
+            assert_eq!(
+                (after_info.revision, after_info.can_undo, after_info.can_redo),
+                (before_info.revision, before_info.can_undo, before_info.can_redo)
+            );
+            assert_eq!(s.edits(), before_edits);
+            {
+                let st = s.shared.lock();
+                let c = st.canvas.as_ref().unwrap();
+                assert!(st.wet_pending.is_none());
+                assert_eq!(
+                    (
+                        c.history_at(),
+                        c.steps_made(),
+                        c.steps_ahead(),
+                        c.layer_version(st.doc.current()),
+                        st.info.strokes
+                    ),
+                    history
+                );
+            }
+            assert!(s.redo().is_some());
+            let (redone, redone_book) = late_age_snapshot(&s);
+            assert_eq!(redone, future);
+            assert_eq!(redone_book.encode(), future_book.encode());
+            assert!(!s.info().can_redo);
+        } else {
+            assert!(!notice.1);
+            let expected = expected.unwrap();
+            assert_eq!(after_book.encode(), expected.prepared.after().encode());
+            assert_eq!(after_book.owner().revision(), base_book.owner().revision() + 1);
+            assert_eq!(after_book.cohorts().len(), 5);
+            let maximum = after_book
+                .fragments()
+                .iter()
+                .map(|f| after_book.cell_fragments(f.cell()).unwrap().len())
+                .max()
+                .unwrap();
+            assert_eq!(maximum, age::MAX_COHORTS_PER_CELL);
+            assert_eq!(after_book.custody().fixed, base_book.custody().fixed);
+            let ledger = expected.prepared.receipt();
+            assert_eq!(ledger.returned_existing, [0; t::CHANNELS]);
+            for i in 0..t::CHANNELS {
+                assert_eq!(
+                    after_book.custody().total()[i] + u64::from(ledger.returned_fresh[i]),
+                    base_book.custody().total()[i] + u64::from(ledger.introduced[i])
+                );
+            }
+            let full_rect = planes::Rect::new(extent, 0, 0, 96, 96).unwrap();
+            assert_eq!(
+                after.raw.as_ref().unwrap(),
+                &expected.prepared.after().projection(full_rect).unwrap().into_planes()
+            );
+            let (x, y, w, h) = expected.raw.rect().xywh();
+            let mut visible = base.visible.clone();
+            for row in 0..h as usize {
+                let start = ((y as usize + row) * 96 + x as usize) * 4;
+                let stride = w as usize * 4;
+                visible[start..start + stride].copy_from_slice(&expected.visible[row * stride..(row + 1) * stride]);
+            }
+            assert_eq!(after.visible, visible);
+            assert_ne!(after, base);
+            assert_eq!(s.wet_cohort_receipt().unwrap().stroke, Some(expected.prepared.receipt()));
+            assert_eq!(s.wet_material_receipt().unwrap().deposited, expected.prepared.receipt().deposited);
+            assert!(!s.info().can_redo);
+            assert_eq!(s.info().revision, before_info.revision + 1);
+            assert!(s.undo().is_some());
+            assert_eq!(late_age_snapshot(&s).0, base);
+            assert!(s.redo().is_some());
+            assert_eq!(late_age_snapshot(&s).0, after);
+        }
+        assert_eq!(s.current_brush(), original_brush);
+        assert_eq!(s.color(), original_color);
+        assert_eq!(gpu.errors(), 0);
+    }
+}
