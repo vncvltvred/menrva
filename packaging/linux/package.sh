@@ -136,8 +136,8 @@ fi
 if has deb; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
   export VERSION NFPM_ARCH="$DEB_ARCH"
-  # nfpm expands variables in fields like `version`, but not in `contents[].src`
-  sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # Source paths are literal YAML scalars, not shell substitutions or globs.
+  python3 "$HERE/nfpm-config.py" "$HERE/nfpm.yaml" "$STAGE" "$WORK/nfpm.yaml"
   (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p deb -t "$DIST/$BASENAME.deb")
 fi
 

@@ -8,6 +8,9 @@ version: ${VERSION}
 # semver: 0.0.3-beta becomes 0.0.3~beta, so a beta sorts before its release
 version_schema: semver
 release: 1
+# Every source path is literal (the shared directory uses an explicit tree).
+# Do not reinterpret a user's stage-directory backslash or glob characters.
+disable_globbing: true
 section: graphics
 priority: optional
 maintainer: ArtCraft Team <bearincrypto@gmail.com>
