@@ -6391,6 +6391,99 @@ f 1/1 2/2",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A document rename can fail after the model's main Color PNG has really
+    /// been placed. Its old hash is not a receipt for that file; an actual Undo
+    /// to the former color must rewrite it even when Roughness is active at save.
+    #[test]
+    fn actual_partial_model_document_publication_retries_undone_color() {
+        use std::path::PathBuf;
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Partial model save".into(), 64)
+            .unwrap();
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE PARTIAL MODEL DOCUMENT PUBLICATION");
+        }
+        frame(&s, 200);
+        let id = s.shared.lock().doc.current();
+        let old_color = [210, 31, 57, 255].repeat(64 * 64);
+        let next_color = [21, 173, 97, 255].repeat(64 * 64);
+        let rough = [83, 83, 83, 255].repeat(64 * 64);
+        let replace = |channel, rgba: &Vec<u8>| {
+            assert!(s.replace_material_map(
+                id.0,
+                channel,
+                crate::layers::ThumbnailImage { width: 64, height: 64, rgba: rgba.clone() },
+            ));
+        };
+        replace(0, &old_color);
+        replace(1, &rough);
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-partial-document-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let color_path = crate::project::layer_path(&dir, id);
+        let file = || std::fs::read(&color_path).unwrap();
+        let raw = || crate::project::layer_png(&file(), 64, 64).unwrap();
+        let known = || s.shared.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).known(&dir);
+        s.save(path.clone()).unwrap();
+        assert_eq!(raw(), old_color);
+        let old_file = file();
+        let old_known = known();
+        let old_edits = s.edits_saved();
+        let rough_file = dir.join("sets/0/c1").join(format!("{}.png", id.0));
+        let old_rough = std::fs::read(&rough_file).unwrap();
+        replace(0, &next_color);
+        s.set_model_channel(1);
+        frame(&s, 200);
+        let steps = s.steps_ahead();
+        let doc = dir.join("artwork.json");
+        let held = dir.join("fixture-held-document.json");
+        let old_doc = std::fs::read(&doc).unwrap();
+        std::fs::rename(&doc, &held).unwrap();
+        std::fs::create_dir(&doc).unwrap();
+
+        assert!(s.save(path.clone()).is_err());
+        assert_eq!(raw(), next_color, "the main Color rename really preceded the failing document rename");
+        assert!(doc.is_dir());
+        assert_eq!(std::fs::read(&held).unwrap(), old_doc);
+        assert_eq!(s.model_channel(), 1);
+        assert_eq!(s.steps_ahead(), steps);
+        assert_eq!(s.edits_saved(), old_edits);
+        let mut expected = old_known.clone();
+        expected.remove(&id);
+        assert_eq!(known(), expected);
+        std::fs::remove_dir(&doc).unwrap();
+        std::fs::rename(&held, &doc).unwrap();
+
+        s.set_model_channel(0);
+        assert!(s.undo().is_some(), "undo real map replacement, not a channel choice");
+        assert_eq!(s.model_channel(), 0);
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let c = st.canvas.as_mut().unwrap();
+            c.render_finished(&gpu, &mut st.doc);
+            assert_eq!(c.read_layer(&gpu, id).unwrap(), old_color);
+        }
+        s.set_model_channel(1);
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.model_channel(), 1);
+        assert_eq!(raw(), old_color);
+        assert_eq!(file(), old_file);
+        assert_eq!(std::fs::read(&rough_file).unwrap(), old_rough);
+        assert_eq!(known(), old_known);
+    }
+
     /// A real corrupted write must not consume the parked Color canvas's dirty ledger.
     /// Retry both explicit save and the idle save path without an intervening paint or
     /// channel change. Equal layer IDs in the other maps are deliberately not dirty.

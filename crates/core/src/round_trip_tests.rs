@@ -1223,6 +1223,91 @@ fn a_layer_file_written_wrong_fails_the_save_and_the_last_one_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A real later rename failure can follow an earlier layer's successful rename. The
+/// last complete save's hash for that earlier file is then no longer a disk receipt.
+/// Undo both actual edits back to their initial hashes and retry without new paint.
+#[test]
+fn actual_partial_layer_publication_invalidates_only_published_hash_and_restores_undo_bytes() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (33, 19);
+    let first = pictures(w, h);
+    let (s, ids) = artwork(&gpu, w, h, &first);
+    let dir = folder("partial-layer-rename");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    s.save(text(&dir)).unwrap();
+    let known = || s.shared.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).known(&dir);
+    let old_known = known();
+    let layer_path = |id| crate::project::layer_path(&dir, id);
+    let file = |id| std::fs::read(layer_path(id)).unwrap();
+    let read = |id| crate::project::layer_png(&file(id), w, h).unwrap();
+    let order: Vec<_> = s.shared.lock().doc.pixel_layer_ids().collect();
+    assert_eq!(order.len(), ids.len());
+    let (a, b) = (order[0], order[1]);
+    let index = |id: LayerId| ids.iter().position(|&i| i == id.0).unwrap();
+    let old_files = order.iter().map(|&id| file(id)).collect::<Vec<_>>();
+    let old_doc = std::fs::read(dir.join("artwork.json")).unwrap();
+    let old_edits = s.edits_saved();
+    let new_a = [18, 136, 74, 255].repeat((w * h) as usize);
+    let new_b = [167, 73, 8, 255].repeat((w * h) as usize);
+
+    // Both real, named undo steps; the snapshot sees actual changed layer readbacks.
+    {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        for (id, name, pixels) in [(a, "partial A", &new_a), (b, "partial B", &new_b)] {
+            canvas.name_next_step(name);
+            canvas.write_layer(id, pixels.clone());
+            canvas.render_finished(gpu, &mut st.doc);
+        }
+    }
+    assert_ne!(first[index(a)], new_a);
+    assert_ne!(first[index(b)], new_b);
+    assert_eq!(layers_now(&s, &ids)[index(a)], new_a);
+    assert_eq!(layers_now(&s, &ids)[index(b)], new_b);
+    // Staging is beside the destination, so writing/verifying both PNGs succeeds.
+    // The OS can rename the first file, but not a file over this later directory.
+    let held_b = dir.join("fixture-held-b.png");
+    std::fs::rename(layer_path(b), &held_b).unwrap();
+    std::fs::create_dir(layer_path(b)).unwrap();
+    let failed = s.save(text(&dir));
+    assert!(failed.is_err());
+    assert_eq!(read(a), new_a, "the actual first layer rename succeeded");
+    assert!(layer_path(b).is_dir(), "the actual second layer rename failed");
+    assert_eq!(std::fs::read(&held_b).unwrap(), old_files[1]);
+    assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(), old_doc, "document was not renamed");
+    assert_eq!(s.edits_saved(), old_edits);
+    let after = known();
+    let mut expected_known = old_known.clone();
+    expected_known.remove(&a);
+    assert_eq!(after, expected_known, "only the actual published prefix loses its old hash");
+    for &id in &order[2..] {
+        assert_eq!(read(id), first[index(id)]);
+    }
+    // Repair the real destination, then undo to the OLD hashes. The old implementation
+    // skipped the first layer because its stale saved hash matched these restored bytes.
+    std::fs::remove_dir(layer_path(b)).unwrap();
+    std::fs::rename(&held_b, layer_path(b)).unwrap();
+    assert!(s.undo().is_some());
+    assert!(s.undo().is_some());
+    assert_eq!(layers_now(&s, &ids), first);
+    s.save(text(&dir)).unwrap();
+    assert_eq!(known(), old_known);
+    for (k, &id) in order.iter().enumerate() {
+        assert_eq!(read(id), first[index(id)], "restored decoded layer {id:?}");
+        assert_eq!(file(id), old_files[k], "restored exact PNG bytes {id:?}");
+    }
+    let reopened = opened(&dir, &gpu, 0, false);
+    assert_eq!(layers_now(&reopened, &ids), first);
+    assert_eq!(gpu.errors(), 0);
+}
+
 /// Reading each layer file back to check it costs a save little: for a layer of a 2049 × 2790
 /// canvas, the time to write its file and to write and check it, printed, the check at most as
 /// long again as the write (and a tenth of a second) on this computer.

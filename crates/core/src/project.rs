@@ -1974,6 +1974,95 @@ fn keep_history(
     captured.write(dir, save, &history_file::Beside { doc: document, hashes, layer: &pixels })
 }
 
+/// The cached identity potentially invalidated by placing a staged file. The layer's
+/// material store is admitted using its layer pixel receipt too, so a published store
+/// requires the same invalidation if publication subsequently fails.
+#[derive(Clone, Copy)]
+enum StagedHashOwner {
+    Layer(LayerId),
+    LayerData(LayerId),
+    Reference,
+    MoreReference(usize),
+}
+
+impl StagedHashOwner {
+    fn invalidate(self, saved: &mut Saved) {
+        match self {
+            Self::Layer(id) => {
+                saved.layers.remove(&id);
+            }
+            Self::LayerData(id) => {
+                saved.layer_data.remove(&id);
+            }
+            Self::Reference => saved.reference_picture = None,
+            Self::MoreReference(i) => {
+                if let Some(hash) = saved.more_pictures.get_mut(i) {
+                    *hash = None;
+                }
+            }
+        }
+    }
+}
+
+/// One staged publication, with the exact hash/cache owner (if any).
+struct StagedFile {
+    tmp: PathBuf,
+    to: PathBuf,
+    owner: Option<StagedHashOwner>,
+}
+
+fn invalidate_published_hashes(saved: &mut Saved, published: &[StagedFile]) {
+    for file in published {
+        if let Some(owner) = file.owner {
+            owner.invalidate(saved);
+        }
+    }
+}
+
+#[cfg(test)]
+mod staged_hash_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_published_cache_owners_are_invalidated() {
+        let a = LayerId(7);
+        let b = LayerId(9);
+        let mut saved = Saved {
+            layers: [(a, 10), (b, 11)].into(),
+            layer_data: [(a, 12), (b, 13)].into(),
+            reference_picture: Some(14),
+            more_pictures: vec![Some(15), Some(16), Some(17)],
+            sets: [((0, 0, a), 18), ((0, 1, a), 19)].into(),
+            ..Saved::default()
+        };
+        let sets = saved.sets.clone();
+        let staged = [
+            Some(StagedHashOwner::Layer(a)),
+            Some(StagedHashOwner::MoreReference(72)), // no cached slot
+            None,                                     // e.g. a thumbnail
+            Some(StagedHashOwner::LayerData(a)),
+            Some(StagedHashOwner::Reference),
+            Some(StagedHashOwner::MoreReference(1)),
+            Some(StagedHashOwner::Layer(b)), // a later, unpublished owner
+        ]
+        .map(|owner| StagedFile { tmp: PathBuf::new(), to: PathBuf::new(), owner });
+        invalidate_published_hashes(&mut saved, &staged[..0]);
+        assert_eq!(saved.layers.len(), 2);
+        invalidate_published_hashes(&mut saved, &staged[..3]);
+        assert_eq!(saved.layers, std::collections::HashMap::from([(b, 11)]));
+        assert_eq!(saved.layer_data, std::collections::HashMap::from([(a, 12), (b, 13)]));
+        assert_eq!(saved.reference_picture, Some(14));
+        assert_eq!(saved.more_pictures, [Some(15), Some(16), Some(17)]);
+        assert_eq!(saved.sets, sets);
+        invalidate_published_hashes(&mut saved, &staged[..6]);
+        assert_eq!(saved.layers, std::collections::HashMap::from([(b, 11)]));
+        assert_eq!(saved.layer_data, std::collections::HashMap::from([(b, 13)]));
+        assert_eq!(saved.reference_picture, None);
+        assert_eq!(saved.more_pictures, [Some(15), None, Some(17)]);
+        assert_eq!(saved.sets, sets);
+    }
+}
+
 /// Writes a save into `dir` (made if missing): the layers that changed since the last save there,
 /// the thumbnail and the document.
 fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Result<(), MobileError> {
@@ -2033,12 +2122,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // in place one by one, a save after a crop cut short left layers of the new size beside a
     // document of the old, which the next open would drop. A first save cut short once its
     // document is written is put in place when the gallery next looks (see `finish_first_save`).
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let stage = |result: Result<PathBuf, MobileError>, to: PathBuf, staged: &mut Vec<(PathBuf, PathBuf)>| {
-        let staged = result.map(|tmp| staged.push((tmp, to)));
+    let mut staged: Vec<StagedFile> = Vec::new();
+    let stage = |result: Result<PathBuf, MobileError>, to: PathBuf, owner, staged: &mut Vec<StagedFile>| {
+        let staged = result.map(|tmp| staged.push(StagedFile { tmp, to, owner }));
         cut_short::step();
         staged
     };
+    let layer_owner = |id| Some(StagedHashOwner::Layer(id));
     let busy = matches!(history, Captured::Busy);
     let mut kept = None;
     // the planes of the stores read for this save, for the undo history's to be told apart from
@@ -2060,7 +2150,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for ((id, _, _), result) in layers.iter().zip(results) {
             let result =
                 result.unwrap_or_else(|| Err(file_error(crate::message!("writing a layer"), crate::tr("it stopped"))));
-            if let Err(e) = stage(result, layer_path(dir, *id), &mut staged) {
+            if let Err(e) = stage(result, layer_path(dir, *id), layer_owner(*id), &mut staged) {
                 failed.get_or_insert(e);
             }
         }
@@ -2078,7 +2168,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for ((id, _, _), result) in layers.iter().zip(thumbnails) {
             let to = layer_thumbnail_path(dir, *id);
             match result {
-                Some(Ok(beside)) => staged.push((beside, to)),
+                Some(Ok(tmp)) => staged.push(StagedFile { tmp, to, owner: None }),
                 _ => {
                     log::warn!("layer {id:?}'s thumbnail wasn't kept");
                     let _ = fs::remove_file(to);
@@ -2092,6 +2182,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                     crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer"), e))
                 }),
                 to,
+                layer_owner(*id),
                 &mut staged,
             )?;
         }
@@ -2102,7 +2193,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         let thumb = dir.join("thumbnail.png");
         if let Some((pw, ph, rgba)) = model.and_then(|m| m.picture) {
             let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
-            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, &mut staged)?;
+            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, None, &mut staged)?;
         } else if let Some((tw, th, small)) =
             composite.map(|t| (t.width, t.height, straight_alpha(&t.rgba))).or(unshown)
         {
@@ -2113,7 +2204,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 table.apply_rgba(&mut small, false);
             }
             let icc = file.document.picture_icc();
-            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &icc)), thumb, &mut staged)?;
+            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &icc)), thumb, None, &mut staged)?;
         }
         // the Reference window's picture, unless the folder has it already
         let picture_path = dir.join(crate::reference_window::REFERENCE_PICTURE);
@@ -2124,7 +2215,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 crate::storage::write(p, png)
                     .map_err(|e| file_error(crate::message!("writing the reference picture"), e))
             });
-            stage(written, picture_path, &mut staged)?;
+            stage(written, picture_path, Some(StagedHashOwner::Reference), &mut staged)?;
         }
         // those of the windows opened besides it likewise
         for (i, png) in more_pictures.iter().enumerate() {
@@ -2136,7 +2227,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let written = stage_beside(&path, |p| {
                 crate::storage::write(p, png).map_err(|e| file_error(crate::message!("writing a reference picture"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, Some(StagedHashOwner::MoreReference(i)), &mut staged)?;
         }
         // the pictures laid in the canvas's space, each once (its name is what is in it); one whose
         // file can't be read any more is no reason to lose the save
@@ -2156,7 +2247,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 crate::storage::write(p, bytes.as_slice())
                     .map_err(|e| file_error(crate::message!("writing a reference picture"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, None, &mut staged)?;
         }
         // plugins' layers' data, each whole, unless its file there has it already
         for (id, data) in &layer_data {
@@ -2168,7 +2259,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 crate::storage::write(p, data.as_slice())
                     .map_err(|e| file_error(crate::message!("writing a layer's plugin data"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, Some(StagedHashOwner::LayerData(*id)), &mut staged)?;
         }
         // the layers' stores, each whole with the hash of its layer's pixels as saved now (one whose
         // layer's isn't known can't be told from a stale one when opened, so it isn't saved)
@@ -2203,7 +2294,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let written = stage_beside(&path, |p| {
                 crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, layer_owner(id), &mut staged)?;
             stored.push(id);
         }
         for (id, bytes) in &store_files {
@@ -2211,7 +2302,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let written = stage_beside(&path, |p| {
                 crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, layer_owner(*id), &mut staged)?;
             stored.push(*id);
         }
         // a plugin's artwork's own data, whole, before the document that names its kind
@@ -2221,7 +2312,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 crate::storage::write(p, data)
                     .map_err(|e| file_error(crate::message!("writing the plugin's artwork"), e))
             });
-            stage(written, path, &mut staged)?;
+            stage(written, path, None, &mut staged)?;
         }
         // each layer's paint kept off the canvas (one that couldn't be read back from the GPU is
         // left out, never the artwork with it)
@@ -2242,7 +2333,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                         crate::storage::write(p, &bytes)
                             .map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))
                     });
-                    stage(written, path, &mut staged)?;
+                    stage(written, path, None, &mut staged)?;
                 }
                 file.outside.push((layer.id, hash));
             }
@@ -2287,13 +2378,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             file.undo_history = None;
             document = write_document(&file);
         }
-        stage(document, doc, &mut staged)
+        stage(document, doc, None, &mut staged)
     })();
     // on the disk before any takes its place: the machine stopping just after (the battery, a power
     // cut) could otherwise leave the new names on files never written, the last save gone with them
     let written = written.and_then(|()| {
-        staged.iter().try_for_each(|(tmp, _)| {
-            crate::storage::flush(tmp).map_err(|e| file_error(crate::message!("saving"), e))
+        staged.iter().try_for_each(|file| {
+            crate::storage::flush(&file.tmp).map_err(|e| file_error(crate::message!("saving"), e))
         })?;
         // The document cannot publish names whose new files were substituted
         // after the history was written. Fail before ANY artwork renames.
@@ -2302,17 +2393,24 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         Ok(())
     });
-    // in place, in the order written (the document last), or, short of that, none of it
+    // In place, in the order written (the document last). An OS rename failure can
+    // leave a successfully published prefix even though the whole save has failed.
+    let mut published = 0;
     let placed = written.and_then(|()| {
-        staged.iter().try_for_each(|(tmp, to)| {
-            fs::rename(tmp, to).map_err(|e| file_error(crate::message!("saving"), e))?;
+        staged.iter().try_for_each(|file| {
+            fs::rename(&file.tmp, &file.to).map_err(|e| file_error(crate::message!("saving"), e))?;
+            published += 1;
             cut_short::step();
             Ok(())
         })
     });
     if let Err(e) = placed {
-        for (tmp, _) in &staged {
-            let _ = fs::remove_file(tmp);
+        // A stale hash would let a retry skip a layer undone to its old bytes even
+        // though its disk file now holds the failed snapshot's new bytes. Forget
+        // only owners whose exact destination the OS reported successfully renamed.
+        invalidate_published_hashes(saved, &staged[..published]);
+        for file in &staged {
+            let _ = fs::remove_file(&file.tmp);
         }
         if let Some(written) = kept
             && let Err(cleanup) = written.take_back()
