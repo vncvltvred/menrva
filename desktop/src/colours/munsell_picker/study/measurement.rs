@@ -1,10 +1,9 @@
 //! Native, local, read-only measurement study. User-declared numerical
 //! values are not captured from the canvas or a camera. No color commit,
 //! palette, profile, adaptation, pigment or sensor owner is modified.
-mod spectra;
 
 use crate::colours::{of_hex, srgb};
-use egui::{ComboBox, Sense, TextEdit, Ui, vec2};
+use egui::{ComboBox, Event, Id, ImeEvent, Sense, TextBuffer, TextEdit, Ui, text::CharIndex, vec2};
 use menrva_core::munsell::{
     chips,
     measurement::{
@@ -13,6 +12,7 @@ use menrva_core::munsell::{
     },
     notation,
 };
+mod spectra;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Format {
@@ -57,8 +57,34 @@ impl Default for Draft {
         }
     }
 }
+const NUMERIC_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumericRefusal {
+    Length(usize),
+    Control,
+}
+impl NumericRefusal {
+    fn message(self) -> String {
+        match self {
+            Self::Length(bytes) => {
+                format!("Numeric edit refused ({bytes} UTF-8 bytes; maximum {NUMERIC_BYTES}). Previous text retained.")
+            }
+            Self::Control => "Numeric edit refused: control characters or line breaks. Previous text retained.".into(),
+        }
+    }
+}
+fn numeric_refusal(s: &str) -> Option<NumericRefusal> {
+    if s.len() > NUMERIC_BYTES {
+        Some(NumericRefusal::Length(s.len()))
+    } else if s.chars().any(char::is_control) {
+        Some(NumericRefusal::Control)
+    } else {
+        None
+    }
+}
 fn number(s: &str, error: Error) -> Result<f64, Error> {
-    if s.len() > 64 || s.chars().any(char::is_control) {
+    if numeric_refusal(s).is_some() {
         return Err(error);
     }
     let v = s.trim().parse::<f64>().map_err(|_| error)?;
@@ -120,6 +146,7 @@ struct Slot {
     draft: Draft,
     record: Option<Measurement>,
     error: Option<Error>,
+    numeric_refusals: [Option<NumericRefusal>; 5],
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AtlasReport {
@@ -143,6 +170,8 @@ struct Hits {
     demo: Option<egui::Rect>,
     atlas: Option<egui::Rect>,
     first_value: Option<egui::Rect>,
+    first_value_id: Option<Id>,
+    white: [Option<egui::Rect>; 2],
     spectral_entry: Option<egui::Rect>,
     spectral_back: Option<egui::Rect>,
     record: Option<egui::Rect>,
@@ -153,6 +182,150 @@ struct Hits {
 fn field(ui: &mut Ui, name: &str, v: &mut String, limit: usize) -> egui::Response {
     ui.label(name);
     ui.add(TextEdit::singleline(v).char_limit(limit).desired_width((ui.available_width() - 4.0).max(65.0)))
+}
+
+// Native TextEdit's char_limit truncates an insertion *after* deleting
+// the selected text. Keep a bounded complete edit transaction instead:
+// no partial numerical token ever reaches Draft::record or its receipt.
+struct NumericBuffer {
+    original: String,
+    value: String,
+    refusal: Option<NumericRefusal>,
+}
+impl NumericBuffer {
+    fn reject(&mut self, reason: NumericRefusal) {
+        if self.refusal.is_none() {
+            self.refusal = Some(reason);
+        }
+        self.value.clone_from(&self.original);
+    }
+}
+impl TextBuffer for NumericBuffer {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        &self.value
+    }
+    fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
+        if self.refusal.is_some() {
+            return 0;
+        }
+        let bytes = self.value.len().saturating_add(text.len());
+        if bytes > NUMERIC_BYTES {
+            self.reject(NumericRefusal::Length(bytes));
+            return 0;
+        }
+        if let Some(reason) = numeric_refusal(text) {
+            self.reject(reason);
+            return 0;
+        }
+        TextBuffer::insert_text(&mut self.value, text, char_index)
+    }
+    fn delete_char_range(&mut self, range: std::ops::Range<CharIndex>) {
+        if self.refusal.is_none() {
+            TextBuffer::delete_char_range(&mut self.value, range);
+        }
+    }
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+// The single-line native paste path normalizes CR/LF to spaces before
+// calling TextBuffer. Consult original offered input at this exact field
+// owner as well, so a line break cannot turn into a valid numeric token.
+fn offered_numeric_text(event: &Event, id: Id, focused: bool, middle: bool) -> Option<&str> {
+    match event {
+        Event::Paste(s) if focused => Some(s),
+        Event::Text(s) if focused && s != "\n" && s != "\r" => Some(s),
+        Event::Ime(ImeEvent::Commit(s) | ImeEvent::Preedit { text: s, .. }) if focused && s != "\n" && s != "\r" => {
+            Some(s)
+        }
+        Event::MiddleClickPaste { text, .. } if middle => Some(text),
+        Event::AccessKitActionRequest(request)
+            if request.target_node == id.accesskit_id()
+                && request.target_tree == egui::accesskit::TreeId::ROOT
+                && matches!(
+                    request.action,
+                    egui::accesskit::Action::SetValue | egui::accesskit::Action::ReplaceSelectedText
+                ) =>
+        {
+            match &request.data {
+                Some(egui::accesskit::ActionData::Value(text)) => Some(text),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn numeric_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Option<NumericRefusal>) -> egui::Response {
+    ui.label(name);
+    let id = ui.make_persistent_id(("measurement number", name));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let middle = ui.ctx().read_response(id).is_some_and(|r| r.contains_pointer());
+    let (raw_refusal, editing) = ui.input(|i| {
+        let reason =
+            i.events.iter().filter_map(|e| offered_numeric_text(e, id, focused, middle)).find_map(numeric_refusal);
+        // Focus may arrive by Tab during the native widget's own pass.
+        // Snapshot potential insertion frames, not idle frames.
+        let editing = focused && !i.events.is_empty()
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Text(_)
+                        | Event::Paste(_)
+                        | Event::Ime(_)
+                        | Event::MiddleClickPaste { .. }
+                        | Event::AccessKitActionRequest(_)
+                )
+            });
+        (reason, editing)
+    });
+    let previous_state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    // Native state clones share the undoer. Snapshot it only on an edit
+    // frame so a rejected paste cannot become an undo/redo entry.
+    let undo = editing.then(|| previous_state.undoer());
+    let mut buffer = NumericBuffer { original: value.clone(), value: value.clone(), refusal: raw_refusal };
+    let output = TextEdit::singleline(&mut buffer).id(id).desired_width((ui.available_width() - 4.).max(65.)).show(ui);
+    let response = output.response.response;
+    // The first visible middle-click target or a field gaining keyboard
+    // focus in this pass may not have been recognized before TextEdit.
+    // Validate raw offers against the actual response as well.
+    let newly_focused_edit = !focused && response.has_focus() && response.changed();
+    let actual_middle = response.contains_pointer();
+    if newly_focused_edit || actual_middle {
+        let reason = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| offered_numeric_text(e, id, newly_focused_edit, actual_middle))
+                .find_map(numeric_refusal)
+        });
+        if let Some(reason) = reason {
+            buffer.reject(reason);
+        }
+    }
+    if let Some(reason) = buffer.refusal {
+        *refused = Some(reason);
+        let mut previous_state = previous_state;
+        if let Some(undo) = undo {
+            previous_state.set_undoer(undo);
+        }
+        TextEdit::store_state(ui.ctx(), id, previous_state);
+        ui.ctx().request_repaint();
+    } else {
+        // A successfully accepted full edit, including an explicit
+        // replacement with the same value, clears an earlier refusal.
+        if response.changed() {
+            *refused = None;
+        }
+        *value = buffer.value;
+    }
+    if let Some(reason) = refused {
+        ui.label(reason.message());
+    }
+    response
 }
 
 fn select<T: Copy + PartialEq>(ui: &mut Ui, id: &str, value: &mut T, all: &[T], label: impl Fn(T) -> &'static str) {
@@ -210,7 +383,7 @@ impl MeasurementState {
                     Ok(m) => (Some(m), None),
                     Err(e) => (None, Some(e)),
                 };
-                self.slots[i] = Slot { draft, record, error };
+                self.slots[i] = Slot { draft, record, error, ..Slot::default() };
             }
             self.active = 0;
             self.report = None;
@@ -245,11 +418,14 @@ impl MeasurementState {
             });
             // Changing numeric interpretation clears the field values; a
             // copied XYZ triple is never reinterpreted automatically as Lab.
-            if d.format!=fmt{d.values=std::array::from_fn(|_|String::new());}
+            if d.format!=fmt{
+                d.values=std::array::from_fn(|_|String::new());
+                slot.numeric_refusals[..3].fill(None);
+            }
             let names=match d.format{Format::Xyz=>["X (relative)","Y (relative)","Z (relative)"],Format::Lab=>["L*","a*","b*"]};
             for j in 0..3{
-                let r=field(ui,names[j],&mut d.values[j],32);
-                #[cfg(test)]if j==0{self.hits.first_value=Some(r.rect);}
+                let _r=numeric_field(ui,names[j],&mut d.values[j], &mut slot.numeric_refusals[j]);
+                #[cfg(test)]if j==0{self.hits.first_value=Some(_r.rect);self.hits.first_value_id=Some(_r.id);}
             }
             ui.separator();
             ui.label("Explicit white basis");
@@ -268,9 +444,11 @@ impl MeasurementState {
                     ui.label("Reported illuminant");select(ui,"illuminant",&mut d.illuminant,&Illuminant::ALL,Illuminant::label);
                     if d.illuminant==Illuminant::Other{field(ui,"Declared illuminant name / source",&mut d.other,64);}
                     ui.label("Reported observer");select(ui,"observer",&mut d.observer,&Observer::ALL,Observer::label);
-                    field(ui,"Reported reference white Xn",&mut d.white[0],32);
+                    let _x=numeric_field(ui,"Reported reference white Xn",&mut d.white[0],&mut slot.numeric_refusals[3]);
+                    #[cfg(test)]{self.hits.white[0]=Some(_x.rect);}
                     ui.label("Yn = 100 (relative diffuser normalization)");
-                    field(ui,"Reported reference white Zn",&mut d.white[1],32);
+                    let _z=numeric_field(ui,"Reported reference white Zn",&mut d.white[1],&mut slot.numeric_refusals[4]);
+                    #[cfg(test)]{self.hits.white[1]=Some(_z.rect);}
                     ui.label("No guessed white, CCT→SPD or relighting. A declared white basis is not silently assigned to atlas C/2.");
                 }
                 None=>{ui.label("Choose the white basis; no default colorimetric condition is assumed.");}
@@ -286,7 +464,12 @@ impl MeasurementState {
             if *d!=before{
                 slot.record=None;slot.error=None;self.report=None;
             }
-            let record=ui.button("Record numeric values");
+            let active_refusal_count=if d.basis==Some(Basis::DeclaredWhite){5}else{3};
+            let refused=slot.numeric_refusals[..active_refusal_count].iter().any(Option::is_some);
+            if refused{
+                ui.label("Correct the rejected numeric field before recording. Any recorded values below are the previous admitted sample.");
+            }
+            let record=ui.add_enabled(!refused,egui::Button::new("Record numeric values"));
             #[cfg(test)]{self.hits.record=Some(record.rect);}
             if record.clicked(){
                 match d.record(){
@@ -483,6 +666,190 @@ mod tests {
         eprintln!("NATIVE MEASUREMENT COPY EXACT CANONICAL ROUNDED ZERO RECEIPT EXECUTED");
     }
 
+    #[test]
+    fn native_measurement_complete_numeric_paste_preserves_prior_admission_and_selection() {
+        use egui::{FullOutput, Key, Shape};
+        fn has_text(shape: &Shape, words: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text() == words,
+                Shape::Vec(children) => children.iter().any(|s| has_text(s, words)),
+                _ => false,
+            }
+        }
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        let mut time = 0.;
+        let mut frame = |s: &mut MeasurementState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 2250.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState,
+                     p: Pos2,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            frame(s, pointer(p, true));
+            frame(s, pointer(p, false));
+            frame(s, vec![])
+        };
+        let key =
+            |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let select_all =
+            |s: &mut MeasurementState, frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+                frame(s, vec![key(Key::A, true, ctrl), key(Key::A, false, ctrl)]);
+            };
+        let paste = |s: &mut MeasurementState,
+                     text: &str,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            frame(s, vec![Event::Paste(text.to_owned())])
+        };
+        frame(&mut s, vec![]);
+        frame(&mut s, vec![]);
+        let at = s.hits.demo.unwrap().center();
+        click(&mut s, at, &mut frame);
+        let at = s.hits.atlas.unwrap().center();
+        click(&mut s, at, &mut frame);
+        let before = s.slots[0].record.clone().unwrap();
+        let b = s.slots[1].record.clone().unwrap();
+        let difference = compare(&before, &b).unwrap();
+        let report = s.report.unwrap();
+        let original = s.slots[0].draft.values[0].clone();
+        assert_eq!(original, "51");
+        // The former char_limit(32) would have admitted a very different
+        // valid prefix; the full token is 66 bytes and its exponent matters.
+        let too_long = format!("51.{}e-9", "0".repeat(60));
+        assert_eq!(too_long.len(), 66);
+        assert_eq!(too_long[..32].parse::<f64>().unwrap(), 51.);
+        assert!((too_long.parse::<f64>().unwrap() - 5.1e-8).abs() < 1e-20);
+        let at = s.hits.first_value.unwrap().center();
+        click(&mut s, at, &mut frame);
+        select_all(&mut s, &mut frame);
+        let id = s.hits.first_value_id.unwrap();
+        let selected = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(!selected.is_empty());
+        let out = paste(&mut s, &too_long, &mut frame);
+        let refusal = NumericRefusal::Length(66);
+        assert_eq!(s.slots[0].numeric_refusals[0], Some(refusal));
+        assert!(out.shapes.iter().any(|x| has_text(&x.shape, &refusal.message())));
+        assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selected));
+        assert_eq!(s.slots[0].draft.values[0], original);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&before));
+        assert_eq!(s.slots[1].record.as_ref(), Some(&b));
+        assert_eq!(compare(s.slots[0].record.as_ref().unwrap(), &b).unwrap(), difference);
+        assert_eq!(s.report, Some(report));
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at, &mut frame);
+        assert_eq!(s.report, Some(report), "disabled Record must not publish a rejected value");
+        assert_eq!(s.slots[0].record.as_ref(), Some(&before));
+
+        // The limit is bytes, not scalar characters. Also reject an entire
+        // raw line-break paste before native normalization can hide it.
+        let at = s.hits.first_value.unwrap().center();
+        click(&mut s, at, &mut frame);
+        select_all(&mut s, &mut frame);
+        paste(&mut s, &"é".repeat(33), &mut frame);
+        assert_eq!(s.slots[0].numeric_refusals[0], Some(NumericRefusal::Length(66)));
+        paste(&mut s, "52\n", &mut frame);
+        assert_eq!(s.slots[0].numeric_refusals[0], Some(NumericRefusal::Control));
+        assert_eq!(s.slots[0].draft.values[0], original);
+        assert_eq!(s.report, Some(report));
+
+        // Exact 64-byte scientific notation is admissible, not a 32-byte
+        // prefix; a successful edit invalidates the prior record as before.
+        let valid = format!("5.2{}e1", "0".repeat(59));
+        assert_eq!(valid.len(), NUMERIC_BYTES);
+        assert_eq!(number(&valid, Error::Input), Ok(52.));
+        paste(&mut s, &valid, &mut frame);
+        assert_eq!(s.slots[0].draft.values[0], valid);
+        assert_eq!(s.slots[0].numeric_refusals[0], None);
+        assert!(s.slots[0].record.is_none() && s.report.is_none());
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at, &mut frame);
+        assert_eq!(s.slots[0].record.as_ref().unwrap().input(), Input::Lab([52., 18., -24.]));
+        let at = s.hits.atlas.unwrap().center();
+        click(&mut s, at, &mut frame);
+        let accepted = s.slots[0].record.clone().unwrap();
+        let report = s.report.unwrap();
+
+        // A short paste can still overflow a long token at an interior
+        // caret. Do not delete/trim part of the existing token or commit it.
+        let at = s.hits.first_value.unwrap().center();
+        click(&mut s, at, &mut frame);
+        for k in [Key::Home, Key::ArrowRight, Key::ArrowRight] {
+            frame(&mut s, vec![key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+        }
+        let caret = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(caret.is_empty() && caret.primary.index.0 > 0 && caret.primary.index.0 < valid.len());
+        paste(&mut s, "1", &mut frame);
+        assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(caret));
+        assert_eq!(s.slots[0].draft.values[0], valid);
+        assert_eq!(s.slots[0].numeric_refusals[0], Some(NumericRefusal::Length(65)));
+        assert_eq!(s.slots[0].record.as_ref(), Some(&accepted));
+        assert_eq!(s.report, Some(report));
+        // An explicit full replacement with identical accepted text can
+        // clear the warning without inventing a new measurement or report.
+        select_all(&mut s, &mut frame);
+        paste(&mut s, &valid, &mut frame);
+        assert_eq!(s.slots[0].numeric_refusals[0], None);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&accepted));
+        assert_eq!(s.report, Some(report));
+        // A selected interior character, unlike an insertion, frees one
+        // byte: replacing it at the exact limit must admit the full token.
+        for (k, mods) in [
+            (Key::Home, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::SHIFT),
+        ] {
+            frame(&mut s, vec![key(k, true, mods), key(k, false, mods)]);
+        }
+        paste(&mut s, "3", &mut frame);
+        let changed = valid.replacen("5.2", "5.3", 1);
+        assert_eq!(s.slots[0].draft.values[0], changed);
+        assert!(s.slots[0].numeric_refusals[0].is_none() && s.slots[0].record.is_none());
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at, &mut frame);
+        assert_eq!(s.slots[0].record.as_ref().unwrap().input(), Input::Lab([53., 18., -24.]));
+
+        // The same exact native field admission applies independently to
+        // each reported white number, not just to L*, a*, b*/X/Y/Z.
+        let at = s.hits.declared.unwrap().center();
+        click(&mut s, at, &mut frame);
+        for (j, text) in ["9.647e1", "8.251e1"].into_iter().enumerate() {
+            let at = s.hits.white[j].unwrap().center();
+            click(&mut s, at, &mut frame);
+            select_all(&mut s, &mut frame);
+            paste(&mut s, text, &mut frame);
+        }
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at, &mut frame);
+        let white_sample = s.slots[0].record.clone().unwrap();
+        assert_eq!(white_sample.condition().white(), [96.47, 100., 82.51]);
+        for j in 0..2 {
+            let at = s.hits.white[j].unwrap().center();
+            click(&mut s, at, &mut frame);
+            select_all(&mut s, &mut frame);
+            paste(&mut s, &too_long, &mut frame);
+            assert_eq!(s.slots[0].numeric_refusals[3 + j], Some(refusal));
+            assert_eq!(s.slots[0].draft.white, ["9.647e1", "8.251e1"].map(str::to_owned));
+            assert_eq!(s.slots[0].record.as_ref(), Some(&white_sample));
+            assert_eq!(s.slots[1].record.as_ref(), Some(&b));
+        }
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at, &mut frame);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&white_sample));
+        assert_eq!(s.slots[0].numeric_refusals[3..], [Some(refusal); 2]);
+    }
     #[test]
     fn munsell_native_spectral_pair_child_opens_and_returns_without_inventing_samples() {
         let ctx = Context::default();
