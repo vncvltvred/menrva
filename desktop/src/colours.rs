@@ -1214,9 +1214,7 @@ impl Pickers {
     /// back. Whether a pinch is under way.
     fn follow_disc_pinch(&mut self, ctx: &egui::Context, rect: Rect, hsv: &mut [f32; 3]) -> bool {
         let (touch, trackpad, pointer, dt) = ctx.input(|i| {
-            let zooms: Vec<f32> =
-                i.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
-            let trackpad = (!zooms.is_empty()).then(|| zooms.iter().product::<f32>());
+            let trackpad = crate::input::trackpad_zoom_delta(&i.events);
             (i.multi_touch(), trackpad, i.pointer.hover_pos(), i.stable_dt.min(0.1))
         });
         let now = Instant::now();
@@ -3204,6 +3202,86 @@ mod tests {
         assert_eq!(reopen.default_palette(), 1);
         assert_eq!(reopen.note_draft(2).unwrap().note(), "Actual artist annotation");
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn native_colour_disc_trackpad_zoom_stream_keeps_texture_and_press_owners() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 200.0));
+        let mut time = 0.0;
+        let mut run = |pickers: &mut Pickers, hsv: &mut [f32; 3], events| {
+            time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.clone().run_ui(raw, |ui| {
+                ui.allocate_rect(rect, egui::Sense::hover());
+                pickers.disc(ui, hsv, rect);
+            })
+        };
+        let mut picker = Pickers::default();
+        let mut hsv = [0.65, 0.72, 0.86];
+        let original = hsv;
+        run(&mut picker, &mut hsv, vec![]);
+        let ring = picker.ring.as_ref().unwrap().2.id();
+        let disc = picker.disc.as_ref().unwrap().3.id();
+        run(&mut picker, &mut hsv, vec![Event::PointerMoved(pos2(5.0, 5.0)), Event::Zoom(1.5)]);
+        assert!(picker.disc_pinch.is_none());
+        run(&mut picker, &mut hsv, vec![Event::PointerMoved(rect.center()), Event::Zoom(1.0)]);
+        let start = picker.disc_pinch.unwrap();
+        assert!(!start.touch && start.fingers == Some(1.0));
+        let factors = [1.3f32, 1.4, 1.2];
+        let product = factors.iter().product::<f32>();
+        let out = run(
+            &mut picker,
+            &mut hsv,
+            vec![Event::Zoom(factors[0]), Event::Rotate(0.3), Event::Zoom(factors[1]), Event::Zoom(factors[2])],
+        );
+        assert_eq!(hsv, original);
+        let now = picker.disc_pinch.unwrap();
+        assert_eq!(now.fingers.unwrap().to_bits(), (start.fingers.unwrap() * product).to_bits());
+        assert_eq!(now.shown.to_bits(), menrva_core::disc_pinch_scale(product).to_bits());
+        assert_eq!(picker.ring.as_ref().unwrap().2.id(), ring);
+        assert_eq!(picker.disc.as_ref().unwrap().3.id(), disc);
+        assert!(!out.textures_delta.set.contains_key(&disc) && !out.textures_delta.set.contains_key(&ring));
+        picker.disc_pinch.as_mut().unwrap().last = Instant::now() + Duration::from_secs(5);
+        run(&mut picker, &mut hsv, vec![]);
+        assert_eq!(picker.disc_pinch.unwrap().fingers.unwrap().to_bits(), product.to_bits());
+        picker.disc_pinch.as_mut().unwrap().last = Instant::now() - PINCH_QUIET;
+        run(&mut picker, &mut hsv, vec![]);
+        let settled = picker.disc_pinch.expect("grown disc's actual spring");
+        assert!(settled.fingers.is_none());
+        assert_eq!(settled.target.to_bits(), menrva_core::disc_pinch_settle(product).to_bits());
+        assert_eq!(hsv, original);
+
+        // A real press on the ordinary disc first picks a colour, then a trackpad pinch
+        // restores precisely the pre-press colour and doesn't keep picking underneath it.
+        let mut picker = Pickers::default();
+        let mut hsv = original;
+        let at = rect.center() + vec2(15.0, 10.0);
+        run(&mut picker, &mut hsv, vec![Event::PointerMoved(at)]);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(&mut picker, &mut hsv, vec![button(true)]);
+        assert_eq!(picker.disc_press, Some((original, false)));
+        assert_ne!(hsv, original);
+        run(&mut picker, &mut hsv, vec![Event::Zoom(1.2), Event::Zoom(1.1)]);
+        assert_eq!(hsv, original);
+        assert_eq!(picker.disc_press, Some((original, true)));
+        assert_eq!(
+            picker.disc_pinch.unwrap().fingers.unwrap().to_bits(),
+            [1.2f32, 1.1].iter().product::<f32>().to_bits()
+        );
+        run(&mut picker, &mut hsv, vec![button(false)]);
+        assert_eq!(hsv, original);
     }
 
     /// Let go, the pinched disc springs to where it settles in about a third of a second, at any

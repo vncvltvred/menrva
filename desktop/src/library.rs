@@ -1884,9 +1884,7 @@ impl Library {
         libraries: &[menrva_core::BrushLibraryInfo],
     ) {
         let (touch, trackpad, pointer) = ctx.input(|i| {
-            let zooms: Vec<f32> =
-                i.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
-            let trackpad = (!zooms.is_empty()).then(|| zooms.iter().product::<f32>());
+            let trackpad = crate::input::trackpad_zoom_delta(&i.events);
             (i.multi_touch(), trackpad, i.pointer.hover_pos())
         });
         let now = Instant::now();
@@ -4116,6 +4114,78 @@ mod tests {
         assert!(f.library.showing_libraries);
         pinch(&mut f, card, 60.0, 130.0);
         assert!(!f.library.showing_libraries);
+    }
+
+    #[test]
+    fn native_library_trackpad_zoom_stream_keeps_thresholds_quiet_and_touch_priority() {
+        let mut f = Finger::new();
+        let at = f.on_a_brush();
+        let id = f.session.current_brush().id;
+        let edits = f.session.edits();
+        f.frame(vec![Event::PointerMoved(pos2(1.0, 699.0)), Event::Zoom(0.5)]);
+        assert!(f.library.pinch.is_none(), "a pinch outside the library does not start");
+        f.frame(vec![Event::PointerMoved(at)]);
+        assert!(f.library.pinch.is_none());
+        f.frame(vec![Event::Zoom(1.0)]);
+        let initial = f.library.pinch.expect("identity Zoom is a real trackpad event");
+        assert_eq!(initial.zoom.to_bits(), 1.0f32.to_bits());
+        assert!(!initial.touch);
+
+        let factors = [0.92f32, 1.05, 0.65];
+        let delta = factors.iter().product::<f32>();
+        f.frame(vec![Event::Zoom(factors[0]), Event::Rotate(0.02), Event::Zoom(factors[1]), Event::Zoom(factors[2])]);
+        assert_eq!(f.library.pinch.unwrap().zoom.to_bits(), (initial.zoom * delta).to_bits());
+        assert!(delta < PINCH_TO_LIBRARIES);
+        // Control the actual quiet receipt rather than a CPU-speed-dependent sleep.
+        f.library.pinch.as_mut().unwrap().last = Instant::now() + Duration::from_secs(5);
+        f.frame(Vec::new());
+        assert!(f.library.pinch.is_some() && !f.library.showing_libraries);
+        f.library.pinch.as_mut().unwrap().last = Instant::now() - PINCH_QUIET;
+        f.frame(Vec::new());
+        assert!(f.library.pinch.is_none() && f.library.showing_libraries);
+        f.frame(Vec::new());
+
+        let current = f.session.brush_libraries().iter().position(|l| l.current).unwrap();
+        let card = f.library.card_rects.iter().find(|(i, _)| *i == current).unwrap().1.center();
+        let factors = [1.19f32, 1.2, 1.65];
+        f.frame(vec![
+            Event::PointerMoved(card),
+            Event::Zoom(factors[0]),
+            Event::Rotate(0.03),
+            Event::Zoom(factors[1]),
+            Event::Zoom(factors[2]),
+        ]);
+        assert_eq!(f.library.pinch.unwrap().zoom.to_bits(), factors.iter().product::<f32>().to_bits());
+        f.library.pinch.as_mut().unwrap().last = Instant::now() - PINCH_QUIET;
+        f.frame(Vec::new());
+        assert!(f.library.pinch.is_none() && !f.library.showing_libraries);
+        assert_eq!(f.session.current_brush().id, id);
+        assert_eq!(f.session.edits(), edits);
+        f.frame(Vec::new());
+
+        // A real two-finger gesture coexisting with raw Zoom events still owns the pinch.
+        let at = f.on_a_brush();
+        let pair = |spread: f32, phase, zoom| {
+            let first = at - vec2(spread / 2.0, 0.0);
+            let touch =
+                |id, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None };
+            vec![Event::PointerMoved(first), touch(1, first), touch(2, at + vec2(spread / 2.0, 0.0)), Event::Zoom(zoom)]
+        };
+        f.frame(pair(80.0, TouchPhase::Start, 0.25));
+        let start = f.library.pinch.expect("actual touch pinch");
+        assert!(start.touch);
+        let touch = f.ctx.input(|i| i.multi_touch().unwrap().zoom_delta);
+        assert_eq!(start.zoom.to_bits(), touch.to_bits());
+        f.frame(pair(100.0, TouchPhase::Move, 4.0));
+        let touch = f.ctx.input(|i| i.multi_touch().unwrap().zoom_delta);
+        assert!(f.library.pinch.unwrap().touch);
+        assert_eq!(f.library.pinch.unwrap().zoom.to_bits(), (start.zoom * touch).to_bits());
+        let mut end = pair(100.0, TouchPhase::End, 1.0);
+        end.pop();
+        f.frame(end);
+        assert!(f.library.pinch.is_none());
+        assert_eq!(f.session.current_brush().id, id);
+        assert_eq!(f.session.edits(), edits);
     }
 
     /// In one set with its brush, another set tapped: the brush last chosen there becomes the one

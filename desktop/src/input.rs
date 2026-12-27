@@ -53,6 +53,15 @@ pub fn set_whole_touches(on: bool) {
     WHOLE_TOUCHES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The trackpad's raw Zoom factors in this frame, multiplied in their received order. A real
+/// identity factor (Some(1.0)) still starts/continues a pinch, unlike no Zoom event at all.
+pub(crate) fn trackpad_zoom_delta(events: &[egui::Event]) -> Option<f32> {
+    let mut zooms = events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(z) } else { None }).peekable();
+    zooms.peek()?;
+    // Same Product<&f32> as the former collected Vec's iter(), including its initial 1.0.
+    Some(zooms.product::<f32>())
+}
+
 /// A finger's touch down on the canvas: how long it has been heard from, without the canvas's own
 /// time on it, and when that last ended (milliseconds).
 #[derive(Clone, Copy, Debug)]
@@ -1071,6 +1080,68 @@ mod tests {
     use winit::event::{DeviceId, Force};
 
     use super::*;
+
+    #[test]
+    fn native_trackpad_zoom_stream_matches_former_ordered_product_and_presence() {
+        fn check(events: &[egui::Event]) -> usize {
+            let former: Vec<f32> =
+                events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
+            let expected = (!former.is_empty()).then(|| former.iter().product::<f32>());
+            match (expected, trackpad_zoom_delta(events)) {
+                (None, None) => {}
+                (Some(old), Some(new)) if old.is_nan() => assert!(new.is_nan()), // NaN payloads aren't guaranteed by Rust.
+                (Some(old), Some(new)) => assert_eq!(old.to_bits(), new.to_bits()),
+                other => panic!("different zoom event presence: {other:?}"),
+            }
+            former.capacity() * std::mem::size_of::<f32>()
+        }
+        use egui::{Event, pos2};
+        let events_for = |factors: &[f32]| {
+            let mut events = vec![Event::PointerMoved(pos2(10.0, 15.0))];
+            for &factor in factors {
+                events.extend([Event::Zoom(factor), Event::Rotate(0.02), Event::PointerMoved(pos2(12.0, 18.0))]);
+            }
+            events
+        };
+        assert_eq!(trackpad_zoom_delta(&[]), None);
+        assert_eq!(trackpad_zoom_delta(&events_for(&[])), None);
+        assert_eq!(trackpad_zoom_delta(&events_for(&[1.0])), Some(1.0));
+        for factors in [
+            &[][..],
+            &[1.0][..],
+            &[1.25, 0.9, 1.01][..],
+            &[0.0, -2.0][..],
+            &[-0.0, -2.0][..],
+            &[f32::MIN_POSITIVE, 0.5, 2.0][..],
+            &[f32::MAX, 2.0, 0.5][..],
+            &[f32::MAX, 0.5, 2.0][..],
+            &[f32::INFINITY, 0.0][..],
+            &[f32::from_bits(0x7f80_0123), 1.0][..],
+        ] {
+            check(&events_for(factors));
+        }
+        assert!(trackpad_zoom_delta(&events_for(&[f32::MAX, 2.0, 0.5])).unwrap().is_infinite());
+        assert_eq!(trackpad_zoom_delta(&events_for(&[f32::MAX, 0.5, 2.0])), Some(f32::MAX));
+
+        // Diverse ordered f32 input including extreme/subnormal/NaN bit patterns. Only NaN
+        // classification is portable for NaN-producing arithmetic; all other bits must match.
+        let mut state = 0x81a3_0ec5u32;
+        for n in 0..512 {
+            let factors: Vec<_> = (0..n % 65)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    f32::from_bits(state)
+                })
+                .collect();
+            check(&events_for(&factors));
+        }
+        let packed = events_for(&vec![1.0001; 4096]);
+        let payload = check(&packed);
+        assert!(payload >= 4096 * std::mem::size_of::<f32>());
+        eprintln!(
+            "NATIVE ZOOM STREAM: former temporary {payload} bytes for 4096 factors; current iterator borrows original events"
+        );
+    }
 
     fn shown() -> Arc<CanvasSession> {
         let session = CanvasSession::new(400, 300);
