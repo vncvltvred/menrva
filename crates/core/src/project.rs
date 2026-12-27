@@ -1141,6 +1141,45 @@ impl crate::State {
     }
 }
 
+/// The scope of the snapshot actually published; a pre-tool save is not a full edit receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveScope {
+    BeforeTool,
+    Complete,
+}
+
+/// One immutable publication notice captured alongside the exact snapshot. The v2 wire event
+/// remains the app document id and raw name; provenance and storage revision identify the
+/// captured generation internally, never reread later from the mutable path.
+#[derive(Debug)]
+struct DocumentSaveReceipt {
+    document: String,
+    name: String,
+    generated_untitled_name: Option<String>,
+    changes: u64,
+    edits: u64,
+    scope: SaveScope,
+}
+
+impl DocumentSaveReceipt {
+    fn captured(dir: &Path, file: &ArtworkFile, edits: u64, scope: SaveScope) -> Self {
+        Self {
+            document: crate::folders::folder_name(dir),
+            name: file.name.clone(),
+            generated_untitled_name: file.generated_untitled_name.clone(),
+            changes: file.changes,
+            edits,
+            scope,
+        }
+    }
+
+    fn fields(&self) -> serde_json::Value {
+        // The documented document.save v2 fields are exactly document/name. No display
+        // localization, change to plugin contract, or later filesystem metadata read.
+        serde_json::json!({ "document": &self.document, "name": &self.name })
+    }
+}
+
 /// Writes a save of the session at its edits `edits`; if it fails, the layers it had as changed
 /// count as changed again.
 fn write_or_keep_changed(
@@ -1149,6 +1188,7 @@ fn write_or_keep_changed(
     dir: &Path,
     mut snapshot: SaveSnapshot,
     edits: u64,
+    scope: SaveScope,
 ) -> Result<(), MobileError> {
     let changed = snapshot.changed.clone();
     let pictures: Vec<u64> = snapshot.board.iter().map(|(file, _)| *file).collect();
@@ -1158,6 +1198,7 @@ fn write_or_keep_changed(
     let edits = edits.wrapping_sub(laid);
     let count = saved.changes_for(dir, edits);
     snapshot.file.changes = count;
+    let notice = DocumentSaveReceipt::captured(dir, &snapshot.file, edits, scope);
     let only_laid = laid != saved.laid && saved.changed.as_ref().is_some_and(|(at, was, _)| at == dir && *was == count);
     let document = dir.join("artwork.json");
     let edited = only_laid.then(|| fs::metadata(&document).and_then(|m| m.modified()).ok()).flatten();
@@ -1200,13 +1241,14 @@ fn write_or_keep_changed(
     }
     session.note_room(&result);
     if result.is_ok() {
-        session.folder_saved(dir);
+        session.folder_saved(dir, notice);
     }
     result
 }
 
-/// What a version 2 plugin is told of the artwork in `dir` saved (`document.save`): the app's id
-/// for it, as `gallery.list` gives it, and its name.
+/// Test fixtures which explicitly simulate a save notification of a pre-existing on-disk
+/// artwork rather than running a CanvasSession save. Production dispatch uses its receipt.
+#[cfg(test)]
 pub(crate) fn document_saved(dir: &Path) -> serde_json::Value {
     serde_json::json!({ "document": crate::folders::folder_name(dir), "name": crate::folders::artwork_name(dir) })
 }
@@ -1214,13 +1256,20 @@ pub(crate) fn document_saved(dir: &Path) -> serde_json::Value {
 impl CanvasSession {
     /// The artwork was saved into `dir`: a plugin keeping artworks in a folder writes it there
     /// before long (interface 22). Nothing with none on that hook.
-    fn folder_saved(&self, dir: &Path) {
+    fn folder_saved(&self, dir: &Path, notice: DocumentSaveReceipt) {
         let folders = self.shared.folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(folders) = folders {
             folders.note_saved(dir);
             folders.artwork_saved(self.me.clone(), dir);
         }
-        self.post_plugin_event(crate::plugin_host::PluginEvent::DocumentSave, || document_saved(dir));
+        log::trace!(
+            "document.save committed storage revision {} / edit receipt {} ({:?}, generated title: {})",
+            notice.changes, notice.edits, notice.scope,
+            crate::artwork_title::generated(&notice.name, notice.generated_untitled_name.as_deref()),
+        );
+        #[cfg(test)]
+        committed_notice_tests::before_notification(dir, &notice);
+        self.post_plugin_event(crate::plugin_host::PluginEvent::DocumentSave, || notice.fields());
     }
 
     /// The artwork in `dir` was left, saved: what a plugin's folder waits for goes before long.
@@ -1480,7 +1529,7 @@ impl CanvasSession {
             (st.save_snapshot(dir, &known, Some(&mut ahead), true, before)?, st.edits())
         };
         let Some(snapshot) = snapshot else { return Ok(false) };
-        write_or_keep_changed(self, saved, dir, snapshot, edits)?;
+        write_or_keep_changed(self, saved, dir, snapshot, edits, SaveScope::BeforeTool)?;
         saved.apart = Some(now);
         log::info!("autosave: the artwork as it was before the tool open");
         Ok(true)
@@ -1579,7 +1628,7 @@ impl CanvasSession {
                             #[cfg(test)]
                             self.shared.counts.saver_at(WRITING);
                             let t = std::time::Instant::now();
-                            write_or_keep_changed(self, saved, dir, snapshot, edits)?;
+                            write_or_keep_changed(self, saved, dir, snapshot, edits, SaveScope::Complete)?;
                             saved.apart = apart;
                             self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
                             let took = SaveTook { all: began.elapsed(), reading, held, writing: t.elapsed() };
@@ -2868,7 +2917,7 @@ impl CanvasSession {
         };
         #[cfg(test)]
         leave_save_tests::after_snapshot(self, dir, edits);
-        write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
+        write_or_keep_changed(self, &mut saved, dir, snapshot, edits, SaveScope::Complete)?;
         saved.apart = apart;
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
         // saves work again: the autosave's next failure is told
@@ -5727,6 +5776,173 @@ mod signature_tests {
         left.sort();
         assert_eq!(left, ["photo.jpg", "signature.json"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod committed_notice_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::PoisonError;
+
+    // Exact post-publication boundary, before the same lazy fields method passed to v2 listeners.
+    // Only tests owning this synchronous save thread can install a hook.
+    type HookFn = Box<dyn FnMut(&Path, &DocumentSaveReceipt)>;
+    thread_local! {
+        static AT_NOTIFICATION: RefCell<Option<HookFn>> = const { RefCell::new(None) };
+    }
+    pub(super) fn before_notification(dir: &Path, notice: &DocumentSaveReceipt) {
+        AT_NOTIFICATION.with_borrow_mut(|hook| {
+            if let Some(hook) = hook.as_mut() { hook(dir, notice); }
+        });
+    }
+    struct Hook;
+    impl Drop for Hook {
+        fn drop(&mut self) { AT_NOTIFICATION.with_borrow_mut(|hook| *hook = None); }
+    }
+    fn at_notification(f: impl FnMut(&Path, &DocumentSaveReceipt) + 'static) -> Hook {
+        AT_NOTIFICATION.with_borrow_mut(|hook| {
+            assert!(hook.is_none());
+            *hook = Some(Box::new(f));
+        });
+        Hook
+    }
+    fn header(dir: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join("artwork.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn document_save_notification_retains_actual_published_generation_after_same_path_rename() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = std::env::temp_dir().join(format!("menrva-committed-notice-{}", crate::gallery::fresh_name()));
+        let store = crate::gallery::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(store.new_folder(None));
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(8, 8);
+        let captured = Rc::new(RefCell::new(Vec::new()));
+        let events = Rc::clone(&captured);
+        let rename = Arc::clone(&store);
+        let h = at_notification(move |dir, notice| {
+            let actual = header(dir);
+            assert_eq!(actual["name"], notice.name);
+            assert_eq!(actual["changes"], notice.changes);
+            assert_eq!(actual.get("generated_untitled_name").and_then(serde_json::Value::as_str),
+                notice.generated_untitled_name.as_deref());
+            if events.borrow().is_empty() {
+                // Actual post-publication Gallery rename before dispatch: the path now contains
+                // a later authored title, not the title of the save about to be reported.
+                rename.rename(dir.to_string_lossy().into_owned(), "later: {0} / 模型".into());
+                assert_eq!(header(dir)["name"], "later: {0} / 模型");
+                assert_ne!(crate::folders::artwork_name(dir), notice.name);
+            }
+            events.borrow_mut().push((notice.fields(), notice.generated_untitled_name.clone(), notice.changes, notice.scope));
+        });
+
+        s.save(path.clone()).expect("first actual publication");
+        assert_eq!(captured.borrow().len(), 1);
+        let first_count = {
+            let events = captured.borrow();
+            let first = &events[0];
+            assert_eq!(first.0["document"], crate::folders::folder_name(&dir));
+            assert_eq!(first.0["name"], crate::DEFAULT_NAME);
+            assert_eq!(first.0.as_object().unwrap().len(), 2, "stable v2 wire contract");
+            assert_eq!(first.1.as_deref(), Some(crate::DEFAULT_NAME));
+            assert_eq!(first.3, SaveScope::Complete);
+            first.2
+        };
+        assert!(s.set_name("later: {0} / 模型".into()));
+        s.save(path.clone()).expect("second actual publication");
+        {
+            let events = captured.borrow();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].0["name"], "later: {0} / 模型");
+            assert!(events[1].1.is_none());
+            assert!(events[1].2 > first_count);
+            assert_eq!(events[1].3, SaveScope::Complete);
+        }
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+
+        let disk = crate::storage::FullDisk::at(&root, 0);
+        assert!(s.set_name("unpublished".into()));
+        assert!(s.save(path.clone()).is_err());
+        assert!(disk.refused() > 0);
+        assert_eq!(captured.borrow().len(), 2, "failed publication cannot emit success");
+        assert_eq!(header(&dir)["name"], "later: {0} / 模型");
+        assert_ne!(s.edits_saved(), Some(s.edits()));
+        drop(disk);
+        crate::storage::simulated::fresh();
+        drop(h);
+        s.release_canvas();
+        drop(s);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn before_tool_document_save_notification_owns_partial_receipt_not_full_acknowledgement() {
+        let s = crate::tests::session(128, 128).expect("headless actual GPU for partial notice");
+        let root = std::env::temp_dir().join(format!("menrva-partial-notice-{}", crate::gallery::fresh_name()));
+        let store = crate::gallery::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(store.new_folder(None));
+        let path = dir.to_string_lossy().into_owned();
+        let gpu = s.shared.lock().gpu.clone().expect("native GPU");
+        let view = crate::tests::window_view(&s, 128);
+        let frame = || {
+            s.draw(&view, menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, (128, 128),
+                menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+            gpu.flush();
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![crate::tests::sample(32., 40., 0.)]);
+        s.stroke_add(vec![crate::tests::sample(80., 40., 8.)]);
+        s.stroke_end(vec![]);
+        for _ in 0..5 { frame(); }
+        let layer = s.shared.lock().doc.current();
+        let original = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            c.render_finished(g, &mut st.doc);
+            c.start_reading_layer(g, layer).unwrap().pixels().unwrap()
+        };
+        let pixels = original(&s);
+        assert!(pixels.iter().any(|&v| v != 0));
+        s.save(path.clone()).unwrap();
+        let last_full = s.edits_saved();
+        let layer_file = crate::project::layer_path(&dir, layer);
+        let before = fs::read(&layer_file).unwrap();
+        assert!(s.transform_begin().is_some());
+        for _ in 0..10 { s.transform_arrow(1., 0.); }
+        for _ in 0..3 { frame(); }
+        assert_ne!(original(&s), pixels);
+        assert!(!s.shared.lock().settled());
+        assert!(s.set_name("before tool".into()));
+
+        let captured = Rc::new(RefCell::new(None));
+        let event = Rc::clone(&captured);
+        let rename = Arc::clone(&store);
+        let h = at_notification(move |dir, notice| {
+            assert_eq!(header(dir)["name"], "before tool");
+            assert_eq!(notice.scope, SaveScope::BeforeTool);
+            rename.rename(dir.to_string_lossy().into_owned(), "later title".into());
+            assert_eq!(header(dir)["name"], "later title");
+            *event.borrow_mut() = Some(notice.fields());
+        });
+        {
+            let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.save_before_tool(&mut saved, &path).expect("actual partial publication"));
+        }
+        drop(h);
+        assert_eq!(captured.borrow().as_ref().unwrap()["name"], "before tool");
+        assert_eq!(fs::read(&layer_file).unwrap(), before);
+        assert!(!s.shared.lock().settled());
+        assert_eq!(s.edits_saved(), last_full, "true partial publication never acknowledges unfinished pixels");
+        drop(s.transform_end(false));
+        s.release_canvas();
+        drop(s);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
