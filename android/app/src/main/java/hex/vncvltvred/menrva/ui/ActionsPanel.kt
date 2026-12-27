@@ -265,21 +265,13 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
             vm.exportPlugin(e)?.let { offerToShare(vm, context, listOf(it), e.mime) }
         }
     }
-    // whether the picture being picked or taken goes on a private layer
+    // whether the picture being picked goes on a private layer
     var privately by remember { mutableStateOf(false) }
     val pickPhoto = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let { vm.insertPicture(it, privately) }
     }
     val pickFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { vm.insertPicture(it, privately) }
-    }
-    // the camera writes its picture to a file of ours, which goes in like a photo
-    val photo = remember {
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        FileProvider.getUriForFile(context, context.packageName + ".files", File(dir, "camera.jpg"))
-    }
-    val takePhoto = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.TakePicture()) { taken ->
-        if (taken) vm.insertPicture(photo, privately)
     }
     fun file(private: Boolean) {
         privately = private
@@ -291,14 +283,13 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
     }
     fun camera(private: Boolean) {
-        privately = private
-        runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") }
+        vm.requestCamera(if (private) CameraPurpose.PrivateInsert else CameraPurpose.Insert)
     }
     val model = vm.modelOpen
     val tabs = if (model) ModelActionsTabs else ActionsTabs
     val groups: List<List<ActionRow>> = if (model && shownTab <= 3) modelGroups(vm, shownTab, { k, q -> share(k, q) }, pickFile = { pickFile.launch(arrayOf("image/*")) },
         pickPhoto = { pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-        takePhoto = { runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") } },
+        takePhoto = { camera(false) },
     ) else when (shownTab) {
         0 -> listOf(
             // swiped to the left, the first three and Paste put what they bring on a private layer

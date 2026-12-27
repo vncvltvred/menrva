@@ -51,6 +51,9 @@ import hex.vncvltvred.menrva.core.presetWidth
 import hex.vncvltvred.menrva.core.saveFailureToTell
 import hex.vncvltvred.menrva.core.textBox
 import hex.vncvltvred.menrva.core.textStyleFaces
+import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
+import hex.vncvltvred.menrva.ui.CameraCaptureRequest
+import hex.vncvltvred.menrva.ui.CameraPurpose
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import java.io.File
@@ -75,6 +78,8 @@ enum class Panel { Brushes, Studio, Layers, Colours, Adjustments, Selection, Tra
  * canvas does is the core's: this only forwards and reads it back.
  */
 class PocketViewModel(app: Application) : AndroidViewModel(app) {
+    internal val cameraCaptures = CameraCaptureCoordinator()
+
     // (a stack emptied stays, "0 artworks", as the phone keeps it)
     private val store = ArtworkStore.openKeepingEmptyStacks(File(app.filesDir, "artworks").path)
     private val prefs = PocketPrefs(app)
@@ -1722,6 +1727,41 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         transformLetGo = null
     }
 
+    internal fun requestCamera() {
+        val s = session ?: return
+        val canvas = screen as? PocketScreen.Canvas ?: return
+        if (leaving || cameraCaptures.pending != null) return
+        if (cameraCaptures.begin(getApplication<Application>().cacheDir, s, canvas.dir, CameraPurpose.Insert) == null) {
+            say(tr("Take a photo"), tr("this picture can't be opened"))
+        }
+    }
+
+    private fun ownsCameraCapture(request: CameraCaptureRequest): Boolean =
+        request.matches(session, (screen as? PocketScreen.Canvas)?.dir, !leaving && screen is PocketScreen.Canvas)
+
+    internal fun cameraFailed(request: CameraCaptureRequest) {
+        if (!cameraCaptures.take(request)) return
+        request.temp.release()
+        if (ownsCameraCapture(request)) say(tr("Take a photo"), tr("no camera app is available"))
+    }
+
+    internal fun cameraResult(request: CameraCaptureRequest, uri: android.net.Uri, taken: Boolean) {
+        if (!cameraCaptures.take(request)) return
+        val s = session
+        if (!taken || s == null || !ownsCameraCapture(request)) {
+            request.temp.release()
+            return
+        }
+        if (!request.temp.hasPicture()) {
+            request.temp.release()
+            say(tr("Insert"), tr("this picture can't be opened"))
+            return
+        }
+        open(null)
+        val reading = viewModelScope.launch { insertPictureNow(s, uri, camera = request) }
+        reading.invokeOnCompletion { request.temp.release() }
+    }
+
     /**
      * Actions › Add › Insert a file, Insert a photo, Take a photo: the picture at [uri] on a new
      * layer above the current one, fitted to the canvas, then Transform open on it; a video's or a
@@ -1729,14 +1769,19 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun insertPicture(uri: android.net.Uri) {
         val s = session ?: return
-        val context: Application = getApplication()
         open(null)
-        viewModelScope.launch {
+        viewModelScope.launch { insertPictureNow(s, uri) }
+    }
+
+    private suspend fun insertPictureNow(s: CanvasSession, uri: android.net.Uri, camera: CameraCaptureRequest? = null) {
+        if (session !== s || (camera != null && !ownsCameraCapture(camera))) return
+        val context: Application = getApplication()
+        if (camera == null) {
             val type = withContext(Dispatchers.IO) { runCatching { context.contentResolver.getType(uri) }.getOrNull() }
             val name = withContext(Dispatchers.IO) { providedName(context, uri) }
             if (isVideo(type, name)) {
                 insertVideoFrames(s, uri)
-                return@launch
+                return
             }
             if (isGif(type, name)) {
                 val bytes = withContext(Dispatchers.IO) { runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }
@@ -1746,18 +1791,18 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                     changed()
                     if (frames.added == 0u) say(tr("Insert"), if (frames.full) tr("no room for more layers") else tr("this picture can't be opened"))
                     else say(tr("Frames"), tr("saved to timeline"), hex.vncvltvred.menrva.core.NoticeKind.DONE)
-                    return@launch
+                    return
                 }
             }
-            val image = withContext(Dispatchers.IO) { readPicture(context, uri, premultiplied = false, most = INSERT_MOST_SIDE) }
-            if (session !== s) return@launch
-            when {
-                image == null -> say(tr("Insert"), tr("this picture can't be opened"))
-                s.insertImage(image, false) == null -> say(tr("Insert"), tr("no room for more layers"))
-                else -> {
-                    changed()
-                    open(Panel.Transform)
-                }
+        }
+        val image = withContext(Dispatchers.IO) { readPicture(context, uri, premultiplied = false, most = INSERT_MOST_SIDE) }
+        if (session !== s || (camera != null && !ownsCameraCapture(camera))) return
+        when {
+            image == null -> say(tr("Insert"), tr("this picture can't be opened"))
+            s.insertImage(image, false) == null -> say(tr("Insert"), tr("no room for more layers"))
+            else -> {
+                changed()
+                open(Panel.Transform)
             }
         }
     }
@@ -2767,6 +2812,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        cameraCaptures.abandon()
         retireGuideSliders()
         strokeSound.follow(null, false)
         val s = session ?: return

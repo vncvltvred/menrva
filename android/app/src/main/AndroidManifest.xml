@@ -274,7 +274,7 @@
                 android:resource="@xml/widget_recent" />
         </receiver>
 
-        <!-- hands exported pictures to other apps -->
+        <!-- hands exported pictures to other apps and reserves a separate camera cache path -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
@@ -284,7 +284,7 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/shared_files" />
         </provider>
-        <!-- what the phone interface shares (palettes, layers, artworks): from the cache's share folder only -->
+        <!-- the phone's shared files and its separate camera cache path -->
         <provider
             android:name="hex.vncvltvred.menrva.mini.PocketShareProvider"
             android:authorities="${applicationId}.minishare"

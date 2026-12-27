@@ -442,7 +442,7 @@ enum class AddAsk {
     /** The system's photo picker, pictures only. */
     Photos,
 
-    /** The camera app, writing its picture to [cameraFile]. */
+    /** The camera app, writing to its own reserved capture file. */
     Camera,
 
     /** Nothing: new text is made here. */
@@ -634,13 +634,11 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
     val context = LocalContext.current
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { vm.insertPicture(it) } }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { vm.insertPicture(it) } }
-    val photo = remember { runCatching { cameraUri(context) }.getOrNull() }
-    val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken -> if (taken) photo?.let { vm.insertPicture(it) } }
     fun add(ask: AddAsk) {
         when (ask) {
             AddAsk.Document -> runCatching { pickFile.launch(ADD_FILE_TYPES.toTypedArray()) }
             AddAsk.Photos -> runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
-            AddAsk.Camera -> if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say(tr("Take a photo"), tr("no camera app is available"))
+            AddAsk.Camera -> vm.requestCamera()
             AddAsk.Text -> vm.addText()
         }
     }

@@ -25,17 +25,30 @@ class PocketActionsAddTest {
     }
 
     @Test
-    fun theCameraWritesOneFileTheProviderCanHandOver() {
-        val cache = File("cache")
-        val photo = cameraFile(cache)
-        assertEquals("shared/camera/photo.jpg", photo.relativeTo(cache).invariantSeparatorsPath)
-        // the same file each time: a new photo writes over the last
-        assertEquals(photo, cameraFile(cache))
-        // within the folder the manifest's provider hands over
-        val paths = File("src/main/res/xml/pocket_share_paths.xml").readText()
-        assertTrue(paths, paths.contains("<cache-path") && paths.contains("path=\"shared/\""))
-        val manifest = File("src/main/AndroidManifest.xml").readText()
-        assertTrue("the provider's authority", manifest.contains("\${applicationId}.minishare"))
+    fun eachCameraRequestUsesItsOwnFileOutsideTheShareFolder() {
+        val cache = java.nio.file.Files.createTempDirectory("mini-camera-").toFile()
+        try {
+            val previous = File(cache, "shared/camera/photo.jpg").also {
+                it.parentFile!!.mkdirs()
+                it.writeText("previous artwork")
+            }
+            val first = hex.vncvltvred.menrva.ui.CameraTempCapture.reserve(cache)
+            val second = hex.vncvltvred.menrva.ui.CameraTempCapture.reserve(cache)
+            assertTrue(first.file.relativeTo(cache).invariantSeparatorsPath.startsWith("camera-captures/"))
+            assertTrue(second.file.relativeTo(cache).invariantSeparatorsPath.startsWith("camera-captures/"))
+            org.junit.Assert.assertNotEquals(first.file, second.file)
+            first.file.writeText("captured")
+            first.release()
+            second.release()
+            assertEquals("previous artwork", previous.readText())
+            // Both providers retain their ordinary paths and expose the isolated cache.
+            val paths = File("src/main/res/xml/pocket_share_paths.xml").readText()
+            assertTrue(paths, paths.contains("path=\"shared/\"") && paths.contains("path=\"camera-captures/\""))
+            val manifest = File("src/main/AndroidManifest.xml").readText()
+            assertTrue("the provider's authority", manifest.contains("\${applicationId}.minishare"))
+        } finally {
+            cache.deleteRecursively()
+        }
     }
 
     @Test

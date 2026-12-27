@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application>
-        <!-- files handed to other apps when shared (palettes, layers, artworks): from the cache's share folder only -->
+        <!-- files handed to other apps when shared, plus the separate camera cache path -->
         <provider
             android:name="hex.vncvltvred.menrva.mini.PocketShareProvider"
             android:authorities="${applicationId}.minishare"

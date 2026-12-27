@@ -84,6 +84,9 @@ import hex.vncvltvred.menrva.core.TransformHandle
 import hex.vncvltvred.menrva.core.TransformKind
 import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
 import hex.vncvltvred.menrva.gallery.Palette
+import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
+import hex.vncvltvred.menrva.ui.CameraCaptureRequest
+import hex.vncvltvred.menrva.ui.CameraPurpose
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.core.blendModes
@@ -257,6 +260,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     var session: CanvasSession? = null
         private set
+
+    internal val cameraCaptures = CameraCaptureCoordinator()
 
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
     val backdrops = hex.vncvltvred.menrva.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
@@ -5986,6 +5991,48 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
+    /** A camera output is reserved at launch, carrying its exact artwork and purpose. */
+    internal fun requestCamera(purpose: CameraPurpose) {
+        val s = session ?: return
+        if (leaving || screen != Screen.CANVAS || cameraCaptures.pending != null) return
+        if (cameraCaptures.begin(getApplication<Application>().cacheDir, s, artworkDir?.path, purpose) == null) {
+            message = tr("This picture can't be opened.")
+        }
+    }
+
+    private fun ownsCameraCapture(request: CameraCaptureRequest): Boolean =
+        request.matches(session, artworkDir?.path, !leaving && screen == Screen.CANVAS)
+
+    internal fun cameraFailed(request: CameraCaptureRequest) {
+        if (!cameraCaptures.take(request)) return
+        request.temp.release()
+        if (ownsCameraCapture(request)) message = tr("No camera app is available.")
+    }
+
+    internal fun cameraResult(request: CameraCaptureRequest, uri: android.net.Uri, taken: Boolean) {
+        if (!cameraCaptures.take(request)) return
+        if (!taken || !ownsCameraCapture(request)) {
+            request.temp.release()
+            return
+        }
+        if (!request.temp.hasPicture()) {
+            request.temp.release()
+            message = tr("This picture can't be opened.")
+            return
+        }
+        if (request.purpose != CameraPurpose.Palette) closePanels()
+        // The output stays owned until all of its decoder's work has really ended.
+        val reading = viewModelScope.launch {
+            if (!ownsCameraCapture(request)) return@launch
+            if (request.purpose == CameraPurpose.Palette) {
+                paletteFromImageNow(uri, request)
+            } else {
+                insertPictureNow(uri, request.purpose == CameraPurpose.PrivateInsert, transform = true, camera = request)
+            }
+        }
+        reading.invokeOnCompletion { request.temp.release() }
+    }
+
     /**
      * A photo or picture file comes in as a new layer, fitted to the canvas, ready to transform; a
      * [private] one is left out of the gallery's thumbnail.
@@ -6031,12 +6078,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * timeline instead), then with [transform] ready to transform; false, and a message, if it
      * couldn't be.
      */
-    private suspend fun insertPictureNow(uri: android.net.Uri, private: Boolean, transform: Boolean): Boolean {
+    private suspend fun insertPictureNow(uri: android.net.Uri, private: Boolean, transform: Boolean, camera: CameraCaptureRequest? = null): Boolean {
         val s = session ?: return false
+        if (camera != null && !ownsCameraCapture(camera)) return false
         val resolver = getApplication<Application>().contentResolver
-        val type = withContext(Dispatchers.IO) { runCatching { resolver.getType(uri) }.getOrNull() }
+        val type = if (camera == null) withContext(Dispatchers.IO) { runCatching { resolver.getType(uri) }.getOrNull() } else null
         // a moving GIF: its frames, as a video's (a still one is a picture)
-        if (type == "image/gif" || withContext(Dispatchers.IO) { fileName(uri) }?.endsWith(".gif", ignoreCase = true) == true) {
+        if (camera == null &&
+            (type == "image/gif" || withContext(Dispatchers.IO) { fileName(uri) }?.endsWith(".gif", ignoreCase = true) == true)
+        ) {
             val bytes = withContext(Dispatchers.IO) { runCatching { resolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }
             val done = bytes?.let { withContext(Dispatchers.Default) { runCatching { s.insertGifFrames(it, private) }.getOrNull() } }
             if (session !== s) return false
@@ -6053,7 +6103,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, hex.vncvltvred.menrva.ui.CanvasSpace.p3) }
         // the artwork left while the picture was read: it isn't put on the one open now, nor that one transformed
-        if (session !== s) return false
+        if (session !== s || (camera != null && !ownsCameraCapture(camera))) return false
         if (image == null) {
             message = tr("This picture can't be opened.")
             return false
@@ -9422,34 +9472,40 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * colours gives exactly its own (the shared core's palette.rs).
      */
     fun paletteFromImage(uri: android.net.Uri) {
+        viewModelScope.launch { paletteFromImageNow(uri) }
+    }
+
+    private suspend fun paletteFromImageNow(uri: android.net.Uri, camera: CameraCaptureRequest? = null) {
+        if (camera != null && !ownsCameraCapture(camera)) return
         val resolver = getApplication<Application>().contentResolver
-        viewModelScope.launch {
-            val added = withContext(Dispatchers.IO) {
-                runCatching {
-                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
-                    // read whole, its colours as they are (read small, neighbouring colours were
-                    // skipped or, a JPEG, blended), in sRGB
-                    val options = android.graphics.BitmapFactory.Options().apply {
-                        inSampleSize = hex.vncvltvred.menrva.gallery.paletteSampleSize(bounds.outWidth, bounds.outHeight)
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                        inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
-                    }
-                    val bitmap = resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
-                        ?: return@runCatching false
-                    try {
-                        paletteStore.addFromArgb(hex.vncvltvred.menrva.gallery.paletteArgb(bitmap))
-                    } finally {
-                        bitmap.recycle()
-                    }
-                }.getOrNull() == true
-            }
-            if (!added) {
-                message = tr("This picture can't be read.")
-                return@launch
-            }
-            refreshPalettes()
+        val added = withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                // read whole, its colours as they are (read small, neighbouring colours were
+                // skipped or, a JPEG, blended), in sRGB
+                val options = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = hex.vncvltvred.menrva.gallery.paletteSampleSize(bounds.outWidth, bounds.outHeight)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                }
+                val bitmap = resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
+                    ?: return@runCatching false
+                try {
+                    val pixels = hex.vncvltvred.menrva.gallery.paletteArgb(bitmap)
+                    if (camera != null && session !== camera.origin) return@runCatching false
+                    paletteStore.addFromArgb(pixels)
+                } finally {
+                    bitmap.recycle()
+                }
+            }.getOrNull() == true
         }
+        if (camera != null && !ownsCameraCapture(camera)) return
+        if (!added) {
+            message = tr("This picture can't be read.")
+            return
+        }
+        refreshPalettes()
     }
 
     /**
@@ -12055,6 +12111,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        cameraCaptures.abandon()
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
         strokeSound.follow(null, false)
         saveNow()
