@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod curvature;
 use curvature::CurvaturePanel;
+mod marangoni;
+use marangoni::MarangoniPanel;
 mod sag;
 use sag::SagPanel;
 mod uptake;
@@ -25,9 +27,10 @@ enum Page {
     Uptake,
     Thixotropy,
     Curvature,
+    Marangoni,
 }
 impl Page {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -36,6 +39,7 @@ impl Page {
         Self::Uptake,
         Self::Thixotropy,
         Self::Curvature,
+        Self::Marangoni,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -47,6 +51,7 @@ impl Page {
             Self::Uptake => tr("Ground uptake"),
             Self::Thixotropy => tr("Thixotropy"),
             Self::Curvature => tr("Curvature"),
+            Self::Marangoni => tr("Marangoni"),
         }
     }
 }
@@ -66,6 +71,7 @@ pub(crate) struct FilmPanel {
     uptake: UptakePanel,
     thixotropy: RheologyPanel,
     curvature: CurvaturePanel,
+    marangoni: MarangoniPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -87,6 +93,7 @@ impl Default for FilmPanel {
             uptake: UptakePanel::default(),
             thixotropy: RheologyPanel::default(),
             curvature: CurvaturePanel::default(),
+            marangoni: MarangoniPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
@@ -123,6 +130,7 @@ impl FilmPanel {
             Page::Uptake => self.uptake.show(ui),
             Page::Thixotropy => self.thixotropy.show(ui),
             Page::Curvature => self.curvature.show(ui),
+            Page::Marangoni => self.marangoni.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -368,6 +376,7 @@ mod tests {
         let uptake_before = panel.uptake.evidence();
         let rheology_before = panel.thixotropy.evidence();
         let curvature_before = panel.curvature.evidence();
+        let marangoni_before = panel.marangoni.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
@@ -381,6 +390,7 @@ mod tests {
             Page::Uptake,
             Page::Thixotropy,
             Page::Curvature,
+            Page::Marangoni,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -410,6 +420,11 @@ mod tests {
                 panel.curvature.evidence(),
                 curvature_before,
                 "navigation does not advance or reconfigure the detached curvature sample"
+            );
+            assert_eq!(
+                panel.marangoni.evidence(),
+                marangoni_before,
+                "navigation does not advance or reconfigure the detached surface tracer study"
             );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();
