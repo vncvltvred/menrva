@@ -273,7 +273,7 @@ impl TextureSet {
 }
 
 /// An actual rendered layer's identity, not a revision of the channel selected in the panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct ModelChannelThumbnailVersion {
     pub canvas: u64,
     pub pixels: u64,
@@ -291,6 +291,22 @@ impl ModelChannelThumbnailVersion {
     fn of(canvas: &Canvas, id: LayerId) -> Self {
         Self { canvas: canvas.id(), pixels: canvas.layer_version(id) }
     }
+}
+
+/// One active model layer's source, before its thumbnail is requested by the mobile host.
+/// Pending work cannot match a cached rendered picture, even with the same last version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ModelActiveLayerThumbnailSource {
+    pub id: u64,
+    pub version: ModelChannelThumbnailVersion,
+    pub pending: bool,
+}
+
+/// The actual rendered owner of a read, rather than the version observed before it started.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ModelActiveLayerThumbnailRead {
+    pub version: ModelChannelThumbnailVersion,
+    pub image: crate::layers::ThumbnailImage,
 }
 
 /// Whether a stroke laying down `amount` (0..1) leaves a texel of `value` as it is: the same
@@ -1604,24 +1620,54 @@ impl CanvasSession {
         id: u64,
         max_side: u32,
     ) -> Option<crate::layers::ThumbnailImage> {
-        if channel > 2 || self.laying_stroke() {
+        self.read_mobile_channel_thumbnail(part, channel, id, max_side, false).map(|(_, image)| image)
+    }
+
+    /// The mobile Layers panel's source versions for one active model part/channel.
+    /// Like the ordinary layer-version read, queued work is flushed once, beside the frames.
+    /// The same numeric layer id/version in another Canvas does not match this receipt.
+    pub fn mobile_active_model_layer_sources(
+        &self,
+        part: u32,
+        channel: u32,
+    ) -> Option<Vec<ModelActiveLayerThumbnailSource>> {
+        let (mut st, laid) = self.shared.lock_beside_frames();
+        if !laid || !st.model_thumbnail_idle() || !st.active_model_thumbnail(part, channel) {
             return None;
         }
-        {
-            let (st, laid) = self.shared.lock_beside_frames();
-            if !laid
-                || !st.model_thumbnail_idle()
-                || st.model_channel_thumbnail_source(part as usize, channel as usize, LayerId(id))
-                    == ModelChannelThumbnailSource::Missing
-            {
-                return None;
-            }
+        st.flush();
+        if !st.model_thumbnail_idle() {
+            return None;
         }
-        // A frame may finish a pending upload before the read's admission. Mobile workers
-        // take the rendered version at admission, rather than losing an otherwise valid
-        // current request when that pending source becomes rendered.
-        let (version, image) = self.read_channel_layer_thumbnail(part, channel, id, max_side, None, true)?;
-        self.material_thumbnail_current(part, channel, id, version).then_some(image)
+        let canvas = st.canvas.as_deref()?;
+        let pending = canvas.layer_put_pending(None);
+        // Walk the already admitted active document once. Resolving every displayed id
+        // again through Document::layer would make this snapshot quadratic.
+        Some(
+            st.doc
+                .layers()
+                .iter()
+                .filter(|layer| layer.kind != LayerKind::Group)
+                .map(|layer| ModelActiveLayerThumbnailSource {
+                    id: layer.id.0,
+                    version: ModelChannelThumbnailVersion::of(canvas, layer.id),
+                    pending: pending && canvas.layer_put_pending(Some(layer.id)),
+                })
+                .collect(),
+        )
+    }
+
+    /// A picture of an ordinary layer row, only in its currently active model part/channel.
+    /// Uses the same exact readback as a material tile, returning the actual rendered receipt.
+    pub fn mobile_active_model_layer_thumbnail(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        max_side: u32,
+    ) -> Option<ModelActiveLayerThumbnailRead> {
+        let (version, image) = self.read_mobile_channel_thumbnail(part, channel, id, max_side, true)?;
+        Some(ModelActiveLayerThumbnailRead { version, image })
     }
 
     /// Layer `id`'s picture in `channel` of the current texture set (as layer thumbnails are),
@@ -2532,6 +2578,10 @@ impl State {
 }
 
 impl State {
+    fn active_model_thumbnail(&self, part: u32, channel: u32) -> bool {
+        self.scene.as_ref().is_some_and(|scene| scene.current == part as usize && scene.channel == channel as usize)
+    }
+
     fn model_thumbnail_idle(&self) -> bool {
         self.thumbnail_state_idle()
             && self.scene.as_ref().is_some_and(|scene| !scene.stroking && !scene.ending && scene.placing.is_none())
@@ -2698,6 +2748,36 @@ impl CanvasSession {
         ))
     }
 
+    /// The mobile tray and active layer rows share the same admitted GPU read. Active
+    /// rows additionally require the requested channel to be the document on the canvas.
+    fn read_mobile_channel_thumbnail(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        max_side: u32,
+        active: bool,
+    ) -> Option<(ModelChannelThumbnailVersion, crate::layers::ThumbnailImage)> {
+        if channel > 2 || self.laying_stroke() {
+            return None;
+        }
+        {
+            let (st, laid) = self.shared.lock_beside_frames();
+            if !laid
+                || !st.model_thumbnail_idle()
+                || (active && !st.active_model_thumbnail(part, channel))
+                || st.model_channel_thumbnail_source(part as usize, channel as usize, LayerId(id))
+                    == ModelChannelThumbnailSource::Missing
+            {
+                return None;
+            }
+        }
+        // A frame may finish a pending upload before admission. Use the rendered receipt
+        // actually read, and then check it again, rather than the earlier pending snapshot.
+        let (version, image) = self.read_channel_layer_thumbnail(part, channel, id, max_side, None, true)?;
+        self.material_thumbnail_current(part, channel, id, version, active).then_some((version, image))
+    }
+
     /// A mobile worker's decoded bytes must still describe that exact rendered owner.
     /// A queued overwrite is Pending, even where it retains the last rendered version.
     fn material_thumbnail_current(
@@ -2706,12 +2786,14 @@ impl CanvasSession {
         channel: u32,
         id: u64,
         version: ModelChannelThumbnailVersion,
+        active: bool,
     ) -> bool {
         if self.laying_stroke() {
             return false;
         }
         let st = self.shared.lock();
         st.model_thumbnail_idle()
+            && (!active || st.active_model_thumbnail(part, channel))
             && st.model_channel_thumbnail_source(part as usize, channel as usize, LayerId(id))
                 == ModelChannelThumbnailSource::Rendered(version)
     }
@@ -7026,14 +7108,67 @@ f 1/1 2/2",
             Source::Rendered(version) => version,
             _ => panic!("expected actual rendered material"),
         };
-        assert!(s.material_thumbnail_current(0, 1, id, receipt));
-        assert!(!s.material_thumbnail_current(1, 1, id, receipt));
+        assert!(s.material_thumbnail_current(0, 1, id, receipt, false));
+        assert!(!s.material_thumbnail_current(1, 1, id, receipt, false));
         assert!(s.set_model_texture(0, 1, changed.clone()));
-        assert!(!s.material_thumbnail_current(0, 1, id, receipt));
+        assert!(!s.material_thumbnail_current(0, 1, id, receipt, false));
         assert!(s.read_channel_layer_thumbnail(0, 1, id, 64, Some(Source::Rendered(receipt)), true).is_none());
         assert_eq!(s.mobile_channel_layer_thumbnail(0, 1, id, 64).unwrap().rgba, changed);
-        assert!(!s.material_thumbnail_current(0, 1, id, receipt));
+        assert!(!s.material_thumbnail_current(0, 1, id, receipt, false));
         assert!(s.mobile_channel_layer_thumbnail(0, 3, id, 64).is_none());
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_active_model_layer_thumbnail_receipts_cross_neither_part_nor_channel() {
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();
+        let a = [22, 77, 118, 255].repeat(64 * 64);
+        let b = [190, 70, 33, 255].repeat(64 * 64);
+        let rough = [125, 125, 125, 255].repeat(64 * 64);
+        assert!(s.set_model_texture(0, 0, a.clone()));
+        assert!(s.set_model_texture(1, 0, b.clone()));
+        assert!(s.set_model_texture(1, 1, rough.clone()));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE ACTIVE MODEL LAYER THUMBNAIL GPU");
+        }
+        frame(&s, 200);
+        let id = s.shared.lock().doc.current().0;
+        let read = |part, channel, pixels: &Vec<u8>| {
+            let before = (s.texture_set(), s.model_channel(), s.edits());
+            let sources = s.mobile_active_model_layer_sources(part, channel).unwrap();
+            let source = sources.iter().find(|source| source.id == id).unwrap();
+            assert!(!source.pending);
+            let read = s.mobile_active_model_layer_thumbnail(part, channel, id, 64).unwrap();
+            assert_eq!(read.version, source.version);
+            assert_eq!(&read.image.rgba, pixels);
+            assert!(s.mobile_active_model_layer_sources(1 - part, channel).is_none());
+            assert!(s.mobile_active_model_layer_sources(part, 1 - channel).is_none());
+            assert!(s.mobile_active_model_layer_thumbnail(1 - part, channel, id, 64).is_none());
+            assert!(s.mobile_active_model_layer_thumbnail(part, 1 - channel, id, 64).is_none());
+            assert_eq!((s.texture_set(), s.model_channel(), s.edits()), before);
+            read.version
+        };
+        let first = read(0, 0, &a);
+        s.choose_texture_set(1);
+        frame(&s, 200);
+        assert_eq!(s.shared.lock().doc.current().0, id);
+        let second = read(1, 0, &b);
+        assert_ne!(first.canvas, second.canvas);
+        s.set_model_channel(1);
+        frame(&s, 200);
+        let third = read(1, 1, &rough);
+        assert_ne!(second.canvas, third.canvas);
+        assert!(!s.material_thumbnail_current(1, 0, id, second, true));
+        s.choose_texture_set(0);
+        frame(&s, 200);
+        let returned = read(0, 0, &a);
+        assert_eq!(returned.canvas, first.canvas);
+        let changed = [62, 95, 120, 255].repeat(64 * 64);
+        assert!(s.set_model_texture(0, 0, changed.clone()));
+        assert!(!s.material_thumbnail_current(0, 0, id, returned, true));
+        let after = s.mobile_active_model_layer_thumbnail(0, 0, id, 64).unwrap();
+        assert_eq!(after.image.rgba, changed);
+        assert_ne!(after.version, returned);
         assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
