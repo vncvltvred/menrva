@@ -524,6 +524,69 @@ fn the_eyedropper_reads_the_art_unless_a_plugin_has_it_read_the_pictures() {
     assert_eq!(pick(over).rgb, Some(0xFFFFFF), "nor one that doesn't show");
 }
 
+#[test]
+fn ordinary_board_display_and_document_pick_keep_profile_alpha_and_brush_owner() {
+    for (source, art) in [
+        (Profile::Srgb, Profile::DisplayP3),
+        (Profile::DisplayP3, Profile::Srgb),
+        (Profile::DisplayP3, Profile::DisplayP3),
+    ] {
+        let name = format!("display-sample-{}-{}", source.is_p3(), art.is_p3());
+        let stage = Stage::new(&name).expect("native GPU needed for board display/pick fixture");
+        let s = &stage.s;
+        assert!(s.set_new_profile(art.name().to_owned()));
+        s.set_color(0.17, 0.39, 0.61);
+        let brush = s.color();
+        // Three wide solid texel regions avoid boundary filtering. The
+        // Board has one visible composite, unlike a separate transparent
+        // reference window's straight intrinsic sample.
+        let mut rgba = Vec::new();
+        for _ in 0..10 {
+            for x in 0..30 {
+                rgba.extend(match x {
+                    0..10 => [255, 0, 0, 255],
+                    10..20 => [255, 0, 0, 128],
+                    _ => [0, 255, 255, 0],
+                });
+            }
+        }
+        let file = crate::picture_png(
+            &crate::ThumbnailImage { width: 30, height: 10, rgba },
+            &menrva_engine::icc::icc(source),
+        )
+        .unwrap();
+        let args = json!({"data":base64(&file),"matrix":[1,0,0,1,20,20]});
+        assert!(stage.call("pictures.add", args)["id"].as_u64().is_some());
+        stage.show();
+        stage.call("app.hold", json!({"key":"eyedropper.pictures","value":true}));
+        let shown = stage.window();
+        let before = s.copy_canvas().unwrap().rgba;
+        let edits = s.edits();
+        let (x, y) = (150, 150);
+        let close = |actual: [u8; 4], expected: [u8; 4]| {
+            assert!(actual.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 3), "{actual:?} != {expected:?}");
+        };
+        // The displayed source proxy is sRGB (P3 red is clipped at its
+        // boundary); visible semi-alpha edge is over the actual white
+        // artwork. Hidden RGB is never rendered or picked from source.
+        close(at(&shown, x, y), [255, 0, 0, 255]);
+        close(at(&shown, x + 20, y), [255, 127, 127, 255]);
+        close(at(&shown, x + 40, y), WHITE);
+        let target = Profile::Srgb.convert_rgb(0xff0000, art);
+        let [_, r, g, b] = target.to_be_bytes();
+        let mixed = [r, g, b].map(|v| ((u32::from(v) * 128 + 255 * 127 + 127) / 255) as u8);
+        for (at_x, want) in [(x, [r, g, b, 255]), (x + 20, [mixed[0], mixed[1], mixed[2], 255]), (x + 40, WHITE)] {
+            let picked = s.pick(at_x as f32, y as f32, 9).unwrap().rgb.unwrap();
+            let [_, pr, pg, pb] = picked.to_be_bytes();
+            close([pr, pg, pb, 255], want);
+            assert_eq!(s.color(), brush, "sampling cannot change the brush");
+        }
+        assert_eq!(s.copy_canvas().unwrap().rgba, before);
+        assert_eq!(s.edits(), edits);
+    }
+    eprintln!("NATIVE BOARD DISPLAY PROFILE ALPHA AND READ ONLY DOCUMENT PICK EXECUTED");
+}
+
 /// A finger down at `from`, moved to `to` and lifted.
 fn drag(s: &CanvasSession, from: (f32, f32), to: (f32, f32)) -> Vec<TouchCommand> {
     static CLOCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

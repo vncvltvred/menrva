@@ -531,6 +531,7 @@ impl Interface {
 
     /// `session` is shown now (at `scale` window pixels a point): it paints in the colour chosen.
     pub fn opened(&mut self, session: &Arc<CanvasSession>, scale: f32) {
+        self.overlays.cancel_all_reference_picks();
         // each artwork its own Reference windows, none if it never had one
         self.scientific_atelier = None;
         self.workspace_requested = false;
@@ -572,6 +573,7 @@ impl Interface {
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
+        self.overlays.cancel_all_reference_picks();
         self.scientific_atelier = None;
         self.workspace_requested = false;
         self.workspaces.open = false;
@@ -1534,16 +1536,25 @@ impl Interface {
             window.keep(session);
             asked = window.asked.take().map(|a| (a, window.index)).or(asked);
         }
+        let rebuilt = matches!(asked,Some((crate::reference::Asked::Close,index)) if index>0);
         self.reference_asked(session, asked);
+        if rebuilt {
+            self.overlays.cancel_all_reference_picks();
+            picked = None;
+        }
         match picked {
-            Some(crate::reference::Picked::Moving { at, side, rgba, rgb }) => {
-                self.overlays.pick_reference(&ctx, at, side, &rgba, rgb);
+            Some(crate::reference::Picked::Moving { owner, space, at, side, rgba, rgb }) => {
+                self.overlays.pick_reference(&ctx, owner, space, at, side, &rgba, rgb);
             }
-            Some(crate::reference::Picked::Done) => {
-                if let Some(rgb) = self.overlays.finish_pick() {
+            Some(crate::reference::Picked::Done { owner, space, rgb }) => {
+                if let Some(rgb) = self.overlays.finish_reference_pick(session, owner, space, rgb) {
                     self.colours.picked(session, rgb);
                 }
             }
+            Some(crate::reference::Picked::Unavailable { owner, at }) => {
+                self.overlays.unavailable_reference_pick(owner, at)
+            }
+            Some(crate::reference::Picked::Invalid { owner }) => self.overlays.cancel_reference_pick(owner),
             None => {}
         }
         // a full-screen page covers the timeline, as it covers the canvas

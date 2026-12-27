@@ -447,6 +447,45 @@ impl Bytes<'_> {
     }
 }
 
+/// Original integer sample transfer tables for a matrix/TRC D50 XYZ
+/// source. A table holds one scalar per original channel code, not an
+/// 8-bit or clipped output LUT. The PCS matrix is applied after decoding.
+pub struct MatrixTrcPcsInput {
+    matrix: [[f64; 3]; 3],
+    linear: [Vec<f64>; 3],
+}
+impl MatrixTrcPcsInput {
+    pub fn xyz(&self, device: [u16; 3]) -> Option<[f64; 3]> {
+        let linear = [
+            *self.linear[0].get(usize::from(device[0]))?,
+            *self.linear[1].get(usize::from(device[1]))?,
+            *self.linear[2].get(usize::from(device[2]))?,
+        ];
+        let xyz = self.matrix.map(|r| dot(r, linear));
+        xyz.iter().all(|v| v.is_finite()).then_some(xyz)
+    }
+}
+
+/// Matrix/TRC inverse with the exact half-byte transfer thresholds. For
+/// an admitted rising target curve, this rounds only at the final device
+/// code without a per-pixel iterative inverse or coarse linear LUT.
+pub struct MatrixTrcPcsRgb8 {
+    inverse: [[f64; 3]; 3],
+    thresholds: [[f64; 255]; 3],
+}
+impl MatrixTrcPcsRgb8 {
+    pub fn rgb8(&self, xyz: [f64; 3]) -> Option<[u8; 3]> {
+        if !xyz.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let linear = self.inverse.map(|r| dot(r, xyz));
+        if !linear.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(std::array::from_fn(|i| self.thresholds[i].partition_point(|v| *v <= linear[i].clamp(0.0, 1.0)) as u8))
+    }
+}
+
 impl IccProfile {
     /// Reads a profile; none if it isn't one, or is a kind this can't use (only RGB, CMYK and grey
     /// profiles with a way to the connection space are).
@@ -749,6 +788,54 @@ impl IccProfile {
             generated_fallback: a.generated_fallback,
             legacy_can_receive: self.can_receive(),
         }
+    }
+
+    /// Source-depth LUT, only for the actually selected RGB matrix/XYZ
+    /// route. Callers still own strict admission of external ICC bytes.
+    pub fn matrix_trc_pcs_input(&self, sample_max: u16) -> Option<MatrixTrcPcsInput> {
+        if self.pcs != Pcs::Xyz || !matches!(sample_max, 255 | 65535) {
+            return None;
+        }
+        let Pipe::Matrix(curves, m) = &self.to_pcs else { return None };
+        let mut linear: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+        for (table, curve) in linear.iter_mut().zip(curves) {
+            table.try_reserve_exact(usize::from(sample_max) + 1).ok()?;
+            for i in 0..=sample_max {
+                let v = curve.eval(f64::from(i) / f64::from(sample_max));
+                if !v.is_finite() {
+                    return None;
+                }
+                table.push(v);
+            }
+        }
+        Some(MatrixTrcPcsInput { matrix: *m, linear })
+    }
+
+    /// The known matrix inverse path, not any LUT-backed or singular
+    /// destination. Its actual curve thresholds retain the same selected
+    /// CMS transformation and avoid target-space quantization beforehand.
+    pub fn matrix_trc_pcs_rgb8(&self) -> Option<MatrixTrcPcsRgb8> {
+        if self.pcs != Pcs::Xyz
+            || self.from_pcs.is_some()
+            || self.audit.from_pcs != IccPath::MatrixInverse
+            || self.audit.generated_fallback
+        {
+            return None;
+        }
+        let Pipe::Matrix(curves, m) = &self.to_pcs else { return None };
+        let thresholds = [[0.0; 255]; 3];
+        let mut thresholds = thresholds;
+        for (curve, table) in curves.iter().zip(&mut thresholds) {
+            for (i, v) in table.iter_mut().enumerate() {
+                *v = curve.eval((i as f64 + 0.5) / 255.0);
+            }
+            if table.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                || table.windows(2).any(|p| p[0] >= p[1])
+            {
+                return None;
+            }
+        }
+        Some(MatrixTrcPcsRgb8 { inverse: invert(*m), thresholds })
     }
 
     /// `device` (0..1 each) in the connection space, as D50 XYZ (white's Y 1).

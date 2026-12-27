@@ -358,6 +358,27 @@ fn capability_sample(doc: &Document, rgb: u32, target: &str) -> Option<ProfileCa
     })
 }
 impl CanvasSession {
+    /// A straight displayed sRGB reference sample in this artwork's
+    /// actual paint RGB encoding. Read-only; the picker calls it on
+    /// explicit release. A press uses its underlying Display P3 RGB,
+    /// not an inverse of the printed appearance. Custom RGB profiles
+    /// use the document's own ICC, never a same-name registry lookup.
+    pub fn reference_display_rgb_to_canvas(&self, rgb: u32) -> Option<u32> {
+        let st = self.shared.lock();
+        let doc = &st.doc;
+        if doc.press().is_some() {
+            return Some(Profile::Srgb.convert_rgb(rgb & 0xff_ffff, Profile::DisplayP3));
+        }
+        if doc.icc.is_none() {
+            return Some(Profile::Srgb.convert_rgb(rgb & 0xff_ffff, doc.profile));
+        }
+        let target = doc.rgb_profile();
+        if target.space != Space::Rgb || !target.can_receive() {
+            return None;
+        }
+        proof_convert(rgb & 0xff_ffff, &menrva_engine::cms::builtin(Profile::Srgb), &target, Some(Profile::Srgb), None)
+    }
+
     /// Native Rust inspector only, independent of the existing proof
     /// conversion and UniFFI binding surface.
     pub fn profile_capability_proof(&self, rgb: u32, target: &str) -> Option<ProfileCapabilityProof> {
@@ -411,6 +432,38 @@ impl CanvasSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_display_rgb_uses_owned_document_encoding_without_mutation() {
+        for (profile, want) in
+            [(Profile::Srgb, 0xff0000), (Profile::DisplayP3, 0xea3323), (Profile::SrgbV4Appearance, 0xff0000)]
+        {
+            let s = CanvasSession::new(8, 8);
+            assert!(s.set_new_profile(profile.name().to_owned()));
+            s.set_color(0.2, 0.4, 0.6);
+            let (color, edits, profile) = (s.color(), s.edits(), s.profile());
+            assert_eq!(s.reference_display_rgb_to_canvas(0xff0000), Some(want));
+            assert_eq!(s.reference_display_rgb_to_canvas(0x121212), Some(0x121212));
+            assert_eq!((s.color(), s.edits(), s.profile()), (color, edits, profile));
+        }
+        // A real owned custom RGB ICC (sRGB primaries but a distinct
+        // document profile) must not use the nearest P3 built-in.
+        let s = CanvasSession::new(8, 8);
+        let custom = Arc::new(IccProfile::parse(&menrva_engine::icc::icc(Profile::Srgb)).unwrap());
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(custom.clone())));
+        let common = menrva_engine::cms::builtin(Profile::Srgb);
+        let expected = proof_pack(&common.convert(&unpack(0xdead37), &custom)).unwrap();
+        assert_eq!(expected, 0xdead37);
+        assert_ne!(expected, Profile::Srgb.convert_rgb(0xdead37, Profile::DisplayP3));
+        let before = s.color();
+        assert_eq!(s.reference_display_rgb_to_canvas(0xdead37), Some(expected));
+        assert_eq!(s.color(), before);
+        // Press route is explicitly underlying RGB, not inverse proof.
+        let p = CanvasSession::new(8, 8);
+        assert!(p.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
+        assert_eq!(p.reference_display_rgb_to_canvas(0xff0000), Some(0xea3323));
+        eprintln!("NATIVE REFERENCE DISPLAY SAMPLE DOCUMENT COLOR ENCODING EXECUTED");
+    }
 
     #[test]
     fn actual_profile_capability_proof_uses_owned_encoding_and_never_changes_document() {

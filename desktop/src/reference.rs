@@ -6,14 +6,15 @@
 
 use menrva_core::tr;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
 use menrva_core::{
     CanvasSession, ReferenceShows, ReferenceSizes, ReferenceView, ReferenceWindowState, ThumbnailImage,
-    reference_canvas_side, reference_picture_point, reference_picture_rect, reference_picture_size,
-    reference_view_pinched, reference_window_first_size, reference_window_fitted, reference_window_size,
+    reference_canvas_side, reference_picture_point, reference_picture_rect, reference_view_pinched,
+    reference_window_first_size, reference_window_fitted, reference_window_size,
 };
 
 use crate::icons;
@@ -69,6 +70,37 @@ struct Pixels {
     rgba: Vec<u8>,
 }
 
+/// Imported display proxies are straight sRGB; live canvas/model
+/// readbacks retain their existing artwork-code interpretation and are
+/// associated. They must not be treated as interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickSpace {
+    DisplaySrgb,
+    ArtworkRgb,
+}
+
+struct ReferenceSample<'a> {
+    pixels: &'a Pixels,
+    x: usize,
+    y: usize,
+    per: f32,
+    space: PickSpace,
+    rgb: Option<u32>,
+}
+fn straight_sample(pixel: [u8; 4], space: PickSpace) -> [u8; 4] {
+    if space == PickSpace::DisplaySrgb {
+        return pixel;
+    }
+    let [r, g, b, a] = pixel;
+    if a == 0 {
+        return [0; 4];
+    }
+    let alpha = u32::from(a);
+    let un = |v: u8| ((u32::from(v) * 255 + alpha / 2) / alpha).min(255) as u8;
+    [un(r), un(g), un(b), a]
+}
+static NEXT_REFERENCE_PICK: AtomicU64 = AtomicU64::new(1);
+
 /// The window's picture sized `size` (between the bars) as it shows on `screen`: within its least
 /// and most, and no bigger than the screen.
 fn shown_size(size: Vec2, screen: Rect) -> Vec2 {
@@ -114,22 +146,24 @@ fn glass_of(width: usize, height: usize, rgba: &[u8]) -> egui::ColorImage {
     egui::ColorImage::new([w + 2, h + 2], pixels)
 }
 
-/// `picture` as big as a window keeps a picture (see [`reference_picture_size`]): one bigger made
-/// smaller.
-fn kept_picture(picture: image::DynamicImage) -> image::DynamicImage {
-    let kept = reference_picture_size(picture.width(), picture.height());
-    if (kept.width, kept.height) == (picture.width(), picture.height()) {
-        picture
-    } else {
-        picture.thumbnail_exact(kept.width, kept.height)
-    }
-}
-
-/// What the eyedropper on the window's picture did: moved to window point `at` (points), over
-/// `rgb`, showing the `side` x `side` pixels (RGBA) around it; or let go.
+/// What the eyedropper on the window's picture did. A moving candidate
+/// is not a brush change. Only its own actual release can commit the
+/// final visible sample (no colour at fully transparent pixels).
 pub enum Picked {
-    Moving { at: Pos2, side: usize, rgba: Vec<u8>, rgb: u32 },
-    Done,
+    Moving { owner: u64, space: PickSpace, at: Pos2, side: usize, rgba: Vec<u8>, rgb: Option<u32> },
+    Done { owner: u64, space: PickSpace, rgb: Option<u32> },
+    Unavailable { owner: u64, at: Pos2 },
+    Invalid { owner: u64 },
+}
+impl Picked {
+    fn owner(&self) -> u64 {
+        match self {
+            Self::Moving { owner, .. }
+            | Self::Done { owner, .. }
+            | Self::Unavailable { owner, .. }
+            | Self::Invalid { owner } => *owner,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,7 +258,7 @@ pub struct Reference {
     image_glass: Option<TextureHandle>,
     /// A press on the picture: when and where (points), and whether it became the eyedropper.
     press: Option<(Instant, Pos2)>,
-    picking: bool,
+    picking: Option<u64>,
     /// The bars are slid out of the way; a click that may yet be the first of two came then.
     bars_hidden: bool,
     click: Option<Instant>,
@@ -261,7 +295,7 @@ impl Default for Reference {
             canvas_glass: None,
             image_glass: None,
             press: None,
-            picking: false,
+            picking: None,
             bars_hidden: false,
             click: None,
             kept: None,
@@ -355,13 +389,16 @@ impl Reference {
         }
     }
 
-    /// `picture` is the window's picture now.
-    fn take_picture(&mut self, ctx: &egui::Context, picture: &image::DynamicImage) {
-        let rgba = picture.to_rgba8();
+    /// The already-admitted display proxy is the window's picture now.
+    fn take_picture(&mut self, ctx: &egui::Context, picture: image::DynamicImage) {
+        // The core's display proxy is RGBA8. Keep its original straight
+        // allocation for the eyedropper, rather than cloning it again.
+        let rgba = picture.into_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        let flat: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
-        let glass = glass_of(size[0], size[1], &flat);
+        // epaint's raw view is exactly its Color32 premultiplied bytes.
+        // The former flattened Vec was a copy of these, not straight RGBA.
+        let glass = glass_of(size[0], size[1], image.as_raw());
         self.image_glass = Some(ctx.load_texture("reference picture glass", glass, egui::TextureOptions::LINEAR));
         self.image = Some(ctx.load_texture("reference picture", image, egui::TextureOptions::LINEAR));
         self.image_pixels = Some(Pixels { width: size[0], height: size[1], rgba: rgba.into_raw() });
@@ -477,19 +514,20 @@ impl Reference {
         else {
             return;
         };
-        match menrva_core::open_upright(&path) {
-            Ok(picture) => {
-                let picture = kept_picture(picture);
-                self.take_picture(ctx, &picture);
-                self.image_view = ReferenceView::default();
-                // kept with the artwork as a PNG, whatever kind of file it came from
-                let mut png = std::io::Cursor::new(Vec::new());
-                if picture.to_rgba8().write_to(&mut png, image::ImageFormat::Png).is_ok() {
-                    session.set_reference_picture_at(self.index, png.into_inner());
-                }
-            }
-            Err(_) => crate::files::tell(tr("Can't import it"), tr("This picture can't be opened.")),
+        if !std::fs::read(&path).ok().is_some_and(|bytes| self.import_picture_bytes(ctx, session, bytes)) {
+            crate::files::tell(tr("Can't import it"), tr("This picture can't be opened."));
         }
+    }
+
+    /// Only replace the displayed texture, straight eyedropper pixels and
+    /// view after the core owner prepares and retains the actual managed
+    /// sRGB display proxy. Its encoder borrows the admitted straight
+    /// pixels; do not persist the premultiplied texture.
+    fn import_picture_bytes(&mut self, ctx: &egui::Context, session: &CanvasSession, bytes: Vec<u8>) -> bool {
+        let Some(picture) = session.import_reference_display(self.index, bytes) else { return false };
+        self.take_picture(ctx, picture);
+        self.image_view = ReferenceView::default();
+        true
     }
 
     /// Shows the window while Reference is on; the eyedropper held on its picture (`hold` held
@@ -502,8 +540,10 @@ impl Reference {
         hold: Duration,
     ) -> Option<Picked> {
         if !self.on {
-            return None;
+            self.press = None;
+            return self.picking.take().map(|owner| Picked::Invalid { owner });
         }
+        let mut picked = None;
         // the model turned since it was last drawn: drawn again at once
         let (dx, dy) = std::mem::take(&mut self.turned);
         if dx != 0.0 || dy != 0.0 {
@@ -519,9 +559,10 @@ impl Reference {
         let tall = TOP_BAR + size.y + BOTTOM_BAR;
         // (an artwork's picture may be from before pictures were kept no bigger)
         if let Some(png) = self.picture_due.take()
-            && let Ok(picture) = image::load_from_memory(&png)
+            && let Some(picture) = menrva_core::reference_display_input(&png)
         {
-            self.take_picture(ctx, &kept_picture(picture));
+            self.invalidate_pick(&mut picked);
+            self.take_picture(ctx, picture);
         }
         // the first time: in the middle, in the lower half of the screen; then where it was put,
         // all of it on the screen (an artwork may have left it on a screen of another shape, or the
@@ -538,7 +579,6 @@ impl Reference {
             ctx.animate_bool_with_time(Id::unique("reference bars").with(self.index), !self.bars_hidden, BARS_SLIDE);
         let mut close = false;
         let mut import = false;
-        let mut picked = None;
         let id = Id::unique("reference").with(self.index);
         egui::Area::new(id).fixed_pos(reach.min).order(Order::Middle).show(ctx, |ui| {
             // allocated, so the canvas under it takes no press
@@ -581,8 +621,10 @@ impl Reference {
                     let id = crisp.map_or(t.id(), TextureHandle::id);
                     ui.painter().with_clip_rect(area).image(id, picture, uv, Color32::WHITE);
                 }
-                picked = self.picture_touches(ui, &touched, area, sizes, hold);
+                let next = self.picture_touches(ui, &touched, area, sizes, hold);
+                picked = next.or(picked.take());
             } else if self.mode == Mode::Image {
+                self.invalidate_pick(&mut picked);
                 let button = Rect::from_center_size(area.center(), vec2(180.0, 60.0));
                 ui.painter().rect_filled(button, 30.0, argb(IMPORT));
                 text(
@@ -595,6 +637,8 @@ impl Reference {
                     argb(MUTED),
                 );
                 import |= ui.interact(button, ui.scope_id().with("import image"), Sense::click()).clicked();
+            } else {
+                self.invalidate_pick(&mut picked);
             }
             // (letting go of the eyedropper is no click)
             if picked.is_none() {
@@ -672,6 +716,7 @@ impl Reference {
                             argb(pc::ACCENT),
                         );
                         if ui.interact(shown.expand(6.0), ui.scope_id().with(id), Sense::click()).clicked() {
+                            self.invalidate_pick(&mut picked);
                             if id == "import" {
                                 import = true;
                             } else {
@@ -708,6 +753,9 @@ impl Reference {
                     let ink = if on { Color32::WHITE } else { argb(TITLE) };
                     text(ui.painter(), cell.center(), Align2::CENTER_CENTER, label, 15.0, Weight::Regular, ink);
                     if ui.interact(cell, ui.scope_id().with(("mode", i)), Sense::click()).clicked() {
+                        if self.mode != mode {
+                            self.invalidate_pick(&mut picked);
+                        }
                         self.mode = mode;
                         self.read_again();
                     }
@@ -740,6 +788,9 @@ impl Reference {
                 }
             }
         });
+        if close {
+            self.invalidate_pick(&mut picked);
+        }
         if close && self.index == 0 {
             self.on = false;
         } else if close {
@@ -799,7 +850,7 @@ impl Reference {
         sizes: ReferenceSizes,
         hold: Duration,
     ) -> Option<Picked> {
-        let (spread, touch, pointer) = ui.input(|i| {
+        let (spread, touch, pointer, released_at, cancelled) = ui.input(|i| {
             let mut spread = 1.0f32;
             for e in &i.events {
                 match e {
@@ -813,8 +864,29 @@ impl Reference {
                     _ => {}
                 }
             }
-            (spread, i.multi_touch(), i.pointer.latest_pos())
+            // Touch/pen may report PointerGone after a real button
+            // release in the same event batch. Use the release event's
+            // actual position, not latest_pos (which then becomes None).
+            let released_at = i
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: false, ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+                .filter(|_| i.pointer.primary_released());
+            let cancelled =
+                i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }))
+                    || (released_at.is_none() && i.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+            (spread, i.multi_touch(), i.pointer.latest_pos(), released_at, cancelled)
         });
+        if cancelled {
+            self.press = None;
+            return self.picking.take().map(|owner| Picked::Invalid { owner });
+        }
         if self.mode == Mode::Model {
             let pressed =
                 ui.input(|i| i.pointer.press_origin().filter(|p| i.pointer.primary_down() && area.contains(*p)));
@@ -828,10 +900,11 @@ impl Reference {
         if let Some(t) = touch.filter(|_| touched.hovered() || touched.dragged()) {
             // two fingers or more: no eyedropper
             self.press = None;
+            let owner = self.picking.take();
             let to = local(t.center_pos);
             let from = to - t.translation_delta;
             self.set_view(reference_view_pinched(self.view(), sizes, from.x, from.y, to.x, to.y, t.zoom_delta));
-            return None;
+            return owner.map(|owner| Picked::Invalid { owner });
         }
         if touched.hovered()
             && spread != 1.0
@@ -848,20 +921,24 @@ impl Reference {
         }
         let (since, start) = self.press?;
         let now = pointer.unwrap_or(start);
-        if !touched.is_pointer_button_down_on() && !touched.dragged() {
-            // let go
+        if released_at.is_some() || (!touched.is_pointer_button_down_on() && !touched.dragged()) {
             self.press = None;
-            return std::mem::take(&mut self.picking).then_some(Picked::Done);
+            let owner = self.picking.take()?;
+            // Loss of ownership/cancellation is not a release. A true
+            // release reads its actual location, not the previous frame.
+            return Some(
+                released_at.map_or(Picked::Invalid { owner }, |at| self.released_pick(owner, local(at), sizes)),
+            );
         }
-        if !self.picking && now.distance(start) <= STILL {
+        if self.picking.is_none() && now.distance(start) <= STILL {
             if since.elapsed() >= hold {
-                self.picking = true;
+                self.picking = Some(NEXT_REFERENCE_PICK.fetch_add(1, Ordering::Relaxed));
             } else {
                 ui.ctx().request_repaint_after(hold - since.elapsed());
             }
         }
-        if self.picking {
-            return self.pick(now, local(now), sizes);
+        if let Some(owner) = self.picking {
+            return Some(self.pick(owner, now, local(now), sizes).unwrap_or(Picked::Unavailable { owner, at: now }));
         }
         // a mouse or a finger drags the picture
         if touched.dragged() && now.distance(start) > STILL {
@@ -873,25 +950,65 @@ impl Reference {
         None
     }
 
-    /// The colour under window point `at` (`local` in the picture's area), and the pixels around
-    /// it the loupe shows; none off the picture.
-    fn pick(&self, at: Pos2, local: Vec2, sizes: ReferenceSizes) -> Option<Picked> {
-        let pixels = if self.mode == Mode::Image { self.image_pixels.as_ref() } else { self.canvas_pixels.as_ref() }?;
+    fn invalidate_pick(&mut self, picked: &mut Option<Picked>) {
+        self.press = None;
+        if let Some(owner) = self.picking.take().or_else(|| picked.as_ref().map(Picked::owner)) {
+            *picked = Some(Picked::Invalid { owner });
+        }
+    }
+
+    fn sample_at(&self, local: Vec2, sizes: ReferenceSizes) -> Option<ReferenceSample<'_>> {
+        let (pixels, space) = if self.mode == Mode::Image {
+            (self.image_pixels.as_ref()?, PickSpace::DisplaySrgb)
+        } else {
+            (self.canvas_pixels.as_ref()?, PickSpace::ArtworkRgb)
+        };
         let point = reference_picture_point(self.view(), sizes, local.x, local.y)?;
         let (&px, &py, &per) = (point.first()?, point.get(1)?, point.get(2)?);
         let (w, h) = (pixels.width, pixels.height);
-        let (x, y) = ((px as usize).min(w.saturating_sub(1)), (py as usize).min(h.saturating_sub(1)));
-        let rgb_at = |x: usize, y: usize| pixels.rgba.get((y * w + x) * 4..(y * w + x) * 4 + 4);
-        let [r, g, b, _] = <[u8; 4]>::try_from(rgb_at(x, y)?).ok()?;
-        // as much of the picture as the loupe's window shows, around the point
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (x, y) = ((px as usize).min(w - 1), (py as usize).min(h - 1));
+        let at = (y * w + x) * 4;
+        let stored = <[u8; 4]>::try_from(pixels.rgba.get(at..at + 4)?).ok()?;
+        let [r, g, b, a] = straight_sample(stored, space);
+        let rgb = (a != 0).then_some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+        Some(ReferenceSample { pixels, x, y, per, space, rgb })
+    }
+
+    /// The final location is sampled without making a discarded loupe
+    /// allocation. Neither hidden RGB nor a former valid sample can be
+    /// committed when releasing off/through a fully transparent texel.
+    fn released_pick(&self, owner: u64, local: Vec2, sizes: ReferenceSizes) -> Picked {
+        self.sample_at(local, sizes).map_or(Picked::Invalid { owner }, |sample| Picked::Done {
+            owner,
+            space: sample.space,
+            rgb: sample.rgb,
+        })
+    }
+
+    /// The colour under window point `at` (`local` in the picture's area), and the pixels around
+    /// it the loupe shows; none off the picture.
+    fn pick(&self, owner: u64, at: Pos2, local: Vec2, sizes: ReferenceSizes) -> Option<Picked> {
+        let ReferenceSample { pixels, x, y, per, space, rgb } = self.sample_at(local, sizes)?;
+        let (w, h) = (pixels.width, pixels.height);
         let side = ((crate::input::PICK_WINDOW * per).round() as usize).clamp(1, w.min(h).max(1));
         let (x0, y0) = (x.saturating_sub(side / 2).min(w - side), y.saturating_sub(side / 2).min(h - side));
         let mut rgba = Vec::with_capacity(side * side * 4);
         for row in y0..y0 + side {
-            rgba.extend_from_slice(pixels.rgba.get((row * w + x0) * 4..(row * w + x0 + side) * 4)?);
+            let line = pixels.rgba.get((row * w + x0) * 4..(row * w + x0 + side) * 4)?;
+            if space == PickSpace::DisplaySrgb {
+                rgba.extend_from_slice(line);
+            } else {
+                // The loupe texture takes straight pixels; the live
+                // associated readback must not be associated twice.
+                for p in line.as_chunks::<4>().0 {
+                    rgba.extend(straight_sample(*p, space));
+                }
+            }
         }
-        let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-        Some(Picked::Moving { at, side, rgba, rgb })
+        Some(Picked::Moving { owner, space, at, side, rgba, rgb })
     }
 }
 
@@ -965,6 +1082,323 @@ mod tests {
         assert_eq!(on_screen(pos2(100.0, 30.0), vec2(size.x, tall), screen), pos2(100.0, 30.0));
         // a big screen keeps the size given
         assert_eq!(shown_size(START, Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0))), START);
+    }
+
+    fn reference_png16(width: u32, height: u32, pattern: &[[u16; 4]], icc: Vec<u8>) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let pixels = image::ImageBuffer::from_fn(width, height, |x, y| {
+            image::Rgba(pattern[(y as usize * width as usize + x as usize) % pattern.len()])
+        });
+        let image = image::DynamicImage::ImageRgba16(pixels);
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+        encoder.set_icc_profile(icc).unwrap();
+        encoder.write_image(image.as_bytes(), width, height, image::ExtendedColorType::Rgba16).unwrap();
+        out
+    }
+
+    fn uploaded<'a>(delta: &'a egui::TexturesDelta, texture: &TextureHandle) -> &'a egui::ColorImage {
+        let changes = delta.set.get(&texture.id()).expect("actual texture upload");
+        assert_eq!(changes.len(), 1);
+        let entry = &changes[0];
+        assert!(entry.is_whole());
+        let egui::ImageData::Color(image) = &entry.image;
+        image.as_ref()
+    }
+
+    /// Check the actual texture-manager upload against the previous
+    /// flattening algorithm, and actual picking against straight pixels.
+    fn picture_receipts(reference: &Reference, delta: &egui::TexturesDelta, expected: &image::RgbaImage) {
+        let size = [expected.width() as usize, expected.height() as usize];
+        let pixels = reference.image_pixels.as_ref().unwrap();
+        assert_eq!((pixels.width, pixels.height), (size[0], size[1]));
+        assert_eq!(&pixels.rgba, expected.as_raw());
+        let old = egui::ColorImage::from_rgba_unmultiplied(size, expected.as_raw());
+        let flattened: Vec<u8> = old.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let actual = uploaded(delta, reference.image.as_ref().unwrap());
+        assert_eq!(actual, &old);
+        assert_eq!(actual.as_raw(), flattened.as_slice());
+        assert_eq!(actual.as_raw().as_ptr(), actual.pixels.as_ptr().cast::<u8>());
+        let glass = uploaded(delta, reference.image_glass.as_ref().unwrap());
+        assert_eq!(glass, &glass_of(size[0], size[1], &flattened));
+        // A 64-point-per-texel view makes the actual loupe read exactly
+        // one straight RGBA pixel at either end. No texture unassociation
+        // round trips, even for a hidden or nearly transparent color.
+        let sizes = ReferenceSizes {
+            window_width: size[0] as f32 * 64.,
+            window_height: size[1] as f32 * 64.,
+            picture_width: size[0] as f32,
+            picture_height: size[1] as f32,
+        };
+        for (x, y) in [(0, 0), (size[0] - 1, size[1] - 1), (size[0] / 2, size[1] / 2)] {
+            let local = vec2((x as f32 + 0.5) * 64., (y as f32 + 0.5) * 64.);
+            let at = pos2(17., 23.);
+            let Some(Picked::Moving { owner: 1, space: PickSpace::DisplaySrgb, at: reported, side, rgba, rgb }) =
+                reference.pick(1, at, local, sizes)
+            else {
+                panic!("actual straight eyedropper read absent")
+            };
+            let p = expected.get_pixel(x as u32, y as u32).0;
+            assert_eq!(reported, at);
+            assert_eq!(side, 1);
+            assert_eq!(rgba.as_slice(), p.as_slice());
+            assert_eq!(rgb, (p[3] != 0).then_some((u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])));
+        }
+        assert!(reference.pick(1, Pos2::ZERO, vec2(-1., 2.), sizes).is_none());
+    }
+
+    #[test]
+    fn reference_display_pick_commits_final_canvas_code_only_for_own_release() {
+        use crate::overlays::Overlays;
+        use menrva_engine::profile::Profile;
+        let ctx = egui::Context::default();
+        for (source_profile, canvas_profile, want) in [
+            (Profile::Srgb, Profile::Srgb, 0xff0000),
+            (Profile::Srgb, Profile::DisplayP3, 0xea3323),
+            (Profile::DisplayP3, Profile::DisplayP3, 0xea3323),
+        ] {
+            let session = CanvasSession::new(8, 8);
+            assert!(session.set_new_profile(canvas_profile.name().to_owned()));
+            let mut colours = crate::colours::Colours::default();
+            colours.set_rgb(&session, 0x294d70);
+            let before = session.color();
+            let source = reference_png16(
+                3,
+                1,
+                &[[65535, 0, 0, 65535], [0, 65535, 65535, 0], [65535, 0, 0, 32768]],
+                menrva_engine::icc::icc(source_profile),
+            );
+            let mut reference = Reference { mode: Mode::Image, ..Reference::default() };
+            assert!(reference.import_picture_bytes(&ctx, &session, source.clone()));
+            let stored = session.reference_picture().unwrap();
+            assert_ne!(stored, source); // existing storage contract: actual sRGB display proxy
+            let mut png = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&stored)).unwrap();
+            use image::ImageDecoder as _;
+            assert_eq!(png.icc_profile().unwrap(), Some(menrva_engine::icc::icc(Profile::Srgb)));
+            // Actual managed, straight display proxy. Even ICC P3 red
+            // is clipped into the visible sRGB proxy, not relabelled P3.
+            let pixels = reference.image_pixels.as_ref().unwrap();
+            assert_eq!(&pixels.rgba[..4], &[255, 0, 0, 255]);
+            assert_eq!(pixels.rgba[7], 0);
+            assert_eq!(pixels.rgba[11], 128);
+            let sizes =
+                ReferenceSizes { window_width: 192., window_height: 64., picture_width: 3., picture_height: 1. };
+            let at = pos2(23., 17.);
+            let loc = |x: f32| vec2(x * 64. + 32., 32.);
+            let mut overlays = Overlays::default();
+
+            // Stage actual visible source RGB without changing the brush.
+            let Some(Picked::Moving { owner, space, at, side, rgba, rgb }) = reference.pick(11, at, loc(0.), sizes)
+            else {
+                panic!("actual reference pick absent")
+            };
+            assert_eq!(space, PickSpace::DisplaySrgb);
+            assert_eq!(rgb, Some(0xff0000));
+            overlays.pick_reference(&ctx, owner, space, at, side, &rgba, rgb);
+            assert_eq!(session.color(), before);
+            assert_eq!(overlays.finish_pick(), None); // a canvas release cannot commit a reference
+            // Release over fully transparent source despite former red.
+            let Picked::Done { owner, space, rgb } = reference.released_pick(11, loc(1.), sizes) else {
+                panic!("actual transparent release absent")
+            };
+            assert_eq!(rgb, None);
+            assert_eq!(overlays.finish_reference_pick(&session, owner, space, rgb), None);
+            assert_eq!(session.color(), before);
+
+            // A real half-alpha red sample is straight, not a dim red.
+            let Some(Picked::Moving { owner, space, at, side, rgba, rgb }) = reference.pick(12, at, loc(2.), sizes)
+            else {
+                panic!("actual alpha edge pick absent")
+            };
+            assert_eq!(rgb, Some(0xff0000));
+            assert_eq!(rgba, [255, 0, 0, 128]);
+            overlays.pick_reference(&ctx, owner, space, at, side, &rgba, rgb);
+            // Older reference release cannot consume a newer candidate.
+            assert_eq!(overlays.finish_reference_pick(&session, 11, space, Some(0x00ff00)), None);
+            assert_eq!(session.color(), before);
+            overlays.unavailable_reference_pick(12, at);
+            assert_eq!(session.color(), before);
+            // A valid actual release after unavailable location is read
+            // at release, not from the last displayed/cancelled RGB.
+            let Picked::Done { owner, space, rgb } = reference.released_pick(12, loc(0.), sizes) else {
+                panic!("actual valid release absent")
+            };
+            let chosen = overlays.finish_reference_pick(&session, owner, space, rgb).unwrap();
+            assert_eq!(chosen, want);
+            assert_eq!(session.color(), before); // conversion alone never mutates
+            colours.picked(&session, chosen); // same explicit UI commit site
+            assert_eq!(crate::colours::to_hex(session.color().try_into().unwrap()), want);
+            assert_eq!(crate::colours::to_hex(colours.rgb()), want);
+            assert_eq!(overlays.finish_reference_pick(&session, owner, space, rgb), None);
+        }
+        eprintln!("NATIVE REFERENCE DISPLAY PICK SOURCE PROFILE ALPHA AND RELEASE OWNER EXECUTED");
+    }
+
+    #[test]
+    fn actual_reference_pointer_release_reads_final_location_and_gone_cancels() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(pos2(40., 40.), vec2(192., 64.));
+        let sizes = ReferenceSizes { window_width: 192., window_height: 64., picture_width: 3., picture_height: 1. };
+        let pixels = Pixels { width: 3, height: 1, rgba: vec![255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255] };
+        let mut reference = Reference { mode: Mode::Image, image_pixels: Some(pixels), ..Reference::default() };
+        let mut clock = 0.;
+        let mut frame = |reference: &mut Reference, events: Vec<Event>| {
+            clock += 1. / 60.;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 240.))),
+                time: Some(clock),
+                events,
+                ..Default::default()
+            };
+            let mut picked = None;
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let touched = ui.interact(area, Id::new("actual reference pick owner"), Sense::click_and_drag());
+                picked = reference.picture_touches(ui, &touched, area, sizes, Duration::ZERO);
+            });
+            output.textures_delta.clear();
+            picked
+        };
+        let red = area.min + vec2(32., 32.);
+        let hidden = area.min + vec2(96., 32.);
+        let blue = area.min + vec2(160., 32.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(&mut reference, vec![]);
+        let _ = frame(&mut reference, vec![Event::PointerMoved(red)]);
+        let moving = frame(&mut reference, vec![button(red, true)]).or_else(|| frame(&mut reference, vec![]));
+        let Some(Picked::Moving { owner, rgb: Some(0xff0000), .. }) = moving else {
+            panic!("actual reference press did not stage red")
+        };
+        // No moving frame at the final location: the actual release
+        // button carries the new location, and hidden RGB is not picked.
+        let done = frame(&mut reference, vec![button(hidden, false), Event::PointerGone]);
+        assert!(matches!(done,Some(Picked::Done{owner:id,rgb:None,..}) if id==owner));
+
+        let _ = frame(&mut reference, vec![Event::PointerMoved(blue)]);
+        let moving = frame(&mut reference, vec![button(blue, true)]).or_else(|| frame(&mut reference, vec![]));
+        let Some(Picked::Moving { owner: next, rgb: Some(0x0000ff), .. }) = moving else {
+            panic!("actual second reference press did not stage blue")
+        };
+        assert_ne!(next, owner);
+        let gone = frame(&mut reference, vec![Event::PointerGone]);
+        assert!(matches!(gone,Some(Picked::Invalid{owner}) if owner==next));
+        assert!(!matches!(frame(&mut reference, vec![button(blue, false)]), Some(Picked::Done { .. })));
+        eprintln!("NATIVE REFERENCE ACTUAL POINTER RELEASE LOCATION AND CANCEL EXECUTED");
+    }
+
+    #[test]
+    fn live_reference_alpha_is_unassociated_once_and_hidden_has_no_colour() {
+        let pixels = Pixels { width: 2, height: 1, rgba: vec![128, 32, 0, 128, 0, 0, 0, 0] };
+        let reference = Reference { mode: Mode::Canvas, canvas_pixels: Some(pixels), ..Reference::default() };
+        let sizes = ReferenceSizes { window_width: 128., window_height: 64., picture_width: 2., picture_height: 1. };
+        let Some(Picked::Moving { space, rgb, rgba, .. }) = reference.pick(1, Pos2::ZERO, vec2(32., 32.), sizes) else {
+            panic!("actual associated canvas sample absent")
+        };
+        assert_eq!(space, PickSpace::ArtworkRgb);
+        assert_eq!(rgb, Some(0xff4000));
+        assert_eq!(rgba, [255, 64, 0, 128]); // straight loupe input, not twice associated
+        let Picked::Done { rgb, .. } = reference.released_pick(1, vec2(96., 32.), sizes) else {
+            panic!("actual hidden canvas sample absent")
+        };
+        assert_eq!(rgb, None);
+        assert!(matches!(reference.released_pick(1, vec2(-1., 32.), sizes), Picked::Invalid { owner: 1 }));
+        eprintln!("NATIVE LIVE REFERENCE ALPHA UNASSOCIATED LOUPE AND NO HIDDEN COLOR EXECUTED");
+    }
+
+    #[test]
+    fn reference_admitted_owned_rgba_is_same_eyedropper_allocation_and_exact_glass() {
+        use menrva_engine::profile::Profile;
+        let session = CanvasSession::new(8, 8);
+        let source = reference_png16(
+            3,
+            2,
+            &[
+                [65535, 16384, 8192, 0],
+                [10000, 50000, 65535, 16384],
+                [30000, 20000, 10000, 65535],
+                [65535, 0, 0, 256],
+                [0, 65535, 0, 65535],
+                [0, 0, 65535, 32768],
+            ],
+            menrva_engine::icc::icc(Profile::DisplayP3),
+        );
+        let proxy = session.import_reference_display(0, source.clone()).unwrap();
+        let stored = session.reference_picture().unwrap();
+        assert_ne!(stored, source);
+        assert_eq!(menrva_core::reference_display_input(&stored).unwrap().as_rgba8(), proxy.as_rgba8());
+        let rgba = proxy.as_rgba8().expect("admitted display proxy is straight RGBA8");
+        let ptr = rgba.as_raw().as_ptr();
+        let expected = rgba.clone();
+        // Real translucent/hidden RGB must differ from the texture's
+        // associated bytes. This prevents an all-opaque vacuous fixture.
+        assert!(
+            expected
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| { p[3] < 255 && Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]).to_array() != *p })
+        );
+        let ctx = egui::Context::default();
+        let mut reference = Reference { mode: Mode::Image, ..Reference::default() };
+        reference.take_picture(&ctx, proxy);
+        assert_eq!(reference.image_pixels.as_ref().unwrap().rgba.as_ptr(), ptr);
+        let delta = ctx.tex_manager().write().take_delta();
+        picture_receipts(&reference, &delta, &expected);
+        eprintln!("NATIVE REFERENCE OWNED STRAIGHT RGBA AND BORROWED PREMULT GLASS EXECUTED");
+    }
+
+    #[test]
+    fn reference_managed_valid_proxy_import_resize_profile_and_restore() {
+        use image::ImageDecoder as _;
+        use menrva_engine::profile::Profile;
+        let session = CanvasSession::new(8, 8);
+        let ctx = egui::Context::default();
+        let mut reference = Reference { mode: Mode::Image, ..Reference::default() };
+        let source = reference_png16(
+            4096,
+            1,
+            &[[65535, 0, 0, 65535], [0, 0, 0, 65535]],
+            menrva_engine::icc::icc(Profile::DisplayP3),
+        );
+        assert!(reference.import_picture_bytes(&ctx, &session, source.clone()));
+        let kept = session.reference_picture().unwrap();
+        assert_ne!(kept, source);
+        let mut d = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&kept)).unwrap();
+        assert_eq!(d.dimensions(), (2048, 1));
+        assert_eq!(d.icc_profile().unwrap(), Some(menrva_engine::icc::icc(Profile::Srgb)));
+        assert_eq!(d.color_type(), image::ColorType::Rgba8);
+        let expected = menrva_core::reference_display_input(&kept).unwrap().into_rgba8();
+        assert!(expected.as_raw().as_chunks::<4>().0.iter().all(|p| *p == [205, 0, 0, 255]));
+        let delta = ctx.tex_manager().write().take_delta();
+        picture_receipts(&reference, &delta, &expected);
+        // Restore consumes the same actual managed proxy, with no new
+        // persistence operation or profile-blind reinterpretation.
+        let mut state = session.reference_window_at(0).unwrap();
+        state.shown = true;
+        state.shows = ReferenceShows::Image;
+        state.image_view = ReferenceView::default();
+        session.set_reference_window_at(0, state);
+        let mut restored = Reference::at(&session, 0);
+        let mut look = Look::default();
+        let next = egui::Context::default();
+        crate::look::install_fonts(&next);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+            ..Default::default()
+        };
+        let output = next.clone().run_ui(raw, |ui| {
+            restored.show(ui.ctx(), &mut look, &session, Duration::ZERO);
+        });
+        assert!(restored.picture_due.is_none());
+        assert_eq!(session.reference_picture(), Some(kept));
+        picture_receipts(&restored, &output.textures_delta, &expected);
+        eprintln!("NATIVE REFERENCE ORDINARY VALID RESIZE PROFILE AND RESTORE EXECUTED");
     }
 
     #[test]

@@ -232,6 +232,117 @@ pub(crate) fn kept_picture(png: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/*
+ * Ordinary valid desktop PNG/JPEG color source adapter. It deliberately
+ * uses the existing image decoder and the application's current ICC
+ * parser; strict file-container admission and original-file custody
+ * are independent. Keep the established stored sRGB display-proxy
+ * contract used by other native hosts and Scientific Reference.
+ */
+const REFERENCE_DISPLAY_BUDGET: u64 = 512 << 20;
+
+fn ordinary_reference_format(bytes: &[u8]) -> bool {
+    matches!(image::guess_format(bytes), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg))
+}
+fn managed_reference_proxy(bytes: &[u8], upright: bool) -> Option<image::DynamicImage> {
+    use crate::display_proxy::{self, Source};
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(REFERENCE_DISPLAY_BUDGET);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let original = decoder.total_bytes();
+    let checked =
+        u64::from(w).checked_mul(u64::from(h))?.checked_mul(u64::from(decoder.color_type().bytes_per_pixel()))?;
+    if checked == 0
+        || checked != original
+        || original > REFERENCE_DISPLAY_BUDGET
+        || original > isize::MAX as u64
+        || crate::device::short_of_memory(original)
+    {
+        return None;
+    }
+    let icc = decoder.icc_profile().ok()?;
+    let profile = Source::new(icc.as_deref(), decoder.color_type().has_color()).ok()?;
+    drop(icc);
+    let turn =
+        if upright { decoder.orientation().unwrap_or(Orientation::NoTransforms) } else { Orientation::NoTransforms };
+    // Existing image 0.25 decoder output allowance; not a new file
+    // parser and not a guarantee about all codec-private allocations.
+    limits.reserve(original).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    if (picture.width(), picture.height()) != (w, h) {
+        return None;
+    }
+    let proxy = display_proxy::reduce(&picture, &profile, PICTURE_MOST, REFERENCE_DISPLAY_BUDGET).ok()?;
+    drop(picture);
+    let mut proxy = image::DynamicImage::ImageRgba8(proxy);
+    proxy.apply_orientation(turn);
+    Some(proxy)
+}
+fn legacy_reference_proxy(picture: image::DynamicImage) -> image::DynamicImage {
+    let fitted = reference_picture_size(picture.width(), picture.height());
+    let picture = if (picture.width(), picture.height()) == (fitted.width, fitted.height) {
+        picture
+    } else {
+        picture.thumbnail_exact(fitted.width, fitted.height)
+    };
+    image::DynamicImage::ImageRgba8(picture.into_rgba8())
+}
+fn encode_reference_display_proxy(proxy: &image::DynamicImage, managed: bool) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let rgba = proxy.as_rgba8()?;
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+    if managed {
+        encoder.set_icc_profile(crate::display_proxy::srgb_icc()).ok()?;
+    }
+    encoder.write_image(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8).ok()?;
+    Some(out)
+}
+
+/// Actual displayed ordinary reference image from the stored proxy.
+/// No fresh storage mutation. Legacy non-PNG/JPEG compatibility is
+/// retained without adding new codecs or reinterpreting their ICCs.
+pub fn reference_display_input(bytes: &[u8]) -> Option<image::DynamicImage> {
+    if ordinary_reference_format(bytes) {
+        managed_reference_proxy(bytes, false)
+    } else {
+        image::load_from_memory(bytes).ok().map(legacy_reference_proxy)
+    }
+}
+impl CanvasSession {
+    /// Native desktop import owns a single display proxy. The source is
+    /// reduced in its original integer depth and actual supported ICC
+    /// before constructing the sRGB RGBA8 preview. Persist that exact
+    /// already-admitted proxy (not a premultiplied texture, not raw P3
+    /// mislabelled as stored sRGB) once and return it by ownership.
+    pub fn import_reference_display(&self, index: u32, bytes: Vec<u8>) -> Option<image::DynamicImage> {
+        let managed = ordinary_reference_format(&bytes);
+        let proxy = if managed {
+            managed_reference_proxy(&bytes, true)?
+        } else {
+            legacy_reference_proxy(crate::read_upright(&bytes).ok()?)
+        };
+        let stored = Some(Arc::new(encode_reference_display_proxy(&proxy, managed)?));
+        let mut st = self.shared.lock();
+        if let Some(more) = index.checked_sub(1) {
+            st.more_references.get_mut(more as usize)?.picture = stored;
+        } else {
+            st.reference_picture = stored;
+        }
+        st.revision += 1;
+        Some(proxy)
+    }
+}
+
 /// A window's size, in points: its width, and its picture's height between the bars.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct ReferenceSize {
@@ -972,6 +1083,95 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_managed_reference_retains_actual_srgb_proxy_and_original_depth_resize() {
+        use crate::display_proxy::tests::png16;
+        use image::ImageDecoder as _;
+        use menrva_engine::profile::Profile;
+        let s = CanvasSession::new(8, 8);
+        let source = png16(
+            3,
+            1,
+            &[[65535, 0, 0, 65535], [0, 65535, 65535, 0], [65535, 0, 0, 32768]],
+            Some(&menrva_engine::icc::icc(Profile::DisplayP3)),
+        );
+        let display = s.import_reference_display(0, source).unwrap().into_rgba8();
+        assert_eq!(display.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(display.get_pixel(1, 0).0[3], 0);
+        assert_eq!(display.get_pixel(2, 0).0, [255, 0, 0, 128]);
+        let kept = s.reference_picture().unwrap();
+        let mut png = image::codecs::png::PngDecoder::new(Cursor::new(&kept)).unwrap();
+        assert_eq!(png.icc_profile().unwrap(), Some(crate::display_proxy::srgb_icc()));
+        assert_eq!(image::DynamicImage::from_decoder(png).unwrap().into_rgba8(), display);
+        assert_eq!(reference_display_input(&kept).unwrap().into_rgba8(), display);
+
+        // The original-depth wide-gamut samples are combined before
+        // clipping/encoding, not averaged after an RGBA8 proxy conversion.
+        let file = png16(
+            4096,
+            1,
+            &[[65535, 0, 0, 65535], [0, 0, 0, 65535]].repeat(2048),
+            Some(&menrva_engine::icc::icc(Profile::DisplayP3)),
+        );
+        let large = s.import_reference_display(0, file.clone()).unwrap().into_rgba8();
+        assert_eq!(large.dimensions(), (2048, 1));
+        assert!(large.as_raw().as_chunks::<4>().0.iter().all(|p| *p == [205, 0, 0, 255]));
+        let stored = s.reference_picture().unwrap();
+        assert_eq!(reference_display_input(&stored).unwrap().into_rgba8(), large);
+        // Existing Scientific Reference treats stored native PNG proxies
+        // as sRGB; do not introduce raw tagged P3 stored images into it.
+        assert_eq!(bounded_reference_image(&stored).unwrap(), large);
+        assert!(s.import_reference_display(999, file).is_none());
+        assert_eq!(s.reference_picture(), Some(stored));
+        eprintln!("NATIVE ORDINARY MANAGED REFERENCE SRGB PROXY STORAGE AND ORIGINAL DEPTH EXECUTED");
+    }
+
+    #[test]
+    fn ordinary_reference_tagged_jpeg_uses_source_icc_before_orientation() {
+        use image::{ImageDecoder as _, ImageEncoder as _};
+        use menrva_engine::{cms, profile::Profile};
+        let picture = image::RgbImage::from_fn(32, 16, |x, y| {
+            if x < 16 && y < 8 { image::Rgb([60, 160, 90]) } else { image::Rgb([100, 70, 160]) }
+        });
+        let p3 = cms::builtin(Profile::DisplayP3);
+        let srgb = cms::builtin(Profile::Srgb);
+        for source in [Profile::DisplayP3, Profile::Srgb] {
+            let mut file = Vec::new();
+            let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95);
+            jpeg.set_icc_profile(menrva_engine::icc::icc(source)).unwrap();
+            let mut exif = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+            exif.extend([6, 0, 0, 0, 0, 0, 0]); // EXIF orientation 6
+            jpeg.set_exif_metadata(exif).unwrap();
+            jpeg.write_image(picture.as_raw(), 32, 16, image::ExtendedColorType::Rgb8).unwrap();
+            let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&file)).unwrap();
+            let straight = image::DynamicImage::from_decoder(decoder).unwrap().into_rgb8();
+            let expected = image::RgbaImage::from_fn(32, 16, |x, y| {
+                let [r, g, b] = straight.get_pixel(x, y).0;
+                let out = if source == Profile::Srgb {
+                    [r, g, b]
+                } else {
+                    let xyz = p3.to_xyz(&[r, g, b].map(|c| f64::from(c) / 255.));
+                    let out = srgb.from_xyz(xyz);
+                    std::array::from_fn(|i| (out[i] * 255.).round() as u8)
+                };
+                image::Rgba([out[0], out[1], out[2], 255])
+            });
+            if source == Profile::DisplayP3 {
+                assert!(expected.pixels().zip(straight.pixels()).any(|(a, b)| a.0[..3] != b.0));
+            }
+            let expected = image::imageops::rotate90(&expected);
+            let session = CanvasSession::new(8, 8);
+            let shown = session.import_reference_display(0, file).unwrap().into_rgba8();
+            assert_eq!(shown.dimensions(), (16, 32));
+            assert_eq!(shown, expected);
+            let stored = session.reference_picture().unwrap();
+            let mut png = image::codecs::png::PngDecoder::new(Cursor::new(&stored)).unwrap();
+            assert_eq!(png.icc_profile().unwrap(), Some(crate::display_proxy::srgb_icc()));
+            assert_eq!(reference_display_input(&stored).unwrap().into_rgba8(), shown);
+        }
+        eprintln!("NATIVE ORDINARY REFERENCE TAGGED JPEG PROFILE AND ORIENTATION EXECUTED");
+    }
+
     use super::*;
 
     #[test]

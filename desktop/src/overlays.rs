@@ -50,8 +50,8 @@ pub struct Picking {
     pub at: Pos2,
     image: Option<TextureHandle>,
     pub rgb: Option<u32>,
-    /// On the reference window's picture, not the canvas.
-    from_reference: bool,
+    /// The actual reference gesture owner and its sample encoding.
+    reference: Option<(u64, crate::reference::PickSpace)>,
     /// Reading the current layer alone, not the canvas as shown (a second finger's tap).
     pub from_layer: bool,
     /// When that was last switched while it is open, if it was: the loupe swells and settles back.
@@ -267,18 +267,72 @@ impl Overlays {
         self.outline().is_some()
     }
 
-    /// The eyedropper lets go: the colour it picks, if it read one.
+    /// A canvas release is not allowed to consume a reference candidate.
     pub fn finish_pick(&mut self) -> Option<u32> {
+        if self.picking.as_ref()?.reference.is_some() {
+            return None;
+        }
+        self.finish_active_pick()
+    }
+
+    fn finish_active_pick(&mut self) -> Option<u32> {
         let p = self.picking.take()?;
         self.spent = p.image;
         p.rgb
+    }
+
+    /// Commit the final sample location for this precise reference owner;
+    /// the ring/loupe has been shown in its original display domain.
+    /// Convert an imported display sample to the current artwork's actual
+    /// RGB encoding only here. No generic canvas release can consume it.
+    pub fn finish_reference_pick(
+        &mut self,
+        session: &CanvasSession,
+        owner: u64,
+        space: crate::reference::PickSpace,
+        rgb: Option<u32>,
+    ) -> Option<u32> {
+        if self.picking.as_ref()?.reference != Some((owner, space)) {
+            return None;
+        }
+        let _ = self.finish_active_pick();
+        let rgb = rgb?;
+        match space {
+            crate::reference::PickSpace::DisplaySrgb => session.reference_display_rgb_to_canvas(rgb),
+            crate::reference::PickSpace::ArtworkRgb => Some(rgb),
+        }
+    }
+
+    pub fn unavailable_reference_pick(&mut self, owner: u64, at: Pos2) {
+        let Some(p) = self.picking.as_mut().filter(|p| p.reference.is_some_and(|(id, _)| id == owner)) else { return };
+        p.at = at;
+        p.rgb = None;
+        self.spent = p.image.take();
+    }
+
+    pub fn cancel_reference_pick(&mut self, owner: u64) {
+        if self.picking.as_ref().is_some_and(|p| p.reference.is_some_and(|(id, _)| id == owner)) {
+            let _ = self.finish_active_pick();
+        }
+    }
+
+    pub fn cancel_all_reference_picks(&mut self) {
+        if self.picking.as_ref().is_some_and(|p| p.reference.is_some()) {
+            let _ = self.finish_active_pick();
+        }
     }
 
     /// The eyedropper reads under (x, y), window pixels.
     pub fn pick(&mut self, ctx: &egui::Context, session: &CanvasSession, x: f32, y: f32) {
         let side = ((crate::input::PICK_WINDOW * ctx.pixels_per_point()) as u32) | 1;
         let seen: Option<Pick> = session.pick(x, y, side);
-        let kept = self.picking.take();
+        let kept = match self.picking.take() {
+            Some(p) if p.reference.is_some() => {
+                self.spent = p.image;
+                None
+            }
+            other => other,
+        };
         let image = match seen.as_ref() {
             Some(p) => Some(loupe_texture(ctx, kept.as_ref(), p.side as usize, &p.pixels)),
             None => kept.as_ref().and_then(|k| k.image.clone()),
@@ -296,7 +350,7 @@ impl Overlays {
             at: pos2(x, y) / ppp,
             image,
             rgb: rgb.or_else(|| kept.and_then(|k| k.rgb)),
-            from_reference: false,
+            reference: None,
             from_layer,
             switched,
             lift,
@@ -305,13 +359,26 @@ impl Overlays {
 
     /// The eyedropper on the reference window's picture, at window point `at` (points), over
     /// `rgb`, the `side` x `side` pixels (RGBA) around it shown.
-    pub fn pick_reference(&mut self, ctx: &egui::Context, at: Pos2, side: usize, rgba: &[u8], rgb: u32) {
+    pub fn pick_reference(
+        &mut self,
+        ctx: &egui::Context,
+        owner: u64,
+        space: crate::reference::PickSpace,
+        at: Pos2,
+        side: usize,
+        rgba: &[u8],
+        rgb: Option<u32>,
+    ) {
+        // A late older window cannot re-own a newer reference loupe.
+        if self.picking.as_ref().is_some_and(|p| p.reference.is_some_and(|(id, _)| id > owner)) {
+            return;
+        }
         let image = Some(loupe_texture(ctx, self.picking.as_ref(), side, rgba));
         self.picking = Some(Picking {
             at,
             image,
-            rgb: Some(rgb),
-            from_reference: true,
+            rgb,
+            reference: Some((owner, space)),
             from_layer: false,
             switched: None,
             lift: LOUPE_LIFT,
@@ -357,7 +424,7 @@ impl Overlays {
                             ui.painter(),
                             band.center(),
                             Align2::CENTER_CENTER,
-                            if p.from_reference {
+                            if p.reference.is_some() {
                                 tr("Picking color from reference")
                             } else if p.from_layer {
                                 tr("Picking color from active layer")

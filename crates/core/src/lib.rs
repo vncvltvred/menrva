@@ -73,6 +73,7 @@ mod crop_edit;
 mod cursor_edge;
 mod cursor_turn;
 mod device;
+mod display_proxy;
 #[cfg(test)]
 mod display_share_tests;
 mod documents;
@@ -538,7 +539,8 @@ pub use reference_view::{
 pub use reference_window::{
     ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, ScientificRegionPalette,
     ScientificRoute, ScientificSnapshot, ScientificSnapshotError, ScientificSource, ScientificStamp,
-    reference_picture_size, reference_window_first_size, reference_window_fitted, reference_window_size,
+    reference_display_input, reference_picture_size, reference_window_first_size, reference_window_fitted,
+    reference_window_size,
 };
 pub use row_drag::{ROW_HOLD_EDGE, ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
 pub use run_ends::{
