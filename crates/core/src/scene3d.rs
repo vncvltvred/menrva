@@ -146,11 +146,12 @@ impl CanvasSession {
     }
 }
 
-/// Texture import already stores premultiplied RGBA8. For a resized colour map
-/// with transparency, associate (and apply any admitted OBJ tint to) the source
+/// Painted maps store premultiplied RGBA8. For a resized colour map with
+/// transparency, associate (and apply any admitted OBJ tint to) the source
 /// samples first: Triangle filtering must not spread an invisible texel's RGB.
-/// Keep the existing encoded-space resize, not a new scene-linear conversion;
-/// opaque colour, unscaled images and the data maps retain their old order.
+/// A normal map is different: RGB encodes a vector, and the shader ignores
+/// its alpha. Keep its decoded channels independent, including while resizing.
+/// The existing encoded-space filtering and all other channel routes remain.
 fn prepare_model_texture(
     mut picture: image::RgbaImage,
     side: u32,
@@ -166,7 +167,11 @@ fn prepare_model_texture(
     if resize {
         picture = image::imageops::resize(&picture, side, side, image::imageops::FilterType::Triangle);
     }
-    if !associated {
+    // Normal maps always arrive here without a component extraction or an
+    // OBJ diffuse tint. Do not multiply their RGB vector by the decoded A.
+    // In particular, a clear flat normal is still a flat normal to the shader.
+    let normal_data = channel == 3 && component == -1 && tint.is_none();
+    if !associated && !normal_data {
         associate_model_texture(&mut picture, component, tint);
     }
     picture
@@ -1953,6 +1958,7 @@ impl CanvasSession {
     /// RGB Kd and plain RGB(A)8 sRGB PNG map, the imported colour includes the diffuse factor
     /// once. Resized colour maps with transparency are filtered as associated RGBA8 rather
     /// than straight samples. Other source encodings retain their previous tint handling.
+    /// Normal maps retain independent decoded RGB and alpha channels, not optical coverage.
     /// Roughness, metalness and occlusion come from the component they name, as grey.
     /// An unreadable image is left out.
     /// How many came in.
@@ -1960,10 +1966,11 @@ impl CanvasSession {
         self.load_textures(|_, _| true)
     }
 
-    /// Puts `rgba` (premultiplied, the texture size square) into texture set `texture_set`'s
-    /// Base Layer in `channel` (0 colour, 1 roughness, 2 metalness), with no undo step; or, as
-    /// channel 3 or 4, makes it the set's normal or occlusion map. Already authored pixels;
-    /// no source-material tint is applied here. False if it doesn't fit.
+    /// Puts `rgba` (the texture size square) into texture set `texture_set`'s
+    /// Base Layer in `channel` (0 colour, 1 roughness, 2 metalness), as premultiplied
+    /// RGBA8 with no undo step; or, as channel 3 or 4, installs its already prepared
+    /// RGBA8 normal or occlusion data as supplied. No source-material tint is
+    /// applied here. False if it doesn't fit.
     pub fn set_model_texture(&self, texture_set: u32, channel: u32, rgba: Vec<u8>) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -2381,8 +2388,11 @@ impl CanvasSession {
                     *p = [255, p[1], m[2], 255];
                 }
                 let [normal, occlusion] = maps.get(part).cloned().unwrap_or_default();
+                // Normal vectors are already raw data, not premultiplied paint.
+                let normal =
+                    normal.map_or_else(Vec::new, |px| crate::project::png_of(side, side, &px).unwrap_or_default());
                 let map = |m: Option<Arc<Vec<u8>>>| m.map_or_else(Vec::new, |px| png(&px));
-                [png(colour), png(&both), map(normal), map(occlusion)]
+                [png(colour), png(&both), normal, map(occlusion)]
             })
             .collect();
         let parts: Vec<menrva_engine::gltf::GlbPart<'_>> = names
@@ -2704,7 +2714,12 @@ impl CanvasSession {
                 let map = |rgba: Option<Arc<Vec<u8>>>, k: &str| rgba.map(|px| (format!("{n}-{k}.png"), png(&px)));
                 PartImages {
                     maps: [(c, png(cp)), (r, png(rp)), (m, png(mp))],
-                    normal: map(normal, MODEL_NORMAL_FILE),
+                    normal: normal.map(|px| {
+                        (
+                            format!("{n}-{MODEL_NORMAL_FILE}.png"),
+                            crate::project::png_of(side, side, &px).unwrap_or_default(),
+                        )
+                    }),
                     occlusion: map(occlusion, MODEL_OCCLUSION_FILE),
                 }
             })
@@ -7027,8 +7042,9 @@ mod tests {
             assert_eq!(resized_tint.as_raw(), &tinted);
             assert_ne!(legacy_model_texture(source, 4, -1, None).as_raw(), &plain);
             assert_ne!(legacy_model_texture(source, 4, -1, tint).as_raw(), &tinted);
-            // Neither colour alpha handling nor the OBJ tint route belongs to data maps.
-            for channel in 1..=4 {
+            // Neither the colour alpha-before-resize path nor the OBJ tint
+            // belongs to scalar maps. Normal vectors are independent RGB data.
+            for channel in [1, 2, 4] {
                 for component in [-1, 0, 1, 2, 3] {
                     assert_eq!(
                         super::prepare_model_texture(source.clone(), 4, channel, component, None),
@@ -7036,6 +7052,10 @@ mod tests {
                     );
                 }
             }
+            assert_eq!(
+                super::prepare_model_texture(source.clone(), 4, 3, -1, None),
+                image::imageops::resize(source, 4, 4, image::imageops::FilterType::Triangle)
+            );
         }
 
         let opaque = image::RgbaImage::from_raw(2, 1, vec![15, 180, 211, 255, 231, 44, 76, 255]).unwrap();
@@ -7133,8 +7153,9 @@ mod tests {
             Some([0.5, 0.25, 0.8]),
         )
         .into_raw();
-        let scalar =
-            legacy_model_texture(&image::RgbaImage::from_raw(2, 1, scalar.to_vec()).unwrap(), 64, -1, None).into_raw();
+        let scalar_source = image::RgbaImage::from_raw(2, 1, scalar.to_vec()).unwrap();
+        let normal = image::imageops::resize(&scalar_source, 64, 64, image::imageops::FilterType::Triangle).into_raw();
+        let scalar = legacy_model_texture(&scalar_source, 64, -1, None).into_raw();
         // Check exact imported data before any GPU or save can transform it.
         {
             let st = s.shared.lock();
@@ -7151,8 +7172,9 @@ mod tests {
             }
             for channel in 0..2 {
                 pending(&scene.channels[0][channel].as_ref().unwrap().pending, &scalar);
-                assert_eq!(scene.surface_maps[0][channel].as_deref(), Some(&scalar));
             }
+            assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&normal));
+            assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&scalar));
         }
         if !shown(&s) {
             return eprintln!("SKIPPED NATIVE MODEL ALPHA RESIZE GPU (actual imported pending planes passed)");
@@ -7166,7 +7188,7 @@ mod tests {
         assert_eq!(first[0][1].as_ref(), Some(&scalar));
         assert_eq!(first[0][2].as_ref(), Some(&scalar));
         let maps = s.model_pixels().unwrap();
-        assert_eq!(maps.maps[0][0].as_deref(), Some(&scalar));
+        assert_eq!(maps.maps[0][0].as_deref(), Some(&normal));
         assert_eq!(maps.maps[0][1].as_deref(), Some(&scalar));
 
         let dir = std::env::temp_dir().join(format!(
@@ -7194,6 +7216,234 @@ mod tests {
         assert_eq!(after.maps, maps.maps);
         eprintln!(
             "ACTUAL MODEL ALPHA RESIZE NATIVE: transparent source colours, tint once, data maps, save and reopen"
+        );
+    }
+
+    #[test]
+    fn normal_source_channels_resize_independently_of_alpha() {
+        let source = [128u8, 128, 255, 128, 240, 128, 160, 0];
+        let small = image::RgbaImage::from_raw(2, 1, source.to_vec()).unwrap();
+        let resized = super::prepare_model_texture(small.clone(), 4, 3, -1, None);
+        let expected = [128, 128, 255, 128, 156, 128, 231, 96, 212, 128, 184, 32, 240, 128, 160, 0].repeat(4);
+        assert_eq!(resized.as_raw(), &expected);
+        assert_ne!(resized, legacy_model_texture(&small, 4, -1, None));
+        let sized = image::RgbaImage::from_raw(2, 2, source.repeat(2)).unwrap();
+        assert_eq!(super::prepare_model_texture(sized.clone(), 2, 3, -1, None), sized);
+        let mut opaque = small;
+        for p in opaque.pixels_mut() {
+            p[3] = 255;
+        }
+        let old = legacy_model_texture(&opaque, 4, -1, None);
+        let opaque_resized = super::prepare_model_texture(opaque, 4, 3, -1, None);
+        assert_eq!(opaque_resized, old, "ordinary opaque normal-map bytes are unchanged");
+        assert_eq!(
+            crate::project::png_of(4, 4, opaque_resized.as_raw()).unwrap(),
+            crate::project::rgba_png(4, 4, old.as_raw()),
+            "opaque normal PNG export remains byte-identical"
+        );
+        for (a, b) in resized.pixels().zip(opaque_resized.pixels()) {
+            assert_eq!(a.0[..3], b.0[..3]);
+        }
+    }
+
+    #[test]
+    fn actual_normal_source_alpha_preserves_rgb_in_rendering_native_save_and_all_exports() {
+        use sha2::{Digest, Sha256};
+        let obj = b"mtllib plane.mtl\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl Panel\nf 1/1/1 2/2/1 3/3/1 4/4/1\n";
+        let mtl = b"newmtl Panel\nKd 1 1 1\nmap_Kd color.png\nmap_Pr scalar.png\nmap_Pm scalar.png\n\
+                    map_tangentSpaceNormal normal.png\nmap_ao scalar.png\n";
+        let png = |rgba: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(rgba).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        let normal = [128u8, 128, 255, 128, 240, 128, 160, 0];
+        let scalar = [20u8, 20, 20, 255, 220, 220, 220, 64];
+        let colour = [200u8, 100, 50, 255, 0, 0, 255, 0];
+        let normal_png = png(&normal);
+        let files = vec![
+            ModelFile { name: "plane.mtl".into(), bytes: mtl.to_vec() },
+            ModelFile { name: "normal.png".into(), bytes: normal_png.clone() },
+            ModelFile { name: "scalar.png".into(), bytes: png(&scalar) },
+            ModelFile { name: "color.png".into(), bytes: png(&colour) },
+        ];
+        let open = || {
+            CanvasSession::open_model(obj.to_vec(), "plane.obj".into(), files.clone(), "Normal Alpha".into(), 64)
+                .unwrap()
+        };
+        let raw_source = open();
+        assert_eq!(raw_source.model_texture_files().iter().find(|f| f.channel == 3).unwrap().bytes, normal_png);
+        let s = open();
+        assert_eq!(s.load_model_textures(), 5);
+        assert_eq!(s.load_model_textures(), 0);
+
+        // Independent straight component interpolation on the actual 2→64
+        // source geometry. Alpha is kept, but not a multiplier on vectors.
+        let expected = (0..64i32)
+            .flat_map(|x| {
+                let w = (95 - 2 * x).clamp(0, 64) as u16;
+                std::array::from_fn::<_, 4, _>(|i| {
+                    ((u16::from(normal[i]) * w + u16::from(normal[i + 4]) * (64 - w) + 32) / 64) as u8
+                })
+            })
+            .collect::<Vec<u8>>()
+            .repeat(64);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&expected)),
+            "bd420f80600fc8b8fafc84e5e19d2c935738f2d08ea231b930c1ffe425cd61ea"
+        );
+        let scalar_source = image::RgbaImage::from_raw(2, 1, scalar.to_vec()).unwrap();
+        let old_scalar = legacy_model_texture(&scalar_source, 64, -1, None).into_raw();
+        let colour_expected = (0..64i32)
+            .flat_map(|x| {
+                let w = (95 - 2 * x).clamp(0, 64) as u16;
+                [200u16, 100, 50, 255].map(|v| ((v * w + 32) / 64) as u8)
+            })
+            .collect::<Vec<u8>>()
+            .repeat(64);
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let base = super::base_layer();
+            let check = |pending: &super::Pixels, expected: &[u8]| {
+                let (_, data) = pending.iter().find(|(id, _)| *id == base).unwrap();
+                let super::Opened::Pixels(raw) = data else { panic!("pending source must be RGBA8") };
+                assert_eq!(raw.as_slice(), expected);
+            };
+            check(&st.pending_pixels, &colour_expected);
+            assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&expected));
+            assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&old_scalar));
+            for channel in 0..2 {
+                check(&scene.channels[0][channel].as_ref().unwrap().pending, &old_scalar);
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE NORMAL ALPHA GPU (actual imported data controls passed)");
+        }
+        s.set_model_lights(vec![super::ModelLight {
+            x: 4.0,
+            y: 0.0,
+            z: 4.0,
+            hue: 0.0,
+            saturation: 0.0,
+            intensity: 0.6,
+        }]);
+        frame(&s, 200);
+        let before = s.model_pixels().unwrap();
+        let first = frame_pixels(&s, 200);
+        let history = || {
+            let st = s.shared.lock();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                canvas.steps_made(),
+                canvas.undo_step(),
+                canvas.redo_step(),
+                st.doc.current(),
+                st.doc.layer_panel_choices(),
+                st.color,
+            )
+        };
+        let original_history = history();
+        let mut opaque = expected.clone();
+        for p in opaque.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        assert!(s.set_model_texture(0, 3, opaque));
+        assert_eq!(frame_pixels(&s, 200), first, "raw normal alpha must not affect the actual renderer");
+        let flat = [128u8, 128, 255, 255].repeat(64 * 64);
+        assert!(s.set_model_texture(0, 3, flat));
+        assert_ne!(frame_pixels(&s, 200), first, "different RGB direction must still affect the renderer");
+        assert!(s.set_model_texture(0, 3, expected.clone()));
+        assert_eq!(frame_pixels(&s, 200), first);
+        assert_eq!(history(), original_history);
+        let after = s.model_pixels().unwrap();
+        assert_eq!(before.pixels, after.pixels);
+        assert_eq!(before.maps, after.maps);
+        assert_eq!(after.maps[0][0].as_deref(), Some(&expected));
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-normal-alpha-custody-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let raw_png = crate::project::png_of(64, 64, &expected).unwrap();
+        let former_png = crate::project::rgba_png(64, 64, &expected);
+        let former = crate::project::png_pixels(&former_png, 64, 64).unwrap();
+        assert_ne!(former, expected);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&former)),
+            "0a1b5d7d6a7d33c2fe6f64e3157784df8e65ce36d5c9c8edd0e848aa2f894d6f"
+        );
+        assert_eq!(&former[..4], &[255, 255, 255, 128]);
+        assert_eq!(&former[63 * 4..64 * 4], &[0, 0, 0, 0]);
+        let check_png = |bytes: &[u8]| {
+            assert_eq!(bytes, raw_png.as_slice());
+            assert_eq!(crate::project::png_pixels(bytes, 64, 64).unwrap(), expected);
+        };
+        let saved = at("saved");
+        s.save(saved.clone()).unwrap();
+        check_png(&std::fs::read(dir.join("saved/maps/0-normal.png")).unwrap());
+        let reopened = CanvasSession::open(saved).unwrap();
+        assert_eq!(reopened.load_model_textures(), 0);
+        {
+            let st = reopened.shared.lock();
+            assert_eq!(st.scene.as_ref().unwrap().surface_maps[0][0].as_deref(), Some(&expected));
+            assert_eq!(st.scene.as_ref().unwrap().surface_maps[0][1].as_deref(), Some(&old_scalar));
+        }
+        assert!(shown(&reopened));
+        frame(&reopened, 200);
+        assert_eq!(reopened.model_pixels().unwrap().pixels, before.pixels);
+
+        let textures = reopened.export_model_textures(at("textures")).unwrap();
+        let exported = textures.iter().find(|p| p.ends_with("-Normal.png")).unwrap();
+        check_png(&std::fs::read(exported).unwrap());
+        for (name, extension) in [("model.zip", "zip"), ("model.usdz", "usdz")] {
+            let path = at(name);
+            if extension == "zip" {
+                reopened.export_model_obj(path.clone()).unwrap();
+            } else {
+                reopened.export_model_usdz(path.clone()).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+            let file = zip.names().find(|n| n.ends_with("-normal.png")).unwrap();
+            check_png(&zip.read(file).unwrap());
+            let incoming =
+                CanvasSession::open_model(bytes.clone(), name.into(), Vec::new(), "Reimport".into(), 64).unwrap();
+            assert!(incoming.load_model_textures() >= 1);
+            let st = incoming.shared.lock();
+            assert_eq!(st.scene.as_ref().unwrap().surface_maps[0][0].as_deref(), Some(&expected));
+        }
+
+        let glb_path = at("model.glb");
+        reopened.export_model_glb(glb_path.clone()).unwrap();
+        let glb = std::fs::read(glb_path).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin = &glb[28 + json_len..];
+        let texture = doc["materials"][0]["normalTexture"]["index"].as_u64().unwrap() as usize;
+        let image = doc["textures"][texture]["source"].as_u64().unwrap() as usize;
+        let view = doc["images"][image]["bufferView"].as_u64().unwrap() as usize;
+        let start = doc["bufferViews"][view]["byteOffset"].as_u64().unwrap() as usize;
+        let len = doc["bufferViews"][view]["byteLength"].as_u64().unwrap() as usize;
+        check_png(&bin[start..start + len]);
+        eprintln!(
+            "ACTUAL NORMAL ALPHA NATIVE EXECUTED: raw RGB/A source, rendered alpha independence, save, OBJ/USDZ/GLB/texture export"
         );
     }
 
