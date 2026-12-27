@@ -2,7 +2,9 @@
 //! The objective is frequency-weighted squared Oklab distance. The
 //! representative of a fixed cluster is its actual input point nearest
 //! the weighted centroid. This is not classical unsquared PAM, nor a
-//! guarantee of globally optimal clustering or ICC-aware conversion.
+//! guarantee of globally optimal clustering. Inputs are straight sRGB8;
+//! the desktop picture owner converts supported embedded ICCs before
+//! extraction, otherwise retaining its established sRGB interpretation.
 use crate::colour_models::oklab_of;
 use menrva_engine::palette;
 use std::collections::BTreeMap;
@@ -104,7 +106,7 @@ fn select_bin_representatives<const FIXED_MEANS: bool>(pixels: &[u32], bins: &mu
     }
 }
 
-/// Actual visible source representatives. Small colour sets remain
+/// Actual admitted, interpreted sRGB pixel representatives. Small colour sets remain
 /// exact; large sets use a bounded source histogram and actual source
 /// representative for each occupied box. No per-pixel Lab storage.
 pub(crate) fn extract(pixels: &[u32], count: usize) -> Vec<u32> {

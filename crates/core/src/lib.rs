@@ -416,6 +416,7 @@ pub use crop_edit::{CropReadout, CropShown};
 pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
+pub use display_proxy::{PaletteImageColorError, palette_image_srgb};
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,

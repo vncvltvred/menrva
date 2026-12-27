@@ -59,6 +59,52 @@ pub(crate) fn srgb_icc() -> Vec<u8> {
     menrva_engine::icc::icc(Profile::Srgb)
 }
 
+/// Native perceptual-palette source admission. The palette is an sRGB
+/// RGB8 collection rather than a collection of device-code coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteImageColorError {
+    UnsupportedProfile,
+    UnverifiedStraightAlpha,
+    InvalidImage,
+    TooLarge,
+}
+impl From<Error> for PaletteImageColorError {
+    fn from(value: Error) -> Self {
+        match value {
+            Error::UnsupportedProfile => Self::UnsupportedProfile,
+            Error::InvalidImage => Self::InvalidImage,
+            Error::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+/// Convert every source pixel to an interpreted straight sRGB8 code at
+/// its original dimensions. Never reduce spatially or change the alpha
+/// admission policy. Untagged and exact built-in sRGB inputs retain the
+/// prior byte conversion. Only supported attached matrix/TRC RGB bytes
+/// are accepted; no name-based inference or profile fallback.
+pub fn palette_image_srgb(
+    picture: DynamicImage,
+    icc: Option<&[u8]>,
+    straight_alpha_verified: bool,
+) -> Result<RgbaImage, PaletteImageColorError> {
+    let Some(icc) = icc else { return Ok(picture.into_rgba8()) };
+    let source = Source::new(Some(icc), picture.color().has_color())?;
+    if source.same_srgb {
+        return Ok(picture.into_rgba8());
+    }
+    // A codec may expose alpha without establishing whether its RGB
+    // samples are associated (e.g. TIFF ExtraSamples). Do not apply a
+    // nonlinear source profile to such samples as though straight.
+    if picture.color().has_alpha() && !straight_alpha_verified {
+        return Err(PaletteImageColorError::UnverifiedStraightAlpha);
+    }
+    let most = picture.width().max(picture.height());
+    // Same bounded native PCS adapter; full-size target, no thumbnail.
+    // The desktop decoder separately keeps its original 256 MiB limit.
+    Ok(reduce(&picture, &source, most, 512 << 20)?)
+}
+
 fn target() -> Result<&'static MatrixTrcPcsRgb8, Error> {
     static TARGET: OnceLock<Option<MatrixTrcPcsRgb8>> = OnceLock::new();
     TARGET.get_or_init(|| cms::builtin(Profile::Srgb).matrix_trc_pcs_rgb8()).as_ref().ok_or(Error::UnsupportedProfile)
@@ -237,6 +283,28 @@ pub(crate) mod tests {
         assert!(p3.matrix_trc_pcs_input(256).is_none());
         assert!(output.rgb8([f64::NAN, 0.0, 0.0]).is_none());
         eprintln!("NATIVE ORIGINAL DEPTH CMS TABLES EXECUTED");
+    }
+
+    #[test]
+    fn perceptual_palette_profile_adapter_refuses_unverified_alpha_and_unsupported_profile() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(1, 1, vec![128, 160, 80, 129]).unwrap());
+        let p3 = menrva_engine::icc::icc(Profile::DisplayP3);
+        let srgb = menrva_engine::icc::icc(Profile::Srgb);
+        assert_eq!(palette_image_srgb(image.clone(), None, false).unwrap().into_raw(), [128, 160, 80, 129]);
+        assert_eq!(palette_image_srgb(image.clone(), Some(&srgb), false).unwrap().into_raw(), [128, 160, 80, 129]);
+        assert_eq!(
+            palette_image_srgb(image.clone(), Some(&p3), false),
+            Err(PaletteImageColorError::UnverifiedStraightAlpha)
+        );
+        assert_eq!(
+            palette_image_srgb(image.clone(), Some(b"unusable ICC"), true),
+            Err(PaletteImageColorError::UnsupportedProfile)
+        );
+        assert_eq!(
+            palette_image_srgb(DynamicImage::new_luma8(1, 1), Some(&p3), true),
+            Err(PaletteImageColorError::UnsupportedProfile)
+        );
+        assert_eq!(palette_image_srgb(image, Some(&p3), true).unwrap().into_raw(), [119, 161, 67, 129]);
     }
 
     #[test]

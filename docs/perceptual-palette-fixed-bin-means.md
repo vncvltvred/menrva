@@ -43,3 +43,22 @@ and [f64 total comparison](https://doc.rust-lang.org/std/primitive.f64.html#meth
 as the existing implementation. The source retains the original
 [Oklab](https://bottosson.github.io/posts/oklab/) Point transform without
 changing or approximating it.
+
+## Embedded color profiles in desktop perceptual import
+
+The opt-in desktop import now binds the decoder's reported embedded ICC to
+the same decoded pixels and converts supported RGB matrix/TRC samples through
+D50 PCS to sRGB8 at their original dimensions. Tagged RGB16 is interpreted
+at the original integer depth before the single target encoding; there is no
+spatial reduction. Unsupported attached profiles are refused instead of
+silently labeling unknown device codes as sRGB. An exact built-in sRGB tag
+or no reported attached profile retains the previous RGB8 interpretation.
+A non-sRGB profile over alpha-bearing samples whose straight alpha is not
+established by the decoder route (e.g. tagged TIFF with unknown association)
+is refused. This is not a general ICC, TIFF, or other file-metadata audit.
+
+Medoids represent actual interpreted sRGB pixel codes (including ordinary
+target-gamut clipping), not raw wide-gamut device codes, invented averages,
+physical pigments, or a display calibration. The existing straight alpha
+8-bit boundary remains alpha >128, with equal frequency weight for every
+admitted pixel. The normal legacy picture-palette action is unchanged.

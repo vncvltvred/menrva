@@ -3127,6 +3127,49 @@ mod tests {
     }
 
     #[test]
+    fn desktop_perceptual_tagged_image_palette_stores_interpreted_srgb_and_legacy_alpha_cutoff() {
+        use menrva_engine::{icc::icc, profile::Profile};
+        let file = std::env::temp_dir().join(format!(
+            "menrva-profiled-perceptual-palette-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let mut colours = Colours { palettes, ..Colours::default() };
+        colours.palettes.choose_default(1);
+        let before = colours.palettes.list();
+        let original = colours.rgb();
+        let mut bytes = Vec::new();
+        let p3 = icc(Profile::DisplayP3);
+        let mut info = png::Info::with_size(5, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = Some(std::borrow::Cow::Borrowed(&p3));
+        {
+            let mut writer = png::Encoder::with_info(&mut bytes, info).unwrap().write_header().unwrap();
+            writer
+                .write_image_data(&[
+                    128, 160, 80, 255, 255, 128, 0, 129, 0, 255, 0, 128, 0, 0, 255, 0, 64, 128, 192, 255,
+                ])
+                .unwrap();
+        }
+        colours.palette_from_picture_perceptual(&bytes);
+        let list = colours.palettes.list();
+        assert_eq!(&list[..before.len()], before.as_slice());
+        assert_eq!(list.len(), before.len() + 1);
+        let mut chosen = list.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>();
+        chosen.sort_unstable();
+        assert_eq!(chosen, [0x2082C5, 0x77A143, 0xFF7700]);
+        assert_eq!(colours.palettes.default_palette(), 1);
+        assert_eq!(colours.rgb(), original);
+        let reopen = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopen.list(), list);
+        assert_eq!(reopen.default_palette(), 1);
+        let _ = std::fs::remove_file(file);
+        eprintln!("NATIVE PERCEPTUAL TAGGED IMAGE PALETTE OWNER EXECUTED");
+    }
+
+    #[test]
     fn desktop_perceptual_image_png_and_native_palette_note_modal_owner() {
         use egui::{Event, Key, Modifiers, RawInput};
         let file = std::env::temp_dir().join(format!(

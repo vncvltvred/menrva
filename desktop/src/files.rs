@@ -986,31 +986,54 @@ fn palette_dimensions_allowed((w, h): (u32, u32)) -> bool {
     w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PALETTE_PIXELS_MAX
 }
 
-/// Exact existing straight decoded RGB/alpha bytes, with a bounded
-/// opt-in perceptual-palette decode. No implicit resize or subsampling;
-/// encoded image profiles are not normalized by this decoder.
+/// Opt-in perceptual-palette source: original dimensions, interpreted
+/// straight sRGB code/alpha. The actual decoder owns both source samples
+/// and its embedded ICC; no implicit resize or subsampling. Ordinary
+/// untagged RGB interpretations and the legacy alpha cutoff stay intact.
 pub fn picture_pixels_bounded(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    use image::ImageDecoder as _;
+    use menrva_core::PaletteImageColorError;
     let too_large =
         || tr("Image exceeds the perceptual palette size limit (32 million pixels or 128 MiB encoded).").to_owned();
     let unreadable = || tr("This picture can't be read.").to_owned();
+    let unsupported =
+        || tr("The embedded color profile cannot be converted to sRGB for a perceptual palette.").to_owned();
     if bytes.len() > PALETTE_ENCODED_MAX {
         return Err(too_large());
     }
-    let reader = || -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
-        let mut r =
-            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| unreadable())?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(32_000_000);
-        limits.max_image_height = Some(32_000_000);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        r.limits(limits);
-        Ok(r)
-    };
-    let dims = reader()?.into_dimensions().map_err(|_| unreadable())?;
+    let mut reader =
+        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| unreadable())?;
+    let format = reader.format();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_000_000);
+    limits.max_image_height = Some(32_000_000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|_| unreadable())?;
+    let dims = decoder.dimensions();
     if !palette_dimensions_allowed(dims) {
         return Err(too_large());
     }
-    let rgba = reader()?.decode().map_err(|_| unreadable())?.to_rgba8();
+    // Retain ImageReader::decode's actual decoded-buffer reservation
+    // before passing this same decoder to DynamicImage::from_decoder.
+    limits.reserve(decoder.total_bytes()).map_err(|_| too_large())?;
+    decoder.set_limits(limits).map_err(|_| unreadable())?;
+    let icc = decoder.icc_profile().map_err(|_| unsupported())?;
+    let picture = image::DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
+    if (picture.width(), picture.height()) != dims {
+        return Err(unreadable());
+    }
+    // PNG, WebP and GIF yield unassociated RGB/alpha; JPEG has no
+    // alpha. Do not promote another alpha-bearing codec's interpreted
+    // bytes through a nonlinear attached profile without that proof.
+    let straight_alpha_verified =
+        matches!(format, Some(image::ImageFormat::Png | image::ImageFormat::WebP | image::ImageFormat::Gif));
+    let rgba = menrva_core::palette_image_srgb(picture, icc.as_deref(), straight_alpha_verified).map_err(|e| match e {
+        PaletteImageColorError::UnsupportedProfile => unsupported(),
+        PaletteImageColorError::UnverifiedStraightAlpha => tr("This tagged picture has unverified straight alpha. Export a straight-alpha sRGB PNG before extracting a perceptual palette.").to_owned(),
+        PaletteImageColorError::InvalidImage => unreadable(),
+        PaletteImageColorError::TooLarge => too_large(),
+    })?;
     if !palette_dimensions_allowed(rgba.dimensions()) || rgba.dimensions() != dims {
         return Err(too_large());
     }
@@ -1021,6 +1044,151 @@ pub fn picture_pixels_bounded(bytes: &[u8]) -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod perceptual_palette_decode_tests {
     use super::*;
+    use menrva_engine::{icc::icc, profile::Profile};
+
+    fn tagged_rgba(pixels: &[[u8; 4]], profile: Option<&[u8]>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut info = png::Info::with_size(pixels.len() as u32, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = profile.map(std::borrow::Cow::Borrowed);
+        {
+            let mut writer = png::Encoder::with_info(&mut bytes, info).unwrap().write_header().unwrap();
+            writer.write_image_data(pixels.as_flattened()).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn perceptual_palette_tagged_rgb_exact_bytes_and_alpha_profile_boundary() {
+        let raw = [[128, 160, 80, 255], [255, 128, 0, 129], [0, 255, 0, 128], [0, 0, 255, 0], [64, 128, 192, 255]];
+        let srgb = icc(Profile::Srgb);
+        let p3 = icc(Profile::DisplayP3);
+        let nominal = vec![0xFF80A050, 0x81FF8000, 0x8000FF00, 0x000000FF, 0xFF4080C0];
+        for profile in [None, Some(srgb.as_slice())] {
+            assert_eq!(picture_pixels_bounded(&tagged_rgba(&raw, profile)).unwrap(), nominal);
+        }
+        let wide = tagged_rgba(&raw, Some(&p3));
+        assert_eq!(picture_pixels(&wide).unwrap(), nominal);
+        // Independent fixed-point ICC D50 matrix/TRC and target half-code
+        // thresholds. These are interpreted sRGB bytes, not input codes.
+        assert_eq!(
+            picture_pixels_bounded(&wide).unwrap(),
+            [0xFF77A143, 0x81FF7700, 0x8000FF00, 0x000000FF, 0xFF2082C5]
+        );
+        // Actual custom RGB matrix profile with exactly same display name,
+        // valid header and tag sizes; swap its R/G primary column tags.
+        // The profile's white stays the same, while its device red/green
+        // coordinates intentionally mean something different.
+        let mut custom = p3.clone();
+        let count = u32::from_be_bytes(custom[128..132].try_into().unwrap()) as usize;
+        let tag = |sig: &[u8; 4]| (0..count).map(|i| 132 + 12 * i).find(|&at| &custom[at..at + 4] == sig).unwrap();
+        let (red, green) = (tag(b"rXYZ"), tag(b"gXYZ"));
+        let red_offset: [u8; 4] = custom[red + 4..red + 8].try_into().unwrap();
+        let green_offset: [u8; 4] = custom[green + 4..green + 8].try_into().unwrap();
+        custom[red + 4..red + 8].copy_from_slice(&green_offset);
+        custom[green + 4..green + 8].copy_from_slice(&red_offset);
+        let admitted = menrva_engine::cms::IccProfile::parse_embedded_matrix_rgb(&custom).unwrap();
+        assert_eq!(admitted.name, Profile::DisplayP3.name());
+        assert_ne!(custom, p3);
+        assert_eq!(
+            picture_pixels_bounded(&tagged_rgba(&raw, Some(&custom))).unwrap(),
+            [0xFFA67E48, 0x8138FF00, 0x80FF0000, 0x000000FF, 0xFF8A3BC7]
+        );
+        let mut unsupported = p3.clone();
+        unsupported[16..20].copy_from_slice(b"CMYK");
+        let unsupported_file = tagged_rgba(&raw, Some(&unsupported));
+        use image::ImageDecoder as _;
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&unsupported_file)).unwrap();
+        assert_eq!(decoder.icc_profile().unwrap().as_deref(), Some(unsupported.as_slice()));
+        assert!(picture_pixels_bounded(&unsupported_file).is_err());
+
+        // Original 16-bit RGB before target conversion; 33024 and 33025
+        // straddle the prior RGBA8 alpha 128 / 129 admission boundary.
+        let mut png16 = Vec::new();
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Sixteen;
+        info.icc_profile = Some(std::borrow::Cow::Borrowed(&p3));
+        {
+            let mut writer = png::Encoder::with_info(&mut png16, info).unwrap().write_header().unwrap();
+            let data: Vec<u8> = [32768u16, 40992, 20633, 33024, 32768, 40992, 20633, 33025]
+                .into_iter()
+                .flat_map(u16::to_be_bytes)
+                .collect();
+            writer.write_image_data(&data).unwrap();
+        }
+        assert_eq!(picture_pixels(&png16).unwrap(), [0x8080A050, 0x8180A050]);
+        assert_eq!(picture_pixels_bounded(&png16).unwrap(), [0x8077A144, 0x8177A144]);
+        eprintln!("NATIVE PERCEPTUAL PALETTE RGB ICC ORIGINAL DEPTH AND ALPHA EXECUTED");
+    }
+
+    #[test]
+    fn perceptual_palette_tagged_tiff_refuses_unknown_alpha_without_rejecting_ordinary_sources() {
+        use image::{ImageDecoder as _, ImageEncoder as _};
+        let tiff = |data: &[u8], color, profile: Option<&[u8]>| {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut file);
+            if let Some(profile) = profile {
+                encoder.set_icc_profile(profile.to_vec()).unwrap();
+            }
+            encoder.write_image(data, 1, 1, color).unwrap();
+            file.into_inner()
+        };
+        let p3 = icc(Profile::DisplayP3);
+        let srgb = icc(Profile::Srgb);
+        for profile in [None, Some(srgb.as_slice())] {
+            let file = tiff(&[128, 160, 80, 129], image::ExtendedColorType::Rgba8, profile);
+            assert_eq!(picture_pixels_bounded(&file).unwrap(), picture_pixels(&file).unwrap());
+        }
+        let tagged = tiff(&[128, 160, 80, 129], image::ExtendedColorType::Rgba8, Some(&p3));
+        let mut decoder = image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(&tagged)).unwrap();
+        assert_eq!(decoder.icc_profile().unwrap().as_deref(), Some(p3.as_slice()));
+        assert!(decoder.color_type().has_alpha());
+        assert_eq!(
+            picture_pixels_bounded(&tagged).unwrap_err(),
+            tr(
+                "This tagged picture has unverified straight alpha. Export a straight-alpha sRGB PNG before extracting a perceptual palette."
+            )
+        );
+        let opaque = tiff(&[128, 160, 80], image::ExtendedColorType::Rgb8, Some(&p3));
+        assert_eq!(picture_pixels_bounded(&opaque).unwrap(), [0xFF77A143]);
+    }
+
+    #[test]
+    fn perceptual_palette_tagged_jpeg_uses_exact_profile_of_decoded_pixels() {
+        use image::ImageEncoder as _;
+        let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb([64, 128, 192]));
+        let target = menrva_engine::cms::builtin(Profile::Srgb);
+        for source in [Profile::Srgb, Profile::DisplayP3] {
+            let mut jpeg = vec![];
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100);
+            encoder.set_icc_profile(icc(source)).unwrap();
+            encoder.write_image(rgb.as_raw(), 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+            let raw = picture_pixels(&jpeg).unwrap();
+            let profile = menrva_engine::cms::builtin(source);
+            let expected = if source == Profile::Srgb {
+                raw.clone()
+            } else {
+                raw.iter()
+                    .map(|&p| {
+                        let [_, r, g, b] = p.to_be_bytes();
+                        let xyz = profile.to_xyz(&[r, g, b].map(|v| f64::from(v) / 255.));
+                        let bytes: Vec<u8> =
+                            target.from_xyz(xyz).into_iter().map(|v| (v * 255.).round() as u8).collect();
+                        u32::from_be_bytes([255, bytes[0], bytes[1], bytes[2]])
+                    })
+                    .collect()
+            };
+            let actual = picture_pixels_bounded(&jpeg).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), 64);
+            if source == Profile::DisplayP3 {
+                assert_ne!(actual, raw);
+            }
+        }
+    }
+
     #[test]
     fn palette_decode_bounds_and_exact_alpha() {
         assert!(palette_dimensions_allowed((8000, 4000)));
