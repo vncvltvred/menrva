@@ -11,6 +11,8 @@ mod marangoni;
 use marangoni::MarangoniPanel;
 mod sag;
 use sag::SagPanel;
+mod shrinkage;
+use shrinkage::ShrinkagePanel;
 mod uptake;
 use uptake::UptakePanel;
 mod thixotropy;
@@ -28,9 +30,10 @@ enum Page {
     Thixotropy,
     Curvature,
     Marangoni,
+    Shrinkage,
 }
 impl Page {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -40,6 +43,7 @@ impl Page {
         Self::Thixotropy,
         Self::Curvature,
         Self::Marangoni,
+        Self::Shrinkage,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -52,6 +56,7 @@ impl Page {
             Self::Thixotropy => tr("Thixotropy"),
             Self::Curvature => tr("Curvature"),
             Self::Marangoni => tr("Marangoni"),
+            Self::Shrinkage => tr("Shrinkage / restraint"),
         }
     }
 }
@@ -72,6 +77,7 @@ pub(crate) struct FilmPanel {
     thixotropy: RheologyPanel,
     curvature: CurvaturePanel,
     marangoni: MarangoniPanel,
+    shrinkage: ShrinkagePanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -94,12 +100,19 @@ impl Default for FilmPanel {
             thixotropy: RheologyPanel::default(),
             curvature: CurvaturePanel::default(),
             marangoni: MarangoniPanel::default(),
+            shrinkage: ShrinkagePanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
     }
 }
 impl FilmPanel {
+    #[cfg(test)]
+    pub(crate) fn fixture_shrinkage_evidence(
+        &self,
+    ) -> (lab::shrinkage::ComparisonInput, Result<lab::shrinkage::Comparison, lab::shrinkage::Error>) {
+        self.shrinkage.evidence()
+    }
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         ui.heading(tr("Paint Film Lab"));
         ui.label(tr("Controlled hypothetical optical and virtual material studies, not measured artist pigments, actual film chemistry or a calibrated display. No changes to the painting."));
@@ -131,6 +144,7 @@ impl FilmPanel {
             Page::Thixotropy => self.thixotropy.show(ui),
             Page::Curvature => self.curvature.show(ui),
             Page::Marangoni => self.marangoni.show(ui),
+            Page::Shrinkage => self.shrinkage.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -377,6 +391,7 @@ mod tests {
         let rheology_before = panel.thixotropy.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
+        let shrinkage_before = panel.shrinkage.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
@@ -391,6 +406,7 @@ mod tests {
             Page::Thixotropy,
             Page::Curvature,
             Page::Marangoni,
+            Page::Shrinkage,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -425,6 +441,11 @@ mod tests {
                 panel.marangoni.evidence(),
                 marangoni_before,
                 "navigation does not advance or reconfigure the detached surface tracer study"
+            );
+            assert_eq!(
+                panel.shrinkage.evidence(),
+                shrinkage_before,
+                "navigation does not reconfigure the detached elastic film"
             );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();

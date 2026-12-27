@@ -1499,6 +1499,112 @@ mod tests {
     }
 
     #[test]
+    fn scientific_atelier_native_shrinkage_comparison_keeps_canvas_and_curing_proposal_independent() {
+        use crate::oil_curing_panel::{FixtureAction, Sample};
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let session = CanvasSession::new(64, 64);
+        let before = session.info();
+        let edits = session.edits();
+        let layers = session.layers();
+        let colour = session.color();
+        let brush = session.current_brush();
+        let mut studio = Atelier::default();
+        studio.tab = Tab::Reference;
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3000.));
+        let mut time = 0.;
+        let mut frame = |a: &mut Atelier, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    assert!(!a.show(ui.ctx(), &session, None))
+                });
+            out.textures_delta.clear();
+            out
+        };
+        fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        let visible = |out: &egui::FullOutput, words: &str| {
+            out.shapes.iter().find_map(|s| find(&s.shape, words).filter(|p| s.clip_rect.contains(*p)))
+        };
+        let click = |a: &mut Atelier, at: Pos2, frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(a, pointer(true));
+            frame(a, pointer(false));
+            frame(a, vec![])
+        };
+        let click_label =
+            |a: &mut Atelier, words: &str, frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+                let out = frame(a, vec![]);
+                let at = visible(&out, words).unwrap_or_else(|| panic!("actual study control not visible: {words}"));
+                click(a, at, frame)
+            };
+        frame(&mut studio, vec![]);
+        click_label(&mut studio, Tab::Curing.name(), &mut frame);
+        assert_eq!(studio.tab, Tab::Curing);
+        studio.curing.fixture_advance(24 * menrva_core::oil_curing::TICKS_PER_MODEL_HOUR);
+        frame(&mut studio, vec![]);
+        let at = studio.curing.fixture_action_rect(FixtureAction::Prepare(Sample::A)).unwrap().center();
+        click(&mut studio, at, &mut frame);
+        let proposal = studio.curing.prepared_proposal().expect("actual prepared A");
+        click_label(&mut studio, Tab::Film.name(), &mut frame);
+        assert_eq!(studio.tab, Tab::Film);
+        let initial = studio.film.fixture_shrinkage_evidence();
+        let out = click_label(&mut studio, tr("Shrinkage / restraint"), &mut frame);
+        for name in [
+            "Free film · no backing or frame",
+            "Bonded pair · no frame",
+            "Bonded pair · compliant frame",
+            "Bonded pair · fixed reference",
+        ] {
+            assert!(visible(&out, tr(name)).is_some(), "actual same-film comparison row {name}");
+        }
+        assert_eq!(studio.film.fixture_shrinkage_evidence(), initial);
+        click_label(&mut studio, tr("Match backing to film"), &mut frame);
+        let modified = studio.film.fixture_shrinkage_evidence();
+        assert_ne!(modified, initial);
+        assert_eq!(modified.1.unwrap().bonded.film.force, 0.);
+        click_label(&mut studio, Tab::Curing.name(), &mut frame);
+        assert_eq!(studio.curing.prepared_proposal(), Some(proposal));
+        click_label(&mut studio, Tab::Film.name(), &mut frame);
+        assert_eq!(studio.film.fixture_shrinkage_evidence(), modified);
+        click_label(&mut studio, tr("Reset shrinkage example"), &mut frame);
+        assert_eq!(studio.film.fixture_shrinkage_evidence(), initial);
+        assert_eq!(studio.curing.prepared_proposal(), Some(proposal));
+        assert!(studio.read.is_none() && studio.snapshot.is_none(), "no artwork read in a detached comparison");
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.can_undo, after.can_redo),
+            (before.revision, before.can_undo, before.can_redo)
+        );
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), colour);
+        assert_eq!(session.current_brush(), brush);
+        assert!(session.wet_material_settings().is_none());
+        assert!(session.wet_cure_settings().is_none());
+        assert!(session.wet_cohort_receipt().is_none());
+        assert!(session.wet_material_receipt().is_none());
+    }
+
+    #[test]
     fn scientific_atelier_backings_actual_tab_reads_reference_without_artwork_mutation() {
         use egui::{Event, Modifiers, PointerButton, RawInput};
         let session = CanvasSession::new(64, 64);

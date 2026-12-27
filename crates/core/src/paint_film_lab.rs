@@ -10,6 +10,8 @@ pub mod curvature;
 pub mod marangoni;
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
+/// Detached virtual elastic shrinkage and restraint comparison.
+pub mod shrinkage;
 /// Independent reversible structure/viscosity history study.
 pub mod thixotropy;
 /// Detached finite-source capillary uptake comparison.
