@@ -52,6 +52,39 @@ private func level(_ v: Float) -> String {
     v <= 0 ? tr("None") : v >= 1 ? tr("Max") : "\(Int((v * 100).rounded()))%"
 }
 
+/// The view's drag translation is relative to the original touch (points).
+/// Retain the strict Manhattan click slop, but when it is crossed, send the
+/// whole unsent translation and then only increments. Pinch/cancellation
+/// suppresses this exact grab until another gesture begins.
+struct LightingStudioDrag {
+    private let slop: CGFloat
+    private var last = CGSize.zero
+    private var travelled: CGFloat = 0
+    private var suppressed: Bool
+
+    init(slop: CGFloat, suppressed: Bool = false) {
+        self.slop = slop
+        self.suppressed = suppressed
+    }
+
+    var tap: Bool { !suppressed && travelled <= slop }
+
+    mutating func suppress() {
+        suppressed = true
+    }
+
+    mutating func advance(_ at: CGSize) -> CGSize? {
+        guard !suppressed else { return nil }
+        let moved = CGSize(width: at.width - last.width, height: at.height - last.height)
+        last = at
+        let before = travelled
+        travelled += abs(moved.width) + abs(moved.height)
+        guard travelled > slop else { return nil }
+        let due = before <= slop ? at : moved
+        return due == .zero ? nil : due
+    }
+}
+
 /// The Lighting Studio over a model: its bar (Cancel, Add Light, Environment and Done), the model
 /// on its floor among its lights, seen through the studio's camera, which a finger takes round the
 /// model and two fingers nearer; a light's cube is dragged across the view, and tapped, its
@@ -68,63 +101,81 @@ struct LightingStudio: View {
     // what was open
     @State private var touching = false
     @State private var grabbed: Int?
-    @State private var last = CGSize.zero
-    @State private var travelled: CGFloat = 0
+    @State private var dragPath = LightingStudioDrag(slop: touchSlop)
     @State private var closing = false
     @State private var pinch: CGFloat?
+    @GestureState private var dragActive = false
+    @GestureState private var magnifying = false
 
     private var scene: ModelScene { model.scene }
+
+    private func moveDrag(_ translation: CGSize) {
+        if pinch != nil || magnifying {
+            dragPath.suppress()
+        }
+        guard !closing, let moved = dragPath.advance(translation) else { return }
+        if let grabbed {
+            scene.moveLight(grabbed, by: moved)
+        } else {
+            scene.studioTurn(by: moved)
+        }
+    }
+
+    private func clearDrag() {
+        touching = false
+        grabbed = nil
+        closing = false
+    }
 
     private var view: some View {
         Color.clear
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($dragActive) { _, active, _ in active = true }
                     .onChanged { drag in
                         if !touching {
                             touching = true
-                            last = .zero
-                            travelled = 0
+                            dragPath = LightingStudioDrag(slop: touchSlop, suppressed: pinch != nil || magnifying)
                             // a touch with a popover open only closes it
                             closing = environmentOpen || lightOpen != nil
                             environmentOpen = false
                             lightOpen = nil
                             grabbed = closing ? nil : scene.lightAt(drag.startLocation)
                         }
-                        let moved = CGSize(width: drag.translation.width - last.width, height: drag.translation.height - last.height)
-                        last = drag.translation
-                        guard !closing, pinch == nil else { return }
-                        // still for a tap until it goes past the slop
-                        let before = travelled
-                        travelled += abs(moved.width) + abs(moved.height)
-                        if travelled > touchSlop, before.isFinite {
-                            if let grabbed {
-                                scene.moveLight(grabbed, by: moved)
-                            } else {
-                                scene.studioTurn(by: moved)
-                            }
-                        }
+                        moveDrag(drag.translation)
                     }
-                    .onEnded { _ in
-                        if !closing, let grabbed, travelled <= touchSlop {
+                    .onEnded { drag in
+                        guard touching else { return }
+                        // The last delta can arrive on the ended gesture itself.
+                        moveDrag(drag.translation)
+                        if !closing, let grabbed, dragPath.tap {
                             lightOpen = grabbed
                         }
-                        touching = false
-                        grabbed = nil
+                        clearDrag()
                     }
             )
             .simultaneousGesture(
                 // two fingers: nearer or farther, never a tap
                 MagnifyGesture()
+                    .updating($magnifying) { _, active, _ in active = true }
                     .onChanged { value in
+                        dragPath.suppress()
                         if let pinch, pinch > 0 {
                             scene.studioZoom(value.magnification / pinch)
                         }
                         pinch = value.magnification
-                        travelled = .infinity
                     }
                     .onEnded { _ in pinch = nil }
             )
+            // GestureState also resets if SwiftUI cancels a touch instead of ending it.
+            // Do not let that touch open a light or own another drag.
+            .onChange(of: dragActive) { _, active in
+                if !active { clearDrag() }
+            }
+            .onChange(of: magnifying) { _, active in
+                if !active { pinch = nil }
+            }
     }
 
     private func pill(_ label: String, width: CGFloat, lit: Bool, action: @escaping () -> Void) -> some View {
