@@ -50,7 +50,11 @@ pub(crate) struct ReferenceLab {
     optical: optical::OpticalState,
     cache: Option<(u32, HarmonyKind, Option<Anchor>)>,
     #[cfg(test)]
+    nearest_searches: usize,
+    #[cfg(test)]
     toggle_rect: Option<Rect>,
+    #[cfg(test)]
+    harmony_rect: Option<Rect>,
     #[cfg(test)]
     layer_rect: Option<Rect>,
     #[cfg(test)]
@@ -72,7 +76,11 @@ impl Default for ReferenceLab {
             optical: optical::OpticalState::default(),
             cache: None,
             #[cfg(test)]
+            nearest_searches: 0,
+            #[cfg(test)]
             toggle_rect: None,
+            #[cfg(test)]
+            harmony_rect: None,
             #[cfg(test)]
             layer_rect: None,
             #[cfg(test)]
@@ -153,8 +161,23 @@ impl ReferenceLab {
         }
     }
     fn sync(&mut self, rgb: u32, kind: HarmonyKind) {
-        if self.cache.as_ref().is_some_and(|(c, k, _)| *c == rgb && *k == kind) {
+        // The nearest display anchor and its exact ΔE depend only on the
+        // exact RGB code and immutable atlas. A new harmony pattern changes
+        // only its discrete page targets, not this nearest-color search.
+        if let Some((cached_rgb, cached_kind, anchor)) = self.cache.as_mut()
+            && *cached_rgb == rgb
+        {
+            if *cached_kind != kind {
+                *cached_kind = kind;
+                if let Some(a) = anchor {
+                    a.targets = harmony_targets(a.index, pattern(kind));
+                }
+            }
             return;
+        }
+        #[cfg(test)]
+        {
+            self.nearest_searches += 1;
         }
         let anchor = nearest(rgb).map(|(index, difference)| Anchor {
             index,
@@ -183,7 +206,12 @@ impl ReferenceLab {
             ui.set_max_width(rect.width());
             ui.set_min_width(rect.width());
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(self.view == View::Harmony, tr("Munsell")).clicked() {
+                let harmony = ui.selectable_label(self.view == View::Harmony, tr("Munsell"));
+                #[cfg(test)]
+                {
+                    self.harmony_rect = Some(harmony.rect);
+                }
+                if harmony.clicked() {
                     self.view = View::Harmony;
                 }
                 let layer = ui.selectable_label(self.view == View::Layer, tr("Layer study"));
@@ -373,6 +401,108 @@ mod tests {
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
     }
+    #[test]
+    fn native_harmony_pattern_reuses_exact_rgb_anchor_without_crossing_optical_context() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut lab = ReferenceLab::default();
+        lab.open = true;
+        let rect = Rect::from_min_size(pos2(16., 16.), vec2(490., 654.));
+        let mut step = 0;
+        let mut run = |lab: &mut ReferenceLab, rgb, kind, canvas, secondary, events: Vec<Event>| {
+            step += 1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 700.))),
+                time: Some(f64::from(step) / 60.),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.clone().run_ui(raw, |ui| lab.show(ui, rect, rgb, kind, canvas, secondary));
+            out.textures_delta.clear();
+        };
+        let rgb = 0x35547b;
+        let (id, difference) = nearest(rgb).expect("embedded atlas required");
+        assert!(chips()[id].hue.is_some());
+        let exact = |lab: &ReferenceLab, rgb: u32, kind: HarmonyKind, expected_searches: usize| {
+            let expected = nearest(rgb).expect("actual direct atlas lookup");
+            let (current, selected, anchor) = lab.cache.as_ref().unwrap();
+            let anchor = anchor.as_ref().expect("real anchor");
+            assert_eq!((*current, *selected), (rgb, kind));
+            assert_eq!(anchor.index, expected.0);
+            assert_eq!(anchor.difference.to_bits(), expected.1.to_bits());
+            assert_eq!(anchor.targets, harmony_targets(expected.0, pattern(kind)));
+            assert_eq!(lab.last, Some(Report::Harmony { anchor: Some(expected.0), targets: anchor.targets.clone() }));
+            assert_eq!(lab.nearest_searches, expected_searches);
+        };
+        // The same actual shown RGB through all five distinct harmony selections,
+        // plus independently changing canvas/backing/secondary context inputs.
+        for (i, kind) in HarmonyKind::ALL.into_iter().enumerate() {
+            run(&mut lab, rgb, kind, Some((0x111111 * i as u32, i % 2 == 0)), Some(0x880000 + i as u32), vec![]);
+            exact(&lab, rgb, kind, 1);
+        }
+        run(&mut lab, rgb, HarmonyKind::Complementary, None, None, vec![]);
+        exact(&lab, rgb, HarmonyKind::Complementary, 1);
+        let candidates = chips().iter().filter(|c| c.in_gamut).count();
+        assert!(candidates > 1000);
+
+        // Actual native tab clicks. Layer and optical context own their own
+        // displayed colors, opacity and pinning; they must not call or overwrite
+        // the harmony cache when their inputs change.
+        let other = 0xa94317;
+        let layer = lab.layer_rect.unwrap().center();
+        for events in [pointer(layer, true), pointer(layer, false), vec![]] {
+            run(&mut lab, rgb, HarmonyKind::Complementary, Some((0xabcdef, true)), None, events);
+        }
+        assert_eq!(lab.view, View::Layer);
+        run(&mut lab, other, HarmonyKind::Triadic, Some((0x123456, false)), Some(0x987654), vec![]);
+        assert_eq!(lab.last, compare_over(other, 0x123456, 50).map(Report::Layer));
+        assert_eq!(lab.nearest_searches, 1);
+        assert_eq!(lab.cache.as_ref().unwrap().0, rgb);
+        let optics = lab.optics_rect.unwrap().center();
+        for events in [pointer(optics, true), pointer(optics, false), vec![]] {
+            run(&mut lab, other, HarmonyKind::Triadic, Some((0xcc4411, true)), Some(0x1100ff), events);
+        }
+        assert_eq!(lab.view, View::Optics);
+        assert!(matches!(lab.optical.last.as_ref(), Some(optical::Report::Context { target, .. }) if *target == other));
+        run(&mut lab, 0x224466, HarmonyKind::Tetradic, Some((0x556677, false)), None, vec![]);
+        assert!(matches!(lab.optical.last.as_ref(), Some(optical::Report::Context { target, .. }) if *target == other));
+        assert_eq!(lab.nearest_searches, 1);
+        assert_eq!(lab.cache.as_ref().unwrap().0, rgb);
+        let harmony = lab.harmony_rect.unwrap().center();
+        for events in [pointer(harmony, true), pointer(harmony, false), vec![]] {
+            run(&mut lab, rgb, HarmonyKind::Tetradic, None, None, events);
+        }
+        assert_eq!(lab.view, View::Harmony);
+        exact(&lab, rgb, HarmonyKind::Tetradic, 1);
+        let anchor = lab.cache.as_ref().unwrap().2.as_ref().unwrap();
+        assert_eq!(anchor.difference.to_bits(), difference.to_bits());
+
+        // A genuinely different RGB can map to the same atlas chip. Its ΔE
+        // still must be recomputed from that exact RGB, not cached by chip ID.
+        let adjacent = (0..24)
+            .map(|bit| rgb ^ (1u32 << bit))
+            .find(|&c| nearest(c).is_some_and(|(i, d)| i == id && d.to_bits() != difference.to_bits()))
+            .expect("actual different RGB sharing the same atlas anchor");
+        run(&mut lab, adjacent, HarmonyKind::Analogous, None, None, vec![]);
+        exact(&lab, adjacent, HarmonyKind::Analogous, 2);
+        run(&mut lab, adjacent, HarmonyKind::Triadic, None, None, vec![]);
+        exact(&lab, adjacent, HarmonyKind::Triadic, 2);
+
+        // Neutral None targets are a valid cached result, not a cue to repeat
+        // a nearest-color scan for each alternative pattern.
+        run(&mut lab, 0, HarmonyKind::Complementary, None, None, vec![]);
+        exact(&lab, 0, HarmonyKind::Complementary, 3);
+        assert!(lab.cache.as_ref().unwrap().2.as_ref().unwrap().targets.is_none());
+        run(&mut lab, 0, HarmonyKind::SplitComplementary, None, None, vec![]);
+        exact(&lab, 0, HarmonyKind::SplitComplementary, 3);
+        // Bounded single RGB ownership: genuinely change back, scan once.
+        run(&mut lab, rgb, HarmonyKind::SplitComplementary, None, None, vec![]);
+        exact(&lab, rgb, HarmonyKind::SplitComplementary, 4);
+        eprintln!(
+            "NATIVE HARMONY RGB/cache owner: {candidates} in-gamut candidates per actual nearest search; four distinct-source admissions, no extra pattern/context scans"
+        );
+    }
+
     #[test]
     fn colour_education_native_harmony_and_layer_lab_leave_actual_document_unchanged() {
         let ctx = Context::default();
