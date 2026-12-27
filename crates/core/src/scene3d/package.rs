@@ -130,7 +130,7 @@ pub(crate) fn open(path: &Path) -> Result<Arc<CanvasSession>, MobileError> {
     let has: Vec<[bool; 5]> = (0..places.len()).map(has).collect();
     let about = package.about;
     let pending = own.take_pending();
-    let session = CanvasSession::with_document(own.doc, about.name, Vec::new());
+    let session = CanvasSession::with_document_title(own.doc, about.name, about.generated_untitled, Vec::new());
     {
         let mut st = session.shared.lock();
         st.pending_pixels = pending;

@@ -118,7 +118,7 @@ impl Shared {
             CanvasSession::open(dir.to_string_lossy().into_owned())
         } else {
             let st = self.lock();
-            Ok(CanvasSession::with_document(st.doc.clone(), st.name.clone(), Vec::new()))
+            Ok(CanvasSession::with_document_title(st.doc.clone(), st.name.clone(), st.generated_untitled, Vec::new()))
         };
         let fresh = match fresh {
             Ok(fresh) => fresh,

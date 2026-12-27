@@ -1173,7 +1173,9 @@ impl CanvasSession {
                 set.fill = fill;
             }
         }
-        let session = CanvasSession::with_document(empty_texture(side), name, own);
+        let generated = name.trim().is_empty();
+        let name = if generated { crate::tr(crate::DEFAULT_NAME).to_owned() } else { name };
+        let session = CanvasSession::with_document_title(empty_texture(side), name, generated, own);
         session.shared.lock().scene = Some(Box::new(scene));
         Ok(session)
     }

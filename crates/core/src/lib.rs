@@ -26,6 +26,7 @@ mod app_log;
 mod app_values;
 #[cfg(test)]
 mod artwork_size_tests;
+mod artwork_title;
 mod auto_bars;
 #[cfg(test)]
 mod autosave_hold_tests;
@@ -1267,8 +1268,10 @@ pub(crate) struct State {
     pending_doc: Option<Document>,
     /// What undo calls that change.
     pending_name: Option<String>,
-    /// The artwork's title.
+    /// The artwork's stored title, also used by export/file naming.
     pub(crate) name: String,
+    /// Only explicitly generated untitled names have a localized display projection.
+    pub(crate) generated_untitled: bool,
     /// What the artwork keeps about itself: when it was made, strokes, time spent, its author.
     pub(crate) info: project::ArtworkInfo,
     /// Since when time on the artwork counts, while it does (see [`CanvasSession::set_tracking`]):
@@ -3957,22 +3960,33 @@ impl CanvasSession {
     #[uniffi::constructor]
     pub fn new(width: u32, height: u32) -> Arc<CanvasSession> {
         let most = menrva_engine::document::canvas_edge_most();
-        CanvasSession::with_document(
+        CanvasSession::with_document_title(
             Document::new(width.min(most), height.min(most)),
             DEFAULT_NAME.to_owned(),
+            true,
             Vec::new(),
         )
     }
 }
 
 /// What a new artwork is called.
-pub(crate) const DEFAULT_NAME: &str = "Untitled Artwork";
+pub(crate) const DEFAULT_NAME: &str = crate::message!("Untitled Artwork");
 
 impl CanvasSession {
     /// A session on `doc`, with saved pixels for its layers.
     pub(crate) fn with_document(
         doc: Document,
         name: String,
+        pixels: Vec<(menrva_engine::document::LayerId, Vec<u8>)>,
+    ) -> Arc<CanvasSession> {
+        Self::with_document_title(doc, name, false, pixels)
+    }
+
+    /// Internal constructor carrying explicit name origin, never inferred from a translated label.
+    pub(crate) fn with_document_title(
+        doc: Document,
+        name: String,
+        generated_untitled: bool,
         pixels: Vec<(menrva_engine::document::LayerId, Vec<u8>)>,
     ) -> Arc<CanvasSession> {
         #[cfg(test)]
@@ -4206,6 +4220,7 @@ impl CanvasSession {
             opening: None,
             turn: None,
             name,
+            generated_untitled,
             pending_pixels: project::opened(pixels),
             canvas_failed: false,
             pixels_lost: false,

@@ -462,6 +462,40 @@ mod tests {
     }
 
     #[test]
+    fn only_explicitly_generated_artwork_titles_follow_real_catalog_switches() {
+        let raw = crate::DEFAULT_NAME;
+        let generated = crate::CanvasSession::new(8, 8);
+        let authored = crate::CanvasSession::new_custom(8, 8, 72., vec![1., 1., 1.], true, raw.to_owned());
+        let cases = ["en", "zh-Hans", "de", "en"];
+        let mut projections = Vec::new();
+        for language in cases {
+            let languages = [language_tag(language)];
+            let localized = catalogs(&languages, CATALOGS).find_map(|(_, messages)| {
+                messages.iter().find_map(|&(key, value)| (key == raw).then_some(value))
+            }).unwrap_or(raw);
+            let title = |s: &crate::CanvasSession| {
+                let state = s.shared.lock();
+                crate::artwork_title::display_with_default(&state.name, state.generated_untitled, localized).to_owned()
+            };
+            assert_eq!(generated.name(), raw);
+            assert_eq!(authored.name(), raw);
+            assert_eq!(title(&authored), raw);
+            assert_eq!(title(&generated), localized);
+            projections.push(title(&generated));
+        }
+        assert_eq!(projections[0], raw);
+        assert_eq!(projections[3], raw);
+        assert_ne!(projections[1], raw);
+        assert_ne!(projections[2], raw);
+        // Refuse missing/stale raw receipts; never infer from an existing translation.
+        for name in [raw, projections[1].as_str(), projections[2].as_str()] {
+            assert!(!crate::artwork_title::generated(name, None));
+            assert!(crate::artwork_title::generated(name, Some(name)));
+        }
+        assert!(!crate::artwork_title::generated("custom", Some(raw)));
+    }
+
+    #[test]
     fn locale_chain_prefers_region_and_respects_english_fallback() {
         let tags = ["es_MX.UTF-8", "en-GB", "de"].map(language_tag);
         let available: &[Catalog] =

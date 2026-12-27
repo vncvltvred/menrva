@@ -392,11 +392,11 @@ pub fn open(path:&Path,file_name:&str)->Result<Arc<CanvasSession>>{
     let mut doc=Document::from_layers(stack.w,stack.h,into.layers.clone(),selected);
     if doc.layers()!=into.layers.as_slice()||doc.current()!=selected{return Err(unsupported());}
     doc.background_visible=false;doc.dpi=stack.dpi as f32;
-    let name=stack.title.unwrap_or_else(||{
-        let n=file_name.trim().chars().take(256).collect::<String>();
-        if n.is_empty(){crate::tr("Untitled Artwork").to_owned()}else{n}
-    });
-    Ok(CanvasSession::with_document(doc,name,into.pixels))
+    let (name,generated)=match stack.title{
+        Some(title)=>(title,false),
+        None=>crate::artwork_title::normalized(file_name,crate::tr(crate::DEFAULT_NAME)),
+    };
+    Ok(CanvasSession::with_document_title(doc,name,generated,into.pixels))
 }
 
 fn xml_name(s:&str)->String{

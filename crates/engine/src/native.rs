@@ -78,6 +78,8 @@ pub struct Imported {
     /// Paint layers' pixels (premultiplied RGBA) and masks' (grey in every channel, opaque), by id.
     pub pixels: Vec<(LayerId, Vec<u8>)>,
     pub name: String,
+    /// True only when the input package itself supplied no usable title.
+    pub generated_untitled: bool,
     pub author: String,
     pub strokes: u64,
     pub tracked_seconds: f64,
@@ -108,6 +110,7 @@ pub enum ReadError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct About {
     pub name: String,
+    pub generated_untitled: bool,
     pub author: String,
     pub strokes: u64,
     pub tracked_seconds: f64,
@@ -119,8 +122,11 @@ pub struct About {
 fn about(root: &Object<'_>, zip: &ZipReader<'_>) -> About {
     let seconds = root.real("SilicaDocumentTrackedTimeKey").filter(|t| t.is_finite() && *t >= 0.0);
     let picture = zip.read(REFERENCE_PICTURE).or_else(|| zip.read("ReferenceImage.png"));
+    let named = root.string("name").filter(|n| !n.trim().is_empty());
+    let generated_untitled = named.is_none();
     About {
-        name: root.string("name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled Artwork".to_owned()),
+        name: named.unwrap_or_else(|| "Untitled Artwork".to_owned()),
+        generated_untitled,
         author: root.string("authorName").unwrap_or_default(),
         strokes: root.int("strokeCount").and_then(|s| u64::try_from(s).ok()).unwrap_or(0),
         tracked_seconds: seconds.unwrap_or(0.0),
@@ -238,8 +244,8 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
         document.animation = Some(a);
     }
     let document = document.repaired();
-    let About { name, author, strokes, tracked_seconds, reference, reference_picture } = about(&root, &zip);
-    Ok(Imported { document, pixels, name, author, strokes, tracked_seconds, reference, reference_picture })
+    let About { name, generated_untitled, author, strokes, tracked_seconds, reference, reference_picture } = about(&root, &zip);
+    Ok(Imported { document, pixels, name, generated_untitled, author, strokes, tracked_seconds, reference, reference_picture })
 }
 
 /// The canvas's animation settings, if Animation or Page Assist is on: older files say whether

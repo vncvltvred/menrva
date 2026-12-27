@@ -146,8 +146,8 @@ fn from_tagged(image:ThumbnailImage,name:&str,source:&Source)->Result<Arc<Canvas
     // hidden RGB at zero alpha and quantizes low-coverage samples.
     doc.background_visible=false;
     let id=doc.current();
-    let name=if name.trim().is_empty(){"Untitled Artwork".into()}else{name.trim().chars().take(256).collect()};
-    Ok(CanvasSession::with_document(doc,name,vec![(id,pixels)]))
+    let (name,generated)=crate::artwork_title::normalized(name,crate::DEFAULT_NAME);
+    Ok(CanvasSession::with_document_title(doc,name,generated,vec![(id,pixels)]))
 }
 /// Actual desktop ordinary artwork import, not palette/reference decoding.
 pub fn open(path:&Path,name:&str)->Result<Arc<CanvasSession>,String>{

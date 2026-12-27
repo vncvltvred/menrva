@@ -259,6 +259,13 @@ struct ArtworkFile {
     format: String,
     version: u32,
     name: String,
+    /// Local provenance only: the raw generated untitled name, not an inference from its words.
+    #[serde(
+        default,
+        deserialize_with = "crate::artwork_title::deserialize_receipt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    generated_untitled_name: Option<String>,
     document: Document,
     /// The layers with paint kept off the canvas, and the hash its file is named by (see
     /// [`outside_path`]): none unless the setting kept some, so the file is as it was without it.
@@ -845,6 +852,7 @@ impl crate::State {
             format: FORMAT.to_owned(),
             version: VERSION,
             name: self.name.clone(),
+            generated_untitled_name: crate::artwork_title::receipt(&self.name, self.generated_untitled),
             document: self.doc.clone(),
             outside: Vec::new(),
             rough: self.laid_beside.rough_layers(),
@@ -2251,62 +2259,38 @@ impl CanvasSession {
         background_visible: bool,
         name: String,
     ) -> Arc<CanvasSession> {
-        let most = menrva_engine::document::canvas_edge_most();
-        let mut doc = Document::new(width.clamp(1, most), height.clamp(1, most));
-        doc.dpi = dpi;
-        if let [r, g, b] = background[..] {
-            doc.background = [r, g, b];
-        }
-        doc.background_visible = background_visible;
-        let name = if name.trim().is_empty() {
-            "Untitled Artwork".to_owned()
-        } else {
-            name.trim().chars().take(256).collect()
-        };
-        CanvasSession::with_document(doc.repaired(), name, Vec::new())
+        let (name, generated) = crate::artwork_title::normalized(&name, crate::DEFAULT_NAME);
+        custom_canvas_with_title(width, height, dpi, background, background_visible, name, generated)
+    }
+
+    /// New unnamed artwork from a preset. Keep the creation-language raw name for exports but
+    /// display the generated title in the current language thereafter.
+    #[uniffi::constructor]
+    pub fn new_custom_untitled(
+        width: u32,
+        height: u32,
+        dpi: f32,
+        background: Vec<f32>,
+        background_visible: bool,
+    ) -> Arc<CanvasSession> {
+        custom_canvas_with_title(
+            width, height, dpi, background, background_visible,
+            crate::tr(crate::DEFAULT_NAME).to_owned(), true,
+        )
     }
 
     /// A new artwork the size of `image` (straight RGBA8), the picture as its one layer; scaled
     /// down to fit if it is larger than a canvas may be here.
     #[uniffi::constructor]
     pub fn from_image(image: crate::layers::ThumbnailImage, name: String) -> Arc<CanvasSession> {
-        let (sw, sh) = (image.width.max(1), image.height.max(1));
-        let mut pixels = image.rgba;
-        pixels.resize(sw as usize * sh as usize * 4, 0);
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = u16::from(px[3]);
-            for c in px.iter_mut().take(3) {
-                *c = ((u16::from(*c) * a + 127) / 255) as u8;
-            }
-        }
-        let most = menrva_engine::document::canvas_edge_most();
-        let (w, h) = if sw.max(sh) > most {
-            let k = most as f32 / sw.max(sh) as f32;
-            let side = |v: u32| ((v as f32 * k).round() as u32).clamp(1, most);
-            let (w, h) = (side(sw), side(sh));
-            let to_old = menrva_engine::geom::Affine {
-                a: sw as f32 / w as f32,
-                d: sh as f32 / h as f32,
-                ..menrva_engine::geom::Affine::IDENTITY
-            };
-            pixels = menrva_engine::crop::resample(
-                &pixels,
-                sw,
-                sh,
-                &menrva_engine::crop::Crop { width: w, height: h, to_old },
-            );
-            (w, h)
-        } else {
-            (sw, sh)
-        };
-        let doc = Document::new(w, h);
-        let layer = doc.current();
-        let name = if name.trim().is_empty() {
-            "Untitled Artwork".to_owned()
-        } else {
-            name.trim().chars().take(256).collect()
-        };
-        CanvasSession::with_document(doc, name, vec![(layer, pixels)])
+        let (name, generated) = crate::artwork_title::normalized(&name, crate::DEFAULT_NAME);
+        picture_with_title(image, name, generated)
+    }
+
+    /// A genuinely unnamed picture (for instance, from the clipboard). No filename is inferred.
+    #[uniffi::constructor]
+    pub fn from_image_untitled(image: crate::layers::ThumbnailImage) -> Arc<CanvasSession> {
+        picture_with_title(image, crate::tr(crate::DEFAULT_NAME).to_owned(), true)
     }
 
     /// Opens an artwork saved with [`CanvasSession::save`].
@@ -2324,6 +2308,60 @@ impl CanvasSession {
     pub fn open_to_read(dir: String) -> Result<Arc<CanvasSession>, MobileError> {
         CanvasSession::open_for(dir, false)
     }
+}
+
+fn custom_canvas_with_title(
+    width: u32,
+    height: u32,
+    dpi: f32,
+    background: Vec<f32>,
+    background_visible: bool,
+    name: String,
+    generated: bool,
+) -> Arc<CanvasSession> {
+    let most = menrva_engine::document::canvas_edge_most();
+    let mut doc = Document::new(width.clamp(1, most), height.clamp(1, most));
+    doc.dpi = dpi;
+    if let [r, g, b] = background[..] {
+        doc.background = [r, g, b];
+    }
+    doc.background_visible = background_visible;
+    CanvasSession::with_document_title(doc.repaired(), name, generated, Vec::new())
+}
+
+fn picture_with_title(image: crate::layers::ThumbnailImage, name: String, generated: bool) -> Arc<CanvasSession> {
+    let (sw, sh) = (image.width.max(1), image.height.max(1));
+    let mut pixels = image.rgba;
+    pixels.resize(sw as usize * sh as usize * 4, 0);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        for c in px.iter_mut().take(3) {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    let most = menrva_engine::document::canvas_edge_most();
+    let (w, h) = if sw.max(sh) > most {
+        let k = most as f32 / sw.max(sh) as f32;
+        let side = |v: u32| ((v as f32 * k).round() as u32).clamp(1, most);
+        let (w, h) = (side(sw), side(sh));
+        let to_old = menrva_engine::geom::Affine {
+            a: sw as f32 / w as f32,
+            d: sh as f32 / h as f32,
+            ..menrva_engine::geom::Affine::IDENTITY
+        };
+        pixels = menrva_engine::crop::resample(
+            &pixels,
+            sw,
+            sh,
+            &menrva_engine::crop::Crop { width: w, height: h, to_old },
+        );
+        (w, h)
+    } else {
+        (sw, sh)
+    };
+    let doc = Document::new(w, h);
+    let layer = doc.current();
+    CanvasSession::with_document_title(doc, name, generated, vec![(layer, pixels)])
 }
 
 impl CanvasSession {
@@ -2414,7 +2452,8 @@ impl CanvasSession {
         }
         let scene = file.model.as_ref().map(|m| crate::scene3d::open_saved_model(&dir, m)).transpose()?;
         let changes = file.changes;
-        let session = CanvasSession::with_document(doc, file.name, Vec::new());
+        let generated = crate::artwork_title::generated(&file.name, file.generated_untitled_name.as_deref());
+        let session = CanvasSession::with_document_title(doc, file.name, generated, Vec::new());
         session.shared.exports.asked_at(asked);
         // its files are as the last save left them: one unchanged since isn't written again
         let reference_picture = fs::read(dir.join(crate::reference_window::REFERENCE_PICTURE)).ok();
@@ -2698,7 +2737,9 @@ impl CanvasSession {
             }
             read => read.map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?,
         };
-        let session = CanvasSession::with_document(imported.document, imported.name, imported.pixels);
+        let session = CanvasSession::with_document_title(
+            imported.document, imported.name, imported.generated_untitled, imported.pixels,
+        );
         session.keep_about(
             (imported.strokes, imported.tracked_seconds, imported.author),
             imported.reference,
@@ -3075,8 +3116,15 @@ impl CanvasSession {
         run.end(made, |paths| format!("{} files", paths.len()))
     }
 
+    /// Raw storage/export name. Authored names and already chosen file names stay literal.
     pub fn name(&self) -> String {
         self.shared.lock().name.clone()
+    }
+
+    /// Title for the interface. Only explicitly generated untitled names follow the current locale.
+    pub fn display_name(&self) -> String {
+        let st = self.shared.lock();
+        crate::artwork_title::display(&st.name, st.generated_untitled)
     }
 
     /// When the artwork was made, its strokes, the time spent on it (up to now) and its author.
@@ -3119,9 +3167,11 @@ impl CanvasSession {
         }
         let mut st = self.shared.lock();
         let name: String = name.chars().take(256).collect();
-        if st.name != name {
+        if st.name != name || st.generated_untitled {
             st.name = name;
-            // a change of it: saved, and counted as one (see `ArtworkFile::changes`)
+            st.generated_untitled = false;
+            // a change of it, including explicitly taking ownership of the same generated text:
+            // saved, and counted as one (see `ArtworkFile::changes`)
             st.revision += 1;
         }
         true
@@ -4937,13 +4987,12 @@ pub fn import_pages(
         doc.dpi = dpi.clamp(1.0, 9999.0);
     }
     doc.animation = Some(menrva_engine::animation::Animation { pages: true, ..Default::default() });
-    let name =
-        if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name.trim().chars().take(256).collect() };
+    let (name, generated) = crate::artwork_title::normalized(&name, crate::DEFAULT_NAME);
     // the first page is the gallery's thumbnail until the artwork is opened
     let first = pixels.first().map(|(_, p)| thumbnail(p, w, h, THUMBNAIL_SIDE));
     // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
     let importing = crate::gallery::Importing::begin(Path::new(&dir));
-    let session = CanvasSession::with_document(doc, name, pixels);
+    let session = CanvasSession::with_document_title(doc, name, generated, pixels);
     if let Err(e) = session.save(dir.clone()) {
         log::error!("saving imported pages: {e}");
         return PagesOutcome::Unreadable;
@@ -5137,8 +5186,9 @@ fn write_psd_artwork<S: menrva_engine::psd::Source + ?Sized>(
         log::error!("an imported PSD's thumbnail: {e}");
     }
     // the document last, its layers the files just written
-    let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name };
-    let session = CanvasSession::with_document(art.document.clone(), name, Vec::new());
+    let generated = name.trim().is_empty();
+    let name = if generated { crate::DEFAULT_NAME.to_owned() } else { name };
+    let session = CanvasSession::with_document_title(art.document.clone(), name, generated, Vec::new());
     session.shared.lock().pending_pixels = files;
     session.save(dir.to_string_lossy().into_owned())
 }

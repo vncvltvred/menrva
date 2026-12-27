@@ -665,6 +665,7 @@ impl Gallery {
         let shown = GalleryArtwork {
             dir: dir.to_owned(),
             name: String::new(),
+            generated_untitled: false,
             width: size.0,
             height: size.1,
             modified_ms: 0,
@@ -1719,7 +1720,7 @@ impl Gallery {
                                 && !self.selecting
                                 && let Some(top) = artworks.first()
                             {
-                                let shown = GalleryArtwork { name: name.clone(), ..top.clone() };
+                                let shown = GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
                                 self.renaming = Some((shown, name.clone(), false));
                                 self.renaming_stack = Some(dir.clone());
                             } else if tapped && self.selecting {
@@ -3730,7 +3731,7 @@ mod bounded_gallery_thumbnail_tests{
     #[test]
     fn thumbnail_stamp_index_matches_old_first_hit_including_every_stack_child(){
         let art=|dir:&str,modified_ms:i64|GalleryArtwork{
-            dir:dir.into(),name:dir.into(),width:2,height:3,modified_ms,turns:0,
+            dir:dir.into(),name:dir.into(),generated_untitled:false,width:2,height:3,modified_ms,turns:0,
         };
         let entries=vec![
             GalleryEntry::Stack{dir:"stack".into(),name:"Stack".into(),artworks:vec![art("other",1),art("dup",2)]},
@@ -5053,7 +5054,7 @@ mod tests {
 
     #[test]
     fn earlier_copy_view_rejects_ambiguous_exact_identity() {
-        let artwork=GalleryArtwork { dir:"/gallery/exact".into(), name:"Same".into(), width:1, height:1, modified_ms:0, turns:0 };
+        let artwork=GalleryArtwork { dir:"/gallery/exact".into(), name:"Same".into(), generated_untitled:false, width:1, height:1, modified_ms:0, turns:0 };
         let one=GalleryEntry::Artwork { artwork:artwork.clone() };
         let two=GalleryEntry::Stack { dir:"/gallery/stack".into(), name:"Same".into(), artworks:vec![artwork] };
         assert!(earlier_copy_view(vec![one.clone(),two],"/gallery/exact").is_none());

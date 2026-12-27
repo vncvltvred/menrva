@@ -100,11 +100,21 @@ fn keeping() -> parking_lot::ReentrantMutexGuard<'static, ()> {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct GalleryArtwork {
     pub dir: String,
+    /// Literal stored name (used by filename/export and plugin routes).
     pub name: String,
+    /// True only for a verified explicit generated-title receipt.
+    pub generated_untitled: bool,
     pub width: u32,
     pub height: u32,
     pub modified_ms: i64,
     pub turns: u32,
+}
+
+impl GalleryArtwork {
+    /// The name shown by the native gallery, not the name used for file custody.
+    pub fn display_name(&self) -> String {
+        crate::artwork_title::display(&self.name, self.generated_untitled)
+    }
 }
 
 /// Something the gallery shows: an artwork, or a stack of them (in their own order).
@@ -1669,14 +1679,21 @@ fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
         document: GalleryDimensions,
         #[serde(default)]
         name: serde_json::Value,
+        #[serde(default, deserialize_with = "crate::artwork_title::deserialize_receipt")]
+        generated_untitled_name: Option<String>,
         #[serde(default)]
         turns: serde_json::Value,
     }
     let input = std::io::BufReader::new(fs::File::open(&file).ok()?);
     let json: Header = serde_json::from_reader(input).ok()?;
+    let raw = json.name.as_str();
+    let generated_untitled = raw.is_some_and(|name| {
+        crate::artwork_title::generated(name, json.generated_untitled_name.as_deref())
+    });
     Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
-        name: json.name.as_str().unwrap_or(crate::tr(UNTITLED)).to_owned(),
+        name: raw.unwrap_or(crate::tr(UNTITLED)).to_owned(),
+        generated_untitled,
         width: json.document.width,
         height: json.document.height,
         modified_ms: modified(&file),
@@ -3031,10 +3048,16 @@ impl ArtworkStore {
         };
         if let Some(o) = json.as_object_mut() {
             // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
-            if o.get("name").and_then(serde_json::Value::as_str) != Some(name.trim()) {
+            let old = o.get("name").and_then(serde_json::Value::as_str);
+            let generated = old.is_some_and(|raw| crate::artwork_title::generated(
+                raw, o.get("generated_untitled_name").and_then(serde_json::Value::as_str),
+            ));
+            if old != Some(name.trim()) || generated {
                 let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
                 o.insert("changes".into(), changes.saturating_add(1).into());
             }
+            // A Gallery rename is explicit authorship, even if the raw text is unchanged.
+            o.remove("generated_untitled_name");
             o.insert("name".into(), name.trim().into());
             // written whole or not at all: cut short, the artwork couldn't be opened
             let text = json.to_string();
@@ -3547,7 +3570,7 @@ mod tests {
     #[test]
     fn indexed_gallery_projects_first_matching_entry_even_if_a_name_repeats() {
         let artwork = |dir:&str,name:&str| GalleryEntry::Artwork { artwork: GalleryArtwork{
-            dir:dir.to_owned(),name:name.to_owned(),width:9,height:12,modified_ms:7,turns:0,
+            dir:dir.to_owned(),name:name.to_owned(),generated_untitled:false,width:9,height:12,modified_ms:7,turns:0,
         }};
         let read=vec![
             artwork("/one/a","first"),
