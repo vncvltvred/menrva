@@ -1,6 +1,7 @@
 package hex.vncvltvred.menrva
 
 import android.Manifest
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -10,11 +11,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.Executors
 
 /**
@@ -35,7 +41,7 @@ class SaveToGalleryActivity : ComponentActivity() {
         if (granted) {
             save()
         } else {
-            Toast.makeText(applicationContext, tr("Couldn't save to Gallery without storage access"), Toast.LENGTH_LONG).show()
+            Toast.makeText(applicationContext, galleryFallback(tr("Couldn't save to Gallery without storage access"), files.size), Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -66,8 +72,18 @@ class SaveToGalleryActivity : ComponentActivity() {
         if (of > paths.size) AppLog.w("ProCraft", "${of - paths.size} of the $of files to save to the gallery weren't there any more")
         val video = type.startsWith("video/")
         Executors.newSingleThreadExecutor().execute {
+            var firstFailure: GalleryWriteStep? = null
             val saved = paths.count { f ->
-                val put = { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) insert(app, f, type, video) else copyShared(app, f, type, video) }
+                val put = {
+                    when {
+                        !savesToGallery(type) -> throw IOException("Unsupported Gallery media type: $type")
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                            insertGalleryFile(app.contentResolver, f, type, sharedFolder(video), FOLDER) { step ->
+                                if (firstFailure == null && step != GalleryWriteStep.CLEANUP) firstFailure = step
+                            }
+                        else -> copyShared(app, f, type, video)
+                    }
+                }
                 // a file that can't go is said in the log, with why
                 runCatching(put)
                     .onFailure { AppLog.e("ProCraft", "saving ${f.name} (${f.length()} bytes, $type) to the gallery", it) }
@@ -75,59 +91,14 @@ class SaveToGalleryActivity : ComponentActivity() {
                     .also { if (!it) AppLog.w("ProCraft", "${f.name} (${f.length()} bytes, $type) wasn't saved to the gallery") }
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                Toast.makeText(app, gallerySavedNote(saved, of), if (saved == of) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                val note = if (saved == 0 && firstFailure != null)
+                    tr("Gallery save failed ({0})", tr(checkNotNull(firstFailure).reason))
+                else gallerySavedNote(saved, of)
+                Toast.makeText(app, if (saved == of) note else galleryFallback(note, of),
+                    if (saved == of) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
             }
         }
         finish()
-    }
-
-    /**
-     * [file] put in the shared Pictures/ProCraft (Movies/ProCraft if a [video]): kept pending, so no
-     * gallery shows it part written, until it is whole; taken out again if it can't be.
-     */
-    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
-    private fun insert(app: Context, file: File, mime: String, video: Boolean): Boolean {
-        val contentResolver = app.contentResolver
-        val collection =
-            if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${sharedFolder(video)}/$FOLDER")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val stamp = nameStamp()
-        val uri = underAFreeName(file.name, stamp) { name ->
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            contentResolver.insert(collection, values)
-        } ?: return false
-        val written = runCatching { write(app, file, uri) }.getOrDefault(false)
-        if (!written) {
-            runCatching { contentResolver.delete(uri, null, null) }
-            return false
-        }
-        // one that can't be shown stays pending, hidden: taken out rather than left half there
-        val shown = runCatching {
-            underAFreeName(file.name, stamp) { name ->
-                val show = ContentValues().apply {
-                    if (name != file.name) put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.IS_PENDING, 0)
-                }
-                contentResolver.update(uri, show, null, null) > 0
-            }
-        }
-            .onFailure { AppLog.e("ProCraft", "showing ${file.name} in the gallery", it) }
-            .getOrDefault(false)
-        if (!shown) runCatching { contentResolver.delete(uri, null, null) }
-        return shown
-    }
-
-    /** [file] copied whole into [uri]; false if it couldn't be. */
-    private fun write(app: Context, file: File, uri: Uri): Boolean {
-        val out = app.contentResolver.openOutputStream(uri, "w") ?: return false
-        out.use { o -> file.inputStream().use { it.copyTo(o) } }
-        return true
     }
 
     /**
@@ -164,6 +135,153 @@ class SaveToGalleryActivity : ComponentActivity() {
                 .putExtra(EXTRA_PATHS, files.map { it.absolutePath }.toTypedArray())
                 .putExtra(EXTRA_MIME, mime)
     }
+}
+
+/**
+ * Android 10+ owns this fresh, single MediaStore item from insertion through publication.
+ * Releasing IS_PENDING is allowed only after source and destination close and the pending file's
+ * length can be verified; a failed/ambiguous publication never removes a non-pending item.
+ */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+internal fun insertGalleryFile(
+    resolver: ContentResolver,
+    file: File,
+    mime: String,
+    sharedFolder: String,
+    album: String,
+    onFailure: (GalleryWriteStep) -> Unit = {},
+): Boolean {
+    val collection = if (mime.startsWith("video/")) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    val stamp = nameStamp()
+    val pending = MediaStore.MediaColumns.IS_PENDING
+    val pendingWhere = "$pending = ?"
+    val pendingArgs = arrayOf("1")
+    return writePendingGalleryItem(
+        from = { file.inputStream() },
+        insert = {
+            underAFreeName(file.name, stamp) { name ->
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$sharedFolder/$album")
+                    put(pending, 1)
+                }
+                resolver.insert(collection, values)?.also { item ->
+                    // Never write to or clean up an unexpected collection or foreign URI.
+                    if (item.scheme != collection.scheme || item.authority != collection.authority ||
+                        item.pathSegments.dropLast(1) != collection.pathSegments ||
+                        item.lastPathSegment?.toLongOrNull()?.let { it >= 0L } != true)
+                        throw IOException("MediaStore did not return a single inserted item")
+                }
+            }
+        },
+        open = { item ->
+            resolver.openFileDescriptor(item, "wt")?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
+        },
+        verify = { item, expected ->
+            val descriptor = resolver.openFileDescriptor(item, "r") ?: throw IOException("Pending image/video could not be opened for verification")
+            descriptor.use {
+                if (it.statSize != expected)
+                    throw IOException("Pending image/video size is ${it.statSize}; expected $expected bytes")
+            }
+        },
+        publish = { item ->
+            underAFreeName(file.name, stamp) { name ->
+                val show = ContentValues().apply {
+                    if (name != file.name) put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(pending, 0)
+                }
+                resolver.update(item, show, pendingWhere, pendingArgs)
+            }
+        },
+        removePending = { item -> resolver.delete(item, pendingWhere, pendingArgs) },
+        failed = { step, error ->
+            onFailure(step)
+            AppLog.e("ProCraft", "Gallery save $step: ${file.name} ($mime)", error)
+        },
+    )
+}
+
+/** The actual transaction owner; callbacks model provider behaviour, not a successful write. */
+internal enum class GalleryWriteStep(val reason: String) {
+    SOURCE("export unavailable"),
+    INSERT("couldn't create media item"),
+    OPEN("destination unavailable"),
+    COPY("write interrupted"),
+    CLOSE("couldn't finish writing"),
+    VERIFY("size not verified"),
+    PUBLISH("couldn't publish"),
+    CLEANUP("cleanup unconfirmed"),
+}
+
+internal fun <T : Any> writePendingGalleryItem(
+    from: () -> FileInputStream,
+    insert: () -> T?,
+    open: (T) -> OutputStream?,
+    verify: (T, Long) -> Unit,
+    publish: (T) -> Int,
+    removePending: (T) -> Int,
+    failed: (GalleryWriteStep, Throwable) -> Unit,
+): Boolean {
+    var step = GalleryWriteStep.SOURCE
+    var inserted: T? = null
+    var expected = 0L
+    var published = false
+    try {
+        // Opening the source before creating a row also pins the descriptor for this transfer.
+        from().use { input ->
+            expected = input.channel.size()
+            if (expected <= 0L) throw IOException("Export is empty")
+            step = GalleryWriteStep.INSERT
+            val item = insert() ?: throw IOException("MediaStore insert returned no item")
+            inserted = item
+            step = GalleryWriteStep.OPEN
+            val output = open(item) ?: throw IOException("MediaStore returned no writable descriptor")
+            output.use {
+                step = GalleryWriteStep.COPY
+                copyExportExactly(input, it, expected)
+                it.flush()
+                step = GalleryWriteStep.CLOSE
+            }
+        }
+        val item = checkNotNull(inserted)
+        step = GalleryWriteStep.VERIFY
+        verify(item, expected)
+        step = GalleryWriteStep.PUBLISH
+        val count = publish(item)
+        if (count != 1) throw IOException("MediaStore published $count items; expected one")
+        published = true
+        return true
+    } catch (error: Exception) {
+        failed(step, error)
+        return false
+    } finally {
+        if (!published) inserted?.let { item ->
+            try {
+                // Only the exact returned insertion, still pending. Do not delete a row that
+                // may already have been published (e.g. binder lost its update response).
+                val count = removePending(item)
+                if (count != 1) throw IOException("MediaStore removed $count pending items; cleanup unconfirmed")
+            } catch (error: Exception) {
+                failed(GalleryWriteStep.CLEANUP, error)
+            }
+        }
+    }
+}
+
+/** Bounded streaming copy from a previously opened source: EOF must match its admitted size. */
+internal fun copyExportExactly(input: InputStream, output: OutputStream, expected: Long) {
+    if (expected <= 0L) throw IOException("Export is empty")
+    val buffer = ByteArray(64 * 1024)
+    var left = expected
+    while (left != 0L) {
+        val count = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+        if (count <= 0) throw IOException("Export ended after ${expected - left} of $expected bytes")
+        output.write(buffer, 0, count)
+        left -= count.toLong()
+    }
+    if (input.read() != -1) throw IOException("Export changed size while being saved")
 }
 
 /**
@@ -226,7 +344,9 @@ internal fun describeAsk(intent: Intent): String =
  */
 internal fun <T> underAFreeName(name: String, stamp: String, attempt: (String) -> T): T = try {
     attempt(name)
-} catch (_: IllegalStateException) {
+} catch (error: IllegalStateException) {
+    // AOSP's exhausted unique-name search is not a generic provider/permission failure.
+    if (error.message?.startsWith("Failed to build unique file") != true) throw error
     attempt(datedName(name, stamp))
 }
 
@@ -247,6 +367,14 @@ internal fun gallerySavedNote(saved: Int, of: Int): String = when {
     saved == 0 -> tr("Couldn't save to Gallery")
     else -> tr("Saved {0} of {1} to Gallery", saved, of)
 }
+
+/**
+ * Downloads is an explicit alternative in the system's single-document picker, not a silent
+ * second write. Android 11+ may disallow selecting its root with a multi-file tree picker.
+ */
+internal fun galleryFallback(note: String, count: Int): String = note + "\n" +
+    if (count == 1) tr("Try {0} → Downloads.", tr("Save to device"))
+    else tr("Try {0} and choose a folder.", tr("Save to device"))
 
 /** Whether files of type [mime] can go to the gallery: the pictures and videos gallery apps show. */
 internal fun savesToGallery(mime: String): Boolean = GallerySaveContract.supports(mime)
