@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
 use menrva_core::{
-    AnimationPlayback, AnimationSettings, CanvasSession, FramePicture, Palettes, ScrollMotion, animation_next_due,
-    animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion, scroll_motion_at,
+    AnimationPlayback, AnimationSettings, CanvasSession, DesktopAnimationSnapshot, DesktopAnimationTopology,
+    FramePicture, Palettes, ScrollMotion, animation_next_due, animation_next_step, scroll_drag, scroll_drag_velocity,
+    scroll_motion, scroll_motion_at,
 };
 
 use crate::colours::HarmonyKind;
@@ -75,6 +76,8 @@ struct Track {
 /// out: they show with each), each one's frame, the place in them, the way it goes, and when the
 /// next frame is due (none once a single pass has ended, its last frame still showing).
 struct Playing {
+    owner: Weak<CanvasSession>,
+    topology: DesktopAnimationTopology,
     slots: Vec<u32>,
     frames: Vec<u32>,
     at: u32,
@@ -142,15 +145,13 @@ impl AnimationBar {
     }
 
     fn stop(&mut self, session: &CanvasSession) {
-        if self.playing.take().is_some() {
-            session.set_play_frame(None);
+        if let Some(playing) = self.playing.take() {
+            if std::ptr::eq(playing.owner.as_ptr(), session) {
+                session.set_play_frame(None);
+            } else if let Some(previous) = playing.owner.upgrade() {
+                previous.set_play_frame(None);
+            }
         }
-    }
-
-    /// The frame showing while playing.
-    fn playing_frame(&self) -> Option<usize> {
-        let p = self.playing.as_ref()?;
-        p.frames.get(p.at as usize).map(|f| *f as usize)
     }
 
     /// Shows the bar while Animation or Page Assist is on.
@@ -162,17 +163,18 @@ impl AnimationBar {
         palettes: &Palettes,
         harmony: HarmonyKind,
     ) -> Option<Said> {
-        let Some(settings) = session.animation_settings() else {
+        let Some(snapshot) = session.desktop_animation_snapshot() else {
             if self.playing.is_some() || self.settings_open || self.options_open {
                 self.reset(session);
             }
             return None;
         };
-        let frames = session.animation_frames();
-        let current = session.current_frame().map(|c| c as usize);
-        let slots: Vec<usize> = session.animation_sequence().into_iter().map(|f| f as usize).collect();
-        self.play_on(ctx, session, &settings);
-        self.read_thumbs(ctx, session, &frames);
+        let settings = &snapshot.settings;
+        let frames = snapshot.topology.frames();
+        let current = snapshot.current;
+        let slots = &snapshot.slots;
+        self.play_on(ctx, session, &snapshot);
+        self.read_thumbs(ctx, session, frames);
         let screen = ctx.content_rect();
         let width = if screen.width() > screen.height() { WIDE_BAR } else { UPRIGHT_BAR };
         let bar = Rect::from_min_size(
@@ -205,7 +207,7 @@ impl AnimationBar {
                 if self.playing.is_some() {
                     self.stop(session);
                 } else {
-                    self.play(ctx, session);
+                    self.play(ctx, session, &snapshot);
                 }
             }
             let add = text(
@@ -227,7 +229,7 @@ impl AnimationBar {
                     Press::Hold => current.and_then(|c| Some((c, *frames.get(c)?))).is_none_or(|(c, id)| {
                         // on a held place it splits there
                         let first = slots.iter().position(|f| *f == c);
-                        match slot_of(&slots, c, self.held).zip(first).map_or(0, |(at, first)| at - first) {
+                        match slot_of(slots, c, self.held).zip(first).map_or(0, |(at, first)| at - first) {
                             0 => session.duplicate_layer(id).is_some(),
                             place => session.split_held_frame(id, place as u32).is_some(),
                         }
@@ -248,7 +250,7 @@ impl AnimationBar {
                 }
             }
             let track = Rect::from_min_size(bar.min + vec2(12.0, 42.0), vec2(width - 24.0, 44.0));
-            self.timeline(ui, session, &frames, &slots, current, track);
+            self.timeline(ui, session, frames, slots, current, track);
         });
         // Escape closes the onion skins' colours, else the popover (the hex keypad takes it first)
         if (self.settings_open || self.options_open)
@@ -261,21 +263,32 @@ impl AnimationBar {
         }
         if self.settings_open && !pages {
             let left = crate::panel::within(settings_at - 145.0, 0.0, width - 290.0);
-            self.settings_popover(ctx, look, session, &settings, bar, left, settings_at - left, palettes, harmony);
+            self.settings_popover(ctx, look, session, settings, bar, left, settings_at - left, palettes, harmony);
         } else if self.options_open
             && let Some(index) = current
         {
             let first = slots.iter().position(|f| *f == index);
-            let place = slot_of(&slots, index, self.held).zip(first).map_or(0, |(at, first)| at - first);
-            self.options_popover(ctx, session, &settings, &frames, index, place, bar);
+            let place = slot_of(slots, index, self.held).zip(first).map_or(0, |(at, first)| at - first);
+            self.options_popover(ctx, session, settings, frames, index, place, bar);
         }
         said
     }
 
     /// Playing goes on: the next frame shows when it is due.
-    fn play_on(&mut self, ctx: &egui::Context, session: &CanvasSession, settings: &AnimationSettings) {
+    fn play_on(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, snapshot: &DesktopAnimationSnapshot) {
+        // Check before early due/one-shot exits: even a completed one-shot
+        // retains its frame until stopped, so it cannot outlive its topology.
+        if self.playing.as_ref().is_some_and(|p| {
+            !std::ptr::eq(p.owner.as_ptr(), Arc::as_ptr(session))
+                || p.topology != snapshot.topology
+                || snapshot.settings.pages
+        }) {
+            self.stop(session);
+            return;
+        }
         let Some(p) = self.playing.as_mut() else { return };
         let Some(due) = p.due else { return };
+        let settings = &snapshot.settings;
         let now = Instant::now();
         if now < due {
             ctx.request_repaint_after(due - now);
@@ -296,27 +309,39 @@ impl AnimationBar {
             // a single pass ends on its last frame, still shown
             None => p.due = None,
         }
-        if let Some(frame) = self.playing_frame() {
-            session.set_play_frame(u32::try_from(frame).ok());
+        // The document may have changed since the snapshot while a plugin
+        // or undo owned the session lock. Admission rechecks it atomically.
+        if let Some(&frame) = p.frames.get(p.at as usize)
+            && !session.set_desktop_play_frame(&p.topology, frame)
+        {
+            self.stop(session);
         }
     }
 
-    fn play(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        let Some(settings) = session.animation_settings() else { return };
-        let sequence = session.animation_sequence();
-        let (slots, frames): (Vec<u32>, Vec<u32>) = session
-            .animation_played_places()
-            .into_iter()
-            .filter_map(|slot| Some((slot, *sequence.get(slot as usize)?)))
-            .unzip();
+    fn play(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, snapshot: &DesktopAnimationSnapshot) {
+        let settings = &snapshot.settings;
+        if settings.pages {
+            return;
+        }
+        let (slots, frames) = snapshot.played_slots();
         let Some(&first) = frames.first() else { return };
+        if !session.set_desktop_play_frame(&snapshot.topology, first) {
+            return;
+        }
         self.settings_open = false;
         self.options_open = false;
         self.colours = None;
-        let due = Some(Instant::now() + frame_time(&settings));
-        self.playing = Some(Playing { slots, frames, at: 0, step: 1, due });
-        session.set_play_frame(Some(first));
-        ctx.request_repaint_after(frame_time(&settings));
+        let due = Some(Instant::now() + frame_time(settings));
+        self.playing = Some(Playing {
+            owner: Arc::downgrade(session),
+            topology: snapshot.topology.clone(),
+            slots,
+            frames,
+            at: 0,
+            step: 1,
+            due,
+        });
+        ctx.request_repaint_after(frame_time(settings));
     }
 
     /// The frames' pictures read again when the artwork changed (at most every so often).
@@ -1034,6 +1059,78 @@ mod tests {
         let image =
             egui::ColorImage::from_rgba_premultiplied([picture.width as usize, picture.height as usize], &picture.rgba);
         (image.size, image.pixels)
+    }
+
+    #[test]
+    fn native_animation_playback_stops_on_held_undo_but_not_pixel_undo_or_completed_one_shot() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native animation playback GPU");
+        let session = CanvasSession::new(24, 24);
+        session.use_gpu(gpu.clone());
+        session.show_in(120, 120);
+        assert!(session.set_animation_assist(true));
+        let first = session.animation_frames()[0];
+        assert_ne!(session.add_frame(), 0);
+        assert!(session.change_frame_hold(first, 2, false));
+        assert!(session.change_frame_hold(first, 3, true));
+        assert!(session.select_layer(first));
+        session.set_color(0.8, 0.2, 0.1);
+        assert!(session.fill_layer(first));
+        gpu.flush();
+        let ctx = egui::Context::default();
+        let mut bar = AnimationBar::default();
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(snapshot.slots, [0, 0, 0, 0, 1]);
+        let strong = Arc::strong_count(&session);
+        bar.play(&ctx, &session, &snapshot);
+        assert!(bar.playing.is_some());
+        assert_eq!(Arc::strong_count(&session), strong);
+        // Undo a real pixel edit while playing, not the hold. The exact
+        // topology remains the same and playback must not abruptly stop.
+        session.undo();
+        let after_pixels = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(after_pixels.topology, snapshot.topology);
+        bar.play_on(&ctx, &session, &after_pixels);
+        assert!(bar.playing.is_some());
+        // Actual hold undo changes the sequence but the frame IDs survive.
+        session.undo();
+        let after_hold = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(after_hold.topology.frames(), snapshot.topology.frames());
+        assert_ne!(after_hold.slots, snapshot.slots);
+        bar.play_on(&ctx, &session, &after_hold);
+        assert!(bar.playing.is_none());
+
+        // A finished one-shot stays on its complete last frame while the
+        // topology is unchanged, but cannot survive a changed hold.
+        let mut settings = session.animation_settings().unwrap();
+        settings.playback = AnimationPlayback::OneShot;
+        session.set_animation_settings(settings);
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        bar.play(&ctx, &session, &snapshot);
+        let playing = bar.playing.as_mut().unwrap();
+        playing.at = (playing.slots.len() - 1) as u32;
+        playing.due = Some(Instant::now() - Duration::from_millis(1));
+        bar.play_on(&ctx, &session, &snapshot);
+        assert!(bar.playing.as_ref().is_some_and(|p| p.due.is_none()));
+        bar.play_on(&ctx, &session, &snapshot);
+        assert!(bar.playing.is_some());
+        session.set_frame_hold(first, 1);
+        let changed = session.desktop_animation_snapshot().unwrap();
+        bar.play_on(&ctx, &session, &changed);
+        assert!(bar.playing.is_none());
+
+        // Same numeric IDs and topology in another actual session still
+        // do not own this Playing: never let its old indices reach that owner.
+        let other = CanvasSession::new(24, 24);
+        assert!(other.set_animation_assist(true));
+        assert_ne!(other.add_frame(), 0);
+        let other_first = other.animation_frames()[0];
+        other.set_frame_hold(other_first, 1);
+        let same_ids = other.desktop_animation_snapshot().unwrap();
+        assert_eq!(same_ids.topology, changed.topology);
+        bar.play(&ctx, &session, &changed);
+        assert!(bar.playing.is_some());
+        bar.play_on(&ctx, &other, &same_ids);
+        assert!(bar.playing.is_none());
     }
 
     #[test]

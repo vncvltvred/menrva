@@ -76,6 +76,10 @@ std::thread_local! {
 /// materialize that intermediate timeline. Even duplicate IDs keep the
 /// first-match behaviour of the previous position() lookup.
 fn held_indices(doc: &Document, units: &[LayerId]) -> Vec<u32> {
+    held_indices_with(units, |_, id| held_length(doc, id))
+}
+
+fn held_indices_with(units: &[LayerId], mut length: impl FnMut(usize, LayerId) -> usize) -> Vec<u32> {
     let mut first = std::collections::HashMap::with_capacity(units.len());
     let mut result = Vec::new();
     for (index, &id) in units.iter().enumerate() {
@@ -86,7 +90,7 @@ fn held_indices(doc: &Document, units: &[LayerId]) -> Vec<u32> {
         });
         let first = *first.entry(id).or_insert(index);
         if let Ok(first) = u32::try_from(first) {
-            result.extend(std::iter::repeat_n(first, held_length(doc, id)));
+            result.extend(std::iter::repeat_n(first, length(index, id)));
         }
     }
     result
@@ -117,6 +121,110 @@ fn held_played_places(doc: &Document, all: &[LayerId], plays: &[LayerId]) -> Vec
 /// The frames as they play: each frame that plays, as often as it is held.
 fn sequence(doc: &Document) -> Vec<LayerId> {
     held(doc, played(doc))
+}
+
+/// Compact exact playback topology, separate from edit revisions and UI
+/// settings such as speed or onion-skin colours. A Rust-only desktop owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopAnimationTopology {
+    frames: Vec<u64>,
+    holds: Vec<u32>,
+    played: std::ops::Range<usize>,
+    pages: bool,
+}
+
+impl DesktopAnimationTopology {
+    pub fn frames(&self) -> &[u64] {
+        &self.frames
+    }
+}
+
+/// One consistent frame/bar snapshot from the native document, rather than
+/// independently enumerating frames, current frame, settings and slots.
+pub struct DesktopAnimationSnapshot {
+    pub topology: DesktopAnimationTopology,
+    pub settings: AnimationSettings,
+    pub current: Option<usize>,
+    pub slots: Vec<usize>,
+}
+
+impl DesktopAnimationSnapshot {
+    /// Played positions and their corresponding global frame indices. The
+    /// exact identity membership matches animation_played_places, including
+    /// first-match duplicate IDs in an unrepaired document.
+    pub fn played_slots(&self) -> (Vec<u32>, Vec<u32>) {
+        let playing: std::collections::HashSet<_> =
+            self.topology.frames.get(self.topology.played.clone()).unwrap_or_default().iter().copied().collect();
+        let mut place = 0usize;
+        let (mut places, mut frames) = (Vec::new(), Vec::new());
+        for (&id, &hold) in self.topology.frames.iter().zip(&self.topology.holds) {
+            let end = place.checked_add(1 + hold as usize).expect("held timeline length overflow"); // i18n: literal
+            if playing.contains(&id) {
+                for at in place..end {
+                    if let (Ok(slot), Some(&frame)) = (u32::try_from(at), self.slots.get(at))
+                        && let Ok(frame) = u32::try_from(frame)
+                    {
+                        places.push(slot);
+                        frames.push(frame);
+                    }
+                }
+            }
+            place = end;
+        }
+        (places, frames)
+    }
+}
+
+impl CanvasSession {
+    pub fn desktop_animation_snapshot(&self) -> Option<DesktopAnimationSnapshot> {
+        let guard = self.shared.lock();
+        let doc = &guard.doc;
+        let a = doc.animation.as_ref()?;
+        let all = frames(doc);
+        let holds: Vec<_> = all.iter().map(|&id| a.hold(id)).collect();
+        let slots =
+            held_indices_with(&all, |index, _| 1 + holds[index] as usize).into_iter().map(|f| f as usize).collect();
+        let current = animation::current_frame_in(doc, &all).and_then(|i| u32::try_from(i).ok()).map(|i| i as usize);
+        let played = animation::played(Some(a), all.len());
+        let topology = DesktopAnimationTopology {
+            frames: all.into_iter().map(|id| id.0).collect(),
+            holds,
+            played,
+            pages: a.pages,
+        };
+        Some(DesktopAnimationSnapshot { topology, settings: AnimationSettings::from(a), current, slots })
+    }
+
+    /// Apply a playback step only to the exact admitted topology while
+    /// holding the actual canvas/document lock. An asynchronous edit or undo
+    /// after the UI snapshot cannot make its old numeric frame refer to a
+    /// different visible layer. Never use broad pixel-edit revisions for this.
+    pub fn set_desktop_play_frame(&self, topology: &DesktopAnimationTopology, frame: u32) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(a) = &st.doc.animation else { return false };
+        if topology.pages || a.pages {
+            return false;
+        }
+        let all = frames(&st.doc);
+        let played = animation::played(Some(a), all.len());
+        let Some(index) = usize::try_from(frame).ok() else { return false };
+        let Some(id) = all.get(index) else { return false };
+        if played != topology.played
+            || all.len() != topology.frames.len()
+            || all.len() != topology.holds.len()
+            || !all.iter().zip(&topology.frames).all(|(id, stored)| id.0 == *stored)
+            || !all.iter().zip(&topology.holds).all(|(&id, &hold)| a.hold(id) == hold)
+            || !all.get(played).is_some_and(|playing| playing.contains(id))
+        {
+            return false;
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.set_play_frame(Some(index));
+        }
+        self.shared.frame(st);
+        true
+    }
 }
 
 #[uniffi::export]
@@ -914,6 +1022,46 @@ mod tests {
             .filter_map(|(at, _)| u32::try_from(at).ok())
             .collect();
         (sequence, order, places, timeline_comparisons, play_comparisons)
+    }
+
+    #[test]
+    fn native_desktop_animation_guard_refuses_stale_snapshot_under_actual_canvas_lock() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual playback GPU");
+        let s = CanvasSession::new(24, 24);
+        s.use_gpu(gpu);
+        s.show_in(120, 120);
+        assert!(s.set_animation_assist(true));
+        let first = s.animation_frames()[0];
+        assert_ne!(s.add_frame(), 0);
+        s.set_frame_hold(first, 3);
+        let snapshot = s.desktop_animation_snapshot().unwrap();
+        assert_eq!(snapshot.slots, s.animation_sequence().into_iter().map(|f| f as usize).collect::<Vec<_>>());
+        let (places, indices) = snapshot.played_slots();
+        assert_eq!(places, s.animation_played_places());
+        assert_eq!(indices, [0, 0, 0, 0, 1]);
+        assert!(s.set_desktop_play_frame(&snapshot.topology, 1));
+        assert_eq!(s.shared.lock().canvas.as_ref().unwrap().play_frame(), Some(1));
+        // An unrelated artwork edit does not revoke this exact topology.
+        assert!(s.rename_layer(first, "New frame title".into()));
+        assert!(s.set_desktop_play_frame(&snapshot.topology, 0));
+        assert_eq!(s.shared.lock().canvas.as_ref().unwrap().play_frame(), Some(0));
+        // Core validates the actual current hold values under the setter's
+        // lock even when it changed after the UI snapshot was already read.
+        s.set_frame_hold(first, 1);
+        assert!(!s.set_desktop_play_frame(&snapshot.topology, 1));
+        assert_eq!(s.shared.lock().canvas.as_ref().unwrap().play_frame(), Some(0));
+        let current = s.desktop_animation_snapshot().unwrap();
+        assert_ne!(current.topology, snapshot.topology);
+        assert!(s.set_desktop_play_frame(&current.topology, 1));
+        let mut settings = s.animation_settings().unwrap();
+        settings.foreground = true;
+        s.set_animation_settings(settings);
+        assert!(!s.set_desktop_play_frame(&current.topology, 0));
+        let current = s.desktop_animation_snapshot().unwrap();
+        assert!(!s.set_desktop_play_frame(&current.topology, 1), "ineligible foreground cannot play");
+        assert!(s.set_desktop_play_frame(&current.topology, 0));
+        s.set_play_frame(None);
+        assert_eq!(s.shared.lock().canvas.as_ref().unwrap().play_frame(), None);
     }
 
     #[test]

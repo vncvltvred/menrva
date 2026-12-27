@@ -119,6 +119,12 @@ pub fn played(a: Option<&Animation>, count: usize) -> std::ops::Range<usize> {
 
 /// The frame holding the current layer.
 pub fn current_frame(doc: &Document) -> Option<usize> {
+    current_frame_in(doc, &frames(doc))
+}
+
+/// The same frame in an already captured exact ordered frame listing.
+/// This avoids enumerating the document again for a timeline snapshot.
+pub fn current_frame_in(doc: &Document, all: &[LayerId]) -> Option<usize> {
     let mut id = doc.current();
     // up to the top level
     for _ in 0..64 {
@@ -127,7 +133,7 @@ pub fn current_frame(doc: &Document) -> Option<usize> {
             None => break,
         }
     }
-    frames(doc).iter().position(|f| *f == id)
+    all.iter().position(|f| *f == id)
 }
 
 /// How frame `index` of `count` shows with frame `current` the one drawn on (or, `playing`, the
