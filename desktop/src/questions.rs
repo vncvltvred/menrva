@@ -83,6 +83,11 @@ impl<T> Default for OpenAnyway<T> {
 }
 
 impl<T> OpenAnyway<T> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_open(&self) -> bool {
+        self.alert.is_open()
+    }
+
     /// Asks whether to open `artwork`, saying `said` (how that run ended, as its log tells).
     pub fn ask(&mut self, artwork: T, said: String) {
         self.alert.ask(open_anyway_asking(said));

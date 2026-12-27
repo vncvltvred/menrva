@@ -1,0 +1,771 @@
+//! Linux-only read-only search of the configured Gallery. Neither a row nor
+//! a verified manifest can be converted to an ordinary open/save path here.
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use egui::{Context, Id, Key, Modifiers, Ui};
+use menrva_core::{FinderError, FinderIndex, FinderSelection, FinderSort, FinderWorker, tr, trf};
+
+const ROW_HEIGHT: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Owner {
+    generation: u64,
+    revision: u64,
+    ticket: u64,
+}
+
+enum Request {
+    Query(String, Option<(u32, u32)>, FinderSort),
+    Verify(FinderSelection),
+}
+
+enum Answer {
+    Rows(Result<Vec<usize>, FinderError>),
+    Verified(Result<(), FinderError>),
+}
+
+struct Job {
+    owner: Owner,
+    index: Arc<FinderIndex>,
+    request: Request,
+}
+
+#[derive(Default)]
+struct Slots {
+    stopped: bool,
+    current: Option<Owner>,
+    pending: Option<Job>,
+    completed: Option<(Owner, Answer)>,
+}
+
+#[derive(Default)]
+struct Shared {
+    slots: Mutex<Slots>,
+    ready: Condvar,
+}
+
+/// One running job, one replaceable pending job and one completion. Index
+/// capture uses its own bounded FinderWorker. No work waits on the UI thread.
+struct SearchWorker(Arc<Shared>);
+
+impl SearchWorker {
+    fn new() -> std::io::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let runner = shared.clone();
+        std::thread::Builder::new().name("gallery-search".into()).spawn(move || {
+            loop {
+                let job = {
+                    let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                    while !slots.stopped && slots.pending.is_none() {
+                        slots = runner.ready.wait(slots).unwrap_or_else(|p| p.into_inner());
+                    }
+                    if slots.stopped {
+                        break;
+                    }
+                    slots.pending.take().expect("pending search request") // i18n: literal
+                };
+                let answer = match job.request {
+                    Request::Query(text, size, sort) => Answer::Rows(job.index.query(&text, size, sort)),
+                    Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
+                };
+                let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                if !slots.stopped && slots.current == Some(job.owner) && job.index.is_current() {
+                    slots.completed = Some((job.owner, answer));
+                }
+            }
+        })?;
+        Ok(Self(shared))
+    }
+
+    fn request(&self, job: Job) {
+        let mut slots = self.0.slots.lock().unwrap_or_else(|p| p.into_inner());
+        slots.current = Some(job.owner);
+        slots.pending = Some(job);
+        slots.completed = None;
+        self.0.ready.notify_one();
+    }
+
+    fn cancel(&self) {
+        let mut slots = self.0.slots.lock().unwrap_or_else(|p| p.into_inner());
+        slots.current = None;
+        slots.pending = None;
+        slots.completed = None;
+    }
+
+    fn poll(&self) -> Option<(Owner, Answer)> {
+        self.0.slots.lock().unwrap_or_else(|p| p.into_inner()).completed.take()
+    }
+}
+
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        let mut slots = self.0.slots.lock().unwrap_or_else(|p| p.into_inner());
+        slots.stopped = true;
+        slots.current = None;
+        slots.pending = None;
+        slots.completed = None;
+        self.0.ready.notify_one();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    Indexing,
+    Searching,
+    Ready,
+    InvalidDimensions,
+    Failed(FinderError),
+    Unavailable,
+}
+
+pub(super) struct FinderSearch {
+    open: bool,
+    indexer: Option<FinderWorker>,
+    worker: Option<SearchWorker>,
+    root: PathBuf,
+    refresh: u64,
+    generation: Option<u64>,
+    revision: u64,
+    ticket: u64,
+    pending: Option<Owner>,
+    index: Option<Arc<FinderIndex>>,
+    query: String,
+    width: String,
+    height: String,
+    sort: FinderSort,
+    rows: Vec<usize>,
+    selected: Option<usize>,
+    verification: Option<Result<(), FinderError>>,
+    status: Status,
+    focus: bool,
+    scroll: Option<f32>,
+    visible_rows: std::ops::Range<usize>,
+    #[cfg(test)]
+    drawn_rows: usize,
+}
+
+impl Default for FinderSearch {
+    fn default() -> Self {
+        Self {
+            open: false,
+            indexer: None,
+            worker: None,
+            root: PathBuf::new(),
+            refresh: 0,
+            generation: None,
+            revision: 0,
+            ticket: 0,
+            pending: None,
+            index: None,
+            query: String::new(),
+            width: String::new(),
+            height: String::new(),
+            sort: FinderSort::GalleryOrder,
+            rows: Vec::new(),
+            selected: None,
+            verification: None,
+            status: Status::Unavailable,
+            focus: false,
+            scroll: None,
+            visible_rows: 0..0,
+            #[cfg(test)]
+            drawn_rows: 0,
+        }
+    }
+}
+
+fn row_id(generation: Option<u64>, revision: u64, row: usize) -> Id {
+    Id::unique(("gallery finder row", generation, revision, row)) // i18n: literal
+}
+
+fn query_id() -> Id {
+    Id::unique("gallery finder query") // i18n: literal
+}
+
+fn sort_label(sort: FinderSort) -> &'static str {
+    match sort {
+        FinderSort::GalleryOrder => tr("Gallery order"),
+        FinderSort::MostRecent => tr("Recent"),
+        FinderSort::Title => tr("Name"),
+    }
+}
+
+fn dimensions(width: &str, height: &str) -> Result<Option<(u32, u32)>, ()> {
+    if width.trim().is_empty() && height.trim().is_empty() {
+        return Ok(None);
+    }
+    let width = width.trim().parse::<u32>().map_err(|_| ())?;
+    let height = height.trim().parse::<u32>().map_err(|_| ())?;
+    if width == 0 || height == 0 {
+        return Err(());
+    }
+    Ok(Some((width, height)))
+}
+
+fn error_text(error: FinderError) -> &'static str {
+    match error {
+        FinderError::QueryTooLong => tr("Search is too long or has too many words."),
+        FinderError::RootUnavailable => tr("Gallery location is unavailable."),
+        FinderError::Cancelled | FinderError::ForeignSelection | FinderError::StaleSelection => {
+            tr("The search result changed. Refresh and try again.")
+        }
+    }
+}
+
+impl FinderSearch {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn open(&mut self, root: String, refresh: u64) {
+        if self.open {
+            self.focus = true;
+            return;
+        }
+        self.open = true;
+        self.focus = true;
+        self.query.clear();
+        self.width.clear();
+        self.height.clear();
+        self.sort = FinderSort::GalleryOrder;
+        self.reindex(root.into(), refresh);
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        if let Some(indexer) = &self.indexer {
+            indexer.cancel();
+        }
+        self.clear_query();
+        self.generation = None;
+        self.index = None;
+        self.status = Status::Unavailable;
+    }
+
+    pub(super) fn hide(&mut self, ctx: &Context) {
+        self.close();
+        ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+        ctx.request_repaint();
+    }
+
+    fn clear_query(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel();
+        }
+        self.pending = None;
+        self.rows.clear();
+        self.selected = None;
+        self.verification = None;
+        self.scroll = Some(0.0);
+        self.visible_rows = 0..0;
+    }
+
+    fn reindex(&mut self, root: PathBuf, refresh: u64) {
+        self.clear_query();
+        self.index = None;
+        self.generation = None;
+        self.root = root;
+        self.refresh = refresh;
+        self.status = Status::Unavailable;
+        if self.indexer.is_none() {
+            self.indexer = FinderWorker::new().ok();
+        }
+        if self.worker.is_none() {
+            self.worker = SearchWorker::new().ok();
+        }
+        if let Some(indexer) = &self.indexer {
+            indexer.cancel();
+            if self.worker.is_some()
+                && let Some(generation) = indexer.request(self.root.clone())
+            {
+                self.generation = Some(generation);
+                self.status = Status::Indexing;
+            }
+        }
+    }
+
+    fn queue(&mut self, request: Request) -> bool {
+        let (Some(worker), Some(index), Some(generation), Some(ticket)) =
+            (&self.worker, &self.index, self.generation, self.ticket.checked_add(1))
+        else {
+            return false;
+        };
+        if !index.is_current() {
+            return false;
+        }
+        self.ticket = ticket;
+        let owner = Owner { generation, revision: self.revision, ticket };
+        worker.request(Job { owner, index: index.clone(), request });
+        self.pending = Some(owner);
+        true
+    }
+
+    fn query_changed(&mut self) {
+        self.clear_query();
+        let Some(revision) = self.revision.checked_add(1) else {
+            self.close();
+            return;
+        };
+        self.revision = revision;
+        let Ok(size) = dimensions(&self.width, &self.height) else {
+            self.status = Status::InvalidDimensions;
+            return;
+        };
+        if self.index.is_none() {
+            // Capture completion will submit the latest controls, not the ones
+            // that were present when the filesystem request began.
+            if self.generation.is_some() && !matches!(self.status, Status::Failed(_) | Status::Unavailable) {
+                self.status = Status::Indexing;
+            }
+            return;
+        }
+        self.status = if self.queue(Request::Query(self.query.clone(), size, self.sort)) {
+            Status::Searching
+        } else {
+            Status::Unavailable
+        };
+    }
+
+    fn poll(&mut self) {
+        if let Some(completion) = self.indexer.as_ref().and_then(FinderWorker::poll)
+            && self.generation == Some(completion.generation)
+        {
+            match completion.result {
+                Ok(index) if index.is_current() => {
+                    self.index = Some(index);
+                    self.query_changed();
+                }
+                Ok(_) => self.status = Status::Failed(FinderError::StaleSelection),
+                Err(error) => self.status = Status::Failed(error),
+            }
+        }
+        if let Some((owner, answer)) = self.worker.as_ref().and_then(SearchWorker::poll) {
+            self.accept(owner, answer);
+        }
+    }
+
+    fn accept(&mut self, owner: Owner, answer: Answer) {
+        if !self.open
+            || self.pending != Some(owner)
+            || self.generation != Some(owner.generation)
+            || self.revision != owner.revision
+            || self.index.as_ref().is_none_or(|index| !index.is_current())
+        {
+            return;
+        }
+        self.pending = None;
+        match answer {
+            Answer::Rows(Ok(rows)) => {
+                self.rows = rows;
+                self.status = Status::Ready;
+            }
+            Answer::Rows(Err(error)) => self.status = Status::Failed(error),
+            Answer::Verified(receipt) => self.verification = Some(receipt),
+        }
+    }
+
+    fn choose(&mut self, at: usize, reveal: bool) {
+        if self.status != Status::Ready || at >= self.rows.len() {
+            return;
+        }
+        if self.selected != Some(at) {
+            if let Some(worker) = &self.worker {
+                worker.cancel();
+            }
+            self.pending = None;
+            self.verification = None;
+            self.selected = Some(at);
+        }
+        if reveal && !self.visible_rows.contains(&at) {
+            self.scroll = Some(at as f32);
+        }
+    }
+
+    fn verify(&mut self) {
+        let Some(row) = self.selected.and_then(|i| self.rows.get(i)).copied() else { return };
+        let Some(selection) = self.index.as_ref().and_then(|index| index.select(row)) else {
+            self.verification = Some(Err(FinderError::StaleSelection));
+            return;
+        };
+        self.verification = None;
+        if !self.queue(Request::Verify(selection)) {
+            self.verification = Some(Err(FinderError::StaleSelection));
+        }
+    }
+
+    fn keyboard(&mut self, ui: &Ui) {
+        if self.status != Status::Ready || self.rows.is_empty() {
+            return;
+        }
+        // Only the search field (or no focus) owns these shortcuts: Tab
+        // still reaches the dimensions and sort picker without stealing arrows.
+        let focused = ui.ctx().memory(|memory| memory.focused());
+        if focused.is_some() && focused != Some(query_id()) {
+            return;
+        }
+        let (up, down, enter) = ui.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                input.consume_key(Modifiers::NONE, Key::Enter),
+            )
+        });
+        if up || down {
+            let last = self.rows.len() - 1;
+            let at = self
+                .selected
+                .map_or(if up { last } else { 0 }, |at| if up { at.saturating_sub(1) } else { (at + 1).min(last) });
+            self.choose(at, true);
+        }
+        if enter {
+            self.verify();
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &Context, root: String, refresh: u64) {
+        if self.root.as_os_str() != std::ffi::OsStr::new(&root) || self.refresh != refresh {
+            self.reindex(root.into(), refresh);
+        }
+        let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
+            self.focus = true;
+        }
+        let screen = ctx.content_rect();
+        let mut changed = false;
+        let mut chosen = None;
+        let mut refresh_pressed = false;
+        let mut close_pressed = escape;
+        let mut verify_pressed = false;
+        egui::Area::new(Id::unique("gallery finder")) // i18n: literal
+            .fixed_pos(screen.min)
+            .order(egui::Order::Background)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, egui::Sense::hover());
+                ui.painter().rect_filled(screen, 0, crate::look::argb(super::BACKGROUND));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(screen.shrink(20.0)), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading(tr("Gallery Finder"));
+                            refresh_pressed = ui.button(tr("Refresh")).clicked();
+                            close_pressed |= ui.button(tr("Close")).clicked();
+                        });
+                        ui.label(tr("Read-only search of artwork and stack metadata. Editing and opening are not available here."));
+                        self.keyboard(ui);
+                        ui.horizontal(|ui| {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .id(query_id())
+                                    .hint_text(tr("Search"))
+                                    .char_limit(1024)
+                                    .desired_width(ui.available_width().max(80.0)),
+                            );
+                            changed |= response.changed();
+                            if self.focus {
+                                response.request_focus();
+                                self.focus = false;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("Width"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut self.width).char_limit(10).desired_width(64.0)).changed();
+                            ui.label(tr("Height"));
+                            changed |= ui.add(egui::TextEdit::singleline(&mut self.height).char_limit(10).desired_width(64.0)).changed();
+                            let before = self.sort;
+                            egui::ComboBox::from_id_salt("gallery finder sort") // i18n: literal
+                                .selected_text(sort_label(self.sort))
+                                .show_ui(ui, |ui| {
+                                    for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
+                                        ui.selectable_value(&mut self.sort, sort, sort_label(sort));
+                                    }
+                                });
+                            changed |= before != self.sort;
+                        });
+                        if changed {
+                            // Retire the previous selection and work before
+                            // reading any worker completion or drawing rows.
+                            self.query_changed();
+                        }
+                        if !refresh_pressed && !close_pressed {
+                            self.poll();
+                        }
+                        match self.status {
+                            Status::Indexing => { ui.label(tr("Reading gallery…")); }
+                            Status::Searching => { ui.label(tr("Searching…")); }
+                            Status::InvalidDimensions => { ui.label(tr("Enter both positive dimensions, or leave both blank.")); }
+                            Status::Failed(error) => { ui.label(error_text(error)); }
+                            Status::Unavailable => { ui.label(tr("Search is unavailable. Try Refresh.")); }
+                            Status::Ready => {
+                                if self.rows.is_empty() { ui.label(tr("No results")); }
+                                else { ui.label(trf("{count} results", &[("count", &self.rows.len())])); }
+                            }
+                        }
+                        if let Some(index) = &self.index {
+                            let coverage = index.coverage();
+                            if coverage.incomplete() {
+                                ui.label(trf("Incomplete index: {count} entries omitted.", &[("count", &coverage.omitted)]));
+                                if coverage.budget_limited {
+                                    ui.label(tr("The search reached its resource limit."));
+                                }
+                            }
+                        }
+                        if self.status == Status::Ready {
+                            ui.horizontal(|ui| {
+                                verify_pressed = ui.add_enabled(self.selected.is_some() && self.pending.is_none(), egui::Button::new(tr("Verify metadata"))).clicked();
+                                if self.pending.is_some() {
+                                    ui.label(tr("Verifying…"));
+                                } else if let Some(receipt) = self.verification {
+                                    ui.label(match receipt {
+                                        Ok(()) => tr("Manifest matched when checked; artwork files were not verified."),
+                                        Err(error) => error_text(error),
+                                    });
+                                }
+                            });
+                            ui.separator();
+                            let mut scroll = egui::ScrollArea::vertical().id_salt("gallery finder rows") // i18n: literal
+                                .auto_shrink([false, false]);
+                            if let Some(offset) = self.scroll.take() {
+                                let pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
+                                scroll = scroll.vertical_scroll_offset(offset * pitch);
+                            }
+                            #[cfg(test)]
+                            { self.drawn_rows = 0; }
+                            if let Some(index) = &self.index {
+                                scroll.show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
+                                    self.visible_rows = range.clone();
+                                    for at in range {
+                                        let row = &index.rows()[self.rows[at]];
+                                        let detail = format!("{} × {}{}", row.width, row.height,
+                                            row.stack_title().map_or(String::new(), |name| format!("   ·   {name}")));
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
+                                        let response = ui.interact(rect, row_id(self.generation, self.revision, self.rows[at]), egui::Sense::click());
+                                        if self.selected == Some(at) {
+                                            ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+                                        }
+                                        let ink = ui.visuals().text_color();
+                                        let left = rect.left() + 8.0;
+                                        let width = (rect.width() - 16.0).max(1.0);
+                                        for (caption, size, top) in [(&*row.title, 16.0, 3.0), (&*detail, 13.0, 24.0)] {
+                                            let text = super::one_line(ui, caption, size, crate::look::Weight::Regular, ink, width);
+                                            crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + top), text, ink);
+                                        }
+                                        response.widget_info(|| egui::WidgetInfo::labeled(
+                                            egui::Role::Button, true, format!("{} — {}", row.title, detail)));
+                                        if response.clicked() {
+                                            chosen = Some(at);
+                                            ui.ctx().memory_mut(|memory| memory.request_focus(query_id()));
+                                        }
+                                        #[cfg(test)]
+                                        { self.drawn_rows += 1; }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+        if close_pressed {
+            self.close();
+            ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+            ctx.request_repaint();
+        } else if refresh_pressed {
+            self.reindex(self.root.clone(), self.refresh);
+        } else if let Some(at) = chosen {
+            self.choose(at, false);
+        } else if verify_pressed {
+            self.verify();
+        }
+        if self.open
+            && (self.status == Status::Indexing
+                || self.pending.is_some()
+                || (self.index.is_none() && self.status == Status::InvalidDimensions && self.generation.is_some()))
+        {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Instant;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("menrva-finder-ui-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir(&root).unwrap();
+            Self(fs::canonicalize(root).unwrap())
+        }
+
+        fn artwork(&self, directory: &str, title: &str, width: u32) -> PathBuf {
+            let dir = self.0.join(directory);
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("artwork.json");
+            fs::write(&file, format!(r#"{{"name":"{title}","document":{{"width":{width},"height":32}}}}"#)).unwrap();
+            file
+        }
+
+        fn root(&self) -> String {
+            self.0.to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn collect(root: &Path, dir: &Path, entries: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for file in fs::read_dir(dir).unwrap() {
+                let path = file.unwrap().path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                if path.is_dir() {
+                    entries.push((relative, b"<directory>".to_vec()));
+                    collect(root, &path, entries);
+                } else {
+                    entries.push((relative, fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        collect(root, root, &mut entries);
+        entries.sort();
+        entries
+    }
+
+    fn wait(search: &mut FinderSearch, ready: impl Fn(&FinderSearch) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            search.poll();
+            if ready(search) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Finder did not finish: {:?}", search.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn native_finder_ui_replaced_query_and_root_revoke_stale_completion_and_exact_manifest() {
+        let original = Scratch::new("revoke-original");
+        let a = original.artwork("a", "Alpha", 64);
+        original.artwork("b", "Beta", 128);
+        let other = Scratch::new("revoke-other");
+        other.artwork("a", "Other", 64);
+        let before = contents(&original.0);
+        let mut search = FinderSearch::default();
+        search.open(original.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 2);
+
+        search.query = "Alpha".into();
+        search.query_changed();
+        let old_query = search.pending.unwrap();
+        let old_index = search.index.as_ref().unwrap().clone();
+        search.query = "Beta".into();
+        search.query_changed();
+        let new_query = search.pending.unwrap();
+        assert_ne!(old_query, new_query);
+        assert_ne!(
+            row_id(Some(old_query.generation), old_query.revision, 0),
+            row_id(Some(new_query.generation), new_query.revision, 0)
+        );
+        search.accept(old_query, Answer::Rows(Ok(vec![0])));
+        assert_eq!(search.pending, Some(new_query));
+        assert!(search.rows.is_empty());
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, "Beta");
+
+        search.width = "64".into();
+        search.query_changed();
+        assert_eq!(search.status, Status::InvalidDimensions);
+        assert!(search.rows.is_empty());
+        search.height = "32".into();
+        search.query = "Alpha".into();
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Ready);
+        search.choose(0, false);
+        search.verify();
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Ok(())));
+        assert_eq!(contents(&original.0), before);
+
+        fs::write(a, br#"{"name":"Still Alpha","document":{"width":64,"height":32}}"#).unwrap();
+        search.verify();
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Err(FinderError::StaleSelection)));
+
+        search.verify();
+        let stale_verification = search.pending.unwrap();
+        search.reindex(other.0.clone(), 1);
+        assert_ne!(
+            row_id(Some(old_query.generation), old_query.revision, 0),
+            row_id(search.generation, search.revision, 0)
+        );
+        assert!(!old_index.is_current());
+        search.accept(stale_verification, Answer::Verified(Ok(())));
+        assert!(search.verification.is_none());
+        search.query.clear();
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, "Other");
+        search.close();
+        assert!(search.rows.is_empty());
+        assert!(search.selected.is_none());
+        assert!(search.index.is_none());
+    }
+
+    #[test]
+    fn native_finder_ui_virtualizes_real_rows_and_keyboard_reveals_a_later_selection() {
+        let root = Scratch::new("virtual");
+        for n in 0..160 {
+            root.artwork(&format!("art-{n:03}"), &format!("Title {n:03}"), 32);
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 7);
+        search.sort = FinderSort::Title;
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 160);
+
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 7));
+            output.textures_delta.clear();
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        assert!(search.drawn_rows > 0 && search.drawn_rows < 20, "{}", search.drawn_rows);
+        search.choose(120, true);
+        frame(&mut search, vec![]);
+        let down = egui::Event::Key {
+            key: Key::ArrowDown,
+            physical_key: Some(Key::ArrowDown),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.memory_mut(|m| m.request_focus(query_id()));
+        frame(&mut search, vec![down]);
+        assert_eq!(search.selected, Some(121));
+        assert!(search.drawn_rows > 0 && search.drawn_rows < 20);
+        assert_eq!(contents(&root.0), before);
+    }
+}

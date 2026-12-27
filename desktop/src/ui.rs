@@ -3267,6 +3267,11 @@ impl Interface {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finder_modal_blocked(&self) -> bool {
+        self.plugin_alert.is_open() || self.export_card.busy()
+    }
+
     /// A plugin file's screen, while it shows: answered, the file is imported, or it was only
     /// being told something.
     pub fn plugin_alert(&mut self, ctx: &egui::Context) {

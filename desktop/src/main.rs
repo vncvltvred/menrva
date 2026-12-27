@@ -1594,6 +1594,15 @@ impl App {
             let held_sample = interface.held.as_mut().map(|held| held.sample(ui.ctx()));
             let held_terminal = held_sample.is_some_and(|sample| !sample.holding());
             gallery.held_input(held_sample.is_some(), held_terminal);
+            #[cfg(target_os = "linux")]
+            gallery.finder_window_blocked(
+                ui.ctx(),
+                reading.is_some()
+                    || closing.is_some()
+                    || getting_ready
+                    || interface.finder_modal_blocked()
+                    || open_anyway.is_open(),
+            );
             asked = gallery.show(ui.ctx(), &mut interface.look, &interface.colours);
             gallery.held_input(false, false);
             // a pen's buttons do nothing here, and nothing in the artwork opened next either
@@ -1828,6 +1837,8 @@ impl App {
     }
 
     fn open_artwork(&mut self, session: Arc<CanvasSession>, dir: String) {
+        #[cfg(target_os = "linux")]
+        self.gallery.close_finder();
         // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
         if session.plugin_kind().is_some() && !session.open_plugin_artwork(self.ui.plugins_shared()) {
             log::warn!("an artwork of a plugin's that isn't on opened as what it last drew");

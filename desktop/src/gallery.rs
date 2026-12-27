@@ -7,6 +7,10 @@
 
 use menrva_core::{message, tr, trf};
 
+#[cfg(target_os = "linux")]
+#[path = "gallery_finder.rs"]
+mod finder_search;
+
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -324,6 +328,10 @@ impl LiftedEntry {
 
 pub struct Gallery {
     pub store: Arc<ArtworkStore>,
+    #[cfg(target_os = "linux")]
+    finder: finder_search::FinderSearch,
+    #[cfg(target_os = "linux")]
+    finder_external_blocked: bool,
     layers_held: bool,
     held_release_input: bool,
     /// What a plugin brings in from its folder as the gallery opens, brought on a thread of its own.
@@ -626,6 +634,10 @@ impl Gallery {
             store,
             layers_held: false,
             held_release_input: false,
+            #[cfg(target_os = "linux")]
+            finder: finder_search::FinderSearch::default(),
+            #[cfg(target_os = "linux")]
+            finder_external_blocked: false,
             bringing: None,
             entries: Arc::new(Vec::new()),
             entry_stamps: HashMap::new(),
@@ -843,10 +855,58 @@ impl Gallery {
         self.held_release_input = terminal;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finder_window_blocked(&mut self, ctx: &egui::Context, blocked: bool) {
+        self.finder_external_blocked = blocked;
+        if blocked && self.finder.is_open() {
+            self.finder.hide(ctx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_finder(&mut self) {
+        self.finder.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finder_allowed(&self) -> bool {
+        !self.finder_external_blocked
+            && !self.layers_held
+            && !self.held_release_input
+            && !self.selecting
+            && self.preview.is_none()
+            && self.spreading.is_none()
+            && !self.spread_blocked
+            && self.opening_stack.is_none()
+            && self.leaving_stack.is_none()
+            && self.lifted.is_none()
+            && self.dragged_out.is_none()
+            && self.swiped.is_none()
+            && !self.new_open
+            && self.custom.is_none()
+            && self.renaming.is_none()
+            && !self.about
+            && !self.more_open
+            && self.sharing.is_none()
+            && self.pdf_for.is_none()
+            && !self.share_notice_pending
+            && !self.deletes.under_way()
+            && self.bringing.is_none()
+            && self.duplicating.is_empty()
+            && self.earlier_copy_job.is_none()
+            && ![&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert, &self.elsewhere_alert]
+                .iter()
+                .any(|alert| alert.is_open())
+    }
+
     /// A held layer may dwell only on a currently drawn, unobstructed
     /// artwork in this Gallery view. A different revision/listing gets its
     /// own spring rather than inheriting the earlier dwell.
     pub(crate) fn held_artwork_at(&self, ctx: &egui::Context, at: Pos2) -> Option<crate::held_layers::Spring> {
+        #[cfg(target_os = "linux")]
+        if self.finder.is_open() {
+            return None;
+        }
         if self.selecting
             || self.preview.is_some()
             || self.spreading.is_some()
@@ -928,7 +988,12 @@ impl Gallery {
                 ui.multiply_opacity(alpha);
                 ui.allocate_rect(screen, Sense::hover());
                 ui.painter().rect_filled(screen, 0, argb(BACKGROUND));
-                let tapped = self.header(ui, look, screen);
+                let tapped = self.header(ui, look, screen, covered);
+                #[cfg(target_os = "linux")]
+                if self.finder.is_open() && !covered {
+                    self.drawn_cells.clear();
+                    return None;
+                }
                 let grid = Rect::from_min_max(pos2(screen.left(), screen.top() + HEADER), screen.max);
                 let asked = if self.entries.is_empty() {
                     // The empty page skipped grid entirely: retire its previous visible owner.
@@ -978,9 +1043,32 @@ impl Gallery {
         self.duplicated(ctx);
         self.deleted(ctx);
         self.earlier_copy_poll(ctx);
+        #[cfg(target_os = "linux")]
+        {
+            if self.finder.is_open() && !self.finder_allowed() {
+                self.finder.hide(ctx);
+            }
+            if !self.finder.is_open()
+                && self.finder_allowed()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+            {
+                self.finder.open(self.store.root(), self.thumbnail_refresh);
+            }
+            if self.finder.is_open() {
+                self.drawn_cells.clear();
+                self.finder.show(ctx, self.store.root(), self.thumbnail_refresh);
+                return None;
+            }
+        }
         let screen = ctx.content_rect();
         // (nothing is touched while artworks are on their way into the trash: a moment, if at all)
         let mut asked = self.page(ctx, look, Order::Background, 1.0, self.deletes.under_way());
+        #[cfg(target_os = "linux")]
+        if self.finder.is_open() {
+            self.drawn_cells.clear();
+            self.finder.show(ctx, self.store.root(), self.thumbnail_refresh);
+            return None;
+        }
         self.stack_flights(ctx, look);
         self.follow_clipboard(ctx);
         if self.new_open && self.custom.is_none() {
@@ -1205,8 +1293,11 @@ impl Gallery {
         let own = crate::look::layout_no_wrap(ui.painter(), title, Weight::Bold.font(36.0), Color32::WHITE).size();
         // in a stack the name follows the way back; selecting, it stands alone
         let title_x = if self.stack.is_some() && !self.selecting { 60.0 } else { 32.0 };
+        // One dedicated Linux Search button beside the existing +. Keep
+        // the ordinary selection capsule and other platforms unchanged.
+        let finder_room = if cfg!(target_os = "linux") && !self.selecting { 52.0 } else { 0.0 };
         let fit = gallery_header_fit(
-            screen.width(),
+            screen.width() - finder_room,
             title_x,
             own.x,
             self.selecting,
@@ -1872,7 +1963,7 @@ impl Gallery {
 
     /// The app's name (in a stack, the way back and its name), then Select, Import and Photo in a
     /// capsule, and +; in a narrow window some or all of them under More, the title shrunk to fit.
-    fn header(&mut self, ui: &Ui, look: &mut Look, screen: Rect) -> Option<Asked> {
+    fn header(&mut self, ui: &Ui, look: &mut Look, screen: Rect, _covered: bool) -> Option<Asked> {
         if self.selecting {
             self.select_header(ui, look, screen);
             return None;
@@ -1958,6 +2049,28 @@ impl Gallery {
         look.icon(ui, &icons::ADD, plus.center(), 40.0, argb(TEXT));
         if ui.interact(plus, ui.scope_id().with("new canvas"), Sense::click()).clicked() {
             self.new_open = !self.new_open;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let button = plus.translate(vec2(-54.0, 0.0));
+            let disc = Rect::from_center_size(button.center(), vec2(42.0, 42.0));
+            let allowed = !_covered && self.finder_allowed() && asked.is_none();
+            let painter = ui.painter();
+            painter.rect_filled(disc, 21.0, argb(CAPSULE));
+            painter.rect_stroke(disc, 21.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+            let ink = if allowed { argb(TEXT) } else { argb(SIZE) };
+            let center = button.center() - vec2(3.0, 3.0);
+            painter.circle_stroke(center, 7.0, Stroke::new(1.8, ink));
+            painter.line_segment([center + vec2(5.0, 5.0), center + vec2(11.0, 11.0)], Stroke::new(1.8, ink));
+            let response = ui.interact(
+                button,
+                ui.scope_id().with("gallery finder"), // i18n: literal
+                if allowed { Sense::click() } else { Sense::hover() },
+            );
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, allowed, tr("Search")));
+            if response.on_hover_text(tr("Search")).clicked() && allowed {
+                self.finder.open(self.store.root(), self.thumbnail_refresh);
+            }
         }
         asked
     }
@@ -5905,6 +6018,40 @@ mod tests {
         };
         shown.gallery.locks = root.join("open");
         (shown, stack, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_gallery_finder_header_and_shortcut_never_open_an_artwork_or_steal_modal_input() {
+        let (mut shown, _, root) = with_a_stack("finder-entry");
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let entries = Arc::clone(&shown.gallery.entries);
+        let search = pos2(shown.size.x - 20.0 - 22.0 - 54.0, 32.5);
+        assert!(shown.whole_asked(vec![Event::PointerMoved(search), Shown::button(search, true)]).is_none());
+        assert!(shown.whole_asked(vec![Shown::button(search, false)]).is_none());
+        assert!(shown.gallery.finder.is_open());
+        assert!(Arc::ptr_eq(&entries, &shown.gallery.entries));
+        assert!(shown.gallery.drawn_cells.cells.is_empty());
+        assert!(shown.gallery.artwork_at(search).is_none());
+        assert!(shown.whole_asked(key_tap(egui::Key::Enter, egui::Modifiers::NONE)).is_none());
+        assert!(shown.whole_asked(key_tap(egui::Key::Escape, egui::Modifiers::NONE)).is_none());
+        assert!(!shown.gallery.finder.is_open());
+        shown.whole(Vec::new());
+        shown.gallery.new_open = true;
+        assert!(shown.whole_asked(key_tap(egui::Key::F, egui::Modifiers::CTRL)).is_none());
+        assert!(!shown.gallery.finder.is_open());
+        shown.gallery.new_open = false;
+        shown.gallery.finder_window_blocked(&shown.ctx, true);
+        assert!(shown.whole_asked(key_tap(egui::Key::F, egui::Modifiers::CTRL)).is_none());
+        assert!(!shown.gallery.finder.is_open());
+        shown.gallery.finder_window_blocked(&shown.ctx, false);
+        assert!(shown.whole_asked(key_tap(egui::Key::F, egui::Modifiers::CTRL)).is_none());
+        assert!(shown.gallery.finder.is_open());
+        shown.gallery.finder_window_blocked(&shown.ctx, true);
+        assert!(!shown.gallery.finder.is_open());
+        assert!(Arc::ptr_eq(&entries, &shown.gallery.entries));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
