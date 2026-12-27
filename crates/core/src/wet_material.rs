@@ -4,12 +4,14 @@
 use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, live_oil::{self,OilReliefPreset},
     oil_transport::{self as t,BrushLoad,Film,Rates,Stock},oil_transport_planes as planes,
     oil_native_path as path,oil_render::Renderer};
-use menrva_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,StrokeBuilder}};
+use menrva_engine::{document::LayerId,geom::{IRect,Vec2},input::{Pointer,Sample},stroke::{InputSettings,Stamp,StrokeBuilder}};
 use menrva_gpu::{STORE_OIL_MATERIAL,is_oil_kind};
 use menrva_engine::material_binding::MaterialBinding;
 mod bound;
 #[cfg(test)]
 mod activation_tests;
+#[cfg(test)]
+mod settled_stamp_tests;
 pub use bound::{BoundWetInfo,CureSettings,WetCohortReceipt};
 pub(crate) use bound::{InfoCache,Preparation};
 use menrva_engine::oil_bristle_continuous::{self as continuous,Footprint};
@@ -210,6 +212,24 @@ pub(crate) struct Pending {
     pointer:Pointer,diameter:f32,opacity:f32,scale:f32,rotation:f32,turns:u8,input:InputSettings,
     samples:Vec<Sample>,refused:bool,view:Option<menrva_engine::view::View>,travel:f32,
 }
+/// This owner only publishes final settled stamps. Do not construct the
+/// native engine's provisional Stamp output and provisional screen bounds
+/// if nobody reads them. Keep the exact one-sample calls and check the dab
+/// cap at every original admission point, including final settling. The
+/// separate exact cumulative raster ROI budget still runs on final dabs.
+fn settled_material_stamps<F>(builder:&mut StrokeBuilder,samples:&[Sample],mut append:F)
+    ->Result<Vec<Stamp>,&'static str>
+where F:FnMut(&mut StrokeBuilder,&[Sample]){
+    const BUDGET_ERROR:&str="Material stroke exceeds settled dab budget.";
+    for sample in samples{
+        append(builder,std::slice::from_ref(sample));
+        if builder.stamp_count()>512{return Err(BUDGET_ERROR);}
+    }
+    let stamps=builder.finish();
+    if stamps.len()>512{return Err(BUDGET_ERROR);}
+    Ok(stamps)
+}
+
 /// Actual store kind, rather than a UI mode, chooses the renderer. A fresh
 /// layer still requires the independent native blank/authority checks, and
 /// the caller must verify the pen-down identity and current binding before
@@ -459,9 +479,15 @@ impl State {
         pending.samples.extend(points);
     }
     pub(crate) fn wet_end(&mut self,samples:&[PenSample]){
+        self.wet_end_using(samples,StrokeBuilder::add_quietly);
+    }
+    // A private, monomorphized sample sink. The earlier provisional-output
+    // behavior can drive the very same commit owner in regression tests.
+    fn wet_end_using<F>(&mut self,samples:&[PenSample],append:F)
+    where F:FnMut(&mut StrokeBuilder,&[Sample]){
         self.wet_add(samples);
         let Some(pending)=self.wet_pending.take()else{return};
-        match self.wet_commit(pending){
+        match self.wet_commit(pending,append){
             Ok(Some(receipt))=>{
                 self.wet_receipt=Some(receipt);
                 self.wet_notice=Some((format!("Wet Material: {} deposited, {} moved, {} picked up; {} brush units returned.",receipt.deposited,receipt.moved,receipt.picked,receipt.returned),false));
@@ -470,7 +496,8 @@ impl State {
             Err(why)=>self.wet_error(why),
         }
     }
-    fn wet_commit(&mut self,p:Pending)->Result<Option<WetReceipt>,String>{
+    fn wet_commit<F>(&mut self,p:Pending,append:F)->Result<Option<WetReceipt>,String>
+    where F:FnMut(&mut StrokeBuilder,&[Sample]){
         if p.refused{return Err("The bounded Wet Material stroke was refused; no partial material was committed.".into())}
         if p.samples.is_empty(){return Ok(None)}
         if self.wet_settings!=Some(p.settings)||self.doc.current()!=p.layer||self.wet_preparation!=p.preparation{
@@ -498,12 +525,7 @@ impl State {
             builder.with_continuous_oil_ribbon(model,p.settings.ribbon_strain)
                 .map_err(|e|format!("Virtual bristle shape refused: {e:?}"))?
         }else{builder.with_oil_bristle(model)};
-        for sample in &p.samples{
-            builder.add(std::slice::from_ref(sample));
-            if builder.stamp_count()>512{return Err("Material stroke exceeds settled dab budget.".into());}
-        }
-        let stamps=builder.finish();
-        if stamps.len()>512{return Err("Material stroke exceeds settled dab budget.".into());}
+        let stamps=settled_material_stamps(&mut builder,&p.samples,append)?;
         let footprints=if p.settings.continuous_contact{
             Some(builder.settled_oil_footprints().map_err(|e|format!("Settled continuous contact refused: {e:?}"))?)
         }else{None};
@@ -582,8 +604,7 @@ impl CanvasSession{
         let mut builder=StrokeBuilder::with_seed(brush,p.diameter,p.pointer,17)
             .scaled(p.scale).with_input(p.input.clone()).on_view_turned(p.rotation).on_canvas_made_turned(p.turns)
             .with_continuous_oil_ribbon(model,p.settings.ribbon_strain).ok()?;
-        for s in &p.samples{builder.add(std::slice::from_ref(s));if builder.stamp_count()>512{return None;}}
-        let stamps=builder.finish();if stamps.len()>512{return None;}
+        let stamps=settled_material_stamps(&mut builder,&p.samples,StrokeBuilder::add_quietly).ok()?;
         let footprints=builder.settled_oil_footprints().ok()?;
         let(mut count,mut min,mut max)=(0usize,t::ONE,0u16);
         for s in stamps{
