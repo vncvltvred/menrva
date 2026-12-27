@@ -181,3 +181,113 @@ fn actual_native_pressure_squeeze_bound_material_history() {
 fn actual_native_pressure_squeeze_aged_material_history() {
     case(Some(true));
 }
+
+// A controlled exact native old film makes depth distinguishable from its
+// total relief. A real single settled continuous tap then runs the same
+// live pressure/leveling kernel and atomic GPU/history owner as the artist.
+#[test]
+fn actual_native_mobile_film_depth_changes_thin_level_and_squeeze_but_not_thick_film() {
+    use menrva_engine::geom::IRect;
+    let g = gpu().expect("native film-depth response requires GPU"); // i18n: literal
+    for squeeze in [false, true] {
+        for mobile in [2048, 4096] {
+            let s = new_canvas(&g, 96, 96);
+            let extent = planes::Extent::new(96, 96).unwrap();
+            let stock = |n: u32| t::Stock::new([n / 2, 0, 0, 0, n - n / 2]).unwrap();
+            let peak = t::Cell::new(stock(mobile), stock(4096 - mobile)).unwrap();
+            let seed = |x: usize, y: usize| {
+                Some(if (36..=60).contains(&x) && (36..=60).contains(&y) && (x + y) % 2 == 0 {
+                    peak
+                } else {
+                    t::Cell::default()
+                })
+            };
+            let image = Renderer::default()
+                .region([96, 96], crate::oil_render::Rect { x: 36, y: 36, w: 25, h: 25 }, seed)
+                .unwrap();
+            let rr = image.rect;
+            let rect = planes::Rect::new(extent, rr.x as u32, rr.y as u32, rr.w as u32, rr.h as u32).unwrap();
+            let cells = (0..rr.h).flat_map(|j| (0..rr.w).map(move |i| seed(rr.x + i, rr.y + j).unwrap())).collect();
+            let raw = planes::Region::of_film(rect, &Film::from_cells(rr.w, rr.h, cells).unwrap()).unwrap();
+            {
+                let mut guard = s.shared.lock();
+                let st = &mut *guard;
+                st.flush();
+                let layer = st.doc.current();
+                let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+                let id = canvas.id();
+                let version = canvas.layer_version(layer);
+                let region = IRect::new(rr.x as i32, rr.y as i32, (rr.x + rr.w) as i32, (rr.y + rr.h) as i32);
+                assert!(
+                    canvas
+                        .commit_oil_material_region(gpu, &st.doc, layer, id, version, region, &image.rgba, raw.planes())
+                        .unwrap()
+                );
+            }
+            let before = read(&s);
+            let conserved = planes::validate_full(extent, &before.raw).unwrap();
+            let recipe = WetSettings {
+                continuous_contact: true,
+                stroke_load: 0,
+                mobility: t::ONE,
+                viscosity: 0,
+                drag: 0,
+                leveling: if squeeze { 0 } else { t::ONE },
+                pressure_squeeze: if squeeze { t::ONE } else { 0 },
+                pickup: 0,
+                deposit: 0,
+                ..WetSettings::default()
+            };
+            s.set_brush_size(0.19);
+            s.set_brush_opacity(0.9);
+            let brush = s.current_brush();
+            let color = s.color();
+            let run = |settings: WetSettings, time_ms| {
+                assert!(s.set_wet_material_settings(Some(settings)));
+                let pen = PenSample { x: 48., y: 48., pressure: 1., tilt: 0.5, orientation: 0.7, roll: 0., time_ms };
+                s.stroke_begin(PointerKind::Stylus, vec![pen]);
+                s.stroke_predict(vec![PenSample { x: 92., y: 90., time_ms: time_ms + 5., ..pen }]);
+                s.stroke_end(Vec::new());
+                let result = read(&s);
+                let receipt = s.wet_material_receipt().unwrap();
+                assert_eq!(receipt.continuous_dabs, 1);
+                assert!(receipt.moved > 0);
+                assert_eq!(
+                    (receipt.introduced, receipt.returned, receipt.picked, receipt.deposited, receipt.fixed),
+                    (0, 0, 0, 0, 0)
+                );
+                assert_eq!(planes::validate_full(extent, &result.raw).unwrap(), conserved);
+                for (a, b) in planes::full_cells(extent, &before.raw)
+                    .unwrap()
+                    .zip(planes::full_cells(extent, &result.raw).unwrap())
+                {
+                    assert_eq!(a.unwrap().fixed(), b.unwrap().fixed());
+                }
+                assert!((82..96).all(|y| (82..96).all(|x| result.visible[(y * 96 + x) * 4 + 3] == 0)));
+                assert_eq!(s.current_brush(), brush);
+                assert_eq!(s.color(), color);
+                (result, receipt)
+            };
+            let normal = run(recipe, 100.);
+            assert!(s.undo().is_some());
+            assert_eq!(read(&s), before);
+            let selected = WetSettings { film_depth_flow: t::ONE, ..recipe };
+            assert!(s.set_wet_material_settings(Some(selected)));
+            assert!(!s.set_wet_material_settings(Some(WetSettings { film_depth_flow: t::ONE + 1, ..selected })));
+            assert_eq!(s.wet_material_settings(), Some(selected));
+            let opt = run(selected, 200.);
+            if mobile == 4096 {
+                assert_eq!(opt, normal);
+            } else {
+                assert!(opt.1.moved < normal.1.moved);
+                assert_ne!(opt.0.raw, normal.0.raw);
+                assert_ne!(opt.0.visible, normal.0.visible);
+            }
+            assert!(s.undo().is_some());
+            assert_eq!(read(&s), before);
+            assert!(s.redo().is_some());
+            assert_eq!(read(&s), opt.0);
+            assert_eq!(g.errors(), 0);
+        }
+    }
+}

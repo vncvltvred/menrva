@@ -15,6 +15,7 @@ fn chosen() -> WetSettings {
         ribbon_strain: 300,
         relief_contact: 456,
         pigment_crowding: 333,
+        film_depth_flow: 357,
         stroke_load: 190_000,
         binder_share: 512,
         drag: 615,
@@ -280,9 +281,11 @@ fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curin
 
     assert_eq!(panel.draft.relief_contact, aged.relief_contact);
     assert_eq!(panel.draft.pigment_crowding, aged.pigment_crowding);
+    assert_eq!(panel.draft.film_depth_flow, aged.film_depth_flow);
     let out = frame(&mut panel, &curing, vec![]);
     assert!(visible(&out, tr("Relief-skimming contact (virtual)")).is_some());
     assert!(visible(&out, tr("Pigment crowding (virtual)")).is_some());
+    assert!(visible(&out, tr("Mobile-film depth response (virtual)")).is_some());
     click(&mut panel, &curing, tr("Continuous bristle contact"), &mut frame);
     assert!(!panel.draft.continuous_contact);
     assert_eq!(panel.draft.relief_contact, 0);
@@ -290,6 +293,7 @@ fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curin
     assert!(panel.draft.continuous_contact);
     assert_eq!(panel.draft.relief_contact, 0, "disabled explicit contact is not silently restored");
     assert_eq!(panel.draft.pigment_crowding, aged.pigment_crowding, "composition response is independent of geometry");
+    assert_eq!(panel.draft.film_depth_flow, aged.film_depth_flow);
 
     let after = session.info();
     assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));

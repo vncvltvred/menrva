@@ -11,6 +11,8 @@ use crate::oil_transport::{BRUSH_CAP, Motion, ONE, Rates, StockPortions, cumulat
 mod binder_tests;
 #[cfg(test)]
 mod crowding_tests;
+#[cfg(test)]
+mod depth_flow_tests;
 mod flow;
 pub use flow::{CohortFlow, FlowPrepared, FlowPulse, FlowReceipt};
 use std::collections::BTreeMap;
@@ -184,16 +186,29 @@ impl Brush {
 /// Use the actual local mobile mixture, not reformulated age-lot offers.
 /// These at-most-four stored fragments share one response gate; their
 /// original per-cohort chemical workability remains a separate cap.
-fn crowding_gate(rates: Rates, parts: &[Fragment]) -> u16 {
-    if rates.pigment_crowding == 0 {
-        return ONE;
-    }
+fn mobile_mix(parts: &[Fragment]) -> (u32, u32) {
     let (mut mobile, mut binder) = (0, 0);
     for f in parts {
         mobile += volume(f.mobile);
         binder += u32::from(f.mobile[BINDER]);
     }
+    (mobile, binder)
+}
+fn crowding_gate(rates: Rates, parts: &[Fragment]) -> u16 {
+    if rates.pigment_crowding == 0 {
+        return ONE;
+    }
+    let (mobile, binder) = mobile_mix(parts);
     rates.crowding_gate(mobile, binder)
+}
+/// One local scan if either optional flow response is active. Depth uses
+/// original total mobile stock; chemistry still limits eligible volume.
+fn flow_gates(rates: Rates, parts: &[Fragment]) -> (u16, u16) {
+    if rates.pigment_crowding == 0 && !rates.film_depth_enabled() {
+        return (ONE, ONE);
+    }
+    let (mobile, binder) = mobile_mix(parts);
+    (rates.crowding_gate(mobile, binder), rates.film_depth_gate(mobile))
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +273,9 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     // evaluates one bounded integer composition response per donor.
     let crowding_pickup = if rates.pigment_crowding > 0 && rates.pickup > 0 { 32 } else { 0 };
     let crowding_flow = if rates.pigment_crowding > 0 && flow { 32 } else { 0 };
+    // Film depth shares the bounded original mobile scan with crowding;
+    // one independent integer response and per-face attenuation remain.
+    let depth_flow = if flow && rates.film_depth_enabled() { 32 } else { 0 };
     let binder_pulse = if rates.pickup > 0 || rates.deposit > 0 {
         (pulses.len() as u64).saturating_mul((layer.cohorts.len() as u64 + 2) * 48)
     } else {
@@ -267,7 +285,7 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
         + (layer.cohorts.len() as u64 + 2) * 12
         + binder_cell
         + crowding_pickup
-        + if flow { 192 + yield_work + pressure_work + crowding_flow } else { 0 };
+        + if flow { 192 + yield_work + pressure_work + crowding_flow + depth_flow } else { 0 };
     if (cells as u64).saturating_mul(per_cell).saturating_add(binder_pulse) > MAX_STROKE_WORK {
         return Err(Error::Limit);
     }

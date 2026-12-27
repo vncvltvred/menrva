@@ -181,6 +181,9 @@ impl WetMaterialPanel {
             if active.pigment_crowding > 0 {
                 ui.small(format!("{}: {}", tr("Pigment crowding (virtual)"), active.pigment_crowding));
             }
+            if active.film_depth_flow > 0 {
+                ui.small(format!("{}: {}", tr("Mobile-film depth response (virtual)"), active.film_depth_flow));
+            }
             if active.pressure_squeeze > 0 {
                 ui.small(format!("{}: {}", tr("Pressure squeeze (virtual)"), active.pressure_squeeze));
             }
@@ -305,6 +308,8 @@ impl WetMaterialPanel {
         ui.small(tr("Optional local flow and pickup resistance from the actual stored mobile pigment-to-binder proportion. Stronger crowding retains pigment-rich material while binder-rich material responds more readily. Fixed paint, fresh deposition, and chemical age remain independent. Zero retains the original response. This is not a measured viscosity or pigment volume concentration."));
         control(ui, &mut self.draft.drag, tr("Directional drag"));
         control(ui, &mut self.draft.leveling, tr("Leveling"));
+        control(ui, &mut self.draft.film_depth_flow, tr("Mobile-film depth response (virtual)"));
+        ui.small(tr("Stronger depth response resists leveling and outward pressure squeeze in thin mobile paint, relative to a virtual reference of 4096 stock units per cell. Thick mobile paint at or above the reference is unchanged; fixed relief does not count as mobile depth. Directional drag, pickup, deposition, and curing remain independent. Zero preserves the original response. This is not measured thickness or a calibrated fluid solver."));
         ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
             control(ui, &mut self.draft.pressure_squeeze, tr("Pressure squeeze (virtual)"));
         });

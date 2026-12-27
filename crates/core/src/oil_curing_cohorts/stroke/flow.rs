@@ -329,11 +329,12 @@ pub(super) fn advect_with_pressure(
         if !src.writable || src.eligible == 0 {
             continue;
         }
-        let crowd = crowding_gate(rates, &src.parts);
+        let (crowd, depth) = flow_gates(rates, &src.parts);
         let cap = rates.wet_response_with_crowding(src.eligible, crowd);
         if cap == 0 {
             continue;
         }
+        let squeeze_cap = Rates::depth_response(cap, depth);
         let touch = p.touch.get(i).copied().ok_or(Error::Custody)?;
         let drag = scale(scale(cap, rates.drag), touch);
         let mut wanted = [0u32; 4];
@@ -346,11 +347,14 @@ pub(super) fn advect_with_pressure(
                 continue;
             }
             let slope = src.height.saturating_sub(dest.height);
-            let level = scale(rates.wet_response_with_crowding(slope, crowd), rates.leveling) / 4;
+            let level =
+                Rates::depth_response(scale(rates.wet_response_with_crowding(slope, crowd), rates.leveling) / 4, depth);
             let direction = directional(motion, d);
             let directed = scale(drag, direction);
             let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
-            *offer = rates.face_offer(directed + level, cap, slope, touch, direction, drop).min(CELL_CAP - dest.height);
+            *offer = rates
+                .face_offer(directed + level, squeeze_cap, slope, touch, direction, drop)
+                .min(CELL_CAP - dest.height);
         }
         *out = allocate_faces(wanted, cap);
     }

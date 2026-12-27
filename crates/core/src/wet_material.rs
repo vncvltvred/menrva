@@ -122,6 +122,9 @@ pub struct WetSettings {
     /// Optional local virtual concentration-dependent mobility of stored mobile paint.
     /// Does not change brush charge, binder share, optical identity or cure.
     pub pigment_crowding: u16,
+    /// Optional mobile-film depth response for leveling and pressure squeeze.
+    /// An artistic session setting, not a measured film thickness.
+    pub film_depth_flow: u16,
     pub drag: u16,
     pub leveling: u16,
     /// Opt-in outward face flow from actual settled continuous load.
@@ -148,6 +151,7 @@ impl Default for WetSettings {
             mobility: t::ONE,
             viscosity: 150,
             pigment_crowding: 0,
+            film_depth_flow: 0,
             drag: 350,
             leveling: 120,
             pressure_squeeze: 0,
@@ -203,6 +207,7 @@ impl WetSettings {
                 self.mobility,
                 self.viscosity,
                 self.pigment_crowding,
+                self.film_depth_flow,
                 self.drag,
                 self.leveling,
                 self.pressure_squeeze,
@@ -219,6 +224,7 @@ impl WetSettings {
             mobility: self.mobility,
             viscosity: self.viscosity,
             pigment_crowding: self.pigment_crowding,
+            film_depth_flow: self.film_depth_flow,
             drag: self.drag,
             leveling: self.leveling,
             pressure_squeeze: self.pressure_squeeze,

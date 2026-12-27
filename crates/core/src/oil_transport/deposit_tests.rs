@@ -20,6 +20,7 @@ const DAB: Rates = Rates {
     mobility: ONE,
     viscosity: 0,
     pigment_crowding: 0,
+    film_depth_flow: 0,
     drag: 0,
     leveling: 0,
     yield_threshold: 0,

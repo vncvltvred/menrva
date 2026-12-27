@@ -13,6 +13,8 @@
 
 #[cfg(test)]
 mod crowding_tests;
+#[cfg(test)]
+mod depth_flow_tests;
 
 pub const PIGMENTS: usize = 4;
 pub const CHANNELS: usize = PIGMENTS + 1;
@@ -21,6 +23,9 @@ pub const ONE: u16 = 1024;
 pub const MAX_SIDE: usize = 256;
 pub const MAX_CELLS: usize = MAX_SIDE * MAX_SIDE;
 pub const CELL_CAP: u32 = 65_535;
+/// An artistic reference mobile depth in virtual stock quanta per cell,
+/// not a measured length or material-specific threshold.
+const DEPTH_FLOW_REFERENCE: u32 = 4096;
 pub const BRUSH_CAP: u32 = 16_777_216;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,6 +373,9 @@ pub struct Rates {
     /// Optional composition-dependent mobility of existing local mobile stock.
     /// Zero preserves the previous transport and pickup; not measured PVC.
     pub pigment_crowding: u16,
+    /// Opt-in mobile-film depth response for leveling and pressure squeeze.
+    /// Zero preserves the original flow. Directional drag and pickup are independent.
+    pub film_depth_flow: u16,
     pub drag: u16,
     pub leveling: u16,
     /// Optional outward flow from actual continuous-contact pressure differences.
@@ -386,6 +394,7 @@ impl Default for Rates {
             mobility: ONE,
             viscosity: 0,
             pigment_crowding: 0,
+            film_depth_flow: 0,
             drag: 0,
             leveling: 0,
             pressure_squeeze: 0,
@@ -402,6 +411,7 @@ impl Rates {
             self.mobility,
             self.viscosity,
             self.pigment_crowding,
+            self.film_depth_flow,
             self.drag,
             self.leveling,
             self.pressure_squeeze,
@@ -465,6 +475,32 @@ impl Rates {
         if gate == ONE { base } else { scaled(base, gate) }
     }
 
+    pub(crate) fn film_depth_enabled(self) -> bool {
+        self.film_depth_flow != 0 && (self.leveling != 0 || self.pressure_squeeze != 0)
+    }
+
+    /// Virtual pressure/leveling mobility response inspired by thickness
+    /// dependence of thin-film lubrication, not a capillary PDE or actual
+    /// measured thickness. The original eligible cap already scales with
+    /// mobile amount; a bounded quadratic gives additional thin-depth
+    /// resistance. Only actual original mobile stock counts, not fixed
+    /// relief, a brush charge, or age-eligible volume.
+    #[inline]
+    pub(crate) fn film_depth_gate(self, mobile: u32) -> u16 {
+        if !self.film_depth_enabled() || mobile >= DEPTH_FLOW_REFERENCE {
+            return ONE;
+        }
+        let reference = u64::from(DEPTH_FLOW_REFERENCE).pow(2);
+        let depth = u64::from(mobile).pow(2);
+        let strength = u64::from(self.film_depth_flow);
+        (((u64::from(ONE) - strength) * reference + strength * depth) / reference) as u16
+    }
+
+    #[inline]
+    pub(crate) fn depth_response(amount: u32, gate: u16) -> u32 {
+        if gate == ONE { amount } else { scaled(amount, gate) }
+    }
+
     /// Shared local drive gate for both ordinary and chronological transport.
     /// The old already bounded directed+leveling offer is never increased.
     /// The Q10 drive surrogate sums admitted touch × signed face tangent × drag
@@ -485,7 +521,7 @@ impl Rates {
     pub(crate) fn face_offer(
         self,
         offered: u32,
-        cap: u32,
+        squeeze_cap: u32,
         slope: u32,
         touch: u16,
         direction: u16,
@@ -495,7 +531,10 @@ impl Rates {
             return self.flow_offer(offered, slope, touch, direction);
         }
         let drive = u32::from(self.pressure_squeeze) * u32::from(pressure_drop);
-        let squeezed = (u64::from(cap) * u64::from(drive) / (4 * u64::from(ONE).pow(2))) as u32;
+        // The caller may attenuate this pressure-specific offer by original
+        // mobile-film depth; pressure drive and the shared total donor cap
+        // stay independent. This changes mobility, not pressure/threshold.
+        let squeezed = (u64::from(squeeze_cap) * u64::from(drive) / (4 * u64::from(ONE).pow(2))) as u32;
         self.flow_offer_with_squeeze_drive(offered + squeezed, slope, touch, direction, drive / u32::from(ONE))
     }
     #[inline]
@@ -727,6 +766,8 @@ impl Film {
             if cap == 0 {
                 continue;
             }
+            let depth = r.film_depth_gate(wet);
+            let squeeze_cap = Rates::depth_response(cap, depth);
             let drag = scaled(scaled(cap, r.drag), c.touch[i]);
             let mut wanted = [0u32; 4];
             for (d, w) in wanted.iter_mut().enumerate() {
@@ -738,11 +779,12 @@ impl Film {
                 let slope = source.height().saturating_sub(dest.height());
                 // Bounded local leveling: at most a quarter of the chosen
                 // height difference per face, and never move fixed film.
-                let level = scaled(r.wet_response_with_crowding(slope, crowd), r.leveling) / 4;
+                let level =
+                    Rates::depth_response(scaled(r.wet_response_with_crowding(slope, crowd), r.leveling) / 4, depth);
                 let direction = c.motion.in_direction(d);
                 let directed = scaled(drag, direction);
                 let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
-                *w = r.face_offer(directed + level, cap, slope, c.touch[i], direction, drop).min(dest.space());
+                *w = r.face_offer(directed + level, squeeze_cap, slope, c.touch[i], direction, drop).min(dest.space());
             }
             // Drag, leveling and squeeze all spend one responsive original
             // mobile-stock budget; no control can bypass mobility/viscosity.
@@ -1367,6 +1409,7 @@ mod tests {
                 mobility: rate(),
                 viscosity: rate(),
                 pigment_crowding: 0,
+                film_depth_flow: 0,
                 drag: rate(),
                 leveling: rate(),
                 pressure_squeeze: 0,
