@@ -2406,6 +2406,203 @@ impl GalleryMoveSource {
     }
 }
 
+// A between-row drag is relative to actual visible Gallery neighbors,
+// not the numeric index of a filtered projection. Keep source, destination
+// and anchors pinned so a refreshed/reused pathname cannot substitute them.
+pub struct GalleryDragSource {
+    root: DuplicateDir,
+    parent: DuplicateDir,
+    member: DuplicateDir,
+    stack: bool,
+}
+
+impl GalleryDragSource {
+    fn current(&self, store: &ArtworkStore) -> Option<GalleryMoveSource> {
+        if self.root.path != store.root || self.root.verify().is_err() {
+            return None;
+        }
+        let source = GalleryMoveSource::capture(store, &self.member.path).ok()?;
+        (self.parent.same_owner(&source.parent.pin)
+            && self.member.same_owner(&source.member)
+            && self.stack == source.stack)
+            .then_some(source)
+    }
+}
+
+struct GalleryGapNeighbor {
+    member: DuplicateDir,
+    stack: bool,
+}
+
+impl GalleryGapNeighbor {
+    fn index(&self, store: &ArtworkStore, into: &OrderDirectory, order: &[&str]) -> Option<usize> {
+        let current = GalleryMoveSource::capture(store, &self.member.path).ok()?;
+        if self.stack != current.stack
+            || !self.member.same_owner(&current.member)
+            || !into.pin.same_owner(&current.parent.pin)
+        {
+            return None;
+        }
+        let name = name_of(&self.member.path);
+        order.iter().position(|n| *n == name)
+    }
+}
+
+/// The two adjacent visible directions at a pointer's insertion gap.
+/// Physical unreadable rows may legitimately lie between these owners.
+pub struct GalleryDropGap {
+    root: DuplicateDir,
+    into: DuplicateDir,
+    before: Option<GalleryGapNeighbor>,
+    after: Option<GalleryGapNeighbor>,
+}
+
+impl ArtworkStore {
+    fn capture_drawn_move(&self, entry: &GalleryEntry) -> Option<GalleryMoveSource> {
+        let path = Path::new(entry.dir());
+        let source = GalleryMoveSource::capture(self, path).ok()?;
+        let shown = match entry {
+            GalleryEntry::Artwork { artwork } => {
+                !source.stack && self.published_artwork_at(&artwork.dir).as_ref() == Some(artwork)
+            }
+            GalleryEntry::Stack { name, .. } => {
+                source.stack
+                    && fs::read(path.join(STACK_FILE))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .is_some_and(|json| json.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str()))
+            }
+        };
+        (shown && source.verify().is_ok()).then_some(source)
+    }
+
+    pub fn capture_gallery_drag(&self, entry: &GalleryEntry) -> Option<GalleryDragSource> {
+        let _keeping = keeping();
+        let source = self.capture_drawn_move(entry)?;
+        let root = DuplicateDir::capture(&self.root).ok()?;
+        source.verify().ok()?;
+        root.verify().ok()?;
+        Some(GalleryDragSource { root, parent: source.parent.pin, member: source.member, stack: source.stack })
+    }
+
+    /// Only the actual neighboring visible entries, excluding the dragged
+    /// row itself. A gap with no visible anchor is not a physical index.
+    pub fn capture_gallery_drop_gap(
+        &self,
+        into: &str,
+        before: Option<&GalleryEntry>,
+        after: Option<&GalleryEntry>,
+    ) -> Option<GalleryDropGap> {
+        let _keeping = keeping();
+        let path = Path::new(into);
+        if !self.owns_listing(path) || (before.is_none() && after.is_none()) {
+            return None;
+        }
+        let root = DuplicateDir::capture(&self.root).ok()?;
+        let into = DuplicateDir::capture(path).ok()?;
+        let neighbor = |entry: &GalleryEntry| {
+            let source = self.capture_drawn_move(entry)?;
+            into.same_owner(&source.parent.pin)
+                .then_some(GalleryGapNeighbor { member: source.member, stack: source.stack })
+        };
+        let before = match before {
+            Some(entry) => Some(neighbor(entry)?),
+            None => None,
+        };
+        let after = match after {
+            Some(entry) => Some(neighbor(entry)?),
+            None => None,
+        };
+        if before.as_ref().zip(after.as_ref()).is_some_and(|(a, b)| a.member.path == b.member.path) {
+            return None;
+        }
+        root.verify().ok()?;
+        into.verify().ok()?;
+        Some(GalleryDropGap { root, into, before, after })
+    }
+
+    /// Reorder/transfer a held row using its reviewed visible gap. None is
+    /// only the existing deliberate Way Back action (front of the root).
+    /// False means the admission/move refused; a completed physical move
+    /// remains a move even if subsequent order publication cannot finish.
+    pub fn move_gallery_drag(&self, receipt: &GalleryDragSource, gap: Option<&GalleryDropGap>) -> bool {
+        let _keeping = keeping();
+        let Some(source) = receipt.current(self) else { return false };
+        let into = gap.map_or(self.root.as_path(), |gap| gap.into.path.as_path());
+        if source.stack && into != self.root {
+            return false;
+        }
+        let Some(snapshot) = self.order(into) else { return false };
+        if !receipt.root.same_owner(&snapshot.admission.root.pin) {
+            return false;
+        }
+        let same_parent = source.parent.pin.same_owner(&snapshot.admission.dir().pin);
+        let name = name_of(&source.member.path);
+        if !same_parent && snapshot.names.contains(&name) {
+            return false;
+        }
+        let rest: Vec<&str> = snapshot.names.iter().map(String::as_str).filter(|n| *n != name).collect();
+        let position = if let Some(gap) = gap {
+            if !gap.root.same_owner(&snapshot.admission.root.pin) || !gap.into.same_owner(&snapshot.admission.dir().pin)
+            {
+                return false;
+            }
+            let left = match &gap.before {
+                Some(anchor) => match anchor.index(self, snapshot.admission.dir(), &rest) {
+                    Some(i) => Some(i),
+                    None => return false,
+                },
+                None => None,
+            };
+            let right = match &gap.after {
+                Some(anchor) => match anchor.index(self, snapshot.admission.dir(), &rest) {
+                    Some(i) => Some(i),
+                    None => return false,
+                },
+                None => None,
+            };
+            if left.zip(right).is_some_and(|(l, r)| l >= r) {
+                return false;
+            }
+            // Preserve hidden/intervening entries in their admitted order.
+            // Prefer immediately before the surviving right anchor; at the
+            // visible end, just after the surviving left anchor.
+            if let Some(right) = right {
+                right
+            } else if let Some(left) = left {
+                left + 1
+            } else {
+                return false;
+            }
+        } else {
+            0
+        };
+        let Ok(position) = i64::try_from(position) else { return false };
+        if snapshot.admission.still_matches(&snapshot.names, None).is_err() || source.verify().is_err() {
+            return false;
+        }
+        let desired = moved(&snapshot.names, &name, position);
+        if same_parent && desired == snapshot.names {
+            return true;
+        }
+        if let Err(e) = source.move_into(&snapshot.admission) {
+            log::warn!("reviewed gallery drag refused: {e}");
+            return false;
+        }
+        let committed = snapshot.commit(&desired, None);
+        committed || !same_parent
+    }
+
+    /// Onto-card stacking is unchanged, but a held source must first still
+    /// be its initiating owner. Keep the process lock through dispatch.
+    pub fn put_onto_from_drag(&self, receipt: &GalleryDragSource, onto: String) -> bool {
+        let _keeping = keeping();
+        let Some(source) = receipt.current(self) else { return false };
+        self.put_onto(source.member.path.to_string_lossy().into_owned(), onto);
+        true
+    }
+}
+
 fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
     exclusive_gallery_rename(from, leaf, into, leaf)
 }
@@ -6110,6 +6307,106 @@ mod tests {
         assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), bytes);
         drop((current_one, current_two, now_one, now_two, latest_one, latest_two));
         let _ = fs::remove_dir_all(kept);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_gallery_gap_preserves_hidden_order_and_refuses_reversed_or_replaced_anchors() {
+        let root = std::env::temp_dir().join(format!("menrva-gap-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let h = store.new_folder(None);
+        let damaged = b"{not a readable artwork";
+        fs::write(Path::new(&h).join(ARTWORK_FILE), damaged).unwrap();
+        let (a, b, c) = (artwork(&store, "A", None), artwork(&store, "B", None), artwork(&store, "C", None));
+        let names = |dirs: &[&String]| dirs.iter().map(|d| name_of(Path::new(d))).collect::<Vec<_>>();
+        let order =
+            || fs::read_to_string(root.join(ORDER_FILE)).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+        fs::write(root.join(ORDER_FILE), names(&[&h, &a, &b, &c]).join("\n") + "\n").unwrap();
+        let visible = store.list(None);
+        assert_eq!(visible.iter().map(GalleryEntry::dir).collect::<Vec<_>>(), [a.as_str(), b.as_str(), c.as_str()]);
+        let source = store.capture_gallery_drag(&visible[2]).unwrap();
+        let gap = store.capture_gallery_drop_gap(&store.root(), Some(&visible[0]), Some(&visible[1])).unwrap();
+        assert!(store.move_gallery_drag(&source, Some(&gap)));
+        assert_eq!(order(), names(&[&h, &a, &c, &b]));
+        assert_eq!(fs::read(Path::new(&h).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+
+        // Stable anchors retain their meaning when an independent insertion
+        // changes the full order between the displayed neighboring rows.
+        store.move_entry(c.clone(), 3, None);
+        let x = artwork(&store, "Inserted", None);
+        store.move_entry(x.clone(), 2, None);
+        assert!(store.move_gallery_drag(&source, Some(&gap)));
+        assert_eq!(order(), names(&[&h, &a, &x, &c, &b]));
+
+        // Both anchors exist but their ordering has reversed. The user
+        // never authorized this physical gap, so even order.txt is unchanged.
+        store.move_entry(b.clone(), 1, None);
+        let reversed = fs::read(root.join(ORDER_FILE)).unwrap();
+        assert!(!store.move_gallery_drag(&source, Some(&gap)));
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), reversed);
+
+        // Capture that newly displayed B/A gap deliberately, then replace
+        // A by equal bytes at the identical pathname. The retained owner,
+        // not its name/size, determines whether it is still an anchor.
+        let visible = store.list(None);
+        let first = visible.iter().find(|e| e.dir() == b).unwrap();
+        let second = visible.iter().find(|e| e.dir() == a).unwrap();
+        let fresh = store.capture_gallery_drop_gap(&store.root(), Some(first), Some(second)).unwrap();
+        let at = Path::new(&a);
+        let retained = root.with_extension("gap-retained-anchor");
+        let _ = fs::remove_dir_all(&retained);
+        let bytes = fs::read(at.join(ARTWORK_FILE)).unwrap();
+        fs::rename(at, &retained).unwrap();
+        fs::create_dir(at).unwrap();
+        fs::write(at.join(ARTWORK_FILE), &bytes).unwrap();
+        let before = fs::read(root.join(ORDER_FILE)).unwrap();
+        assert!(!store.move_gallery_drag(&source, Some(&fresh)));
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), before);
+        assert_eq!(fs::read(retained.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(at.join(ARTWORK_FILE)).unwrap(), bytes);
+        drop((source, gap, fresh));
+        let _ = fs::remove_dir_all(retained);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_gallery_gap_transfers_into_stack_with_hidden_members_and_back_to_root_front() {
+        let root = std::env::temp_dir().join(format!("menrva-gap-stack-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let (a, b, c) = (artwork(&store, "A", None), artwork(&store, "B", None), artwork(&store, "C", None));
+        let stack = store.stack(vec![a, b]);
+        let original = fs::read(Path::new(&c).join(ARTWORK_FILE)).unwrap();
+        let children = store.list(Some(stack.clone()));
+        let h = store.new_folder(Some(stack.clone()));
+        let damaged = b"{not a readable stack child";
+        fs::write(Path::new(&h).join(ARTWORK_FILE), damaged).unwrap();
+        let first = name_of(Path::new(children[0].dir()));
+        let second = name_of(Path::new(children[1].dir()));
+        let hidden = name_of(Path::new(&h));
+        let name = name_of(Path::new(&c));
+        let order_file = Path::new(&stack).join(ORDER_FILE);
+        fs::write(&order_file, format!("{hidden}\n{first}\n{second}\n")).unwrap();
+        let children = store.list(Some(stack.clone()));
+        let visible = store.list(None);
+        let source = store.capture_gallery_drag(visible.iter().find(|e| e.dir() == c).unwrap()).unwrap();
+        let gap = store.capture_gallery_drop_gap(&stack, Some(&children[0]), Some(&children[1])).unwrap();
+        assert!(store.move_gallery_drag(&source, Some(&gap)));
+        assert_eq!(fs::read_to_string(&order_file).unwrap(), format!("{hidden}\n{first}\n{name}\n{second}\n"));
+        assert!(!Path::new(&c).exists());
+        let new_path = Path::new(&stack).join(&name);
+        assert_eq!(fs::read(new_path.join(ARTWORK_FILE)).unwrap(), original);
+        assert_eq!(fs::read(Path::new(&h).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+
+        // The deliberate Way Back action is still the physical root front,
+        // rather than a synthetic visible gap in an unseen container.
+        let shown = store.list(Some(stack.clone()));
+        let child = shown.iter().find(|e| Path::new(e.dir()) == new_path).unwrap();
+        let returning = store.capture_gallery_drag(child).unwrap();
+        assert!(store.move_gallery_drag(&returning, None));
+        assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap().lines().next(), Some(name.as_str()));
+        assert_eq!(fs::read(Path::new(&c).join(ARTWORK_FILE)).unwrap(), original);
+        assert_eq!(fs::read(Path::new(&h).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+        drop((source, gap, returning));
         let _ = fs::remove_dir_all(root);
     }
 

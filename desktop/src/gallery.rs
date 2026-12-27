@@ -303,6 +303,16 @@ enum LiftedEntry {
     Stack(Option<GalleryArtwork>),
 }
 
+/// A current pointer aim between direct visible entries. Hidden physical
+/// folders must not turn its visible index into a different insertion.
+struct LiftedGap {
+    container: String,
+    before: Option<String>,
+    after: Option<String>,
+    pointer: Pos2,
+    receipt: Option<menrva_core::GalleryDropGap>,
+}
+
 impl LiftedEntry {
     fn from_entry(entry: &GalleryEntry) -> Self {
         match entry {
@@ -435,6 +445,8 @@ pub struct Gallery {
     /// drag (a stack opened by resting on it, or left by resting on the way back); and what the
     /// drag rests on.
     lifted_entry: Option<LiftedEntry>,
+    lifted_owner: Option<menrva_core::GalleryDragSource>,
+    lifted_gap: Option<LiftedGap>,
     lifted_picture: Rect,
     rest: DragRest,
     /// Custom Canvas, open on a new canvas or a preset.
@@ -679,6 +691,8 @@ impl Gallery {
             lifted: None,
             back: Rect::NOTHING,
             lifted_entry: None,
+            lifted_owner: None,
+            lifted_gap: None,
             lifted_picture: Rect::NOTHING,
             rest: DragRest::default(),
             custom: None,
@@ -2052,6 +2066,8 @@ impl Gallery {
                             let at = response.interact_pointer_pos().unwrap_or_else(|| cell.center());
                             self.lifted = Some((entry_dir(entry).to_owned(), at));
                             self.lifted_entry = Some(LiftedEntry::from_entry(entry));
+                            self.lifted_owner = self.store.capture_gallery_drag(entry);
+                            self.lifted_gap = None;
                             self.rest = DragRest::default();
                             self.swiped = None;
                         } else {
@@ -2184,7 +2200,7 @@ impl Gallery {
                 }
             });
         });
-        self.drag(ui, entries.as_slice(), &cells);
+        self.drag(ui, entries.as_slice(), &cells, &root);
         self.drawn_cells = DrawnCells::new(entries, cells);
         if into_stack {
             self.refresh();
@@ -2259,6 +2275,63 @@ impl Gallery {
         (last + 1 == entries.len() && past).then_some((None, entries.len()))
     }
 
+    /// Remember exact neighbors at the displayed gap, excluding the row
+    /// being carried. Keep its receipt through listing refreshes and avoid
+    /// filesystem admission on every held frame at the same gap.
+    fn aim_drop_gap(
+        &mut self,
+        entries: &[GalleryEntry],
+        dragged: &str,
+        slot: usize,
+        pointer: Pos2,
+        root: &str,
+    ) -> bool {
+        let Some(prefix) = entries.get(..slot) else { return false };
+        let Some(suffix) = entries.get(slot..) else { return false };
+        let before = prefix.iter().rev().find(|e| entry_dir(e) != dragged);
+        let after = suffix.iter().find(|e| entry_dir(e) != dragged);
+        let container = self.stack.as_ref().map_or(root, |(dir, _)| dir.as_str());
+        let before_dir = before.map(entry_dir);
+        let after_dir = after.map(entry_dir);
+        if let Some(aim) = &mut self.lifted_gap {
+            if aim.container == container && aim.before.as_deref() == before_dir && aim.after.as_deref() == after_dir {
+                aim.pointer = pointer;
+                return aim.receipt.is_some();
+            }
+            // A different listing under a stationary pointer is not a new
+            // deliberate drop. Navigation into/out of a stack by dwell is
+            // different: it intentionally adopts the new container.
+            if aim.container == container && aim.pointer == pointer {
+                return false;
+            }
+        }
+        let receipt = self.store.capture_gallery_drop_gap(container, before, after);
+        self.lifted_gap = Some(LiftedGap {
+            container: container.to_owned(),
+            before: before_dir.map(str::to_owned),
+            after: after_dir.map(str::to_owned),
+            pointer,
+            receipt,
+        });
+        self.lifted_gap.as_ref().is_some_and(|aim| aim.receipt.is_some())
+    }
+
+    fn refused_gallery_drop(&mut self) {
+        // A refused source or gap does not normalize either saved order.
+        let reading = ArtworkStore::for_reading(self.store.root());
+        let mut entries = reading.list(self.folder());
+        if self.stack.is_some() && entries.is_empty() {
+            self.stack = None;
+            entries = reading.list(None);
+        }
+        self.publish_entries(entries);
+        self.elsewhere_alert.tell(
+            tr("Gallery changed"),
+            tr("The artwork or its drop position could not be verified. Try the drag again in the refreshed Gallery."),
+            None,
+        );
+    }
+
     /// Back from the stack open to the gallery, its artworks flying back into its cell.
     fn leave_stack(&mut self) {
         if let Some((dir, name)) = self.stack.take() {
@@ -2273,7 +2346,7 @@ impl Gallery {
     /// on the way back, out to the gallery's front. Resting a moment on a stack opens it, and on
     /// the way back opens the gallery, the drag going on: so an artwork is put in a stack, or
     /// taken out of one to wherever in the gallery it is let go.
-    fn drag(&mut self, ui: &Ui, entries: &[GalleryEntry], cells: &[(usize, Rect)]) {
+    fn drag(&mut self, ui: &Ui, entries: &[GalleryEntry], cells: &[(usize, Rect)], root: &str) {
         let Some((dir, from)) = self.lifted.clone() else { return };
         // shown here, or carried in from where it was lifted (into a stack, or out of one)
         let here = entries.iter().position(|e| entry_dir(e) == dir);
@@ -2281,6 +2354,9 @@ impl Gallery {
             here.and_then(|i| entries.get(i)).map(LiftedEntry::from_entry).or_else(|| self.lifted_entry.clone())
         else {
             self.lifted = None;
+            self.lifted_entry = None;
+            self.lifted_owner = None;
+            self.lifted_gap = None;
             return;
         };
         let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
@@ -2293,11 +2369,22 @@ impl Gallery {
         {
             self.dragged_out = Some(artwork.clone());
             self.lifted = None;
+            self.lifted_entry = None;
+            self.lifted_owner = None;
+            self.lifted_gap = None;
             return;
         }
         let stacking = self.stack.is_none() && matches!(&entry, LiftedEntry::Artwork(_));
         let target = pointer.and_then(|p| Self::drop_at(entries, cells, &dir, p, stacking));
         let back = self.stack.is_some() && pointer.is_some_and(|p| self.back.contains(p));
+        let reviewed_gap = if !back && let (Some((None, slot)), Some(at)) = (&target, pointer) {
+            self.aim_drop_gap(entries, &dir, *slot, at, root)
+        } else {
+            if self.lifted_gap.as_ref().is_some_and(|aim| pointer.is_some_and(|p| p != aim.pointer)) {
+                self.lifted_gap = None;
+            }
+            false
+        };
         // what it rests on that opens: the way back, or a stack it would be put in
         let rests_on = if back {
             Some(String::new())
@@ -2383,6 +2470,8 @@ impl Gallery {
         }
         self.lifted = None;
         self.lifted_entry = None;
+        let owner = self.lifted_owner.take();
+        let aimed = self.lifted_gap.take();
         self.rest = DragRest::default();
         // (put elsewhere in the same folder, its folder stays as it is)
         let moves = back || matches!((&target, here), (Some((Some(_), _)), _) | (Some((None, _)), None));
@@ -2398,26 +2487,32 @@ impl Gallery {
         if moves && self.not_open_elsewhere(moved, tr("Menrva")).len() < all {
             return;
         }
-        if back {
-            self.store.move_entry(dir, 0, Some(self.store.root()));
+        let accepted = if back {
+            owner.as_ref().is_some_and(|source| self.store.move_gallery_drag(source, None))
         } else {
             match (target, here) {
-                (Some((Some(onto), _)), _) => self.store.put_onto(dir, onto),
-                (Some((None, slot)), Some(at)) => {
-                    let to = if slot > at { slot - 1 } else { slot };
-                    if to != at {
-                        self.store.move_entry(dir, to as i64, None);
-                    }
+                (Some((Some(onto), _)), _) => {
+                    owner.as_ref().is_some_and(|source| self.store.put_onto_from_drag(source, onto))
                 }
-                // carried into a stack, or out of one into the gallery: there, at that place
-                (Some((None, slot)), None) => {
-                    let into = self.folder().unwrap_or_else(|| self.store.root());
-                    self.store.move_entry(dir, slot as i64, Some(into));
+                (Some((None, slot)), Some(at)) if (if slot > at { slot - 1 } else { slot }) == at => true,
+                // An actual new between-row drop, within this container or
+                // carried into/out of a stack. Resolve the reviewed visible
+                // gap against its complete physical order, never its index.
+                (Some((None, _)), _) => {
+                    reviewed_gap
+                        && owner
+                            .as_ref()
+                            .zip(aimed.as_ref().and_then(|a| a.receipt.as_ref()))
+                            .is_some_and(|(source, gap)| self.store.move_gallery_drag(source, Some(gap)))
                 }
-                (None, _) => {}
+                (None, _) => true,
             }
+        };
+        if accepted {
+            self.refresh();
+        } else {
+            self.refused_gallery_drop();
         }
-        self.refresh();
     }
 
     /// Asks whether to put back the version of `artwork` kept before (see [`restore_said`]), if
@@ -5835,6 +5930,99 @@ mod tests {
         other.keep_only(&[]);
         assert_eq!(shown.gallery.not_open_elsewhere(vec![stack.clone()], "").len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_visible_gap_drag_keeps_unreadable_physical_row_in_its_order() {
+        use std::path::Path;
+        let root = std::env::temp_dir().join(format!("menrva-gallery-visible-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let artwork = |name: &str| {
+            let dir = store.new_folder(None);
+            let bytes = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(Path::new(&dir).join("artwork.json"), bytes).unwrap();
+            dir
+        };
+        let h = store.new_folder(None);
+        let damaged = b"{unreadable";
+        std::fs::write(Path::new(&h).join("artwork.json"), damaged).unwrap();
+        let (a, b, c) = (artwork("A"), artwork("B"), artwork("C"));
+        let full = |dirs: &[&String]| {
+            dirs.iter()
+                .map(|d| Path::new(d).file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        std::fs::write(root.join("order.txt"), full(&[&h, &a, &b, &c])).unwrap();
+        let mut shown = Shown {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            gallery: Gallery::with_store(store.clone()),
+            time: 0.0,
+            size: vec2(1200.0, 900.0),
+        };
+        assert_eq!(
+            shown.gallery.entries.iter().map(entry_dir).collect::<Vec<_>>(),
+            [a.as_str(), b.as_str(), c.as_str()]
+        );
+        shown.frame(Vec::new());
+        let cell = |shown: &Shown, dir: &str| {
+            *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).map(|(_, cell)| cell).unwrap()
+        };
+        let from = Gallery::thumb_box(cell(&shown, &c)).center();
+        shown.frame(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+        for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+            shown.frame(vec![Event::PointerMoved(from)]);
+        }
+        assert_eq!(shown.gallery.lifted.as_ref().map(|(d, _)| d), Some(&c));
+        assert!(shown.gallery.lifted_owner.is_some());
+        // Right edge of A is between rows, not on its thumbnail (which
+        // would intentionally stack the artworks).
+        let a_cell = cell(&shown, &a);
+        let drop = pos2(a_cell.right() - 2.0, a_cell.center().y);
+        assert!(a_cell.contains(drop) && !Gallery::thumb_box(a_cell).contains(drop));
+        shown.frame(vec![Event::PointerMoved(drop)]);
+        let gap = shown.gallery.lifted_gap.as_ref().unwrap();
+        assert_eq!(gap.before.as_deref(), Some(a.as_str()));
+        assert_eq!(gap.after.as_deref(), Some(b.as_str()));
+        assert!(gap.receipt.is_some());
+        shown.frame(vec![Shown::button(drop, false)]);
+        assert!(shown.gallery.lifted.is_none() && !shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(std::fs::read_to_string(root.join("order.txt")).unwrap(), full(&[&h, &a, &c, &b]));
+        assert_eq!(std::fs::read(Path::new(&h).join("artwork.json")).unwrap().as_slice(), damaged);
+        assert_eq!(
+            shown.gallery.entries.iter().map(entry_dir).collect::<Vec<_>>(),
+            [a.as_str(), c.as_str(), b.as_str()]
+        );
+
+        // A new drag captures A/B, but another window reverses those
+        // anchors and publishes the new listing beneath the same pointer.
+        // The unchanged pointer position cannot authorize a different gap.
+        store.move_entry(c.clone(), 3, None);
+        shown.gallery.refresh();
+        shown.frame(Vec::new());
+        let from = Gallery::thumb_box(cell(&shown, &c)).center();
+        shown.frame(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+        for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+            shown.frame(vec![Event::PointerMoved(from)]);
+        }
+        let a_cell = cell(&shown, &a);
+        let drop = pos2(a_cell.right() - 2.0, a_cell.center().y);
+        shown.frame(vec![Event::PointerMoved(drop)]);
+        assert_eq!(shown.gallery.lifted_gap.as_ref().unwrap().before.as_deref(), Some(a.as_str()));
+        store.move_entry(b.clone(), 1, None);
+        shown.gallery.refresh();
+        shown.frame(vec![Event::PointerMoved(drop)]);
+        assert_eq!(shown.gallery.lifted_gap.as_ref().unwrap().before.as_deref(), Some(a.as_str()));
+        let competing = std::fs::read(root.join("order.txt")).unwrap();
+        shown.frame(vec![Shown::button(drop, false)]);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), competing);
+        assert_eq!(std::fs::read(Path::new(&h).join("artwork.json")).unwrap().as_slice(), damaged);
+        std::mem::drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
