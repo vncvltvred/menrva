@@ -10,6 +10,8 @@ pub mod curvature;
 pub mod directional_gloss;
 /// Detached evaporation-induced concentration and local mobility study.
 pub mod drying_skin;
+/// Detached dimensional thin flexible-strip energy balance.
+pub mod kendall_peel;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
 /// Detached evaporative radial pigment redistribution and deposition.

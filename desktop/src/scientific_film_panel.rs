@@ -11,6 +11,8 @@ mod directional_gloss;
 use directional_gloss::DirectionalGlossPanel;
 mod drying_skin;
 use drying_skin::DryingSkinPanel;
+mod kendall_peel;
+use kendall_peel::KendallPeelPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
 mod rim_deposit;
@@ -46,9 +48,10 @@ enum Page {
     Settling,
     DryingSkin,
     RimDeposit,
+    KendallPeel,
 }
 impl Page {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -64,6 +67,7 @@ impl Page {
         Self::Settling,
         Self::DryingSkin,
         Self::RimDeposit,
+        Self::KendallPeel,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -82,6 +86,7 @@ impl Page {
             Self::Settling => tr("Pigment settling"),
             Self::DryingSkin => tr("Drying skin"),
             Self::RimDeposit => tr("Evaporative rim"),
+            Self::KendallPeel => tr("Flexible strip adhesion"),
         }
     }
 }
@@ -108,6 +113,7 @@ pub(crate) struct FilmPanel {
     settling: SettlingPanel,
     drying_skin: DryingSkinPanel,
     rim_deposit: RimDepositPanel,
+    kendall_peel: KendallPeelPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -138,6 +144,7 @@ impl Default for FilmPanel {
             settling: SettlingPanel::default(),
             drying_skin: DryingSkinPanel::default(),
             rim_deposit: RimDepositPanel::default(),
+            kendall_peel: KendallPeelPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -176,9 +183,11 @@ impl FilmPanel {
                 // The explicitly entered dimensional specimen is not a
                 // virtual example. Only its own clear action removes it.
                 let specimen = std::mem::take(&mut self.specimen_bending);
+                let peel = std::mem::take(&mut self.kendall_peel);
                 *self = Self::default();
                 self.page = page;
                 self.specimen_bending = specimen;
+                self.kendall_peel = peel;
             }
         });
         ui.separator();
@@ -198,6 +207,7 @@ impl FilmPanel {
             Page::Settling => self.settling.show(ui),
             Page::DryingSkin => self.drying_skin.show(ui),
             Page::RimDeposit => self.rim_deposit.show(ui),
+            Page::KendallPeel => self.kendall_peel.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -599,7 +609,17 @@ mod tests {
         let rim_after = panel.rim_deposit.evidence();
         assert_ne!(rim_after, rim_before);
         assert_eq!(panel.drying_skin.evidence(), drying_after);
+        let peel_before = panel.kendall_peel.evidence();
+        page(&mut panel, Page::KendallPeel, &mut frame);
+        let at = panel.kendall_peel.button_rect(0).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let at = panel.kendall_peel.button_rect(2).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let peel_after = panel.kendall_peel.evidence();
+        assert_ne!(peel_after, peel_before);
+        assert!(peel_after.1.is_some());
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.kendall_peel.evidence(), peel_after);
         assert_eq!(panel.rim_deposit.evidence(), rim_after);
         assert_eq!(panel.drying_skin.evidence(), drying_after);
         assert_eq!(panel.settling.evidence(), settled);
@@ -617,6 +637,7 @@ mod tests {
         assert_eq!(panel.settling.evidence(), initial_settling, "virtual storage study resets with other examples");
         assert_eq!(panel.drying_skin.evidence(), drying_before, "detached drying resets with other examples");
         assert_eq!(panel.rim_deposit.evidence(), rim_before, "detached rim study resets with other examples");
+        assert_eq!(panel.kendall_peel.evidence(), peel_after, "virtual-example reset is not dimensional peel clear");
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
