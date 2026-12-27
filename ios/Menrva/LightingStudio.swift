@@ -19,9 +19,41 @@ private let barHeight: CGFloat = 85
 private let mostExposure: Float = 5
 /// How far a touch goes before it is a drag, not a tap.
 private let touchSlop: CGFloat = 8
-/// Light Settings: its width, and its body's height (the arrow is more).
+/// The native title, three slider rows, two action rows and their padding.
 private let settingsWidth: CGFloat = 280
-private let settingsHeight: CGFloat = 347
+private let settingsHeight: CGFloat = 45 + (3 * 56 + 10) + (2 * 44 + 1 + 10) + 20
+
+/// The bounded frame includes the arrow; the body is the actual scroll viewport.
+struct LightingSettingsPlacement {
+    let frame: CGRect
+    let above: Bool
+    let arrowX: CGFloat
+
+    var bodyHeight: CGFloat { frame.height - Pc.arrowHeight }
+    var needsScroll: Bool { bodyHeight < settingsHeight }
+
+    init?(screen: CGSize, at: CGPoint, reach: CGFloat) {
+        guard screen.width.isFinite, screen.height.isFinite, at.x.isFinite, at.y.isFinite, reach.isFinite else { return nil }
+        guard screen.width >= 104, screen.height >= barHeight + 20 + 44 + Pc.arrowHeight else { return nil }
+        let room = CGRect(x: 12, y: barHeight + 8, width: screen.width - 24, height: screen.height - barHeight - 20)
+        let full = settingsHeight + Pc.arrowHeight
+        let aboveTip = min(max(at.y - max(reach, 0), room.minY), room.maxY)
+        let belowTip = min(max(at.y + max(reach, 0), room.minY), room.maxY)
+        let aboveRoom = aboveTip - room.minY
+        let belowRoom = room.maxY - belowTip
+        above = aboveRoom >= full || (belowRoom < full && aboveRoom > belowRoom)
+        // When neither side can fit an action comfortably, allow a bounded
+        // overlap with the light rather than making the action unreachable.
+        let minimum = min(120 + Pc.arrowHeight, room.height)
+        let height = min(max(above ? aboveRoom : belowRoom, minimum), full)
+        let width = min(settingsWidth, room.width)
+        let left = min(max(at.x - width / 2, room.minX), room.maxX - width)
+        let top = min(max(above ? aboveTip - height : belowTip, room.minY), room.maxY - height)
+        frame = CGRect(x: left, y: top, width: width, height: height)
+        let margin = min(28, width / 2)
+        arrowX = min(max(at.x - left, margin), width - margin)
+    }
+}
 
 /// The hue bar's colours, evenly spaced along it (as the lights take them).
 private let lightHueStops: [UInt32] = [0xFFFF_0000, 0xFFFF_6E00, 0xFFFF_DC00, 0xFF35_FF00, 0xFF00_FFEC, 0xFF00_34FF, 0xFFAA_00FF, 0xFFFF_0000]
@@ -200,6 +232,8 @@ struct LightingStudio: View {
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(studioTitle)
                 .lineLimit(1)
+                .accessibilityIdentifier("lighting.studio.title")
+                .accessibilityValue(Text(verbatim: "\(scene.lights.count)"))
                 .offset(x: 32, y: 27)
             HStack(spacing: 13) {
                 HStack(spacing: 0) {
@@ -246,24 +280,35 @@ struct LightingStudio: View {
     }
 
     /// Light Settings, pointing at the light from above it (below it when there's no room).
-    private func lightSettings(_ index: Int, at: CGPoint, reach: CGFloat) -> some View {
-        let above = at.y - reach - Pc.arrowHeight - settingsHeight > barHeight + 8
-        let left = min(max(at.x - settingsWidth / 2, 12), max(screen.width - settingsWidth - 12, 12))
-        let top = above ? at.y - reach - Pc.arrowHeight - settingsHeight : at.y + reach
-        return LightSettings(scene: scene, index: index, light: scene.lights[index]) { lightOpen = nil }
-            .modifier(SettingsPopover(arrowX: min(max(at.x - left, 28), settingsWidth - 28), above: above))
-            .offset(x: left, y: top)
+    @ViewBuilder private func lightSettings(_ index: Int, at: CGPoint, reach: CGFloat) -> some View {
+        if let placement = LightingSettingsPlacement(screen: screen, at: at, reach: reach) {
+            LightSettings(scene: scene, index: index, light: scene.lights[index], width: placement.frame.width) { lightOpen = nil }
+                .modifier(SettingsPopover(placement: placement))
+                .id(index)
+                .offset(x: placement.frame.minX, y: placement.frame.minY)
+        }
     }
 }
 
-/// Light Settings' popover: its arrow at `arrowX`, under it when `above` the light.
+/// Light Settings' arrow, body and the actual clipped action viewport share one placement.
 private struct SettingsPopover: ViewModifier {
-    let arrowX: CGFloat
-    let above: Bool
+    let placement: LightingSettingsPlacement
 
     func body(content: Content) -> some View {
-        Popover(width: settingsWidth, arrowX: arrowX, fill: settingsFill, side: above ? .bottom : .top) {
-            content
+        let corner = min(Pc.popoverCorner, min(placement.frame.width / 2, placement.bodyHeight / 2))
+        return Popover(width: placement.frame.width, arrowX: placement.arrowX, fill: settingsFill,
+                       corner: corner, side: placement.above ? .bottom : .top) {
+            if placement.needsScroll {
+                ScrollView(.vertical) {
+                    content.fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(width: placement.frame.width, height: placement.bodyHeight)
+                .clipped()
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("lighting.settings.scroll")
+            } else {
+                content.frame(width: placement.frame.width, height: placement.bodyHeight, alignment: .topLeading)
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture {}
@@ -275,6 +320,7 @@ private struct LightSettings: View {
     let scene: ModelScene
     let index: Int
     let light: ModelLight
+    let width: CGFloat
     let onDone: () -> Void
 
     private func with(hue: Float? = nil, saturation: Float? = nil, intensity: Float? = nil) -> ModelLight {
@@ -284,19 +330,22 @@ private struct LightSettings: View {
         )
     }
 
-    private func row(_ label: String, action: @escaping () -> Void) -> some View {
-        Text(verbatim: label)
-            .font(.system(size: 17))
-            .foregroundStyle(labelInk)
-            .lineLimit(1)
-            .padding(.leading, 16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 44)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                action()
-                onDone()
-            }
+    private func row(_ label: String, id: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            onDone()
+        } label: {
+            Text(verbatim: label)
+                .font(.system(size: 17))
+                .foregroundStyle(labelInk)
+                .lineLimit(1)
+                .padding(.leading, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     var body: some View {
@@ -333,9 +382,9 @@ private struct LightSettings: View {
                 .padding(.vertical, 5)
                 .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(settingsGroup))
                 VStack(spacing: 0) {
-                    row(tr("Delete")) { scene.deleteLight(index) }
+                    row(tr("Delete"), id: "lighting.settings.delete") { scene.deleteLight(index) }
                     rowLine.frame(height: 1)
-                    row(tr("Duplicate")) { scene.duplicateLight(index) }
+                    row(tr("Duplicate"), id: "lighting.settings.duplicate") { scene.duplicateLight(index) }
                 }
                 .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(settingsGroup))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .circular))
@@ -344,7 +393,7 @@ private struct LightSettings: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
         }
-        .frame(width: settingsWidth, alignment: .leading)
+        .frame(width: width, alignment: .leading)
     }
 }
 
@@ -373,9 +422,11 @@ private struct LightSlider: View {
             .padding(.top, 6)
             GeometryReader { place in
                 let w = place.size.width
-                let x = 18.5 + (w - 37) * CGFloat(min(max(share, 0), 1))
+                let ends = min(18.5, w / 3)
+                let trackEnds = min(14, w / 3)
+                let x = ends + (w - 2 * ends) * CGFloat(min(max(share, 0), 1))
                 ZStack(alignment: .leading) {
-                    Capsule().fill(track).frame(width: max(w - 28, 0), height: 3).offset(x: 14)
+                    Capsule().fill(track).frame(width: max(w - 2 * trackEnds, 0), height: 3).offset(x: trackEnds)
                     Capsule().fill(knob).frame(width: 16, height: 10).offset(x: x - 8)
                 }
                 .frame(width: w, height: 24, alignment: .leading)
@@ -385,7 +436,7 @@ private struct LightSlider: View {
                         .onChanged { drag in
                             let start = from ?? share
                             from = start
-                            onChange(min(max(start + Float(drag.translation.width / max(w - 37, 1)), 0), 1))
+                            onChange(min(max(start + Float(drag.translation.width / max(w - 2 * ends, 1)), 0), 1))
                         }
                         .onEnded { _ in from = nil }
                 )

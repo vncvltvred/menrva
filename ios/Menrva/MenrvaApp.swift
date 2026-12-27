@@ -989,11 +989,24 @@ enum ScreenCapture {
             let scale = scene.screen.scale
             let width = UInt32(max(bounds.width, bounds.height) * scale)
             let height = UInt32(min(bounds.width, bounds.height) * scale)
-            let session = CanvasSession(width: width, height: height)
+            let session: CanvasSession
+            if name == "model-light-settings" {
+                let obj = Data("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n".utf8)
+                guard let fixture = try? CanvasSession.openModel(file: obj, fileName: "sheet.obj", files: [], name: "Light Settings Fixture", textureSize: 64) else { return }
+                _ = fixture.loadModelTextures()
+                fixture.setModelLights(lights: [ModelLight(x: 0, y: 0, z: 0, hue: 0.23, saturation: 0.41, intensity: 0.67)])
+                session = fixture
+                // The explicit capture is a deterministic 1× interface; this is not saved.
+                Interface.shared.hold(1)
+            } else {
+                session = CanvasSession(width: width, height: height)
+            }
             _ = session.openBrushes(dir: CanvasModel.brushesDir)
             let model = CanvasModel(session: session, dir: Gallery.store.newFolder(folder: nil))
             open(model)
             switch name {
+            case "model-light-settings":
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { model.scene.openStudio() }
             case "brushes": model.toolPressed(.paint)
             case "layers": model.toggle(.layers)
             case "colors": model.toggle(.color)
