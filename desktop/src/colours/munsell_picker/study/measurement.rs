@@ -208,6 +208,8 @@ struct Hits {
     atlas: Option<egui::Rect>,
     first_value: Option<egui::Rect>,
     first_value_id: Option<Id>,
+    values: [Option<egui::Rect>; 3],
+    xyz_format: Option<egui::Rect>,
     white: [Option<egui::Rect>; 2],
     spectral_entry: Option<egui::Rect>,
     spectral_back: Option<egui::Rect>,
@@ -450,7 +452,8 @@ impl MeasurementState {
             field(ui,"Sample label",&mut d.name,64);
             let fmt=d.format;
             ui.horizontal_wrapped(|ui|{
-                ui.selectable_value(&mut d.format,Format::Xyz,"XYZ");
+                let _xyz=ui.selectable_value(&mut d.format,Format::Xyz,"XYZ");
+                #[cfg(test)]{self.hits.xyz_format=Some(_xyz.rect);}
                 ui.selectable_value(&mut d.format,Format::Lab,"Lab");
             });
             // Changing numeric interpretation clears the field values; a
@@ -462,7 +465,10 @@ impl MeasurementState {
             let names=match d.format{Format::Xyz=>["X (relative)","Y (relative)","Z (relative)"],Format::Lab=>["L*","a*","b*"]};
             for j in 0..3{
                 let _r=numeric_field(ui,names[j],&mut d.values[j], &mut slot.numeric_refusals[j]);
-                #[cfg(test)]if j==0{self.hits.first_value=Some(_r.rect);self.hits.first_value_id=Some(_r.id);}
+                #[cfg(test)]{
+                    self.hits.values[j]=Some(_r.rect);
+                    if j==0{self.hits.first_value=Some(_r.rect);self.hits.first_value_id=Some(_r.id);}
+                }
             }
             ui.separator();
             ui.label("Explicit white basis");
@@ -663,6 +669,166 @@ mod tests {
             assert_eq!(number(token, Error::Input), Err(Error::Input.into()), "{token}");
         }
         assert_eq!(number(&"0".repeat(65), Error::White), Err(Error::White.into()));
+    }
+
+    #[test]
+    fn native_measurement_ciellab_dark_conversion_and_precise_refusal() {
+        use egui::{FullOutput, Key, OutputCommand, Shape};
+        fn text_at(shape: &Shape, text: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.),
+                Shape::Vec(children) => children.iter().find_map(|s| text_at(s, text)),
+                _ => None,
+            }
+        }
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut state = MeasurementState::default();
+        state.slots[0].draft = Draft { values: ["0", "0", "0"].map(str::to_owned), ..Draft::example(0) };
+        state.slots[1].draft = Draft::example(1);
+        let other = state.slots[1].draft.record().unwrap();
+        state.slots[1].record = Some(other.clone());
+        let mut time = 0.;
+        let mut frame = |s: &mut MeasurementState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 3200.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            frame(s, pointer(at, true));
+            let out = frame(s, pointer(at, false));
+            frame(s, vec![]);
+            out
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let enter = |s: &mut MeasurementState,
+                     at: Pos2,
+                     token: &str,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            click(s, at, frame);
+            frame(
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(token.to_owned()),
+                ],
+            );
+            frame(s, vec![]);
+        };
+        let find = |out: &FullOutput, label| {
+            out.shapes.iter().find_map(|p| text_at(&p.shape, label).filter(|at| p.clip_rect.contains(*at)))
+        };
+        let copy = |s: &mut MeasurementState,
+                    frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            let out = frame(s, vec![]);
+            let at = find(&out, "Copy recorded coordinates").unwrap();
+            click(s, at, frame)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| if let OutputCommand::CopyText(text) = cmd { Some(text) } else { None })
+                .expect("actual Copy recorded coordinates action")
+        };
+
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].record.as_ref().unwrap().lab(), [0.; 3]);
+        assert!(copy(&mut state, &mut frame).contains("xy: undefined (black)"));
+        for (i, token) in ["1e-30", "1e-30", "-2e-30"].into_iter().enumerate() {
+            let at = state.hits.values[i].unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+        }
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        let dark = state.slots[0].record.as_ref().unwrap();
+        assert_eq!(dark.input(), Input::Lab([1e-30, 1e-30, -2e-30]));
+        assert!(dark.xyz().iter().all(|v| *v > 0.));
+        assert!(dark.lab()[0] > 0. && dark.lab()[1] > 0. && dark.lab()[2] < 0.);
+        let receipt = dark.receipt();
+        assert!(receipt.contains("1.107056460e-31") && !receipt.contains("xy: undefined (black)"));
+        assert_eq!(copy(&mut state, &mut frame), receipt);
+
+        // The decimal itself is representable and R94 admits it. The
+        // inverse CIE toe's positive XYZ cannot be represented, so the
+        // actual Record action now distinctly refuses instead of black.
+        for (i, token) in ["5e-324", "0", "0"].into_iter().enumerate() {
+            let at = state.hits.values[i].unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+        }
+        assert!(state.slots[0].numeric_refusals.iter().all(Option::is_none));
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].error, Some(Error::Unrepresentable.into()));
+        assert!(state.slots[0].record.is_none() && state.report.is_none());
+        let out = frame(&mut state, vec![]);
+        assert!(find(&out, Error::Unrepresentable.message()).is_some());
+        assert!(find(&out, "Copy recorded coordinates").is_none());
+
+        // Truly black L* does not admit a nonzero declared chroma, even
+        // when it was formerly hidden inside absolute clipping tolerance.
+        let at = state.hits.values[0].unwrap().center();
+        enter(&mut state, at, "0", &mut frame);
+        let at = state.hits.values[1].unwrap().center();
+        enter(&mut state, at, "-1e-100", &mut frame);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].error, Some(Error::Input.into()));
+        assert!(state.slots[0].record.is_none());
+        let at = state.hits.values[1].unwrap().center();
+        enter(&mut state, at, "0", &mut frame);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].record.as_ref().unwrap().xyz(), [0.; 3]);
+        assert!(copy(&mut state, &mut frame).contains("xy: undefined (black)"));
+
+        // Actual XYZ format selection clears the earlier draft. Original
+        // tiny XYZ and same-white Lab remain numerically nonzero in Copy.
+        let at = state.hits.xyz_format.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].draft.format, Format::Xyz);
+        assert!(state.slots[0].draft.values.iter().all(String::is_empty));
+        for (i, token) in ["1e-30", "2e-30", "3e-30"].into_iter().enumerate() {
+            let at = state.hits.values[i].unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+        }
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        let dark = state.slots[0].record.as_ref().unwrap();
+        assert_eq!(dark.input(), Input::Xyz([1e-30, 2e-30, 3e-30]));
+        assert_eq!(dark.xyz(), [1e-30, 2e-30, 3e-30]);
+        assert!(dark.lab()[0] > 0. && dark.lab()[1] < 0. && dark.lab()[2] < 0.);
+        let receipt = dark.receipt();
+        assert!(receipt.contains("CIELAB (same white): 1.806592593e-29"));
+        assert!(receipt.contains("Relative XYZ (Yw=100): 1.000000000e-30 2.000000000e-30 3.000000000e-30"));
+        assert_eq!(copy(&mut state, &mut frame), receipt);
+        assert_eq!(state.slots[1].record.as_ref(), Some(&other));
+        eprintln!("NATIVE MEASUREMENT DARK CIELAB RECORD AND COPY EXECUTED");
     }
 
     #[test]

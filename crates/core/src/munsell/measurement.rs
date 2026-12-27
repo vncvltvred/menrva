@@ -250,6 +250,7 @@ pub enum Error {
     Metadata,
     White,
     Input,
+    Unrepresentable,
     IncompatibleCondition,
     IncompleteMethod,
     IncompatibleMethod,
@@ -272,6 +273,9 @@ impl Error {
             Self::Input => {
                 "Enter finite values within this passive bounded numerical domain (XYZ between 0 and stated white, L* 0..100). Not a universal instrument-validity test."
             }
+            Self::Unrepresentable => crate::tr(
+                "A positive declared coordinate would become zero in the XYZ/Lab conversion at available numerical precision. No measurement admitted.",
+            ),
             Self::IncompatibleCondition => {
                 "A/B illuminant, observer, white or white basis do not agree exactly. No implicit adaptation or spectral relighting."
             }
@@ -328,16 +332,132 @@ pub struct Measurement {
     lab: Triple,
 }
 const D: f64 = 6.0 / 29.0;
-fn lab_xyz(lab: Triple, white: Triple) -> Triple {
+// CIE 1976 piecewise f(t): f(t)=841/108*t+4/29 in the linear toe.
+// Multiplication by 116 gives the familiar lightness slope 24389/27.
+const TOE_SLOPE: f64 = 841.0 / 108.0;
+const KAPPA: f64 = 24389.0 / 27.0;
+
+// The inverse linear region uses a lightness-scaled axis, not an offset
+// f value. Axes are L+116*a/500, L, and L-116*b/200. Compute the exact
+// rational numerators 125L+29a, L, and 50L-29b before rescaling, avoiding
+// cancellation against 16/116, or a premature subnormal division.
+fn inverse_axis(
+    l: f64,
+    chroma: f64,
+    numerator_factor: f64,
+    denominator: f64,
+    upper: f64,
+    white: f64,
+) -> Result<f64, Error> {
+    let p = l * denominator;
+    let q = chroma * numerator_factor;
+    let axis = (p + q) + (l.mul_add(denominator, -p) + chroma.mul_add(numerator_factor, -q));
+    // Allow only relative arithmetic noise at the physical zero boundary.
+    // The old fixed XYZ tolerance would turn an actually negative dark
+    // axis into black even when many times larger than its lightness.
+    let roundoff = 4.0 * f64::EPSILON * (p.abs() + q.abs());
+    if axis < -roundoff {
+        return Err(Error::Input);
+    }
+    if axis <= 0.0 {
+        return Ok(0.0);
+    }
+    let value = if axis <= 8.0 * denominator {
+        axis * (white / (KAPPA * denominator))
+    } else {
+        // Keep the original arithmetic for the ordinary cubic branch.
+        upper.powi(3) * white
+    };
+    if value == 0.0 {
+        return Err(Error::Unrepresentable);
+    }
+    Ok(value)
+}
+fn lab_xyz(lab: Triple, white: Triple) -> Result<Triple, Error> {
     let [l, a, b] = lab;
+    if l == 0.0 {
+        // In the existing passive object-color domain, black at Y=0
+        // implies X=Z=0, not an arbitrary nonzero a*/b* declaration.
+        return if a == 0.0 && b == 0.0 { Ok([0.0; 3]) } else { Err(Error::Input) };
+    }
     let y = (l + 16.0) / 116.0;
-    let f = |t: f64| if t > D { t.powi(3) } else { 3.0 * D.powi(2) * (t - 4.0 / 29.0) };
-    [f(y + a / 500.0) * white[0], f(y) * white[1], f(y - b / 200.0) * white[2]]
+    Ok([
+        inverse_axis(l, a, 29.0, 125.0, y + a / 500.0, white[0])?,
+        inverse_axis(l, 0.0, 0.0, 1.0, y, white[1])?,
+        inverse_axis(l, b, -29.0, 50.0, y - b / 200.0, white[2])?,
+    ])
+}
+
+// scale*(x/wx-y/wy), retaining the cross-product multiply residual.
+// At extreme darkness, lift both operands by an exact binary power before
+// computing the cross products, then undo that scale only at the end.
+// This preserves a representable chroma even if x/wx alone underflows.
+fn normalized_delta(x: f64, wx: f64, y: f64, wy: f64, scale: f64) -> f64 {
+    const BOOST: f64 = f64::from_bits((1023_u64 + 512) << 52); // 2^512
+    let boost = if x.abs().max(y.abs()) < 1.0 / BOOST { BOOST } else { 1.0 };
+    let x = x * boost;
+    let y = y * boost;
+    let p = x * wy;
+    let q = y * wx;
+    let cross = (p - q) + (x.mul_add(wy, -p) - y.mul_add(wx, -q));
+    (cross * (scale / (wx * wy))) / boost
+}
+
+#[derive(Clone, Copy)]
+struct LabAxis {
+    value: f64,
+    white: f64,
+    ratio: f64,
+    f: f64,
+}
+impl LabAxis {
+    fn new(value: f64, white: f64, knee: f64) -> Self {
+        let ratio = value / white;
+        let f = if ratio > knee { ratio.cbrt() } else { ratio / (3.0 * D.powi(2)) + 4.0 / 29.0 };
+        Self { value, white, ratio, f }
+    }
+}
+
+fn difference_f(x: LabAxis, y: LabAxis, scale: f64, knee: f64) -> f64 {
+    let (tx, ty) = (x.ratio, y.ratio);
+    let x_low = tx <= knee;
+    let y_low = ty <= knee;
+    if x_low && y_low {
+        // Both offsets cancel analytically in the CIE linear toe.
+        return normalized_delta(x.value, x.white, y.value, y.white, scale * TOE_SLOPE);
+    }
+    let (fx, fy) = (x.f, y.f);
+    let direct = fx - fy;
+    if direct.abs() > f64::EPSILON.sqrt() * fx.abs().max(fy.abs()) {
+        // Away from severe cancellation keep the original normal
+        // cube-root/mixed-branch arithmetic.
+        return scale * direct;
+    }
+    // For nearly equal f values retain a small difference using the
+    // divided difference of the actual CIE function, including the knee.
+    let slope = if !x_low && !y_low {
+        1.0 / (fx * fx + fx * fy + fy * fy)
+    } else {
+        let (hi, lo, root) = if x_low { (ty, tx, fy) } else { (tx, ty, fx) };
+        // f(hi)-f(lo)=(hi-knee)/(root²+root*D+D²)
+        //             + TOE_SLOPE*(knee-lo).
+        let high_share = (hi - knee) / (hi - lo);
+        high_share / (root * root + root * D + D * D) + (1.0 - high_share) * TOE_SLOPE
+    };
+    normalized_delta(x.value, x.white, y.value, y.white, scale * slope)
 }
 pub(super) fn xyz_lab(values: Triple, white: Triple) -> Triple {
-    let f = |t: f64| if t > D.powi(3) { t.cbrt() } else { t / (3.0 * D.powi(2)) + 4.0 / 29.0 };
-    let [x, y, z] = std::array::from_fn(|i| f(values[i] / white[i]));
-    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+    if values.into_iter().all(|v| v == 0.0) {
+        return [0.0; 3];
+    }
+    let knee = D.powi(3);
+    // Compute each normalized axis and f once, just like the original
+    // normal path, rather than repeating the cube roots for a* and b*.
+    let [x, y, z] = std::array::from_fn(|i| LabAxis::new(values[i], white[i], knee));
+    // In the toe evaluate L*=kappa*Y/Yn directly. Scale first so an
+    // admitted tiny nonzero Y is not erased by an intermediate division.
+    let l = if y.ratio <= knee { y.value * (KAPPA / y.white) } else { 116.0 * y.f - 16.0 };
+    [l, difference_f(x, y, 500.0, knee), difference_f(y, z, 200.0, knee)]
 }
 fn bounded_xyz(mut v: Triple, w: Triple, arithmetic: bool) -> Result<Triple, Error> {
     // Only a Lab inversion may incur roundoff at the mathematical bounds.
@@ -382,10 +502,13 @@ impl Measurement {
                 {
                     return Err(Error::Input);
                 }
-                bounded_xyz(lab_xyz(l, white), white, true)?
+                bounded_xyz(lab_xyz(l, white)?, white, true)?
             }
         };
         let lab = xyz_lab(xyz, white);
+        if xyz[1] > 0.0 && lab[0] == 0.0 {
+            return Err(Error::Unrepresentable);
+        }
         if !lab.iter().all(|v| v.is_finite()) {
             return Err(Error::Input);
         }
@@ -692,6 +815,133 @@ mod tests {
         assert_eq!(nearest_reference(&near).unwrap().reference, source);
         eprintln!("NATIVE MEASUREMENT SIGNED ZERO RECEIPT AND CIRCULAR HUE EXECUTED");
         eprintln!("NATIVE MEASUREMENT SUBPRECISION NONZERO RECEIPT EXECUTED");
+    }
+
+    #[test]
+    fn measurement_linear_toe_preserves_near_black_xyz_lab_and_subnormals() {
+        let white = Condition::atlas_c2().white();
+        let black = sample(Input::Lab([0., -0.0, 0.]));
+        assert_eq!(black.xyz(), [0.; 3]);
+        assert_eq!(black.lab().map(f64::to_bits), [0; 3]);
+        assert_eq!(black.chromaticity(), None);
+
+        // Independent exact-rational CIE linear-toe references at the
+        // actual atlas C/2 white. The former offset form returned all zero.
+        let xyz = [1e-30, 2e-30, 3e-30];
+        let dark = sample(Input::Xyz(xyz));
+        near(dark.lab(), [1.8065925925925926e-29, -3.8169189475872057e-29, -8.371616894865862e-30], 1e-42);
+        assert_eq!(dark.xyz(), xyz);
+        let xy = dark.chromaticity().unwrap();
+        assert!((xy[0] - 1. / 6.).abs() < 1e-15 && (xy[1] - 1. / 3.).abs() < 1e-15);
+        let derived = compare(&black, &dark).unwrap();
+        assert!(derived.dl > 0. && derived.da < 0. && derived.db < 0. && derived.de76 > 0.);
+        let lab = [1e-30, 1e-30, -2e-30];
+        let inverse = sample(Input::Lab(lab));
+        near(inverse.xyz(), [1.3375785575995551e-31, 1.107056459879454e-31, 2.827044589193077e-31], 1e-43);
+        near(inverse.lab(), lab, 1e-42);
+        assert_eq!(inverse.input(), Input::Lab(lab));
+        assert!(inverse.receipt().contains("1.107056460e-31"));
+        assert!(!inverse.receipt().contains("xy: undefined (black)"));
+
+        // Positive values below the magnitude where normalization alone
+        // could represent them still have a representable CIE toe result.
+        let tiny = f64::from_bits(1);
+        let sub = sample(Input::Xyz([tiny, 2. * tiny, 4. * tiny]));
+        assert_eq!(sub.lab().map(f64::to_bits), [0x12, 0x8000_0000_0000_0026, 0x8000_0000_0000_0016]);
+        let sub_inverse = sample(Input::Lab([10. * tiny, 0., 0.]));
+        assert_eq!(sub_inverse.xyz().map(f64::to_bits), [1; 3]);
+        assert!(sub_inverse.lab()[0] > 0. && sub_inverse.chromaticity().is_some());
+
+        // X=0 is an ordinary boundary for a valid dark tristimulus, not
+        // an unrepresentable positive coordinate or negative black.
+        let face = sample(Input::Xyz([0., 2e-30, 3e-30]));
+        let inverse_face = sample(Input::Lab(face.lab()));
+        near(inverse_face.xyz(), face.xyz(), 1e-42);
+        for input in [
+            Input::Lab([tiny, 0., 0.]),
+            // (125*10-29*43)*tiny is a strictly positive X proxy,
+            // but scaling it to relative XYZ rounds below binary64.
+            Input::Lab([10. * tiny, -43. * tiny, 0.]),
+        ] {
+            assert_eq!(
+                Measurement::new(
+                    "Unrepresentable control",
+                    Condition::atlas_c2(),
+                    method(),
+                    input,
+                    Origin::Synthetic,
+                    true
+                ),
+                Err(Error::Unrepresentable)
+            );
+        }
+        for input in [
+            Input::Lab([0., -1e-300, 0.]),
+            Input::Lab([0., 0., 1e-300]),
+            Input::Lab([1e-30, -1e-27, 0.]),
+            Input::Lab([1e-30, 0., 1e-27]),
+        ] {
+            assert_eq!(
+                Measurement::new(
+                    "Negative physical control",
+                    Condition::atlas_c2(),
+                    method(),
+                    input,
+                    Origin::Synthetic,
+                    true
+                ),
+                Err(Error::Input)
+            );
+        }
+        assert!(xyz_lab([0., tiny, 0.], white)[0] > 0.);
+        eprintln!("NATIVE MEASUREMENT LINEAR TOE DARK COORDINATES AND REPRESENTABILITY EXECUTED");
+    }
+
+    #[test]
+    fn measurement_ciellab_piecewise_knee_and_ordinary_source_regression() {
+        let white = Condition::atlas_c2().white();
+        let knee = 100. * D.powi(3);
+        let below = f64::from_bits(knee.to_bits() - 1);
+        let above = f64::from_bits(knee.to_bits() + 1);
+        let l_below = xyz_lab([below; 3], [100.; 3])[0];
+        let l_at = xyz_lab([knee; 3], [100.; 3])[0];
+        let l_above = xyz_lab([above; 3], [100.; 3])[0];
+        assert!((l_below - 8.).abs() < 1e-12 && (l_at - 8.).abs() < 1e-12 && (l_above - 8.).abs() < 1e-12);
+        // Cross-knee differences at adjacent binary64 Y values can round
+        // their original f values to the same number. Preserve the small
+        // chroma via the actual divided difference of the CIE branches.
+        let crossed = xyz_lab([above, below, below], [100.; 3]);
+        assert!((crossed[1] - 8.645347812127376e-15).abs() < 1e-27 && crossed[2] == 0.);
+        for l in [8. - 1e-8, 8., 8. + 1e-8] {
+            let wanted = [l, 2e-9, -3e-9];
+            let xyz = lab_xyz(wanted, white).unwrap();
+            near(xyz_lab(xyz, white), wanted, 1e-12);
+        }
+
+        // Old implementation retained here only as independent ordinary
+        // regression reference; inverse and forward correction remains
+        // confined to the toe or severe f subtraction cancellation.
+        let legacy = |v: Triple, w: Triple| {
+            let f = |t: f64| if t > D.powi(3) { t.cbrt() } else { t / (3.0 * D.powi(2)) + 4.0 / 29.0 };
+            let [x, y, z] = std::array::from_fn(|i| f(v[i] / w[i]));
+            [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+        };
+        let normal = [20., 30., 40.];
+        assert_eq!(xyz_lab(normal, white).map(f64::to_bits), legacy(normal, white).map(f64::to_bits));
+        let lab = [50., 20., -1.];
+        let y = (lab[0] + 16.) / 116.;
+        let ordinary = [
+            (y + lab[1] / 500.0_f64).powi(3) * white[0],
+            y.powi(3) * white[1],
+            (y - lab[2] / 200.0).powi(3) * white[2],
+        ];
+        assert_eq!(lab_xyz(lab, white).unwrap().map(f64::to_bits), ordinary.map(f64::to_bits));
+        // All original atlas C/2 references remain the same numerical
+        // model to much finer precision than any displayed coordinates.
+        for index in 0..chips().len() {
+            let r = reference(index).unwrap();
+            near(r.lab, legacy(r.xyz, white), 2e-12);
+        }
     }
 
     #[test]
