@@ -2681,40 +2681,43 @@ struct OrderMember {
     identity: (u64, u32),
 }
 
+impl OrderMember {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() {
+            return Err(duplicate_error("order member changed"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.ino() == 0 {
+                return Err(duplicate_error("order member identity unavailable"));
+            }
+            Ok(Self { identity: (meta.dev(), meta.ino()) })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(duplicate_error("order member is a reparse point"));
+            }
+            Ok(Self { identity: (meta.creation_time(), meta.file_attributes()) })
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("order member identity unavailable"))
+    }
+}
+
 fn order_members(listed: &ListingFolders) -> std::io::Result<std::collections::BTreeMap<String, OrderMember>> {
     if !listed.complete {
         return Err(duplicate_error("incomplete order inventory"));
     }
     let mut members = std::collections::BTreeMap::new();
     for path in &listed.dirs {
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.file_type().is_dir() {
-            return Err(duplicate_error("order member changed"));
-        }
-        #[cfg(unix)]
-        let member = {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.ino() == 0 {
-                return Err(duplicate_error("order member identity unavailable"));
-            }
-            OrderMember { identity: (meta.dev(), meta.ino()) }
-        };
-        #[cfg(windows)]
-        let member = {
-            use std::os::windows::fs::MetadataExt as _;
-            if meta.file_attributes() & 0x400 != 0 {
-                return Err(duplicate_error("order member is a reparse point"));
-            }
-            OrderMember { identity: (meta.creation_time(), meta.file_attributes()) }
-        };
-        #[cfg(not(any(unix, windows)))]
-        return Err(duplicate_error("order member identity unavailable"));
-        #[cfg(any(unix, windows))]
-        {
-            let name = name_of(path);
-            if name.trim().is_empty() || name.contains(['\n', '\r']) || members.insert(name, member).is_some() {
-                return Err(duplicate_error("ambiguous order membership"));
-            }
+        let member = OrderMember::read(path)?;
+        let name = name_of(path);
+        if name.trim().is_empty() || name.contains(['\n', '\r']) || members.insert(name, member).is_some() {
+            return Err(duplicate_error("ambiguous order membership"));
         }
     }
     Ok(members)
@@ -3141,20 +3144,114 @@ fn write_stack_name(dir: &Path, name: &str) -> bool {
     named.inspect_err(|e| log::warn!("{e}")).is_ok()
 }
 
-/// A folder in the gallery that is neither an artwork nor a stack but holds artworks: a stack
-/// whose name file went (or never came: the storage full as it was made). Named again, so they
-/// show; not one being made (a copy of a stack, noted until it is whole).
-fn stack_lost_its_name(dir: &Path) -> bool {
-    let _keeping = keeping();
+#[cfg(test)]
+std::thread_local! {
+    static STACK_REPAIR_STAGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+// Most folders missing both markers are not stacks (for example a new
+// unsaved artwork). Do not lock or log a repair failure for those.
+fn unnamed_stack_children(dir: &Path) -> Option<ListingFolders> {
+    if listing_controls(dir) != Some((false, false)) || being_made(dir) {
+        return None;
+    }
     let children = listing_folders(dir);
-    listing_controls(dir) == Some((false, false))
-        && !being_made(dir)
-        && listing_inputs_complete(dir, &children, false)
-        && children
+    if !listing_inputs_complete(dir, &children, false)
+        || !children
             .dirs
             .iter()
             .any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork) && read_artwork(d).is_some())
-        && write_stack_name(dir, STACK)
+    {
+        return None;
+    }
+    Some(children)
+}
+
+/// A missing stack marker is not an edit of an existing descriptor. Keep
+/// the actual admitted container, stage the complete default marker and
+/// publish only to an absent leaf, even if a different writer restores it
+/// after our last observation.
+fn stack_lost_its_name(root: &OrderDirectory, dir: &Path, expected: impl Fn(&DuplicateDir) -> bool) -> bool {
+    let _keeping = keeping();
+    if unnamed_stack_children(dir).is_none() {
+        return false;
+    }
+    let repair = || -> std::io::Result<()> {
+        use std::ffi::OsStr;
+        use std::io::Write as _;
+        if dir.parent() != Some(root.pin.path.as_path()) || is_deleted(dir) {
+            return Err(duplicate_error("unnamed stack is not a direct Gallery folder"));
+        }
+        let stack = OrderDirectory::capture(dir)?;
+        struct Unlock(fs::File);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _locked = Unlock(root.lock()?);
+        let admitted = || {
+            root.verify()?;
+            stack.verify()?;
+            if !expected(&stack.pin) {
+                return Err(duplicate_error("unnamed stack owner changed"));
+            }
+            let children =
+                unnamed_stack_children(dir).ok_or_else(|| duplicate_error("no complete unnamed stack to repair"))?;
+            let members = order_members(&children)?;
+            root.verify()?;
+            stack.verify()?;
+            Ok(members)
+        };
+        let members = admitted()?;
+        let bytes = serde_json::json!({ "name": STACK }).to_string();
+        let temp = format!(".stack-name-{}.tmp", fresh_name());
+        let temp_path = dir.join(&temp);
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            let fd = openat(
+                &stack.pin._file,
+                temp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            crate::storage::File::from_exclusive_open(fs::File::from(fd), &temp_path)
+        };
+        #[cfg(windows)]
+        let mut file = crate::storage::create_new(&temp_path)?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("unnamed stack publication unavailable"));
+        #[cfg(any(unix, windows))]
+        {
+            let written = file.write_all(bytes.as_bytes()).and_then(|()| file.sync_new(&temp_path));
+            let owned = file.owned_path(&temp_path)?;
+            let result = written.and_then(|()| {
+                if admitted()? != members {
+                    return Err(duplicate_error("unnamed stack children changed"));
+                }
+                owned.verify()?;
+                // The fixture restores a competing descriptor precisely
+                // here, after the last absence check. The native no-replace
+                // operation, not a check followed by ordinary rename, wins.
+                #[cfg(test)]
+                if let Some(change) = STACK_REPAIR_STAGED.with(std::cell::Cell::take) {
+                    change();
+                }
+                root.verify()?;
+                owned.verify()?;
+                exclusive_gallery_rename(&stack, OsStr::new(&temp), &stack, OsStr::new(STACK_FILE))
+            });
+            if result.is_err() {
+                #[cfg(unix)]
+                let _ = owned.remove_relative(&stack.pin._file, OsStr::new(&temp));
+                #[cfg(windows)]
+                let _ = owned.remove();
+            }
+            result
+        }
+    };
+    repair().inspect_err(|e| log::warn!("repairing missing stack name refused: {e}")).is_ok()
 }
 
 /// Whether the folder `dir` holds an artwork the gallery can't show: its document there but
@@ -3476,7 +3573,15 @@ impl ArtworkStore {
                 read.push(GalleryEntry::Artwork { artwork });
                 continue;
             }
-            if top && stack_lost_its_name(dir) {
+            let named = top
+                && admission.as_ref().is_some_and(|admission| {
+                    admission.before.get(&name_of(dir)).is_some_and(|member| {
+                        stack_lost_its_name(&admission.root, dir, |pin| {
+                            OrderMember::read(&pin.path).is_ok_and(|current| &current == member)
+                        })
+                    })
+                });
+            if named {
                 let (stack, child_complete, removed) = self.read_stack(dir, true);
                 complete &= child_complete;
                 read.extend(stack);
@@ -4588,8 +4693,14 @@ impl ArtworkStore {
             return 0;
         }
         for target in unnamed_stacks {
-            if root.verify().is_ok() && target.verify(&self.root) {
-                let _ = stack_lost_its_name(target.path());
+            if root.verify().is_ok()
+                && target.verify(&self.root)
+                && let Ok(admitted_root) = OrderDirectory::capture(&self.root)
+                && root.same_owner(&admitted_root.pin)
+            {
+                let _ = stack_lost_its_name(&admitted_root, target.path(), |pin| {
+                    target.owned.same_owner(pin) && target.verify(&self.root)
+                });
             }
         }
         for target in in_place {
@@ -5836,6 +5947,120 @@ mod tests {
         assert!(Path::new(&recovered.unwrap().dir).join("artwork.json.damaged").is_file());
         assert!(Path::new(&torn).join("artwork.4.tmp").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_stack_marker_publication_never_replaces_concurrently_restored_descriptor() {
+        let (root, store, dirs) = mixed_gallery();
+        let dir = Path::new(&dirs["One"]);
+        let marker = dir.join(STACK_FILE);
+        let order = fs::read(dir.join(ORDER_FILE)).unwrap();
+        let children: Vec<_> = listing_folders(dir)
+            .dirs
+            .into_iter()
+            .map(|p| {
+                let bytes = fs::read(p.join(ARTWORK_FILE)).unwrap();
+                (p, bytes)
+            })
+            .collect();
+        let restored = br#"{"name":"Externally restored","future":{"keep":true}}"#;
+        let leave_no_stage = || {
+            assert!(
+                !fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(".stack-name-"))
+            );
+            assert_eq!(fs::read(dir.join(ORDER_FILE)).unwrap(), order);
+            for (child, bytes) in &children {
+                assert_eq!(&fs::read(child.join(ARTWORK_FILE)).unwrap(), bytes);
+            }
+        };
+        // Ordinary maintaining list and explicit Recovery both invoke the
+        // exclusive publication, with a real restored title planted after
+        // the final absence observation.
+        for recovery in [false, true] {
+            fs::remove_file(&marker).unwrap();
+            let external = marker.clone();
+            STACK_REPAIR_STAGED.with(|slot| slot.set(Some(Box::new(move || fs::write(external, restored).unwrap()))));
+            if recovery {
+                assert_eq!(store.recover_lost_artworks(), 0);
+            } else {
+                let _ = store.list(None);
+            }
+            assert!(STACK_REPAIR_STAGED.with(std::cell::Cell::take).is_none(), "repair reached publication hook");
+            assert_eq!(fs::read(&marker).unwrap().as_slice(), restored);
+            leave_no_stage();
+            let current = store.list(None);
+            assert!(current.iter().any(|e| matches!(e, GalleryEntry::Stack { dir, name, artworks }
+                if dir == &dirs["One"] && name == "Externally restored" && artworks.len() == 2)));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stack_marker_requires_complete_owned_inventory_and_retries_full_disk() {
+        use crate::storage::{FullDisk, simulated};
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let (root, store, dirs) = mixed_gallery();
+        let dir = Path::new(&dirs["One"]);
+        let marker = dir.join(STACK_FILE);
+        let order = fs::read(dir.join(ORDER_FILE)).unwrap();
+        let missing = name_of(&listing_folders(dir).dirs[0]);
+        let missing = std::ffi::OsStr::new(&missing);
+        fs::remove_file(&marker).unwrap();
+        listing_hook::with_missing(dir, missing, || {
+            let _ = store.list(None);
+        });
+        assert!(duplicate_missing(&marker));
+        let full = FullDisk::at(&root, 0);
+        let _ = store.list(None);
+        assert!(full.refused() > 0);
+        assert!(duplicate_missing(&marker));
+        drop(full);
+        assert!(
+            !fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".stack-name-"))
+        );
+        assert_eq!(fs::read(dir.join(ORDER_FILE)).unwrap(), order);
+
+        let entries = store.list(None);
+        assert!(entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir, name, artworks }
+            if dir == &dirs["One"] && name == "Stack" && artworks.len() == 2)));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), serde_json::json!({"name":"Stack"}).to_string());
+        assert_eq!(fs::read(dir.join(ORDER_FILE)).unwrap(), order);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_stack_marker_does_not_name_replaced_directory_from_stale_inventory() {
+        let (root, store, dirs) = mixed_gallery();
+        let dir = PathBuf::from(&dirs["One"]);
+        let marker = dir.join(STACK_FILE);
+        fs::remove_file(&marker).unwrap();
+        let retained = root.with_extension("original-unnamed-stack");
+        let outside = retained.clone();
+        let replacement = dir.clone();
+        let child_name = "new-unreviewed-child";
+        let child_bytes = br#"{"name":"Other","document":{"width":8,"height":8}}"#;
+        listing_hook::after_inventory(
+            &root,
+            move || {
+                fs::rename(&replacement, &outside).unwrap();
+                fs::create_dir_all(replacement.join(child_name)).unwrap();
+                fs::write(replacement.join(child_name).join(ARTWORK_FILE), child_bytes).unwrap();
+            },
+            || {
+                let _ = store.list(None);
+            },
+        );
+        assert!(duplicate_missing(&marker));
+        assert!(duplicate_missing(&retained.join(STACK_FILE)));
+        assert_eq!(fs::read(dir.join(child_name).join(ARTWORK_FILE)).unwrap().as_slice(), child_bytes);
+        assert_eq!(listing_folders(&retained).dirs.len(), 2);
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(retained);
     }
 
     #[test]
