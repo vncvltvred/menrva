@@ -697,13 +697,40 @@ impl Palettes {
         entries: &[crate::scientific_analysis::RegionSwatch],
         note: &str,
         atlas: bool,
+        alpha: crate::scientific_analysis::AlphaPolicy,
     ) -> Option<MunsellPaletteReceipt> {
-        let note = format!(
-            "{}
-{}",
-            if atlas { "Atlas display matches" } else { "Interpreted source RGB" },
-            note
-        );
+        use crate::scientific_analysis::AlphaPolicy;
+        let (title, header) = match alpha {
+            AlphaPolicy::ExcludeTransparent => {
+                // Preserve the earlier exact uncomposited recipe and
+                // dedup identity. Its underlying note already records
+                // the actual alpha policy and source route.
+                if atlas {
+                    ("Scientific region · Munsell".to_owned(), "Atlas display matches".to_owned())
+                } else {
+                    ("Scientific region · source RGB".to_owned(), "Interpreted source RGB".to_owned())
+                }
+            }
+            AlphaPolicy::CompositeOnNeutral(v) => {
+                let backing = format!("#{v:02X}{v:02X}{v:02X}");
+                if atlas {
+                    (
+                        format!("Scientific region · Munsell composite · {backing}"),
+                        format!(
+                            "Atlas display matches of linear-light composited sRGB over opaque neutral sRGB backing {backing}; full effective coverage."
+                        ),
+                    )
+                } else {
+                    (
+                        format!("Scientific region · composited RGB · {backing}"),
+                        format!(
+                            "Linear-light composited sRGB over opaque neutral sRGB backing {backing}; full effective coverage, not source RGB."
+                        ),
+                    )
+                }
+            }
+        };
+        let note = format!("{header}\n{note}");
         if entries.is_empty() || entries.len() > 8 || !palette::valid_note(&note) {
             return None;
         }
@@ -715,8 +742,7 @@ impl Palettes {
             }
             colors.push(Some(if atlas { c.rgb } else { e.rgb }));
         }
-        let mut p =
-            Palette::new(if atlas { "Scientific region · Munsell" } else { "Scientific region · source RGB" }, colors);
+        let mut p = Palette::new(title, colors);
         p.note = Some(note);
         let mut added = false;
         let persistence = self.change_study_if(|list, _| {

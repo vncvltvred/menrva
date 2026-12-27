@@ -690,12 +690,22 @@ impl ScientificSnapshot {
 pub struct ScientificRegionPalette {
     session: std::sync::Weak<CanvasSession>,
     stamp: ScientificStamp,
+    encoding: crate::scientific_analysis::Encoding,
+    alpha: crate::scientific_analysis::AlphaPolicy,
     entries: Vec<crate::scientific_analysis::RegionSwatch>,
     note: String,
 }
 impl ScientificRegionPalette {
     pub fn entries(&self) -> &[crate::scientific_analysis::RegionSwatch] {
         &self.entries
+    }
+    /// Immutable basis of these prepared RGB values, not the host's
+    /// currently edited analysis settings.
+    pub fn alpha_policy(&self) -> crate::scientific_analysis::AlphaPolicy {
+        self.alpha
+    }
+    pub fn source_encoding(&self) -> crate::scientific_analysis::Encoding {
+        self.encoding
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -966,6 +976,8 @@ impl CanvasSession {
         Ok(ScientificRegionPalette {
             session: std::sync::Arc::downgrade(self),
             stamp: source.stamp.clone(),
+            encoding: source.encoding,
+            alpha: options.alpha,
             entries,
             note,
         })
@@ -986,7 +998,7 @@ impl CanvasSession {
             return Err("Source changed; refresh the study first.".into());
         }
         let result = owner
-            .add_scientific_region_palette(&draft.entries, &draft.note, atlas)
+            .add_scientific_region_palette(&draft.entries, &draft.note, atlas, draft.alpha)
             .ok_or_else(|| "Palette note or atlas references unavailable.".to_owned());
         drop(st);
         result
@@ -1285,6 +1297,101 @@ mod tests {
         session.clear_reference_picture();
         assert!(session.save_scientific_region_palette(&owner, &draft, false).is_err());
         assert_eq!(owner.list().len(), count + 2);
+    }
+
+    #[test]
+    fn scientific_region_palette_actual_premultiplied_source_and_composited_backing_provenance() {
+        use crate::scientific_analysis::{AlphaPolicy, AnalysisOptions, Encoding, Region};
+        use menrva_engine::profile::Profile;
+        let s = crate::tests::session(16, 16).expect("actual GPU canvas for region-palette provenance");
+        assert!(s.set_new_profile(Profile::Srgb.name().to_owned()));
+        assert!(s.set_background_visible(false));
+        // The native clipboard owner receives encoded-premultiplied
+        // white at alpha byte 49, not a synthetic scientific receipt.
+        let pixels = [49u8; 4].repeat(16 * 16);
+        assert!(s.paste(crate::ThumbnailImage { width: 16, height: 16, rgba: pixels.clone() }).is_some());
+        assert_eq!(crate::tests::pixel(&s, 8, 8), [49; 4]);
+        s.set_color(0.19, 0.27, 0.67);
+        let before = (s.edits(), s.color(), s.layers(), s.current_brush(), s.background(), s.copy_canvas().unwrap());
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = crate::tests::window_view(&s, 16);
+        let draw = || {
+            for _ in 0..2 {
+                s.draw(
+                    &view,
+                    menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                    (16, 16),
+                    Profile::Srgb,
+                    std::time::Instant::now(),
+                );
+                gpu.flush();
+            }
+        };
+        draw();
+        let snap = match s.scientific_snapshot(ScientificSource::Canvas) {
+            Ok(snap) => snap,
+            Err(ScientificSnapshotError::Changed) => {
+                draw();
+                s.scientific_snapshot(ScientificSource::Canvas).expect("current actual settled canvas receipt")
+            }
+            Err(e) => panic!("actual canvas capture failed: {e}"),
+        };
+        assert_eq!(snap.encoding, Encoding::SrgbPremultipliedRgba8);
+        assert_eq!(snap.pixels.rgba, pixels);
+        let mut options = AnalysisOptions::new(Region { x: 8, y: 8, width: 1, height: 1 });
+        let source = s.prepare_scientific_region_palette(&snap, &options).unwrap();
+        options.alpha = AlphaPolicy::CompositeOnNeutral(0);
+        let black = s.prepare_scientific_region_palette(&snap, &options).unwrap();
+        options.alpha = AlphaPolicy::CompositeOnNeutral(255);
+        let white = s.prepare_scientific_region_palette(&snap, &options).unwrap();
+        for (draft, basis, rgb, weight) in [
+            (&source, AlphaPolicy::ExcludeTransparent, 0xffffff, 49),
+            // linear-light white * 49/255 over black -> sRGB code 121.
+            (&black, AlphaPolicy::CompositeOnNeutral(0), 0x797979, 255),
+            (&white, AlphaPolicy::CompositeOnNeutral(255), 0xffffff, 255),
+        ] {
+            assert_eq!(draft.alpha_policy(), basis);
+            assert_eq!(draft.source_encoding(), Encoding::SrgbPremultipliedRgba8);
+            assert_eq!(draft.entries().len(), 1);
+            let entry = &draft.entries()[0];
+            assert_eq!((entry.rgb, entry.count, entry.weight), (rgb, 1, weight));
+            assert_eq!((entry.nearest, entry.delta_e00), crate::munsell::nearest(rgb).unwrap());
+        }
+        let owner = crate::Palettes::in_memory();
+        let count = owner.list().len();
+        let active = owner.default_palette();
+        // Preparation above never selects a swatch or creates a palette.
+        assert_eq!(owner.list().len(), count);
+        for (draft, atlas) in [(&source, false), (&black, false), (&black, true), (&white, false)] {
+            assert!(s.save_scientific_region_palette(&owner, draft, atlas).unwrap().added);
+            assert!(!s.save_scientific_region_palette(&owner, draft, atlas).unwrap().added);
+        }
+        let list = owner.list();
+        assert_eq!(list.len(), count + 4);
+        let match_rgb = crate::munsell::chips()[black.entries()[0].nearest].rgb;
+        for (i, rgb) in [0xffffff, 0x797979, match_rgb, 0xffffff].into_iter().enumerate() {
+            assert_eq!(list[count + i].colors.iter().flatten().copied().collect::<Vec<_>>(), [rgb]);
+        }
+        assert_eq!(list[count].name, "Scientific region · source RGB");
+        assert!(owner.note_draft(count as u32).unwrap().note().starts_with("Interpreted source RGB"));
+        for (i, basis) in [(1, "#000000"), (2, "#000000"), (3, "#FFFFFF")] {
+            assert!(list[count + i].name.contains(basis));
+            let note = owner.note_draft((count + i) as u32).unwrap();
+            assert!(note.note().starts_with(if i == 2 {
+                "Atlas display matches of linear-light composited sRGB"
+            } else {
+                "Linear-light composited sRGB"
+            }));
+            assert!(note.note().contains(&format!("opaque neutral sRGB backing {basis}")));
+            assert!(!list[count + i].name.contains("source RGB"));
+        }
+        assert_eq!(owner.default_palette(), active);
+        assert_eq!(
+            (s.edits(), s.color(), s.layers(), s.current_brush(), s.background(), s.copy_canvas().unwrap()),
+            before
+        );
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE REGION PALETTE ACTUAL PREMULTIPLIED SOURCE AND LINEAR COMPOSITE PROVENANCE EXECUTED");
     }
 
     #[test]

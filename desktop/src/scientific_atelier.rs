@@ -918,13 +918,18 @@ impl Atelier {
             PickRegion::A => ra,
             PickRegion::B => rb,
         };
-        if pending || self.region_palette.as_ref().is_some_and(|(r, _)| *r != chosen) {
+        let alpha = self.config.neutral.map_or(AlphaPolicy::ExcludeTransparent, AlphaPolicy::CompositeOnNeutral);
+        if pending
+            || self.region_palette.as_ref().is_some_and(|(r, draft)| {
+                *r != chosen || draft.alpha_policy() != alpha || draft.source_encoding() != ready.work.snapshot.encoding
+            })
+        {
             self.region_palette = None;
             self.region_palette_status.clear();
         }
         if !pending && self.drag.is_none() {
             ui.separator();
-            ui.small(tr("Region palette: up to 8 interpreted RGB values ranked by actual coverage; no clustering. Atlas matches are exact existing display references."));
+            ui.small(tr("Region palette: up to 8 interpreted RGB values ranked by effective coverage under the selected alpha policy; no clustering. Atlas matches are exact existing display references."));
             if ui.button(tr("Prepare selected region palette")).clicked() {
                 match session.prepare_scientific_region_palette(&ready.work.snapshot, &options(chosen, &self.config)) {
                     Ok(draft) => {
@@ -938,6 +943,28 @@ impl Atelier {
                 }
             }
             if let Some((_, draft)) = &self.region_palette {
+                ui.small(match draft.source_encoding() {
+                    Encoding::SrgbPremultipliedRgba8 => {
+                        tr("Encoded-premultiplied sRGB snapshot; unassociated, quantized RGB is used for analysis.")
+                    }
+                    Encoding::SrgbStraightRgba8 => tr("Straight sRGB snapshot."),
+                    _ => tr("Unsupported study encoding."),
+                });
+                // Name the actual immutable prepared sample basis, not
+                // whichever alpha setting the user is now editing.
+                let (rgb_save, atlas_save) = match draft.alpha_policy() {
+                    AlphaPolicy::ExcludeTransparent => {
+                        ui.small(tr("Interpreted source display RGB; clear pixels excluded, partial coverage ranks the values. Not a raw-file RGB receipt."));
+                        (tr("Save source RGB palette"), tr("Save nearest Munsell palette"))
+                    }
+                    AlphaPolicy::CompositeOnNeutral(v) => {
+                        ui.small(menrva_core::trf(
+                            "Linear-light composited sRGB over opaque neutral backing #{0}; every sample has full effective coverage. These are composited results, not source RGB.",
+                            &[("0", &format!("{v:02X}{v:02X}{v:02X}"))],
+                        ));
+                        (tr("Save composited RGB palette"), tr("Save Munsell matches of composite"))
+                    }
+                };
                 for entry in draft.entries() {
                     if let Some(c) = menrva_core::munsell::chips().get(entry.nearest) {
                         ui.horizontal_wrapped(|ui| {
@@ -962,10 +989,8 @@ impl Atelier {
                 }
                 if let Some(owner) = palettes {
                     ui.horizontal_wrapped(|ui| {
-                        for (label, atlas) in
-                            [("Save source RGB palette", false), ("Save nearest Munsell palette", true)]
-                        {
-                            if ui.button(tr(label)).clicked() {
+                        for (label, atlas) in [(rgb_save, false), (atlas_save, true)] {
+                            if ui.button(label).clicked() {
                                 self.region_palette_status =
                                     match session.save_scientific_region_palette(owner, draft, atlas) {
                                         Ok(r) => r
@@ -1035,6 +1060,144 @@ fn region_inputs(ui: &mut Ui, name: &str, r: &mut RegionBox, w: u32, h: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scientific_atelier_native_region_palette_labels_and_saves_match_alpha_basis() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+        let session = CanvasSession::new(16, 16);
+        let image = image::RgbaImage::from_raw(2, 1, [255u8, 255, 255, 49].repeat(2)).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(png.into_inner());
+        session.set_color(0.19, 0.27, 0.67);
+        let before =
+            (session.edits(), session.color(), session.layers(), session.current_brush(), session.reference_picture());
+        let path = std::env::temp_dir().join(format!(
+            "R87-region-provenance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = Cleanup(path);
+        let owner = menrva_core::Palettes::open(path.0.join("palettes.json").to_string_lossy().into_owned());
+        let count = owner.list().len();
+        let active = owner.default_palette();
+        let mut a = Atelier::default();
+        a.tab = Tab::Regions;
+        a.source(ScientificSource::Reference(0));
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |a: &mut Atelier, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 1800.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| assert!(!a.show(ui.ctx(), &session, Some(owner.as_ref()))),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        fn find(shape: &Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.),
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        fn contains(shape: &Shape, words: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text().contains(words),
+                Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, words)),
+                _ => false,
+            }
+        }
+        let visible = |out: &egui::FullOutput, words: &str| {
+            out.shapes.iter().find_map(|s| find(&s.shape, words).filter(|p| s.clip_rect.contains(*p)))
+        };
+        let click = |a: &mut Atelier, at, run: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            run(a, pointer(true));
+            run(a, pointer(false));
+            run(a, vec![])
+        };
+        let ready = |a: &mut Atelier, run: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            for _ in 0..200 {
+                let out = run(a, vec![]);
+                if let Some(at) = visible(&out, tr("Prepare selected region palette")) {
+                    return at;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("actual region analysis never settled")
+        };
+        let at = ready(&mut a, &mut frame);
+        let out = click(&mut a, at, &mut frame);
+        let (_, draft) = a.region_palette.as_ref().unwrap();
+        assert_eq!(draft.alpha_policy(), AlphaPolicy::ExcludeTransparent);
+        assert_eq!(draft.source_encoding(), Encoding::SrgbStraightRgba8);
+        assert_eq!((draft.entries()[0].rgb, draft.entries()[0].weight), (0xffffff, 49));
+        assert!(visible(&out, tr("Save composited RGB palette")).is_none());
+        assert!(out.shapes.iter().any(|s| contains(&s.shape, tr("Straight sRGB snapshot."))));
+        let at = visible(&out, tr("Save source RGB palette")).unwrap();
+        click(&mut a, at, &mut frame);
+        assert_eq!(owner.list().len(), count + 1);
+        assert_eq!(owner.list()[count].colors[0], Some(0xffffff));
+        let out = frame(&mut a, vec![]);
+        let at = visible(&out, tr("Composite on a neutral sRGB backing")).expect("native alpha setting");
+        let out = click(&mut a, at, &mut frame);
+        assert!(a.config.neutral.is_some() && a.region_palette.is_none());
+        assert!(visible(&out, tr("Save source RGB palette")).is_none());
+        // Exact encoded neutral code used by the real setting owner. Do
+        // not approximate it via a mouse-dragging distance in the test.
+        a.config.neutral = Some(0);
+        a.queue(false);
+        let at = ready(&mut a, &mut frame);
+        let out = click(&mut a, at, &mut frame);
+        let (_, draft) = a.region_palette.as_ref().unwrap();
+        assert_eq!(draft.alpha_policy(), AlphaPolicy::CompositeOnNeutral(0));
+        assert_eq!((draft.entries()[0].rgb, draft.entries()[0].weight), (0x797979, 255));
+        let atlas_rgb = menrva_core::munsell::chips()[draft.entries()[0].nearest].rgb;
+        assert!(visible(&out, tr("Save source RGB palette")).is_none());
+        assert!(visible(&out, tr("Save nearest Munsell palette")).is_none());
+        assert!(out.shapes.iter().any(|s| contains(&s.shape, "#000000")));
+        let at = visible(&out, tr("Save composited RGB palette")).expect("actual composite-specific RGB action");
+        let out = click(&mut a, at, &mut frame);
+        assert_eq!(owner.list().len(), count + 2);
+        assert_eq!(owner.list()[count + 1].colors[0], Some(0x797979));
+        assert!(owner.list()[count + 1].name.contains("#000000"));
+        let at =
+            visible(&out, tr("Save Munsell matches of composite")).expect("actual composite-specific atlas action");
+        click(&mut a, at, &mut frame);
+        assert_eq!(owner.list().len(), count + 3);
+        assert_eq!(owner.list()[count + 2].colors[0], Some(atlas_rgb));
+        assert_eq!(owner.default_palette(), active);
+        assert_eq!(
+            (session.edits(), session.color(), session.layers(), session.current_brush(), session.reference_picture()),
+            before
+        );
+        eprintln!("NATIVE ATELIER REGION PALETTE SOURCE AND COMPOSITE ACTION PROVENANCE EXECUTED");
+    }
+
     #[test]
     fn scientific_atelier_roi_uses_half_open_actual_proxy_pixels() {
         let rect = Rect::from_min_size(pos2(10., 20.), vec2(200., 100.));
