@@ -136,6 +136,13 @@ def verify_image_layout(image, arch):
                 and block_size == 1 << block_log
                 and all(96 <= table < used for table in (id_table, inode_table, directory_table)),
                 "invalid AppImage SquashFS superblock geometry")
+        # Each ID is 4 bytes; an 8192-byte metadata block holds up to
+        # 2048 IDs. The index has one 64-bit offset per metadata block.
+        # Its whole uncompressed extent must fit within bytes_used, not
+        # just within the padded file after the filesystem.
+        id_index_bytes = 8 * ((ids + 2047) // 2048)
+        require(id_table + id_index_bytes <= used,
+                "AppImage SquashFS ID index table exceeds filesystem extent")
     return length
 
 
@@ -292,6 +299,8 @@ def image_layout_test():
                 (change(raw, "<H", offset + 22, 16), "superblock geometry"),
                 (change(raw, "<I", offset + 4, 0), "superblock geometry"),
                 (change(raw, "<Q", offset + 64, 256), "superblock geometry"),
+                (change(raw, "<H", offset + 26, 0), "superblock geometry"),
+                (change(raw, "<Q", offset + 48, 255), "ID index table"),
             )
             for broken, reason in negatives:
                 image.write_bytes(broken)
@@ -302,6 +311,35 @@ def image_layout_test():
                         assert reason in str(error), error
                     else:
                         raise AssertionError("invalid AppImage layout accepted")
+                    runtime.assert_not_called()
+                cases += 1
+
+            # The metadata block count is rounded up, not the number of
+            # inodes, data blocks or raw ID bytes. Independent threshold
+            # witnesses include the maximum on-disk 16-bit ID count.
+            for ids, index_bytes in ((1, 8), (2048, 8), (2049, 16), (4096, 16),
+                                      (4097, 24), (65535, 256)):
+                padded, offset = fixture(arch, True, 512)
+                used = 512
+                padded = change(padded, "<Q", offset + 40, used)
+                padded = change(padded, "<I", offset + 4, 65535)
+                padded = change(padded, "<H", offset + 26, ids)
+                # Exact end at the declared filesystem boundary is valid.
+                exact = change(padded, "<Q", offset + 48, used - index_bytes)
+                image.write_bytes(exact)
+                assert verify_image_layout(image, arch) == len(exact)
+                cases += 1
+                # Physical padding contains the missing byte, but is not
+                # part of this declared filesystem.
+                overrun = change(exact, "<Q", offset + 48, used - index_bytes + 1)
+                image.write_bytes(overrun)
+                with patch.object(subprocess, "run") as runtime:
+                    try:
+                        verify(dist, "1.2.3", arch, {})
+                    except ValueError as error:
+                        assert "ID index table" in str(error), error
+                    else:
+                        raise AssertionError("overrunning SquashFS ID index accepted")
                     runtime.assert_not_called()
                 cases += 1
     print(f"AppImage layout: {cases} synthetic file/native-verifier input cases "

@@ -352,6 +352,15 @@ def self_test(appimage):
             (root / lin / image_name).write_bytes(data)
             (root / lin / side).write_bytes(control(image_name, data, "aarch64"))
 
+        def short_id_index(root):
+            image = root / lin / image_name
+            data = bytearray(image.read_bytes())
+            # The one-ID fixture advertises 3584 bytes used. Even though
+            # there is padding, one byte at that endpoint can't hold the
+            # required eight-byte ID index.
+            struct.pack_into("<Q", data, 256 + 48, 3583)
+            image.write_bytes(data)
+
         layout_mismatch = (
             ("swapped whole matching pair", True, True, wrong_pair, "architecture"),
             ("private wrong architecture", False, False,
@@ -364,6 +373,8 @@ def self_test(appimage):
             ("private truncated filesystem", False, False,
              lambda r: (r / lin / image_name).write_bytes(b"".join(blocks["x86_64"])[:512]),
              "SquashFS filesystem extent"),
+            ("private short ID index", False, False, short_id_index, "ID index table"),
+            ("public short ID index", True, False, short_id_index, "ID index table"),
         )
         for i, (label, public, optional, corrupt, reason) in enumerate(layout_mismatch):
             root, dist = base / f"layout-bad-{i}", base / f"layout-dist-{i}"
