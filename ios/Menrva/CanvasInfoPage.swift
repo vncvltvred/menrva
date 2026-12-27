@@ -210,6 +210,7 @@ struct CanvasInfoPage: View {
     let screen: CGSize
 
     @State private var page = 0
+    @State private var statistics = CanvasInfoDiskState()
     @State private var name: CanvasInfoTextDraft
     @State private var author: CanvasInfoTextDraft
     @State private var photo: UIImage?
@@ -255,8 +256,15 @@ struct CanvasInfoPage: View {
 
     private func close() {
         if ownsCanvasInfo {
+            statistics.select(showing: false, folder: owner.folder)
             model.canvasInfoOpen = false
         }
+    }
+
+    private func choosePage(_ next: Int) {
+        guard next != page else { return }
+        statistics.select(showing: next == tabs.count - 1, folder: owner.folder)
+        page = next
     }
 
     private func done(asked: Bool = false) {
@@ -329,7 +337,7 @@ struct CanvasInfoPage: View {
                     .frame(height: 53)
                     .background(Capsule().fill(chosen ? Pc.accent : Color.clear))
                     .contentShape(Capsule())
-                    .onTapGesture { page = i }
+                    .onTapGesture { choosePage(i) }
                 }
             }
             .padding(.horizontal, 8)
@@ -353,7 +361,7 @@ struct CanvasInfoPage: View {
                     .frame(width: 65, height: 53)
                     .background(Capsule().fill(chosen ? Pc.accent : Color.clear))
                     .contentShape(Capsule())
-                    .onTapGesture { page = i }
+                    .onTapGesture { choosePage(i) }
             }
             Spacer(minLength: 0)
         }
@@ -440,15 +448,6 @@ struct CanvasInfoPage: View {
         return (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
     }
 
-    private var folderBytes: UInt64 {
-        guard let walk = FileManager.default.enumerator(at: URL(fileURLWithPath: model.dir), includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        var total: UInt64 = 0
-        for case let file as URL in walk {
-            total += UInt64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        }
-        return total
-    }
-
     @ViewBuilder private var pageShown: some View {
         let session = model.session
         switch page {
@@ -516,7 +515,7 @@ struct CanvasInfoPage: View {
             Rows(rows: [
                 (tr("Total strokes made"), "\(info.strokes)"),
                 (tr("Tracked time"), tr("{0}h {1}m", minutes / 60, minutes % 60)),
-                (tr("Total file size"), megabytes(folderBytes)),
+                (tr("Total file size"), statistics.bytes.map(megabytes) ?? "—"),
             ])
         }
     }
@@ -557,6 +556,16 @@ struct CanvasInfoPage: View {
                     done(asked: true)
                 }
             )
+        }
+        .task(id: statistics.request?.id) { [request = statistics.request] in
+            guard let request, statistics.request === request, ownsCanvasInfo, !Task.isCancelled else { return }
+            let bytes = await withTaskCancellationHandler {
+                await request.measureOnWorker()
+            } onCancel: {
+                request.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            statistics.publish(request, bytes: bytes, owns: ownsCanvasInfo)
         }
         .photosPicker(isPresented: $photoAsked, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in
