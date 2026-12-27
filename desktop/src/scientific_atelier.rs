@@ -971,8 +971,16 @@ impl Atelier {
                             if ui.button(tr(label)).clicked() {
                                 self.region_palette_status =
                                     match session.save_scientific_region_palette(owner, draft, atlas) {
-                                        Ok(r) if r.added => tr("Added to native palettes.").into(),
-                                        Ok(_) => tr("Exact palette already present.").into(),
+                                        Ok(r) => r
+                                            .persistence_notice()
+                                            .unwrap_or_else(|| {
+                                                if r.added {
+                                                    tr("Added to native palettes.")
+                                                } else {
+                                                    tr("Exact palette already present.")
+                                                }
+                                            })
+                                            .to_owned(),
                                         Err(e) => e,
                                     };
                             }

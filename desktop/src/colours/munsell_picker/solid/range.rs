@@ -659,8 +659,10 @@ impl RangeState {
         label(ui, Rect::from_min_max(foot.min, pos2(save.left() - 2., foot.bottom())), &status, Weight::Regular);
         if control(ui, save, base.with("save key palette"), tr("Save palette"), true, note.is_some()).clicked() {
             self.status = Some(match palettes.add_munsell_key_selection(self.accepted, &self.pins) {
-                Some(r) if r.added => tr("Added to Palettes").to_owned(),
-                Some(_) => tr("Already in Palettes").to_owned(),
+                Some(r) => r
+                    .persistence_notice()
+                    .unwrap_or_else(|| if r.added { tr("Added to Palettes") } else { tr("Already in Palettes") })
+                    .to_owned(),
                 None => tr("Key palette refused").to_owned(),
             });
         }

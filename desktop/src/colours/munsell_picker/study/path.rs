@@ -122,7 +122,9 @@ impl PathState {
         }
         if save.clicked() {
             self.receipt = palettes.add_munsell_path(*spec).map(|r| {
-                if r.added {
+                if let Some(message) = r.persistence_notice() {
+                    message.to_owned()
+                } else if r.added {
                     "Saved order and source notation in the palette note.".into()
                 } else {
                     "This exact path is already in palettes.".into()

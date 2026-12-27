@@ -1,8 +1,9 @@
 //! The palettes, the same in every app: kept in a JSON file the app names, each change written at
 //! once; with the default one shown under the colour pickers. Colours are 0xRRGGBB.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use menrva_engine::palette::{
@@ -135,16 +136,27 @@ fn with_other_runs(
 ) -> std::io::Result<String> {
     let theirs = match storage::read_soon(|| read_file(file)) {
         Ok(theirs) => theirs,
-        Err(Unread::NotNow) => return Err(std::io::ErrorKind::PermissionDenied.into()),
+        Err(Unread::NotNow) => return Err(io::ErrorKind::PermissionDenied.into()),
         Err(why) => {
             if why == Unread::Damaged {
-                storage::set_unreadable_aside(file);
+                keep_damaged_aside(file)?;
             }
             return Ok(palette::write_store(&ours.0, ours.1));
         }
     };
-    if theirs == *held {
-        return Ok(palette::write_store(&ours.0, ours.1));
+    let (all, default) = merge_palette_lists(held, ours, &theirs);
+    Ok(palette::write_store(&all, default))
+}
+
+/// Also used when a temporarily unreadable store becomes available while
+/// an explicit study export is pending, without forgetting its artist edits.
+fn merge_palette_lists(
+    held: &(Vec<Palette>, usize),
+    ours: &(Vec<Palette>, usize),
+    theirs: &(Vec<Palette>, usize),
+) -> (Vec<Palette>, usize) {
+    if theirs == held {
+        return ours.clone();
     }
     let mut all = merged_lists(&held.0, &ours.0, &theirs.0);
     // Concurrent exact generated exports of a previously absent page
@@ -171,8 +183,86 @@ fn with_other_runs(
     let place = |of: Option<Palette>| of.and_then(|of| all.iter().position(|p| *p == of));
     // the default chosen there, unless another was here
     let chosen_here = ours.1 != held.1 && default_of(ours) != default_of(held);
-    let theirs = if chosen_here { None } else { place(default_of(&theirs)) };
-    Ok(palette::write_store(&all, theirs.or_else(|| place(default_of(ours))).unwrap_or(0)))
+    let theirs = if chosen_here { None } else { place(default_of(theirs)) };
+    let default = theirs.or_else(|| place(default_of(ours))).unwrap_or(0);
+    (all, default)
+}
+
+/// Only move damaged bytes while holding this store's writer lock. If the
+/// original has not been preserved, absolutely do not replace it.
+fn keep_damaged_aside(file: &Path) -> io::Result<()> {
+    if storage::holds_something(file) && storage::set_unreadable_aside(file).is_none() {
+        return Err(io::Error::other("damaged palette store could not be preserved")); // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+    }
+    Ok(())
+}
+
+fn palette_lock_path(file: &Path) -> PathBuf {
+    let mut path = file.as_os_str().to_os_string();
+    path.push(".lock");
+    path.into()
+}
+
+/// All current independent owners use a persistent sibling lock, not the
+/// replaced JSON inode. Never delete this coordination file after unlocking:
+/// a new inode would permit two simultaneous owners. Refuse immediately
+/// when busy; the in-memory edit remains pending for an explicit retry.
+fn palette_writer_lock(file: &Path) -> io::Result<std::fs::File> {
+    if let Some(dir) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(storage::noted)?;
+    }
+    let path = palette_lock_path(file);
+    #[cfg(unix)]
+    let lock = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(
+            open(
+                &path,
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|e| storage::noted(e.into()))?,
+        )
+    };
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(3)
+            .custom_flags(0x0020_0000)
+            .open(&path)
+            .map_err(storage::noted)?
+    };
+    #[cfg(any(unix, windows))]
+    {
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(io::Error::other("palette store lock is not an empty regular file")); // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+        }
+        lock.try_lock().map_err(|_| io::Error::other("palette store writer busy or lock unavailable"))?; // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+        let named = std::fs::symlink_metadata(&path)?;
+        if !named.is_file() || named.len() != 0 {
+            return Err(io::Error::other("palette store lock changed"));
+        } // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (meta.dev(), meta.ino()) != (named.dev(), named.ino()) {
+                return Err(io::Error::other("palette store lock changed")); // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+            }
+        }
+        #[cfg(windows)]
+        if same_file::Handle::from_file(lock.try_clone()?)? != same_file::Handle::from_path(&path)? {
+            return Err(io::Error::other("palette store lock changed")); // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+        }
+        Ok(lock)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(io::ErrorKind::Unsupported, "palette store locking unavailable")) // i18n: literal — private I/O diagnosis; UI uses the save receipt.
 }
 
 /// Rust-only native edit ticket, holding the exact old palette, not a
@@ -192,15 +282,47 @@ impl PaletteNoteDraft {
     }
 }
 
+/// Persistence of a native palette transaction, distinct from in-memory
+/// page admission. A no-op retry can still write previously pending edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteSaveStatus {
+    Unchanged,
+    Saved,
+    Pending,
+}
+
 /// Outcome of a Munsell study export to ordinary sRGB palettes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MunsellPaletteReceipt {
-    /// True if at least one new palette was appended.
+    /// True if at least one new palette was appended to this owner.
+    /// Check persistence before claiming the changes were kept on disk.
     pub added: bool,
+    pub persistence: PaletteSaveStatus,
     pub swatches: usize,
     pub excluded_out_of_gamut: usize,
     /// Number of new palette pages; a forty-hue study can require two.
     pub palettes_added: usize,
+}
+impl MunsellPaletteReceipt {
+    /// Shared exceptional UI result. Existing per-study success and duplicate
+    /// texts remain distinct when this returns None.
+    pub fn persistence_notice(&self) -> Option<&'static str> {
+        match self.persistence {
+            PaletteSaveStatus::Pending => Some(tr("Palette changes are in memory, not saved. Try Save again.")),
+            PaletteSaveStatus::Saved if !self.added => Some(tr("Pending palette changes saved.")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PaletteWriteState {
+    notice: Option<String>,
+    failing: bool,
+    pending: bool,
+    /// Do not drop an explicitly staged study and its subsequent artist
+    /// edits when a previously inaccessible native store becomes readable.
+    study_pending: bool,
 }
 
 /// The palettes and which one is the default.
@@ -213,7 +335,7 @@ pub struct Palettes {
     held: Mutex<(Vec<Palette>, usize)>,
     /// Why writing them out failed, not yet asked for, and whether it is failing (told once
     /// until a write works again).
-    failure: Mutex<(Option<String>, bool)>,
+    failure: Mutex<PaletteWriteState>,
     /// The file is there but couldn't be read as it was opened (nor set aside): the palettes here only
     /// stand in for the ones in it, and are never written over them.
     unread: AtomicBool,
@@ -229,12 +351,18 @@ impl Palettes {
     #[uniffi::constructor]
     pub fn open(path: String) -> Arc<Palettes> {
         let file = PathBuf::from(path);
-        let read = storage::read_soon(|| read_file(&file));
-        let damaged = read.as_ref().is_err_and(|why| *why == Unread::Damaged);
-        if damaged {
-            // set aside before the first change writes the starters over it
-            storage::set_unreadable_aside(&file);
+        let mut read = storage::read_soon(|| read_file(&file));
+        if read.as_ref().is_err_and(|why| *why == Unread::Damaged)
+            && let Ok(_lock) = palette_writer_lock(&file)
+        {
+            // Another owner may have repaired it between the initial read
+            // and acquiring the lock. Recheck before setting anything aside.
+            read = storage::read_soon(|| read_file(&file));
+            if read.as_ref().is_err_and(|why| *why == Unread::Damaged) {
+                let _ = keep_damaged_aside(&file);
+            }
         }
+        let damaged = read.as_ref().is_err_and(|why| *why == Unread::Damaged);
         // one that can't be read just now may be whole: it stays, and nothing is written over it
         let unread = AtomicBool::new(read.is_err() && storage::holds_something(&file));
         let kept = read.unwrap_or_else(|_| (palette::starters(), 0));
@@ -251,7 +379,7 @@ impl Palettes {
     /// Why writing the palettes out failed, once until a write works and another fails (for the
     /// app to tell); none if it hasn't.
     pub fn take_failure(&self) -> Option<String> {
-        self.failure.lock().unwrap_or_else(|e| e.into_inner()).0.take()
+        self.failure.lock().unwrap_or_else(|e| e.into_inner()).notice.take()
     }
 
     /// What to tell, once, of palettes that couldn't be read as they were opened: the ones the app comes
@@ -546,7 +674,7 @@ impl Palettes {
             candidates.push(p);
         }
         let mut added = 0;
-        self.change_if(|list, _| {
+        let persistence = self.change_study_if(|list, _| {
             for p in candidates {
                 if !list.iter().any(|q| same_study_page(q, &p)) {
                     list.push(p);
@@ -557,6 +685,7 @@ impl Palettes {
         });
         Some(MunsellPaletteReceipt {
             added: added != 0,
+            persistence,
             swatches: colors.len(),
             excluded_out_of_gamut: samples.len() - colors.len(),
             palettes_added: added,
@@ -590,7 +719,7 @@ impl Palettes {
             Palette::new(if atlas { "Scientific region · Munsell" } else { "Scientific region · source RGB" }, colors);
         p.note = Some(note);
         let mut added = false;
-        self.change_if(|list, _| {
+        let persistence = self.change_study_if(|list, _| {
             if list.contains(&p) {
                 return false;
             }
@@ -600,6 +729,7 @@ impl Palettes {
         });
         Some(MunsellPaletteReceipt {
             added,
+            persistence,
             swatches: entries.len(),
             excluded_out_of_gamut: 0,
             palettes_added: usize::from(added),
@@ -739,13 +869,41 @@ impl Palettes {
         })
     }
 
-    /// The person's palettes in place of the ones standing in for them, once their file can be read.
+    /// The person's palettes in place of the stand-ins once the file can
+    /// be read. Ordinary stand-in edits retain the existing recovery
+    /// policy; an explicit pending study's delta is merged, never lost.
     fn read_again(&self) {
         let Some(file) = self.file.as_deref().filter(|_| self.unread.load(Relaxed)) else { return };
-        match read_file(file) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = self.kept();
+        if !self.unread.load(Relaxed) {
+            return;
+        }
+        let mut read = read_file(file);
+        if read.as_ref().is_err_and(|why| *why == Unread::Damaged) {
+            let Ok(_lock) = palette_writer_lock(file) else { return };
+            read = read_file(file);
+            if read.as_ref().is_err_and(|why| *why == Unread::Damaged) {
+                if keep_damaged_aside(file).is_err() {
+                    return;
+                }
+                self.replaced.store(true, Relaxed);
+                read = Err(Unread::Gone);
+            }
+        }
+        match read {
             Ok(read) => {
-                self.held.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&read);
-                *self.kept() = read;
+                let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+                if state.study_pending {
+                    *kept = merge_palette_lists(&held, &kept, &read);
+                    if *kept == read {
+                        *state = PaletteWriteState::default();
+                    }
+                } else {
+                    *kept = read.clone();
+                    *state = PaletteWriteState::default();
+                }
+                *held = read;
             }
             Err(Unread::Gone) => {}
             Err(_) => return,
@@ -765,61 +923,113 @@ impl Palettes {
         });
     }
 
-    /// A false return means the owner was unchanged: avoid a redundant write.
+    /// An ordinary unchanged owner performs no redundant write.
     fn change_if(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool) {
-        self.change_if_with(f, write_palette_file);
+        let _ = self.change_if_with(f, write_palette_file);
     }
 
-    // Keep the upstream cross-window merge transaction and the native
-    // note editor's same-owner mutation/publication order together.
-    // Read/recovery takes these locks in the same held -> kept order.
+    /// Explicit Study Save is also the retry affordance; exact already
+    /// staged pages must not suppress an outstanding write.
+    fn change_study_if(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool) -> PaletteSaveStatus {
+        self.read_again();
+        self.change_if_with_mode(f, true, write_palette_file)
+    }
+
     fn change_if_with(
         &self,
         f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
-        write: impl FnOnce(&std::path::Path, String) -> std::io::Result<()>,
-    ) {
+        write: impl FnOnce(&Path, String) -> io::Result<()>,
+    ) -> PaletteSaveStatus {
+        self.change_if_with_mode(f, false, write)
+    }
+
+    // The same-owner mutation/publication order plus an independent store
+    // writer lock spanning read/merge/sync/rename. Read/recovery uses the
+    // same held -> kept order, with no blocking file-lock acquisition.
+    fn change_if_with_mode(
+        &self,
+        f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
+        retry: bool,
+        write: impl FnOnce(&Path, String) -> io::Result<()>,
+    ) -> PaletteSaveStatus {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = self.kept();
         let (list, default) = &mut *kept;
-        if !f(list, default) {
-            return;
+        let changed = f(list, default);
+        let pending = self.failure.lock().unwrap_or_else(|e| e.into_inner()).pending;
+        if !changed && !(retry && pending) {
+            return PaletteSaveStatus::Unchanged;
         }
         *default = (*default).min(list.len().saturating_sub(1));
-        if let Some(file) = &self.file {
-            let ours = kept.clone();
-            let stands_in = self.unread.load(Relaxed) && storage::holds_something(file);
-            let written = if stands_in {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            } else {
-                with_other_runs(file, &held, &ours).and_then(|text| write(file, text))
-            };
-            let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-            match written {
-                Ok(()) => {
-                    *held = ours;
-                    failure.1 = false;
+        let Some(file) = &self.file else {
+            return PaletteSaveStatus::Saved;
+        };
+        let ours = kept.clone();
+        let written = (|| {
+            let _lock = palette_writer_lock(file)?;
+            if self.unread.load(Relaxed) && storage::holds_something(file) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            with_other_runs(file, &held, &ours).and_then(|text| write(file, text))
+        })();
+        let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        match written {
+            Ok(()) => {
+                *held = ours;
+                *state = PaletteWriteState::default();
+                PaletteSaveStatus::Saved
+            }
+            Err(e) => {
+                log::error!("saving the palettes: {e}");
+                state.pending = true;
+                state.study_pending |= retry;
+                if !state.failing {
+                    state.notice = Some(e.to_string());
+                    state.failing = true;
                 }
-                Err(e) => {
-                    log::error!("saving the palettes: {e}");
-                    if !failure.1 {
-                        *failure = (Some(e.to_string()), true);
-                    }
-                }
+                PaletteSaveStatus::Pending
             }
         }
-        // Explicitly hold until after rename and failure reporting.
-        drop(kept);
     }
 }
 
-fn write_palette_file(file: &std::path::Path, text: String) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+static PALETTE_TEMP_TURN: AtomicU64 = AtomicU64::new(0);
+
+/// The writer lock is held by the caller. Reserve a new file rather than
+/// truncating an old/fellow writer's .tmp. Sync this exact open handle;
+/// the original JSON stays whole on partial writes or late sync refusal.
+fn write_palette_file(file: &Path, text: String) -> io::Result<()> {
+    let (tmp, mut writer) = {
+        let mut reservation = None;
+        for _ in 0..32 {
+            let turn = PALETTE_TEMP_TURN.fetch_add(1, Relaxed);
+            let mut path = file.as_os_str().to_os_string();
+            path.push(format!(".{}.{}.tmp", std::process::id(), turn));
+            let path = PathBuf::from(path);
+            match storage::create_new(&path) {
+                Ok(writer) => {
+                    reservation = Some((path, writer));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        reservation.ok_or_else(|| io::Error::other("palette temporary reservation unavailable"))? // i18n: literal — private I/O diagnosis; UI uses the save receipt.
+    };
+    let written = writer.write_all(text.as_bytes()).and_then(|()| writer.sync_new(&tmp));
+    let owned = writer.owned_path(&tmp);
+    drop(writer);
+    let owned = match owned {
+        Ok(owned) => owned,
+        Err(e) => return written.and(Err(e)),
+    };
+    let result =
+        written.and_then(|()| owned.verify()).and_then(|()| std::fs::rename(&tmp, file).map_err(storage::noted));
+    if result.is_err() {
+        let _ = owned.remove();
     }
-    let tmp = file.with_extension("json.tmp");
-    storage::write(&tmp, text)?;
-    storage::flush(&tmp)?;
-    std::fs::rename(&tmp, file)
+    result
 }
 
 #[cfg(test)]
@@ -842,7 +1052,16 @@ mod tests {
             .collect();
         assert_eq!(expected.len(), 40);
         let r = p.add_munsell_study(anchor, Reference::Hue).unwrap();
-        assert_eq!(r, MunsellPaletteReceipt { added: true, swatches: 40, excluded_out_of_gamut: 0, palettes_added: 2 });
+        assert_eq!(
+            r,
+            MunsellPaletteReceipt {
+                added: true,
+                persistence: PaletteSaveStatus::Saved,
+                swatches: 40,
+                excluded_out_of_gamut: 0,
+                palettes_added: 2
+            }
+        );
         let list = p.list();
         assert_eq!(&list[..before.len()], &before);
         assert_eq!(list.len(), before.len() + 2);
@@ -933,7 +1152,13 @@ mod tests {
         });
         assert_eq!(
             owner.add_munsell_study(anchor, Reference::Hue).unwrap(),
-            MunsellPaletteReceipt { added: true, swatches: 40, excluded_out_of_gamut: 0, palettes_added: 2 }
+            MunsellPaletteReceipt {
+                added: true,
+                persistence: PaletteSaveStatus::Saved,
+                swatches: 40,
+                excluded_out_of_gamut: 0,
+                palettes_added: 2
+            }
         );
         let before = owner.kept().0.clone();
         assert_eq!(before.len(), 5);
@@ -1130,7 +1355,13 @@ mod tests {
         let receipt = owner.add_munsell_key_selection(key, &ids).unwrap();
         assert_eq!(
             receipt,
-            MunsellPaletteReceipt { added: true, swatches: 2, excluded_out_of_gamut: 0, palettes_added: 1 }
+            MunsellPaletteReceipt {
+                added: true,
+                persistence: PaletteSaveStatus::Saved,
+                swatches: 2,
+                excluded_out_of_gamut: 0,
+                palettes_added: 1
+            }
         );
         let list = owner.list();
         assert_eq!(&list[..before.len()], &before);
@@ -1221,6 +1452,170 @@ mod tests {
         assert_eq!(reopened.note_draft(1).unwrap().note(), "");
         assert_eq!(reopened.default_palette(), 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn native_palette_study_pending_retry_preserves_old_bytes_and_artist_edits() {
+        use crate::munsell::{Reference, lookup_notation};
+        use crate::storage::simulated::{FullDisk, ONE_AT_A_TIME, fresh};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        fresh();
+        let dir = palette_test_path("munsell-pending-write");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let owner = Palettes::open(file.to_string_lossy().into_owned());
+        owner.choose_default(1);
+        let original = std::fs::read(&file).unwrap();
+        let a = lookup_notation("5R 5/2").unwrap();
+        let b = lookup_notation("5B 5/2").unwrap();
+        let disk = FullDisk::at(&dir, 64);
+        let first = owner.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!((first.persistence, first.palettes_added), (PaletteSaveStatus::Pending, 2));
+        assert!(first.added && first.persistence_notice().is_some());
+        assert!(disk.taken() > 0 && disk.refused() > 0, "actual partial temporary write denied");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(owner.list().len(), 4);
+        assert!(owner.take_failure().is_some());
+        // Artist changes to a staged page remain in memory, even though
+        // each attempted publication continues to be refused.
+        owner.rename(2, "Artist title".into());
+        assert!(owner.commit_note(&owner.note_draft(2).unwrap(), "Actual annotation while storage full"));
+        let staged = owner.kept().0.clone();
+        assert_eq!(staged.len(), 4);
+        let repeated = owner.add_munsell_study(b, Reference::Hue).unwrap();
+        assert_eq!((repeated.persistence, repeated.palettes_added), (PaletteSaveStatus::Pending, 0));
+        assert!(!repeated.added && repeated.persistence_notice().is_some());
+        assert_eq!(owner.kept().0, staged);
+        assert_eq!(owner.take_failure(), None, "one warning while failing");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let no_tmp =
+            || std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(no_tmp(), "partial own temporary reclaimed");
+
+        // The whole write may fit but strict sync can still refuse. This
+        // test gates the actual writer handle, not a simulated status bool.
+        disk.make_room(1 << 20);
+        disk.refuse_next_sync();
+        let late = owner.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!(late.persistence, PaletteSaveStatus::Pending);
+        assert!(!late.added);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(owner.kept().0, staged);
+        assert!(no_tmp(), "late sync refused temporary reclaimed");
+        let saved = owner.add_munsell_study(b, Reference::Hue).unwrap();
+        assert_eq!((saved.persistence, saved.palettes_added), (PaletteSaveStatus::Saved, 0));
+        assert!(!saved.added && saved.persistence_notice().is_some());
+        assert_eq!(owner.take_failure(), None);
+        assert_ne!(std::fs::read(&file).unwrap(), original);
+        let reopened = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopened.kept().0, staged);
+        assert_eq!(reopened.default_palette(), 1);
+        assert_eq!(reopened.note_draft(2).unwrap().name(), "Artist title");
+        assert_eq!(reopened.note_draft(2).unwrap().note(), "Actual annotation while storage full");
+        let already = reopened.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!(already.persistence, PaletteSaveStatus::Unchanged);
+        assert!(!already.added && already.persistence_notice().is_none());
+        assert!(no_tmp());
+        drop(disk);
+        fresh();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_palette_two_independent_writers_pending_retry_and_foreign_merge() {
+        use crate::munsell::{Reference, lookup_notation};
+        use std::sync::mpsc;
+        let dir = palette_test_path("munsell-independent-writers");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let first = Palettes::open(file.to_string_lossy().into_owned());
+        first.choose_default(1);
+        let original = std::fs::read(&file).unwrap();
+        let second = Palettes::open(file.to_string_lossy().into_owned());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            first.change_if_with(
+                |list, _| {
+                    list.push(Palette::new("Independent artist", [Some(0x225588)]));
+                    true
+                },
+                |file, text| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    write_palette_file(file, text)
+                },
+            )
+        });
+        entered_rx.recv().unwrap();
+        // Separate owner and separate file descriptor, not the first's
+        // same-object mutex. It cannot enter the merge/write window.
+        assert!(palette_writer_lock(&file).is_err());
+        let a = lookup_notation("5R 5/2").unwrap();
+        let b = lookup_notation("5B 5/2").unwrap();
+        let pending = second.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!((pending.persistence, pending.palettes_added), (PaletteSaveStatus::Pending, 2));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(second.list().len(), 4);
+        assert!(second.take_failure().is_some());
+        release_tx.send(()).unwrap();
+        assert_eq!(writer.join().unwrap(), PaletteSaveStatus::Saved);
+        assert_ne!(std::fs::read(&file).unwrap(), original);
+        let retry = second.add_munsell_study(b, Reference::Hue).unwrap();
+        assert_eq!((retry.persistence, retry.palettes_added), (PaletteSaveStatus::Saved, 0));
+        let reopen = Palettes::open(file.to_string_lossy().into_owned());
+        let kept = reopen.kept().0.clone();
+        assert_eq!(kept.len(), 5);
+        assert_eq!(kept.iter().filter(|p| p.name == "Independent artist").count(), 1);
+        assert_eq!(kept.iter().filter(|p| p.munsell_study.is_some()).count(), 2);
+        assert_eq!(reopen.default_palette(), 1);
+        assert_eq!(reopen.add_munsell_study(a, Reference::Hue).unwrap().persistence, PaletteSaveStatus::Unchanged);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_palette_damaged_original_waits_for_writer_and_is_preserved_on_retry() {
+        use crate::munsell::{Reference, lookup_notation};
+        let dir = palette_test_path("munsell-damaged-locked");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let damaged = b"{\"palettes\":[{\"name\":\"Original";
+        std::fs::write(&file, damaged).unwrap();
+        let held = palette_writer_lock(&file).unwrap();
+        let owner = Palettes::open(file.to_string_lossy().into_owned());
+        let a = lookup_notation("5R 5/2").unwrap();
+        let r = owner.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!((r.persistence, r.palettes_added), (PaletteSaveStatus::Pending, 2));
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        assert!(!dir.join("palettes.json.unreadable").exists());
+        drop(held);
+        let saved = owner.add_munsell_study(a, Reference::Hue).unwrap();
+        assert_eq!((saved.persistence, saved.palettes_added), (PaletteSaveStatus::Saved, 0));
+        assert_eq!(std::fs::read(dir.join("palettes.json.unreadable")).unwrap(), damaged);
+        let reopen = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopen.kept().0.iter().filter(|p| p.munsell_study.is_some()).count(), 2);
+        assert_eq!(reopen.add_munsell_study(a, Reference::Hue).unwrap().persistence, PaletteSaveStatus::Unchanged);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_palette_writer_lock_refuses_foreign_nonempty_file_and_keeps_store() {
+        use crate::munsell::{Reference, lookup_notation};
+        let dir = palette_test_path("munsell-lock-collision");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let owner = Palettes::open(file.to_string_lossy().into_owned());
+        owner.choose_default(1);
+        let original = std::fs::read(&file).unwrap();
+        let lock = palette_lock_path(&file);
+        std::fs::write(&lock, b"unrelated user file").unwrap();
+        assert_eq!(
+            owner.add_munsell_study(lookup_notation("5R 5/2").unwrap(), Reference::Hue).unwrap().persistence,
+            PaletteSaveStatus::Pending
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(std::fs::read(&lock).unwrap(), b"unrelated user file");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1320,7 +1715,14 @@ mod tests {
         assert_eq!(p.take_unread(), None, "a first start");
         crate::storage::FLUSHED.with_borrow_mut(Vec::clear);
         p.add();
-        let flushed = crate::storage::FLUSHED.with_borrow(|files| files.contains(&file.with_extension("json.tmp")));
+        let flushed = crate::storage::FLUSHED.with_borrow(|files| {
+            files.iter().any(|p| {
+                p.parent() == Some(dir.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("palettes.json.") && n.ends_with(".tmp"))
+            })
+        });
         let kept = file.is_file();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept, "the palettes are kept");

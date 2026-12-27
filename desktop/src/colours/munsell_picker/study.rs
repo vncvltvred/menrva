@@ -518,7 +518,9 @@ impl MunsellPicker {
             self.study.receipt = Some(palettes.add_munsell_study(index, kind).map_or_else(
                 || tr("Study could not be saved").to_owned(),
                 |r| {
-                    if r.added {
+                    if let Some(message) = r.persistence_notice() {
+                        message.to_owned()
+                    } else if r.added {
                         format!(
                             "{} {} · {} {}\n{} {}",
                             tr("Palettes added:"),
@@ -942,9 +944,36 @@ mod tests {
             |c| matches!(c,egui::OutputCommand::CopyText(s) if s==&tsv(&reference_indices(anchor,Reference::Hue)))
         ));
         assert_eq!(palettes.list(), original_palettes);
+        // Independently opened OS writer reservation: actual Save click
+        // stages pages but may not claim they were kept. The second click
+        // while busy must still say Pending, not Already in palettes.
+        let mut lock_path = file.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock =
+            std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        for _ in 0..2 {
+            frame(&mut colours, pointer(save.center(), true));
+            frame(&mut colours, pointer(save.center(), false));
+            frame(&mut colours, vec![]);
+            assert!(
+                colours
+                    .munsell
+                    .study
+                    .receipt
+                    .as_deref()
+                    .is_some_and(|s| s.contains(tr("Palette changes are in memory, not saved. Try Save again.")))
+            );
+            assert_eq!(palettes.list().len(), original_palettes.len() + 2);
+            assert!(!file.exists());
+        }
+        drop(lock);
         frame(&mut colours, pointer(save.center(), true));
         frame(&mut colours, pointer(save.center(), false));
         frame(&mut colours, vec![]);
+        assert!(
+            colours.munsell.study.receipt.as_deref().is_some_and(|s| s.contains(tr("Pending palette changes saved.")))
+        );
         let list = palettes.list();
         assert_eq!(list.len(), original_palettes.len() + 2);
         assert_eq!(&list[..original_palettes.len()], original_palettes.as_slice());
@@ -986,5 +1015,6 @@ mod tests {
         assert_eq!(session.color(), colours.rgb().to_vec());
         assert_eq!(session.info().opacity, opacity);
         let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(lock_path);
     }
 }
