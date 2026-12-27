@@ -334,7 +334,6 @@ pub(crate) struct Atelier {
     ground: crate::scientific_ground_panel::GroundPanel,
     curing: crate::oil_curing_panel::CuringPanel,
     wet_material: crate::wet_material_panel::WetMaterialPanel,
-    curing_proposal: Option<crate::oil_curing_panel::SettingProposal>,
     pigment: crate::scientific_pigment_panel::PigmentPanel,
     pigment_preview_allowed: bool,
     pigment_preview: Option<u32>,
@@ -369,7 +368,6 @@ impl Default for Atelier {
             ground: Default::default(),
             curing: Default::default(),
             wet_material: Default::default(),
-            curing_proposal: None,
             pigment: Default::default(),
             pigment_preview_allowed: false,
             pigment_preview: None,
@@ -592,12 +590,11 @@ impl Atelier {
                     }
                     if self.tab==Tab::Paper{self.paper_tooth.show(ui,session);return;}
                     if self.tab==Tab::Curing{
-                        // Exact independent sample proposal stays in this study until an
-                        // explicit, separately admitted material-owner action consumes it.
-                        if let Some(p)=self.curing.show(ui){self.curing_proposal=Some(p);}
+                        // CuringPanel is the sole proposal owner.
+                        self.curing.show(ui);
                         return;
                     }
-                    if self.tab==Tab::WetMaterial{let prepared=self.prepared_spectral_palette();self.wet_material.show(ui,session,self.curing_proposal,prepared);return;}
+                    if self.tab==Tab::WetMaterial{let prepared=self.prepared_spectral_palette();self.wet_material.show(ui,session,&self.curing,prepared);return;}
                     self.source_bar(ui,session);
                     // The paired backing proof has its own explicit alpha model.
                     if self.tab!=Tab::Ground{self.settings(ui);}
@@ -1174,6 +1171,145 @@ mod tests {
         assert_eq!(session.profile(), profile);
         assert_eq!(session.current_brush(), brush);
         assert_eq!(session.live_oil_preset(), None);
+    }
+
+    #[test]
+    fn scientific_atelier_native_curing_proposal_has_one_owner_across_wet_material_tab() {
+        use crate::oil_curing_panel::{FixtureAction, Sample, SettingProposal};
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let session = CanvasSession::new(64, 64);
+        let before = session.info();
+        let edits = session.edits();
+        let layers = session.layers();
+        let colour = session.color();
+        let brush = session.current_brush();
+        let mut studio = Atelier::default();
+        studio.tab = Tab::Reference;
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3000.));
+        let mut time = 0.;
+        let mut frame = |a: &mut Atelier, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    assert!(!a.show(ui.ctx(), &session, None))
+                });
+            out.textures_delta.clear();
+            out
+        };
+        fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        let visible = |out: &egui::FullOutput, words: &str| {
+            out.shapes.iter().find_map(|s| find(&s.shape, words).filter(|p| s.clip_rect.contains(*p)))
+        };
+        let click = |a: &mut Atelier, at: Pos2, frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            assert!(screen.contains(at), "tested native control must be inside the actual window");
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(a, pointer(true));
+            frame(a, pointer(false));
+            frame(a, vec![])
+        };
+        let tab =
+            |a: &mut Atelier, target: Tab, frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+                let out = frame(a, vec![]);
+                let at = visible(&out, target.name()).expect("actual tab label must be visible");
+                let out = click(a, at, frame);
+                assert_eq!(a.tab, target);
+                out
+            };
+        let action = |a: &mut Atelier,
+                      which: FixtureAction,
+                      frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            frame(a, vec![]);
+            let at = a.curing.fixture_action_rect(which).expect("actual curing widget").center();
+            click(a, at, frame);
+        };
+        let wet_has = |a: &mut Atelier,
+                       p: Option<SettingProposal>,
+                       frame: &mut dyn FnMut(&mut Atelier, Vec<Event>) -> egui::FullOutput| {
+            let out = tab(a, Tab::WetMaterial, frame);
+            let apply = tr("Apply model setting target to current material layer");
+            assert_eq!(a.curing.prepared_proposal(), p);
+            assert_eq!(
+                visible(&out, apply).is_some(),
+                p.is_some(),
+                "real native apply action follows its current study owner"
+            );
+            if let Some(p) = p {
+                assert!(
+                    visible(&out, &p.material_target_label()).is_some(),
+                    "explicit source A/B, model ticks, model hours and exact fixed fraction must be shown"
+                );
+            }
+            tab(a, Tab::Curing, frame);
+        };
+        frame(&mut studio, vec![]);
+        tab(&mut studio, Tab::Curing, &mut frame);
+        for _ in 0..3 {
+            action(&mut studio, FixtureAction::Day, &mut frame);
+        }
+        action(&mut studio, FixtureAction::Prepare(Sample::A), &mut frame);
+        let first = studio.curing.prepared_proposal().expect("explicit native sample A proposal");
+        assert_eq!(first.sample, Sample::A);
+        assert_eq!(first.model_ticks(), 3 * 24 * u64::from(menrva_core::oil_curing::TICKS_PER_MODEL_HOUR));
+        assert!(first.target_fixed_q16() > 0);
+        wet_has(&mut studio, Some(first), &mut frame);
+
+        action(&mut studio, FixtureAction::Target(Some(Sample::B)), &mut frame);
+        action(&mut studio, FixtureAction::Day, &mut frame);
+        wet_has(&mut studio, Some(first), &mut frame);
+        action(&mut studio, FixtureAction::Reset(Sample::B), &mut frame);
+        wet_has(&mut studio, Some(first), &mut frame);
+
+        // Real atomic model rejection, without relying on whether a
+        // particular widget clamps a deliberately malformed typed value.
+        action(&mut studio, FixtureAction::Target(None), &mut frame);
+        studio.curing.fixture_advance(menrva_core::oil_curing::MAX_ADVANCE_TICKS + 1);
+        wet_has(&mut studio, Some(first), &mut frame);
+        action(&mut studio, FixtureAction::Target(Some(Sample::A)), &mut frame);
+        action(&mut studio, FixtureAction::Day, &mut frame);
+        wet_has(&mut studio, None, &mut frame);
+
+        action(&mut studio, FixtureAction::Prepare(Sample::A), &mut frame);
+        let second = studio.curing.prepared_proposal().expect("new explicit sample target");
+        assert_ne!(second, first);
+        wet_has(&mut studio, Some(second), &mut frame);
+        action(&mut studio, FixtureAction::Clear, &mut frame);
+        wet_has(&mut studio, None, &mut frame);
+        action(&mut studio, FixtureAction::Prepare(Sample::A), &mut frame);
+        wet_has(&mut studio, Some(second), &mut frame);
+        action(&mut studio, FixtureAction::Reset(Sample::A), &mut frame);
+        wet_has(&mut studio, None, &mut frame);
+
+        // Merely moving between studios never applies the sample or reads
+        // actual painting pixels; no explicit material Apply was clicked.
+        assert!(studio.read.is_none() && studio.snapshot.is_none());
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (before.revision, before.opacity, before.can_undo, before.can_redo)
+        );
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), colour);
+        assert_eq!(session.current_brush(), brush);
+        assert!(session.wet_material_settings().is_none());
     }
 
     #[test]

@@ -71,6 +71,23 @@ impl SettingProposal {
     pub fn model_ticks(self) -> u64 {
         self.film.ticks()
     }
+    /// Same immutable sample identity, explicit model time and exact
+    /// absolute Q16 target shown at the actual material-owner boundary.
+    pub(crate) fn material_target_label(self) -> String {
+        let target = self.target_fixed_q16();
+        format!(
+            "{} {} · {} {} ({:.3} {}) · {}/65535 ({:.2}% {})",
+            tr("Prepared sample"),
+            self.sample.label(),
+            self.model_ticks(),
+            tr("model ticks"),
+            self.film.model_hours(),
+            tr("model hours"),
+            target,
+            100. * f64::from(target) / f64::from(u16::MAX),
+            tr("absolute fixed fraction")
+        )
+    }
     pub fn formulation(self) -> Formulation {
         self.film.formulation()
     }
@@ -403,6 +420,19 @@ pub(crate) struct CuringPanel {
     status: Option<String>,
     #[cfg(test)]
     day_rect: Option<Rect>,
+    #[cfg(test)]
+    target_rects: [Option<Rect>; 3],
+    #[cfg(test)]
+    clear_rect: Option<Rect>,
+}
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum FixtureAction {
+    Target(Option<Sample>),
+    Day,
+    Prepare(Sample),
+    Reset(Sample),
+    Clear,
 }
 impl Default for CuringPanel {
     fn default() -> Self {
@@ -413,10 +443,38 @@ impl Default for CuringPanel {
             status: None,
             #[cfg(test)]
             day_rect: None,
+            #[cfg(test)]
+            target_rects: [None; 3],
+            #[cfg(test)]
+            clear_rect: None,
         }
     }
 }
 impl CuringPanel {
+    /// Sole authoritative proposal. An explicitly prepared target lives
+    /// here until its own sample is replaced/advanced or it is cleared.
+    /// A different sample's change or a refused operation preserves it.
+    pub(crate) fn prepared_proposal(&self) -> Option<SettingProposal> {
+        self.prepared
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_action_rect(&self, action: FixtureAction) -> Option<Rect> {
+        match action {
+            FixtureAction::Target(None) => self.target_rects[0],
+            FixtureAction::Target(Some(Sample::A)) => self.target_rects[1],
+            FixtureAction::Target(Some(Sample::B)) => self.target_rects[2],
+            FixtureAction::Day => self.day_rect,
+            FixtureAction::Prepare(Sample::A) => self.samples[0].proposal_rect,
+            FixtureAction::Prepare(Sample::B) => self.samples[1].proposal_rect,
+            FixtureAction::Reset(Sample::A) => self.samples[0].reset_rect,
+            FixtureAction::Reset(Sample::B) => self.samples[1].reset_rect,
+            FixtureAction::Clear => self.clear_rect,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_advance(&mut self, ticks: u32) {
+        self.advance(ticks);
+    }
     fn advance(&mut self, ticks: u32) {
         let [a, b] = &mut self.samples;
         // An explicitly paired advance is staged atomically. On refusal
@@ -448,20 +506,51 @@ impl CuringPanel {
         }
     }
 
-    /// The only return value is the explicit transient sample-derived target
-    /// on its Prepare button. Until the actual layer owner admits a separate
-    /// user action, this return has no effect on artwork or transport.
-    pub(crate) fn show(&mut self, ui: &mut Ui) -> Option<SettingProposal> {
+    fn accept_card_action(&mut self, sample: Sample, action: CardAction) {
+        if action.reset && self.prepared.is_some_and(|p| p.sample == sample) {
+            self.prepared = None;
+        }
+        if let Some(proposal) = action.proposal {
+            self.prepared = Some(proposal);
+        }
+    }
+
+    /// Only the explicit Prepare action creates or replaces the authoritative
+    /// proposal. This panel emits no separate snapshot for another tab to
+    /// retain after invalidation, and it has no artwork or transport owner.
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
+        #[cfg(test)]
+        {
+            self.clear_rect = None;
+        }
         ui.heading(tr("Oil Curing Studio"));
         ui.small(tr("Two independent depth-resolved virtual oil films. Oxidative network formation, dissolved oxygen, volatile loss and workability are separate. No measured chemical constants, real drying advice or automatic time advancement."));
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Advance target"));
             for target in [Target::Both, Target::A, Target::B] {
-                ui.selectable_value(&mut self.target, target, target.label());
+                let response = ui.selectable_value(&mut self.target, target, target.label());
+                #[cfg(test)]
+                {
+                    self.target_rects[match target {
+                        Target::Both => 0,
+                        Target::A => 1,
+                        Target::B => 2,
+                    }] = Some(response.rect);
+                }
+                #[cfg(not(test))]
+                let _ = response;
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("Advance 1 model tick (7.5 min)")).clicked() {
+            if ui
+                .button(format!(
+                    "{} ({:.1} {})",
+                    tr("Advance 1 model tick"),
+                    60. / f64::from(TICKS_PER_MODEL_HOUR),
+                    tr("model minutes")
+                ))
+                .clicked()
+            {
                 self.advance(1);
             }
             if ui.button(tr("Advance 1 model hour")).clicked() {
@@ -499,15 +588,8 @@ impl CuringPanel {
             ui.separator();
             *rb = b.card(ui, Sample::B);
         }
-        let mut emitted = None;
         for (sample, action) in [Sample::A, Sample::B].into_iter().zip(cards) {
-            if action.reset && self.prepared.is_some_and(|p| p.sample == sample) {
-                self.prepared = None;
-            }
-            if let Some(proposal) = action.proposal {
-                self.prepared = Some(proposal);
-                emitted = Some(proposal);
-            }
+            self.accept_card_action(sample, action);
         }
         ui.separator();
         ui.label(tr("Optional artistic setting proposal (not an application)"));
@@ -516,14 +598,18 @@ impl CuringPanel {
             if ui.button(tr("Copy setting proposal")).clicked() {
                 ui.ctx().copy_text(proposal.receipt());
             }
-            if ui.button(tr("Clear prepared proposal")).clicked() {
+            let clear = ui.button(tr("Clear prepared proposal"));
+            #[cfg(test)]
+            {
+                self.clear_rect = Some(clear.rect);
+            }
+            if clear.clicked() {
                 self.prepared = None;
             }
         } else {
             ui.small(tr("Prepare a sample target explicitly. No chemical timeline is assigned to existing Live Oil or ordinary paint layers."));
         }
         ui.small(tr("Depth and inventories are virtual units; oxygen activity is not the literal percentage in air. Every modeled network reaction is conserved separately from tracer evaporation. Humidity changes a reversible conditioning hint, not a calibrated hydrolysis or curing rate. No chemical identity, pigment spectrum or real safe handling time is predicted."));
-        emitted
     }
 }
 
@@ -715,7 +801,6 @@ mod tests {
         let mut time = 0.0;
         let mut frame = |p: &mut CuringPanel, events: Vec<Event>| {
             time += 1.0 / 60.0;
-            let mut proposal = None;
             let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 1200.))),
@@ -723,12 +808,10 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| {
-                    proposal = p.show(ui);
-                },
+                |ui| p.show(ui),
             );
             out.textures_delta.clear();
-            (proposal, out.shapes)
+            (p.prepared_proposal(), out.shapes)
         };
         for _ in 0..4 {
             assert!(frame(&mut panel, Vec::new()).0.is_none());
@@ -779,6 +862,21 @@ mod tests {
         assert_eq!(p.target_fixed_q16(), (expected_a.summary().average_network * 65535.0).floor() as u16);
         assert_eq!(p.surface_workability(), expected_a.summary().surface.workability);
         assert_eq!(p.pickup_hint(), expected_a.summary().surface.pickup_hint);
+        assert_eq!(frame(&mut panel, Vec::new()).0, Some(p), "one authoritative proposal persists until invalidated");
+        assert_eq!(
+            p.material_target_label(),
+            format!(
+                "{} A · {} {} ({:.3} {}) · {}/65535 ({:.2}% {})",
+                tr("Prepared sample"),
+                p.model_ticks(),
+                tr("model ticks"),
+                expected_a.model_hours(),
+                tr("model hours"),
+                p.target_fixed_q16(),
+                100. * f64::from(p.target_fixed_q16()) / 65535.,
+                tr("absolute fixed fraction")
+            )
+        );
         for total in [0_u16, 1, 10, 117, 1000, 65535] {
             for fixed in [0, total / 2, total] {
                 let mobile = total - fixed;
@@ -808,7 +906,7 @@ mod tests {
         assert_eq!(a.film.unwrap().depth(), 1.0);
         assert_eq!(a.film.unwrap().ticks(), 0);
         assert_eq!(b.film.unwrap().encode(), expected_b.encode());
-        assert!(panel.prepared.is_none(), "reset invalidates only that sample's prepared proposal");
+        assert!(panel.prepared_proposal().is_none(), "reset invalidates only that sample's prepared proposal");
     }
 
     #[test]
@@ -893,10 +991,27 @@ mod tests {
         p.advance(8);
         let a = p.samples[0].film.unwrap();
         let b = p.samples[1].film.unwrap();
+        let prepared = SettingProposal::new(Sample::A, a);
+        p.prepared = Some(prepared);
         p.samples[1].climate.temperature_c = f64::NAN;
         p.advance(8);
         assert_eq!(p.samples[0].film, Some(a));
         assert_eq!(p.samples[1].film, Some(b));
+        assert_eq!(p.prepared_proposal(), Some(prepared), "paired refusal preserves the admitted source");
+        p.samples[1].climate.temperature_c = 20.;
+        p.target = Target::B;
+        p.advance(8);
+        assert_eq!(p.samples[0].film, Some(a));
+        assert_eq!(p.prepared_proposal(), Some(prepared), "advancing B cannot invalidate A");
+        p.samples[0].setup.depth = f64::NAN;
+        let reset = p.samples[0].reset();
+        assert!(!reset);
+        p.accept_card_action(Sample::A, CardAction { reset, ..CardAction::default() });
+        assert_eq!(p.samples[0].film, Some(a));
+        assert_eq!(p.prepared_proposal(), Some(prepared), "refused reset preserves the admitted source");
+        p.target = Target::A;
+        p.advance(8);
+        assert!(p.prepared_proposal().is_none(), "successful advance of A invalidates its proposal");
         let mut film =
             Film::new(Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing }, 0.5, 0.0, 0.5)
                 .unwrap();

@@ -1,6 +1,6 @@
 //! Explicit material-painting controls. No document mutation from selecting a
 //! draft or opening this panel; native session admission and commit own it.
-use crate::oil_curing_panel::{BoundaryExchangeDraft, SettingProposal};
+use crate::oil_curing_panel::{BoundaryExchangeDraft, CuringPanel};
 use egui::{ComboBox, Ui};
 use menrva_core::{
     CanvasSession,
@@ -93,7 +93,7 @@ impl WetMaterialPanel {
         &mut self,
         ui: &mut Ui,
         session: &CanvasSession,
-        proposal: Option<SettingProposal>,
+        curing: &CuringPanel,
         prepared: Option<Arc<Palette>>,
     ) {
         let current = session.bound_wet_material_info();
@@ -386,6 +386,16 @@ impl WetMaterialPanel {
                     limit > 0,
                     egui::Slider::new(&mut self.ticks, 1..=limit.max(1)).logarithmic(true).text(tr("Model ticks")),
                 );
+                if limit > 0 {
+                    ui.small(format!(
+                        "{}: {} {} ({:.3} {})",
+                        tr("Next explicit advance"),
+                        self.ticks,
+                        tr("model ticks"),
+                        f64::from(self.ticks) / f64::from(chemistry::TICKS_PER_MODEL_HOUR),
+                        tr("model hours")
+                    ));
+                }
                 if ui.add_enabled(limit > 0, egui::Button::new(tr("Advance retained material time"))).clicked() {
                     match self.boundary.environment(self.temperature, self.humidity, self.oxygen) {
                         Ok(env) => {
@@ -441,14 +451,19 @@ impl WetMaterialPanel {
         ui.strong(tr("Model-derived setting target"));
         if current.as_ref().is_some_and(|i| i.aged) {
             ui.weak(tr("Absolute sample setting is unavailable for chronological material; advance its own retained chemistry instead."));
-        } else if let Some(proposal) = proposal {
+        } else if let Some(proposal) = curing.prepared_proposal() {
+            // Read the current source owner, not a cached Prepare event from
+            // a former sample/revision. No stale target survives invalidation.
             let target = proposal.target_fixed_q16();
-            ui.label(format!(
-                "{} {} · {:.2}% {}",
-                tr("Prepared sample"),
-                proposal.model_ticks(),
-                100. * f64::from(target) / 65535.,
-                tr("absolute fixed fraction")
+            ui.label(proposal.material_target_label());
+            let formulation = proposal.formulation();
+            ui.small(format!(
+                "{}: {} / {} · {} {:.3}",
+                tr("Formulation"),
+                tr(formulation.oil.label()),
+                tr(formulation.medium.label()),
+                tr("Virtual film depth"),
+                proposal.depth(),
             ));
             ui.small(tr("Applies this sample's proposed absolute target to existing material as one undoable edit, conserving pigment and binder. It cannot rewet already fixed material. This is not a chemical history of your painting."));
             if ui.button(tr("Apply model setting target to current material layer")).clicked() {
