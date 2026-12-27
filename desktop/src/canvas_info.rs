@@ -3,6 +3,8 @@
 //! card at the left (a rail of icons on an upright window), the artwork's name to edit as the
 //! title, Cancel and Done. About keeps the author's photo and signature in the artwork's folder.
 
+mod normal_map;
+
 use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
@@ -124,6 +126,7 @@ pub struct CanvasInfo {
     proof_target: String,
     uv_report:
         Option<(u32, Result<menrva_engine::mesh::uv_diagnostic::Report, menrva_engine::mesh::uv_diagnostic::Error>)>,
+    normal_map: normal_map::NormalMapPanel,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
     /// A missing/unreadable signature is not an instruction to overwrite it. Only actual edits commit.
@@ -165,6 +168,7 @@ impl CanvasInfo {
             profile: session.profile(),
             proof_target: session.profile(),
             uv_report: None,
+            normal_map: normal_map::NormalMapPanel::default(),
             lapse,
             video: menrva_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),
@@ -476,6 +480,7 @@ impl CanvasInfo {
                     let each: Vec<_> =
                         sets.iter().map(|s| (s.name.as_str(), format!("{} of {}", s.used, s.maximum))).collect();
                     rows(ui, width, &each, 50.0);
+                    let _ = self.normal_map.show(ui, session);
                     egui::CollapsingHeader::new(tr("Selected texture UV diagnostic")).show(ui,|ui|{
                         use menrva_engine::mesh::uv_diagnostic::{Coverage,SIDE};
                         let set=session.texture_set();

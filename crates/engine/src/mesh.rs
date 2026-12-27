@@ -4,6 +4,7 @@
 //! and the parts each material covers (a texture set each).
 
 use std::collections::{HashMap, HashSet};
+pub mod normal_diagnostic;
 pub mod uv_diagnostic;
 
 /// The most triangles a model may have.

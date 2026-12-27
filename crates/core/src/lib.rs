@@ -567,6 +567,10 @@ pub use scroll::{
     scroll_fling_velocity, scroll_motion, scroll_motion_at, scroll_pull_distance,
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
+
+/// Rust-only selected normal-map study and its immutable source receipt.
+pub use scene3d::{ModelNormalMapStudy, ModelNormalMapStudyError};
+
 pub use side_bar::{
     SideBarDrag, SideBarDragState, SideBarFit, SideBarShown, side_bar_centre_key, side_bar_first_centre, side_bar_fit,
     side_bar_kept_centre,

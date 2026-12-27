@@ -1393,6 +1393,62 @@ impl Scene {
     }
 }
 
+/// A retained normal-map source could not be analyzed as the selected map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelNormalMapStudyError {
+    NoModel,
+    NoMap,
+    InvalidMap(menrva_engine::mesh::normal_diagnostic::Error),
+    Changed,
+}
+
+/// A finite read-only report and the exact immutable map owner it describes.
+/// The weak receipt does not hold a replaced map's potentially large bytes.
+#[derive(Debug)]
+pub struct ModelNormalMapStudy {
+    pub texture_set: u32,
+    pub report: menrva_engine::mesh::normal_diagnostic::Report,
+    owner: Weak<Vec<u8>>,
+}
+
+impl CanvasSession {
+    /// Analyze only the selected texture set's actual retained normal map.
+    /// Clone the immutable byte owner under the session lock, then release
+    /// that lock for the bounded scan. No render, readback, resampling,
+    /// profile conversion or artwork change.
+    pub fn model_normal_map_study(&self) -> Result<ModelNormalMapStudy, ModelNormalMapStudyError> {
+        use ModelNormalMapStudyError as Error;
+        let (texture_set, side, raw) = {
+            let st = self.shared.lock();
+            let scene = st.scene.as_ref().ok_or(Error::NoModel)?;
+            let raw =
+                scene.surface_maps.get(scene.current).and_then(|pair| pair[0].as_ref()).ok_or(Error::NoMap)?.clone();
+            (scene.current as u32, scene.texture_size, raw)
+        };
+        let report = menrva_engine::mesh::normal_diagnostic::analyze(side, &raw).map_err(Error::InvalidMap)?;
+        let result = ModelNormalMapStudy { texture_set, report, owner: Arc::downgrade(&raw) };
+        if !self.model_normal_map_study_is_current(&result) {
+            return Err(Error::Changed);
+        }
+        Ok(result)
+    }
+
+    /// A cheap identity check for a previously computed report. The full
+    /// source digest belongs to that report; no rehash or scanning in paint.
+    pub fn model_normal_map_study_is_current(&self, study: &ModelNormalMapStudy) -> bool {
+        let st = self.shared.lock();
+        let Some(scene) = st.scene.as_ref() else { return false };
+        if scene.current as u32 != study.texture_set || scene.texture_size != study.report.side {
+            return false;
+        }
+        scene
+            .surface_maps
+            .get(scene.current)
+            .and_then(|pair| pair[0].as_ref())
+            .is_some_and(|raw| study.owner.ptr_eq(&Arc::downgrade(raw)))
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// Opens a model to paint on: `file` the model file named `file_name` (OBJ, USDZ or USDC, by
@@ -7965,6 +8021,137 @@ f 1/1 2/2",
                 assert_eq!(map.as_deref(), Some(want), "actual reopened raw map {part}/{kind}");
             }
         }
+    }
+
+    #[test]
+    fn actual_normal_map_study_import_owner_stale_receipt_and_saved_bytes() {
+        use super::ModelNormalMapStudyError as Error;
+        use menrva_engine::mesh::normal_diagnostic;
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        let flat = CanvasSession::new(32, 32);
+        assert!(matches!(flat.model_normal_map_study(), Err(Error::NoModel)));
+        let obj = format!("mtllib cube.mtl\nusemtl Front\n{}", CUBE.replacen("f 5/1", "usemtl Back\nf 5/1", 1));
+        let source =
+            [128u8, 128, 255, 255, 127, 128, 127, 255, 255, 128, 128, 255, 127, 127, 0, 255].repeat(64 * 64 / 4);
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 64, 64);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&source).unwrap();
+        writer.finish().unwrap();
+        let files = vec![
+            ModelFile {
+                name: "cube.mtl".into(),
+                bytes: b"newmtl Front\nmap_tangentSpaceNormal normal.png\nnewmtl Back\n".to_vec(),
+            },
+            ModelFile { name: "normal.png".into(), bytes: png },
+        ];
+        let s = CanvasSession::open_model(obj.into_bytes(), "cube.obj".into(), files, "Normals".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["Front", "Back"]);
+        assert!(matches!(s.model_normal_map_study(), Err(Error::NoMap)));
+        assert_eq!(s.load_model_textures(), 1);
+        // Can analyze the actual imported texture before there is any GPU.
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let source = scene.surface_maps[scene.current][0].as_ref().unwrap();
+            (
+                st.revision,
+                scene.current,
+                scene.channel,
+                st.color,
+                st.doc.layer_panel_choices(),
+                Arc::as_ptr(source) as usize,
+                Arc::strong_count(source),
+                st.canvas.as_ref().map(|c| (c.id(), c.steps_made(), c.undo_step(), c.redo_step())),
+            )
+        };
+        let before = owner();
+        let first = s.model_normal_map_study().unwrap();
+        assert_eq!(owner(), before, "no strong copy or state edit from the report");
+        assert!(s.model_normal_map_study_is_current(&first));
+        assert_eq!(first.texture_set, 0);
+        let expected_digest: [u8; 32] = Sha256::digest(&source).into();
+        assert_eq!(first.report.raw_sha256, expected_digest);
+        assert_eq!(first.report.raw_sha256_hex(), "4af74800effc4833f54a2be63f2a600cf5b2d1e88261c22b8f19870df182a08f");
+        assert_eq!((first.report.zero_direction_texels, first.report.negative_z_texels), (1024, 1024));
+        assert_eq!(first.report.nonopaque_alpha_texels, 0);
+        assert_eq!(first.report.angles.as_ref().unwrap().valid_samples, 3072);
+
+        // Redundant assignment keeps the exact owner; replacing one byte
+        // invalidates it, even before any frame publishes the new map.
+        assert!(s.set_model_texture(0, 3, source.clone()));
+        assert!(s.model_normal_map_study_is_current(&first));
+        assert_eq!(owner(), before);
+        let mut changed = source;
+        changed[3] = 0;
+        assert!(s.set_model_texture(0, 3, changed.clone()));
+        assert!(!s.model_normal_map_study_is_current(&first));
+        assert!(first.owner.upgrade().is_none(), "the report must not keep a replaced map alive");
+        let changed_report = s.model_normal_map_study().unwrap();
+        assert_ne!(changed_report.report.raw_sha256, first.report.raw_sha256);
+        assert_eq!(
+            changed_report.report.raw_sha256_hex(),
+            "2db1c532e69ce46e72b390438eb9c72ec69806c089657377bcfac879d31814f7"
+        );
+        assert_eq!(changed_report.report.zero_alpha_texels, 1);
+        assert_eq!(changed_report.report.angles, first.report.angles, "shader ignores alpha at this data owner");
+
+        let other = [255u8, 128, 128, 43].repeat(64 * 64);
+        assert!(s.set_model_texture(1, 3, other.clone()));
+        s.choose_texture_set(1);
+        assert!(!s.model_normal_map_study_is_current(&changed_report));
+        let back = s.model_normal_map_study().unwrap();
+        assert_eq!(back.texture_set, 1);
+        assert_eq!(back.report.nonopaque_alpha_texels, 4096);
+        assert_eq!(back.report, normal_diagnostic::analyze(64, &other).unwrap());
+        s.choose_texture_set(0);
+        assert!(s.model_normal_map_study_is_current(&changed_report));
+        assert!(!s.model_normal_map_study_is_current(&back));
+
+        assert!(s.set_model_texture(0, 0, [30u8, 60, 90, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [120u8, 120, 120, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE NORMAL MAP STUDY GPU (actual imported map and owner controls passed)");
+        }
+        frame(&s, 200);
+        s.set_model_channel(1);
+        let pre = s.model_pixels().unwrap();
+        let before = owner();
+        let read = s.model_normal_map_study().unwrap();
+        assert_eq!(read.report, changed_report.report);
+        assert_eq!(owner(), before);
+        let after = s.model_pixels().unwrap();
+        assert_eq!(after.pixels, pre.pixels);
+        assert_eq!(after.maps, pre.maps);
+        assert_eq!(after.maps[0][0].as_deref(), Some(&changed));
+        assert_eq!(after.maps[1][0].as_deref(), Some(&other));
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-normal-map-study-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("saved").to_string_lossy().into_owned();
+        s.save(saved.clone()).unwrap();
+        let reopened = CanvasSession::open(saved).unwrap();
+        assert!(!reopened.model_normal_map_study_is_current(&read));
+        let reopened_report = reopened.model_normal_map_study().unwrap();
+        assert_eq!(reopened_report.report, read.report);
+        assert_eq!(reopened_report.texture_set, 0);
+        reopened.choose_texture_set(1);
+        assert_eq!(reopened.model_normal_map_study().unwrap().report, back.report);
+        eprintln!("ACTUAL NORMAL MAP STUDY NATIVE EXECUTED: imported bytes, owner identity, selected set, saved maps");
     }
 
     #[test]
