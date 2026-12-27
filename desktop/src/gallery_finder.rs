@@ -185,6 +185,7 @@ pub(super) struct FinderSearch {
     pending: Option<Owner>,
     index: Option<Arc<FinderIndex>>,
     query: String,
+    query_composition: Option<QueryImeSnapshot>,
     width: String,
     height: String,
     dimension_refused: [bool; 2],
@@ -221,6 +222,7 @@ impl Default for FinderSearch {
             pending: None,
             index: None,
             query: String::new(),
+            query_composition: None,
             width: String::new(),
             height: String::new(),
             dimension_refused: [false; 2],
@@ -250,6 +252,188 @@ fn row_id(generation: Option<u64>, revision: u64, row: usize) -> Id {
 
 fn query_id() -> Id {
     Id::unique("gallery finder query") // i18n: literal
+}
+
+#[derive(Clone)]
+struct QueryImeSnapshot {
+    text: String,
+    selection: egui::text::CCursorRange,
+}
+
+#[derive(Clone, Copy)]
+enum ImeStart {
+    Previous,
+    Insert(usize),
+}
+
+#[derive(Clone, Copy)]
+enum ImeEnd {
+    Stable,
+    Composing(ImeStart),
+    Cancelled(ImeStart),
+}
+
+impl ImeEnd {
+    fn start(self) -> Option<ImeStart> {
+        match self {
+            Self::Stable => None,
+            Self::Composing(start) | Self::Cancelled(start) => Some(start),
+        }
+    }
+}
+
+/// egui 0.37's native TextEdit mutates its String before a preedit is
+/// committed. Follow its ordered single-line insertions, including a commit
+/// and a new composition in one input pass. Capture the exact text/selection
+/// before the first preedit insertion of the composition that survives.
+struct QueryImePlan {
+    end: ImeEnd,
+    insertions: usize,
+}
+
+impl QueryImePlan {
+    #[allow(deprecated)] // egui-winit 0.37 doesn't forward Enabled/Disabled; treat an actual Disabled as cancellation.
+    fn of(input: &egui::InputState, composing: bool) -> Self {
+        use egui::{Event, ImeEvent, accesskit};
+        let mut end = if composing { ImeEnd::Composing(ImeStart::Previous) } else { ImeEnd::Stable };
+        // TextEdit processes the last whole-value accessibility request
+        // before its focused ordered keyboard/IME loop.
+        let mut insertions = usize::from(
+            input
+                .accesskit_action_requests(query_id(), accesskit::Action::SetValue)
+                .any(|request| matches!(&request.data, Some(accesskit::ActionData::Value(_)))),
+        );
+        if insertions != 0 {
+            end = ImeEnd::Stable;
+        }
+        for event in &input.events {
+            match event {
+                Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty() && text != "\n" && text != "\r" => {
+                    let start = end.start().unwrap_or(ImeStart::Insert(insertions));
+                    end = ImeEnd::Composing(start);
+                    insertions += 1;
+                }
+                Event::Ime(ImeEvent::Commit(text)) if !text.is_empty() && text != "\n" && text != "\r" => {
+                    end = ImeEnd::Stable;
+                    insertions += 1;
+                }
+                Event::Ime(ImeEvent::Preedit { text, .. }) | Event::Ime(ImeEvent::Commit(text)) if text.is_empty() => {
+                    if let ImeEnd::Composing(start) = end {
+                        end = ImeEnd::Cancelled(start);
+                    }
+                }
+                Event::Ime(ImeEvent::Disabled) => {
+                    if let ImeEnd::Composing(start) = end {
+                        end = ImeEnd::Cancelled(start);
+                    }
+                }
+                Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => {
+                    end = ImeEnd::Stable;
+                    insertions += 1;
+                }
+                Event::Paste(text) if !text.is_empty() => {
+                    end = ImeEnd::Stable;
+                    insertions += 1;
+                }
+                Event::AccessKitActionRequest(request)
+                    if request.action == accesskit::Action::ReplaceSelectedText
+                        && request.target_node == query_id().accesskit_id()
+                        && request.target_tree == accesskit::TreeId::ROOT
+                        && matches!(&request.data, Some(accesskit::ActionData::Value(_))) =>
+                {
+                    end = ImeEnd::Stable;
+                    insertions += 1;
+                }
+                _ => {}
+            }
+        }
+        Self { end, insertions }
+    }
+
+    fn target(&self) -> Option<usize> {
+        match self.end.start() {
+            Some(ImeStart::Insert(at)) => Some(at),
+            _ => None,
+        }
+    }
+}
+
+fn query_owns_ime(ctx: &Context) -> bool {
+    ctx.input(|input| input.focused) && ctx.memory(|memory| memory.owns_ime_events(query_id()))
+}
+
+fn new_query_ime_input(ctx: &Context) -> bool {
+    query_owns_ime(ctx)
+        && ctx.input(|input| {
+            input.events.iter().any(|event| match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text)) => {
+                    !text.is_empty() && text != "\n" && text != "\r"
+                }
+                _ => false,
+            })
+        })
+}
+
+/// Observe the native TextEdit's real replacement at the planned insertion,
+/// rather than guessing a composition range from displayed candidate bytes.
+/// The underlying String, char limit and edit operations remain native.
+struct QueryImeBuffer {
+    text: String,
+    target: Option<usize>,
+    insertions: usize,
+    snapshot: Option<QueryImeSnapshot>,
+}
+
+impl egui::TextBuffer for QueryImeBuffer {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        egui::TextBuffer::insert_text(&mut self.text, text, at)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        egui::TextBuffer::delete_char_range(&mut self.text, range);
+    }
+
+    fn delete_selected(&mut self, range: &egui::text::CCursorRange) -> egui::text::CCursor {
+        // Native preedit always deletes its actual replacement selection
+        // before insert_text_at. The latest such deletion at this ordinal
+        // is the real start even after an earlier paste/commit in the pass.
+        if self.target == Some(self.insertions) {
+            self.snapshot = Some(QueryImeSnapshot { text: self.text.clone(), selection: *range });
+        }
+        egui::TextBuffer::delete_selected(&mut self.text, range)
+    }
+
+    fn insert_text_at(&mut self, cursor: &mut egui::text::CCursor, text: &str, char_limit: usize) {
+        self.insertions += 1;
+        egui::TextBuffer::insert_text_at(&mut self.text, cursor, text, char_limit);
+    }
+
+    fn replace_with(&mut self, text: &str) {
+        egui::TextBuffer::replace_with(&mut self.text, text);
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+fn query_editor(text: &mut dyn egui::TextBuffer, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .id(query_id())
+        // Enter belongs to Finder's verify/no-op, never to a single-line
+        // form submission or an in-flight IME candidate.
+        .return_key(None)
+        .hint_text(tr("Search"))
+        .char_limit(1024)
+        .desired_width(width.max(80.0))
 }
 
 /// egui 0.37 ComboBox::show_ui_dyn uses the actual containing UI and
@@ -404,6 +588,7 @@ impl FinderSearch {
         self.open = true;
         self.focus = true;
         self.query.clear();
+        self.query_composition = None;
         self.width.clear();
         self.height.clear();
         self.dimension_refused = [false; 2];
@@ -413,6 +598,9 @@ impl FinderSearch {
 
     pub(super) fn close(&mut self) {
         self.open = false;
+        if let Some(snapshot) = self.query_composition.take() {
+            self.query = snapshot.text;
+        }
         if let Some(indexer) = &self.indexer {
             indexer.cancel();
         }
@@ -540,7 +728,9 @@ impl FinderSearch {
             self.status = Status::Indexing;
             return;
         }
-        self.status = if self.queue(Request::Query(self.query.clone(), size, self.sort)) {
+        // Width, sort, refresh and capture completion all use the same
+        // committed owner, even while the editor shows an IME candidate.
+        self.status = if self.queue(Request::Query(self.committed_query().to_owned(), size, self.sort)) {
             Status::Searching
         } else {
             Status::Unavailable
@@ -681,6 +871,107 @@ impl FinderSearch {
         }
     }
 
+    fn committed_query(&self) -> &str {
+        self.query_composition.as_ref().map_or(self.query.as_str(), |snapshot| snapshot.text.as_str())
+    }
+
+    fn restore_query_ime(&mut self, ctx: &Context, snapshot: QueryImeSnapshot, reset_purpose: bool) {
+        self.query = snapshot.text;
+        let mut state = egui::TextEdit::load_state(ctx, query_id()).unwrap_or_default();
+        if reset_purpose {
+            // On owner loss or an unaccounted edit, reset the native
+            // composition purpose, not the text's existing undoer.
+            let undoer = state.undoer();
+            state = egui::text_edit::TextEditState::default();
+            state.set_undoer(undoer);
+        }
+        state.cursor.set_char_range(Some(snapshot.selection));
+        state.store(ctx, query_id());
+        ctx.request_repaint();
+    }
+
+    fn settle_query_ime_focus(&mut self, ctx: &Context) {
+        if !query_owns_ime(ctx) {
+            let was_composing = self.query_composition.is_some();
+            if let Some(snapshot) = self.query_composition.take() {
+                self.restore_query_ime(ctx, snapshot, true);
+            }
+            // A window deactivation can leave egui's widget focus set.
+            // Do not let a late commit target it while inactive; restore
+            // query focus after activation if that was the composition's
+            // owner (including an already surrendered native focus).
+            if !ctx.input(|input| input.focused) {
+                let owned = ctx.memory(|memory| memory.owns_ime_events(query_id()));
+                if owned {
+                    ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+                }
+                if owned || was_composing {
+                    self.focus = true;
+                }
+            }
+        }
+    }
+
+    fn edit_query(&mut self, ui: &mut Ui) -> bool {
+        self.settle_query_ime_focus(ui.ctx());
+        let width = ui.available_width();
+        if self.query_composition.is_none() && !new_query_ime_input(ui.ctx()) {
+            let response = ui.add(query_editor(&mut self.query, width));
+            if self.focus && ui.input(|input| input.focused) {
+                response.request_focus();
+                self.focus = false;
+            }
+            return response.changed();
+        }
+
+        let plan = ui.input(|input| QueryImePlan::of(input, self.query_composition.is_some()));
+        let previous = self.query_composition.take();
+        let fallback = previous.clone().unwrap_or_else(|| QueryImeSnapshot {
+            text: self.query.clone(),
+            selection: egui::TextEdit::load_state(ui.ctx(), query_id())
+                .and_then(|state| state.cursor.char_range())
+                .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::end_of_str(&self.query))),
+        });
+        let mut buffer = QueryImeBuffer {
+            text: std::mem::take(&mut self.query),
+            target: plan.target(),
+            insertions: 0,
+            snapshot: None,
+        };
+        let response = ui.add(query_editor(&mut buffer, width));
+        self.query = buffer.text;
+        let snapshot = match plan.end.start() {
+            Some(ImeStart::Previous) => previous,
+            Some(ImeStart::Insert(_)) => buffer.snapshot,
+            None => None,
+        };
+        // The exact pinned TextEdit trace must agree with the IME plan.
+        // An unaccounted insertion (e.g. unexpected mixed pointer paste)
+        // may never turn a provisional substring into a published query.
+        if buffer.insertions != plan.insertions || (plan.end.start().is_some() && snapshot.is_none()) {
+            self.restore_query_ime(ui.ctx(), fallback.clone(), true);
+            if query_owns_ime(ui.ctx()) {
+                ui.ctx().memory_mut(|memory| memory.interrupt_ime());
+            }
+        } else {
+            match plan.end {
+                ImeEnd::Stable => {}
+                ImeEnd::Composing(_) => self.query_composition = snapshot,
+                ImeEnd::Cancelled(_) => {
+                    // egui ignores a deprecated Disabled event, so reset its
+                    // composition purpose at either kind of cancellation.
+                    self.restore_query_ime(ui.ctx(), snapshot.unwrap(), true);
+                }
+            }
+        }
+        if self.focus && ui.input(|input| input.focused) {
+            response.request_focus();
+            self.focus = false;
+        }
+        self.settle_query_ime_focus(ui.ctx());
+        self.committed_query() != fallback.text.as_str()
+    }
+
     fn keyboard(&mut self, ui: &Ui) {
         if self.status != Status::Ready || self.rows.is_empty() {
             return;
@@ -714,6 +1005,11 @@ impl FinderSearch {
         if self.root.as_os_str() != std::ffi::OsStr::new(&root) || self.refresh != refresh {
             self.reindex(root.into(), refresh);
         }
+        // A frame that began with an owned composition, or bears a real
+        // preedit/commit, belongs to the editor even if it ends composition
+        // in this frame. Wayland's idle empty events do not claim keys.
+        let ime_keyboard = self.query_composition.is_some() || new_query_ime_input(ctx);
+        self.settle_query_ime_focus(ctx);
         let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
             self.focus = true;
@@ -741,23 +1037,11 @@ impl FinderSearch {
                             close_pressed |= ui.button(tr("Close")).clicked();
                         });
                         ui.label(tr("Read-only search of artwork and stack metadata. Editing and opening are not available here."));
-                        self.keyboard(ui);
+                        if !ime_keyboard {
+                            self.keyboard(ui);
+                        }
                         ui.horizontal(|ui| {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.query)
-                                    .id(query_id())
-                                    // Enter belongs to Finder's verify/no-op,
-                                    // never to a single-line form submission.
-                                    .return_key(None)
-                                    .hint_text(tr("Search"))
-                                    .char_limit(1024)
-                                    .desired_width(ui.available_width().max(80.0)),
-                            );
-                            changed |= response.changed();
-                            if self.focus {
-                                response.request_focus();
-                                self.focus = false;
-                            }
+                            changed |= self.edit_query(ui);
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label(tr("Width"));
@@ -792,6 +1076,10 @@ impl FinderSearch {
                             }
                             changed |= before != self.sort;
                         });
+                        // Another control can take focus after the query
+                        // was shown. Revoke a remaining candidate before
+                        // capture completion or a new dimensions/sort query.
+                        self.settle_query_ime_focus(ui.ctx());
                         if changed {
                             // Retire the previous selection and work before
                             // reading any worker completion or drawing rows.
@@ -1262,6 +1550,152 @@ mod tests {
         wait(&mut search, |s| s.status == Status::Ready);
         assert_eq!(search.rows.len(), 2);
         assert_eq!(search.dimension_refused, [false, false]);
+    }
+
+    #[test]
+    fn native_finder_ime_queries_only_committed_text_and_never_verifies_candidates() {
+        let root = Scratch::new("query-ime-owner");
+        root.artwork("alpha", "Alpha", 32);
+        root.artwork("beta", "Beta", 32);
+        root.artwork("candidate", "AlphaC", 32);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events, focused| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                focused,
+                ..Default::default()
+            };
+            let refresh = search.refresh;
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), refresh));
+            output.textures_delta.clear();
+        };
+        let match_titles = |search: &mut FinderSearch, expected: &[&str]| {
+            wait(search, |s| s.status == Status::Ready);
+            let index = search.index.as_ref().unwrap();
+            let mut actual: Vec<_> = search.rows.iter().map(|&i| index.rows()[i].title.as_str()).collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        };
+        let select_query = |search: &mut FinderSearch| {
+            ctx.memory_mut(|memory| memory.request_focus(query_id()));
+            frame(search, vec![], true);
+            let mut state = egui::TextEdit::load_state(&ctx, query_id()).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&search.query)));
+            state.store(&ctx, query_id());
+        };
+        let preedit =
+            |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let commit = |text: &str| egui::Event::Ime(egui::ImeEvent::Commit(text.into()));
+        let enter = || {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: Some(Key::Enter),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        frame(&mut search, vec![], true);
+        frame(&mut search, vec![], true);
+        frame(&mut search, vec![egui::Event::Text("Alpha".into())], true);
+        match_titles(&mut search, &["Alpha", "AlphaC"]);
+        search.choose(0, false);
+        select_query(&mut search);
+        let revision = search.revision;
+        frame(&mut search, vec![preedit("Be")], true);
+        assert_eq!(search.query, "Be");
+        assert_eq!(search.committed_query(), "Alpha");
+        assert_eq!(search.revision, revision);
+        assert!(search.query_composition.is_some());
+        frame(&mut search, enter(), true);
+        assert!(search.pending.is_none() && search.verification.is_none());
+        assert_eq!(search.revision, revision);
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(query_id()));
+        // A real fresh capture resolves while the native editor still holds
+        // a provisional query; its submitted filter is the committed Alpha.
+        search.reindex(root.0.clone(), 1);
+        match_titles(&mut search, &["Alpha", "AlphaC"]);
+        assert_eq!(search.query, "Be");
+        assert_eq!(search.committed_query(), "Alpha");
+        let revision = search.revision;
+        frame(&mut search, vec![preedit(""), preedit(""), commit("")], true);
+        assert_eq!(search.query, "Alpha");
+        assert!(search.query_composition.is_none());
+        assert_eq!(search.revision, revision);
+        // Wayland may deliver empty preedit and its real commit on
+        // separate frames. The original selection, not an appended
+        // candidate, is restored for the subsequent native commit.
+        frame(&mut search, vec![commit("Alpha")], true);
+        assert_eq!(search.query, "Alpha");
+        assert_eq!(search.revision, revision);
+
+        select_query(&mut search);
+        frame(&mut search, vec![preedit("Be")], true);
+        let mut finish = vec![preedit(""), commit("Beta"), preedit(""), preedit("")];
+        finish.extend(enter());
+        frame(&mut search, finish, true);
+        assert_eq!(search.query, "Beta");
+        assert!(search.query_composition.is_none());
+        assert_eq!(search.revision, revision + 1);
+        match_titles(&mut search, &["Beta"]);
+        assert!(search.verification.is_none());
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(query_id()));
+        // Wayland can send idle empty events independently of any actual
+        // composition. They must not steal ordinary Finder Enter.
+        search.choose(0, false);
+        let mut idle = vec![preedit(""), commit("")];
+        idle.extend(enter());
+        frame(&mut search, idle, true);
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Ok(())));
+
+        // One batch commits the old candidate and starts a new one. The
+        // native TextBuffer must snapshot Alpha before inserting C, not
+        // before the entire pass or from a guessed string suffix.
+        select_query(&mut search);
+        frame(&mut search, vec![preedit("Al")], true);
+        let revision = search.revision;
+        frame(&mut search, vec![commit("Alpha"), preedit("C")], true);
+        assert_eq!(search.query, "AlphaC");
+        assert_eq!(search.committed_query(), "Alpha");
+        match_titles(&mut search, &["Alpha", "AlphaC"]);
+        assert_eq!(search.revision, revision + 1);
+        frame(&mut search, vec![preedit("")], true);
+        assert_eq!(search.query, "Alpha");
+        assert!(search.query_composition.is_none());
+        assert_eq!(search.revision, revision + 1);
+
+        // Native focus/window deactivation can arrive without an empty
+        // preedit. Restore the committed selection and ignore late input.
+        select_query(&mut search);
+        frame(&mut search, vec![preedit("Beta")], true);
+        let revision = search.revision;
+        frame(&mut search, vec![egui::Event::WindowFocused(false), commit("Late")], false);
+        assert_eq!(search.query, "Alpha");
+        assert!(search.query_composition.is_none());
+        assert_eq!(search.revision, revision);
+        frame(&mut search, vec![egui::Event::WindowFocused(true)], true);
+        frame(&mut search, vec![], true);
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(query_id()));
+        select_query(&mut search);
+        frame(&mut search, vec![preedit(""), commit("")], true);
+        assert_eq!(search.query, "Alpha");
+        assert_eq!(search.revision, revision);
+        // The no-match Enter focus contract still holds after actual IME.
+        select_query(&mut search);
+        frame(&mut search, vec![commit("Not present")], true);
+        match_titles(&mut search, &[]);
+        frame(&mut search, enter(), true);
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(query_id()));
+        assert!(search.pending.is_none() && search.verification.is_none());
     }
 
     #[test]
