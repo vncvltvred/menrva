@@ -6225,7 +6225,7 @@ f 1/1 2/2",
         let two = CUBE.replacen("f 1/1", "usemtl first\nf 1/1", 1).replacen("f 1/1 2/2", "usemtl second\nf 1/1 2/2", 1);
         let s = CanvasSession::open_model(two.into_bytes(), "two.obj".into(), Vec::new(), "Maps".into(), 64).unwrap();
         assert_eq!(s.model_info().unwrap().texture_sets, ["first", "second"]);
-        let pattern = |part, kind, version| -> Vec<u8> {
+        let pattern = |part, kind, version: usize| -> Vec<u8> {
             (0..64 * 64)
                 .flat_map(|i| {
                     let v = (i * 7 + part * 53 + kind * 29 + version * 31) % 256;
