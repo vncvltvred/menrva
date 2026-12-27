@@ -29,6 +29,28 @@ struct LibrarySource: Sendable {
     let image: UIImage?
 }
 
+/// A taper contact owns one visit to one brush part. A returned part's
+/// Boolean index does not renew an older contact. Accessed by the Studio UI.
+@Observable
+final class StudioTaperPartOwner {
+    private(set) var receipt = UUID()
+
+    func revoke() {
+        receipt = UUID()
+    }
+
+    /// The grabbed end first, then its linked partner, as iOS has always set them.
+    @discardableResult
+    func move(held: UUID, start: Bool, linked: Bool, value: Float, write: (Bool, Float) -> Void) -> Bool {
+        guard receipt == held else { return false }
+        write(start, value)
+        if linked, receipt == held {
+            write(!start, value)
+        }
+        return true
+    }
+}
+
 /// The brush studio: the brush being edited, as its controls read it, and its drawing pad, a small
 /// canvas of its own that paints with that brush.
 @Observable
@@ -64,6 +86,7 @@ final class StudioModel {
     /// The brush is a dual brush, and its second part shows.
     private(set) var dual = false
     private(set) var second = false
+    let taperOwner = StudioTaperPartOwner()
     /// Its two parts' sample strokes, the first's then the second's.
     private(set) var parts: [UIImage?] = [nil, nil]
     /// How the two parts combine, by the engine's number for the mode.
@@ -118,6 +141,7 @@ final class StudioModel {
         if model.panel != .brushes {
             model.closePanels()
         }
+        taperOwner.revoke()
         name = session.studioBegin()
         editing = session.currentBrush()
         dual = session.studioIsDual()
@@ -146,6 +170,7 @@ final class StudioModel {
 
     /// Closes: `keep` keeps the edits, otherwise the brush goes back to how it opened.
     func close(keep: Bool) {
+        taperOwner.revoke()
         session.studioEnd(keep: keep)
         // a new brush cancelled is thrown away
         if !keep, brandNew, let b = editing {
@@ -196,6 +221,15 @@ final class StudioModel {
         if changed {
             refreshPreview()
             syncPad()
+        }
+    }
+
+    /// A held taper may only edit the part and visit that initiated it.
+    /// The ordinary setter keeps its real changed-setting/preview behavior.
+    func moveTaper(held: UUID, start: String, end: String, grabsStart: Bool, linked: Bool, value: Float) {
+        guard isOpen else { return }
+        taperOwner.move(held: held, start: grabsStart, linked: linked, value: value) { first, value in
+            self.set(first ? start : end, value)
         }
     }
 
@@ -264,6 +298,7 @@ final class StudioModel {
     /// Shows a dual brush's first or `second` part, each on the page it was left on.
     func showPart(second: Bool) {
         guard dual, second != self.second else { return }
+        taperOwner.revoke()
         self.second = second
         session.studioShowSecond(second: second)
         let settings = AppSettings.shared

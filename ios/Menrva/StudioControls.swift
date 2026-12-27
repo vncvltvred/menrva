@@ -49,24 +49,18 @@ struct StudioControlView: View {
             KindsBar(studio: studio, key: key, options: options)
         case let .taperBar(start, end, link):
             VStack(spacing: 0) {
-                // linked, the two ends move together
+                // linked, the two ends move together; a different part's
+                // receipt resets the old recognizer as well as refusing stale writes.
                 let linked = studio.value(link) >= 0.5
+                let receipt = studio.taperOwner.receipt
                 TaperBar(
                     start: studio.value(start),
                     end: studio.value(end),
-                    onStart: {
-                        studio.set(start, $0)
-                        if linked {
-                            studio.set(end, $0)
-                        }
-                    },
-                    onEnd: {
-                        studio.set(end, $0)
-                        if linked {
-                            studio.set(start, $0)
-                        }
-                    }
-                )
+                    receipt: receipt
+                ) { held, first, value in
+                    studio.moveTaper(held: held, start: start, end: end, grabsStart: first, linked: linked, value: value)
+                }
+                .id(receipt)
                 Color.clear.frame(height: 4.5)
                 StudioToggle(studio: studio, key: link, label: tr("Link tip sizes"), enabled: true)
             }
@@ -703,11 +697,15 @@ private struct KeypadTilt: View {
 private struct TaperBar: View {
     let start: Float
     let end: Float
-    let onStart: (Float) -> Void
-    let onEnd: (Float) -> Void
+    let receipt: UUID
+    let onChange: (UUID, Bool, Float) -> Void
 
-    /// Which handle the touch took: the nearer.
-    @State private var grabbedStart: Bool?
+    /// Which handle and part the touch took, even if its view is updated.
+    private struct Grab {
+        let receipt: UUID
+        let start: Bool
+    }
+    @State private var grabbed: Grab?
 
     var body: some View {
         GeometryReader { g in
@@ -744,17 +742,17 @@ private struct TaperBar: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
-                        let takesStart = grabbedStart ?? (abs(drag.startLocation.x - startX) <= abs(drag.startLocation.x - endX))
-                        grabbedStart = takesStart
+                        let held = grabbed ?? Grab(
+                            receipt: receipt,
+                            start: abs(drag.startLocation.x - startX) <= abs(drag.startLocation.x - endX)
+                        )
+                        grabbed = held
                         guard drag.translation != .zero else { return }
                         let x = drag.location.x
-                        if takesStart {
-                            onStart(Float(min(max((x - taperTravel) / half, 0), 1)))
-                        } else {
-                            onEnd(Float(min(max((w - taperTravel - x) / half, 0), 1)))
-                        }
+                        let value = held.start ? (x - taperTravel) / half : (w - taperTravel - x) / half
+                        onChange(held.receipt, held.start, Float(min(max(value, 0), 1)))
                     }
-                    .onEnded { _ in grabbedStart = nil }
+                    .onEnded { _ in grabbed = nil }
             )
             .frame(width: w, height: h)
         }
