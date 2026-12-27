@@ -13,6 +13,7 @@ use menrva_core::munsell::{
     notation,
 };
 mod spectra;
+mod uncertainty;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Format {
@@ -161,6 +162,7 @@ pub(super) struct MeasurementState {
     report: Option<AtlasReport>,
     spectral_open: bool,
     spectra: spectra::SpectralState,
+    uncertainty: uncertainty::UncertaintyState,
     #[cfg(test)]
     hits: Hits,
 }
@@ -492,15 +494,23 @@ impl MeasurementState {
                 Ok(d) => {
                     ui.label(format!("{} → {}", a.name(), b.name()));
                     ui.label(d.receipt());
+                    let supplement = self.uncertainty.show(ui, a, b);
                     if ui.button("Copy same-condition A/B report").clicked() {
-                        ui.ctx().copy_text(format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), d.receipt()));
+                        let mut receipt = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), d.receipt());
+                        if let Some(supplement) = supplement {
+                            receipt.push_str("\n\n");
+                            receipt.push_str(&supplement);
+                        }
+                        ui.ctx().copy_text(receipt);
                     }
                 }
                 Err(e) => {
+                    self.uncertainty.clear_pair();
                     ui.label(e.message());
                 }
             },
             _ => {
+                self.uncertainty.clear_pair();
                 ui.label("Record both samples to compare. No stale draft values are used.");
             }
         }
