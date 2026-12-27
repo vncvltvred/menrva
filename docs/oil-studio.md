@@ -179,3 +179,47 @@ Future tuple order: **deposit / load capacity / pickup / adhesion / flow resista
 Source qualification requires 100 stable IDs, 10 groups of 10, every native texture index and numeric range admitted and no hidden material fields, plus 100 distinct effective native command fingerprints: actual stock-mask bytes, applicable `StrokeStyle` values, and final seeded `StrokeBuilder` dabs from one identical curved pressure/tilt/roll path. That is a deterministic native command/asset proof, **not** a claim that all 100 rasterized paintings are perceptually unique or that they reproduce physical oils. Subsequent actual native test stages verify explicit library menu click, unique slots, prior brush and canvas revision unchanged, actual brush editor mutation, all recipe controls and texture/curve identity through the existing disk library parser, and edited owner preserved on reinstall. Product-native runtime status is established by the serialized build rather than this document.
 
 No external brush file or copyrighted demonstration image is shipped with the pack. All recipes are authored in source and use Menrva's own current generated mask library. No additional dependency or global stock registry migration.
+
+## Bounded native transport scratch
+
+The legacy wet material native stroke now owns one reusable temporary
+transport workspace for its already-admitted settled dabs. The synchronous
+cardinal flux array and finite pickup/deposit arrays are mutually exclusive
+ordered phases; one safe, flat four-word-per-cell allocation serves both.
+The complete ORIGINAL mobile donor snapshot is still captured before any
+accepted edge modifies the field. The exact pulse-local cyclic pickup
+table clears all logical entries between dabs; only allocation capacity is
+retained. This does not extend numerical rounding phases between dabs.
+
+No ROI is enlarged or replaced by a guess: actual contact, paper gating,
+one-cell material halo, capture, capacity constraints, setting, raw-plane
+encoding and native renderer are unchanged. No allocation is eagerly
+filled for an invisible, unreached or invalid dab. The one-shot transport
+API still uses fresh scratch; the reusable version validates the same
+length/rates/motion before modifying either material or scratch. No
+workspace authority survives the stroke. The chronological material engine
+retains its existing independent cohort stock, age checks and transaction.
+
+The supported local working area is at most 256 × 256 cells. The shared
+four u32 words and one five-u32 Stock snapshot request at most 36 bytes per
+admitted high-water cell (not including vector allocator rounding, actual
+ROI/contact/patch storage, renderer or bounded pickup map). Capacity grows
+only when needed, with requested geometric growth capped by the existing
+MAX_CELLS. This replaces six fresh vector constructions per pulse with
+both transport and exchange active, not the required reset/snapshot
+operations. Actual capacity, native allocations and latency depend on the
+workload; no frame-time or quality-speed tradeoff is claimed. The map can
+retain a stroke-high-water allocation until the end of that stroke.
+
+Gates `transport_scratch_` compare exact preimage fresh-allocation
+implementation with the production kernel under different shapes, masks,
+rates and reused poisoned buffers; check capacity/pointer stability,
+per-pulse independent quotas and no mutation on refusal. The same actual
+native capture, contact, paper, variable dabs and renderer then compare
+all seven raw planes, visible bytes, brush stock, report and renderer work
+counts. A fresh chronological control also verifies matching raw/display
+stock and unchanged exact cohort identity/clock/custody. Existing
+`aged_native_flow_retains_stricter_workability_and_original_fixed_cohort_stock`
+and `native_adapters_skip_fully_inhibited_contact_but_keep_partial_footprint_leveling`
+remain relevant native gates. Source and native runtime qualification stay
+separate.

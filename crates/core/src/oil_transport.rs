@@ -358,6 +358,34 @@ pub struct Report {
     pub deposited: u64,
     pub fixed: u64,
 }
+/// Storage owned by one accepted native stroke, never by a document or
+/// the renderer. Flux and exchange are disjoint ordered phases, so their
+/// four words per cell can share one allocation. Reset logical contents
+/// before each phase; only storage capacity, never paint or quota phase,
+/// is reused between actual dabs.
+#[derive(Default)]
+pub(crate) struct PulseScratch {
+    words:Vec<[u32;4]>,
+    donors:Vec<Stock>,
+    pickup_periods:std::collections::HashMap<[u32;CHANNELS],CyclicQuota<CHANNELS>>,
+}
+impl PulseScratch {
+    fn clear_for<T>(storage:&mut Vec<T>,n:usize) {
+        debug_assert!(n<=MAX_CELLS);
+        storage.clear();
+        if storage.capacity()<n {
+            // Grow geometrically only to the existing local ROI bound.
+            // Do not eagerly allocate the maximum for a small brush.
+            let request=storage.capacity().saturating_mul(2).max(n).min(MAX_CELLS);
+            storage.reserve_exact(request);
+        }
+    }
+    fn reset_words(&mut self,n:usize) {
+        Self::clear_for(&mut self.words,n);
+        self.words.resize(n,[0;4]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Film {
     width: usize,
@@ -399,13 +427,19 @@ impl Film {
     /// stage an owned Film and BrushLoad, then bind their revision to the
     /// actual layer and history transaction; this kernel owns no canvas.
     pub fn step(&mut self, brush: &mut BrushLoad, contact: Contact<'_>, rates: Rates) -> Result<Report,Error> {
+        self.step_with_scratch(brush,contact,rates,&mut PulseScratch::default())
+    }
+    /// Same validated pulse, with storage owned by the caller's bounded
+    /// stroke. Validation precedes all material and scratch mutations.
+    pub(crate) fn step_with_scratch(&mut self, brush:&mut BrushLoad, contact:Contact<'_>,
+        rates:Rates,scratch:&mut PulseScratch)->Result<Report,Error> {
         let n=self.cells.len();
         if contact.writable.len()!=n || contact.touch.len()!=n { return Err(Error::Length); }
         if !rates.valid() || contact.touch.iter().any(|&v| v>ONE) { return Err(Error::Rate); }
         if !contact.motion.valid() { return Err(Error::Motion); }
         let mut report=Report::default();
-        self.advect(contact,rates,&mut report);
-        self.exchange(brush,contact,rates,&mut report);
+        self.advect(contact,rates,&mut report,scratch);
+        self.exchange(brush,contact,rates,&mut report,scratch);
         if rates.setting>0 {
             for (cell,&allowed) in self.cells.iter_mut().zip(contact.writable) {
                 if !allowed { continue; }
@@ -432,10 +466,11 @@ impl Film {
             _=>None,
         }
     }
-    fn advect(&mut self, c:Contact<'_>, r:Rates, report:&mut Report) {
+    fn advect(&mut self, c:Contact<'_>, r:Rates, report:&mut Report,scratch:&mut PulseScratch) {
         if r.mobility==0 || r.viscosity==ONE || (r.drag==0&&r.leveling==0) { return; }
         let n=self.cells.len();
-        let mut flux=vec![[0u32;4];n];
+        scratch.reset_words(n);
+        let flux=&mut scratch.words;
         // Donor and destination amounts are all ORIGINAL for this phase.
         // Movement-directed drag and downhill leveling are separate offers.
         for (i,request) in flux.iter_mut().enumerate() {
@@ -479,8 +514,11 @@ impl Film {
         }
         // Keep the original donor composition separate from incoming amounts.
         // A receiver never sends the just-arrived material farther this pulse.
-        let old:Vec<Stock>=self.cells.iter().map(|cell|cell.mobile).collect();
-        for (i,mut donor) in old.into_iter().enumerate() {
+        // Capture EVERY original mobile donor before the first mutation;
+        // incoming material never becomes part of the same-phase snapshot.
+        PulseScratch::clear_for(&mut scratch.donors,n);
+        scratch.donors.extend(self.cells.iter().map(|cell|cell.mobile));
+        for (i,mut donor) in scratch.donors.iter().copied().enumerate() {
             for (d,&q) in flux[i].iter().enumerate() {
                 if q==0 {continue;}
                 let j=self.neighbor(i,d).expect("accepted cardinal edge");
@@ -493,11 +531,15 @@ impl Film {
         }
     }
 
-    fn exchange(&mut self, brush:&mut BrushLoad,c:Contact<'_>,r:Rates,report:&mut Report) {
+    fn exchange(&mut self, brush:&mut BrushLoad,c:Contact<'_>,r:Rates,report:&mut Report,scratch:&mut PulseScratch) {
         if r.pickup==0&&r.deposit==0 {return;}
         let n=self.cells.len();
-        let mut wants=vec![0u32;n];
-        let mut weights=vec![0u32;n];
+        // Advection is finished. Reuse its zeroed four words per cell as
+        // the four original, disjoint contiguous row-major exchange arrays.
+        scratch.reset_words(n);
+        let (wants,rest)=scratch.words.as_mut_slice().as_flattened_mut().split_at_mut(n);
+        let (weights,rest)=rest.split_at_mut(n);
+        let (pickups,deposits)=rest.split_at_mut(n);
         let mut max_touch=0u16;
         for (i,cell) in self.cells.iter().enumerate() {
             if !c.writable[i] || c.touch[i]==0 { continue; }
@@ -508,17 +550,15 @@ impl Film {
                 max_touch=max_touch.max(touch);
             }
         }
-        let mut pickups=vec![0u32;n];
         let total:u64=wants.iter().map(|&q|u64::from(q)).sum();
-        allocate(&wants,total.min(u64::from(brush.space())),&mut pickups);
-        let mut deposits=vec![0u32;n];
+        allocate(wants,total.min(u64::from(brush.space())),pickups);
         // Original brush paint only; pickup and deposit cannot increase one
         // another's budget within one exchange. Deposition is driven by the
         // explicitly supplied brush load, not synthesized from target opacity.
         let volume=scaled(scaled(brush.stock.volume(),r.deposit),max_touch);
         // Deposit weights are not capacity offers; distribute volume by
         // normalized footprint weight, then use ORIGINAL cell headroom.
-        distribute(&weights,u64::from(volume),&mut deposits);
+        distribute(weights,u64::from(volume),deposits);
         // Capacity clipping is still local (unused offers stay on the
         // brush). Determine the EXACT accepted total before any pickup,
         // sample composition once, then share that sample cumulatively.
@@ -529,14 +569,16 @@ impl Film {
         let mut old_brush=brush.stock;
         let mut sample=StockPortions::new(old_brush.take(accepted));
         let mut got=Stock::EMPTY;
-        let mut pickup_periods=std::collections::HashMap::new();
+        // Keep table allocation only. A numerical quota phase belongs to
+        // this one pulse, never to a later dab with an identical donor.
+        scratch.pickup_periods.clear();
         for i in 0..n {
             let q=pickups[i];
             let d=deposits[i];
             // Eligibility and room were measured after flux, before this
             // cell's pickup; no new room is borrowed from that pickup.
             let source=self.cells[i].mobile.units();
-            let carried=Stock(pickup_partition(&mut pickup_periods,source,source,q)
+            let carried=Stock(pickup_partition(&mut scratch.pickup_periods,source,source,q)
                 .expect("accepted local pickup volume"));
             self.cells[i].mobile.subtract(carried);
             got.add(carried);
@@ -545,6 +587,7 @@ impl Film {
             report.picked+=u64::from(q);
             report.deposited+=u64::from(d);
         }
+        scratch.pickup_periods.clear();
         debug_assert_eq!(sample.remaining(),0);
         old_brush.add(got);
         brush.stock=old_brush;
@@ -594,6 +637,8 @@ pub(crate) fn allocate_faces(offers:[u32;4],budget:u32)->[u32;4]{
 mod deposit_tests;
 #[cfg(test)]
 mod pickup_tests;
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {

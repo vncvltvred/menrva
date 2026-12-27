@@ -11,6 +11,8 @@ pub(crate) mod paper;
 mod no_contact_tests;
 #[cfg(test)]
 mod shared_flow_tests;
+#[cfg(test)]
+mod scratch_tests;
 
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;
@@ -66,7 +68,18 @@ pub(crate) fn stroke(extent:Extent,expected:Bounds,capture:Region,dabs:&[Contact
     stroke_with_paper(extent,expected,capture,dabs,brush,rates,renderer,None)
 }
 pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
-    mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer,paper:Option<&paper::PaperContact>)->Result<Option<MaterialEdit>,Error>{
+    brush:BrushLoad,rates:Rates,renderer:&mut Renderer,paper:Option<&paper::PaperContact>)->Result<Option<MaterialEdit>,Error>{
+    let mut scratch=t::PulseScratch::default();
+    stroke_with_paper_using(extent,expected,capture,dabs,brush,rates,renderer,paper,
+        |field,brush,contact,rates|field.step_with_scratch(brush,contact,rates,&mut scratch))
+}
+// One native capture/contact/projection path. The immutable fresh-allocation
+// kernel can drive this exact path in tests; production uses stroke-local
+// scratch only. Neither strategy can change admitted dabs or the halo.
+fn stroke_with_paper_using<F>(extent:Extent,expected:Bounds,capture:Region,dabs:&[ContactDab<'_>],
+    mut brush:BrushLoad,rates:Rates,renderer:&mut Renderer,paper:Option<&paper::PaperContact>,
+    mut pulse:F)->Result<Option<MaterialEdit>,Error>
+where F:for<'a> FnMut(&mut Film,&mut BrushLoad,t::Contact<'a>,Rates)->Result<Report,t::Error>{
     if bounds(extent,dabs)?!=Some(expected)||capture.rect()!=expected.captured{return Err(Error::Capture)}
     if !rates.valid(){return Err(Error::Transport)}
     let (bx,by,bw,bh)=capture.rect().xywh();
@@ -93,7 +106,7 @@ pub(crate) fn stroke_with_paper(extent:Extent,expected:Bounds,capture:Region,dab
         let mut patch=Vec::with_capacity(roi.pixels());
         for cy in y..y+h { for cx in x..x+w { patch.push(cells[offset(cx,cy)]); } }
         let mut field=Film::from_cells(w as usize,h as usize,patch).map_err(|_|Error::Transport)?;
-        let report=field.step(&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
+        let report=pulse(&mut field,&mut brush,contact.contact(),rates).map_err(|_|Error::Transport)?;
         aggregate.moved+=report.moved;
         aggregate.flux_edges+=report.flux_edges;
         aggregate.picked+=report.picked;
