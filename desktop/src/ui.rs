@@ -5499,14 +5499,14 @@ mod tests {
         let mut time = 0.0;
         let mut frame = |ui: &mut Interface, events| {
             time += 0.016;
-            let mut out = ctx.run(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
                     time: Some(time),
                     events,
                     ..Default::default()
                 },
-                |ctx| ui.blocked_alert(ctx, &session),
+                |egui_ui| ui.blocked_alert(egui_ui.ctx(), &session),
             );
             out.textures_delta.clear();
             out.shapes

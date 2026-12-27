@@ -1917,18 +1917,18 @@ impl CanvasSession {
 
     /// Shows the meshes strokes are meant for, and their texture set; their locks stay as they are.
     pub fn show_meant_meshes(&self) {
-        self.change_meant_meshes("Show Submesh", true, false);
+        self.change_meant_meshes(crate::message!("Show Submesh"), true, false);
     }
 
     /// Unlocks the meshes strokes are meant for, and their texture set; hidden meshes stay hidden.
     pub fn unlock_meant_meshes(&self) {
-        self.change_meant_meshes("Unlock mesh", false, true);
+        self.change_meant_meshes(crate::message!("Unlock mesh"), false, true);
     }
 
     /// Explicitly shows and unlocks the meshes strokes are meant for, and their texture set.
     /// Kept for callers that want the combined operation, not for the separate dialog choices.
     pub fn free_meant_meshes(&self) {
-        self.change_meant_meshes("Show Submesh", true, true);
+        self.change_meant_meshes(crate::message!("Show Submesh"), true, true);
     }
 
     /// The name of the first of the meshes strokes are meant for, for a dialog about them.

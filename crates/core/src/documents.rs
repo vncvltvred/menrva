@@ -124,6 +124,7 @@ impl DocumentAccess for AppDocuments<'_> {
                 // an open one is never brought in over
                 let held = folders::unless_in_use(&old, || revision_of(&old))
                     .ok_or_else(in_use)?
+                    // i18n: literal — plugin protocol diagnostic for its author
                     .ok_or_else(|| DocumentError::NotFound("it isn't saved yet".into()))?;
                 (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held)))
             }
@@ -141,6 +142,7 @@ impl DocumentAccess for AppDocuments<'_> {
                     // to remove it, or to remove whatever now occupies that path.
                     self.folders.note_brought(|b| b.copies += 1);
                     return Err(DocumentError::Retained(format!(
+                        // i18n: literal — plugin protocol diagnostic for its author
                         "replacement refused: the original changed, is open, or its Gallery place could not be updated; \
                          imported document `{}` was already published and was not removed. Review Gallery before retrying",
                         folder_name(&new),
