@@ -1,7 +1,7 @@
 # Fixed RGB-bin means for large perceptual palettes
 
 The opt-in image-palette extractor keeps an exact histogram through 4,096
-distinct admitted RGB values. Above that limit it uses the original
+distinct admitted RGB values. Above that limit its ordinary path uses the original
 4,096 RGB bins, frequency weights, integer channel sums, and one actual
 source representative per occupied box. Pixels with alpha 128 or less
 remain excluded. No RGB interpretation, perceptual objective, or
@@ -62,3 +62,28 @@ target-gamut clipping), not raw wide-gamut device codes, invented averages,
 physical pigments, or a display calibration. The existing straight alpha
 8-bit boundary remains alpha >128, with equal frequency weight for every
 admitted pixel. The normal legacy picture-palette action is unchanged.
+
+## Sparse large-source refinement
+
+An image may contain thousands of unique colors yet occupy only a few of the
+4-bit-per-channel boxes (one box contains 16³ possible RGB8 codes). If the
+exact histogram overflows its 4,096-code cap and the occupied boxes cannot
+supply the requested swatches, only that exceptional path refines. A single
+additional source scan counts exact RGB frequencies inside the already
+occupied boxes. With at most 30 requested slots, memory for these counts is
+bounded by 29 × 4,096 eight-byte counters (950,272 bytes), plus a fixed parent
+lookup, and no per-pixel Oklab storage.
+
+Split each occupied box into eight finer RGB boxes, stopping at the first
+resolution with enough real candidates. Each preceding level contained
+fewer than the requested slots, hence no chosen level has more than
+8 × 29 = 232 candidate boxes. Each candidate remains the actual admitted
+RGB code nearest its frequency-weighted box mean, deterministic smaller-RGB
+tie; the existing frequency-weighted Oklab medoids and final native palette
+order remain unchanged. No refinement of the ordinary exact-histogram or
+sufficiently occupied 4-bit path; no change to the alpha threshold or
+embedded-profile interpretation. A full 4-bit box plus a single different
+RGB code formerly supplied two representatives when 30 were requested;
+the refinement visits nine 5-bit boxes, then 65 6-bit boxes, and supplies
+30 actual selected source codes. These are work/space bounds, not measured
+device runtime or a guarantee of globally optimal clustering.

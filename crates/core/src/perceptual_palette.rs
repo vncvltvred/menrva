@@ -31,6 +31,15 @@ impl Bin {
             *sum = sum.saturating_add(u64::from(value));
         }
     }
+    /// Sparse refinement already has exact per-RGB frequencies. The
+    /// weighted sum has the same saturating integer semantics as adding
+    /// each pixel, without expanding its frequency into repeated visits.
+    fn add_weighted(&mut self, rgb: u32, weight: u64) {
+        self.weight = self.weight.saturating_add(weight);
+        for (sum, value) in self.sum.iter_mut().zip(channels(rgb)) {
+            *sum = sum.saturating_add(u64::from(value).saturating_mul(weight));
+        }
+    }
     /// This exact mean is invariant throughout the second source scan.
     /// Keep the former division, not a rounded reciprocal or colour code.
     fn mean(&self) -> [f64; 3] {
@@ -106,9 +115,92 @@ fn select_bin_representatives<const FIXED_MEANS: bool>(pixels: &[u32], bins: &mu
     }
 }
 
-/// Actual admitted, interpreted sRGB pixel representatives. Small colour sets remain
-/// exact; large sets use a bounded source histogram and actual source
-/// representative for each occupied box. No per-pixel Lab storage.
+/// The 4-bit bins can be too coarse to provide the requested slots:
+/// 4096 distinct RGB codes fit in one box. Recover exact counts only
+/// for the exceptional sparse, underoccupied parent boxes. A requested
+/// palette has at most 30 slots, so there are at most 29 × 4096 counters.
+struct SparseColours {
+    parents: Vec<usize>,
+    counts: Vec<u64>,
+}
+fn low_bin(rgb: u32) -> usize {
+    let [r, g, b] = channels(rgb);
+    (usize::from(r & 15) << 8) | (usize::from(g & 15) << 4) | usize::from(b & 15)
+}
+fn full_rgb(parent: usize, low: usize) -> u32 {
+    let r = ((parent >> 8) & 15) * 16 + ((low >> 8) & 15);
+    let g = ((parent >> 4) & 15) * 16 + ((low >> 4) & 15);
+    let b = (parent & 15) * 16 + (low & 15);
+    ((r << 16) | (g << 8) | b) as u32
+}
+impl SparseColours {
+    fn collect(pixels: &[u32], bins: &[Bin], count: usize) -> Self {
+        let parents: Vec<usize> = bins.iter().enumerate().filter_map(|(i, b)| (b.weight != 0).then_some(i)).collect();
+        assert!(parents.len() < count && count <= palette::SLOTS);
+        let mut lookup = [usize::MAX; BINS];
+        for (slot, &parent) in parents.iter().enumerate() {
+            lookup[parent] = slot;
+        }
+        let mut counts = vec![0u64; parents.len() * BINS];
+        for rgb in pixels.iter().copied().filter_map(admitted) {
+            // The complete first pass supplied the occupied parent list.
+            let parent = lookup[bin(rgb)];
+            let weight = &mut counts[parent * BINS + low_bin(rgb)];
+            *weight = weight.saturating_add(1);
+        }
+        Self { parents, counts }
+    }
+    fn entries(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.counts.chunks_exact(BINS).zip(&self.parents).flat_map(|(counts, &parent)| {
+            counts
+                .iter()
+                .enumerate()
+                .filter(|&(_, &weight)| weight != 0)
+                .map(move |(low, &weight)| (full_rgb(parent, low), weight))
+        })
+    }
+}
+/// Retain high channel bits, successively splitting each occupied box
+/// into at most eight finer boxes. Stop at the FIRST density with enough
+/// real candidate boxes; all prior levels have fewer than count, so at
+/// most 8*(count-1) boxes are ever constructed. No per-pixel Oklab array.
+fn refined_key(rgb: u32, shift: u32) -> u32 {
+    let mask = (0xffu32 << shift) & 255;
+    rgb & (mask << 16 | mask << 8 | mask)
+}
+fn sparse_refined_points(pixels: &[u32], bins: &[Bin], count: usize) -> Vec<Point> {
+    let exact = SparseColours::collect(pixels, bins, count);
+    for shift in (0..=3).rev() {
+        let mut groups = BTreeMap::<u32, (Bin, [f64; 3])>::new();
+        for (rgb, weight) in exact.entries() {
+            groups.entry(refined_key(rgb, shift)).or_default().0.add_weighted(rgb, weight);
+        }
+        debug_assert!(groups.len() <= 8 * (count - 1));
+        if groups.len() < count && shift != 0 {
+            continue;
+        }
+        for (bin, mean) in groups.values_mut() {
+            *mean = bin.mean();
+        }
+        for (rgb, _) in exact.entries() {
+            let (b, mean) = groups.get_mut(&refined_key(rgb, shift)).expect("refined source box"); // i18n: literal — internal invariant.
+            b.consider(rgb, *mean);
+        }
+        // At the exact final resolution, the actual overflow histogram
+        // has more than MAX_EXACT unique codes and necessarily enough
+        // distinct points. Representatives always belong to their own box.
+        debug_assert!(groups.len() >= count);
+        return groups
+            .into_values()
+            .filter_map(|(b, _)| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight)))
+            .collect();
+    }
+    unreachable!("bounded RGB refinement") // i18n: literal — internal invariant.
+}
+
+/// Actual admitted, interpreted sRGB pixel representatives. Small sets
+/// are exact; large sets use bounded histograms of actual sources,
+/// refining only underoccupied boxes. No per-pixel Lab storage.
 pub(crate) fn extract(pixels: &[u32], count: usize) -> Vec<u32> {
     extract_using::<true>(pixels, count)
 }
@@ -140,6 +232,9 @@ fn extract_using<const FIXED_MEANS: bool>(pixels: &[u32], count: usize) -> Vec<u
                 return palette::main_colours(&exact, count);
             }
             hist.into_iter().map(|(rgb, w)| Point::new(rgb, w)).collect::<Vec<_>>()
+        }
+        None if bins.iter().filter(|b| b.weight != 0).take(count).count() < count => {
+            sparse_refined_points(pixels, &bins, count)
         }
         None => {
             // Nearest actual RGB in its own bounded bin, not an invented
@@ -271,6 +366,135 @@ mod tests {
         assert!(objective(&pixels, &result) < objective(&pixels, &legacy));
         pixels.reverse();
         assert_eq!(extract(&pixels, 30), result);
+    }
+    fn sparse_source() -> Vec<u32> {
+        let mut pixels = Vec::new();
+        for r in 0x60..=0x6fu32 {
+            for g in 0x80..=0x8fu32 {
+                for b in 0x90..=0x9fu32 {
+                    let alpha = if (r + g + b) % 2 == 0 { 0xff } else { 0x81 };
+                    pixels
+                        .extend(std::iter::repeat_n(alpha << 24 | r << 16 | g << 8 | b, 1 + (r + g + b) as usize % 3));
+                }
+            }
+        }
+        pixels.extend([0xff_cc0000, 0x80_cc0001, 0x00_123456]);
+        pixels
+    }
+    fn coarse_bins(pixels: &[u32]) -> Vec<Bin> {
+        let mut bins = vec![Bin::default(); BINS];
+        for rgb in pixels.iter().copied().filter_map(admitted) {
+            bins[bin(rgb)].add(rgb);
+        }
+        bins
+    }
+    #[test]
+    fn sparse_large_perceptual_palette_refines_minimally_and_retains_real_frequency_candidates() {
+        let mut pixels = sparse_source();
+        let input = pixels.iter().copied().filter_map(admitted).collect::<Vec<_>>();
+        let unique = input.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), MAX_EXACT + 1);
+        let bins = coarse_bins(&pixels);
+        assert_eq!(bins.iter().filter(|b| b.weight != 0).count(), 2);
+        // Demonstrate the actual old path collapse, not a synthetic flag.
+        let mut old = bins.clone();
+        select_bin_representatives::<true>(&pixels, &mut old);
+        let old =
+            old.iter().filter_map(|b| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight))).collect::<Vec<_>>();
+        assert_eq!(representatives(&old, 30).len(), 2);
+        let exact = SparseColours::collect(&pixels, &bins, 30);
+        assert_eq!(exact.counts.len(), 2 * BINS);
+        let recovered: BTreeMap<u32, u64> = exact.entries().collect();
+        let mut direct = BTreeMap::<u32, u64>::new();
+        for &rgb in &input {
+            *direct.entry(rgb).or_default() += 1;
+        }
+        assert_eq!(recovered, direct);
+        let points = sparse_refined_points(&pixels, &bins, 30);
+        let first_level = unique.iter().map(|&rgb| rgb & 0xF8F8F8).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(first_level.len(), 9);
+        // Direct independent per-pixel grouping with literal 6-bit mask.
+        // This deliberately bypasses the packed sparse histogram and
+        // weighted accumulation route under test.
+        let mut groups = BTreeMap::<u32, Vec<u32>>::new();
+        for &rgb in &input {
+            groups.entry(rgb & 0xFCFCFC).or_default().push(rgb);
+        }
+        assert_eq!(groups.len(), 65);
+        assert_eq!(points.len(), groups.len());
+        assert_eq!(points.iter().map(|p| p.weight).sum::<u64>(), input.len() as u64);
+        for p in &points {
+            let source = &groups[&(p.rgb & 0xFCFCFC)];
+            let mut sum = [0u64; 3];
+            for &rgb in source {
+                for (i, n) in [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255].into_iter().enumerate() {
+                    sum[i] += u64::from(n);
+                }
+            }
+            let mean = sum.map(|v| v as f64 / source.len() as f64);
+            let nearest = source
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    let metric = |rgb: u32| {
+                        let [r, g, b] = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255].map(f64::from);
+                        let [x, y, z] = mean;
+                        (r - x) * (r - x) + (g - y) * (g - y) + (b - z) * (b - z)
+                    };
+                    metric(a).total_cmp(&metric(b)).then(a.cmp(&b))
+                })
+                .unwrap();
+            assert_eq!((p.rgb, p.weight), (nearest, source.len() as u64));
+        }
+        let selected = extract(&pixels, 30);
+        assert_eq!(selected.len(), 30);
+        assert_eq!(selected.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), 30);
+        assert!(selected.iter().all(|c| unique.contains(c)));
+        assert!(!selected.contains(&0xcc0001) && !selected.contains(&0x123456));
+        pixels.reverse();
+        assert_eq!(extract(&pixels, 30), selected);
+        pixels.rotate_left(137);
+        assert_eq!(extract(&pixels, 30), selected);
+        // A two-slot request already has sufficient coarse boxes, so
+        // preserve the exact original representatives/order there.
+        assert_eq!(extract(&pixels, 2), palette::main_colours(&representatives(&old, 2), 2));
+        eprintln!("NATIVE SPARSE PERCEPTUAL PALETTE 2 TO 65 CANDIDATES AND 30 SOURCE SWATCHES EXECUTED");
+    }
+    #[test]
+    fn native_sparse_perceptual_palette_owner_persists_thirty_actual_swatches() {
+        let path = std::env::temp_dir().join(format!(
+            "menrva-sparse-palette-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let mut lock = self.0.as_os_str().to_os_string();
+                lock.push(".lock");
+                let _ = std::fs::remove_file(lock);
+            }
+        }
+        let _scratch = Scratch(path.clone());
+        let name = path.to_string_lossy().into_owned();
+        let owner = crate::Palettes::open(name.clone());
+        owner.choose_default(1);
+        let before = owner.list();
+        let source = sparse_source();
+        assert!(owner.add_from_pixels_perceptual(&source));
+        let kept = owner.list();
+        assert_eq!(&kept[..before.len()], before.as_slice());
+        assert_eq!(kept.len(), before.len() + 1);
+        let values = kept.last().unwrap().colors.iter().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(values, extract(&source, 30));
+        assert_eq!(values.len(), 30);
+        assert_eq!(owner.default_palette(), 1);
+        assert!(owner.take_failure().is_none());
+        drop(owner);
+        let reopened = crate::Palettes::open(name);
+        assert_eq!(reopened.list(), kept);
+        assert_eq!(reopened.default_palette(), 1);
     }
     #[test]
     fn large_histogram_is_bounded_exact_source_and_order_independent() {
