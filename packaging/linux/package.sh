@@ -67,10 +67,23 @@ if has appimage; then
 fi
 echo "==> Menrva $VERSION for Linux $ARCH ($FORMATS)"
 
+# Explicit --skip-build retains the prebuilt host release layout. A fresh
+# build instead admits only the artifacts reported by that invocation; a
+# configured target can place outputs in a triple-specific directory.
+DESKTOP_OUTPUT="$TARGET_DIR/release/menrva"
+WEBVIEW_OUTPUT="$TARGET_DIR/release/libprocraft_web_view.so"
 if [ "$SKIP_BUILD" = 0 ]; then
   pkg-config --exists webkit2gtk-4.1 || { echo "error: WebKitGTK's headers missing (libwebkit2gtk-4.1-dev)" >&2; exit 1; }
   start=$SECONDS
-  (cd "$ROOT" && cargo build --release --locked -p menrva-desktop -p menrva-web-view)
+  artifact_paths="$(
+    cd "$ROOT" && cargo build --release --locked -p menrva-desktop -p menrva-web-view \
+      --message-format=json,json-render-diagnostics |
+      python3 -B "$HERE/cargo-artifacts.py" --root "$ROOT" --target-dir "$TARGET_DIR" --arch "$ARCH"
+  )"
+  mapfile -t built_outputs <<< "$artifact_paths"
+  (( ${#built_outputs[@]} == 2 )) || { echo "error: incomplete Cargo artifact pair" >&2; exit 1; }
+  DESKTOP_OUTPUT="${built_outputs[0]}"
+  WEBVIEW_OUTPUT="${built_outputs[1]}"
   echo "==> Linux Cargo build: $((SECONDS-start))s"
 fi
 
@@ -78,12 +91,12 @@ fi
 WORK="$TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
-install -Dm755 "$TARGET_DIR/release/menrva" "$STAGE/usr/bin/menrva"
+install -Dm755 "$DESKTOP_OUTPUT" "$STAGE/usr/bin/menrva"
 strip "$STAGE/usr/bin/menrva" 2>/dev/null || true
 # A tiny owned compatibility launcher, not a second application binary.
 install -Dm755 "$HERE/procraft-launch" "$STAGE/usr/bin/procraft"
 # a plugin's web panel, loaded from ../lib/procraft/ beside the app where WebKitGTK is installed
-install -Dm644 "$TARGET_DIR/release/libprocraft_web_view.so" "$STAGE/usr/lib/procraft/libprocraft_web_view.so"
+install -Dm644 "$WEBVIEW_OUTPUT" "$STAGE/usr/lib/procraft/libprocraft_web_view.so"
 strip --strip-unneeded "$STAGE/usr/lib/procraft/libprocraft_web_view.so" 2>/dev/null || true
 install -Dm644 "$HERE/procraft.desktop" "$STAGE/usr/share/applications/procraft.desktop"
 install -Dm644 "$HERE/procraft.xml" "$STAGE/usr/share/mime/packages/procraft.xml"
