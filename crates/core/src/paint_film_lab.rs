@@ -14,6 +14,8 @@ pub mod directional_gloss;
 pub mod drying_skin;
 /// Detached dimensional thin flexible-strip energy balance.
 pub mod kendall_peel;
+/// Detached finite surface admission and anisotropic lateral paper-pore transport.
+pub mod lateral_paper;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
 /// Detached evaporative radial pigment redistribution and deposition.
