@@ -621,6 +621,9 @@ impl FinderSearch {
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut self.query)
                                     .id(query_id())
+                                    // Enter belongs to Finder's verify/no-op,
+                                    // never to a single-line form submission.
+                                    .return_key(None)
                                     .hint_text(tr("Search"))
                                     .char_limit(1024)
                                     .desired_width(ui.available_width().max(80.0)),
@@ -825,6 +828,74 @@ mod tests {
             assert!(Instant::now() < deadline, "Finder did not finish: {:?}", search.status);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn native_finder_query_enter_keeps_typing_focus_with_no_results_and_still_verifies() {
+        let root = Scratch::new("query-enter-focus");
+        root.artwork("target", "Target", 32);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        search.query = "Not present".into();
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(search.rows.is_empty());
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+            output.textures_delta.clear();
+        };
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        frame(&mut search, key(Key::Enter));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(query_id()),
+            "Enter at zero results must not submit/dismiss the text field"
+        );
+        assert_eq!(search.query, "Not present");
+        assert!(search.pending.is_none() && search.selected.is_none() && search.verification.is_none());
+        let before = search.query.len();
+        frame(&mut search, vec![egui::Event::Text("x".into())]);
+        assert_eq!(search.query.len(), before + 1);
+        assert!(search.query.contains('x'), "real subsequent text entered without a second click");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(search.rows.is_empty());
+        // Prepare a matching query without manipulating the field's focus.
+        // Actual ArrowDown/Enter then selects and verifies that exact row.
+        search.query = "Target".into();
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Ready);
+        frame(&mut search, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        assert_eq!(search.rows.len(), 1);
+        frame(&mut search, key(Key::ArrowDown));
+        assert_eq!(search.selected, Some(0));
+        frame(&mut search, key(Key::Enter));
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Ok(())));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        frame(&mut search, key(Key::Escape));
+        assert!(!search.is_open());
     }
 
     #[test]
