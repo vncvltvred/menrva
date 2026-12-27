@@ -1247,10 +1247,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "அடுத்த முறை தொடங்கும்போது Menrva இதைப் பயன்படுத்தும். தானியங்கு முறை வரைகலை அட்டையைத் தேர்ந்தெடுக்கும். அது பழையதாகவோ அடிப்படை வகையாகவோ இருந்து, கணினியின் உள்ளமைந்த வரைகலை புதியதாக இருந்தால் உள்ளமைந்ததையே தேர்ந்தெடுக்கும்.",
     ),
     ("Menrva plugins", "Menrva செருகுநிரல்கள்"),
-    (
-        "Menrva starts again, with the artwork as it was last saved.",
-        "கடைசியாகச் சேமித்த படைப்புடன் Menrva மீண்டும் தொடங்கும்.",
-    ),
+    ("Menrva starts again, with the artwork as it was last saved.", "கடைசியாகச் சேமித்த படைப்புடன் Menrva மீண்டும் தொடங்கும்."),
     ("Menrva stopped", "Menrva நின்றுவிட்டது"),
     ("Menrva stopped: {0}.{1}\n\nIts log is {2}", "Menrva நின்றுவிட்டது: {0}.{1}\n\nஅதன் பதிவு: {2}"),
     ("ProCraft.brushLibrary", "ProCraft.brushLibrary"),

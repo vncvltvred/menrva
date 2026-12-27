@@ -150,15 +150,18 @@ impl LayerFilterDef {
 
     /// Its values as a new layer of it on a canvas `width` × `height` keeps them: where they start.
     fn starting(&self, width: u32, height: u32, dpi: f32) -> Vec<(String, f32)> {
-        let dpi=(dpi.is_finite() && dpi > 0.).then_some(dpi);
-        let mut values: Vec<(String, f32)> = value_names(&self.values).into_iter().zip(
-            self.values.iter().enumerate().map(|(i, value)| {
-                if let (Some(dpi), PluginControl::Slider{control})=(dpi,value)
-                    && self.dpi_starts.contains(&i) {
+        let dpi = (dpi.is_finite() && dpi > 0.).then_some(dpi);
+        let mut values: Vec<(String, f32)> = value_names(&self.values)
+            .into_iter()
+            .zip(self.values.iter().enumerate().map(|(i, value)| {
+                if let (Some(dpi), PluginControl::Slider { control }) = (dpi, value)
+                    && self.dpi_starts.contains(&i)
+                {
                     return control.stepped(dpi);
                 }
                 value.number()
-            })).collect();
+            }))
+            .collect();
         values.extend(self.touch.map(|t| t.starting(width, height)).unwrap_or_default());
         values
     }
@@ -267,8 +270,7 @@ fn make(
     def: &LayerFilterDef,
 ) -> Option<LayerFilterProgram> {
     let keys = def.keys();
-    let read =
-        if def.editor.is_some() { menrva_gpu::read_layer_table_filter } else { menrva_gpu::read_layer_filter };
+    let read = if def.editor.is_some() { menrva_gpu::read_layer_table_filter } else { menrva_gpu::read_layer_filter };
     let code = match read(&def.text, &keys) {
         Ok(code) => code,
         Err(why) => {
@@ -488,7 +490,9 @@ impl CanvasSession {
         let Some(def) = def else { return 0 };
         let id = self
             .change(NEW_STEP, |d| {
-                if !d.has_room(1) { return None; }
+                if !d.has_room(1) {
+                    return None;
+                }
                 // Read the actual document owner at the creation transaction boundary.
                 let mut filter = LayerFilter::new(&id, def.starting(d.width(), d.height(), d.dpi));
                 for (key, numbers) in def.editor.map(FilterEditor::starting).unwrap_or_default() {
@@ -542,13 +546,17 @@ impl CanvasSession {
 
 /// `edit` open in the app's `editor` on its layer, which keeps `filter`: its curves as the layer
 /// keeps them, or the library's gradient with its stops chosen (the first, with none).
-fn gradient_preset_index(list:&[crate::gradients::GradientInfo],filter:&LayerFilter)->Option<usize>{
-    let kept=filter.table("gradient").unwrap_or_default();
-    let mode=menrva_engine::tone::GradientInterpolation::from_table(filter.table("gradient.interpolation")).code();
-    list.iter().position(|g|{
-        let stops=crate::gradients::Gradients::map_stops(g);
-        g.interpolation==mode&&stops.len()==kept.len()&&stops.iter().zip(kept).all(|(a,b)|
-            if mode==0{(a-b).abs()<1e-3}else{a.to_bits()==b.to_bits()})
+fn gradient_preset_index(list: &[crate::gradients::GradientInfo], filter: &LayerFilter) -> Option<usize> {
+    let kept = filter.table("gradient").unwrap_or_default();
+    let mode = menrva_engine::tone::GradientInterpolation::from_table(filter.table("gradient.interpolation")).code();
+    list.iter().position(|g| {
+        let stops = crate::gradients::Gradients::map_stops(g);
+        g.interpolation == mode
+            && stops.len() == kept.len()
+            && stops
+                .iter()
+                .zip(kept)
+                .all(|(a, b)| if mode == 0 { (a - b).abs() < 1e-3 } else { a.to_bits() == b.to_bits() })
     })
 }
 fn open_editor(st: &mut State, edit: LayerEdit, editor: FilterEditor, filter: &LayerFilter) {
@@ -562,8 +570,8 @@ fn open_editor(st: &mut State, edit: LayerEdit, editor: FilterEditor, filter: &L
             st.adjust.open_layer_curves(curves);
         }
         FilterEditor::Gradient => {
-            let list=st.adjust.gradient_list();
-            let at=gradient_preset_index(&list,filter).unwrap_or(u32::MAX as usize);
+            let list = st.adjust.gradient_list();
+            let at = gradient_preset_index(&list, filter).unwrap_or(u32::MAX as usize);
             st.adjust.open_layer_gradient(at);
         }
     }
@@ -587,19 +595,28 @@ impl CanvasSession {
 
     /// The filter layer whose gradient is open given `stops` (place, red, green, blue each), shown
     /// at once; false if none is open.
-    pub(crate) fn set_layer_gradient(&self, stops: &[f32],mode:u32) -> bool {
+    pub(crate) fn set_layer_gradient(&self, stops: &[f32], mode: u32) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let Some(layer) = st.filters.layer.as_ref().map(|e| e.layer) else { return false };
         // Stage both keys atomically. Never publish new stops with an old
         // interpolation if a bounded table rejects the edit. Preserve the
         // exact old legacy record (no added key).
-        let Some(mut next)=st.doc.layer(layer).and_then(|l|l.filter.clone())else{return true;};
-        if !next.set_table("gradient",stops){return true;}
-        let mode=menrva_engine::tone::GradientInterpolation::from_code(mode).code();
-        if mode==0{next.tables.remove("gradient.interpolation");}
-        else if !next.set_table("gradient.interpolation",&[mode as f32]){return true;}
-        if !st.doc.put_filter(layer,next){return true;}
+        let Some(mut next) = st.doc.layer(layer).and_then(|l| l.filter.clone()) else {
+            return true;
+        };
+        if !next.set_table("gradient", stops) {
+            return true;
+        }
+        let mode = menrva_engine::tone::GradientInterpolation::from_code(mode).code();
+        if mode == 0 {
+            next.tables.remove("gradient.interpolation");
+        } else if !next.set_table("gradient.interpolation", &[mode as f32]) {
+            return true;
+        }
+        if !st.doc.put_filter(layer, next) {
+            return true;
+        }
         st.layer_editor_drawn();
         self.shared.frame(st);
         true
@@ -700,28 +717,31 @@ mod tests {
     }
 
     #[test]
-    fn gradient_layer_interpolation_document_roundtrip_and_exact_preset_match(){
-        use crate::gradients::{GradientInfo,GradientStop};
-        let stops=vec![GradientStop{position:0.,rgb:0},GradientStop{position:1.,rgb:0xFFFFFF}];
-        let list=[GradientInfo{name:"Encoded".into(),stops:stops.clone(),interpolation:0},
-            GradientInfo{name:"Perceptual".into(),stops,interpolation:2}];
-        let mut d=Document::new(8,8);
-        let id=d.add_filter_layer(LayerFilter::new("fixture.gradient",[]),"Gradient");
-        let numbers=crate::gradients::Gradients::map_stops(&list[1]);
-        assert!(d.set_filter_table(id,"gradient",&numbers));
-        let old=d.layer(id).unwrap().filter.as_ref().unwrap();
+    fn gradient_layer_interpolation_document_roundtrip_and_exact_preset_match() {
+        use crate::gradients::{GradientInfo, GradientStop};
+        let stops = vec![GradientStop { position: 0., rgb: 0 }, GradientStop { position: 1., rgb: 0xFFFFFF }];
+        let list = [
+            GradientInfo { name: "Encoded".into(), stops: stops.clone(), interpolation: 0 },
+            GradientInfo { name: "Perceptual".into(), stops, interpolation: 2 },
+        ];
+        let mut d = Document::new(8, 8);
+        let id = d.add_filter_layer(LayerFilter::new("fixture.gradient", []), "Gradient");
+        let numbers = crate::gradients::Gradients::map_stops(&list[1]);
+        assert!(d.set_filter_table(id, "gradient", &numbers));
+        let old = d.layer(id).unwrap().filter.as_ref().unwrap();
         assert!(old.table("gradient.interpolation").is_none());
-        assert_eq!(gradient_preset_index(&list,old),Some(0));
-        assert!(d.set_filter_table(id,"gradient.interpolation",&[2.]));
-        let saved=serde_json::to_string(&d).unwrap();
-        let again:Document=serde_json::from_str(&saved).unwrap();
-        let filter=again.layer(id).unwrap().filter.as_ref().unwrap();
-        assert_eq!(filter.table("gradient"),Some(numbers.as_slice()));
-        assert_eq!(filter.table("gradient.interpolation"),Some(&[2.][..]));
-        assert_eq!(gradient_preset_index(&list,filter),Some(1));
-        assert_eq!(gradient_preset_index(&list[..1],filter),None);
-        let mut changed=filter.clone();assert!(changed.set_table("gradient.interpolation",&[1.]));
-        assert_eq!(gradient_preset_index(&list,&changed),None);
+        assert_eq!(gradient_preset_index(&list, old), Some(0));
+        assert!(d.set_filter_table(id, "gradient.interpolation", &[2.]));
+        let saved = serde_json::to_string(&d).unwrap();
+        let again: Document = serde_json::from_str(&saved).unwrap();
+        let filter = again.layer(id).unwrap().filter.as_ref().unwrap();
+        assert_eq!(filter.table("gradient"), Some(numbers.as_slice()));
+        assert_eq!(filter.table("gradient.interpolation"), Some(&[2.][..]));
+        assert_eq!(gradient_preset_index(&list, filter), Some(1));
+        assert_eq!(gradient_preset_index(&list[..1], filter), None);
+        let mut changed = filter.clone();
+        assert!(changed.set_table("gradient.interpolation", &[1.]));
+        assert_eq!(gradient_preset_index(&list, &changed), None);
     }
 
     #[test]
@@ -738,49 +758,89 @@ mod tests {
     }
 
     #[test]
-    fn issue_628_new_filter_defaults_from_actual_document_dpi_not_reopen_or_edit(){
-        use crate::plugin_file::tests::{two_filter_layers,pack,WARM,SMEAR};
-        use crate::history_size_tests::{gpu,new_canvas,opened,folder,text};
-        let Some(gpu)=gpu() else {eprintln!("SKIPPED DPI native GPU");return};
-        let dir=folder("live-filter-dpi-plugin");let save=folder("live-filter-dpi-save");
-        let plugins=crate::Plugins::with_bundled(text(&dir));
+    fn issue_628_new_filter_defaults_from_actual_document_dpi_not_reopen_or_edit() {
+        use crate::history_size_tests::{folder, gpu, new_canvas, opened, text};
+        use crate::plugin_file::tests::{SMEAR, WARM, pack, two_filter_layers};
+        let Some(gpu) = gpu() else {
+            eprintln!("SKIPPED DPI native GPU");
+            return;
+        };
+        let dir = folder("live-filter-dpi-plugin");
+        let save = folder("live-filter-dpi-save");
+        let plugins = crate::Plugins::with_bundled(text(&dir));
         // This locally authored test plugin is intentionally enabled in its isolated store.
         assert!(plugins.set_restricted(false));
-        let (mut manifest,_)=two_filter_layers("org.example.dpi");
-        manifest["compat"]["procraft"]["interface"]=serde_json::json!(26);
-        manifest["filters"][0]["values"][0]=serde_json::json!({"key":"value","type":"slider","label":"DPI","least":72,"most":1200,"step":12,"starts":600,"starts_from":"document_dpi"});
-        let bytes=pack(&manifest,&[("filters/warm.wgsl",WARM.as_bytes()),("filters/smear.wgsl",SMEAR.as_bytes())]);
-        assert_eq!(plugins.install(bytes),None);assert!(plugins.set_on("org.example.dpi".into(),true));
-        let s=new_canvas(&gpu,32,32);s.use_plugins(Arc::clone(&plugins));
-        let name="org.example.dpi.warm";let defs=plugins.layer_filter_defs();let d=&defs[name];
-        for invalid in [0.,-1.,f32::NAN,f32::INFINITY]{assert_eq!(d.starting(32,32,invalid)[0].1,600.);}
-        assert_eq!(d.starting(32,32,6000.)[0].1,1200.);
-        assert_eq!(d.starting(32,32,1.)[0].1,72.);
-        let value=|s:&CanvasSession,id:u64|s.shared.lock().doc.layer(LayerId(id)).unwrap().filter.as_ref().unwrap().value("value").unwrap();
-        assert!(s.set_dpi(303.));let a=s.add_filter_layer(name.into());assert_ne!(a,0);assert_eq!(value(&s,a),300.);
-        assert!(s.filter_layer_settings());assert_eq!(s.adjustment_shown().plugin.unwrap().controls[0].number(),300.);
+        let (mut manifest, _) = two_filter_layers("org.example.dpi");
+        manifest["compat"]["procraft"]["interface"] = serde_json::json!(26);
+        manifest["filters"][0]["values"][0] = serde_json::json!({"key":"value","type":"slider","label":"DPI","least":72,"most":1200,"step":12,"starts":600,"starts_from":"document_dpi"});
+        let bytes =
+            pack(&manifest, &[("filters/warm.wgsl", WARM.as_bytes()), ("filters/smear.wgsl", SMEAR.as_bytes())]);
+        assert_eq!(plugins.install(bytes), None);
+        assert!(plugins.set_on("org.example.dpi".into(), true));
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        let name = "org.example.dpi.warm";
+        let defs = plugins.layer_filter_defs();
+        let d = &defs[name];
+        for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(d.starting(32, 32, invalid)[0].1, 600.);
+        }
+        assert_eq!(d.starting(32, 32, 6000.)[0].1, 1200.);
+        assert_eq!(d.starting(32, 32, 1.)[0].1, 72.);
+        let value = |s: &CanvasSession, id: u64| {
+            s.shared.lock().doc.layer(LayerId(id)).unwrap().filter.as_ref().unwrap().value("value").unwrap()
+        };
+        assert!(s.set_dpi(303.));
+        let a = s.add_filter_layer(name.into());
+        assert_ne!(a, 0);
+        assert_eq!(value(&s, a), 300.);
+        assert!(s.filter_layer_settings());
+        assert_eq!(s.adjustment_shown().plugin.unwrap().controls[0].number(), 300.);
         assert!(s.adjustment_end(true));
-        assert!(s.set_dpi(612.));assert_eq!(value(&s,a),300.,"existing filter is not DPI-bound");
-        let b=s.add_filter_layer(name.into());assert_ne!(b,0);assert_eq!(value(&s,b),612.);
-        assert!(s.filter_layer_settings());assert_eq!(s.plugin_filter_slider(format!("{name}.value"),408.,false),Some(408.));
-        assert!(s.adjustment_end(true));assert_eq!(value(&s,b),408.);
+        assert!(s.set_dpi(612.));
+        assert_eq!(value(&s, a), 300., "existing filter is not DPI-bound");
+        let b = s.add_filter_layer(name.into());
+        assert_ne!(b, 0);
+        assert_eq!(value(&s, b), 612.);
+        assert!(s.filter_layer_settings());
+        assert_eq!(s.plugin_filter_slider(format!("{name}.value"), 408., false), Some(408.));
+        assert!(s.adjustment_end(true));
+        assert_eq!(value(&s, b), 408.);
         // Legacy stepped f32 values can differ by one ULP from decimal 0.5.
         // Require the exact existing manifest-derived value and its persistence.
-        let legacy="org.example.dpi.smear";
-        let legacy_default=defs[legacy].starting(32,32,303.)[0].1;
-        assert!((legacy_default-0.5).abs()<1e-6);
-        assert_eq!(defs[legacy].starting(32,32,900.)[0].1,legacy_default);
-        let c=s.add_filter_layer(legacy.into());assert_ne!(c,0);assert_eq!(value(&s,c),legacy_default,"legacy fixed number unchanged");
-        assert!(s.set_dpi(900.));assert_eq!(value(&s,a),300.);assert_eq!(value(&s,b),408.);
-        assert!(s.save_if_idle(text(&save)).unwrap());let again=opened(&save,&gpu);again.use_plugins(Arc::clone(&plugins));
-        assert_eq!(value(&again,a),300.);assert_eq!(value(&again,b),408.);assert_eq!(value(&again,c),legacy_default);
-        assert!(again.select_layer(b));assert!(again.filter_layer_settings());
-        assert_eq!(again.adjustment_shown().plugin.unwrap().controls[0].number(),408.);
-        assert!(again.adjustment_end(false));assert_eq!(value(&again,b),408.);
-        let fresh=again.add_filter_layer(name.into());assert_ne!(fresh,0);assert_eq!(value(&again,fresh),900.);
-        assert_eq!(gpu.errors(),0);drop(again);drop(s);drop(plugins);
-        std::fs::remove_dir_all(dir).unwrap();std::fs::remove_dir_all(save).unwrap();
-        eprintln!("FILTER DPI NATIVE EXECUTED: actual plugin, create snap/clamp, unchanged legacy, user edit, save/reopen, later create");
+        let legacy = "org.example.dpi.smear";
+        let legacy_default = defs[legacy].starting(32, 32, 303.)[0].1;
+        assert!((legacy_default - 0.5).abs() < 1e-6);
+        assert_eq!(defs[legacy].starting(32, 32, 900.)[0].1, legacy_default);
+        let c = s.add_filter_layer(legacy.into());
+        assert_ne!(c, 0);
+        assert_eq!(value(&s, c), legacy_default, "legacy fixed number unchanged");
+        assert!(s.set_dpi(900.));
+        assert_eq!(value(&s, a), 300.);
+        assert_eq!(value(&s, b), 408.);
+        assert!(s.save_if_idle(text(&save)).unwrap());
+        let again = opened(&save, &gpu);
+        again.use_plugins(Arc::clone(&plugins));
+        assert_eq!(value(&again, a), 300.);
+        assert_eq!(value(&again, b), 408.);
+        assert_eq!(value(&again, c), legacy_default);
+        assert!(again.select_layer(b));
+        assert!(again.filter_layer_settings());
+        assert_eq!(again.adjustment_shown().plugin.unwrap().controls[0].number(), 408.);
+        assert!(again.adjustment_end(false));
+        assert_eq!(value(&again, b), 408.);
+        let fresh = again.add_filter_layer(name.into());
+        assert_ne!(fresh, 0);
+        assert_eq!(value(&again, fresh), 900.);
+        assert_eq!(gpu.errors(), 0);
+        drop(again);
+        drop(s);
+        drop(plugins);
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(save).unwrap();
+        eprintln!(
+            "FILTER DPI NATIVE EXECUTED: actual plugin, create snap/clamp, unchanged legacy, user edit, save/reopen, later create"
+        );
     }
 
     #[test]

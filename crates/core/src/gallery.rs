@@ -63,9 +63,9 @@ fn making_run(dir: &Path) -> Option<String> {
 
 /// Whether the folder `dir` is noted as being made (see [`MAKING`]).
 fn being_made(dir: &Path) -> bool {
-    [MAKING, IMPORTING].iter().any(|name| {
-        !matches!(fs::symlink_metadata(dir.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    })
+    [MAKING, IMPORTING]
+        .iter()
+        .any(|name| !matches!(fs::symlink_metadata(dir.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether a run of the app holds the import's note in `dir` now (see [`Importing::begin`]): the
@@ -916,7 +916,9 @@ pub(crate) mod listing_hook {
     pub(crate) fn with_missing<T>(at: &Path, name: &OsStr, run: impl FnOnce() -> T) -> T {
         struct Clear(Option<(PathBuf, OsString)>);
         impl Drop for Clear {
-            fn drop(&mut self) { MISSING.with(|s| *s.borrow_mut() = self.0.take()); }
+            fn drop(&mut self) {
+                MISSING.with(|s| *s.borrow_mut() = self.0.take());
+            }
         }
         let old = MISSING.with(|s| s.replace(Some((at.to_path_buf(), name.to_os_string()))));
         let _clear = Clear(old);
@@ -925,7 +927,13 @@ pub(crate) mod listing_hook {
 
     pub(crate) fn after_inventory<T>(at: &Path, change: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
         struct Reset;
-        impl Drop for Reset { fn drop(&mut self) { AFTER_INVENTORY.with(|s| { s.borrow_mut().take(); }); } }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_INVENTORY.with(|s| {
+                    s.borrow_mut().take();
+                });
+            }
+        }
         AFTER_INVENTORY.with(|s| *s.borrow_mut() = Some((at.to_path_buf(), Box::new(change))));
         let _reset = Reset;
         run()
@@ -934,7 +942,13 @@ pub(crate) mod listing_hook {
     #[cfg(unix)]
     pub(crate) fn after_order_stage<T>(at: &Path, change: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
         struct Reset;
-        impl Drop for Reset { fn drop(&mut self) { AFTER_ORDER_STAGE.with(|s| { s.borrow_mut().take(); }); } }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_ORDER_STAGE.with(|s| {
+                    s.borrow_mut().take();
+                });
+            }
+        }
         AFTER_ORDER_STAGE.with(|s| *s.borrow_mut() = Some((at.to_path_buf(), Box::new(change))));
         let _reset = Reset;
         run()
@@ -946,7 +960,9 @@ pub(crate) mod listing_hook {
             let mut slot = s.borrow_mut();
             if slot.as_ref().is_some_and(|(folder, _)| folder == at) { slot.take().map(|(_, f)| f) } else { None }
         });
-        if let Some(change) = change { change(); }
+        if let Some(change) = change {
+            change();
+        }
     }
 
     pub(super) fn inventoried(at: &Path) {
@@ -954,11 +970,15 @@ pub(crate) mod listing_hook {
             let mut slot = s.borrow_mut();
             if slot.as_ref().is_some_and(|(folder, _)| folder == at) { slot.take().map(|(_, f)| f) } else { None }
         });
-        if let Some(change) = change { change(); }
+        if let Some(change) = change {
+            change();
+        }
     }
 
     pub(super) fn skip(at: &Path, name: &OsStr) -> bool {
-        MISSING.with(|s| s.borrow().as_ref().is_some_and(|(folder, missing)| folder.as_path() == at && missing.as_os_str() == name))
+        MISSING.with(|s| {
+            s.borrow().as_ref().is_some_and(|(folder, missing)| folder.as_path() == at && missing.as_os_str() == name)
+        })
     }
 }
 
@@ -991,10 +1011,14 @@ fn listing_saved_order(at: &Path) -> Option<Vec<String>> {
             const LIMIT: u64 = 16 * 1024 * 1024;
             let file = fs::File::open(at.join(ORDER_FILE)).ok()?;
             let meta = file.metadata().ok()?;
-            if !meta.is_file() || meta.len() > LIMIT { return None; }
+            if !meta.is_file() || meta.len() > LIMIT {
+                return None;
+            }
             let mut text = String::new();
             file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
-            if text.len() as u64 > LIMIT { return None; }
+            if text.len() as u64 > LIMIT {
+                return None;
+            }
             Some(text.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
         }
     }
@@ -1018,7 +1042,9 @@ fn listing_repair_possible(dir: &Path) -> bool {
 /// A malformed named stack may be projected with the fallback label, but not maintained.
 fn listing_stack_named(dir: &Path) -> bool {
     listing_control(&dir.join(STACK_FILE)) == Some(true)
-        && fs::read(dir.join(STACK_FILE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        && fs::read(dir.join(STACK_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .is_some_and(|j| j.get("name").and_then(serde_json::Value::as_str).is_some())
 }
 
@@ -1026,30 +1052,32 @@ fn listing_stack_named(dir: &Path) -> bool {
 /// published artworks need not have their layer trees scanned. A partial root/stack makes that
 /// whole listing observational, before any pruning, recovery or order-file update starts.
 fn listing_inputs_complete(at: &Path, listed: &ListingFolders, top: bool) -> bool {
-    listed.complete && listing_saved_order(at).is_some() && listed.dirs.iter().all(|dir| {
-        let Some((artwork, stack)) = listing_controls(dir) else { return false };
-        if artwork {
-            return true;
-        }
-        if top && stack {
-            return listing_inputs_complete(dir, &listing_folders(dir), false);
-        }
-        if stack {
-            return true; // nested stacks are not listed/repaired as artworks
-        }
-        if !listing_repair_possible(dir) {
-            return false;
-        }
-        // A missing name file can be repaired on a complete direct container. If it does hold
-        // artworks, its subsequent child listing must also be complete before naming it.
-        if top {
-            let children = listing_folders(dir);
-            if children.dirs.iter().any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork)) {
-                return listing_inputs_complete(dir, &children, false);
+    listed.complete
+        && listing_saved_order(at).is_some()
+        && listed.dirs.iter().all(|dir| {
+            let Some((artwork, stack)) = listing_controls(dir) else { return false };
+            if artwork {
+                return true;
             }
-        }
-        true
-    })
+            if top && stack {
+                return listing_inputs_complete(dir, &listing_folders(dir), false);
+            }
+            if stack {
+                return true; // nested stacks are not listed/repaired as artworks
+            }
+            if !listing_repair_possible(dir) {
+                return false;
+            }
+            // A missing name file can be repaired on a complete direct container. If it does hold
+            // artworks, its subsequent child listing must also be complete before naming it.
+            if top {
+                let children = listing_folders(dir);
+                if children.dirs.iter().any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork)) {
+                    return listing_inputs_complete(dir, &children, false);
+                }
+            }
+            true
+        })
 }
 
 /// A folder name no other has: 128 random bits written as a UUID.
@@ -1103,7 +1131,9 @@ impl DuplicateDir {
             use std::os::unix::fs::MetadataExt as _;
             let file = fs::File::open(path)?;
             let meta = file.metadata()?;
-            if !meta.is_dir() || meta.ino() == 0 { return Err(duplicate_error("duplicate identity unavailable")); }
+            if !meta.is_dir() || meta.ino() == 0 {
+                return Err(duplicate_error("duplicate identity unavailable"));
+            }
             Self { path: path.to_path_buf(), key: (meta.dev(), meta.ino()), _file: file }
         };
         #[cfg(windows)]
@@ -1119,11 +1149,15 @@ impl DuplicateDir {
 
     fn verify(&self) -> std::io::Result<()> {
         let meta = fs::symlink_metadata(&self.path)?;
-        if !meta.file_type().is_dir() { return Err(duplicate_error("duplicate folder changed")); }
+        if !meta.file_type().is_dir() {
+            return Err(duplicate_error("duplicate folder changed"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            if (meta.dev(), meta.ino()) != self.key { return Err(duplicate_error("duplicate folder changed")); }
+            if (meta.dev(), meta.ino()) != self.key {
+                return Err(duplicate_error("duplicate folder changed"));
+            }
         }
         #[cfg(windows)]
         {
@@ -1165,14 +1199,19 @@ impl DuplicateStamp {
             return Err(duplicate_error("duplicate source contains a reparse point"));
         }
         Ok(Self {
-            directory: meta.is_dir(), size: meta.len(), modified: meta.modified()?, created: meta.created().ok(),
+            directory: meta.is_dir(),
+            size: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
             #[cfg(unix)]
             key: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
             #[cfg(windows)]
             key: (meta.file_attributes(), meta.creation_time(), meta.last_write_time()),
         })
     }
-    fn read(path: &Path) -> std::io::Result<Self> { Self::from(fs::symlink_metadata(path)?) }
+    fn read(path: &Path) -> std::io::Result<Self> {
+        Self::from(fs::symlink_metadata(path)?)
+    }
 }
 
 type DuplicateInventory = Vec<(PathBuf, DuplicateStamp)>;
@@ -1187,8 +1226,9 @@ fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::i
             let entry = entry?;
             let name = entry.file_name();
             let kind = entry.file_type()?;
-            if !destination && (name == UNSAVED || (kind.is_dir()
-                && crate::previous::is_version_folder(&name.to_string_lossy()))) {
+            if !destination
+                && (name == UNSAVED || (kind.is_dir() && crate::previous::is_version_folder(&name.to_string_lossy())))
+            {
                 continue;
             }
             if name == MAKING || name == IMPORTING {
@@ -1199,7 +1239,9 @@ fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::i
             }
             let child = rel.join(name);
             let stamp = DuplicateStamp::read(&root.join(&child))?;
-            if stamp.directory { look.push(child.clone()); }
+            if stamp.directory {
+                look.push(child.clone());
+            }
             out.push((child, stamp));
         }
     }
@@ -1215,9 +1257,13 @@ struct DuplicateArtwork {
 impl DuplicateArtwork {
     fn capture(path: &Path) -> std::io::Result<Self> {
         let dir = DuplicateDir::capture(path)?;
-        if being_made(path) || crate::project::being_saved(path) || crate::folders::is_open(path)
-            || !regular_duplicate_file(&path.join(ARTWORK_FILE)) || read_artwork(path).is_none()
-            || !duplicate_missing(&path.join(STACK_FILE)) {
+        if being_made(path)
+            || crate::project::being_saved(path)
+            || crate::folders::is_open(path)
+            || !regular_duplicate_file(&path.join(ARTWORK_FILE))
+            || read_artwork(path).is_none()
+            || !duplicate_missing(&path.join(STACK_FILE))
+        {
             return Err(duplicate_error("duplicate requires a closed published artwork"));
         }
         let files = duplicate_inventory(path, false, false)?;
@@ -1228,8 +1274,10 @@ impl DuplicateArtwork {
 
     fn verify(&self) -> std::io::Result<()> {
         self.dir.verify()?;
-        if being_made(&self.dir.path) || crate::project::being_saved(&self.dir.path)
-            || crate::folders::is_open(&self.dir.path) || !regular_duplicate_file(&self.dir.path.join(ARTWORK_FILE))
+        if being_made(&self.dir.path)
+            || crate::project::being_saved(&self.dir.path)
+            || crate::folders::is_open(&self.dir.path)
+            || !regular_duplicate_file(&self.dir.path.join(ARTWORK_FILE))
             || duplicate_inventory(&self.dir.path, false, false)? != self.files
         {
             return Err(duplicate_error("duplicate artwork changed"));
@@ -1248,14 +1296,18 @@ impl DuplicateArtwork {
             }
             let mut buffer = vec![0u8; 128 * 1024];
             // An artwork document is written only after all its other files succeed.
-            for (rel, expected) in self.files.iter().filter(|(p, s)| !s.directory && p.as_path() != Path::new(ARTWORK_FILE))
+            for (rel, expected) in self
+                .files
+                .iter()
+                .filter(|(p, s)| !s.directory && p.as_path() != Path::new(ARTWORK_FILE))
                 .chain(self.files.iter().filter(|(p, s)| !s.directory && p.as_path() == Path::new(ARTWORK_FILE)))
             {
                 destination.verify()?;
                 let source = self.dir.path.join(rel);
                 let dest = to.join(rel);
                 let document = rel.as_path() == Path::new(ARTWORK_FILE);
-                let temporary = if document { dest.with_extension(format!("{}.copying", fresh_name())) } else { dest.clone() };
+                let temporary =
+                    if document { dest.with_extension(format!("{}.copying", fresh_name())) } else { dest.clone() };
                 if DuplicateStamp::read(&source)? != *expected {
                     return Err(duplicate_error("duplicate source file changed"));
                 }
@@ -1269,12 +1321,16 @@ impl DuplicateArtwork {
                 let mut left = expected.size;
                 loop {
                     let n = from.read(&mut buffer)?;
-                    if n == 0 { break; }
+                    if n == 0 {
+                        break;
+                    }
                     left = left.checked_sub(n as u64).ok_or_else(|| duplicate_error("duplicate source grew"))?;
                     out.write_all(buffer.get(..n).ok_or_else(|| duplicate_error("invalid duplicate read"))?)?;
                 }
-                if left != 0 || DuplicateStamp::from(from.metadata()?)? != *expected
-                    || DuplicateStamp::read(&source)? != *expected {
+                if left != 0
+                    || DuplicateStamp::from(from.metadata()?)? != *expected
+                    || DuplicateStamp::read(&source)? != *expected
+                {
                     return Err(duplicate_error("duplicate source changed while reading"));
                 }
                 #[cfg(windows)]
@@ -1287,7 +1343,9 @@ impl DuplicateArtwork {
                 owned.verify()?;
                 drop(out);
                 if document {
-                    if !duplicate_missing(&dest) { return Err(duplicate_error("duplicate destination already exists")); }
+                    if !duplicate_missing(&dest) {
+                        return Err(duplicate_error("duplicate destination already exists"));
+                    }
                     // The original and its duplicate retain the same recency, as before.
                     fs::File::options().write(true).open(&temporary)?.set_modified(expected.modified)?;
                     fs::rename(&temporary, &dest)?;
@@ -1296,14 +1354,19 @@ impl DuplicateArtwork {
             self.verify()?;
             destination.verify()?;
             let copied = duplicate_inventory(to, true, own_mark)?;
-            if copied.len() != self.files.len() || copied.iter().zip(&self.files).any(|((p, a), (q, b))|
-                p != q || a.directory != b.directory || (!a.directory && a.size != b.size))
-                || read_artwork_header(to).is_none() {
+            if copied.len() != self.files.len()
+                || copied
+                    .iter()
+                    .zip(&self.files)
+                    .any(|((p, a), (q, b))| p != q || a.directory != b.directory || (!a.directory && a.size != b.size))
+                || read_artwork_header(to).is_none()
+            {
                 return Err(duplicate_error("duplicate destination is incomplete"));
             }
             crate::project::cut_short::step();
             Ok(copied)
-        }).ok_or_else(|| duplicate_error("duplicate source is open"))?
+        })
+        .ok_or_else(|| duplicate_error("duplicate source is open"))?
     }
 }
 
@@ -1334,18 +1397,24 @@ impl DuplicateStage {
         let mut note = match crate::storage::create_new(&mark) {
             Ok(note) => note,
             Err(e) => {
-                if dir.verify().is_ok() { let _ = fs::remove_dir(path); }
+                if dir.verify().is_ok() {
+                    let _ = fs::remove_dir(path);
+                }
                 return Err(e);
             }
         };
-        let written = note.write_all(std::process::id().to_string().as_bytes())
-            .and_then(|()| note.flush()).and_then(|()| note.sync_new(&mark));
+        let written = note
+            .write_all(std::process::id().to_string().as_bytes())
+            .and_then(|()| note.flush())
+            .and_then(|()| note.sync_new(&mark));
         let identity = note.owned_path(&mark);
         drop(note);
         let mark = match (written, identity) {
             (Ok(()), Ok(owned)) => owned,
             (written, identity) => {
-                if let Ok(owned) = identity && dir.verify().is_ok() {
+                if let Ok(owned) = identity
+                    && dir.verify().is_ok()
+                {
                     let _ = owned.remove();
                     let _ = fs::remove_dir(path);
                 }
@@ -1375,7 +1444,9 @@ impl DuplicateStage {
     fn verify(&self) -> std::io::Result<()> {
         self.dir.verify()?;
         self.mark.verify()?;
-        if self.held.is_none() { return Err(duplicate_error("duplicate journal is not held")); }
+        if self.held.is_none() {
+            return Err(duplicate_error("duplicate journal is not held"));
+        }
         Ok(())
     }
 
@@ -1395,7 +1466,9 @@ impl DuplicateStage {
         self.verify()?;
         drop(self.held.take());
         self.mark.remove()?;
-        if being_made(&self.dir.path) { return Err(duplicate_error("duplicate is still hidden")); }
+        if being_made(&self.dir.path) {
+            return Err(duplicate_error("duplicate is still hidden"));
+        }
         Ok(())
     }
 }
@@ -1413,12 +1486,17 @@ struct DuplicateStack {
 }
 
 fn duplicate_stack(path: &Path) -> std::io::Result<DuplicateStack> {
-    if being_made(path) || !regular_duplicate_file(&path.join(STACK_FILE)) || !duplicate_missing(&path.join(ARTWORK_FILE)) {
+    if being_made(path)
+        || !regular_duplicate_file(&path.join(STACK_FILE))
+        || !duplicate_missing(&path.join(ARTWORK_FILE))
+    {
         return Err(duplicate_error("duplicate stack is not a published stack"));
     }
     let name = fs::read(path.join(STACK_FILE))?;
-    if !serde_json::from_slice::<serde_json::Value>(&name).ok()
-        .is_some_and(|j| j.get("name").and_then(serde_json::Value::as_str).is_some()) {
+    if !serde_json::from_slice::<serde_json::Value>(&name)
+        .ok()
+        .is_some_and(|j| j.get("name").and_then(serde_json::Value::as_str).is_some())
+    {
         return Err(duplicate_error("duplicate stack name is not readable"));
     }
     let order = if duplicate_missing(&path.join(ORDER_FILE)) {
@@ -1441,7 +1519,9 @@ fn duplicate_stack(path: &Path) -> std::io::Result<DuplicateStack> {
                 let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
                     return Err(duplicate_error("duplicate stack has an ambiguous member"));
                 };
-                if regular_duplicate_file(&file.join(ARTWORK_FILE)) && let Some(artwork) = read_artwork(&file) {
+                if regular_duplicate_file(&file.join(ARTWORK_FILE))
+                    && let Some(artwork) = read_artwork(&file)
+                {
                     present.push((name.to_owned(), artwork.modified_ms));
                 }
             }
@@ -1451,8 +1531,8 @@ fn duplicate_stack(path: &Path) -> std::io::Result<DuplicateStack> {
     }
     children.sort();
     files.sort();
-    let saved: Vec<String> = order.as_deref().unwrap_or_default().lines()
-        .filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
+    let saved: Vec<String> =
+        order.as_deref().unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
     let shown = arrange(&present, &saved).iter().map(|n| path.join(n)).collect();
     Ok(DuplicateStack { name, order, children, files, shown })
 }
@@ -1476,9 +1556,13 @@ impl DuplicatePlan {
             (Some(Normal(_)), Some(Normal(_)), None) => {
                 let parent = source.parent().ok_or_else(|| duplicate_error("duplicate source parent unavailable"))?;
                 let pin = DuplicateDir::capture(parent)?;
-                if parent.parent() != Some(store.root.as_path()) || being_made(parent)
-                    || !regular_duplicate_file(&parent.join(STACK_FILE)) || !duplicate_missing(&parent.join(ARTWORK_FILE))
-                    || is_deleted(parent) || crate::previous::is_version_folder(&name_of(parent)) {
+                if parent.parent() != Some(store.root.as_path())
+                    || being_made(parent)
+                    || !regular_duplicate_file(&parent.join(STACK_FILE))
+                    || !duplicate_missing(&parent.join(ARTWORK_FILE))
+                    || is_deleted(parent)
+                    || crate::previous::is_version_folder(&name_of(parent))
+                {
                     return Err(duplicate_error("duplicate source is not in a local published stack"));
                 }
                 Some(pin)
@@ -1495,7 +1579,9 @@ impl DuplicatePlan {
             None
         };
         let artworks = if let Some(stack) = &stack {
-            if stack.shown.is_empty() { return Err(duplicate_error("duplicate stack has no published artwork")); }
+            if stack.shown.is_empty() {
+                return Err(duplicate_error("duplicate stack has no published artwork"));
+            }
             stack.shown.iter().map(|p| DuplicateArtwork::capture(p)).collect::<std::io::Result<Vec<_>>>()?
         } else {
             vec![DuplicateArtwork::capture(&source.path)?]
@@ -1513,16 +1599,22 @@ impl DuplicatePlan {
         self.root.verify()?;
         if let Some(parent) = &self.parent {
             parent.verify()?;
-            if being_made(&parent.path) || !regular_duplicate_file(&parent.path.join(STACK_FILE))
-                || !duplicate_missing(&parent.path.join(ARTWORK_FILE)) {
+            if being_made(&parent.path)
+                || !regular_duplicate_file(&parent.path.join(STACK_FILE))
+                || !duplicate_missing(&parent.path.join(ARTWORK_FILE))
+            {
                 return Err(duplicate_error("duplicate parent stack changed"));
             }
         }
         self.source.verify()?;
-        if let Some(stack) = &self.stack && duplicate_stack(&self.source.path)? != *stack {
+        if let Some(stack) = &self.stack
+            && duplicate_stack(&self.source.path)? != *stack
+        {
             return Err(duplicate_error("duplicate stack changed"));
         }
-        for artwork in &self.artworks { artwork.verify()?; }
+        for artwork in &self.artworks {
+            artwork.verify()?;
+        }
         Ok(())
     }
 
@@ -1561,9 +1653,12 @@ impl DuplicatePlan {
             let mut expected: Vec<PathBuf> = made.iter().map(|(at, _)| at.clone()).collect();
             expected.push(stage.dir.path.join(MAKING));
             expected.sort();
-            let mut actual = fs::read_dir(&stage.dir.path)?.map(|e| e.map(|p| p.path())).collect::<std::io::Result<Vec<_>>>()?;
+            let mut actual =
+                fs::read_dir(&stage.dir.path)?.map(|e| e.map(|p| p.path())).collect::<std::io::Result<Vec<_>>>()?;
             actual.sort();
-            if expected != actual { return Err(duplicate_error("duplicate stack has unexpected or missing content")); }
+            if expected != actual {
+                return Err(duplicate_error("duplicate stack has unexpected or missing content"));
+            }
         }
         Ok(())
     }
@@ -1578,7 +1673,9 @@ pub(crate) mod duplicate_hook {
     pub(crate) fn with_child<T>(hook: Hook, run: impl FnOnce() -> T) -> T {
         struct Reset(Option<Hook>);
         impl Drop for Reset {
-            fn drop(&mut self) { CHILD.with(|s| *s.borrow_mut() = self.0.take()); }
+            fn drop(&mut self) {
+                CHILD.with(|s| *s.borrow_mut() = self.0.take());
+            }
         }
         let old = CHILD.with(|s| s.replace(Some(hook)));
         let _reset = Reset(old);
@@ -1586,38 +1683,52 @@ pub(crate) mod duplicate_hook {
     }
     pub(super) fn child(stage: &Path, copied: &Path) {
         CHILD.with(|s| {
-            if let Some(hook) = s.borrow_mut().as_mut() { hook(stage, copied); }
+            if let Some(hook) = s.borrow_mut().as_mut() {
+                hook(stage, copied);
+            }
         });
     }
 }
 
-
-
- // Gallery listing needs only the two dimensions of a saved document.
- // Deserialize discarded fields with the same ordinary JSON scalar/sequence
- // validation as the former Value tree (including number range and nested
- // parse errors), but without allocating all layers, profiles and guides.
- // This is a header read, never admission of a whole saved document.
+// Gallery listing needs only the two dimensions of a saved document.
+// Deserialize discarded fields with the same ordinary JSON scalar/sequence
+// validation as the former Value tree (including number range and nested
+// parse errors), but without allocating all layers, profiles and guides.
+// This is a header read, never admission of a whole saved document.
 struct Discarded;
-impl<'de> serde::Deserialize<'de> for Discarded{
-    fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
-        use serde::de::{MapAccess,SeqAccess,Visitor};
+impl<'de> serde::Deserialize<'de> for Discarded {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
         struct Discard;
-        impl<'de> Visitor<'de> for Discard{
-            type Value=Discarded;
-            fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("a JSON value")}
-            fn visit_unit<E:serde::de::Error>(self)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_bool<E:serde::de::Error>(self,_:bool)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_i64<E:serde::de::Error>(self,_:i64)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_u64<E:serde::de::Error>(self,_:u64)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_f64<E:serde::de::Error>(self,_:f64)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_str<E:serde::de::Error>(self,_:&str)->Result<Self::Value,E>{Ok(Discarded)}
-            fn visit_seq<S:SeqAccess<'de>>(self,mut seq:S)->Result<Self::Value,S::Error>{
-                while seq.next_element::<Discarded>()?.is_some(){}
+        impl<'de> Visitor<'de> for Discard {
+            type Value = Discarded;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(Discarded)
             }
-            fn visit_map<M:MapAccess<'de>>(self,mut map:M)->Result<Self::Value,M::Error>{
-                while map.next_entry::<String,Discarded>()?.is_some(){}
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Discarded)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Discarded)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Discarded)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Discarded)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Discarded)
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                while seq.next_element::<Discarded>()?.is_some() {}
+                Ok(Discarded)
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                while map.next_entry::<String, Discarded>()?.is_some() {}
                 Ok(Discarded)
             }
         }
@@ -1625,35 +1736,54 @@ impl<'de> serde::Deserialize<'de> for Discarded{
     }
 }
 #[derive(Default)]
-struct GalleryDimensions{width:u32,height:u32}
-impl<'de> serde::Deserialize<'de> for GalleryDimensions{
-    fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
-        use serde::de::{MapAccess,SeqAccess,Visitor};
+struct GalleryDimensions {
+    width: u32,
+    height: u32,
+}
+impl<'de> serde::Deserialize<'de> for GalleryDimensions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
         struct Dimensions;
-        impl<'de> Visitor<'de> for Dimensions{
-            type Value=GalleryDimensions;
-            fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("the artwork's document")}
+        impl<'de> Visitor<'de> for Dimensions {
+            type Value = GalleryDimensions;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the artwork's document")
+            }
             // The previous Value projection returned zero dimensions for
             // a non-object document. Keep that discoverability/fallback.
-            fn visit_unit<E:serde::de::Error>(self)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_bool<E:serde::de::Error>(self,_:bool)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_i64<E:serde::de::Error>(self,_:i64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_u64<E:serde::de::Error>(self,_:u64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_f64<E:serde::de::Error>(self,_:f64)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_str<E:serde::de::Error>(self,_:&str)->Result<Self::Value,E>{Ok(GalleryDimensions::default())}
-            fn visit_seq<S:SeqAccess<'de>>(self,mut seq:S)->Result<Self::Value,S::Error>{
-                while seq.next_element::<Discarded>()?.is_some(){}
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(GalleryDimensions::default())
             }
-            fn visit_map<M:MapAccess<'de>>(self,mut map:M)->Result<Self::Value,M::Error>{
-                let mut found=GalleryDimensions::default();
-                while let Some(key)=map.next_key::<String>()?{
-                    match key.as_str(){
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                while seq.next_element::<Discarded>()?.is_some() {}
+                Ok(GalleryDimensions::default())
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut found = GalleryDimensions::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
                         // retain exactly the Value::as_u64 convention,
                         // last repeated field wins, and the old u32 cast.
-                        "width"=>found.width=map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0)as u32,
-                        "height"=>found.height=map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0)as u32,
-                        _=>{map.next_value::<Discarded>()?;}
+                        "width" => found.width = map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0) as u32,
+                        "height" => found.height = map.next_value::<serde_json::Value>()?.as_u64().unwrap_or(0) as u32,
+                        _ => {
+                            map.next_value::<Discarded>()?;
+                        }
                     }
                 }
                 Ok(found)
@@ -1687,9 +1817,8 @@ fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
     let input = std::io::BufReader::new(fs::File::open(&file).ok()?);
     let json: Header = serde_json::from_reader(input).ok()?;
     let raw = json.name.as_str();
-    let generated_untitled = raw.is_some_and(|name| {
-        crate::artwork_title::generated(name, json.generated_untitled_name.as_deref())
-    });
+    let generated_untitled =
+        raw.is_some_and(|name| crate::artwork_title::generated(name, json.generated_untitled_name.as_deref()));
     Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
         name: raw.unwrap_or(crate::tr(UNTITLED)).to_owned(),
@@ -1717,14 +1846,21 @@ fn finish_first_save(dir: &Path) -> bool {
 fn recovery_owned(root: &Path, dir: &Path) -> bool {
     use std::path::Component::Normal;
     let Ok(relative) = dir.strip_prefix(root) else { return false };
-    if !fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir()) { return false; }
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir()) {
+        return false;
+    }
     let mut at = root.to_path_buf();
     for part in relative.components() {
         let Normal(name) = part else { return false };
         at.push(name);
         let Ok(meta) = fs::symlink_metadata(&at) else { return false };
-        if !meta.file_type().is_dir() || is_deleted(&at) || crate::previous::is_version_folder(&name_of(&at))
-            || being_made(&at) || crate::project::being_saved(&at) || crate::folders::is_open(&at) {
+        if !meta.file_type().is_dir()
+            || is_deleted(&at)
+            || crate::previous::is_version_folder(&name_of(&at))
+            || being_made(&at)
+            || crate::project::being_saved(&at)
+            || crate::folders::is_open(&at)
+        {
             return false;
         }
         for name in [ARTWORK_FILE, STACK_FILE] {
@@ -1742,7 +1878,9 @@ fn recovery_owned(root: &Path, dir: &Path) -> bool {
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt as _;
-            if meta.file_attributes() & 0x400 != 0 { return false; }
+            if meta.file_attributes() & 0x400 != 0 {
+                return false;
+            }
         }
     }
     at != root
@@ -1760,14 +1898,24 @@ struct RecoveryInventory {
 impl RecoveryInventory {
     fn capture(at: &Path) -> std::io::Result<Self> {
         let identity = DuplicateStamp::read(at)?;
-        if !identity.directory { return Err(duplicate_error("recovery parent changed")); }
+        if !identity.directory {
+            return Err(duplicate_error("recovery parent changed"));
+        }
         let listed = listing_folders(at);
-        if !listed.complete { return Err(duplicate_error("recovery inventory interrupted")); }
-        let mut children = listed.dirs.into_iter().map(|dir| {
-            let stamp = DuplicateStamp::read(&dir)?;
-            if !stamp.directory { return Err(duplicate_error("recovery child changed")); }
-            Ok((dir, stamp))
-        }).collect::<std::io::Result<Vec<_>>>()?;
+        if !listed.complete {
+            return Err(duplicate_error("recovery inventory interrupted"));
+        }
+        let mut children = listed
+            .dirs
+            .into_iter()
+            .map(|dir| {
+                let stamp = DuplicateStamp::read(&dir)?;
+                if !stamp.directory {
+                    return Err(duplicate_error("recovery child changed"));
+                }
+                Ok((dir, stamp))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
         children.sort_by(|a, b| a.0.cmp(&b.0));
         if DuplicateStamp::read(at)? != identity {
             return Err(duplicate_error("recovery inventory changed"));
@@ -1775,7 +1923,9 @@ impl RecoveryInventory {
         Ok(Self { at: at.to_path_buf(), identity, children })
     }
 
-    fn verify(&self) -> bool { Self::capture(&self.at).is_ok_and(|actual| actual == *self) }
+    fn verify(&self) -> bool {
+        Self::capture(&self.at).is_ok_and(|actual| actual == *self)
+    }
 }
 
 struct RecoveryTarget {
@@ -1785,24 +1935,35 @@ struct RecoveryTarget {
 
 impl RecoveryTarget {
     fn capture(root: &Path, dir: &Path) -> std::io::Result<Self> {
-        if !recovery_owned(root, dir) { return Err(duplicate_error("recovery child is not owned")); }
+        if !recovery_owned(root, dir) {
+            return Err(duplicate_error("recovery child is not owned"));
+        }
         let owned = DuplicateDir::capture(dir)?;
         let mut ancestors = Vec::new();
         let mut parent = dir.parent();
         while let Some(at) = parent {
-            if at == root { break; }
+            if at == root {
+                break;
+            }
             ancestors.push(DuplicateDir::capture(at)?);
             parent = at.parent();
         }
-        if parent != Some(root) { return Err(duplicate_error("recovery parent changed")); }
+        if parent != Some(root) {
+            return Err(duplicate_error("recovery parent changed"));
+        }
         let target = Self { owned, ancestors };
-        if !target.verify(root) { return Err(duplicate_error("recovery identity changed")); }
+        if !target.verify(root) {
+            return Err(duplicate_error("recovery identity changed"));
+        }
         Ok(target)
     }
 
-    fn path(&self) -> &Path { &self.owned.path }
+    fn path(&self) -> &Path {
+        &self.owned.path
+    }
     fn verify(&self, root: &Path) -> bool {
-        self.owned.verify().is_ok() && self.ancestors.iter().all(|p| p.verify().is_ok())
+        self.owned.verify().is_ok()
+            && self.ancestors.iter().all(|p| p.verify().is_ok())
             && recovery_owned(root, self.path())
     }
 }
@@ -1810,15 +1971,21 @@ impl RecoveryTarget {
 /// Eligible evidence, read without promoting a save, renaming a file or inventing a stack name.
 /// Unknown entries or a failed read of a candidate inventory never authorize recovery.
 fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
-    if !listing_repair_possible(dir) { return Err(duplicate_error("incomplete repair inventory")); }
-    if read_artwork(dir).is_some() { return Ok(true); }
+    if !listing_repair_possible(dir) {
+        return Err(duplicate_error("incomplete repair inventory"));
+    }
+    if read_artwork(dir).is_some() {
+        return Ok(true);
+    }
     let mut possible = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| duplicate_error("ambiguous repair file"))?;
         if name.starts_with("artwork.") && name.ends_with(".tmp") {
-            if !entry.file_type()?.is_file() { return Err(duplicate_error("foreign repair file")); }
+            if !entry.file_type()?.is_file() {
+                return Err(duplicate_error("foreign repair file"));
+            }
             possible |= crate::project::whole_document(&entry.path());
         }
     }
@@ -1828,17 +1995,22 @@ fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
 /// A valid direct artwork or a member of a real named direct stack is visible; an interrupted
 /// first save at such a location is repaired in place, as the ordinary Gallery list would do.
 fn recovery_visible_location(root: &Path, dir: &Path) -> bool {
-    let Some(parent) = dir.parent() else { return false; };
-    parent == root || (parent.parent() == Some(root)
-        && listing_controls(parent) == Some((false, true)) && !being_made(parent))
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    parent == root
+        || (parent.parent() == Some(root) && listing_controls(parent) == Some((false, true)) && !being_made(parent))
 }
 
 /// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
 /// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
 /// `artwork.json.damaged`. True if it reads now.
 fn mend_artwork(dir: &Path) -> bool {
-    if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir)
-        || !listing_repair_possible(dir) {
+    if being_made(dir)
+        || crate::project::being_saved(dir)
+        || crate::folders::is_open(dir)
+        || !listing_repair_possible(dir)
+    {
         return false;
     }
     if read_artwork(dir).is_some() || (finish_first_save(dir) && read_artwork(dir).is_some()) {
@@ -1850,24 +2022,33 @@ fn mend_artwork(dir: &Path) -> bool {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .is_some_and(|j| j.get("document").is_some())
     };
-    let left: Option<PathBuf> = fs::read_dir(dir).and_then(|entries| {
-        entries.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()
-    }).ok().and_then(|entries| entries.into_iter().filter(|p| {
-        let name = name_of(p);
-        name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
-    }).max_by_key(|p| modified(p)));
+    let left: Option<PathBuf> = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>())
+        .ok()
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .filter(|p| {
+                    let name = name_of(p);
+                    name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
+                })
+                .max_by_key(|p| modified(p))
+        });
     let Some(left) = left else { return false };
     let file = dir.join(ARTWORK_FILE);
     let damaged = dir.join(format!("{ARTWORK_FILE}.damaged"));
     let moved_aside = if file.exists() {
-        if !regular_duplicate_file(&file) || !duplicate_missing(&damaged)
-            || fs::rename(&file, &damaged).is_err() {
+        if !regular_duplicate_file(&file) || !duplicate_missing(&damaged) || fs::rename(&file, &damaged).is_err() {
             return false;
         }
         true
-    } else { false };
+    } else {
+        false
+    };
     if !duplicate_missing(&file) || fs::rename(&left, &file).is_err() {
-        if moved_aside && duplicate_missing(&file) { let _ = fs::rename(&damaged, &file); }
+        if moved_aside && duplicate_missing(&file) {
+            let _ = fs::rename(&damaged, &file);
+        }
         return false;
     }
     read_artwork(dir).is_some()
@@ -1896,16 +2077,27 @@ impl OrderDirectory {
         if same_file::Handle::from_file(no_delete.try_clone()?)? != pin.key {
             return Err(duplicate_error("ordering folder changed during admission"));
         }
-        Ok(Self { pin, #[cfg(windows)] _no_delete: no_delete })
+        Ok(Self {
+            pin,
+            #[cfg(windows)]
+            _no_delete: no_delete,
+        })
     }
 
-    fn verify(&self) -> std::io::Result<()> { self.pin.verify() }
+    fn verify(&self) -> std::io::Result<()> {
+        self.pin.verify()
+    }
 
     fn regular(&self, name: &str) -> std::io::Result<fs::File> {
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags, openat};
-            Ok(fs::File::from(openat(&self.pin._file, name, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?))
+            Ok(fs::File::from(openat(
+                &self.pin._file,
+                name,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
         }
         #[cfg(windows)]
         {
@@ -1927,9 +2119,17 @@ impl OrderDirectory {
         let file = {
             use std::os::windows::fs::OpenOptionsExt as _;
             self.verify()?;
-            let file = fs::File::options().read(true).write(true).create(true).truncate(false)
-                .share_mode(3).custom_flags(0x0020_0000).open(self.pin.path.join(".gallery-order.lock"))?;
-            if !file.metadata()?.is_file() || file.metadata()?.len() != 0 { return Err(duplicate_error("order lock is not an empty regular file")); }
+            let file = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(3)
+                .custom_flags(0x0020_0000)
+                .open(self.pin.path.join(".gallery-order.lock"))?;
+            if !file.metadata()?.is_file() || file.metadata()?.len() != 0 {
+                return Err(duplicate_error("order lock is not an empty regular file"));
+            }
             DuplicateStamp::from(file.metadata()?)?;
             file
         };
@@ -1965,12 +2165,15 @@ fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
     }
     let mut bytes = Vec::new();
     (&mut file).take(MAX_ORDER + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != stamp.size || DuplicateStamp::from(file.metadata()?)? != stamp
-        || std::str::from_utf8(&bytes).is_err() {
+    if bytes.len() as u64 != stamp.size
+        || DuplicateStamp::from(file.metadata()?)? != stamp
+        || std::str::from_utf8(&bytes).is_err()
+    {
         return Err(duplicate_error("order changed while being read"));
     }
     Ok(Some(OrderFile {
-        stamp, bytes,
+        stamp,
+        bytes,
         #[cfg(windows)]
         identity: same_file::Handle::from_file(file)?,
     }))
@@ -1992,8 +2195,12 @@ impl GalleryMoveSource {
         use std::path::Component::Normal;
         let parent = path.parent().ok_or_else(|| duplicate_error("gallery move source has no container"))?;
         let leaf = path.strip_prefix(parent).ok();
-        if !store.owns_listing(parent) || is_deleted(path)
-            || !leaf.is_some_and(|p| { let mut c = p.components(); matches!((c.next(), c.next()), (Some(Normal(_)), None)) })
+        if !store.owns_listing(parent)
+            || is_deleted(path)
+            || !leaf.is_some_and(|p| {
+                let mut c = p.components();
+                matches!((c.next(), c.next()), (Some(Normal(_)), None))
+            })
         {
             return Err(duplicate_error("gallery move source is not a local direct member"));
         }
@@ -2012,9 +2219,7 @@ impl GalleryMoveSource {
     fn verify(&self) -> std::io::Result<()> {
         self.parent.verify()?;
         self.member.verify()?;
-        if listing_controls(&self.member.path) != Some((!self.stack, self.stack))
-            || being_made(&self.member.path)
-        {
+        if listing_controls(&self.member.path) != Some((!self.stack, self.stack)) || being_made(&self.member.path) {
             return Err(duplicate_error("gallery move source changed kind or is being made"));
         }
         self.parent.verify()
@@ -2037,7 +2242,7 @@ impl GalleryMoveSource {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags};
+    use rustix::fs::{RenameFlags, renameat_with};
     from.verify()?;
     into.verify()?;
     // Pinned rustix 1.1.5 maps NOREPLACE to RENAME_NOREPLACE on Linux/Android
@@ -2059,7 +2264,9 @@ fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &
     // Resolve only the parents, not the destination leaf (which must not exist).
     let wide = |parent: &Path| -> std::io::Result<Vec<u16>> {
         let mut path: Vec<u16> = fs::canonicalize(parent)?.join(leaf).as_os_str().encode_wide().collect();
-        if path.contains(&0) { return Err(duplicate_error("invalid gallery move path")); }
+        if path.contains(&0) {
+            return Err(duplicate_error("invalid gallery move path"));
+        }
         path.push(0);
         Ok(path)
     };
@@ -2093,21 +2300,29 @@ struct OrderMember {
 }
 
 fn order_members(listed: &ListingFolders) -> std::io::Result<std::collections::BTreeMap<String, OrderMember>> {
-    if !listed.complete { return Err(duplicate_error("incomplete order inventory")); }
+    if !listed.complete {
+        return Err(duplicate_error("incomplete order inventory"));
+    }
     let mut members = std::collections::BTreeMap::new();
     for path in &listed.dirs {
         let meta = fs::symlink_metadata(path)?;
-        if !meta.file_type().is_dir() { return Err(duplicate_error("order member changed")); }
+        if !meta.file_type().is_dir() {
+            return Err(duplicate_error("order member changed"));
+        }
         #[cfg(unix)]
         let member = {
             use std::os::unix::fs::MetadataExt as _;
-            if meta.ino() == 0 { return Err(duplicate_error("order member identity unavailable")); }
+            if meta.ino() == 0 {
+                return Err(duplicate_error("order member identity unavailable"));
+            }
             OrderMember { identity: (meta.dev(), meta.ino()) }
         };
         #[cfg(windows)]
         let member = {
             use std::os::windows::fs::MetadataExt as _;
-            if meta.file_attributes() & 0x400 != 0 { return Err(duplicate_error("order member is a reparse point")); }
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(duplicate_error("order member is a reparse point"));
+            }
             OrderMember { identity: (meta.creation_time(), meta.file_attributes()) }
         };
         #[cfg(not(any(unix, windows)))]
@@ -2140,7 +2355,9 @@ impl OrderAdmission {
         Ok(admitted)
     }
 
-    fn dir(&self) -> &OrderDirectory { self.child.as_ref().unwrap_or(&self.root) }
+    fn dir(&self) -> &OrderDirectory {
+        self.child.as_ref().unwrap_or(&self.root)
+    }
     fn verify(&self) -> std::io::Result<()> {
         self.root.verify()?;
         self.dir().verify()
@@ -2151,7 +2368,9 @@ impl OrderAdmission {
         self.verify()
     }
     fn saved_names(&self) -> Vec<String> {
-        self.saved.as_ref().and_then(|f| std::str::from_utf8(&f.bytes).ok())
+        self.saved
+            .as_ref()
+            .and_then(|f| std::str::from_utf8(&f.bytes).ok())
             .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
             .unwrap_or_default()
     }
@@ -2178,20 +2397,31 @@ impl OrderAdmission {
         // The Unix duplicate fd shares the root's open description: explicitly unlock before
         // its retained original fd drops. No nested cross-process lock in the read/projection.
         struct Unlock(fs::File);
-        impl Drop for Unlock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
         let _locked = Unlock(lock);
         self.still_matches(names, pending_old)?;
         let text: String = names.iter().map(|n| format!("{n}\n")).collect();
-        if text.len() > 16 * 1024 * 1024 { return Err(duplicate_error("order exceeds its admission limit")); }
-        if self.saved.as_ref().is_some_and(|s| s.bytes == text.as_bytes()) { return Ok(()); }
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(duplicate_error("order exceeds its admission limit"));
+        }
+        if self.saved.as_ref().is_some_and(|s| s.bytes == text.as_bytes()) {
+            return Ok(());
+        }
         let dir = self.dir();
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
             let temp = format!(".order-{}.tmp", fresh_name());
-            let fd = openat(&dir.pin._file, temp.as_str(),
+            let fd = openat(
+                &dir.pin._file,
+                temp.as_str(),
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR)?;
+                Mode::RUSR | Mode::WUSR,
+            )?;
             let file = fs::File::from(fd);
             let write = crate::storage::write_opened(&dir.pin.path.join(&temp), &file, text.as_bytes());
             #[cfg(test)]
@@ -2201,7 +2431,9 @@ impl OrderAdmission {
                 Ok(DuplicateStamp::from(file.metadata()?)? == DuplicateStamp::from(dir.regular(&temp)?.metadata()?)?)
             };
             let result = write.and_then(|()| self.still_matches(names, pending_old)).and_then(|()| {
-                if !owned()? { return Err(duplicate_error("staged order changed")); }
+                if !owned()? {
+                    return Err(duplicate_error("staged order changed"));
+                }
                 renameat(&dir.pin._file, temp.as_str(), &dir.pin._file, ORDER_FILE).map_err(std::io::Error::from)
             });
             if result.is_err() && owned().unwrap_or(false) {
@@ -2220,7 +2452,9 @@ impl OrderAdmission {
                 owned.verify()?;
                 fs::rename(&temp, dir.pin.path.join(ORDER_FILE))
             });
-            if result.is_err() { let _ = owned.remove(); }
+            if result.is_err() {
+                let _ = owned.remove();
+            }
             result.map_err(crate::storage::noted)
         }
         #[cfg(not(any(unix, windows)))]
@@ -2237,7 +2471,10 @@ impl OrderSnapshot {
     fn commit(&self, names: &[String], pending_old: Option<&str>) -> bool {
         match self.admission.commit(names, pending_old) {
             Ok(()) => true,
-            Err(e) => { log::warn!("keeping gallery order refused: {e}"); false }
+            Err(e) => {
+                log::warn!("keeping gallery order refused: {e}");
+                false
+            }
         }
     }
 }
@@ -2261,8 +2498,10 @@ fn stack_lost_its_name(dir: &Path) -> bool {
     listing_controls(dir) == Some((false, false))
         && !being_made(dir)
         && listing_inputs_complete(dir, &children, false)
-        && children.dirs.iter().any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork)
-            && read_artwork(d).is_some())
+        && children
+            .dirs
+            .iter()
+            .any(|d| listing_controls(d).is_some_and(|(artwork, _)| artwork) && read_artwork(d).is_some())
         && write_stack_name(dir, STACK)
 }
 
@@ -2369,7 +2608,9 @@ impl ArtworkStore {
             let mut parts = p.components();
             matches!((parts.next(), parts.next()), (Some(Normal(_)), None))
         });
-        direct && at.parent() == Some(self.root.as_path()) && !is_deleted(at)
+        direct
+            && at.parent() == Some(self.root.as_path())
+            && !is_deleted(at)
             && listing_controls(at).is_some_and(|(artwork, stack)| !artwork && stack)
             && !being_made(at)
     }
@@ -2389,7 +2630,9 @@ impl ArtworkStore {
             let Ok(entry) = entry else { return false };
             let name = entry.file_name();
             #[cfg(test)]
-            if listing_hook::skip(dir, &name) { return false; }
+            if listing_hook::skip(dir, &name) {
+                return false;
+            }
             let Some(name) = name.to_str() else { return false };
             if !matches!(name, STACK_FILE | ORDER_FILE) || !entry.file_type().is_ok_and(|t| t.is_file()) {
                 return false;
@@ -2397,11 +2640,14 @@ impl ArtworkStore {
             let path = entry.path();
             // Stack metadata is small; never discard unusual/unknown large files or malformed names.
             let cap = if name == STACK_FILE { 1024 * 1024 } else { 16 * 1024 * 1024 };
-            if !entry.metadata().is_ok_and(|m| m.len() <= cap) { return false; }
+            if !entry.metadata().is_ok_and(|m| m.len() <= cap) {
+                return false;
+            }
             let Ok(bytes) = fs::read(&path) else { return false };
             if name == STACK_FILE {
-                if !serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-                    .is_some_and(|j| j.as_object().is_some_and(|o| o.len() == 1 && o.get("name").is_some_and(|n| n.is_string()))) {
+                if !serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|j| {
+                    j.as_object().is_some_and(|o| o.len() == 1 && o.get("name").is_some_and(|n| n.is_string()))
+                }) {
                     return false;
                 }
             } else if std::str::from_utf8(&bytes).is_err() {
@@ -2418,8 +2664,10 @@ impl ArtworkStore {
         files.sort_by_key(|(p, _)| p.file_name().is_some_and(|n| n == STACK_FILE));
         let mut removed = 0;
         for (path, bytes) in &files {
-            if listing_control(path) != Some(true) || fs::read(path).ok().as_ref() != Some(bytes)
-                || fs::remove_file(path).is_err() {
+            if listing_control(path) != Some(true)
+                || fs::read(path).ok().as_ref() != Some(bytes)
+                || fs::remove_file(path).is_err()
+            {
                 break;
             }
             removed += 1;
@@ -2446,17 +2694,24 @@ impl ArtworkStore {
             return (None, false, false);
         }
         let (entries, complete) = self.entries(dir, maintain);
-        let artworks: Vec<GalleryArtwork> = entries.into_iter().filter_map(|e| match e {
-            GalleryEntry::Artwork { artwork } => Some(artwork),
-            GalleryEntry::Stack { .. } => None,
-        }).collect();
+        let artworks: Vec<GalleryArtwork> = entries
+            .into_iter()
+            .filter_map(|e| match e {
+                GalleryEntry::Artwork { artwork } => Some(artwork),
+                GalleryEntry::Stack { .. } => None,
+            })
+            .collect();
         if artworks.is_empty() && !self.keep_empty {
             let removed = maintain && complete && self.prune_empty_stack(dir);
             return (None, complete, removed);
         }
         let json: Option<serde_json::Value> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let name = json.as_ref().and_then(|j| j.get("name")).and_then(serde_json::Value::as_str).unwrap_or(STACK);
-        (Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks }), complete, false)
+        (
+            Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks }),
+            complete,
+            false,
+        )
     }
 
     /// Project real published entries. Only an explicit opened-store list with a complete owned
@@ -2468,12 +2723,16 @@ impl ArtworkStore {
         }
         let mut admission = allow_maintenance.then(|| OrderAdmission::begin(&self.root, at).ok()).flatten();
         let mut listed = listing_folders(at);
-        if admission.as_mut().is_some_and(|a| a.inventory(&listed).is_err()) { admission = None; }
+        if admission.as_mut().is_some_and(|a| a.inventory(&listed).is_err()) {
+            admission = None;
+        }
         #[cfg(test)]
         listing_hook::inventoried(at);
         let top = at == self.root;
         let mut complete = listed.complete && listing_saved_order(at).is_some();
-        if allow_maintenance && admission.as_ref().is_none_or(|a| a.verify().is_err()) { complete = false; }
+        if allow_maintenance && admission.as_ref().is_none_or(|a| a.verify().is_err()) {
+            complete = false;
+        }
         if allow_maintenance && complete {
             complete = listing_inputs_complete(at, &listed, top);
         }
@@ -2497,7 +2756,9 @@ impl ArtworkStore {
                     let (stack, child_complete, removed) = self.read_stack(dir, maintain);
                     complete &= child_complete;
                     read.extend(stack);
-                    if removed { pruned.insert(dir.clone()); }
+                    if removed {
+                        pruned.insert(dir.clone());
+                    }
                 }
                 continue;
             }
@@ -2518,15 +2779,21 @@ impl ArtworkStore {
                 let (stack, child_complete, removed) = self.read_stack(dir, true);
                 complete &= child_complete;
                 read.extend(stack);
-                if removed { pruned.insert(dir.clone()); }
+                if removed {
+                    pruned.insert(dir.clone());
+                }
             }
         }
         listed.dirs.retain(|dir| !pruned.contains(dir));
-        let saved = admission.as_ref().map(OrderAdmission::saved_names)
-            .or_else(|| listing_saved_order(at)).unwrap_or_default();
+        let saved =
+            admission.as_ref().map(OrderAdmission::saved_names).or_else(|| listing_saved_order(at)).unwrap_or_default();
         let order = Self::order_with(&listed.dirs, &read, &saved);
-        if maintain && complete && let Some(admission) = admission {
-            let result = if order != saved { admission.commit(&order, None) } else { admission.still_matches(&order, None) };
+        if maintain
+            && complete
+            && let Some(admission) = admission
+        {
+            let result =
+                if order != saved { admission.commit(&order, None) } else { admission.still_matches(&order, None) };
             if let Err(e) = result {
                 complete = false;
                 log::warn!("keeping gallery order refused: {e}");
@@ -2538,20 +2805,28 @@ impl ArtworkStore {
     /// Full, admitted order for an explicit mutation. An interrupted scan is not an empty gallery.
     fn order(&self, at: &Path) -> Option<OrderSnapshot> {
         let _keeping = keeping();
-        if !self.owns_listing(at) { return None; }
+        if !self.owns_listing(at) {
+            return None;
+        }
         let mut admission = OrderAdmission::begin(&self.root, at).ok()?;
         let listed = listing_folders(at);
         admission.inventory(&listed).ok()?;
         #[cfg(test)]
         listing_hook::inventoried(at);
-        if !listed.dirs.iter().all(|d| listing_controls(d).is_some()) { return None; }
-        let read: Vec<GalleryEntry> = listed.dirs.iter().filter_map(|d| {
-            if listing_controls(d).is_some_and(|(artwork, _)| artwork) {
-                read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })
-            } else {
-                None
-            }
-        }).collect();
+        if !listed.dirs.iter().all(|d| listing_controls(d).is_some()) {
+            return None;
+        }
+        let read: Vec<GalleryEntry> = listed
+            .dirs
+            .iter()
+            .filter_map(|d| {
+                if listing_controls(d).is_some_and(|(artwork, _)| artwork) {
+                    read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })
+                } else {
+                    None
+                }
+            })
+            .collect();
         let names = Self::order_with(&listed.dirs, &read, &admission.saved_names());
         admission.still_matches(&names, None).ok()?;
         Some(OrderSnapshot { admission, names })
@@ -2590,12 +2865,22 @@ impl ArtworkStore {
     pub(crate) fn put_in_place_of(&self, old: &Path, new: &Path) -> bool {
         let _keeping = keeping();
         let at = self.parent_of(old);
-        if new.parent() != Some(at.as_path()) { return false; }
+        if new.parent() != Some(at.as_path()) {
+            return false;
+        }
         let (old, new) = (name_of(old), name_of(new));
-        let Some(before) = self.order(&at) else { return false; };
-        if !before.names.contains(&old) || !before.names.contains(&new) || old == new { return false; }
-        let order: Vec<String> = before.names.iter().filter(|n| **n != new)
-            .map(|n| if *n == old { new.clone() } else { n.clone() }).collect();
+        let Some(before) = self.order(&at) else {
+            return false;
+        };
+        if !before.names.contains(&old) || !before.names.contains(&new) || old == new {
+            return false;
+        }
+        let order: Vec<String> = before
+            .names
+            .iter()
+            .filter(|n| **n != new)
+            .map(|n| if *n == old { new.clone() } else { n.clone() })
+            .collect();
         before.commit(&order, Some(&old))
     }
 
@@ -2603,14 +2888,18 @@ impl ArtworkStore {
     /// first of them, and they keep the gallery's order; with `place`, in the order given.
     fn make_stack(&self, artworks: &[PathBuf], place: Option<&Path>) -> PathBuf {
         let _keeping = keeping();
-        let Some(snapshot) = self.order(&self.root) else { return PathBuf::new(); };
+        let Some(snapshot) = self.order(&self.root) else {
+            return PathBuf::new();
+        };
         let before = &snapshot.names;
         // Empty stack creation remains valid. Every supplied nonempty selection must
         // be an actual, distinct root artwork before creating a new stack.
         let mut sources = Vec::with_capacity(artworks.len());
         let mut admitted = std::collections::HashSet::new();
         for path in artworks {
-            let Ok(source) = GalleryMoveSource::capture(self, path) else { return PathBuf::new(); };
+            let Ok(source) = GalleryMoveSource::capture(self, path) else {
+                return PathBuf::new();
+            };
             if source.stack || source.parent.pin.path != self.root || !admitted.insert(path) {
                 return PathBuf::new();
             }
@@ -2627,13 +2916,24 @@ impl ArtworkStore {
         let dir = self.root.join(fresh_name());
         // named first: artworks moved into a folder without its name file would be out of sight
         // (the storage full: no stack, the artworks left where they are)
-        if snapshot.admission.verify().is_err() || fs::create_dir(&dir).is_err() { return PathBuf::new(); }
-        if !write_stack_name(&dir, STACK) { let _ = fs::remove_dir(&dir); return PathBuf::new(); }
-        let Some(child) = self.order(&dir) else { return dir; };
+        if snapshot.admission.verify().is_err() || fs::create_dir(&dir).is_err() {
+            return PathBuf::new();
+        }
+        if !write_stack_name(&dir, STACK) {
+            let _ = fs::remove_dir(&dir);
+            return PathBuf::new();
+        }
+        let Some(child) = self.order(&dir) else {
+            return dir;
+        };
         let mut taken = Vec::new();
         for source in &sources {
-            if snapshot.admission.verify().is_err() || child.admission.verify().is_err() { break; }
-            if source.move_into(&child.admission).is_ok() { taken.push(name_of(&source.member.path)); }
+            if snapshot.admission.verify().is_err() || child.admission.verify().is_err() {
+                break;
+            }
+            if source.move_into(&child.admission).is_ok() {
+                taken.push(name_of(&source.member.path));
+            }
         }
         let inside: Vec<String> = inside.into_iter().filter(|n| taken.contains(n)).collect();
         child.commit(&inside, None);
@@ -2645,79 +2945,102 @@ impl ArtworkStore {
     }
 }
 
-impl ArtworkStore{
+impl ArtworkStore {
     // Exact local Gallery entry (including a real direct stack), with
     // no symlink parent or changed, hidden or foreign folder.
-    fn earlier_source(&self,dir:&Path)->bool{
-        let Some(parent)=dir.parent()else{return false};
-        let real_dir=|p:&Path|fs::symlink_metadata(p).is_ok_and(|m|m.file_type().is_dir());
-        let regular_file=|p:&Path|fs::symlink_metadata(p).is_ok_and(|m|m.file_type().is_file());
+    fn earlier_source(&self, dir: &Path) -> bool {
+        let Some(parent) = dir.parent() else { return false };
+        let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        let regular_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
         // Only a direct normal child or a normal child of a direct real
         // stack. A lexical ".." can otherwise pass Path::parent checks.
-        let local=dir.strip_prefix(&self.root).ok().is_some_and(|relative|{
+        let local = dir.strip_prefix(&self.root).ok().is_some_and(|relative| {
             use std::path::Component::Normal;
-            let mut parts=relative.components();
-            match(parts.next(),parts.next(),parts.next()){
-                (Some(Normal(_)),None,None)=>parent==self.root.as_path(),
-                (Some(Normal(_)),Some(Normal(_)),None)=>
-                    parent.parent()==Some(self.root.as_path())
-                    &&real_dir(parent)&&regular_file(&parent.join(STACK_FILE)),
-                _=>false,
+            let mut parts = relative.components();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(Normal(_)), None, None) => parent == self.root.as_path(),
+                (Some(Normal(_)), Some(Normal(_)), None) => {
+                    parent.parent() == Some(self.root.as_path())
+                        && real_dir(parent)
+                        && regular_file(&parent.join(STACK_FILE))
+                }
+                _ => false,
             }
         });
-        local&&real_dir(dir)&&regular_file(&dir.join(ARTWORK_FILE))
-            &&!is_deleted(dir)&&!being_made(dir)&&!crate::project::being_saved(dir)
-            &&!crate::previous::is_version_folder(&name_of(dir))&&read_artwork(dir).is_some()
+        local
+            && real_dir(dir)
+            && regular_file(&dir.join(ARTWORK_FILE))
+            && !is_deleted(dir)
+            && !being_made(dir)
+            && !crate::project::being_saved(dir)
+            && !crate::previous::is_version_folder(&name_of(dir))
+            && read_artwork(dir).is_some()
     }
 
-    fn with_closed_earlier_source<T>(&self,dir:&Path,
-        read:impl FnOnce()->Result<T,crate::NativeBackupError>)->Result<T,crate::NativeBackupError>{
+    fn with_closed_earlier_source<T>(
+        &self,
+        dir: &Path,
+        read: impl FnOnce() -> Result<T, crate::NativeBackupError>,
+    ) -> Result<T, crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
         // Source opening lease first, then the established Gallery
         // order/folder lock, same ordering as the existing put_over owner.
-        crate::folders::unless_in_use(dir,||{
-            let _keeping=keeping();
-            if !self.earlier_source(dir){return Err(Error::Invalid("earlier version requires a closed local Gallery artwork".into()));}
+        crate::folders::unless_in_use(dir, || {
+            let _keeping = keeping();
+            if !self.earlier_source(dir) {
+                return Err(Error::Invalid("earlier version requires a closed local Gallery artwork".into()));
+            }
             read()
-        }).ok_or_else(||Error::Invalid("close the artwork before copying its earlier version".into()))?
+        })
+        .ok_or_else(|| Error::Invalid("close the artwork before copying its earlier version".into()))?
     }
 
-    fn copy_earlier_version_inner(&self,dir:&Path,offer:&crate::EarlierCopyOffer)
-        ->Result<String,crate::NativeBackupError>{
+    fn copy_earlier_version_inner(
+        &self,
+        dir: &Path,
+        offer: &crate::EarlierCopyOffer,
+    ) -> Result<String, crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
-        if offer.identity.len()!=64||!offer.identity.bytes().all(|b|b.is_ascii_hexdigit()){
+        if offer.identity.len() != 64 || !offer.identity.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Changed);
         }
-        let parent=self.root.parent().ok_or_else(||Error::Invalid("missing local Gallery parent".into()))?;
+        let parent = self.root.parent().ok_or_else(|| Error::Invalid("missing local Gallery parent".into()))?;
         // Outside the scan/recovery/sweep boundary, yet on the same
         // storage in the normal app. Only our freshly created stage can
         // be removed on error; a cut-short run leaves an unpublished copy.
-        let stage=parent.join(format!(".procraft-earlier-{}",fresh_name()));
+        let stage = parent.join(format!(".procraft-earlier-{}", fresh_name()));
         fs::create_dir(&stage)?;
         struct Stage(PathBuf);
-        impl Drop for Stage{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-        let stage=Stage(stage);
-        let capture=self.with_closed_earlier_source(dir,||
-            crate::project::native_backup::capture_earlier_copy(dir,Some(&stage.0),Some(offer)))?;
-        crate::project::native_backup::verify_earlier_copy(&stage.0,&capture)?;
-        let dest={
-            let _keeping=keeping();
-            let dest_parent=dir.parent().ok_or_else(||Error::Invalid("missing original Gallery parent".into()))?;
-            if !self.earlier_source(dir){return Err(Error::Changed);}
-            let dest=dest_parent.join(fresh_name());
-            match fs::symlink_metadata(&dest){
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
-                Ok(_)=>return Err(Error::Exists),
-                Err(e)=>return Err(e.into()),
+        impl Drop for Stage {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let stage = Stage(stage);
+        let capture = self.with_closed_earlier_source(dir, || {
+            crate::project::native_backup::capture_earlier_copy(dir, Some(&stage.0), Some(offer))
+        })?;
+        crate::project::native_backup::verify_earlier_copy(&stage.0, &capture)?;
+        let dest = {
+            let _keeping = keeping();
+            let dest_parent = dir.parent().ok_or_else(|| Error::Invalid("missing original Gallery parent".into()))?;
+            if !self.earlier_source(dir) {
+                return Err(Error::Changed);
+            }
+            let dest = dest_parent.join(fresh_name());
+            match fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Ok(_) => return Err(Error::Exists),
+                Err(e) => return Err(e.into()),
             }
             // Whole, verified directory published in one move; never writes
             // the old document, history or archive. If storage differs,
             // rename fails and only the new stage is discarded.
-            fs::rename(&stage.0,&dest)?;
-            if let Some(snapshot)=self.order(dest_parent) {
-                let order:Vec<String>=snapshot.names.iter().filter(|n|**n!=name_of(&dest)).cloned().collect();
-                let place=order.iter().position(|n|*n==name_of(dir)).map_or(0,|i|i+1);
-                snapshot.commit(&moved(&order,&name_of(&dest),place as i64), None);
+            fs::rename(&stage.0, &dest)?;
+            if let Some(snapshot) = self.order(dest_parent) {
+                let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&dest)).cloned().collect();
+                let place = order.iter().position(|n| *n == name_of(dir)).map_or(0, |i| i + 1);
+                snapshot.commit(&moved(&order, &name_of(&dest), place as i64), None);
             }
             dest
         };
@@ -2730,58 +3053,65 @@ impl ArtworkStore{
 /// before extraction, and an unknown/stale requested stack is refused.
 impl ArtworkStore {
     pub fn restore_native_backup(
-        &self,archive:&Path,folder:Option<String>,cancelled:&dyn Fn()->bool,progress:&dyn Fn(f32),
-    )->Result<(String,crate::NativeBackupReceipt),crate::NativeBackupError>{
+        &self,
+        archive: &Path,
+        folder: Option<String>,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(f32),
+    ) -> Result<(String, crate::NativeBackupReceipt), crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
-        let invalid=|s:&str|Error::Invalid(s.to_owned());
-        let dest={
-            let _keeping=keeping();
-            let root=fs::canonicalize(&self.root)?;
-            let parent=match folder{
-                Some(name)=>{
-                    let path=PathBuf::from(name);
-                    if !fs::symlink_metadata(&path)?.file_type().is_dir(){
+        let invalid = |s: &str| Error::Invalid(s.to_owned());
+        let dest = {
+            let _keeping = keeping();
+            let root = fs::canonicalize(&self.root)?;
+            let parent = match folder {
+                Some(name) => {
+                    let path = PathBuf::from(name);
+                    if !fs::symlink_metadata(&path)?.file_type().is_dir() {
                         return Err(invalid("requested Gallery stack is not a directory"));
                     }
-                    let path=fs::canonicalize(path)?;
-                    if path.parent()!=Some(root.as_path())||!fs::symlink_metadata(path.join(STACK_FILE))
-                        .is_ok_and(|m|m.file_type().is_file()){
+                    let path = fs::canonicalize(path)?;
+                    if path.parent() != Some(root.as_path())
+                        || !fs::symlink_metadata(path.join(STACK_FILE)).is_ok_and(|m| m.file_type().is_file())
+                    {
                         return Err(invalid("requested Gallery stack is no longer an actual local stack"));
                     }
                     path
                 }
-                None=>root,
+                None => root,
             };
-            let dest=parent.join(fresh_name());
+            let dest = parent.join(fresh_name());
             fs::create_dir(&dest)?;
             dest
         };
-        let importing=Importing::begin(&dest);
-        if importing.held.is_none(){
+        let importing = Importing::begin(&dest);
+        if importing.held.is_none() {
             drop(importing);
-            let _=fs::remove_dir_all(&dest);
+            let _ = fs::remove_dir_all(&dest);
             return Err(invalid("could not hold a fresh Gallery import journal"));
         }
         match crate::project::native_backup::restore_into_new_gallery_folder(
-            archive,&dest,MAKING,cancelled,progress,
-        ){
-            Ok(receipt)=>{
+            archive, &dest, MAKING, cancelled, progress,
+        ) {
+            Ok(receipt) => {
                 importing.done();
-                if being_made(&dest){
+                if being_made(&dest) {
                     // Keep the verified hidden folder, rather than deleting
                     // a successfully restored project if publication fails.
                     return Err(invalid("restored project retained, but the Gallery could not publish it"));
                 }
-                if read_artwork(&dest).is_none(){
+                if read_artwork(&dest).is_none() {
                     return Err(invalid("restored project retained, but the Gallery could not read its header"));
                 }
-                Ok((dest.to_string_lossy().into_owned(),receipt))
+                Ok((dest.to_string_lossy().into_owned(), receipt))
             }
-            Err(e)=>{
+            Err(e) => {
                 drop(importing);
                 // Only our freshly allocated private directory is removed.
                 // The archive, destination stack and old projects are not touched.
-                if let Err(clean)=fs::remove_dir_all(&dest){log::warn!("native backup cleanup: {clean}");}
+                if let Err(clean) = fs::remove_dir_all(&dest) {
+                    log::warn!("native backup cleanup: {clean}");
+                }
                 Err(e)
             }
         }
@@ -2827,7 +3157,8 @@ impl ArtworkStore {
     /// The published artwork changed last, in the gallery or a stack. Always observational,
     /// even on an opened Gallery store (the widget and the action that opens its artwork).
     pub fn most_recent(&self) -> Option<GalleryArtwork> {
-        self.entries(&self.root, false).0
+        self.entries(&self.root, false)
+            .0
             .into_iter()
             .flat_map(|e| match e {
                 GalleryEntry::Artwork { artwork } => vec![artwork],
@@ -2890,21 +3221,23 @@ impl ArtworkStore {
 
     /// Checks the bounded native earlier version, without changing it or
     /// the current artwork. The offer is exact to its copied file bytes.
-    pub fn earlier_copy_offer(&self,dir:String)->Option<crate::EarlierCopyOffer>{
-        let dir=PathBuf::from(dir);
-        self.with_closed_earlier_source(&dir,||{
-            crate::project::native_backup::capture_earlier_copy(&dir,None,None)
-                .map(|c|c.offer)
-        }).ok()
+    pub fn earlier_copy_offer(&self, dir: String) -> Option<crate::EarlierCopyOffer> {
+        let dir = PathBuf::from(dir);
+        self.with_closed_earlier_source(&dir, || {
+            crate::project::native_backup::capture_earlier_copy(&dir, None, None).map(|c| c.offer)
+        })
+        .ok()
     }
 
     /// Make a separately editable Gallery artwork from the earlier version
     /// offered to the user. No in-place version swap, no deletion or
     /// alteration of the original or its earlier folder.
-    pub fn copy_earlier_version(&self,dir:String,offer:crate::EarlierCopyOffer)->Option<String>{
-        self.copy_earlier_version_inner(Path::new(&dir),&offer).inspect_err(|e|{
-            log::warn!("copying an earlier version: {e}");
-        }).ok()
+    pub fn copy_earlier_version(&self, dir: String, offer: crate::EarlierCopyOffer) -> Option<String> {
+        self.copy_earlier_version_inner(Path::new(&dir), &offer)
+            .inspect_err(|e| {
+                log::warn!("copying an earlier version: {e}");
+            })
+            .ok()
     }
 
     /// When the version of the artwork in `dir` its folder held before was kept (milliseconds
@@ -2968,13 +3301,15 @@ impl ArtworkStore {
                 crate::project::write_atomically(&copy.join(ORDER_FILE), |p| {
                     crate::storage::write(p, &text)
                         .map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
-                }).map_err(|e| std::io::Error::other(e.to_string()))?;
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
                 // The stack's name is the LAST file: startup sweep may keep a marked stack
                 // with a name file only after all admitted child bytes and their order are present.
                 crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
                     crate::storage::write(p, &stack.name)
                         .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
-                }).map_err(|e| std::io::Error::other(e.to_string()))?;
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
                 crate::project::cut_short::step();
             }
             Ok(())
@@ -2982,7 +3317,9 @@ impl ArtworkStore {
         if let Err(e) = publishable {
             log::warn!("duplicate refused: {e}");
             stage.discard();
-            if !duplicate_missing(&copy) { return String::new(); }
+            if !duplicate_missing(&copy) {
+                return String::new();
+            }
             return copy.to_string_lossy().into_owned();
         }
         if let Err(e) = stage.publish() {
@@ -3007,9 +3344,15 @@ impl ArtworkStore {
         let _keeping = keeping();
         let dir = PathBuf::from(dir);
         let into = into.map_or_else(|| self.parent_of(&dir), PathBuf::from);
-        let Ok(source) = GalleryMoveSource::capture(self, &dir) else { return; };
-        if source.stack && into != self.root { return; }
-        let Some(snapshot) = self.order(&into) else { return; };
+        let Ok(source) = GalleryMoveSource::capture(self, &dir) else {
+            return;
+        };
+        if source.stack && into != self.root {
+            return;
+        }
+        let Some(snapshot) = self.order(&into) else {
+            return;
+        };
         if let Err(e) = source.move_into(&snapshot.admission) {
             log::warn!("gallery move refused: {e}");
             return;
@@ -3022,16 +3365,28 @@ impl ArtworkStore {
     pub fn put_onto(&self, dir: String, onto: String) {
         let _keeping = keeping();
         let (dir, onto) = (PathBuf::from(dir), PathBuf::from(onto));
-        if dir == onto { return; }
-        let Ok(source) = GalleryMoveSource::capture(self, &dir) else { return; };
-        let Ok(target) = GalleryMoveSource::capture(self, &onto) else { return; };
-        if source.stack || source.parent.pin.path != self.root || target.parent.pin.path != self.root { return; }
+        if dir == onto {
+            return;
+        }
+        let Ok(source) = GalleryMoveSource::capture(self, &dir) else {
+            return;
+        };
+        let Ok(target) = GalleryMoveSource::capture(self, &onto) else {
+            return;
+        };
+        if source.stack || source.parent.pin.path != self.root || target.parent.pin.path != self.root {
+            return;
+        }
         if !target.stack {
             self.make_stack(&[dir, onto.clone()], Some(&onto));
             return;
         }
-        let Some(snapshot) = self.order(&onto) else { return; };
-        if target.verify().is_err() { return; }
+        let Some(snapshot) = self.order(&onto) else {
+            return;
+        };
+        if target.verify().is_err() {
+            return;
+        }
         if let Err(e) = source.move_into(&snapshot.admission) {
             log::warn!("gallery stack drop refused: {e}");
             return;
@@ -3049,9 +3404,12 @@ impl ArtworkStore {
         if let Some(o) = json.as_object_mut() {
             // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
             let old = o.get("name").and_then(serde_json::Value::as_str);
-            let generated = old.is_some_and(|raw| crate::artwork_title::generated(
-                raw, o.get("generated_untitled_name").and_then(serde_json::Value::as_str),
-            ));
+            let generated = old.is_some_and(|raw| {
+                crate::artwork_title::generated(
+                    raw,
+                    o.get("generated_untitled_name").and_then(serde_json::Value::as_str),
+                )
+            });
             if old != Some(name.trim()) || generated {
                 let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
                 o.insert("changes".into(), changes.saturating_add(1).into());
@@ -3082,7 +3440,9 @@ impl ArtworkStore {
     /// new stack, as `stack` makes. Returns its folder.
     pub fn stack_picked(&self, dirs: Vec<String>) -> String {
         let _keeping = keeping();
-        let Some(root_snapshot) = self.order(&self.root) else { return String::new(); };
+        let Some(root_snapshot) = self.order(&self.root) else {
+            return String::new();
+        };
         let order = &root_snapshot.names;
         let wanted: Vec<String> =
             dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
@@ -3090,20 +3450,28 @@ impl ArtworkStore {
         let Some(into) = picked.iter().find(|p| p.join(STACK_FILE).is_file()).cloned() else {
             return self.make_stack(&picked, None).to_string_lossy().into_owned();
         };
-        let Some(into_snapshot) = self.order(&into) else { return String::new(); };
+        let Some(into_snapshot) = self.order(&into) else {
+            return String::new();
+        };
         // Refuse an interrupted source inventory before starting any moves.
         let mut source_orders = std::collections::HashMap::new();
         for p in &picked {
             if *p != into && p.join(STACK_FILE).is_file() {
-                let Some(snapshot) = self.order(p) else { return String::new(); };
+                let Some(snapshot) = self.order(p) else {
+                    return String::new();
+                };
                 source_orders.insert(p.clone(), snapshot);
             }
         }
         // each moved whole or left where it is (a folder of that name there already, or a move
         // that failed): nothing is lost either way
         let take_in = |from: &Path| {
-            if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() { return false; }
-            let Ok(source) = GalleryMoveSource::capture(self, from) else { return false; };
+            if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() {
+                return false;
+            }
+            let Ok(source) = GalleryMoveSource::capture(self, from) else {
+                return false;
+            };
             !source.stack && source.move_into(&into_snapshot.admission).is_ok()
         };
         let mut inside: Vec<String> = Vec::new();
@@ -3111,7 +3479,13 @@ impl ArtworkStore {
             if *p == into {
                 inside.extend(into_snapshot.names.iter().cloned());
             } else if let Some(source) = source_orders.remove(p) {
-                inside.extend(source.names.iter().filter(|name| source.admission.verify().is_ok() && take_in(&p.join(name))).cloned());
+                inside.extend(
+                    source
+                        .names
+                        .iter()
+                        .filter(|name| source.admission.verify().is_ok() && take_in(&p.join(name)))
+                        .cloned(),
+                );
                 drop(source);
                 // Emptied by this explicit move: prune only a verified empty owned stack.
                 self.prune_empty_stack(p);
@@ -3141,17 +3515,28 @@ impl ArtworkStore {
     /// Returns how many it found.
     pub fn recover_lost_artworks(&self) -> u32 {
         let _keeping = keeping();
-        let Ok(root) = DuplicateDir::capture(&self.root) else { return 0; };
+        let Ok(root) = DuplicateDir::capture(&self.root) else {
+            return 0;
+        };
         let visible = || -> Option<std::collections::BTreeSet<PathBuf>> {
             // Deliberately observational: no first-save promotion, marker repair, prune or order
             // write while the inventory is still being discovered.
             let (entries, complete) = self.entries(&self.root, false);
-            complete.then(|| entries.into_iter().flat_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => vec![PathBuf::from(artwork.dir)],
-                GalleryEntry::Stack { artworks, .. } => artworks.into_iter().map(|a| PathBuf::from(a.dir)).collect(),
-            }).collect())
+            complete.then(|| {
+                entries
+                    .into_iter()
+                    .flat_map(|e| match e {
+                        GalleryEntry::Artwork { artwork } => vec![PathBuf::from(artwork.dir)],
+                        GalleryEntry::Stack { artworks, .. } => {
+                            artworks.into_iter().map(|a| PathBuf::from(a.dir)).collect()
+                        }
+                    })
+                    .collect()
+            })
         };
-        let Some(shown) = visible() else { return 0; };
+        let Some(shown) = visible() else {
+            return 0;
+        };
         let mut inventory = Vec::new();
         let mut lost = Vec::<RecoveryTarget>::new();
         let mut in_place = Vec::<RecoveryTarget>::new();
@@ -3159,19 +3544,31 @@ impl ArtworkStore {
         let mut repair_names = std::collections::HashSet::<PathBuf>::new();
         let mut look = vec![(self.root.clone(), 0)];
         while let Some((at, depth)) = look.pop() {
-            let Ok(scan) = RecoveryInventory::capture(&at) else { return 0; };
+            let Ok(scan) = RecoveryInventory::capture(&at) else {
+                return 0;
+            };
             for (dir, _) in &scan.children {
                 // Kept versions, open canvases, active/uncertain import/copy journals and foreign
                 // marker ownership remain excluded, including their descendants.
-                if !recovery_owned(&self.root, dir) { continue; }
-                let candidate = if shown.contains(dir) { true } else {
-                    let Ok(candidate) = recovery_candidate(dir) else { return 0; };
+                if !recovery_owned(&self.root, dir) {
+                    continue;
+                }
+                let candidate = if shown.contains(dir) {
+                    true
+                } else {
+                    let Ok(candidate) = recovery_candidate(dir) else {
+                        return 0;
+                    };
                     candidate
                 };
                 let visible_child_of_unnamed = dir.parent().is_some_and(|p| repair_names.contains(p));
                 if !shown.contains(dir) && candidate && !visible_child_of_unnamed {
-                    let Ok(target) = RecoveryTarget::capture(&self.root, dir) else { return 0; };
-                    let Ok(candidate_inventory) = RecoveryInventory::capture(dir) else { return 0; };
+                    let Ok(target) = RecoveryTarget::capture(&self.root, dir) else {
+                        return 0;
+                    };
+                    let Ok(candidate_inventory) = RecoveryInventory::capture(dir) else {
+                        return 0;
+                    };
                     inventory.push(candidate_inventory);
                     if duplicate_missing(&dir.join(ARTWORK_FILE)) && recovery_visible_location(&self.root, dir) {
                         in_place.push(target);
@@ -3183,25 +3580,35 @@ impl ArtworkStore {
                 // Preserve ordinary missing-name repair rather than stealing children from a
                 // direct stack that would become visible as soon as its marker is restored.
                 if depth == 0 && listing_controls(dir) == Some((false, false)) && !candidate {
-                    let Ok(children) = RecoveryInventory::capture(dir) else { return 0; };
-                    if children.children.iter().any(|(d, _)| recovery_owned(&self.root, d)
-                        && listing_controls(d).is_some_and(|(artwork, _)| artwork)
-                        && read_artwork(d).is_some()) {
-                        let Ok(target) = RecoveryTarget::capture(&self.root, dir) else { return 0; };
+                    let Ok(children) = RecoveryInventory::capture(dir) else {
+                        return 0;
+                    };
+                    if children.children.iter().any(|(d, _)| {
+                        recovery_owned(&self.root, d)
+                            && listing_controls(d).is_some_and(|(artwork, _)| artwork)
+                            && read_artwork(d).is_some()
+                    }) {
+                        let Ok(target) = RecoveryTarget::capture(&self.root, dir) else {
+                            return 0;
+                        };
                         repair_names.insert(dir.clone());
                         unnamed_stacks.push(target);
                     }
                     inventory.push(children);
                 }
-                if depth < 2 { look.push((dir.clone(), depth + 1)); }
+                if depth < 2 {
+                    look.push((dir.clone(), depth + 1));
+                }
             }
             inventory.push(scan);
         }
         // Two completely observational membership projections and complete physical inventories
         // must agree before *any* repair/move or Recovered stack creation. Changed directories and
         // changed parent classification are not evidence that a visible artwork was lost.
-        if root.verify().is_err() || !inventory.iter().all(RecoveryInventory::verify)
-            || visible().as_ref() != Some(&shown) || root.verify().is_err()
+        if root.verify().is_err()
+            || !inventory.iter().all(RecoveryInventory::verify)
+            || visible().as_ref() != Some(&shown)
+            || root.verify().is_err()
             || !lost.iter().chain(&in_place).chain(&unnamed_stacks).all(|c| c.verify(&self.root))
         {
             return 0;
@@ -3216,29 +3623,49 @@ impl ArtworkStore {
                 let _ = mend_artwork(target.path());
             }
         }
-        if lost.is_empty() { return 0; }
-        let stack = self.root.join(fresh_name());
-        // named first: if storage refuses, do not mend or move a lost source.
-        if root.verify().is_err() || fs::create_dir(&stack).is_err() { return 0; }
-        let Ok(destination) = DuplicateDir::capture(&stack) else { return 0; };
-        if !write_stack_name(&stack, RECOVERED) {
-            if destination.verify().is_ok() { let _ = fs::remove_dir(&stack); }
+        if lost.is_empty() {
             return 0;
         }
-        let moved_count = lost.iter().filter(|a| {
-            let source = a.path();
-            let into = stack.join(name_of(source));
-            if root.verify().is_err() || destination.verify().is_err() || !a.verify(&self.root)
-                || (read_artwork(source).is_some() && recovery_visible_location(&self.root, source))
-                || !duplicate_missing(&into) {
-                return false;
+        let stack = self.root.join(fresh_name());
+        // named first: if storage refuses, do not mend or move a lost source.
+        if root.verify().is_err() || fs::create_dir(&stack).is_err() {
+            return 0;
+        }
+        let Ok(destination) = DuplicateDir::capture(&stack) else {
+            return 0;
+        };
+        if !write_stack_name(&stack, RECOVERED) {
+            if destination.verify().is_ok() {
+                let _ = fs::remove_dir(&stack);
             }
-            mend_artwork(source) && root.verify().is_ok() && destination.verify().is_ok()
-                && a.verify(&self.root) && duplicate_missing(&into) && fs::rename(source, into).is_ok()
-        }).count();
+            return 0;
+        }
+        let moved_count = lost
+            .iter()
+            .filter(|a| {
+                let source = a.path();
+                let into = stack.join(name_of(source));
+                if root.verify().is_err()
+                    || destination.verify().is_err()
+                    || !a.verify(&self.root)
+                    || (read_artwork(source).is_some() && recovery_visible_location(&self.root, source))
+                    || !duplicate_missing(&into)
+                {
+                    return false;
+                }
+                mend_artwork(source)
+                    && root.verify().is_ok()
+                    && destination.verify().is_ok()
+                    && a.verify(&self.root)
+                    && duplicate_missing(&into)
+                    && fs::rename(source, into).is_ok()
+            })
+            .count();
         if moved_count == 0 {
             // If still a verified, empty owned stack, the existing nonrecursive prune is safe.
-            if destination.verify().is_ok() { let _ = self.prune_empty_stack(&stack); }
+            if destination.verify().is_ok() {
+                let _ = self.prune_empty_stack(&stack);
+            }
             return 0;
         }
         // first in the gallery
@@ -3299,12 +3726,16 @@ impl ArtworkStore {
         top.sort();
         let mut found = Vec::new();
         for dir in top {
-            if !recovery_owned(&self.root, &dir) { continue; }
+            if !recovery_owned(&self.root, &dir) {
+                continue;
+            }
             if unreadable_artwork(&dir) {
                 found.push(dir);
             } else if read_artwork(&dir).is_none() {
-                let mut inside: Vec<PathBuf> = folders(&dir).into_iter().filter(|d|
-                    recovery_owned(&self.root, d) && unreadable_artwork(d)).collect();
+                let mut inside: Vec<PathBuf> = folders(&dir)
+                    .into_iter()
+                    .filter(|d| recovery_owned(&self.root, d) && unreadable_artwork(d))
+                    .collect();
                 inside.sort();
                 found.extend(inside);
             }
@@ -3552,37 +3983,51 @@ mod tests {
             (rng >> 32) as usize
         };
         for n in 0..250 {
-            let many = next()%150;
-            let present:Vec<_> = (0..many).map(|_| (format!("n{}",next()%110), (next()%11)as i64-5)).collect();
-            let saved:Vec<_> = (0..n).map(|_| format!("n{}",next()%150)).collect();
-            assert_eq!(arrange(&present,&saved),old(&present,&saved),"case {n}");
+            let many = next() % 150;
+            let present: Vec<_> = (0..many).map(|_| (format!("n{}", next() % 110), (next() % 11) as i64 - 5)).collect();
+            let saved: Vec<_> = (0..n).map(|_| format!("n{}", next() % 150)).collect();
+            assert_eq!(arrange(&present, &saved), old(&present, &saved), "case {n}");
         }
         // Large already-arranged galleries perform membership indexing,
         // not N full walks. New unseen documents first by descending
         // time, then precisely the existing order, including repeats and
         // absent (never shown) names; no timing-dependent assertion.
-        let present:Vec<_> = (0..25_000).map(|i|(format!("artwork-{i}"), i as i64)).collect();
-        let mut saved:Vec<_> = (0..24_000).rev().map(|i|format!("artwork-{i}")).collect();
-        saved.extend(["missing".to_owned(),"artwork-0".to_owned(),"artwork-1".to_owned()]);
-        assert_eq!(arrange(&present,&saved),(0..25_000).rev().map(|i|format!("artwork-{i}")).collect::<Vec<_>>());
+        let present: Vec<_> = (0..25_000).map(|i| (format!("artwork-{i}"), i as i64)).collect();
+        let mut saved: Vec<_> = (0..24_000).rev().map(|i| format!("artwork-{i}")).collect();
+        saved.extend(["missing".to_owned(), "artwork-0".to_owned(), "artwork-1".to_owned()]);
+        assert_eq!(arrange(&present, &saved), (0..25_000).rev().map(|i| format!("artwork-{i}")).collect::<Vec<_>>());
     }
 
     #[test]
     fn indexed_gallery_projects_first_matching_entry_even_if_a_name_repeats() {
-        let artwork = |dir:&str,name:&str| GalleryEntry::Artwork { artwork: GalleryArtwork{
-            dir:dir.to_owned(),name:name.to_owned(),generated_untitled:false,width:9,height:12,modified_ms:7,turns:0,
-        }};
-        let read=vec![
-            artwork("/one/a","first"),
-            GalleryEntry::Stack{dir:"/one/stack".into(),name:"Stack".into(),artworks:vec![match artwork("/one/stack/p","Inside"){
-                GalleryEntry::Artwork{artwork}=>artwork,_=>unreachable!(),
-            }]},
-            artwork("/two/a","second"),
-            artwork("/one/b","third"),
+        let artwork = |dir: &str, name: &str| GalleryEntry::Artwork {
+            artwork: GalleryArtwork {
+                dir: dir.to_owned(),
+                name: name.to_owned(),
+                generated_untitled: false,
+                width: 9,
+                height: 12,
+                modified_ms: 7,
+                turns: 0,
+            },
+        };
+        let read = vec![
+            artwork("/one/a", "first"),
+            GalleryEntry::Stack {
+                dir: "/one/stack".into(),
+                name: "Stack".into(),
+                artworks: vec![match artwork("/one/stack/p", "Inside") {
+                    GalleryEntry::Artwork { artwork } => artwork,
+                    _ => unreachable!(),
+                }],
+            },
+            artwork("/two/a", "second"),
+            artwork("/one/b", "third"),
         ];
-        let order=names(&["stack","a","gone","b","a"]);
-        let old:Vec<_>=order.iter().filter_map(|n|read.iter().find(|e|name_of(Path::new(e.dir()))==*n).cloned()).collect();
-        assert_eq!(ordered_entries(read,&order),old);
+        let order = names(&["stack", "a", "gone", "b", "a"]);
+        let old: Vec<_> =
+            order.iter().filter_map(|n| read.iter().find(|e| name_of(Path::new(e.dir())) == *n).cloned()).collect();
+        assert_eq!(ordered_entries(read, &order), old);
     }
 
     #[test]
@@ -3598,18 +4043,25 @@ mod tests {
     }
 
     #[test]
-    fn gallery_header_streams_large_document_without_changing_old_projection(){
-        let root=std::env::temp_dir().join(format!("procraft-header-projection-{}",std::process::id()));
-        let _=fs::remove_dir_all(&root);
-        let store=ArtworkStore::open(root.to_string_lossy().into_owned());
-        let dir=PathBuf::from(store.new_folder(None));
-        let path=dir.join(ARTWORK_FILE);
+    fn gallery_header_streams_large_document_without_changing_old_projection() {
+        let root = std::env::temp_dir().join(format!("procraft-header-projection-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(store.new_folder(None));
+        let path = dir.join(ARTWORK_FILE);
         // Compare to the previous actual projection, including malformed
         // number types/nonobject documents and repeated dimensions.
         #[derive(serde::Deserialize)]
-        struct Old{document:serde_json::Value,#[serde(default)]name:serde_json::Value,#[serde(default)]turns:serde_json::Value}
-        let cases=[
-            r#"{"name":"Art","turns":7,"document":{"width":44,"height":99,"layers":[{"foreign":[1,2,{"x":null}]}]}}"#.to_owned(),
+        struct Old {
+            document: serde_json::Value,
+            #[serde(default)]
+            name: serde_json::Value,
+            #[serde(default)]
+            turns: serde_json::Value,
+        }
+        let cases = [
+            r#"{"name":"Art","turns":7,"document":{"width":44,"height":99,"layers":[{"foreign":[1,2,{"x":null}]}]}}"#
+                .to_owned(),
             r#"{"document":{"width":12,"width":23,"height":-4},"name":null}"#.to_owned(),
             r#"{"document":[1,true,{"x":"\u0041"}],"name":false,"turns":1.0}"#.to_owned(),
             r#"{"document":{"width":1.5,"height":4294967300},"turns":8}"#.to_owned(),
@@ -3618,38 +4070,50 @@ mod tests {
             r#"{"document":{"width":3,"layer":[1,2,]}}"#.to_owned(),
             r#"{"name":"missing document"}"#.to_owned(),
         ];
-        let check=|json:&str|{
-            fs::write(&path,json).unwrap();
-            let old=serde_json::from_str::<Old>(json).ok().map(|h|(
-                h.name.as_str().unwrap_or(crate::tr(UNTITLED)).to_owned(),
-                h.document.get("width").and_then(serde_json::Value::as_u64).unwrap_or(0)as u32,
-                h.document.get("height").and_then(serde_json::Value::as_u64).unwrap_or(0)as u32,
-                h.turns.as_u64().map_or(0,|t|(t%4)as u32)));
-            let actual=read_artwork(&dir).map(|a|(a.name,a.width,a.height,a.turns));
-            assert_eq!(actual,old,"header projection: {:.100}",json);
+        let check = |json: &str| {
+            fs::write(&path, json).unwrap();
+            let old = serde_json::from_str::<Old>(json).ok().map(|h| {
+                (
+                    h.name.as_str().unwrap_or(crate::tr(UNTITLED)).to_owned(),
+                    h.document.get("width").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                    h.document.get("height").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                    h.turns.as_u64().map_or(0, |t| (t % 4) as u32),
+                )
+            });
+            let actual = read_artwork(&dir).map(|a| (a.name, a.width, a.height, a.turns));
+            assert_eq!(actual, old, "header projection: {:.100}", json);
         };
-        for json in cases{check(&json);}
-        let large=format!(r#"{{"name":"Big gallery header","turns":6,"document":{{"width":800,"height":600,"layers":[{}0],"icc":{{"private":"{}"}}}}}}"#,
-            "{\"ignored\":[1,2,3],\"value\":\"test\"},".repeat(30000),"x".repeat(500000));
+        for json in cases {
+            check(&json);
+        }
+        let large = format!(
+            r#"{{"name":"Big gallery header","turns":6,"document":{{"width":800,"height":600,"layers":[{}0],"icc":{{"private":"{}"}}}}}}"#,
+            "{\"ignored\":[1,2,3],\"value\":\"test\"},".repeat(30000),
+            "x".repeat(500000)
+        );
         check(&large);
-        let list=store.list(None);
-        assert!(matches!(list.as_slice(),[GalleryEntry::Artwork{artwork}] if artwork.name=="Big gallery header"&&(artwork.width,artwork.height,artwork.turns)==(800,600,2)));
-        drop(store);fs::remove_dir_all(root).unwrap();
+        let list = store.list(None);
+        assert!(
+            matches!(list.as_slice(),[GalleryEntry::Artwork{artwork}] if artwork.name=="Big gallery header"&&(artwork.width,artwork.height,artwork.turns)==(800,600,2))
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn earlier_copy_source_is_only_normal_local_artwork_or_direct_stack_child(){
-        let outside=std::env::temp_dir().join(format!("procraft-earlier-path-{}",fresh_name()));
-        let root=outside.join("gallery");
+    fn earlier_copy_source_is_only_normal_local_artwork_or_direct_stack_child() {
+        let outside = std::env::temp_dir().join(format!("procraft-earlier-path-{}", fresh_name()));
+        let root = outside.join("gallery");
         fs::create_dir_all(&root).unwrap();
-        let header=r#"{"name":"Known","document":{"width":32,"height":32}}"#;
-        fs::write(outside.join(ARTWORK_FILE),header).unwrap();
-        fs::write(outside.join(STACK_FILE),r#"{"name":"Not local"}"#).unwrap();
-        for p in [outside.join("foreign"),root.join("own"),root.join("stack").join("inside")]{
-            fs::create_dir_all(&p).unwrap();fs::write(p.join(ARTWORK_FILE),header).unwrap();
+        let header = r#"{"name":"Known","document":{"width":32,"height":32}}"#;
+        fs::write(outside.join(ARTWORK_FILE), header).unwrap();
+        fs::write(outside.join(STACK_FILE), r#"{"name":"Not local"}"#).unwrap();
+        for p in [outside.join("foreign"), root.join("own"), root.join("stack").join("inside")] {
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join(ARTWORK_FILE), header).unwrap();
         }
-        fs::write(root.join("stack").join(STACK_FILE),r#"{"name":"Local"}"#).unwrap();
-        let store=ArtworkStore::open(root.to_string_lossy().into_owned());
+        fs::write(root.join("stack").join(STACK_FILE), r#"{"name":"Local"}"#).unwrap();
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
         assert!(store.earlier_source(&root.join("own")));
         assert!(store.earlier_source(&root.join("stack/inside")));
         assert!(!store.earlier_source(&root.join("..")));
@@ -4073,8 +4537,8 @@ mod tests {
         assert_eq!(fs::read(clash.join(ARTWORK_FILE)).unwrap(), a_before);
         assert_eq!(shown(&store, Some(dirs["One"].clone()))[0], "A");
         let nested = target.join(name_of(Path::new(&dirs["Two"])));
-        store.move_entry(dirs["Two"].clone(),0,Some(dirs["One"].clone()));
-        store.put_onto(dirs["Two"].clone(),dirs["One"].clone());
+        store.move_entry(dirs["Two"].clone(), 0, Some(dirs["One"].clone()));
+        store.put_onto(dirs["Two"].clone(), dirs["One"].clone());
         assert!(Path::new(&dirs["Two"]).join(STACK_FILE).is_file());
         assert!(!nested.exists());
         let _ = fs::remove_dir_all(root);
@@ -4083,21 +4547,21 @@ mod tests {
     #[test]
     fn gallery_moves_refuse_foreign_and_stale_member_paths_without_touching_either_tree() {
         let (root, store, dirs) = mixed_gallery();
-        let other = std::env::temp_dir().join(format!("menrva-foreign-move-{}",fresh_name()));
+        let other = std::env::temp_dir().join(format!("menrva-foreign-move-{}", fresh_name()));
         let external = ArtworkStore::open(other.to_string_lossy().into_owned());
-        let foreign = artwork(&external,"Foreign",None);
+        let foreign = artwork(&external, "Foreign", None);
         let path = PathBuf::from(&foreign);
         let before = fs::read(path.join(ARTWORK_FILE)).unwrap();
         let local = PathBuf::from(&dirs["A"]);
         let local_before = fs::read(local.join(ARTWORK_FILE)).unwrap();
-        store.move_entry(foreign.clone(),0,Some(dirs["One"].clone()));
-        store.put_onto(dirs["A"].clone(),foreign.clone());
+        store.move_entry(foreign.clone(), 0, Some(dirs["One"].clone()));
+        store.put_onto(dirs["A"].clone(), foreign.clone());
         assert!(store.stack(vec![foreign.clone()]).is_empty());
-        assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(),before);
-        assert_eq!(fs::read(local.join(ARTWORK_FILE)).unwrap(),local_before);
+        assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(), before);
+        assert_eq!(fs::read(local.join(ARTWORK_FILE)).unwrap(), local_before);
         assert!(!Path::new(&dirs["One"]).join(name_of(&path)).exists());
         let stale = root.join("absent");
-        store.move_entry(stale.to_string_lossy().into_owned(),0,None);
+        store.move_entry(stale.to_string_lossy().into_owned(), 0, None);
         assert!(!stale.exists());
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(other);

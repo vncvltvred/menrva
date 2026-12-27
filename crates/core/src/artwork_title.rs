@@ -27,11 +27,21 @@ pub(crate) fn deserialize_receipt<'de, D: serde::Deserializer<'de>>(d: D) -> Res
         fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
             Ok((!text.trim().is_empty() && text.len() <= 1024).then_some(text))
         }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
         fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
             Ok(None)
@@ -55,17 +65,16 @@ pub(crate) fn display(raw: &str, generated: bool) -> String {
 /// Preserve the historical name normalization at call sites using it. Empty explicitly requests
 /// an unnamed artwork; an authored value identical to the fallback still has authored origin.
 pub(crate) fn normalized(name: &str, fallback: &str) -> (String, bool) {
-    if name.trim().is_empty() {
-        (fallback.to_owned(), true)
-    } else {
-        (name.trim().chars().take(256).collect(), false)
-    }
+    if name.trim().is_empty() { (fallback.to_owned(), true) } else { (name.trim().chars().take(256).collect(), false) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CanvasSession, ThumbnailImage, gallery::{ArtworkStore, GalleryEntry}};
+    use crate::{
+        CanvasSession, ThumbnailImage,
+        gallery::{ArtworkStore, GalleryEntry},
+    };
     use serde_json::Value;
     use std::{fs, path::Path, sync::Arc};
 
@@ -82,10 +91,14 @@ mod tests {
     }
 
     fn shown(store: &ArtworkStore, dir: &str) -> crate::gallery::GalleryArtwork {
-        store.list(None).into_iter().find_map(|e| match e {
-            GalleryEntry::Artwork { artwork } if artwork.dir == dir => Some(artwork),
-            _ => None,
-        }).expect("published title fixture")
+        store
+            .list(None)
+            .into_iter()
+            .find_map(|e| match e {
+                GalleryEntry::Artwork { artwork } if artwork.dir == dir => Some(artwork),
+                _ => None,
+            })
+            .expect("published title fixture")
     }
 
     #[test]
@@ -93,9 +106,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("menrva-title-origin-{}", crate::gallery::fresh_name()));
         let store = ArtworkStore::open(root.to_string_lossy().into_owned());
         let generated = save(&store, CanvasSession::new(8, 8));
-        let authored = save(&store, CanvasSession::new_custom(
-            8, 8, 72., vec![1., 1., 1.], true, DEFAULT_NAME.to_owned(),
-        ));
+        let authored =
+            save(&store, CanvasSession::new_custom(8, 8, 72., vec![1., 1., 1.], true, DEFAULT_NAME.to_owned()));
         assert_eq!(header(&generated)["name"], DEFAULT_NAME);
         assert_eq!(header(&authored)["name"], DEFAULT_NAME);
         assert_eq!(header(&generated)["generated_untitled_name"], DEFAULT_NAME);
@@ -169,21 +181,26 @@ mod tests {
             generated_untitled_name: Option<String>,
         }
         let values = [
-            serde_json::json!(null), serde_json::json!(true), serde_json::json!(42),
-            serde_json::json!({"future": "kind"}), serde_json::json!([DEFAULT_NAME]),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(42),
+            serde_json::json!({"future": "kind"}),
+            serde_json::json!([DEFAULT_NAME]),
             serde_json::json!(" ".repeat(2048)),
         ];
         for value in values {
             let header: Header = serde_json::from_value(serde_json::json!({
                 "generated_untitled_name": value
-            })).unwrap();
+            }))
+            .unwrap();
             assert!(!generated(DEFAULT_NAME, header.generated_untitled_name.as_deref()));
         }
         let header: Header = serde_json::from_str("{}").unwrap();
         assert!(header.generated_untitled_name.is_none());
         let exact: Header = serde_json::from_value(serde_json::json!({
             "generated_untitled_name": DEFAULT_NAME
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(generated(DEFAULT_NAME, exact.generated_untitled_name.as_deref()));
     }
 

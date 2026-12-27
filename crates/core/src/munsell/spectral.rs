@@ -6,327 +6,587 @@
 //! An original CIE observer is identified only by official metadata SHA256,
 //! and then also validated as its full original table before extracting rows.
 
-use std::{fs::File,io::Read,path::Path};
-use sha2::{Digest,Sha256};
-use super::measurement::{Method,Origin,Triple,xyz_lab};
 use super::delta_e00;
+use super::measurement::{Method, Origin, Triple, xyz_lab};
 use crate::viewing_conditions::{Appearance, ViewingConditions, appearance_sampled_cie1931};
+use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::Path};
 
 pub mod grid_resolution;
 pub mod mismatch_attribution;
 
-pub const FIRST_NM:u16=380;
-pub const LAST_NM:u16=780;
-pub const STEP_NM:u16=5;
-pub const N:usize=81;
-pub const MAX_BYTES:usize=128*1024;
-pub fn wavelengths()->[u16;N]{std::array::from_fn(|i|FIRST_NM+i as u16*STEP_NM)}
-
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Role {Reflectance,Illuminant,Observer}
-impl Role{
-    pub fn label(self)->&'static str{match self{Self::Reflectance=>"Reflectance",Self::Illuminant=>"Relative illuminant SPD",Self::Observer=>"Matching functions"}}
-}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Official {Cie1931,Cie1964,A,D50,D65,C}
-impl Official{
-    pub const ALL:[Self;6]=[Self::Cie1931,Self::Cie1964,Self::A,Self::D50,Self::D65,Self::C];
-    pub fn label(self)->&'static str{match self{
-        Self::Cie1931=>"CIE 1931 2° standard colorimetric observer",
-        Self::Cie1964=>"CIE 1964 10° standard colorimetric observer",
-        Self::A=>"CIE standard illuminant A",Self::D50=>"CIE standard illuminant D50",
-        Self::D65=>"CIE standard illuminant D65",Self::C=>"CIE illuminant C (historical)",
-    }}
-    pub fn doi(self)->&'static str{match self{
-        Self::Cie1931=>"10.25039/CIE.DS.xvudnb9b",Self::Cie1964=>"10.25039/CIE.DS.sqksu2n5",
-        Self::A=>"10.25039/CIE.DS.8jsxjrsn",Self::D50=>"10.25039/CIE.DS.etgmuqt5",
-        Self::D65=>"10.25039/CIE.DS.hjfjmt59",Self::C=>"10.25039/CIE.DS.mjdd2enu",
-    }}
-    pub fn sha256(self)->&'static str{match self{
-        Self::Cie1931=>"fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1",
-        Self::Cie1964=>"1b27fd4e8ca1167b47c3a6aee3aafe56abc57eae51fa20032cb83704224a27dc",
-        Self::A=>"61ef23fe146b8b665c74706717ab28cec7db6c9022993490bdc71991f43cb59b",
-        Self::D50=>"b23049c6f7b266c1c1fbe147aa271e8930ca02d6e569c5ae1804c036faea4193",
-        Self::D65=>"e76f210bffff3d552ef7113025da5f325d5dfec200dd4b878b1a2f3a507032cb",
-        Self::C=>"51c53bf065345fc1fb9d50aff40fb0a2ce370bcf35121a3dc4bafc0888602f0b",
-    }}
-    fn role(self)->Role{match self{Self::Cie1931|Self::Cie1964=>Role::Observer,_=>Role::Illuminant}}
-    fn grids(self)->&'static [[u16;3]]{match self{
-        Self::Cie1931|Self::Cie1964=>&[[360,830,1]],
-        Self::A|Self::D50=>&[[300,830,1]],
-        // Official metadata description/column-bound discrepancies are
-        // handled only after exact byte identity. Report the actual admitted
-        // original grid. A different, unrecognized revision cannot use this.
-        Self::D65=>&[[300,830,1],[360,830,1]],
-        Self::C=>&[[300,780,5],[380,780,5]],
-    }}
+pub const FIRST_NM: u16 = 380;
+pub const LAST_NM: u16 = 780;
+pub const STEP_NM: u16 = 5;
+pub const N: usize = 81;
+pub const MAX_BYTES: usize = 128 * 1024;
+pub fn wavelengths() -> [u16; N] {
+    std::array::from_fn(|i| FIRST_NM + i as u16 * STEP_NM)
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Unit {Fraction,Percent,RelativeSpd,MatchingFunction}
-impl Unit{pub fn label(self)->&'static str{match self{
-    Self::Fraction=>"reflectance fraction",Self::Percent=>"reflectance percent (normalized once)",
-    Self::RelativeSpd=>"relative SPD",Self::MatchingFunction=>"three matching functions",
-}}}
-
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Receipt{
-    name:String,sha:String,role:Role,unit:Unit,grid:[u16;3],official:Option<Official>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Reflectance,
+    Illuminant,
+    Observer,
 }
-impl Receipt{
-    pub fn name(&self)->&str{&self.name}
-    pub fn sha256(&self)->&str{&self.sha}
-    pub fn role(&self)->Role{self.role}
-    pub fn unit(&self)->Unit{self.unit}
-    pub fn original_grid(&self)->[u16;3]{self.grid}
-    pub fn official(&self)->Option<Official>{self.official}
-    pub fn description(&self)->String{
-        let verified=self.official.map_or("User-supplied numerical table; not an independently verified CIE standard".into(),|s|format!("Exact official CIE source bytes by metadata SHA256: {}; DOI {}; CC BY-SA 4.0",s.label(),s.doi()));
-        format!("{} — {}\n{}\n{}; original grid {}..{} nm / {} nm; calculation grid {}..{} nm / {} nm\nSHA256 {}",
-            self.name,self.role.label(),verified,self.unit.label(),self.grid[0],self.grid[1],self.grid[2],FIRST_NM,LAST_NM,STEP_NM,self.sha)
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reflectance => "Reflectance",
+            Self::Illuminant => "Relative illuminant SPD",
+            Self::Observer => "Matching functions",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Official {
+    Cie1931,
+    Cie1964,
+    A,
+    D50,
+    D65,
+    C,
+}
+impl Official {
+    pub const ALL: [Self; 6] = [Self::Cie1931, Self::Cie1964, Self::A, Self::D50, Self::D65, Self::C];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cie1931 => "CIE 1931 2° standard colorimetric observer",
+            Self::Cie1964 => "CIE 1964 10° standard colorimetric observer",
+            Self::A => "CIE standard illuminant A",
+            Self::D50 => "CIE standard illuminant D50",
+            Self::D65 => "CIE standard illuminant D65",
+            Self::C => "CIE illuminant C (historical)",
+        }
+    }
+    pub fn doi(self) -> &'static str {
+        match self {
+            Self::Cie1931 => "10.25039/CIE.DS.xvudnb9b",
+            Self::Cie1964 => "10.25039/CIE.DS.sqksu2n5",
+            Self::A => "10.25039/CIE.DS.8jsxjrsn",
+            Self::D50 => "10.25039/CIE.DS.etgmuqt5",
+            Self::D65 => "10.25039/CIE.DS.hjfjmt59",
+            Self::C => "10.25039/CIE.DS.mjdd2enu",
+        }
+    }
+    pub fn sha256(self) -> &'static str {
+        match self {
+            Self::Cie1931 => "fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1",
+            Self::Cie1964 => "1b27fd4e8ca1167b47c3a6aee3aafe56abc57eae51fa20032cb83704224a27dc",
+            Self::A => "61ef23fe146b8b665c74706717ab28cec7db6c9022993490bdc71991f43cb59b",
+            Self::D50 => "b23049c6f7b266c1c1fbe147aa271e8930ca02d6e569c5ae1804c036faea4193",
+            Self::D65 => "e76f210bffff3d552ef7113025da5f325d5dfec200dd4b878b1a2f3a507032cb",
+            Self::C => "51c53bf065345fc1fb9d50aff40fb0a2ce370bcf35121a3dc4bafc0888602f0b",
+        }
+    }
+    fn role(self) -> Role {
+        match self {
+            Self::Cie1931 | Self::Cie1964 => Role::Observer,
+            _ => Role::Illuminant,
+        }
+    }
+    fn grids(self) -> &'static [[u16; 3]] {
+        match self {
+            Self::Cie1931 | Self::Cie1964 => &[[360, 830, 1]],
+            Self::A | Self::D50 => &[[300, 830, 1]],
+            // Official metadata description/column-bound discrepancies are
+            // handled only after exact byte identity. Report the actual admitted
+            // original grid. A different, unrecognized revision cannot use this.
+            Self::D65 => &[[300, 830, 1], [360, 830, 1]],
+            Self::C => &[[300, 780, 5], [380, 780, 5]],
+        }
     }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error {File, Oversize, Encoding, Header, WrongRole, Label, Grid, Numeric, Scope, IncompleteMethod, Method, Origin, Normalization}
-impl Error{pub fn message(self)->&'static str{match self{
-    Self::File=>"Choose a readable regular local CSV file.",
-    Self::Oversize=>"CSV exceeds the 128 KiB bounded import.",
-    Self::Encoding=>"Expected plain UTF-8 numeric CSV, not binary/spreadsheet/quoted metadata.",
-    Self::Header=>"Use the exact declared column header and numeric values, or an exact hash-verified original official CIE CSV.",
-    Self::WrongRole=>"The official hash or declared columns identify a different table role.",
-    Self::Label=>"Enter a bounded nonempty source label without control characters.",
-    Self::Grid=>"Expected complete ascending wavelength grid with exact 5 nm user samples (380–780), or the proven full original official grid. No gaps, duplicates or interpolation.",
-    Self::Numeric=>"Values must be finite, nonnegative, in the declared bounded units. No missing data or arbitrary NaN/negative matching coefficients.",
-    Self::Scope=>"Confirm opaque passive nonfluorescent, non-emissive scalar reflectance under the declared measurement setup.",
-    Self::IncompleteMethod=>"Reflectance pair needs both declared geometry, backing, UV and a specific shared setup ID.",
-    Self::Method=>"Reflectance A/B measurement protocols differ; no implicit physical comparability.",
-    Self::Origin=>"Keep user-declared measured values and user-authored synthetic spectra separate.",
-    Self::Normalization=>"No adequate positive overlap with the second matching function, or condition exceeded bounded numerical normalization range.",
-}}}
-fn hash(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
-pub fn read_file(path:&Path)->Result<Vec<u8>,Error>{
-    let initial=std::fs::metadata(path).map_err(|_|Error::File)?;
-    if !initial.is_file(){return Err(Error::File)}
-    if initial.len()>MAX_BYTES as u64{return Err(Error::Oversize)}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Fraction,
+    Percent,
+    RelativeSpd,
+    MatchingFunction,
+}
+impl Unit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fraction => "reflectance fraction",
+            Self::Percent => "reflectance percent (normalized once)",
+            Self::RelativeSpd => "relative SPD",
+            Self::MatchingFunction => "three matching functions",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    name: String,
+    sha: String,
+    role: Role,
+    unit: Unit,
+    grid: [u16; 3],
+    official: Option<Official>,
+}
+impl Receipt {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn unit(&self) -> Unit {
+        self.unit
+    }
+    pub fn original_grid(&self) -> [u16; 3] {
+        self.grid
+    }
+    pub fn official(&self) -> Option<Official> {
+        self.official
+    }
+    pub fn description(&self) -> String {
+        let verified = self.official.map_or(
+            "User-supplied numerical table; not an independently verified CIE standard".into(),
+            |s| {
+                format!(
+                    "Exact official CIE source bytes by metadata SHA256: {}; DOI {}; CC BY-SA 4.0",
+                    s.label(),
+                    s.doi()
+                )
+            },
+        );
+        format!(
+            "{} — {}\n{}\n{}; original grid {}..{} nm / {} nm; calculation grid {}..{} nm / {} nm\nSHA256 {}",
+            self.name,
+            self.role.label(),
+            verified,
+            self.unit.label(),
+            self.grid[0],
+            self.grid[1],
+            self.grid[2],
+            FIRST_NM,
+            LAST_NM,
+            STEP_NM,
+            self.sha
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    File,
+    Oversize,
+    Encoding,
+    Header,
+    WrongRole,
+    Label,
+    Grid,
+    Numeric,
+    Scope,
+    IncompleteMethod,
+    Method,
+    Origin,
+    Normalization,
+}
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::File => "Choose a readable regular local CSV file.",
+            Self::Oversize => "CSV exceeds the 128 KiB bounded import.",
+            Self::Encoding => "Expected plain UTF-8 numeric CSV, not binary/spreadsheet/quoted metadata.",
+            Self::Header => {
+                "Use the exact declared column header and numeric values, or an exact hash-verified original official CIE CSV."
+            }
+            Self::WrongRole => "The official hash or declared columns identify a different table role.",
+            Self::Label => "Enter a bounded nonempty source label without control characters.",
+            Self::Grid => {
+                "Expected complete ascending wavelength grid with exact 5 nm user samples (380–780), or the proven full original official grid. No gaps, duplicates or interpolation."
+            }
+            Self::Numeric => {
+                "Values must be finite, nonnegative, in the declared bounded units. No missing data or arbitrary NaN/negative matching coefficients."
+            }
+            Self::Scope => {
+                "Confirm opaque passive nonfluorescent, non-emissive scalar reflectance under the declared measurement setup."
+            }
+            Self::IncompleteMethod => {
+                "Reflectance pair needs both declared geometry, backing, UV and a specific shared setup ID."
+            }
+            Self::Method => "Reflectance A/B measurement protocols differ; no implicit physical comparability.",
+            Self::Origin => "Keep user-declared measured values and user-authored synthetic spectra separate.",
+            Self::Normalization => {
+                "No adequate positive overlap with the second matching function, or condition exceeded bounded numerical normalization range."
+            }
+        }
+    }
+}
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+pub fn read_file(path: &Path) -> Result<Vec<u8>, Error> {
+    let initial = std::fs::metadata(path).map_err(|_| Error::File)?;
+    if !initial.is_file() {
+        return Err(Error::File);
+    }
+    if initial.len() > MAX_BYTES as u64 {
+        return Err(Error::Oversize);
+    }
     // Use existing safe rustix Unix owner with NONBLOCK so a substituted
     // FIFO cannot block between metadata and open. Verify the acquired fd.
     #[cfg(unix)]
-    let f=File::from(rustix::fs::open(path,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()).map_err(|_|Error::File)?);
+    let f = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| Error::File)?,
+    );
     #[cfg(not(unix))]
-    let f=File::open(path).map_err(|_|Error::File)?;
-    let m=f.metadata().map_err(|_|Error::File)?;
-    if !m.is_file(){return Err(Error::File)}
-    if m.len()>MAX_BYTES as u64{return Err(Error::Oversize)}
-    let mut b=Vec::with_capacity(m.len() as usize);
-    f.take(MAX_BYTES as u64+1).read_to_end(&mut b).map_err(|_|Error::File)?;
-    if b.len()>MAX_BYTES{return Err(Error::Oversize)}
+    let f = File::open(path).map_err(|_| Error::File)?;
+    let m = f.metadata().map_err(|_| Error::File)?;
+    if !m.is_file() {
+        return Err(Error::File);
+    }
+    if m.len() > MAX_BYTES as u64 {
+        return Err(Error::Oversize);
+    }
+    let mut b = Vec::with_capacity(m.len() as usize);
+    f.take(MAX_BYTES as u64 + 1).read_to_end(&mut b).map_err(|_| Error::File)?;
+    if b.len() > MAX_BYTES {
+        return Err(Error::Oversize);
+    }
     Ok(b)
 }
-fn label(s:&str)->Result<String,Error>{
-    if s.chars().any(char::is_control){return Err(Error::Label)}
-    let s=s.trim();
-    if s.is_empty()||s.len()>256||s.chars().count()>64{return Err(Error::Label)}
+fn label(s: &str) -> Result<String, Error> {
+    if s.chars().any(char::is_control) {
+        return Err(Error::Label);
+    }
+    let s = s.trim();
+    if s.is_empty() || s.len() > 256 || s.chars().count() > 64 {
+        return Err(Error::Label);
+    }
     Ok(s.to_owned())
 }
-type Row=(u16,Triple);
-struct Table{receipt:Receipt,values:[Triple;N]}
-fn parse(name:&str,bytes:&[u8],role:Role)->Result<Table,Error>{
-    let name=label(name)?;
-    if bytes.len()>MAX_BYTES{return Err(Error::Oversize)}
-    let text=std::str::from_utf8(bytes).map_err(|_|Error::Encoding)?;
-    let sha=hash(bytes);
-    let official=Official::ALL.into_iter().find(|o|o.sha256()==sha);
-    let mut lines=text.lines();
-    let unit=if let Some(o)=official{
-        if o.role()!=role{return Err(Error::WrongRole)}
-        if role==Role::Observer{Unit::MatchingFunction}else{Unit::RelativeSpd}
-    }else{
-        let h=lines.next().ok_or(Error::Header)?;
-        let (r,u)=match h {
-            "wavelength_nm,reflectance_fraction"=>(Role::Reflectance,Unit::Fraction),
-            "wavelength_nm,reflectance_percent"=>(Role::Reflectance,Unit::Percent),
-            "wavelength_nm,relative_spd"=>(Role::Illuminant,Unit::RelativeSpd),
-            "wavelength_nm,x_bar,y_bar,z_bar"=>(Role::Observer,Unit::MatchingFunction),
-            _=>return Err(Error::Header),
+type Row = (u16, Triple);
+struct Table {
+    receipt: Receipt,
+    values: [Triple; N],
+}
+fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
+    let name = label(name)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::Oversize);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::Encoding)?;
+    let sha = hash(bytes);
+    let official = Official::ALL.into_iter().find(|o| o.sha256() == sha);
+    let mut lines = text.lines();
+    let unit = if let Some(o) = official {
+        if o.role() != role {
+            return Err(Error::WrongRole);
+        }
+        if role == Role::Observer { Unit::MatchingFunction } else { Unit::RelativeSpd }
+    } else {
+        let h = lines.next().ok_or(Error::Header)?;
+        let (r, u) = match h {
+            "wavelength_nm,reflectance_fraction" => (Role::Reflectance, Unit::Fraction),
+            "wavelength_nm,reflectance_percent" => (Role::Reflectance, Unit::Percent),
+            "wavelength_nm,relative_spd" => (Role::Illuminant, Unit::RelativeSpd),
+            "wavelength_nm,x_bar,y_bar,z_bar" => (Role::Observer, Unit::MatchingFunction),
+            _ => return Err(Error::Header),
         };
-        if r!=role{return Err(Error::WrongRole)}
+        if r != role {
+            return Err(Error::WrongRole);
+        }
         u
     };
-    let columns=if role==Role::Observer{3}else{1};
-    let mut rows=Vec::<Row>::with_capacity(if official.is_some(){531}else{N});
-    for line in lines{
-        if line.len()>384||rows.len()>=600{return Err(Error::Grid)}
-        let mut cells=line.split(',');
-        let nm=cells.next().and_then(|v|v.trim().parse::<u16>().ok()).ok_or(Error::Grid)?;
-        let mut v=[0.0;3];
-        for j in 0..columns{
-            let cell=cells.next().ok_or(Error::Header)?.trim();
+    let columns = if role == Role::Observer { 3 } else { 1 };
+    let mut rows = Vec::<Row>::with_capacity(if official.is_some() { 531 } else { N });
+    for line in lines {
+        if line.len() > 384 || rows.len() >= 600 {
+            return Err(Error::Grid);
+        }
+        let mut cells = line.split(',');
+        let nm = cells.next().and_then(|v| v.trim().parse::<u16>().ok()).ok_or(Error::Grid)?;
+        let mut v = [0.0; 3];
+        for j in 0..columns {
+            let cell = cells.next().ok_or(Error::Header)?.trim();
             // Metadata explicitly gives 1964 z_bar last 559 nm (NaN beyond
             // it e.g. 579). Only exact official bytes are eligible for this
             // documented zero outside function support, never user spectra.
-            let absent_tail=official==Some(Official::Cie1964)&&j==2&&nm>=560;
-            let x=if absent_tail&&cell=="NaN"{0.0}else{
-                cell.parse::<f64>().map_err(|_|Error::Numeric)?
+            let absent_tail = official == Some(Official::Cie1964) && j == 2 && nm >= 560;
+            let x = if absent_tail && cell == "NaN" { 0.0 } else { cell.parse::<f64>().map_err(|_| Error::Numeric)? };
+            let bound = match unit {
+                Unit::Fraction => 1.0,
+                Unit::Percent => 100.0,
+                Unit::RelativeSpd => 1e12,
+                Unit::MatchingFunction => 1e6,
             };
-            let bound=match unit{Unit::Fraction=>1.0,Unit::Percent=>100.0,Unit::RelativeSpd=>1e12,Unit::MatchingFunction=>1e6};
-            if !x.is_finite()||!(0.0..=bound).contains(&x)||(absent_tail&&x!=0.0){return Err(Error::Numeric)}
-            v[j]=if unit==Unit::Percent{x/100.0}else{x};
+            if !x.is_finite() || !(0.0..=bound).contains(&x) || (absent_tail && x != 0.0) {
+                return Err(Error::Numeric);
+            }
+            v[j] = if unit == Unit::Percent { x / 100.0 } else { x };
         }
-        if cells.next().is_some(){return Err(Error::Header)}
-        rows.push((nm,v));
+        if cells.next().is_some() {
+            return Err(Error::Header);
+        }
+        rows.push((nm, v));
     }
-    let first=rows.first().ok_or(Error::Grid)?.0;
-    let last=rows.last().ok_or(Error::Grid)?.0;
-    let step=rows.get(1).and_then(|r|r.0.checked_sub(first)).filter(|&v|v>0).ok_or(Error::Grid)?;
-    let grid=[first,last,step];
-    if let Some(o)=official {
-        if !o.grids().contains(&grid){return Err(Error::Grid)}
-    } else if grid!=[FIRST_NM,LAST_NM,STEP_NM]{return Err(Error::Grid)}
-    if rows.len()!=usize::from(last.checked_sub(first).ok_or(Error::Grid)?/step)+1 ||
-        rows.iter().enumerate().any(|(i,(nm,_))|usize::from(*nm)!=usize::from(first)+i*usize::from(step)){
-        return Err(Error::Grid)
+    let first = rows.first().ok_or(Error::Grid)?.0;
+    let last = rows.last().ok_or(Error::Grid)?.0;
+    let step = rows.get(1).and_then(|r| r.0.checked_sub(first)).filter(|&v| v > 0).ok_or(Error::Grid)?;
+    let grid = [first, last, step];
+    if let Some(o) = official {
+        if !o.grids().contains(&grid) {
+            return Err(Error::Grid);
+        }
+    } else if grid != [FIRST_NM, LAST_NM, STEP_NM] {
+        return Err(Error::Grid);
     }
-    let mut values=[[0.0;3];N];
-    for (i,nm) in wavelengths().into_iter().enumerate(){
-        let offset=nm.checked_sub(first).ok_or(Error::Grid)?;
-        if offset%step!=0{return Err(Error::Grid)}
-        let (actual,v)=*rows.get(usize::from(offset/step)).ok_or(Error::Grid)?;
-        if actual!=nm{return Err(Error::Grid)}
-        values[i]=v;
+    if rows.len() != usize::from(last.checked_sub(first).ok_or(Error::Grid)? / step) + 1
+        || rows.iter().enumerate().any(|(i, (nm, _))| usize::from(*nm) != usize::from(first) + i * usize::from(step))
+    {
+        return Err(Error::Grid);
     }
-    if role!=Role::Reflectance{
+    let mut values = [[0.0; 3]; N];
+    for (i, nm) in wavelengths().into_iter().enumerate() {
+        let offset = nm.checked_sub(first).ok_or(Error::Grid)?;
+        if offset % step != 0 {
+            return Err(Error::Grid);
+        }
+        let (actual, v) = *rows.get(usize::from(offset / step)).ok_or(Error::Grid)?;
+        if actual != nm {
+            return Err(Error::Grid);
+        }
+        values[i] = v;
+    }
+    if role != Role::Reflectance {
         // Each admitted function/illuminant needs some positive sample
         // on the actual computation grid. No inferred missing weights.
-        if (0..columns).any(|j|!values.iter().any(|v|v[j]>0.0)){return Err(Error::Numeric)}
+        if (0..columns).any(|j| !values.iter().any(|v| v[j] > 0.0)) {
+            return Err(Error::Numeric);
+        }
     }
-    Ok(Table{receipt:Receipt{name,sha,role,unit,grid,official},values})
+    Ok(Table { receipt: Receipt { name, sha, role, unit, grid, official }, values })
 }
 
-#[derive(Clone,Debug,PartialEq)]
-pub struct Reflectance{receipt:Receipt,values:[f64;N],method:Method,origin:Origin}
-impl Reflectance{
-    pub fn from_csv(name:&str,bytes:&[u8],method:Method,origin:Origin,confirmed:bool)->Result<Self,Error>{
-        if !confirmed{return Err(Error::Scope)}
-        let p=parse(name,bytes,Role::Reflectance)?;
-        Ok(Self{receipt:p.receipt,values:p.values.map(|v|v[0]),method,origin})
-    }
-    pub fn receipt(&self)->&Receipt{&self.receipt}
-    pub fn values(&self)->&[f64;N]{&self.values}
-    pub fn method(&self)->&Method{&self.method}
-    pub fn origin(&self)->Origin{self.origin}
-    pub fn description(&self)->String{format!("{}\n{}\n{}",self.receipt.description(),self.origin.label(),self.method.description())}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reflectance {
+    receipt: Receipt,
+    values: [f64; N],
+    method: Method,
+    origin: Origin,
 }
-#[derive(Clone,Debug,PartialEq)]
-pub struct Illuminant{receipt:Receipt,values:[f64;N]}
-impl Illuminant{
-    pub fn from_csv(name:&str,bytes:&[u8])->Result<Self,Error>{
-        let p=parse(name,bytes,Role::Illuminant)?;
-        Ok(Self{receipt:p.receipt,values:p.values.map(|v|v[0])})
+impl Reflectance {
+    pub fn from_csv(name: &str, bytes: &[u8], method: Method, origin: Origin, confirmed: bool) -> Result<Self, Error> {
+        if !confirmed {
+            return Err(Error::Scope);
+        }
+        let p = parse(name, bytes, Role::Reflectance)?;
+        Ok(Self { receipt: p.receipt, values: p.values.map(|v| v[0]), method, origin })
     }
-    pub fn receipt(&self)->&Receipt{&self.receipt}
-    pub fn values(&self)->&[f64;N]{&self.values}
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+    pub fn values(&self) -> &[f64; N] {
+        &self.values
+    }
+    pub fn method(&self) -> &Method {
+        &self.method
+    }
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
+    pub fn description(&self) -> String {
+        format!("{}\n{}\n{}", self.receipt.description(), self.origin.label(), self.method.description())
+    }
 }
-#[derive(Clone,Debug,PartialEq)]
-pub struct Observer{receipt:Receipt,values:[Triple;N]}
-impl Observer{
-    pub fn from_csv(name:&str,bytes:&[u8])->Result<Self,Error>{
-        let p=parse(name,bytes,Role::Observer)?;
-        Ok(Self{receipt:p.receipt,values:p.values})
+#[derive(Clone, Debug, PartialEq)]
+pub struct Illuminant {
+    receipt: Receipt,
+    values: [f64; N],
+}
+impl Illuminant {
+    pub fn from_csv(name: &str, bytes: &[u8]) -> Result<Self, Error> {
+        let p = parse(name, bytes, Role::Illuminant)?;
+        Ok(Self { receipt: p.receipt, values: p.values.map(|v| v[0]) })
     }
-    pub fn receipt(&self)->&Receipt{&self.receipt}
-    pub fn values(&self)->&[Triple;N]{&self.values}
-    pub fn verified_cie(&self)->Option<Official>{self.receipt.official.filter(|o|matches!(o,Official::Cie1931|Official::Cie1964))}
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+    pub fn values(&self) -> &[f64; N] {
+        &self.values
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observer {
+    receipt: Receipt,
+    values: [Triple; N],
+}
+impl Observer {
+    pub fn from_csv(name: &str, bytes: &[u8]) -> Result<Self, Error> {
+        let p = parse(name, bytes, Role::Observer)?;
+        Ok(Self { receipt: p.receipt, values: p.values })
+    }
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+    pub fn values(&self) -> &[Triple; N] {
+        &self.values
+    }
+    pub fn verified_cie(&self) -> Option<Official> {
+        self.receipt.official.filter(|o| matches!(o, Official::Cie1931 | Official::Cie1964))
+    }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub struct CieDifference{pub a_lab:Triple,pub b_lab:Triple,pub de00:f64,pub de76:f64}
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub struct PairResult{
-    pub white:Triple,pub a:Triple,pub b:Triple,pub delta:Triple,
-    pub response_l2:f64,pub max_reflectance_delta:f64,pub rms_reflectance_delta:f64,
-    pub cie:Option<CieDifference>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CieDifference {
+    pub a_lab: Triple,
+    pub b_lab: Triple,
+    pub de00: f64,
+    pub de76: f64,
 }
-impl PairResult{
-    pub fn description(self)->String{
-        let xyz=|v:Triple|format!("{:.9}, {:.9}, {:.9}",v[0],v[1],v[2]);
-        let mut out=format!("Normalized three-channel white: {}\nA: {}\nB: {}\nB−A: {}\nResponse L2 {:.9} (not a perceptual metric)\nReflectance max absolute difference {:.9}, RMS {:.9} (fractions)",
-            xyz(self.white),xyz(self.a),xyz(self.b),xyz(self.delta),self.response_l2,self.max_reflectance_delta,self.rms_reflectance_delta);
-        if let Some(c)=self.cie{
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairResult {
+    pub white: Triple,
+    pub a: Triple,
+    pub b: Triple,
+    pub delta: Triple,
+    pub response_l2: f64,
+    pub max_reflectance_delta: f64,
+    pub rms_reflectance_delta: f64,
+    pub cie: Option<CieDifference>,
+}
+impl PairResult {
+    pub fn description(self) -> String {
+        let xyz = |v: Triple| format!("{:.9}, {:.9}, {:.9}", v[0], v[1], v[2]);
+        let mut out = format!(
+            "Normalized three-channel white: {}\nA: {}\nB: {}\nB−A: {}\nResponse L2 {:.9} (not a perceptual metric)\nReflectance max absolute difference {:.9}, RMS {:.9} (fractions)",
+            xyz(self.white),
+            xyz(self.a),
+            xyz(self.b),
+            xyz(self.delta),
+            self.response_l2,
+            self.max_reflectance_delta,
+            self.rms_reflectance_delta
+        );
+        if let Some(c) = self.cie {
             out.push_str(&format!("\nHash-verified CIE observer, sampled XYZ and common-white Lab: A {}; B {}; ΔE00 {:.6}, ΔE76 {:.6} (rounded numerical values, no universal perceptual tolerance)",xyz(c.a_lab),xyz(c.b_lab),c.de00,c.de76));
-        }else{
+        } else {
             out.push_str("\nNo standardized CIE Lab or ΔE00: observer not hash-verified CIE, or white unsuitable. Relative responses alone do not imply perceptual distance.");
         }
         out
     }
 }
-pub fn compare_pair(a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Observer)->Result<PairResult,Error>{
-    if a.origin!=b.origin{return Err(Error::Origin)}
-    if !a.method.complete()||!b.method.complete(){return Err(Error::IncompleteMethod)}
-    if a.method!=b.method{return Err(Error::Method)}
-    compare_values(a.values(),b.values(),light,observer)
+pub fn compare_pair(
+    a: &Reflectance,
+    b: &Reflectance,
+    light: &Illuminant,
+    observer: &Observer,
+) -> Result<PairResult, Error> {
+    if a.origin != b.origin {
+        return Err(Error::Origin);
+    }
+    if !a.method.complete() || !b.method.complete() {
+        return Err(Error::IncompleteMethod);
+    }
+    if a.method != b.method {
+        return Err(Error::Method);
+    }
+    compare_values(a.values(), b.values(), light, observer)
 }
 
 // The identical source-weight producer serves both ordinary pair integration
 // and signed mismatch attribution. Raw weights and positive diffuser sums
 // retain the original arithmetic and wavelength/component ordering.
-struct Weighting{
-    raw:[[f64;3];N],sums:Triple,k:f64,lmax:f64,
+struct Weighting {
+    raw: [[f64; 3]; N],
+    sums: Triple,
+    k: f64,
+    lmax: f64,
 }
-fn weighting(light:&Illuminant,observer:&Observer)->Result<Weighting,Error>{
+fn weighting(light: &Illuminant, observer: &Observer) -> Result<Weighting, Error> {
     // Renormalize positive relative SPD and all observer channels by common
     // maxima only to keep arithmetic bounded. Both global scales cancel in k.
     // Equal 5 nm grid spacing also cancels in the perfect-diffuser normalization.
-    let lmax=light.values.iter().copied().fold(0.0_f64,f64::max);
-    let cmax=observer.values.iter().flatten().copied().fold(0.0_f64,f64::max);
-    if !(lmax>0.0&&cmax>0.0){return Err(Error::Normalization)}
-    let mut raw=[[0.0;3];N];let mut w=[0.0;3];
-    for ((row,&value),functions) in raw.iter_mut().zip(light.values()).zip(observer.values()){
-        let s=value/lmax;
-        for ((value,sum),&c) in row.iter_mut().zip(&mut w).zip(functions){
-            let weight=s*(c/cmax);
-            *value=weight;*sum+=weight;
+    let lmax = light.values.iter().copied().fold(0.0_f64, f64::max);
+    let cmax = observer.values.iter().flatten().copied().fold(0.0_f64, f64::max);
+    if !(lmax > 0.0 && cmax > 0.0) {
+        return Err(Error::Normalization);
+    }
+    let mut raw = [[0.0; 3]; N];
+    let mut w = [0.0; 3];
+    for ((row, &value), functions) in raw.iter_mut().zip(light.values()).zip(observer.values()) {
+        let s = value / lmax;
+        for ((value, sum), &c) in row.iter_mut().zip(&mut w).zip(functions) {
+            let weight = s * (c / cmax);
+            *value = weight;
+            *sum += weight;
         }
     }
-    let [_,y,_]=w;
-    if !y.is_finite()||y<1e-12{return Err(Error::Normalization)}
-    let k=100.0/y;
-    Ok(Weighting{raw,sums:w,k,lmax})
+    let [_, y, _] = w;
+    if !y.is_finite() || y < 1e-12 {
+        return Err(Error::Normalization);
+    }
+    let k = 100.0 / y;
+    Ok(Weighting { raw, sums: w, k, lmax })
 }
 
 /// Private identical integration path for admitted reflectance pairs and
 /// the bounded holdout reconstruction of one admitted reflectance record.
-fn compare_values(a:&[f64;N],b:&[f64;N],light:&Illuminant,observer:&Observer)->Result<PairResult,Error>{
-    let table=weighting(light,observer)?;
-    let mut ra=[0.0;3];let mut rb=[0.0;3];
-    let mut max_delta=0.0_f64;let mut sum_sq=0.0;
-    for ((row,&a),&b) in table.raw.iter().zip(a).zip(b){
-        for ((ra,rb),&weight) in ra.iter_mut().zip(&mut rb).zip(row){
-            *ra+=weight*a;*rb+=weight*b;
+fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Observer) -> Result<PairResult, Error> {
+    let table = weighting(light, observer)?;
+    let mut ra = [0.0; 3];
+    let mut rb = [0.0; 3];
+    let mut max_delta = 0.0_f64;
+    let mut sum_sq = 0.0;
+    for ((row, &a), &b) in table.raw.iter().zip(a).zip(b) {
+        for ((ra, rb), &weight) in ra.iter_mut().zip(&mut rb).zip(row) {
+            *ra += weight * a;
+            *rb += weight * b;
         }
-        let d=a-b;max_delta=max_delta.max(d.abs());sum_sq+=d*d;
+        let d = a - b;
+        max_delta = max_delta.max(d.abs());
+        sum_sq += d * d;
     }
-    let k=table.k;
-    let mut white=table.sums.map(|n|n*k);white[1]=100.0;
-    let a=ra.map(|n|n*k);let b=rb.map(|n|n*k);
-    if !white.into_iter().chain(a).chain(b).all(|n|n.is_finite()&&(0.0..=1e9).contains(&n)){return Err(Error::Normalization)}
-    let delta=std::array::from_fn(|i|b[i]-a[i]);
-    let l2=delta[0].hypot(delta[1].hypot(delta[2]));
-    let cie=if observer.verified_cie().is_some()&&white.iter().all(|v|*v>1e-9){
-        let (a_lab,b_lab)=(xyz_lab(a,white),xyz_lab(b,white));
-        let de00=delta_e00(a_lab,b_lab);
-        let de76=(a_lab[0]-b_lab[0]).hypot((a_lab[1]-b_lab[1]).hypot(a_lab[2]-b_lab[2]));
-        if !de00.is_finite()||!de76.is_finite(){return Err(Error::Normalization)}
-        Some(CieDifference{a_lab,b_lab,de00,de76})
-    }else{None};
-    Ok(PairResult{white,a,b,delta,response_l2:l2,max_reflectance_delta:max_delta,
-        rms_reflectance_delta:(sum_sq/N as f64).sqrt(),cie})
+    let k = table.k;
+    let mut white = table.sums.map(|n| n * k);
+    white[1] = 100.0;
+    let a = ra.map(|n| n * k);
+    let b = rb.map(|n| n * k);
+    if !white.into_iter().chain(a).chain(b).all(|n| n.is_finite() && (0.0..=1e9).contains(&n)) {
+        return Err(Error::Normalization);
+    }
+    let delta = std::array::from_fn(|i| b[i] - a[i]);
+    let l2 = delta[0].hypot(delta[1].hypot(delta[2]));
+    let cie = if observer.verified_cie().is_some() && white.iter().all(|v| *v > 1e-9) {
+        let (a_lab, b_lab) = (xyz_lab(a, white), xyz_lab(b, white));
+        let de00 = delta_e00(a_lab, b_lab);
+        let de76 = (a_lab[0] - b_lab[0]).hypot((a_lab[1] - b_lab[1]).hypot(a_lab[2] - b_lab[2]));
+        if !de00.is_finite() || !de76.is_finite() {
+            return Err(Error::Normalization);
+        }
+        Some(CieDifference { a_lab, b_lab, de00, de76 })
+    } else {
+        None
+    };
+    Ok(PairResult {
+        white,
+        a,
+        b,
+        delta,
+        response_l2: l2,
+        max_reflectance_delta: max_delta,
+        rms_reflectance_delta: (sum_sq / N as f64).sqrt(),
+        cie,
+    })
 }
 
 /// An independent appearance calculation on the exact sampled XYZ/white of
 /// two admitted passive samples under a hash-verified CIE 1931 2° observer.
 /// Other observers retain their existing numerical colorimetry only.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpectralAppearanceError {
     Observer,
     Conditions,
@@ -334,44 +594,61 @@ pub enum SpectralAppearanceError {
     Domain,
 }
 impl SpectralAppearanceError {
-    pub fn message(self)->&'static str {
-        match self{
-            Self::Observer=>"CAM16 requires the exact hash-verified original CIE 1931 2° observer. CIE 1964 10° and user matching functions are not admitted.",
-            Self::Conditions=>"CAM16 needs valid explicitly chosen LA, Yb and surround conditions.",
-            Self::Pair(e)=>e.message(),
-            Self::Domain=>"CAM16 is unavailable for these sampled XYZ and reference white in its supported numerical domain. The spectral colorimetry remains separate.",
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Observer => {
+                "CAM16 requires the exact hash-verified original CIE 1931 2° observer. CIE 1964 10° and user matching functions are not admitted."
+            }
+            Self::Conditions => "CAM16 needs valid explicitly chosen LA, Yb and surround conditions.",
+            Self::Pair(e) => e.message(),
+            Self::Domain => {
+                "CAM16 is unavailable for these sampled XYZ and reference white in its supported numerical domain. The spectral colorimetry remains separate."
+            }
         }
     }
 }
-fn require_cie1931(verified:Option<Official>)->Result<(),SpectralAppearanceError>{
-    if verified==Some(Official::Cie1931){Ok(())}else{Err(SpectralAppearanceError::Observer)}
+fn require_cie1931(verified: Option<Official>) -> Result<(), SpectralAppearanceError> {
+    if verified == Some(Official::Cie1931) { Ok(()) } else { Err(SpectralAppearanceError::Observer) }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpectralAppearancePair {
-    pub white:Triple,
-    pub a_xyz:Triple,
-    pub b_xyz:Triple,
-    pub a:Appearance,
-    pub b:Appearance,
-    pub conditions:ViewingConditions,
+    pub white: Triple,
+    pub a_xyz: Triple,
+    pub b_xyz: Triple,
+    pub a: Appearance,
+    pub b: Appearance,
+    pub conditions: ViewingConditions,
 }
-impl SpectralAppearancePair{
-    pub fn description(self)->String{
-        let xyz=|v:Triple|format!("{:.9}, {:.9}, {:.9}",v[0],v[1],v[2]);
-        let correlate=|v:Appearance|{
-            let h=v.h.map_or_else(||"undefined".to_owned(),|h|format!("{h:.6}°"));
-            format!("J {:.6}; C {:.6}; h {}; Q {:.6}; M {:.6}; s {:.6}",v.j,v.c,h,v.q,v.m,v.s)
+impl SpectralAppearancePair {
+    pub fn description(self) -> String {
+        let xyz = |v: Triple| format!("{:.9}, {:.9}, {:.9}", v[0], v[1], v[2]);
+        let correlate = |v: Appearance| {
+            let h = v.h.map_or_else(|| "undefined".to_owned(), |h| format!("{h:.6}°"));
+            format!("J {:.6}; C {:.6}; h {}; Q {:.6}; M {:.6}; s {:.6}", v.j, v.c, h, v.q, v.m, v.s)
         };
-        let h=match (self.a.h,self.b.h){
-            (Some(a),Some(b))=>format!("{:+.6}°",(b-a+180.0).rem_euclid(360.0)-180.0),
-            _=>"undefined".to_owned(),
+        let h = match (self.a.h, self.b.h) {
+            (Some(a), Some(b)) => format!("{:+.6}°", (b - a + 180.0).rem_euclid(360.0) - 180.0),
+            _ => "undefined".to_owned(),
         };
-        format!("CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {:+.6}; ΔC {:+.6}; shortest h angle {}; ΔQ {:+.6}; ΔM {:+.6}; Δs {:+.6}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference.",
-            xyz(self.white),self.conditions.adapting_luminance,self.conditions.background_luminance,
-            self.conditions.surround,self.conditions.discount_illuminant,xyz(self.a_xyz),correlate(self.a),
-            xyz(self.b_xyz),correlate(self.b),self.b.j-self.a.j,self.b.c-self.a.c,h,
-            self.b.q-self.a.q,self.b.m-self.a.m,self.b.s-self.a.s)
+        format!(
+            "CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {:+.6}; ΔC {:+.6}; shortest h angle {}; ΔQ {:+.6}; ΔM {:+.6}; Δs {:+.6}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference.",
+            xyz(self.white),
+            self.conditions.adapting_luminance,
+            self.conditions.background_luminance,
+            self.conditions.surround,
+            self.conditions.discount_illuminant,
+            xyz(self.a_xyz),
+            correlate(self.a),
+            xyz(self.b_xyz),
+            correlate(self.b),
+            self.b.j - self.a.j,
+            self.b.c - self.a.c,
+            h,
+            self.b.q - self.a.q,
+            self.b.m - self.a.m,
+            self.b.s - self.a.s
+        )
     }
 }
 
@@ -380,234 +657,355 @@ impl SpectralAppearancePair{
 /// input: it can be edited or originate from a non-1931 observer. The
 /// immutable typed tables prove the matching observer/protocol here.
 pub fn compare_appearance(
-    a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Observer,
-    conditions:ViewingConditions,
-)->Result<SpectralAppearancePair,SpectralAppearanceError>{
+    a: &Reflectance,
+    b: &Reflectance,
+    light: &Illuminant,
+    observer: &Observer,
+    conditions: ViewingConditions,
+) -> Result<SpectralAppearancePair, SpectralAppearanceError> {
     require_cie1931(observer.verified_cie())?;
-    if !conditions.valid(){return Err(SpectralAppearanceError::Conditions)}
-    let pair=compare_pair(a,b,light,observer).map_err(SpectralAppearanceError::Pair)?;
-    let a=appearance_sampled_cie1931(pair.a,pair.white,conditions).ok_or(SpectralAppearanceError::Domain)?;
-    let b=appearance_sampled_cie1931(pair.b,pair.white,conditions).ok_or(SpectralAppearanceError::Domain)?;
-    Ok(SpectralAppearancePair{white:pair.white,a_xyz:pair.a,b_xyz:pair.b,a,b,conditions})
+    if !conditions.valid() {
+        return Err(SpectralAppearanceError::Conditions);
+    }
+    let pair = compare_pair(a, b, light, observer).map_err(SpectralAppearanceError::Pair)?;
+    let a = appearance_sampled_cie1931(pair.a, pair.white, conditions).ok_or(SpectralAppearanceError::Domain)?;
+    let b = appearance_sampled_cie1931(pair.b, pair.white, conditions).ok_or(SpectralAppearanceError::Domain)?;
+    Ok(SpectralAppearancePair { white: pair.white, a_xyz: pair.a, b_xyz: pair.b, a, b, conditions })
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
+    use super::super::measurement::{Backing, Geometry, Uv};
     use super::*;
-    use super::super::measurement::{Geometry,Backing,Uv};
-    fn scalar(header:&str,values:[f64;N])->Vec<u8>{
-        let mut t=format!("{header}\n");
-        for (nm,v) in wavelengths().into_iter().zip(values){t.push_str(&format!("{nm},{v}\n"))}
+    fn scalar(header: &str, values: [f64; N]) -> Vec<u8> {
+        let mut t = format!("{header}\n");
+        for (nm, v) in wavelengths().into_iter().zip(values) {
+            t.push_str(&format!("{nm},{v}\n"))
+        }
         t.into_bytes()
     }
-    fn functions(values:[Triple;N])->Vec<u8>{
-        let mut t="wavelength_nm,x_bar,y_bar,z_bar\n".to_string();
-        for (nm,[a,b,c]) in wavelengths().into_iter().zip(values){t.push_str(&format!("{nm},{a},{b},{c}\n"))}
+    fn functions(values: [Triple; N]) -> Vec<u8> {
+        let mut t = "wavelength_nm,x_bar,y_bar,z_bar\n".to_string();
+        for (nm, [a, b, c]) in wavelengths().into_iter().zip(values) {
+            t.push_str(&format!("{nm},{a},{b},{c}\n"))
+        }
         t.into_bytes()
     }
-    fn method()->Method{Method::new(Geometry::FortyFive0,Backing::Opaque,Uv::Controlled,"synthetic numerical protocol, not instrument").unwrap()}
-    fn rho(values:[f64;N])->Reflectance{
-        Reflectance::from_csv("Original numerical fixture",&scalar("wavelength_nm,reflectance_fraction",values),method(),Origin::Synthetic,true).unwrap()
+    fn method() -> Method {
+        Method::new(
+            Geometry::FortyFive0,
+            Backing::Opaque,
+            Uv::Controlled,
+            "synthetic numerical protocol, not instrument",
+        )
+        .unwrap()
     }
-    fn close(v:Triple,w:Triple){for (a,b) in v.into_iter().zip(w){assert!((a-b).abs()<1e-12,"{a} vs {b}");}}
-    fn toy()->Observer{
+    fn rho(values: [f64; N]) -> Reflectance {
+        Reflectance::from_csv(
+            "Original numerical fixture",
+            &scalar("wavelength_nm,reflectance_fraction", values),
+            method(),
+            Origin::Synthetic,
+            true,
+        )
+        .unwrap()
+    }
+    fn close(v: Triple, w: Triple) {
+        for (a, b) in v.into_iter().zip(w) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+    fn toy() -> Observer {
         // Original mathematical fixture, NOT a standard or actual human
         // observer. 4 bins have independently authored 3-channel weights.
-        let mut f=[[0.0;3];N];
-        f[0]=[1.0,0.0,0.0];f[1]=[0.0,1.0,0.0];f[2]=[0.0,0.0,1.0];f[3]=[1.0;3];
-        Observer::from_csv("Three-channel synthetic fixture",&functions(f)).unwrap()
+        let mut f = [[0.0; 3]; N];
+        f[0] = [1.0, 0.0, 0.0];
+        f[1] = [0.0, 1.0, 0.0];
+        f[2] = [0.0, 0.0, 1.0];
+        f[3] = [1.0; 3];
+        Observer::from_csv("Three-channel synthetic fixture", &functions(f)).unwrap()
     }
-    fn lamp(v:[f64;N])->Illuminant{Illuminant::from_csv("Synthetic relative weights",&scalar("wavelength_nm,relative_spd",v)).unwrap()}
+    fn lamp(v: [f64; N]) -> Illuminant {
+        Illuminant::from_csv("Synthetic relative weights", &scalar("wavelength_nm,relative_spd", v)).unwrap()
+    }
     #[test]
     fn spectral_appearance_unverified_functions_and_1964_gate_refuse() {
-        assert_eq!(require_cie1931(Some(Official::Cie1964)),Err(SpectralAppearanceError::Observer));
-        assert_eq!(require_cie1931(None),Err(SpectralAppearanceError::Observer));
-        assert_eq!(require_cie1931(Some(Official::Cie1931)),Ok(()));
-        let f=Observer::from_csv("CIE 1931 2° claimed name only",&functions(*toy().values())).unwrap();
-        let a=rho([0.5;N]);let light=lamp([1.0;N]);
-        assert_eq!(compare_appearance(&a,&a,&light,&f,ViewingConditions::default()),Err(SpectralAppearanceError::Observer));
+        assert_eq!(require_cie1931(Some(Official::Cie1964)), Err(SpectralAppearanceError::Observer));
+        assert_eq!(require_cie1931(None), Err(SpectralAppearanceError::Observer));
+        assert_eq!(require_cie1931(Some(Official::Cie1931)), Ok(()));
+        let f = Observer::from_csv("CIE 1931 2° claimed name only", &functions(*toy().values())).unwrap();
+        let a = rho([0.5; N]);
+        let light = lamp([1.0; N]);
+        assert_eq!(
+            compare_appearance(&a, &a, &light, &f, ViewingConditions::default()),
+            Err(SpectralAppearanceError::Observer)
+        );
         // Original generic numerical comparison remains available and unchanged.
-        let numeric=compare_pair(&a,&a,&light,&f).unwrap();
-        assert_eq!(numeric.response_l2,0.0);
+        let numeric = compare_pair(&a, &a, &light, &f).unwrap();
+        assert_eq!(numeric.response_l2, 0.0);
         assert!(numeric.cie.is_none());
     }
 
-    fn external_fixture(var:&str)->Vec<u8>{
-        let path=std::env::var_os(var).unwrap_or_else(||panic!("Set {var} to the exact original official locally supplied CIE CSV"));
+    fn external_fixture(var: &str) -> Vec<u8> {
+        let path = std::env::var_os(var)
+            .unwrap_or_else(|| panic!("Set {var} to the exact original official locally supplied CIE CSV"));
         read_file(Path::new(&path)).expect("bounded official fixture")
     }
 
-    fn close_receipt(got:&[f64],want:&[f64]){
-        assert_eq!(got.len(),want.len());
-        for (&g,&w) in got.iter().zip(want){assert!((g-w).abs()<1e-8,"{g} vs {w}")}
+    fn close_receipt(got: &[f64], want: &[f64]) {
+        assert_eq!(got.len(), want.len());
+        for (&g, &w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-8, "{g} vs {w}")
+        }
     }
 
-    fn correlates(a:Appearance)->[f64;6]{[a.j,a.c,a.h.expect("defined hue"),a.q,a.m,a.s]}
+    fn correlates(a: Appearance) -> [f64; 6] {
+        [a.j, a.c, a.h.expect("defined hue"), a.q, a.m, a.s]
+    }
 
     // No distributed copy or manufactured observer receipt: this positive
     // test explicitly requires the exact official bytes already recognized
     // by the ordinary importer. An explicit gate, never a silent success.
     #[test]
     #[ignore = "Requires exact external CIE 1931 and D65 CSV inputs; see spectral-pair documentation"]
-    fn spectral_appearance_verified_cie1931_d65_and_alternate_spd(){
-        let observer=Observer::from_csv("CIE 1931 official fixture",&external_fixture("MENRVA_TEST_CIE1931_CSV")).unwrap();
-        let d65=Illuminant::from_csv("D65 official fixture",&external_fixture("MENRVA_TEST_D65_CSV")).unwrap();
-        assert_eq!(observer.verified_cie(),Some(Official::Cie1931));
-        assert_eq!(d65.receipt().official(),Some(Official::D65));
-        let a=rho(std::array::from_fn(|i|0.15+0.6*(i as f64)/(N-1)as f64));
-        let b=rho(std::array::from_fn(|i|0.7-0.5*(i as f64)/(N-1)as f64));
-        let alt_values=std::array::from_fn(|i|1.0+3.0*(i as f64)/(N-1)as f64);
-        let alt=lamp(alt_values);
-        let p=ViewingConditions::default();
-        let first=compare_appearance(&a,&b,&d65,&observer,p).unwrap();
-        let second=compare_appearance(&a,&b,&alt,&observer,p).unwrap();
-        let numeric=compare_pair(&a,&b,&d65,&observer).unwrap();
-        assert_eq!((first.white,first.a_xyz,first.b_xyz),(numeric.white,numeric.a,numeric.b));
-        let numeric=compare_pair(&a,&b,&alt,&observer).unwrap();
-        assert_eq!((second.white,second.a_xyz,second.b_xyz),(numeric.white,numeric.a,numeric.b));
+    fn spectral_appearance_verified_cie1931_d65_and_alternate_spd() {
+        let observer =
+            Observer::from_csv("CIE 1931 official fixture", &external_fixture("MENRVA_TEST_CIE1931_CSV")).unwrap();
+        let d65 = Illuminant::from_csv("D65 official fixture", &external_fixture("MENRVA_TEST_D65_CSV")).unwrap();
+        assert_eq!(observer.verified_cie(), Some(Official::Cie1931));
+        assert_eq!(d65.receipt().official(), Some(Official::D65));
+        let a = rho(std::array::from_fn(|i| 0.15 + 0.6 * (i as f64) / (N - 1) as f64));
+        let b = rho(std::array::from_fn(|i| 0.7 - 0.5 * (i as f64) / (N - 1) as f64));
+        let alt_values = std::array::from_fn(|i| 1.0 + 3.0 * (i as f64) / (N - 1) as f64);
+        let alt = lamp(alt_values);
+        let p = ViewingConditions::default();
+        let first = compare_appearance(&a, &b, &d65, &observer, p).unwrap();
+        let second = compare_appearance(&a, &b, &alt, &observer, p).unwrap();
+        let numeric = compare_pair(&a, &b, &d65, &observer).unwrap();
+        assert_eq!((first.white, first.a_xyz, first.b_xyz), (numeric.white, numeric.a, numeric.b));
+        let numeric = compare_pair(&a, &b, &alt, &observer).unwrap();
+        assert_eq!((second.white, second.a_xyz, second.b_xyz), (numeric.white, numeric.a, numeric.b));
         // Independent double-precision CIE integration and CAM16 (published
         // example vectors checked first); original synthetic ramp reflectances.
-        close_receipt(&first.white,&[95.042966940215,100.0,108.880054702975]);
-        close_receipt(&first.a_xyz,&[40.882041951627,41.516756212653,28.679895380308]);
-        close_receipt(&first.b_xyz,&[44.342079432655,47.902703156123,65.926132313031]);
-        close_receipt(&correlates(first.a),&[62.232482644342,17.102310806251,74.214180280258,171.219419493517,15.553111801720,30.139228895365]);
-        close_receipt(&correlates(first.b),&[66.772548984215,18.699295379917,243.205527850303,177.354999180752,17.005434818254,30.965076209761]);
-        close_receipt(&second.white,&[103.692947014232,100.0,66.159334202468]);
-        close_receipt(&second.a_xyz,&[47.328992253555,42.869687699149,17.554285837717]);
-        close_receipt(&second.b_xyz,&[46.105854408779,46.775260250709,39.952879185606]);
-        close_receipt(&correlates(second.a),&[63.382570499328,19.299303240614,69.011686153504,172.888683533367,17.551091451738,31.861688025115]);
-        close_receipt(&correlates(second.b),&[65.852479302855,17.466664742723,240.084608981832,176.225076813176,15.884461031279,30.022882565086]);
-        let scaled=compare_appearance(&a,&b,&lamp(alt_values.map(|v|v*7.0)),&observer,p).unwrap();
-        close_receipt(&scaled.white,&second.white);
-        close_receipt(&correlates(scaled.a),&correlates(second.a));close_receipt(&correlates(scaled.b),&correlates(second.b));
-        assert_eq!(first,compare_appearance(&a,&b,&d65,&observer,p).unwrap());
-        let endpoint=compare_appearance(&rho([0.0;N]),&rho([1.0;N]),&alt,&observer,
-            ViewingConditions{discount_illuminant:true,..p}).unwrap();
-        assert_eq!(endpoint.a,Appearance{j:0.0,c:0.0,h:None,q:0.0,m:0.0,s:0.0});
-        close_receipt(&[endpoint.b.j],&[100.0]);
-        assert_eq!(compare_appearance(&a,&b,&d65,&observer,ViewingConditions{adapting_luminance:0.0,..p}),Err(SpectralAppearanceError::Conditions));
-        let mut narrow=[0.0;N];narrow[N-1]=1.0;
-        let red=lamp(narrow);
+        close_receipt(&first.white, &[95.042966940215, 100.0, 108.880054702975]);
+        close_receipt(&first.a_xyz, &[40.882041951627, 41.516756212653, 28.679895380308]);
+        close_receipt(&first.b_xyz, &[44.342079432655, 47.902703156123, 65.926132313031]);
+        close_receipt(
+            &correlates(first.a),
+            &[62.232482644342, 17.102310806251, 74.214180280258, 171.219419493517, 15.553111801720, 30.139228895365],
+        );
+        close_receipt(
+            &correlates(first.b),
+            &[66.772548984215, 18.699295379917, 243.205527850303, 177.354999180752, 17.005434818254, 30.965076209761],
+        );
+        close_receipt(&second.white, &[103.692947014232, 100.0, 66.159334202468]);
+        close_receipt(&second.a_xyz, &[47.328992253555, 42.869687699149, 17.554285837717]);
+        close_receipt(&second.b_xyz, &[46.105854408779, 46.775260250709, 39.952879185606]);
+        close_receipt(
+            &correlates(second.a),
+            &[63.382570499328, 19.299303240614, 69.011686153504, 172.888683533367, 17.551091451738, 31.861688025115],
+        );
+        close_receipt(
+            &correlates(second.b),
+            &[65.852479302855, 17.466664742723, 240.084608981832, 176.225076813176, 15.884461031279, 30.022882565086],
+        );
+        let scaled = compare_appearance(&a, &b, &lamp(alt_values.map(|v| v * 7.0)), &observer, p).unwrap();
+        close_receipt(&scaled.white, &second.white);
+        close_receipt(&correlates(scaled.a), &correlates(second.a));
+        close_receipt(&correlates(scaled.b), &correlates(second.b));
+        assert_eq!(first, compare_appearance(&a, &b, &d65, &observer, p).unwrap());
+        let endpoint = compare_appearance(
+            &rho([0.0; N]),
+            &rho([1.0; N]),
+            &alt,
+            &observer,
+            ViewingConditions { discount_illuminant: true, ..p },
+        )
+        .unwrap();
+        assert_eq!(endpoint.a, Appearance { j: 0.0, c: 0.0, h: None, q: 0.0, m: 0.0, s: 0.0 });
+        close_receipt(&[endpoint.b.j], &[100.0]);
+        assert_eq!(
+            compare_appearance(&a, &b, &d65, &observer, ViewingConditions { adapting_luminance: 0.0, ..p }),
+            Err(SpectralAppearanceError::Conditions)
+        );
+        let mut narrow = [0.0; N];
+        narrow[N - 1] = 1.0;
+        let red = lamp(narrow);
         // Zero white Z at this exact last band: sampled XYZ still reports
         // numeric values, but not a valid related-color CAM16 domain.
-        assert_eq!(compare_pair(&a,&b,&red,&observer).unwrap().white[2],0.0);
-        assert_eq!(compare_appearance(&a,&b,&red,&observer,p),Err(SpectralAppearanceError::Domain));
-        let other=Reflectance::from_csv("Declared scope",&scalar("wavelength_nm,reflectance_fraction",[0.5;N]),method(),Origin::Declared,true).unwrap();
-        assert_eq!(compare_appearance(&a,&other,&alt,&observer,p),Err(SpectralAppearanceError::Pair(Error::Origin)));
+        assert_eq!(compare_pair(&a, &b, &red, &observer).unwrap().white[2], 0.0);
+        assert_eq!(compare_appearance(&a, &b, &red, &observer, p), Err(SpectralAppearanceError::Domain));
+        let other = Reflectance::from_csv(
+            "Declared scope",
+            &scalar("wavelength_nm,reflectance_fraction", [0.5; N]),
+            method(),
+            Origin::Declared,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            compare_appearance(&a, &other, &alt, &observer, p),
+            Err(SpectralAppearanceError::Pair(Error::Origin))
+        );
     }
 
     #[test]
     #[ignore = "Requires exact external CIE 1964 CSV; see spectral-pair documentation"]
-    fn spectral_appearance_verified_cie1964_still_refuses(){
-        let observer=Observer::from_csv("CIE 1964 official fixture",&external_fixture("MENRVA_TEST_CIE1964_CSV")).unwrap();
-        assert_eq!(observer.verified_cie(),Some(Official::Cie1964));
-        let a=rho([0.5;N]);let light=lamp([1.0;N]);
-        assert!(compare_pair(&a,&a,&light,&observer).unwrap().cie.is_some());
-        assert_eq!(compare_appearance(&a,&a,&light,&observer,ViewingConditions::default()),Err(SpectralAppearanceError::Observer));
+    fn spectral_appearance_verified_cie1964_still_refuses() {
+        let observer =
+            Observer::from_csv("CIE 1964 official fixture", &external_fixture("MENRVA_TEST_CIE1964_CSV")).unwrap();
+        assert_eq!(observer.verified_cie(), Some(Official::Cie1964));
+        let a = rho([0.5; N]);
+        let light = lamp([1.0; N]);
+        assert!(compare_pair(&a, &a, &light, &observer).unwrap().cie.is_some());
+        assert_eq!(
+            compare_appearance(&a, &a, &light, &observer, ViewingConditions::default()),
+            Err(SpectralAppearanceError::Observer)
+        );
     }
 
     #[test]
     fn spectral_pair_original_nullspace_pair_real_alternate_weights_diff_and_scale() {
-        let mut rb=[0.5;N];rb[0]=0.75;rb[1]=0.75;rb[2]=0.75;rb[3]=0.25;
-        let a=rho([0.5;N]);let b=rho(rb);
-        assert_ne!(a.values(),b.values());
-        let f=toy();let l=lamp([1.0;N]);
-        let p=compare_pair(&a,&b,&l,&f).unwrap();
+        let mut rb = [0.5; N];
+        rb[0] = 0.75;
+        rb[1] = 0.75;
+        rb[2] = 0.75;
+        rb[3] = 0.25;
+        let a = rho([0.5; N]);
+        let b = rho(rb);
+        assert_ne!(a.values(), b.values());
+        let f = toy();
+        let l = lamp([1.0; N]);
+        let p = compare_pair(&a, &b, &l, &f).unwrap();
         // On this explicit mathematical system R_B−R_A=(1,1,1,−1)/4
         // is in the reference nullspace, NOT proof of physical pigments.
-        close(p.white,[100.0;3]);close(p.a,[50.0;3]);close(p.b,[50.0;3]);
-        close(p.delta,[0.0;3]);assert_eq!(p.response_l2,0.0);
-        assert_eq!(p.max_reflectance_delta,0.25);
-        assert!((p.rms_reflectance_delta-1.0/18.0).abs()<1e-12);
-        assert!(p.cie.is_none()&&p.description().contains("No standardized CIE Lab"));
+        close(p.white, [100.0; 3]);
+        close(p.a, [50.0; 3]);
+        close(p.b, [50.0; 3]);
+        close(p.delta, [0.0; 3]);
+        assert_eq!(p.response_l2, 0.0);
+        assert_eq!(p.max_reflectance_delta, 0.25);
+        assert!((p.rms_reflectance_delta - 1.0 / 18.0).abs() < 1e-12);
+        assert!(p.cie.is_none() && p.description().contains("No standardized CIE Lab"));
         // Alternate SPD alone increases the common lobe weight. Same two
         // exact unchanged spectra, reference observer retained.
-        let mut s=[1.0;N];s[3]=2.0;
-        let alt=lamp(s);
-        let q=compare_pair(&a,&b,&alt,&f).unwrap();
-        close(q.white,[100.0;3]);close(q.a,[50.0;3]);close(q.b,[125.0/3.0;3]);
-        close(q.delta,[-25.0/3.0;3]);assert!((q.response_l2-(25.0/3.0)*3.0_f64.sqrt()).abs()<1e-12);
-        let scaled=lamp(s.map(|v|v*7.0));
-        let same=compare_pair(&a,&b,&scaled,&f).unwrap();close(q.a,same.a);close(q.b,same.b);
+        let mut s = [1.0; N];
+        s[3] = 2.0;
+        let alt = lamp(s);
+        let q = compare_pair(&a, &b, &alt, &f).unwrap();
+        close(q.white, [100.0; 3]);
+        close(q.a, [50.0; 3]);
+        close(q.b, [125.0 / 3.0; 3]);
+        close(q.delta, [-25.0 / 3.0; 3]);
+        assert!((q.response_l2 - (25.0 / 3.0) * 3.0_f64.sqrt()).abs() < 1e-12);
+        let scaled = lamp(s.map(|v| v * 7.0));
+        let same = compare_pair(&a, &b, &scaled, &f).unwrap();
+        close(q.a, same.a);
+        close(q.b, same.b);
         // Observer only, reference illumination unchanged, change one lobe.
-        let mut f2=*f.values();f2[3][0]=2.0;
-        let changed=Observer::from_csv("Second synthetic weighting",&functions(f2)).unwrap();
-        let q=compare_pair(&a,&b,&l,&changed).unwrap();
-        close(q.white,[150.0,100.0,100.0]);close(q.a,[75.0,50.0,50.0]);close(q.b,[62.5,50.0,50.0]);
-        assert_eq!(q.delta,[-12.5,0.0,0.0]);
+        let mut f2 = *f.values();
+        f2[3][0] = 2.0;
+        let changed = Observer::from_csv("Second synthetic weighting", &functions(f2)).unwrap();
+        let q = compare_pair(&a, &b, &l, &changed).unwrap();
+        close(q.white, [150.0, 100.0, 100.0]);
+        close(q.a, [75.0, 50.0, 50.0]);
+        close(q.b, [62.5, 50.0, 50.0]);
+        assert_eq!(q.delta, [-12.5, 0.0, 0.0]);
         assert!(q.cie.is_none());
-        let same=compare_pair(&a,&b,&l,&f).unwrap();assert_eq!(same,p);
-        let identical=compare_pair(&b,&b,&alt,&changed).unwrap();
-        assert_eq!(identical.response_l2,0.0);assert_eq!(identical.rms_reflectance_delta,0.0);
+        let same = compare_pair(&a, &b, &l, &f).unwrap();
+        assert_eq!(same, p);
+        let identical = compare_pair(&b, &b, &alt, &changed).unwrap();
+        assert_eq!(identical.response_l2, 0.0);
+        assert_eq!(identical.rms_reflectance_delta, 0.0);
         // Relative perfect diffuser endpoints and flat neutral scaling.
-        close(compare_pair(&rho([0.0;N]),&rho([1.0;N]),&l,&f).unwrap().b,[100.0;3]);
-        close(compare_pair(&rho([0.0;N]),&rho([1.0;N]),&alt,&changed).unwrap().a,[0.0;3]);
-        let neutral=compare_pair(&rho([0.25;N]),&rho([1.0;N]),&alt,&changed).unwrap();
-        close(neutral.a,neutral.white.map(|v|v*0.25));close(neutral.b,neutral.white);
+        close(compare_pair(&rho([0.0; N]), &rho([1.0; N]), &l, &f).unwrap().b, [100.0; 3]);
+        close(compare_pair(&rho([0.0; N]), &rho([1.0; N]), &alt, &changed).unwrap().a, [0.0; 3]);
+        let neutral = compare_pair(&rho([0.25; N]), &rho([1.0; N]), &alt, &changed).unwrap();
+        close(neutral.a, neutral.white.map(|v| v * 0.25));
+        close(neutral.b, neutral.white);
         // SPD positive only where toy second channel is zero: fail closed.
-        let mut bad=[0.0;N];bad[0]=1.0;
-        assert_eq!(compare_pair(&a,&b,&lamp(bad),&f),Err(Error::Normalization));
+        let mut bad = [0.0; N];
+        bad[0] = 1.0;
+        assert_eq!(compare_pair(&a, &b, &lamp(bad), &f), Err(Error::Normalization));
     }
 
     #[test]
-    fn spectral_pair_strict_roles_units_original_grid_and_user_claim_not_verified_cie(){
-        let fraction=scalar("wavelength_nm,reflectance_fraction",[0.25;N]);
-        let percent=scalar("wavelength_nm,reflectance_percent",[25.0;N]);
-        let a=Reflectance::from_csv("A fraction",&fraction,method(),Origin::Synthetic,true).unwrap();
-        let b=Reflectance::from_csv("A percentage",&percent,method(),Origin::Synthetic,true).unwrap();
-        assert_eq!(a.values(),b.values());assert_ne!(a.receipt().sha256(),b.receipt().sha256());
-        assert_eq!(a.receipt().sha256(),hash(&fraction));assert_eq!(b.receipt().unit(),Unit::Percent);
-        assert_eq!(a.receipt().original_grid(),[380,780,5]);
-        assert_eq!(compare_pair(&a,&b,&lamp([1.0;N]),&toy()).unwrap().response_l2,0.0);
-        assert_eq!(Illuminant::from_csv("Wrong role",&fraction),Err(Error::WrongRole));
-        assert_eq!(Observer::from_csv("Wrong role",&fraction),Err(Error::WrongRole));
-        assert_eq!(Reflectance::from_csv("Not confirmed",&fraction,method(),Origin::Synthetic,false),Err(Error::Scope));
+    fn spectral_pair_strict_roles_units_original_grid_and_user_claim_not_verified_cie() {
+        let fraction = scalar("wavelength_nm,reflectance_fraction", [0.25; N]);
+        let percent = scalar("wavelength_nm,reflectance_percent", [25.0; N]);
+        let a = Reflectance::from_csv("A fraction", &fraction, method(), Origin::Synthetic, true).unwrap();
+        let b = Reflectance::from_csv("A percentage", &percent, method(), Origin::Synthetic, true).unwrap();
+        assert_eq!(a.values(), b.values());
+        assert_ne!(a.receipt().sha256(), b.receipt().sha256());
+        assert_eq!(a.receipt().sha256(), hash(&fraction));
+        assert_eq!(b.receipt().unit(), Unit::Percent);
+        assert_eq!(a.receipt().original_grid(), [380, 780, 5]);
+        assert_eq!(compare_pair(&a, &b, &lamp([1.0; N]), &toy()).unwrap().response_l2, 0.0);
+        assert_eq!(Illuminant::from_csv("Wrong role", &fraction), Err(Error::WrongRole));
+        assert_eq!(Observer::from_csv("Wrong role", &fraction), Err(Error::WrongRole));
+        assert_eq!(
+            Reflectance::from_csv("Not confirmed", &fraction, method(), Origin::Synthetic, false),
+            Err(Error::Scope)
+        );
         for text in [
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","380,0.25"),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25\n",""),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","386,0.25"),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","385,NaN"),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","385,-0.01"),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","385,1.01"),
-            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25","385,0.25,8"),
-            String::from_utf8(fraction.clone()).unwrap().replace("reflectance_fraction","R"),
-        ]{assert!(Reflectance::from_csv("Malformed",text.as_bytes(),method(),Origin::Synthetic,true).is_err());}
-        assert_eq!(Observer::from_csv("Bad UTF8",&[0xff]),Err(Error::Encoding));
-        assert_eq!(Illuminant::from_csv("Huge",&vec![b'x';MAX_BYTES+1]),Err(Error::Oversize));
-        assert!(Illuminant::from_csv("Zero",&scalar("wavelength_nm,relative_spd",[0.0;N])).is_err());
-        let mut f=*toy().values();f[3][0]=-1.0;
-        assert!(Observer::from_csv("negative",&functions(f)).is_err());
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "380,0.25"),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25\n", ""),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "386,0.25"),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "385,NaN"),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "385,-0.01"),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "385,1.01"),
+            String::from_utf8(fraction.clone()).unwrap().replace("385,0.25", "385,0.25,8"),
+            String::from_utf8(fraction.clone()).unwrap().replace("reflectance_fraction", "R"),
+        ] {
+            assert!(Reflectance::from_csv("Malformed", text.as_bytes(), method(), Origin::Synthetic, true).is_err());
+        }
+        assert_eq!(Observer::from_csv("Bad UTF8", &[0xff]), Err(Error::Encoding));
+        assert_eq!(Illuminant::from_csv("Huge", &vec![b'x'; MAX_BYTES + 1]), Err(Error::Oversize));
+        assert!(Illuminant::from_csv("Zero", &scalar("wavelength_nm,relative_spd", [0.0; N])).is_err());
+        let mut f = *toy().values();
+        f[3][0] = -1.0;
+        assert!(Observer::from_csv("negative", &functions(f)).is_err());
         // Names, even a full official name, cannot turn arbitrary functions
         // into the true CIE standard or enable standardized Lab differences.
-        let claimed=Observer::from_csv(Official::Cie1931.label(),&functions(*toy().values())).unwrap();
-        assert!(claimed.verified_cie().is_none()&&claimed.receipt().description().contains("not an independently verified CIE"));
-        assert!(compare_pair(&a,&b,&lamp([1.0;N]),&claimed).unwrap().cie.is_none());
-        let mut raw=String::from_utf8(functions(*toy().values())).unwrap();
-        raw=raw.replace("wavelength_nm,x_bar,y_bar,z_bar\n","");
-        assert_eq!(Observer::from_csv("Unverified headerless original claim",raw.as_bytes()),Err(Error::Header));
-        let official=Official::ALL;
-        assert_eq!(official.len(),6);assert!(official.iter().all(|o|o.sha256().len()==64));
-        for (i,o) in official.iter().enumerate(){assert!(!official[..i].iter().any(|p|p.sha256()==o.sha256()));}
+        let claimed = Observer::from_csv(Official::Cie1931.label(), &functions(*toy().values())).unwrap();
+        assert!(
+            claimed.verified_cie().is_none()
+                && claimed.receipt().description().contains("not an independently verified CIE")
+        );
+        assert!(compare_pair(&a, &b, &lamp([1.0; N]), &claimed).unwrap().cie.is_none());
+        let mut raw = String::from_utf8(functions(*toy().values())).unwrap();
+        raw = raw.replace("wavelength_nm,x_bar,y_bar,z_bar\n", "");
+        assert_eq!(Observer::from_csv("Unverified headerless original claim", raw.as_bytes()), Err(Error::Header));
+        let official = Official::ALL;
+        assert_eq!(official.len(), 6);
+        assert!(official.iter().all(|o| o.sha256().len() == 64));
+        for (i, o) in official.iter().enumerate() {
+            assert!(!official[..i].iter().any(|p| p.sha256() == o.sha256()));
+        }
     }
     #[test]
-    fn spectral_pair_incomplete_method_mismatch_origin_and_actual_bounded_regular_file(){
-        let bytes=scalar("wavelength_nm,reflectance_fraction",[0.5;N]);
-        let a=rho([0.5;N]);let f=toy();let l=lamp([1.0;N]);
-        let other=Reflectance::from_csv("B other scope",&bytes,method(),Origin::Declared,true).unwrap();
-        assert_eq!(compare_pair(&a,&other,&l,&f),Err(Error::Origin));
-        let make=|m|Reflectance::from_csv("B",&bytes,m,Origin::Synthetic,true).unwrap();
-        let b=make(Method::new(Geometry::Unknown,Backing::Opaque,Uv::Controlled,method().setup()).unwrap());
-        assert_eq!(compare_pair(&a,&b,&l,&f),Err(Error::IncompleteMethod));
-        let b=make(Method::new(Geometry::FortyFive0,Backing::Black,Uv::Controlled,method().setup()).unwrap());
-        assert_eq!(compare_pair(&a,&b,&l,&f),Err(Error::Method));
-        let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir=std::env::temp_dir().join(format!("procraft-spectral-{}-{tick}",std::process::id()));
-        std::fs::create_dir(&dir).unwrap();let file=dir.join("input.csv");
-        std::fs::write(&file,&bytes).unwrap();
-        let read=read_file(&file).unwrap();assert_eq!(read,bytes);
-        assert_eq!(read_file(&dir),Err(Error::File));
-        std::fs::write(&file,vec![0u8;MAX_BYTES+1]).unwrap();
-        assert_eq!(read_file(&file),Err(Error::Oversize));
-        let _=std::fs::remove_dir_all(dir);
+    fn spectral_pair_incomplete_method_mismatch_origin_and_actual_bounded_regular_file() {
+        let bytes = scalar("wavelength_nm,reflectance_fraction", [0.5; N]);
+        let a = rho([0.5; N]);
+        let f = toy();
+        let l = lamp([1.0; N]);
+        let other = Reflectance::from_csv("B other scope", &bytes, method(), Origin::Declared, true).unwrap();
+        assert_eq!(compare_pair(&a, &other, &l, &f), Err(Error::Origin));
+        let make = |m| Reflectance::from_csv("B", &bytes, m, Origin::Synthetic, true).unwrap();
+        let b = make(Method::new(Geometry::Unknown, Backing::Opaque, Uv::Controlled, method().setup()).unwrap());
+        assert_eq!(compare_pair(&a, &b, &l, &f), Err(Error::IncompleteMethod));
+        let b = make(Method::new(Geometry::FortyFive0, Backing::Black, Uv::Controlled, method().setup()).unwrap());
+        assert_eq!(compare_pair(&a, &b, &l, &f), Err(Error::Method));
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("procraft-spectral-{}-{tick}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("input.csv");
+        std::fs::write(&file, &bytes).unwrap();
+        let read = read_file(&file).unwrap();
+        assert_eq!(read, bytes);
+        assert_eq!(read_file(&dir), Err(Error::File));
+        std::fs::write(&file, vec![0u8; MAX_BYTES + 1]).unwrap();
+        assert_eq!(read_file(&file), Err(Error::Oversize));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

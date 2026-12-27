@@ -28,8 +28,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use craft_plugin_host::documents::Naming;
@@ -243,8 +243,11 @@ impl Records {
             let changes = entry.get("artwork_changes").and_then(serde_json::Value::as_u64);
             let record = Record {
                 stamp: stamp("size", "modified_ms"),
-                sha256: entry.get("sha256").and_then(serde_json::Value::as_str)
-                    .filter(|s| craft_plugin_host::text::sha_digits(s)).map(str::to_owned),
+                sha256: entry
+                    .get("sha256")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| craft_plugin_host::text::sha_digits(s))
+                    .map(str::to_owned),
                 artwork: entry.get("artwork").and_then(serde_json::Value::as_str).map(str::to_owned),
                 artwork_key: changes
                     .map(ArtworkKey::Changes)
@@ -265,9 +268,14 @@ impl Records {
         let path = target.records.as_ref()?;
         let note = match craft_plugin_host::folders::read_note(path) {
             Ok(note) => note,
-            Err(e) => { log::warn!("storage folder receipt unreadable: {e}"); return None; }
+            Err(e) => {
+                log::warn!("storage folder receipt unreadable: {e}");
+                return None;
+            }
         };
-        let Some(note) = note else { return Some(Records { location: target.location.clone(), files: BTreeMap::new() }); };
+        let Some(note) = note else {
+            return Some(Records { location: target.location.clone(), files: BTreeMap::new() });
+        };
         if note.get("location").and_then(serde_json::Value::as_str) != Some(target.location.as_str()) {
             log::warn!("storage folder receipt belongs to another location");
             return None;
@@ -275,13 +283,17 @@ impl Records {
         // Parse the exact read bytes once, with the same legacy types as Records::read.
         let parsed = Self::from_note(target, &note);
         let entries = note.get("files")?.as_object()?;
-        if parsed.files.len() != entries.len() { return None; }
+        if parsed.files.len() != entries.len() {
+            return None;
+        }
         let mut names = std::collections::HashSet::new();
         let mut documents = std::collections::HashSet::new();
         for (name, raw) in entries {
             let raw = raw.as_object()?;
             let r = parsed.files.get(name)?;
-            if !craft_plugin_host::folders::plain_name(name) || !names.insert(name.to_ascii_lowercase()) || r.stamp.is_none()
+            if !craft_plugin_host::folders::plain_name(name)
+                || !names.insert(name.to_ascii_lowercase())
+                || r.stamp.is_none()
                 || raw.get("named").is_some_and(|n| !n.as_str().is_some_and(|s| !s.is_empty()))
                 || raw.get("video").is_some_and(|v| !v.is_boolean())
                 || raw.get("sha256").is_some_and(|v| !v.as_str().is_some_and(craft_plugin_host::text::sha_digits))
@@ -290,7 +302,8 @@ impl Records {
                 || raw.contains_key("artwork_size") != raw.contains_key("artwork_modified_ns")
                 || raw.get("artwork_size").is_some_and(|v| v.as_u64().is_none())
                 || raw.get("artwork_modified_ns").is_some_and(|v| v.as_i64().is_none())
-                || raw.contains_key("revision") {
+                || raw.contains_key("revision")
+            {
                 return None;
             }
             match r.artwork.as_deref() {
@@ -669,10 +682,14 @@ impl Folders {
         self.reached();
     }
 
-    pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 
     /// A generic picker grant reauthorization is independent of card-folder selection epochs.
-    pub(crate) fn grant_reissued(&self) { self.reached(); }
+    pub(crate) fn grant_reissued(&self) {
+        self.reached();
+    }
 
     /// `result` of the access, any failure noted: an unreachable folder told once, any other logged.
     fn noted<T>(&self, result: Result<T, FolderError>) -> Option<T> {
@@ -721,8 +738,13 @@ impl Folders {
         let timing = *locked(&self.timing);
         let now = Instant::now();
         let mut queue = locked(&self.queue);
-        if self.generation() != generation { return; }
-        let waiting = queue.jobs.iter_mut().find(|j| j.generation == generation && matches!(&j.work, Work::Artwork { dir: d, .. } if d == dir));
+        if self.generation() != generation {
+            return;
+        }
+        let waiting = queue
+            .jobs
+            .iter_mut()
+            .find(|j| j.generation == generation && matches!(&j.work, Work::Artwork { dir: d, .. } if d == dir));
         match waiting {
             Some(job) => {
                 if let Work::Artwork { session: s, first, .. } = &mut job.work {
@@ -766,7 +788,9 @@ impl Folders {
         let Some(target) = self.target(Hook::VideoExported) else { return false };
         let mut queue = locked(&self.queue);
         let work = Work::Video { path: path.to_path_buf(), name: name.to_owned(), target };
-        if self.generation() != generation { return false; }
+        if self.generation() != generation {
+            return false;
+        }
         queue.jobs.push(Job { work, due: Instant::now(), generation });
         self.wake(queue);
         true
@@ -830,7 +854,9 @@ impl Folders {
     /// Does `job`; one to wait for again, if it has to.
     fn run(&self, job: Job) -> Option<Job> {
         let generation = job.generation;
-        if self.generation() != generation { return None; }
+        if self.generation() != generation {
+            return None;
+        }
         #[cfg(test)]
         self.panic_if_asked();
         match job.work {
@@ -851,16 +877,28 @@ impl Folders {
     }
 
     /// The artwork in `dir` (open as `session`, if it still is) written to `target` as a package.
-    fn keep_artwork(&self, target: &Target, dir: &Path, session: Option<Arc<CanvasSession>>, generation: u64) -> Outcome {
-        if self.generation() != generation { return Outcome::Failed; }
+    fn keep_artwork(
+        &self,
+        target: &Target,
+        dir: &Path,
+        session: Option<Arc<CanvasSession>>,
+        generation: u64,
+    ) -> Outcome {
+        if self.generation() != generation {
+            return Outcome::Failed;
+        }
         let Some((access, work)) = self.ways() else { return Outcome::Failed };
         // what it is as saved, before the package is made: one saved again meanwhile counts as
         // changed here, so it is never taken for the package's
         let Some(key) = ArtworkKey::of(dir) else { return Outcome::Done };
         let _working = locked(&self.working);
-        if self.generation() != generation { return Outcome::Failed; }
+        if self.generation() != generation {
+            return Outcome::Failed;
+        }
         let Some(listing) = self.list(&*access, target) else { return Outcome::Failed };
-        if self.generation() != generation { return Outcome::Failed; }
+        if self.generation() != generation {
+            return Outcome::Failed;
+        }
         let Some(read) = Records::read_checked(target) else {
             log::warn!("invalid storage folder receipt; no artwork written");
             return Outcome::Failed;
@@ -868,10 +906,14 @@ impl Folders {
         let mut records = read.clone();
         let id = folder_name(dir);
         let base = crate::project::export_file_name(artwork_name(dir), true);
-        if self.generation() != generation { return Outcome::Failed; }
+        if self.generation() != generation {
+            return Outcome::Failed;
+        }
         let (file, named) = match Self::file_for(&mut records, &listing, &id, &base, key) {
             Plan::Nothing => {
-                if self.generation() != generation || (records != read && !records.write(target)) { return Outcome::Failed; }
+                if self.generation() != generation || (records != read && !records.write(target)) {
+                    return Outcome::Failed;
+                }
                 return Outcome::Done;
             }
             Plan::Write(file) => (file, base.clone()),
@@ -882,7 +924,9 @@ impl Folders {
                         r.stamp = Some(Stamp::of(&entry));
                         records.files.insert(entry.name.clone(), r);
                     }
-                    if self.generation() != generation || !records.write(target) { return Outcome::Failed; }
+                    if self.generation() != generation || !records.write(target) {
+                        return Outcome::Failed;
+                    }
                     (entry.name, base.clone())
                 }
                 Err(FolderError::Unreachable { reason }) => {
@@ -994,7 +1038,9 @@ impl Folders {
     /// The video at `path`, of the artwork named `name`, put in `target`: over the one put there
     /// before under that name if it is as the app put it, else under a name of its own.
     fn keep_video(&self, target: &Target, path: &Path, name: &str, generation: u64) {
-        if self.generation() != generation { return; }
+        if self.generation() != generation {
+            return;
+        }
         let Some((access, _)) = self.ways() else { return };
         let _working = locked(&self.working);
         let Some(listing) = self.list(&*access, target) else { return };
@@ -1012,12 +1058,16 @@ impl Folders {
         } else {
             records.fresh_name(&listing, &base, " ", &ext)
         };
-        if self.generation() != generation { return; }
+        if self.generation() != generation {
+            return;
+        }
         let written = access.write_whole(target.location.clone(), file, path.to_string_lossy().into_owned());
         if let Some(entry) = self.noted(written) {
             let record = Record { stamp: Some(Stamp::of(&entry)), video: true, ..Record::default() };
             records.files.insert(entry.name, record);
-            if self.generation() == generation { records.write(target); }
+            if self.generation() == generation {
+                records.write(target);
+            }
         }
     }
 
@@ -1047,7 +1097,9 @@ impl Folders {
     ) -> FolderBroughtIn {
         let mut brought = FolderBroughtIn::default();
         let _working = locked(&self.working);
-        if self.generation() != generation { return brought; }
+        if self.generation() != generation {
+            return brought;
+        }
         let Some(listing) = self.list(access, target) else { return brought };
         let Some(read) = Records::read_checked(target) else {
             log::warn!("invalid storage folder receipt; no document imported");
@@ -1067,21 +1119,29 @@ impl Folders {
                 return None;
             }
             let stage = craft_plugin_host::folders::passing(work).ok()?;
-            access.read_whole(target.location.clone(), entry.name.clone(), stage.path().to_string_lossy().into_owned()).ok()?;
+            access
+                .read_whole(target.location.clone(), entry.name.clone(), stage.path().to_string_lossy().into_owned())
+                .ok()?;
             if std::fs::metadata(stage.path()).ok()?.len() != entry.size {
                 return None;
             }
             let (size, hash) = craft_plugin_host::digest::file_sha256(stage.path()).ok()?;
-            if self.generation() != generation { return None; }
+            if self.generation() != generation {
+                return None;
+            }
             let listed = access.list(target.location.clone()).ok()?;
             let mut matching = listed.iter().filter(|e| e.name == entry.name);
             (size == entry.size && matching.next() == Some(entry) && matching.next().is_none()).then_some(hash)
         });
         // Commit any proven renames before another external operation; a failed receipt write
         // must not be followed by another destructive plan based on uncommitted state.
-        if self.generation() != generation || (records != read && !records.write(target)) { return brought; }
+        if self.generation() != generation || (records != read && !records.write(target)) {
+            return brought;
+        }
         for entry in packages {
-            if self.generation() != generation { break; }
+            if self.generation() != generation {
+                break;
+            }
             if records.unchanged(entry) {
                 continue;
             }
@@ -1111,8 +1171,10 @@ impl Folders {
                     continue;
                 }
             }
-            let sha256 = craft_plugin_host::digest::file_sha256(&staged).ok()
-                .filter(|(size, _)| *size == entry.size).map(|(_, hash)| hash);
+            let sha256 = craft_plugin_host::digest::file_sha256(&staged)
+                .ok()
+                .filter(|(size, _)| *size == entry.size)
+                .map(|(_, hash)| hash);
             if self.generation() != generation {
                 let _ = std::fs::remove_file(&staged);
                 break;
@@ -1148,7 +1210,9 @@ impl Folders {
             match made {
                 Ok(record) => {
                     records.files.insert(entry.name.clone(), record);
-                    if self.generation() != generation || !records.write(target) { break; }
+                    if self.generation() != generation || !records.write(target) {
+                        break;
+                    }
                 }
                 Err(e) => log::warn!("bringing {} in from a plugin's folder: {e}", entry.name),
             }
@@ -1244,7 +1308,9 @@ fn brought_record(entry: &FolderEntry, dir: &Path, sha256: Option<String>) -> Re
 /// a uniquely missing note and newcomer with the same stamp AND exact staged content hash.
 /// Legacy notes, mismatching bytes, and unavailable verification never transfer ownership.
 fn follow_renames(
-    records: &mut Records, listing: &[FolderEntry], packages: &[&FolderEntry],
+    records: &mut Records,
+    listing: &[FolderEntry],
+    packages: &[&FolderEntry],
     mut fingerprint: impl FnMut(&FolderEntry) -> Option<String>,
 ) {
     let gone: Vec<String> = records
@@ -1377,10 +1443,13 @@ pub(crate) fn open_dir_named(id: &str) -> Option<PathBuf> {
 /// done, if a session has `old` (see [`unless_in_use`]).
 pub(crate) fn put_over(store: &ArtworkStore, old: &Path, new: &Path) -> Option<()> {
     unless_in_use(old, || {
-        if !store.put_in_place_of(old, new) { return None; }
+        if !store.put_in_place_of(old, new) {
+            return None;
+        }
         let _ = std::fs::remove_dir_all(old);
         Some(())
-    }).flatten()
+    })
+    .flatten()
 }
 
 /// The package at `source` brought into the gallery `store` as a new artwork in `into` (the
@@ -1450,8 +1519,11 @@ pub(crate) struct HostAccess(pub(crate) Arc<dyn FolderAccess>, pub(crate) Arc<Fo
 
 impl HostAccess {
     fn current(&self) -> Result<(), craft_plugin_host::folders::FolderError> {
-        if self.1.generation() == self.2 { Ok(()) }
-        else { Err(craft_plugin_host::folders::FolderError::Failed("folder selection changed".into())) }
+        if self.1.generation() == self.2 {
+            Ok(())
+        } else {
+            Err(craft_plugin_host::folders::FolderError::Failed("folder selection changed".into()))
+        }
     }
 }
 

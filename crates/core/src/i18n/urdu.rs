@@ -1823,10 +1823,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "This plugin adds filters to Adjustments, which change only the layer you use them on.",
         "یہ پلگ اِن ایڈجسٹمنٹ میں فلٹر شامل کرتا ہے جو صرف اس تہہ کو بدلتے ہیں جس پر آپ انہیں لگائیں۔",
     ),
-    (
-        "This plugin asks for permissions Menrva doesn't give.",
-        "یہ پلگ اِن ایسی اجازتیں مانگتا ہے جو Menrva نہیں دیتا۔",
-    ),
+    ("This plugin asks for permissions Menrva doesn't give.", "یہ پلگ اِن ایسی اجازتیں مانگتا ہے جو Menrva نہیں دیتا۔"),
     (
         "This plugin can act on your artwork each time you add a layer.",
         "یہ پلگ اِن ہر بار تہہ شامل کرنے پر آپ کے فن پارے پر عمل کر سکتا ہے۔",

@@ -116,22 +116,24 @@ pub fn app_language() -> &'static str {
 
 /// The same catalog resolution used by native hosts. Kept separate so a
 /// test can select actual locales without mutating global app language.
-pub(crate) fn messages_for(preferred:&[String])->HashMap<&'static str,&'static str>{
-    let mut messages=HashMap::new();
-    for (_,catalog) in catalogs(preferred,CATALOGS){
-        for &(key,text) in catalog{messages.entry(key).or_insert(text);}
+pub(crate) fn messages_for(preferred: &[String]) -> HashMap<&'static str, &'static str> {
+    let mut messages = HashMap::new();
+    for (_, catalog) in catalogs(preferred, CATALOGS) {
+        for &(key, text) in catalog {
+            messages.entry(key).or_insert(text);
+        }
     }
     messages
 }
 
-pub(crate) fn with_messages<T>(read:impl FnOnce(&HashMap<&'static str,&'static str>)->T)->T{
-    read(&LANGUAGE.read().unwrap_or_else(|e|e.into_inner()).messages)
+pub(crate) fn with_messages<T>(read: impl FnOnce(&HashMap<&'static str, &'static str>) -> T) -> T {
+    read(&LANGUAGE.read().unwrap_or_else(|e| e.into_inner()).messages)
 }
 
 #[uniffi::export]
 pub fn configure_app_language(preferred: Vec<String>) -> HashMap<String, String> {
     let preferred = preferred.iter().map(|tag| language_tag(tag)).filter(|tag| !tag.is_empty()).collect::<Vec<_>>();
-    let messages=messages_for(&preferred);
+    let messages = messages_for(&preferred);
     let native = messages.iter().map(|(&key, &text)| (key.to_owned(), text.to_owned())).collect();
     let brush_names = brush_names::BrushNames::for_languages(&preferred);
     *LANGUAGE.write().unwrap_or_else(|e| e.into_inner()) = Language { preferred, messages, brush_names };
@@ -437,7 +439,9 @@ mod tests {
         ];
         for &(locale, messages) in CATALOGS {
             for key in keys {
-                let translated = messages.iter().find(|&&(source, _)| source == key)
+                let translated = messages
+                    .iter()
+                    .find(|&&(source, _)| source == key)
                     .unwrap_or_else(|| panic!("{locale}: missing Android UI label {key}")); // i18n: literal
                 assert!(!translated.1.trim().is_empty(), "{locale}: empty Android UI label {key}");
             }
@@ -451,11 +455,21 @@ mod tests {
     fn menrva_display_brand_is_consistent_in_every_locale() {
         for &(locale, messages) in CATALOGS {
             assert!(messages.contains(&("Menrva", "Menrva")), "{locale}: missing app name");
-            assert!(messages.contains(&("ProCraft.brushLibrary", "ProCraft.brushLibrary")), "{locale}: renamed internal queue");
-            assert_eq!(messages.iter().filter(|(source, _)| source.contains("Menrva")).count(), 30, "{locale}: branded source keys");
+            assert!(
+                messages.contains(&("ProCraft.brushLibrary", "ProCraft.brushLibrary")),
+                "{locale}: renamed internal queue"
+            );
+            assert_eq!(
+                messages.iter().filter(|(source, _)| source.contains("Menrva")).count(),
+                30,
+                "{locale}: branded source keys"
+            );
             for &(source, translated) in messages {
                 if source != "ProCraft.brushLibrary" {
-                    assert!(!source.contains("ProCraft") && !translated.contains("ProCraft"), "{locale}: legacy brand in {source}");
+                    assert!(
+                        !source.contains("ProCraft") && !translated.contains("ProCraft"),
+                        "{locale}: legacy brand in {source}"
+                    );
                 }
             }
         }
@@ -470,9 +484,9 @@ mod tests {
         let mut projections = Vec::new();
         for language in cases {
             let languages = [language_tag(language)];
-            let localized = catalogs(&languages, CATALOGS).find_map(|(_, messages)| {
-                messages.iter().find_map(|&(key, value)| (key == raw).then_some(value))
-            }).unwrap_or(raw);
+            let localized = catalogs(&languages, CATALOGS)
+                .find_map(|(_, messages)| messages.iter().find_map(|&(key, value)| (key == raw).then_some(value)))
+                .unwrap_or(raw);
             let title = |s: &crate::CanvasSession| {
                 let state = s.shared.lock();
                 crate::artwork_title::display_with_default(&state.name, state.generated_untitled, localized).to_owned()

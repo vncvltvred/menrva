@@ -150,10 +150,12 @@ impl CanvasSession {
 impl CanvasSession {
     /// Bounded read-only UV diagnostic of the actual selected texture set.
     /// This is a Rust desktop report, not a new file format or channel owner.
-    pub fn model_uv_diagnostic(&self)->Option<Result<menrva_engine::mesh::uv_diagnostic::Report,menrva_engine::mesh::uv_diagnostic::Error>>{
-        let st=self.shared.lock();
-        let scene=st.scene.as_ref()?;
-        Some(menrva_engine::mesh::uv_diagnostic::report(&scene.mesh,scene.current,scene.texture_size))
+    pub fn model_uv_diagnostic(
+        &self,
+    ) -> Option<Result<menrva_engine::mesh::uv_diagnostic::Report, menrva_engine::mesh::uv_diagnostic::Error>> {
+        let st = self.shared.lock();
+        let scene = st.scene.as_ref()?;
+        Some(menrva_engine::mesh::uv_diagnostic::report(&scene.mesh, scene.current, scene.texture_size))
     }
     /// Moves the picture being placed as `change` says.
     fn change_picture(&self, change: impl FnOnce(&mut PicturePlace)) {
@@ -2881,9 +2883,8 @@ impl Scene {
     /// Whether the model brings an image for each part's colour: a USDZ's packed one, or one
     /// picked or zipped with it, that its material maps.
     fn brings_colour(&self) -> Vec<bool> {
-        let zip = (self.source.extension == "usdz")
-            .then(|| menrva_engine::zip::ZipReader::new(&self.source.bytes))
-            .flatten();
+        let zip =
+            (self.source.extension == "usdz").then(|| menrva_engine::zip::ZipReader::new(&self.source.bytes)).flatten();
         let found = |path: &str| match &zip {
             Some(zip) => packed_name(zip, path).is_some(),
             None => companion(&self.picked, path).is_some(),
@@ -3286,14 +3287,25 @@ impl State {
 
     /// Exact currently admitted base-color texture, independent of the camera.
     /// A study cannot switch channels, select another set, or settle a live stroke.
-    pub(crate) fn scientific_albedo_set(&self)->Result<u32,crate::ScientificSnapshotError>{
+    pub(crate) fn scientific_albedo_set(&self) -> Result<u32, crate::ScientificSnapshotError> {
         use crate::ScientificSnapshotError as E;
-        let scene=self.scene.as_ref().ok_or(E::Unavailable)?;
-        if scene.channel!=0{return Err(E::ModelColorOnly);}
-        if scene.stroking||scene.placing.is_some()||scene.flat_for_tool||self.stroke.is_some()
-            ||!self.held_pen.is_empty()||self.adjusting||self.transform.is_some()||self.shape.is_some()
-            ||self.filling.is_some(){return Err(E::Changed);}
-        u32::try_from(scene.current).map_err(|_|E::Unavailable)
+        let scene = self.scene.as_ref().ok_or(E::Unavailable)?;
+        if scene.channel != 0 {
+            return Err(E::ModelColorOnly);
+        }
+        if scene.stroking
+            || scene.placing.is_some()
+            || scene.flat_for_tool
+            || self.stroke.is_some()
+            || !self.held_pen.is_empty()
+            || self.adjusting
+            || self.transform.is_some()
+            || self.shape.is_some()
+            || self.filling.is_some()
+        {
+            return Err(E::Changed);
+        }
+        u32::try_from(scene.current).map_err(|_| E::Unavailable)
     }
 
     /// Whether a model is shown (and strokes and gestures go to it), not a flat canvas: a model
@@ -3871,8 +3883,7 @@ impl State {
         if !scene.surface_shown {
             let side = scene.texture_size;
             for (part, maps) in scene.surface_maps.iter().enumerate() {
-                for (map, kind) in
-                    maps.iter().zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion])
+                for (map, kind) in maps.iter().zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion])
                 {
                     view.set_surface_map(gpu, part, kind, map.as_deref().map(|m| (side, m.as_slice())));
                 }
@@ -5635,8 +5646,14 @@ map_Kd blue.png
         let owner = |s: &CanvasSession| {
             let st = s.shared.lock();
             let sc = st.scene.as_ref().unwrap();
-            (sc.orbit().unwrap(), sc.placing.as_ref().map(|p| p.place),
-                st.screen_follow, st.revision, st.doc.current(), st.canvas.as_ref().unwrap().steps_made())
+            (
+                sc.orbit().unwrap(),
+                sc.placing.as_ref().map(|p| p.place),
+                st.screen_follow,
+                st.revision,
+                st.doc.current(),
+                st.canvas.as_ref().unwrap().steps_made(),
+            )
         };
         let history = |s: &CanvasSession| {
             let info = s.info();
@@ -5668,11 +5685,17 @@ map_Kd blue.png
 
         // Positive actual picture projection, deliberately asymmetric. Its
         // real placement covers the top-left corner (the old synthetic pivot).
-        let rgba = (0..16*16).flat_map(|i| {
-            if i / 16 >= 8 { [0u8, 0, 255, 255] }
-            else if i % 16 < 8 { [255u8, 0, 0, 255] }
-            else { [0u8, 255, 0, 255] }
-        }).collect();
+        let rgba = (0..16 * 16)
+            .flat_map(|i| {
+                if i / 16 >= 8 {
+                    [0u8, 0, 255, 255]
+                } else if i % 16 < 8 {
+                    [255u8, 0, 0, 255]
+                } else {
+                    [0u8, 255, 0, 255]
+                }
+            })
+            .collect();
         assert!(s.model_picture_begin(crate::layers::ThumbnailImage { width: 16, height: 16, rgba }, true));
         s.model_picture_move(-85., -25., 1.5, 0.);
         frame_now(&s);
@@ -5688,7 +5711,11 @@ map_Kd blue.png
         s.resize_window(200, 320);
         s.follow_screen_turn(-11., 7., 0.);
         frame_now(&s);
-        assert_eq!(owner(&s), placement, "device turn/corner offset cannot change a pending picture's geometry or history");
+        assert_eq!(
+            owner(&s),
+            placement,
+            "device turn/corner offset cannot change a pending picture's geometry or history"
+        );
         assert_eq!(content(&s), projected, "all projected bytes stay as actually staged");
         assert_eq!(history(&s), pending_history);
 
@@ -5727,12 +5754,14 @@ map_Kd blue.png
             (st.view.unwrap(), st.screen_follow)
         };
         let next = after.to_screen().apply(Vec2::new(23., 41.));
-        assert!(next.distance(Vec2::new(point.y, 200.-point.x)) < 1e-3);
-        assert!((got-(follow-std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU)).abs() < 1e-5);
+        assert!(next.distance(Vec2::new(point.y, 200. - point.x)) < 1e-3);
+        assert!((got - (follow - std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU)).abs() < 1e-5);
         assert_eq!(owner(&s).0, moved_owner.0);
         assert_eq!(content(&s), committed);
         assert_eq!(s.shown_turns(), 0);
-        eprintln!("NATIVE DEVICE VIEW OWNERS EXECUTED: actual camera, corner-hit projection, screen turn, corner relocation, explicit commit/undo/redo and flat texture view");
+        eprintln!(
+            "NATIVE DEVICE VIEW OWNERS EXECUTED: actual camera, corner-hit projection, screen turn, corner relocation, explicit commit/undo/redo and flat texture view"
+        );
     }
 
     #[test]

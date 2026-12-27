@@ -750,7 +750,11 @@ fn mini_recent_widget_observes_published_artwork_without_touching_any_gallery_by
     // The user actively opens the Mini Gallery: maintenance of a complete local list remains,
     // including the recoverable first save and missing stack marker, but its empty stack stays.
     let entries = phone.list(None);
-    assert!(entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.name == "Unpublished first save")));
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.name == "Unpublished first save"))
+    );
     assert!(cut.join("artwork.json").is_file());
     assert!(lost.join("stack.json").is_file());
     assert!(empty.join("stack.json").is_file());

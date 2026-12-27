@@ -169,10 +169,10 @@ mod tests {
         // Shared iPad/Mini quarter-turn route: follow the glass, then keep the
         // gallery's original turn. This is a real canvas-to-window point map.
         s.follow_turn(0, 1, 200, 400);
-        assert!(map(&s).distance(Vec2::new(moved.y, 200.-moved.x)) < 1e-3);
+        assert!(map(&s).distance(Vec2::new(moved.y, 200. - moved.x)) < 1e-3);
         assert_eq!(s.shown_turns(), kept);
         s.view_gesture(100., 100., 0., 0., 1., std::f32::consts::FRAC_PI_2);
-        assert_eq!(s.shown_turns(), (kept+1)%4);
+        assert_eq!(s.shown_turns(), (kept + 1) % 4);
     }
 
     #[test]

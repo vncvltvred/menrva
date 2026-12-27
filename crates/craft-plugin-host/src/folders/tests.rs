@@ -110,8 +110,14 @@ fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own
     assert_eq!(proof["sha256"], crate::digest::sha256(b"cat"));
     assert_eq!(proof["size"], 3);
     assert_eq!(proof["modified"], written["modified"]);
-    assert_eq!(call("files.fingerprint", &json!({ "folder": "f9", "path": "Cat.art" }), &at).map_err(|e| e.code), Err("not_found"));
-    assert_eq!(call("files.fingerprint", &on(json!({ "path": "../Cat.art" })), &at).map_err(|e| e.code), Err("bad_arguments"));
+    assert_eq!(
+        call("files.fingerprint", &json!({ "folder": "f9", "path": "Cat.art" }), &at).map_err(|e| e.code),
+        Err("not_found")
+    );
+    assert_eq!(
+        call("files.fingerprint", &on(json!({ "path": "../Cat.art" })), &at).map_err(|e| e.code),
+        Err("bad_arguments")
+    );
     let renamed = call("files.rename", &on(json!({ "path": "Cat.art", "to": "Dog.art" })), &at).unwrap();
     assert_eq!(renamed["name"], "Dog.art");
     let listed = call("files.list", &on(json!({})), &at).unwrap();
@@ -221,7 +227,10 @@ fn a_folder_s_notes_are_kept_whole_where_its_grant_says_and_go_with_it() {
     std::fs::create_dir(&card).unwrap();
     std::fs::write(card.join("keep"), b"untouched").unwrap();
     assert_eq!(call("files.note", &json!({ "folder": "folder" }), &at).map_err(|e| e.code), Err("refused"));
-    assert_eq!(call("files.set_note", &json!({ "folder": "folder", "note": null }), &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(
+        call("files.set_note", &json!({ "folder": "folder", "note": null }), &at).map_err(|e| e.code),
+        Err("refused")
+    );
     assert_eq!(std::fs::read(card.join("keep")).unwrap(), b"untouched");
     let big = json!({ "folder": "folder", "note": "x".repeat(MOST_NOTE) });
     assert_eq!(call("files.set_note", &big, &at).map_err(|e| e.code), Err("too_big"));
@@ -249,7 +258,8 @@ fn revoked_grant_generation_isolated_even_when_receipt_cleanup_cannot_succeed() 
     assert_eq!(picked(&Files, &store, "jane.sync", 1, Some((&a_location, "A")))["folder"], "f1");
     let old = Grants::read(&store, "jane.sync");
     let note = old.notes_path("f1").unwrap();
-    let old_at = FolderCall { grants: &old, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
+    let old_at =
+        FolderCall { grants: &old, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
     call("files.set_note", &json!({ "folder": "f1", "note": [11] }), &old_at).unwrap();
     let command = json!({ "folder": "f1", "path": "Stale.txt" });
     let delayed = Place::of(&command, &old_at).unwrap();
@@ -279,11 +289,23 @@ fn revoked_grant_generation_isolated_even_when_receipt_cleanup_cannot_succeed() 
     let fresh = reopened.notes_path("f1").unwrap();
     assert_ne!(fresh, note);
     assert!(!fresh.exists());
-    let at = FolderCall { grants: &reopened, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
+    let at = FolderCall {
+        grants: &reopened,
+        access: Some(&PlainFolderAccess),
+        scratch: &scratch,
+        data: None,
+        storage: &Files,
+    };
     assert_eq!(call("files.note", &json!({ "folder": "f1" }), &at), Ok(json!({ "note": null })));
     assert_eq!(call("files.note", &json!({ "folder": "f1" }), &old_at).map_err(|e| e.code), Err("refused"));
-    assert_eq!(call("files.set_note", &json!({ "folder": "f1", "note": [12] }), &old_at).map_err(|e| e.code), Err("refused"));
-    assert_eq!(call("files.set_note", &json!({ "folder": "f1", "note": null }), &old_at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(
+        call("files.set_note", &json!({ "folder": "f1", "note": [12] }), &old_at).map_err(|e| e.code),
+        Err("refused")
+    );
+    assert_eq!(
+        call("files.set_note", &json!({ "folder": "f1", "note": null }), &old_at).map_err(|e| e.code),
+        Err("refused")
+    );
     assert_eq!(delayed.write_from(&source, &Files).map_err(|e| e.code), Err("refused"));
     assert!(!a.join("Stale.txt").exists() && !b.join("Stale.txt").exists());
     assert_eq!(std::fs::read(note.join("old-receipt")).unwrap(), b"A retained");
@@ -300,7 +322,8 @@ fn revoked_grant_generation_isolated_even_when_receipt_cleanup_cannot_succeed() 
     let third = Grants::read(&store, "jane.sync");
     assert_ne!(third.notes_path("f1"), Some(note.clone()));
     assert_ne!(third.notes_path("f1"), Some(fresh));
-    let anew = FolderCall { grants: &third, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
+    let anew =
+        FolderCall { grants: &third, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
     assert_eq!(call("files.note", &json!({ "folder": "f1" }), &anew), Ok(json!({ "note": null })));
     assert_eq!(std::fs::read(note.join("old-receipt")).unwrap(), b"A retained");
     let _ = std::fs::remove_dir_all(&store);
@@ -426,8 +449,17 @@ fn a_folder_picked_for_a_plugin_is_granted_to_it_kept_and_can_be_taken_back() {
     assert!(!regrant(&Files, &store, "jane.sync", "f1", "", "Nowhere"));
     assert_eq!(Grants::read(&store, "jane.sync"), grants);
     // The old FolderCall still reaches its captured generation only; it cannot mutate B.
-    assert_eq!(call("files.set_note", &json!({ "folder": "f1", "note": [2] }), &at).map_err(|e| e.code), Err("refused"));
-    let at = FolderCall { grants: &grants, access: Some(&PlainFolderAccess), scratch: &scratch, data: None, storage: &Files };
+    assert_eq!(
+        call("files.set_note", &json!({ "folder": "f1", "note": [2] }), &at).map_err(|e| e.code),
+        Err("refused")
+    );
+    let at = FolderCall {
+        grants: &grants,
+        access: Some(&PlainFolderAccess),
+        scratch: &scratch,
+        data: None,
+        storage: &Files,
+    };
     call("files.set_note", &json!({ "folder": "f1", "note": [2] }), &at).unwrap();
     let notes = grants.notes_path("f1").unwrap();
     // taken back: gone, with its notes; taking it back again does nothing

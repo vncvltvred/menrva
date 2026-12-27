@@ -64,7 +64,7 @@ impl TimeLapseUi {
             let lapse = Arc::clone(lapse);
             std::thread::spawn(move || {
                 in_background();
-                let gone = drop_pictures(&lapse,&||true);
+                let gone = drop_pictures(&lapse, &|| true);
                 if gone > 0 {
                     log::info!("the time-lapse's videos hold {gone} frames: their pictures went");
                 }
@@ -141,11 +141,8 @@ It can't be brought back.")
             pack_if_due(&lapse);
             // one that couldn't be kept is told once, from the window's thread
             if let Some(text) = lapse.take_problem() {
-                let title = if text == tr(menrva_core::NO_ROOM) {
-                    tr("Storage full")
-                } else {
-                    tr("Can't keep the time-lapse")
-                };
+                let title =
+                    if text == tr(menrva_core::NO_ROOM) { tr("Storage full") } else { tr("Can't keep the time-lapse") };
                 crate::files::tell_later(title, &text);
             }
             let _ = tx.send(());
@@ -434,7 +431,7 @@ fn into_videos(lapse: &TimeLapse, going: &dyn Fn() -> bool) -> bool {
     if !going() {
         return false;
     }
-    drop_pictures(lapse,going);
+    drop_pictures(lapse, going);
     going()
 }
 
@@ -456,24 +453,33 @@ fn in_background() {
 /// actual frame in order, successful EOF and matching retained pictures.
 /// Callback false, decoder error, stale source and uncertain count all
 /// retain the originals. Ordinary time-lapse playback/export is unchanged.
-fn drop_pictures(lapse: &TimeLapse,going:&dyn Fn()->bool) -> u32 {
-    if !going(){return 0;}
-    let Some(cleanup)=lapse.clip_cleanup()else{return 0;};
-    for (ordinal,entry) in cleanup.clips().into_iter().enumerate(){
-        let Ok(ordinal)=u32::try_from(ordinal)else{return 0;};
-        let mut accepted=true;
-        let decoded=crate::video::read_frames(std::path::Path::new(&entry.clip.path),|rgba,w,h,_|{
-            accepted=going()&&menrva_core::time_lapse_verification_cells(&rgba,w,h)
-                .is_some_and(|cells|cleanup.verify_frame(ordinal,w,h,cells));
+fn drop_pictures(lapse: &TimeLapse, going: &dyn Fn() -> bool) -> u32 {
+    if !going() {
+        return 0;
+    }
+    let Some(cleanup) = lapse.clip_cleanup() else {
+        return 0;
+    };
+    for (ordinal, entry) in cleanup.clips().into_iter().enumerate() {
+        let Ok(ordinal) = u32::try_from(ordinal) else {
+            return 0;
+        };
+        let mut accepted = true;
+        let decoded = crate::video::read_frames(std::path::Path::new(&entry.clip.path), |rgba, w, h, _| {
+            accepted = going()
+                && menrva_core::time_lapse_verification_cells(&rgba, w, h)
+                    .is_some_and(|cells| cleanup.verify_frame(ordinal, w, h, cells));
             accepted
         });
-        if let Err(e)=&decoded{log::warn!("a time-lapse video: {e}");}
-        if !accepted||decoded.ok()!=Some(entry.clip.frames)||!going()||!cleanup.finish_clip(ordinal){
+        if let Err(e) = &decoded {
+            log::warn!("a time-lapse video: {e}");
+        }
+        if !accepted || decoded.ok() != Some(entry.clip.frames) || !going() || !cleanup.finish_clip(ordinal) {
             log::warn!("the time-lapse's videos can't be verified here: their pictures stay");
             return 0;
         }
     }
-    if going(){cleanup.commit()}else{0}
+    if going() { cleanup.commit() } else { 0 }
 }
 
 /// Sets its flag once dropped: what it stops, stopped however its holder ends.
@@ -1042,7 +1048,7 @@ impl Replay {
                 text(ui.painter(), screen.center(), Align2::CENTER_CENTER, empty, 17.0, Weight::Regular, ink);
             }
             if response.drag_started()
-                && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(||response.interact_pointer_pos())
+                && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
             {
                 // Start at the actual press, not the first movement past the drag threshold.
                 self.scrub = Some((p.x, self.index));
@@ -1055,7 +1061,7 @@ impl Replay {
                 let to = from as f32 + (moved * self.count as f32).trunc();
                 let to = to.clamp(0.0, self.count.saturating_sub(1) as f32) as u32;
                 if self.index != to {
-                    self.index=to;
+                    self.index = to;
                     // fetch ran before this input. An event-driven window still needs a
                     // new frame when the pointer stops at the newly requested picture.
                     ctx.request_repaint();
@@ -1118,63 +1124,122 @@ mod tests {
 
     /// The intro's frames: the finished artwork with the first frame shown over it by the share
     /// its dissolve has reached.
-    #[cfg(not(any(windows,target_os="macos")))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
-    fn actual_time_lapse_cleanup_refuses_readable_prefix_wrong_video_and_cancel_before_unlink(){
+    fn actual_time_lapse_cleanup_refuses_readable_prefix_wrong_video_and_cancel_before_unlink() {
         use std::process::Command;
-        let root=std::env::temp_dir().join(format!("menrva-native-cleanup-{}-{}",
-            std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "menrva-native-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         std::fs::create_dir(&root).unwrap();
-        let lapse=TimeLapse::new(root.to_string_lossy().into_owned());
-        for rgb in [[240,20,20,255],[20,240,20,255],[20,20,240,255]]{
-            assert!(lapse.record(rgb.repeat(32*16),32,16));
+        let lapse = TimeLapse::new(root.to_string_lossy().into_owned());
+        for rgb in [[240, 20, 20, 255], [20, 240, 20, 255], [20, 20, 240, 255]] {
+            assert!(lapse.record(rgb.repeat(32 * 16), 32, 16));
         }
-        let stills=(0..3).map(|i|std::path::PathBuf::from(lapse.frame_file(i).unwrap())).collect::<Vec<_>>();
-        let originals=stills.iter().map(|p|std::fs::read(p).unwrap()).collect::<Vec<_>>();
-        let plan=lapse.segment_plan().unwrap();
-        assert!(Command::new("ffmpeg").args(["-v","error","-y","-framerate","1","-i"])
-            .arg(root.join("timelapse/frame-%06d.jpg"))
-            .args(["-c:v","mpeg4","-g","1","-pix_fmt","yuv420p","-f","mp4"])
-            .arg(&plan.path).status().unwrap().success());
-        assert!(lapse.segment_made(plan,32,16,true).is_none());
-        let clip=std::path::PathBuf::from(lapse.clips()[0].path.clone());
-        let genuine=std::fs::read(&clip).unwrap();
-        let packets=Command::new("ffprobe").args(["-v","error","-select_streams","v:0",
-            "-show_entries","packet=pos,size","-of","compact=p=0:nk=0"]).arg(&clip).output().unwrap();
+        let stills = (0..3).map(|i| std::path::PathBuf::from(lapse.frame_file(i).unwrap())).collect::<Vec<_>>();
+        let originals = stills.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        let plan = lapse.segment_plan().unwrap();
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-framerate", "1", "-i"])
+                .arg(root.join("timelapse/frame-%06d.jpg"))
+                .args(["-c:v", "mpeg4", "-g", "1", "-pix_fmt", "yuv420p", "-f", "mp4"])
+                .arg(&plan.path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(lapse.segment_made(plan, 32, 16, true).is_none());
+        let clip = std::path::PathBuf::from(lapse.clips()[0].path.clone());
+        let genuine = std::fs::read(&clip).unwrap();
+        let packets = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pos,size",
+                "-of",
+                "compact=p=0:nk=0",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap();
         assert!(packets.status.success());
-        let packets=String::from_utf8(packets.stdout).unwrap();
-        let third=packets.lines().nth(2).unwrap();
-        let field=|name:&str|third.split('|').find_map(|v|v.strip_prefix(name)).unwrap().parse::<usize>().unwrap();
-        let(at,size)=(field("pos="),field("size="));assert!(size>12);
-        let mut corrupt=genuine.clone();corrupt[at..at+12].fill(0);std::fs::write(&clip,&corrupt).unwrap();
+        let packets = String::from_utf8(packets.stdout).unwrap();
+        let third = packets.lines().nth(2).unwrap();
+        let field = |name: &str| third.split('|').find_map(|v| v.strip_prefix(name)).unwrap().parse::<usize>().unwrap();
+        let (at, size) = (field("pos="), field("size="));
+        assert!(size > 12);
+        let mut corrupt = genuine.clone();
+        corrupt[at..at + 12].fill(0);
+        std::fs::write(&clip, &corrupt).unwrap();
         // The old gate accepts this actual first frame, and the MP4
         // header still claims the exact three original pictures.
-        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|false).unwrap(),1);
-        assert_eq!(lapse.clips()[0].frames,3);
-        assert_eq!(drop_pictures(&lapse,&||true),0);
-        for (path,bytes) in stills.iter().zip(&originals){assert_eq!(&std::fs::read(path).unwrap(),bytes);}
+        assert_eq!(crate::video::read_frames(&clip, |_, _, _, _| false).unwrap(), 1);
+        assert_eq!(lapse.clips()[0].frames, 3);
+        assert_eq!(drop_pictures(&lapse, &|| true), 0);
+        for (path, bytes) in stills.iter().zip(&originals) {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
         // Interrupted prior cleanup: only first picture missing. A valid,
         // unrelated same-count/same-size replacement still cannot authorize
         // deleting the surviving green and blue originals.
         std::fs::remove_file(&stills[0]).unwrap();
-        let wrong=root.join("wrong.mp4");
-        assert!(Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i","color=c=black:s=32x16:r=1:d=3",
-            "-c:v","mpeg4","-g","1","-pix_fmt","yuv420p","-f","mp4"]).arg(&wrong).status().unwrap().success());
-        std::fs::write(&clip,std::fs::read(&wrong).unwrap()).unwrap();
-        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|true).unwrap(),3);
-        assert_eq!(drop_pictures(&lapse,&||true),0);
-        for i in 1..3{assert_eq!(std::fs::read(&stills[i]).unwrap(),originals[i]);}
-        std::fs::write(&clip,&genuine).unwrap();
-        let checks=std::cell::Cell::new(0usize);
-        assert_eq!(drop_pictures(&lapse,&||{let n=checks.get();checks.set(n+1);n<2}),0);
-        for i in 1..3{assert_eq!(std::fs::read(&stills[i]).unwrap(),originals[i]);}
+        let wrong = root.join("wrong.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=32x16:r=1:d=3",
+                    "-c:v",
+                    "mpeg4",
+                    "-g",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "mp4"
+                ])
+                .arg(&wrong)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(&clip, std::fs::read(&wrong).unwrap()).unwrap();
+        assert_eq!(crate::video::read_frames(&clip, |_, _, _, _| true).unwrap(), 3);
+        assert_eq!(drop_pictures(&lapse, &|| true), 0);
+        for i in 1..3 {
+            assert_eq!(std::fs::read(&stills[i]).unwrap(), originals[i]);
+        }
+        std::fs::write(&clip, &genuine).unwrap();
+        let checks = std::cell::Cell::new(0usize);
+        assert_eq!(
+            drop_pictures(&lapse, &|| {
+                let n = checks.get();
+                checks.set(n + 1);
+                n < 2
+            }),
+            0
+        );
+        for i in 1..3 {
+            assert_eq!(std::fs::read(&stills[i]).unwrap(), originals[i]);
+        }
         // The true native decoder exhausts and compares every remaining
         // picture, then the exact source proof durably admits only those.
-        assert_eq!(drop_pictures(&lapse,&||true),2);
-        assert!(stills.iter().all(|p|!p.exists()));
-        assert_eq!(std::fs::read(&clip).unwrap(),genuine);
-        assert_eq!(lapse.count(),3);
-        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|true).unwrap(),3);
+        assert_eq!(drop_pictures(&lapse, &|| true), 2);
+        assert!(stills.iter().all(|p| !p.exists()));
+        assert_eq!(std::fs::read(&clip).unwrap(), genuine);
+        assert_eq!(lapse.count(), 3);
+        assert_eq!(crate::video::read_frames(&clip, |_, _, _, _| true).unwrap(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1191,62 +1256,80 @@ mod tests {
     }
 
     #[test]
-    fn native_replay_pointer_scrubs_both_ways_and_rearms_after_exact_release(){
-        use egui::{Event,Modifiers,PointerButton,RawInput};
-        let dir=std::env::temp_dir().join(format!("procraft-replay-native-scrub-{}",std::process::id()));
-        let _=std::fs::remove_dir_all(&dir);
+    fn native_replay_pointer_scrubs_both_ways_and_rearms_after_exact_release() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let dir = std::env::temp_dir().join(format!("procraft-replay-native-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let lapse=TimeLapse::new(dir.to_string_lossy().into_owned());
-        for i in 0..40{assert!(lapse.record([(i*6)as u8,25,255-(i*6)as u8,255].repeat(16*16),16,16));}
-        assert_eq!(lapse.count(),40);
-        let ctx=egui::Context::default();
+        let lapse = TimeLapse::new(dir.to_string_lossy().into_owned());
+        for i in 0..40 {
+            assert!(lapse.record([(i * 6) as u8, 25, 255 - (i * 6) as u8, 255].repeat(16 * 16), 16, 16));
+        }
+        assert_eq!(lapse.count(), 40);
+        let ctx = egui::Context::default();
         crate::look::install_fonts(&ctx);
-        let mut look=Look::default();
-        let mut replay=Replay::new(40);
-        let mut time=0.0;
-        let mut frame=|replay:&mut Replay,events:Vec<Event>|{
-            time+=1.0/60.0;
-            let raw=RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,vec2(400.0,360.0))),
-                time:Some(time),events,..Default::default()};
-            let mut out=ctx.clone().run_ui(raw,|ui|assert!(!replay.show(ui.ctx(),&mut look,Some(&lapse))));
+        let mut look = Look::default();
+        let mut replay = Replay::new(40);
+        let mut time = 0.0;
+        let mut frame = |replay: &mut Replay, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 360.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.clone().run_ui(raw, |ui| assert!(!replay.show(ui.ctx(), &mut look, Some(&lapse))));
             out.textures_delta.clear();
             out.viewport_output.get(&egui::ViewportId::ROOT).unwrap().repaint_delay
         };
-        let key=|p:egui::Pos2,pressed|Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
-        let shown=|r:&Replay|r.shown.as_ref().map(|x|x.0);
-        let begin=Instant::now();
-        while shown(&replay).is_none() && begin.elapsed()<Duration::from_secs(20){
-            frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(2));
+        let key = |p: egui::Pos2, pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let shown = |r: &Replay| r.shown.as_ref().map(|x| x.0);
+        let begin = Instant::now();
+        while shown(&replay).is_none() && begin.elapsed() < Duration::from_secs(20) {
+            frame(&mut replay, vec![]);
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(shown(&replay).is_some());
-        for (x,y) in [(100.0,300.0),(300.0,100.0)]{
-            let p=pos2(x,240.0);let mid=pos2(x+(y-x)*0.25,240.0);let end=pos2(y,240.0);
-            frame(&mut replay,vec![Event::PointerMoved(p),key(p,true)]);
-            frame(&mut replay,vec![Event::PointerMoved(mid)]);
-            let (start,from)=replay.scrub.expect("actual pointer owns scrub");
-            assert_eq!(start,x,"drag preserves actual mouse-down origin");
-            let delay=frame(&mut replay,vec![Event::PointerMoved(end)]);
-            let target=(from as f32+(y-x)/400.0*40.0).clamp(0.0,39.0)as u32;
-            assert_eq!(replay.index,target);
-            assert!(delay<=Duration::from_millis(16),"target frame did not schedule repaint");
-            let begin=Instant::now();
-            while shown(&replay)!=Some(target)&&begin.elapsed()<Duration::from_secs(20){
-                frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(2));
+        for (x, y) in [(100.0, 300.0), (300.0, 100.0)] {
+            let p = pos2(x, 240.0);
+            let mid = pos2(x + (y - x) * 0.25, 240.0);
+            let end = pos2(y, 240.0);
+            frame(&mut replay, vec![Event::PointerMoved(p), key(p, true)]);
+            frame(&mut replay, vec![Event::PointerMoved(mid)]);
+            let (start, from) = replay.scrub.expect("actual pointer owns scrub");
+            assert_eq!(start, x, "drag preserves actual mouse-down origin");
+            let delay = frame(&mut replay, vec![Event::PointerMoved(end)]);
+            let target = (from as f32 + (y - x) / 400.0 * 40.0).clamp(0.0, 39.0) as u32;
+            assert_eq!(replay.index, target);
+            assert!(delay <= Duration::from_millis(16), "target frame did not schedule repaint");
+            let begin = Instant::now();
+            while shown(&replay) != Some(target) && begin.elapsed() < Duration::from_secs(20) {
+                frame(&mut replay, vec![]);
+                std::thread::sleep(Duration::from_millis(2));
             }
-            assert_eq!(shown(&replay),Some(target),"holding the actual pointer displays its exact frame");
-            assert!(target<39);
-            let delay=frame(&mut replay,vec![key(end,false)]);
+            assert_eq!(shown(&replay), Some(target), "holding the actual pointer displays its exact frame");
+            assert!(target < 39);
+            let delay = frame(&mut replay, vec![key(end, false)]);
             assert!(replay.scrub.is_none());
-            assert!(delay<=Duration::from_millis(16),"exact release must rearm event-driven playback");
-            let begin=Instant::now();
-            while (shown(&replay).unwrap_or(0)<=target)&&begin.elapsed()<Duration::from_secs(20){
-                frame(&mut replay,vec![]);std::thread::sleep(Duration::from_millis(5));
+            assert!(delay <= Duration::from_millis(16), "exact release must rearm event-driven playback");
+            let begin = Instant::now();
+            while (shown(&replay).unwrap_or(0) <= target) && begin.elapsed() < Duration::from_secs(20) {
+                frame(&mut replay, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(shown(&replay).unwrap()>target,"actual playback resumes without new pointer events");
+            assert!(shown(&replay).unwrap() > target, "actual playback resumes without new pointer events");
         }
-        assert_eq!(lapse.count(),40);
-        drop(frame);drop(replay);drop(lapse);
-        let _=std::fs::remove_dir_all(dir);
+        assert_eq!(lapse.count(), 40);
+        drop(frame);
+        drop(replay);
+        drop(lapse);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Issue #637: the replay dragged back (part way, and again once it had played to its end) shows

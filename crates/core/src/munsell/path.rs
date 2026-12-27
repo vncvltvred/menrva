@@ -4,113 +4,175 @@ use super::{chips, notation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
-    #[default] Flat,
+    #[default]
+    Flat,
     Cylindrical,
     Conical,
     Circuit,
 }
 impl Kind {
     pub fn label(self) -> &'static str {
-        match self { Self::Flat=>"Flat spiral", Self::Cylindrical=>"Cylindrical spiral",
-            Self::Conical=>"Conical spiral", Self::Circuit=>"Inclined circuit" }
+        match self {
+            Self::Flat => "Flat spiral",
+            Self::Cylindrical => "Cylindrical spiral",
+            Self::Conical => "Conical spiral",
+            Self::Circuit => "Inclined circuit",
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
-    pub anchor:usize, pub kind:Kind, pub steps:u8,
+    pub anchor: usize,
+    pub kind: Kind,
+    pub steps: u8,
     /// Signed quarter-family steps (2.5 Munsell hue units each).
-    pub hue_travel:i8,
+    pub hue_travel: i8,
     /// Endpoint for open paths; signed excursions in a closed circuit.
-    pub value:i8, pub chroma:i8,
-    pub displayable:bool,
+    pub value: i8,
+    pub chroma: i8,
+    pub displayable: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Request { pub hue:Option<f64>, pub value:f64, pub chroma:f64 }
+pub struct Request {
+    pub hue: Option<f64>,
+    pub value: f64,
+    pub chroma: f64,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Step {
-    pub requested:Request,
-    pub nearest:usize,
-    pub selected:usize,
-    pub hue_delta:Option<f64>,
-    pub value_delta:f64,
-    pub chroma_delta:f64,
-    pub repeated:bool,
-    pub exact:bool,
+    pub requested: Request,
+    pub nearest: usize,
+    pub selected: usize,
+    pub hue_delta: Option<f64>,
+    pub value_delta: f64,
+    pub chroma_delta: f64,
+    pub repeated: bool,
+    pub exact: bool,
 }
-fn delta_h(a:f64,b:f64)->f64 { (a-b+50.).rem_euclid(100.)-50. }
-fn hue_units(page:u8)->f64 { ((f64::from(page)+1.)*2.5).rem_euclid(100.) }
-fn difference(req:Request,i:usize)->(Option<f64>,f64,f64) {
-    let c=&chips()[i];
-    (req.hue.zip(c.hue).map(|(h,a)|delta_h(hue_units(a),h)),
-        f64::from(c.value_tenths)/10.-req.value,f64::from(c.chroma)-req.chroma)
+fn delta_h(a: f64, b: f64) -> f64 {
+    (a - b + 50.).rem_euclid(100.) - 50.
 }
-fn rank(req:Request, displayable:bool)->Option<usize> {
-    let mut best:Option<(usize,f64)>=None;
-    for (i,c) in chips().iter().enumerate() {
-        if c.hue.is_none()!=req.hue.is_none() || (displayable&&!c.in_gamut) {continue}
-        let (h,v,ch)=difference(req,i);
+fn hue_units(page: u8) -> f64 {
+    ((f64::from(page) + 1.) * 2.5).rem_euclid(100.)
+}
+fn difference(req: Request, i: usize) -> (Option<f64>, f64, f64) {
+    let c = &chips()[i];
+    (
+        req.hue.zip(c.hue).map(|(h, a)| delta_h(hue_units(a), h)),
+        f64::from(c.value_tenths) / 10. - req.value,
+        f64::from(c.chroma) - req.chroma,
+    )
+}
+fn rank(req: Request, displayable: bool) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, c) in chips().iter().enumerate() {
+        if c.hue.is_none() != req.hue.is_none() || (displayable && !c.in_gamut) {
+            continue;
+        }
+        let (h, v, ch) = difference(req, i);
         // One published lattice step on each axis contributes equally:
         // 2.5 H, 1 V, 2 C. Never interpreted as equal perceptual distance.
-        let d=(h.unwrap_or(0.)/2.5).powi(2)+v.powi(2)+(ch/2.).powi(2);
-        if best.is_none_or(|(_,old)|d<old) {best=Some((i,d))}
+        let d = (h.unwrap_or(0.) / 2.5).powi(2) + v.powi(2) + (ch / 2.).powi(2);
+        if best.is_none_or(|(_, old)| d < old) {
+            best = Some((i, d))
+        }
     }
-    best.map(|(i,_)|i)
+    best.map(|(i, _)| i)
 }
-pub fn compose(s:Spec)->Option<Vec<Step>> {
-    let a=chips().get(s.anchor)?;
-    let h=hue_units(a.hue?);
-    let av=f64::from(a.value_tenths)/10.; let ac=f64::from(a.chroma);
-    if !(3..=24).contains(&s.steps)||!(-40..=40).contains(&s.hue_travel)
-        || s.hue_travel==0 || !(-10..=10).contains(&s.value)||!(-38..=38).contains(&s.chroma) {return None}
-    if s.kind==Kind::Circuit {
-        if s.hue_travel.abs()!=40 {return None}
+pub fn compose(s: Spec) -> Option<Vec<Step>> {
+    let a = chips().get(s.anchor)?;
+    let h = hue_units(a.hue?);
+    let av = f64::from(a.value_tenths) / 10.;
+    let ac = f64::from(a.chroma);
+    if !(3..=24).contains(&s.steps)
+        || !(-40..=40).contains(&s.hue_travel)
+        || s.hue_travel == 0
+        || !(-10..=10).contains(&s.value)
+        || !(-38..=38).contains(&s.chroma)
+    {
+        return None;
+    }
+    if s.kind == Kind::Circuit {
+        if s.hue_travel.abs() != 40 {
+            return None;
+        }
         // Admit the complete requested circuit, not only its sampled points.
         // A three-chip circuit otherwise samples zero sine at closure and
         // midpoint, hiding out-of-bounds excursions between those samples.
-        let excursion=f64::from(s.value).abs();
-        let end_chroma=ac+f64::from(s.chroma);
-        if av-excursion<0. || av+excursion>10.
-            || !(0.0..=38.).contains(&end_chroma) {return None}
+        let excursion = f64::from(s.value).abs();
+        let end_chroma = ac + f64::from(s.chroma);
+        if av - excursion < 0. || av + excursion > 10. || !(0.0..=38.).contains(&end_chroma) {
+            return None;
+        }
     }
-    let mut out:Vec<Step>=Vec::with_capacity(s.steps.into());
+    let mut out: Vec<Step> = Vec::with_capacity(s.steps.into());
     for n in 0..s.steps {
-        let t=f64::from(n)/f64::from(s.steps-1);
-        let (v,c)=match s.kind {
-            Kind::Flat=>(av, ac+(f64::from(s.chroma)-ac)*t),
-            Kind::Cylindrical=>(av+(f64::from(s.value)-av)*t,ac),
-            Kind::Conical=>(av+(f64::from(s.value)-av)*t,ac+(f64::from(s.chroma)-ac)*t),
-            Kind::Circuit=>{
+        let t = f64::from(n) / f64::from(s.steps - 1);
+        let (v, c) = match s.kind {
+            Kind::Flat => (av, ac + (f64::from(s.chroma) - ac) * t),
+            Kind::Cylindrical => (av + (f64::from(s.value) - av) * t, ac),
+            Kind::Conical => (av + (f64::from(s.value) - av) * t, ac + (f64::from(s.chroma) - ac) * t),
+            Kind::Circuit => {
                 // Exact repeat at closure, without floating-point sin(2π) noise.
-                let (sin,cos)=if n==0||n==s.steps-1 {(0.,1.)} else {(t*std::f64::consts::TAU).sin_cos()};
-                (av+f64::from(s.value)*sin, ac+f64::from(s.chroma)*(1.-cos)*0.5)
+                let (sin, cos) =
+                    if n == 0 || n == s.steps - 1 { (0., 1.) } else { (t * std::f64::consts::TAU).sin_cos() };
+                (av + f64::from(s.value) * sin, ac + f64::from(s.chroma) * (1. - cos) * 0.5)
             }
         };
-        if !(0.0..=10.).contains(&v)||!(0.0..=38.).contains(&c) {return None}
-        let req=Request{hue:(c>0.).then_some((h+f64::from(s.hue_travel)*2.5*t).rem_euclid(100.)),value:v,chroma:c};
-        let nearest=rank(req,false)?;
-        let selected=if s.displayable {rank(req,true)?} else {nearest};
-        let (hd,vd,cd)=difference(req,selected);
-        let exact=hd.unwrap_or(0.).abs()<1e-9 && vd.abs()<1e-9 && cd.abs()<1e-9;
-        let repeated=out.iter().any(|p|p.selected==selected);
-        out.push(Step{requested:req,nearest,selected,hue_delta:hd,value_delta:vd,chroma_delta:cd,repeated,exact});
+        if !(0.0..=10.).contains(&v) || !(0.0..=38.).contains(&c) {
+            return None;
+        }
+        let req = Request {
+            hue: (c > 0.).then_some((h + f64::from(s.hue_travel) * 2.5 * t).rem_euclid(100.)),
+            value: v,
+            chroma: c,
+        };
+        let nearest = rank(req, false)?;
+        let selected = if s.displayable { rank(req, true)? } else { nearest };
+        let (hd, vd, cd) = difference(req, selected);
+        let exact = hd.unwrap_or(0.).abs() < 1e-9 && vd.abs() < 1e-9 && cd.abs() < 1e-9;
+        let repeated = out.iter().any(|p| p.selected == selected);
+        out.push(Step {
+            requested: req,
+            nearest,
+            selected,
+            hue_delta: hd,
+            value_delta: vd,
+            chroma_delta: cd,
+            repeated,
+            exact,
+        });
     }
     Some(out)
 }
-pub fn study_receipt(s:Spec, steps:&[Step])->String {
-    let mut out=format!("Munsell {}\nanchor: {} | hue travel: {} | V/C controls: {}/{} | in-gamut only: {}\n",s.kind.label(),notation(&chips()[s.anchor]),s.hue_travel,s.value,s.chroma,s.displayable);
+pub fn study_receipt(s: Spec, steps: &[Step]) -> String {
+    let mut out = format!(
+        "Munsell {}\nanchor: {} | hue travel: {} | V/C controls: {}/{} | in-gamut only: {}\n",
+        s.kind.label(),
+        notation(&chips()[s.anchor]),
+        s.hue_travel,
+        s.value,
+        s.chroma,
+        s.displayable
+    );
     for p in steps {
-        let c=&chips()[p.selected];
-        out.push_str(&format!("{}{}{}\n",notation(c),if !c.in_gamut {" [outside sRGB]"}else{""},if p.repeated {" [repeat]"}else{""}));
+        let c = &chips()[p.selected];
+        out.push_str(&format!(
+            "{}{}{}\n",
+            notation(c),
+            if !c.in_gamut { " [outside sRGB]" } else { "" },
+            if p.repeated { " [repeat]" } else { "" }
+        ));
     }
     out
 }
 /// Historical nominal V×C weight: not a physical, perceptual, or beauty law.
 /// Neutral/zero-weight cases have no inverse-weight result.
-pub fn inverse_area(a:usize,b:usize)->Option<f64> {
-    let (a,b)=(chips().get(a)?,chips().get(b)?);
-    let wa=f64::from(a.value_tenths)*f64::from(a.chroma);
-    let wb=f64::from(b.value_tenths)*f64::from(b.chroma);
-    (wa>0.&&wb>0.).then_some(100.*wb/(wa+wb))
+pub fn inverse_area(a: usize, b: usize) -> Option<f64> {
+    let (a, b) = (chips().get(a)?, chips().get(b)?);
+    let wa = f64::from(a.value_tenths) * f64::from(a.chroma);
+    let wb = f64::from(b.value_tenths) * f64::from(b.chroma);
+    (wa > 0. && wb > 0.).then_some(100. * wb / (wa + wb))
 }
 #[cfg(test)]
 mod tests {
@@ -118,36 +180,47 @@ mod tests {
     use crate::munsell::lookup_notation;
     #[test]
     fn native_path_exact_wrap_sparse_repeat_and_visible_fallback() {
-        let anchor=lookup_notation("10RP 5/4").unwrap();
-        let spec=Spec{anchor,kind:Kind::Flat,steps:3,hue_travel:2,value:5,chroma:4,displayable:false};
-        let p=compose(spec).unwrap();
-        assert_eq!(p[0].selected,anchor);
-        assert_eq!(p[0].requested.hue,Some(0.));
-        assert_eq!(p[1].requested.hue,Some(2.5));
-        assert_eq!(p[2].requested.hue,Some(5.));
-        assert!(p.iter().all(|s|s.exact));
-        let p=compose(Spec{chroma:0,steps:4,..spec}).unwrap();
-        assert_eq!(p.last().unwrap().requested.hue,None);
-        assert_eq!(p.last().unwrap().hue_delta,None);
+        let anchor = lookup_notation("10RP 5/4").unwrap();
+        let spec = Spec { anchor, kind: Kind::Flat, steps: 3, hue_travel: 2, value: 5, chroma: 4, displayable: false };
+        let p = compose(spec).unwrap();
+        assert_eq!(p[0].selected, anchor);
+        assert_eq!(p[0].requested.hue, Some(0.));
+        assert_eq!(p[1].requested.hue, Some(2.5));
+        assert_eq!(p[2].requested.hue, Some(5.));
+        assert!(p.iter().all(|s| s.exact));
+        let p = compose(Spec { chroma: 0, steps: 4, ..spec }).unwrap();
+        assert_eq!(p.last().unwrap().requested.hue, None);
+        assert_eq!(p.last().unwrap().hue_delta, None);
         assert!(chips()[p.last().unwrap().selected].hue.is_none());
-        assert!(p[1..3].iter().any(|s|!s.exact));
-        let repeated=compose(Spec{steps:24,hue_travel:1,..spec}).unwrap();
-        assert_eq!(repeated.len(),24);
-        assert!(repeated.iter().any(|s|s.repeated));
-        let circuit=compose(Spec{kind:Kind::Circuit,hue_travel:-40,value:1,chroma:2,steps:8,..spec}).unwrap();
-        assert_eq!(circuit[0].selected,circuit[7].selected);
+        assert!(p[1..3].iter().any(|s| !s.exact));
+        let repeated = compose(Spec { steps: 24, hue_travel: 1, ..spec }).unwrap();
+        assert_eq!(repeated.len(), 24);
+        assert!(repeated.iter().any(|s| s.repeated));
+        let circuit =
+            compose(Spec { kind: Kind::Circuit, hue_travel: -40, value: 1, chroma: 2, steps: 8, ..spec }).unwrap();
+        assert_eq!(circuit[0].selected, circuit[7].selected);
         assert!(circuit[7].repeated);
-        assert!(compose(Spec{kind:Kind::Circuit,hue_travel:40,value:10,..spec}).is_none());
-        assert!(compose(Spec{kind:Kind::Circuit,hue_travel:40,value:-10,steps:24,..spec}).is_none());
-        assert!(compose(Spec{kind:Kind::Circuit,hue_travel:40,value:1,chroma:-8,steps:3,..spec}).is_none());
-        let outside=chips().iter().position(|c|c.hue.is_some()&&!c.in_gamut).unwrap();
-        let a=&chips()[outside];
-        let spec=Spec{anchor:outside,kind:Kind::Flat,steps:3,hue_travel:2,value:5,chroma:a.chroma as i8,displayable:true};
-        let p=compose(spec).unwrap();
-        assert_eq!(p[0].nearest,outside);
-        assert_ne!(p[0].selected,outside);
-        assert!(p.iter().all(|p|chips()[p.selected].in_gamut));
-        assert!(inverse_area(anchor,lookup_notation("N 5/").unwrap()).is_none());
-        assert_eq!(inverse_area(anchor,anchor),Some(50.));
+        assert!(compose(Spec { kind: Kind::Circuit, hue_travel: 40, value: 10, ..spec }).is_none());
+        assert!(compose(Spec { kind: Kind::Circuit, hue_travel: 40, value: -10, steps: 24, ..spec }).is_none());
+        assert!(
+            compose(Spec { kind: Kind::Circuit, hue_travel: 40, value: 1, chroma: -8, steps: 3, ..spec }).is_none()
+        );
+        let outside = chips().iter().position(|c| c.hue.is_some() && !c.in_gamut).unwrap();
+        let a = &chips()[outside];
+        let spec = Spec {
+            anchor: outside,
+            kind: Kind::Flat,
+            steps: 3,
+            hue_travel: 2,
+            value: 5,
+            chroma: a.chroma as i8,
+            displayable: true,
+        };
+        let p = compose(spec).unwrap();
+        assert_eq!(p[0].nearest, outside);
+        assert_ne!(p[0].selected, outside);
+        assert!(p.iter().all(|p| chips()[p.selected].in_gamut));
+        assert!(inverse_area(anchor, lookup_notation("N 5/").unwrap()).is_none());
+        assert_eq!(inverse_area(anchor, anchor), Some(50.));
     }
 }

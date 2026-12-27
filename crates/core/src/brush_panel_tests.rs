@@ -1429,51 +1429,54 @@ fn a_studio_slider_dragged_shows_on_the_drawing_pad_as_it_moves() {
 }
 
 #[test]
-fn native_resting_new_slider_request_discards_unfinished_private_pad_replay(){
-    let gpu=Gpu::headless().expect("native GPU required");
-    let s=CanvasSession::new(256,256);
-    s.use_gpu(gpu.clone());s.show_in(256,256);
-    let (set,index)=named(&s,"Shorewalker").expect("actual wet dual brush");
-    assert!(s.select_brush(set,index));s.studio_begin();
-    let (pad,running)=pad_with_strokes(&gpu,&s,400,440);
-    let kept=pad.shared.lock().pad_strokes.as_ref().unwrap().clone();
-    assert_eq!(kept.len(),6);
-    let ink_before=pad_ink(&pad).expect("actual published pad");
-    assert!(ink_before[..3].iter().all(|&n|n>0));
+fn native_resting_new_slider_request_discards_unfinished_private_pad_replay() {
+    let gpu = Gpu::headless().expect("native GPU required");
+    let s = CanvasSession::new(256, 256);
+    s.use_gpu(gpu.clone());
+    s.show_in(256, 256);
+    let (set, index) = named(&s, "Shorewalker").expect("actual wet dual brush");
+    assert!(s.select_brush(set, index));
+    s.studio_begin();
+    let (pad, running) = pad_with_strokes(&gpu, &s, 400, 440);
+    let kept = pad.shared.lock().pad_strokes.as_ref().unwrap().clone();
+    assert_eq!(kept.len(), 6);
+    let ink_before = pad_ink(&pad).expect("actual published pad");
+    assert!(ink_before[..3].iter().all(|&n| n > 0));
     // Same native stroke-share owner with a deterministic scheduling gate at a real
     // incomplete share, not an injected fake draw or unpaced work.
-    pad_paced(&pad,2000.0);
-    let (reached,at_gate)=std::sync::mpsc::channel();
-    let (resume,release)=std::sync::mpsc::channel();
-    pad.shared.pad_sync.lock().unwrap().pause_queued_share=Some((reached,release));
-    let start=s.studio_settings(vec!["spacing".into()])[0];
-    s.set_studio_setting("spacing".into(),if start>0.5{0.2}else{0.8});
-    Arc::clone(&pad).sync_pad(Arc::clone(&s),0.,0.,0.);
+    pad_paced(&pad, 2000.0);
+    let (reached, at_gate) = std::sync::mpsc::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    pad.shared.pad_sync.lock().unwrap().pause_queued_share = Some((reached, release));
+    let start = s.studio_settings(vec!["spacing".into()])[0];
+    s.set_studio_setting("spacing".into(), if start > 0.5 { 0.2 } else { 0.8 });
+    Arc::clone(&pad).sync_pad(Arc::clone(&s), 0., 0., 0.);
     at_gate.recv_timeout(Duration::from_secs(30)).expect("real wet replay has an unfinished share");
-    let latest=if start>0.5{0.8}else{0.2};
-    s.set_studio_setting("spacing".into(),latest);
-    Arc::clone(&pad).sync_pad(Arc::clone(&s),0.,0.,0.);
-    let ask=pad.shared.pad_sync.lock().unwrap().asks;
+    let latest = if start > 0.5 { 0.8 } else { 0.2 };
+    s.set_studio_setting("spacing".into(), latest);
+    Arc::clone(&pad).sync_pad(Arc::clone(&s), 0., 0., 0.);
+    let ask = pad.shared.pad_sync.lock().unwrap().asks;
     // The user has stopped changing their real slider; preserve the existing PAD_REST condition.
     std::thread::sleep(Duration::from_millis(70));
-    assert_eq!(pad_ink(&pad).unwrap(),ink_before,"private incomplete twin never replaced visible ink");
+    assert_eq!(pad_ink(&pad).unwrap(), ink_before, "private incomplete twin never replaced visible ink");
     resume.send(()).unwrap();
-    pad_await_drawn(&pad,"after abandoned old native share");
-    let sync=pad.shared.pad_sync.lock().unwrap();
-    assert_eq!(sync.abandoned_twins,1,"new native replay must not drain stale queued work");
-    assert_eq!(sync.shown.map(|(a,_)|a),Some(ask));
-    assert!(sync.twin.is_some(),"new twin completed");
+    pad_await_drawn(&pad, "after abandoned old native share");
+    let sync = pad.shared.pad_sync.lock().unwrap();
+    assert_eq!(sync.abandoned_twins, 1, "new native replay must not drain stale queued work");
+    assert_eq!(sync.shown.map(|(a, _)| a), Some(ask));
+    assert!(sync.twin.is_some(), "new twin completed");
     drop(sync);
-    let after=pad_ink(&pad).unwrap();
-    assert!(after[..3].iter().all(|&n|n>0));
-    let st=pad.shared.lock();
-    let actual=st.pad_strokes.as_ref().unwrap();
-    assert_eq!(actual.len(),kept.len());
-    assert!(actual.iter().zip(&kept).all(|(a,b)|a.0==b.0&&a.1.len()==b.1.len()));
+    let after = pad_ink(&pad).unwrap();
+    assert!(after[..3].iter().all(|&n| n > 0));
+    let st = pad.shared.lock();
+    let actual = st.pad_strokes.as_ref().unwrap();
+    assert_eq!(actual.len(), kept.len());
+    assert!(actual.iter().zip(&kept).all(|(a, b)| a.0 == b.0 && a.1.len() == b.1.len()));
     assert!(!st.pad_touching);
     assert!(!pad.shared.stroke_open.load(Ordering::Acquire));
-    drop(st);drop(running);
-    assert_eq!(gpu.errors(),0);
+    drop(st);
+    drop(running);
+    assert_eq!(gpu.errors(), 0);
     s.studio_end(false);
 }
 

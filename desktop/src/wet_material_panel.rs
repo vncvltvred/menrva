@@ -1,28 +1,55 @@
 //! Explicit material-painting controls. No document mutation from selecting a
 //! draft or opening this panel; native session admission and commit own it.
+use crate::oil_curing_panel::{BoundaryExchangeDraft, SettingProposal};
+use egui::{ComboBox, Ui};
+use menrva_core::{
+    CanvasSession,
+    oil_curing::{self as chemistry, Medium, OilFamily},
+    spectral_palette::Palette,
+    tr,
+    wet_material::{CureSettings, WetBristle, WetPigment, WetSettings},
+};
 use std::sync::Arc;
-use egui::{ComboBox,Ui};
-use menrva_core::{CanvasSession,tr,wet_material::{CureSettings,WetBristle,WetPigment,WetSettings},
-    oil_curing::{self as chemistry,Medium,OilFamily},spectral_palette::Palette};
-use crate::oil_curing_panel::{BoundaryExchangeDraft,SettingProposal};
 
 mod strata_study;
 
 pub(crate) struct WetMaterialPanel {
-    draft:WetSettings, notice:Option<(String,bool)>,
-    bound:bool, chronological:bool, cure:CureSettings, initialized:bool,
-    temperature:f64, humidity:f64, oxygen:f64, boundary:BoundaryExchangeDraft, ticks:u32,
-    study_id:u16,
+    draft: WetSettings,
+    notice: Option<(String, bool)>,
+    bound: bool,
+    chronological: bool,
+    cure: CureSettings,
+    initialized: bool,
+    temperature: f64,
+    humidity: f64,
+    oxygen: f64,
+    boundary: BoundaryExchangeDraft,
+    ticks: u32,
+    study_id: u16,
     strata: strata_study::Panel,
 }
 impl Default for WetMaterialPanel {
-    fn default()->Self{Self{draft:WetSettings::default(),notice:None,bound:false,
-        chronological:false,cure:CureSettings::default(),initialized:false,temperature:20.,humidity:0.5,oxygen:1.,
-        boundary:BoundaryExchangeDraft::default(),ticks:8,study_id:1,strata:Default::default()}}
+    fn default() -> Self {
+        Self {
+            draft: WetSettings::default(),
+            notice: None,
+            bound: false,
+            chronological: false,
+            cure: CureSettings::default(),
+            initialized: false,
+            temperature: 20.,
+            humidity: 0.5,
+            oxygen: 1.,
+            boundary: BoundaryExchangeDraft::default(),
+            ticks: 8,
+            study_id: 1,
+            strata: Default::default(),
+        }
+    }
 }
 impl WetMaterialPanel {
-    fn oil_study(&mut self,ui:&mut Ui){
-        use menrva_core::oil_studio::{self,FAMILIES,PRESETS};
+    fn oil_study(&mut self, ui: &mut Ui) {
+        use menrva_core::oil_studio::{self, FAMILIES, PRESETS};
         ui.collapsing(tr("Oil Studio material studies"),|ui|{
             ui.small(tr("Choose an original catalogue study, independent of the current editable RGB brush. This only sets draft virtual transport controls."));
             let mut family=oil_studio::preset(self.study_id).map_or(0,|p|p.family);
@@ -62,109 +89,178 @@ impl WetMaterialPanel {
         });
     }
 
-    pub(crate) fn show(&mut self,ui:&mut Ui,session:&CanvasSession,proposal:Option<SettingProposal>,prepared:Option<Arc<Palette>>){
-        let current=session.bound_wet_material_info();
-        let active_palette=session.wet_prepared_palette();
-        if !self.initialized{
-            self.initialized=true;self.bound=active_palette.is_some();
-            self.chronological=session.wet_cure_settings().is_some();
-            if let Some(s)=session.wet_material_settings(){self.draft=s;}
-            if let Some(c)=session.wet_cure_settings(){self.cure=c;}
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &CanvasSession,
+        proposal: Option<SettingProposal>,
+        prepared: Option<Arc<Palette>>,
+    ) {
+        let current = session.bound_wet_material_info();
+        let active_palette = session.wet_prepared_palette();
+        if !self.initialized {
+            self.initialized = true;
+            self.bound = active_palette.is_some();
+            self.chronological = session.wet_cure_settings().is_some();
+            if let Some(s) = session.wet_material_settings() {
+                self.draft = s;
+            }
+            if let Some(c) = session.wet_cure_settings() {
+                self.cure = c;
+            }
         }
         // The retained layer, not the current Pigment Lab draft, owns identity.
-        if let Some(info)=&current {
+        if let Some(info) = &current {
             // Keep flow genuinely opt-in for a newly selected retained age
             // mode, but never zero the user's chosen controls every frame.
-            let entering_age=info.aged&&!self.chronological;
-            self.bound=true;self.chronological=info.aged;
-            if entering_age{self.draft.drag=0;self.draft.leveling=0;}
+            let entering_age = info.aged && !self.chronological;
+            self.bound = true;
+            self.chronological = info.aged;
+            if entering_age {
+                self.draft.drag = 0;
+                self.draft.leveling = 0;
+            }
         }
-        let palette=current.as_ref().map(|i|i.palette.clone()).or(prepared).or_else(||active_palette.clone());
+        let palette = current.as_ref().map(|i| i.palette.clone()).or(prepared).or_else(|| active_palette.clone());
         ui.heading(tr("Wet Material"));
         ui.label(tr("Paint on a blank built-in sRGB layer with explicit finite pigment and binder stock. Separate native owners provide illustrative three-band or 81-band spectral projection. Contact and mobile/fixed quantities are retained."));
         ui.small(tr("Bounded first native edition: up to 1024 × 1024 pixels, compact strokes with a maximum 48-pixel nominal brush diameter, committed on pen lift. No selection or symmetry. Existing RGB layers are never retroactively reclassified."));
-        self.strata.show(ui,session);
-        if let Some(active)=session.wet_material_settings() {
-            ui.strong(format!("{} · {} / {}",tr("Active"),slot_label(active.material,active_palette.as_deref()),active.bristle.label()));
-            ui.label(if active.continuous_contact{tr("Continuous contact active")}else{tr("Cached contact active")});
-            if active.ribbon_strain>0{ui.small(format!("{}: {}",tr("Compliant ribbon strain active"),active.ribbon_strain));}
-            if active.native_paper_contact{ui.small(tr("Native paper contact active"));}
-            if active.pressure_paper_reach{ui.small(tr("Pressure-sensitive paper reach active"));}
-            if ui.button(tr("Use active settings as draft")).clicked(){
-                self.draft=active;
-                if let Some(cure)=session.wet_cure_settings(){self.cure=cure;}
+        self.strata.show(ui, session);
+        if let Some(active) = session.wet_material_settings() {
+            ui.strong(format!(
+                "{} · {} / {}",
+                tr("Active"),
+                slot_label(active.material, active_palette.as_deref()),
+                active.bristle.label()
+            ));
+            ui.label(if active.continuous_contact {
+                tr("Continuous contact active")
+            } else {
+                tr("Cached contact active")
+            });
+            if active.ribbon_strain > 0 {
+                ui.small(format!("{}: {}", tr("Compliant ribbon strain active"), active.ribbon_strain));
             }
-        }else{ui.weak(tr("Currently inactive"));}
+            if active.native_paper_contact {
+                ui.small(tr("Native paper contact active"));
+            }
+            if active.pressure_paper_reach {
+                ui.small(tr("Pressure-sensitive paper reach active"));
+            }
+            if ui.button(tr("Use active settings as draft")).clicked() {
+                self.draft = active;
+                if let Some(cure) = session.wet_cure_settings() {
+                    self.cure = cure;
+                }
+            }
+        } else {
+            ui.weak(tr("Currently inactive"));
+        }
         ui.separator();
-        ui.horizontal_wrapped(|ui|{
-            ui.add_enabled_ui(current.is_none(),|ui|{
-                ui.checkbox(&mut self.bound,tr("Full spectral material"));
-                ui.add_enabled_ui(self.bound,|ui|{
-                    if ui.checkbox(&mut self.chronological,tr("Track chronological curing")).changed()&&self.chronological{
-                        self.draft.drag=0;self.draft.leveling=0;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(current.is_none(), |ui| {
+                ui.checkbox(&mut self.bound, tr("Full spectral material"));
+                ui.add_enabled_ui(self.bound, |ui| {
+                    if ui.checkbox(&mut self.chronological, tr("Track chronological curing")).changed()
+                        && self.chronological
+                    {
+                        self.draft.drag = 0;
+                        self.draft.leveling = 0;
                     }
                 });
             });
-            if current.is_some(){ui.weak(tr("Retained layer identity and age mode are locked"));}
+            if current.is_some() {
+                ui.weak(tr("Retained layer identity and age mode are locked"));
+            }
         });
-        if self.bound{
-            if let Some(p)=&palette{
-                ui.small(format!("{}: {}…",tr("Exact palette"),&p.id().hex()[..16]));
+        if self.bound {
+            if let Some(p) = &palette {
+                ui.small(format!("{}: {}…", tr("Exact palette"), &p.id().hex()[..16]));
                 ui.small(tr("The four exact source spectra and reference tables live in the saved material. Applying a new Pigment Lab draft never rebinds existing paint."));
-            }else{ui.colored_label(ui.visuals().warn_fg_color,tr("Prepare an immutable four-slot palette in Pigment Lab first."));}
-        }else{ui.small(tr("Legacy material uses three illustrative optical bands."));}
-        let display_palette=if self.bound{palette.as_deref()}else{None};
-        ui.horizontal_wrapped(|ui|{
+            } else {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr("Prepare an immutable four-slot palette in Pigment Lab first."),
+                );
+            }
+        } else {
+            ui.small(tr("Legacy material uses three illustrative optical bands."));
+        }
+        let display_palette = if self.bound { palette.as_deref() } else { None };
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Pigment"));
-            ComboBox::from_id_salt("wet pigment").selected_text(slot_label(self.draft.material,display_palette)).show_ui(ui,|ui|{
-                for p in WetPigment::ALL{ui.selectable_value(&mut self.draft.material,p,slot_label(p,display_palette));}
-            });
+            ComboBox::from_id_salt("wet pigment")
+                .selected_text(slot_label(self.draft.material, display_palette))
+                .show_ui(ui, |ui| {
+                    for p in WetPigment::ALL {
+                        ui.selectable_value(&mut self.draft.material, p, slot_label(p, display_palette));
+                    }
+                });
             ui.label(tr("Bristle"));
-            ComboBox::from_id_salt("wet bristle").selected_text(self.draft.bristle.label()).show_ui(ui,|ui|{
-                for b in WetBristle::ALL{ui.selectable_value(&mut self.draft.bristle,b,b.label());}
+            ComboBox::from_id_salt("wet bristle").selected_text(self.draft.bristle.label()).show_ui(ui, |ui| {
+                for b in WetBristle::ALL {
+                    ui.selectable_value(&mut self.draft.bristle, b, b.label());
+                }
             });
         });
         self.oil_study(ui);
         ui.strong(tr("Finite brush charge"));
-        ui.horizontal_wrapped(|ui|{
-            for (name,load) in [("Pickup only",0),("Light",100_000),("Body",350_000),("Impasto",850_000)]{
-                if ui.button(tr(name)).clicked(){self.draft.stroke_load=load;}
+        ui.horizontal_wrapped(|ui| {
+            for (name, load) in [("Pickup only", 0), ("Light", 100_000), ("Body", 350_000), ("Impasto", 850_000)] {
+                if ui.button(tr(name)).clicked() {
+                    self.draft.stroke_load = load;
+                }
             }
         });
-        ui.add(egui::Slider::new(&mut self.draft.stroke_load,0..=8_388_608).logarithmic(true).text(tr("Load (virtual units)")));
+        ui.add(
+            egui::Slider::new(&mut self.draft.stroke_load, 0..=8_388_608)
+                .logarithmic(true)
+                .text(tr("Load (virtual units)")),
+        );
         ui.small(tr("Each stroke introduces only its named finite charge. Pickup and redeposit transfer exact quantities within the stroke; remaining stock is returned on lift. Set zero to move existing mobile paint without adding new pigment."));
-        control(ui,&mut self.draft.binder_share,tr("Binder share"));
+        control(ui, &mut self.draft.binder_share, tr("Binder share"));
         ui.strong(tr("Transport and contact"));
-        ui.checkbox(&mut self.draft.continuous_contact,tr("Continuous bristle contact"));
-        if !self.draft.continuous_contact{self.draft.ribbon_strain=0;}
-        ui.add_enabled_ui(self.draft.continuous_contact,|ui|{
-            control(ui,&mut self.draft.ribbon_strain,tr("Compliant ribbon strain"));
+        ui.checkbox(&mut self.draft.continuous_contact, tr("Continuous bristle contact"));
+        if !self.draft.continuous_contact {
+            self.draft.ribbon_strain = 0;
+        }
+        ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
+            control(ui, &mut self.draft.ribbon_strain, tr("Compliant ribbon strain"));
         });
-        if self.draft.ribbon_strain>0{
+        if self.draft.ribbon_strain > 0 {
             ui.small(tr("Bristle contact stretches along real motion, narrows across it, remembers turns and relaxes if motion settles. Zero keeps the original analytic footprint. This virtual geometry is not measured bristle mechanics or extra opacity."));
         }
-        ui.checkbox(&mut self.draft.native_paper_contact,tr("Use active paper tooth for material contact"));
-        let reach_available=self.draft.continuous_contact&&self.draft.native_paper_contact;
-        if !reach_available{self.draft.pressure_paper_reach=false;}
-        ui.add_enabled(reach_available,egui::Checkbox::new(&mut self.draft.pressure_paper_reach,
-            tr("Pressure-sensitive paper reach")));
+        ui.checkbox(&mut self.draft.native_paper_contact, tr("Use active paper tooth for material contact"));
+        let reach_available = self.draft.continuous_contact && self.draft.native_paper_contact;
+        if !reach_available {
+            self.draft.pressure_paper_reach = false;
+        }
+        ui.add_enabled(
+            reach_available,
+            egui::Checkbox::new(&mut self.draft.pressure_paper_reach, tr("Pressure-sensitive paper reach")),
+        );
         ui.small(tr("Uses the current native paper grain with its real scale, strength and tooth on pen down. This gates contact; it is not absorption. Leveling remains a separate material process."));
-        if !reach_available{
-            ui.small(tr("Pressure-sensitive paper reach requires both continuous bristle contact and active paper tooth."));
-        }else if self.draft.pressure_paper_reach{
+        if !reach_available {
+            ui.small(tr(
+                "Pressure-sensitive paper reach requires both continuous bristle contact and active paper tooth.",
+            ));
+        } else if self.draft.pressure_paper_reach {
             ui.small(tr("The settled bristle load reaches deeper into the paper tooth as it increases. This is virtual contact geometry, not calibrated force, paper absorption or additional opacity."));
         }
-        if self.draft.native_paper_contact&&!session.wet_native_paper_available(){
-            ui.colored_label(ui.visuals().warn_fg_color,tr("Choose a valid native Paper plugin source before applying this draft."));
+        if self.draft.native_paper_contact && !session.wet_native_paper_available() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr("Choose a valid native Paper plugin source before applying this draft."),
+            );
         }
         ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
-        control(ui,&mut self.draft.mobility,tr("Mobility"));
-        control(ui,&mut self.draft.viscosity,tr("Viscosity"));
-        control(ui,&mut self.draft.drag,tr("Directional drag"));
-        control(ui,&mut self.draft.leveling,tr("Leveling"));
-        control(ui,&mut self.draft.yield_threshold,tr("Yield threshold (virtual)"));
+        control(ui, &mut self.draft.mobility, tr("Mobility"));
+        control(ui, &mut self.draft.viscosity, tr("Viscosity"));
+        control(ui, &mut self.draft.drag, tr("Directional drag"));
+        control(ui, &mut self.draft.leveling, tr("Leveling"));
+        control(ui, &mut self.draft.yield_threshold, tr("Yield threshold (virtual)"));
         ui.small(tr("Optional local resistance to face flow: weak drag or shallow height-driven leveling can stop while stronger admitted drives can still move mobile material. Zero retains the original flow; pickup and deposit are independent. This is not measured yield stress."));
-        if self.bound&&self.chronological{
+        if self.bound && self.chronological {
             ui.small(tr("Age-tracked motion transfers only mobile material between adjacent cells, preserving its recorded age. Directional drag follows settled brush contact; leveling uses local film-height differences inside the stroke. Fixed material stays in place. These are bounded virtual controls, not calibrated fluid dynamics."));
             ui.collapsing(tr("Fresh supply chemistry"),|ui|{
                 ui.horizontal_wrapped(|ui|{
@@ -181,95 +277,193 @@ impl WetMaterialPanel {
                 ui.small(tr("These choices apply only to newly introduced binder-bearing stock. Earlier deposits keep their own history."));
             });
         }
-        control(ui,&mut self.draft.pickup,tr("Pickup"));
-        control(ui,&mut self.draft.deposit,tr("Deposit"));
-        ui.horizontal_wrapped(|ui|{
-            if ui.button(tr("Activate / apply draft")).clicked(){
-                let ok=if self.bound{
-                    let requested=if current.is_some(){None}else{palette.clone()};
-                    session.set_bound_wet_material_settings(self.draft,requested,self.chronological.then_some(self.cure))
-                }else{session.set_wet_material_settings(Some(self.draft))};
-                self.notice=session.take_wet_material_notice().or_else(||Some((if ok{"Wet Material enabled"}else{"Material refused"}.into(),!ok)));
+        control(ui, &mut self.draft.pickup, tr("Pickup"));
+        control(ui, &mut self.draft.deposit, tr("Deposit"));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Activate / apply draft")).clicked() {
+                let ok = if self.bound {
+                    let requested = if current.is_some() { None } else { palette.clone() };
+                    session.set_bound_wet_material_settings(
+                        self.draft,
+                        requested,
+                        self.chronological.then_some(self.cure),
+                    )
+                } else {
+                    session.set_wet_material_settings(Some(self.draft))
+                };
+                self.notice = session
+                    .take_wet_material_notice()
+                    .or_else(|| Some((if ok { "Wet Material enabled" } else { "Material refused" }.into(), !ok)));
             }
-            if ui.add_enabled(session.wet_material_settings().is_some(),egui::Button::new(tr("Exit Wet Material"))).clicked(){
-                session.set_wet_material_settings(None);self.notice=session.take_wet_material_notice();
+            if ui
+                .add_enabled(session.wet_material_settings().is_some(), egui::Button::new(tr("Exit Wet Material")))
+                .clicked()
+            {
+                session.set_wet_material_settings(None);
+                self.notice = session.take_wet_material_notice();
             }
-            if ui.button(tr("Reset draft")).clicked(){
-                self.draft=WetSettings::default();self.cure=CureSettings::default();
-                if current.is_none(){self.bound=false;self.chronological=false;}
-                if self.bound&&self.chronological{self.draft.drag=0;self.draft.leveling=0;}
+            if ui.button(tr("Reset draft")).clicked() {
+                self.draft = WetSettings::default();
+                self.cure = CureSettings::default();
+                if current.is_none() {
+                    self.bound = false;
+                    self.chronological = false;
+                }
+                if self.bound && self.chronological {
+                    self.draft.drag = 0;
+                    self.draft.leveling = 0;
+                }
             }
         });
-        if let Some(r)=session.wet_material_receipt(){
-            ui.separator();ui.strong(tr("Last committed material operation"));
-            ui.label(format!("{}: {} | {}: {}",tr("Introduced"),r.introduced,tr("Returned"),r.returned));
-            ui.label(format!("{}: {} | {}: {} | {}: {} | {}: {}",tr("Deposited"),r.deposited,tr("Picked up"),r.picked,tr("Moved"),r.moved,tr("Fixed"),r.fixed));
-            ui.monospace(format!("Source: {:?}\nReturned: {:?}",r.source,r.returned_stock));
-            if r.continuous_dabs>0{ui.label(format!("{}: {}",tr("Continuous settled dabs"),r.continuous_dabs));}
-            if r.full_spectral{ui.label(tr("81-band spectral projection"));}
+        if let Some(r) = session.wet_material_receipt() {
+            ui.separator();
+            ui.strong(tr("Last committed material operation"));
+            ui.label(format!("{}: {} | {}: {}", tr("Introduced"), r.introduced, tr("Returned"), r.returned));
+            ui.label(format!(
+                "{}: {} | {}: {} | {}: {} | {}: {}",
+                tr("Deposited"),
+                r.deposited,
+                tr("Picked up"),
+                r.picked,
+                tr("Moved"),
+                r.moved,
+                tr("Fixed"),
+                r.fixed
+            ));
+            ui.monospace(format!("Source: {:?}\nReturned: {:?}", r.source, r.returned_stock));
+            if r.continuous_dabs > 0 {
+                ui.label(format!("{}: {}", tr("Continuous settled dabs"), r.continuous_dabs));
+            }
+            if r.full_spectral {
+                ui.label(tr("81-band spectral projection"));
+            }
         }
         ui.separator();
-        if let Some(info)=&current{
+        if let Some(info) = &current {
             ui.strong(tr("Retained spectral material"));
-            ui.label(format!("{} {} · {}",tr("Revision"),info.revision,if info.aged{tr("Chronological")}else{tr("Palette only")}));
-            if info.aged{
-                ui.label(format!("{} {:.3} · {} {} · {} {}",tr("Model hours"),info.clock as f64/f64::from(chemistry::TICKS_PER_MODEL_HOUR),
-                    info.cohorts,tr("cohorts"),info.fragments,tr("fragments")));
+            ui.label(format!(
+                "{} {} · {}",
+                tr("Revision"),
+                info.revision,
+                if info.aged { tr("Chronological") } else { tr("Palette only") }
+            ));
+            if info.aged {
+                ui.label(format!(
+                    "{} {:.3} · {} {} · {} {}",
+                    tr("Model hours"),
+                    info.clock as f64 / f64::from(chemistry::TICKS_PER_MODEL_HOUR),
+                    info.cohorts,
+                    tr("cohorts"),
+                    info.fragments,
+                    tr("fragments")
+                ));
                 ui.small(tr("Time advances only on the explicit action below. Volatile loss can change age without fixing stock; real wall time does not apply."));
-                ui.add(egui::Slider::new(&mut self.temperature,chemistry::MIN_TEMPERATURE_C..=chemistry::MAX_TEMPERATURE_C).text(tr("Hypothetical temperature °C")));
-                ui.add(egui::Slider::new(&mut self.humidity,0.0..=1.0).text(tr("Relative humidity")));
-                ui.add(egui::Slider::new(&mut self.oxygen,0.0..=1.0).text(tr("Boundary oxygen activity")));
-                self.boundary.show(ui,|ui,label,value|{
-                    ui.add(egui::Slider::new(value,0.0..=1.0).text(label));
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.temperature,
+                        chemistry::MIN_TEMPERATURE_C..=chemistry::MAX_TEMPERATURE_C,
+                    )
+                    .text(tr("Hypothetical temperature °C")),
+                );
+                ui.add(egui::Slider::new(&mut self.humidity, 0.0..=1.0).text(tr("Relative humidity")));
+                ui.add(egui::Slider::new(&mut self.oxygen, 0.0..=1.0).text(tr("Boundary oxygen activity")));
+                self.boundary.show(ui, |ui, label, value| {
+                    ui.add(egui::Slider::new(value, 0.0..=1.0).text(label));
                 });
-                let limit=info.max_advance_ticks;
-                self.ticks=self.ticks.clamp(1,limit.max(1));
-                ui.add_enabled(limit>0,egui::Slider::new(&mut self.ticks,1..=limit.max(1)).logarithmic(true).text(tr("Model ticks")));
-                if ui.add_enabled(limit>0,egui::Button::new(tr("Advance retained material time"))).clicked(){
-                    match self.boundary.environment(self.temperature,self.humidity,self.oxygen){
-                        Ok(env)=>{
-                            let _=session.advance_bound_wet_material(env,self.ticks);
-                            self.notice=session.take_wet_material_notice();
+                let limit = info.max_advance_ticks;
+                self.ticks = self.ticks.clamp(1, limit.max(1));
+                ui.add_enabled(
+                    limit > 0,
+                    egui::Slider::new(&mut self.ticks, 1..=limit.max(1)).logarithmic(true).text(tr("Model ticks")),
+                );
+                if ui.add_enabled(limit > 0, egui::Button::new(tr("Advance retained material time"))).clicked() {
+                    match self.boundary.environment(self.temperature, self.humidity, self.oxygen) {
+                        Ok(env) => {
+                            let _ = session.advance_bound_wet_material(env, self.ticks);
+                            self.notice = session.take_wet_material_notice();
                         }
-                        Err(e)=>{self.notice=Some((e.to_string(),true));}
+                        Err(e) => {
+                            self.notice = Some((e.to_string(), true));
+                        }
                     }
                 }
-                if let Some(r)=session.wet_cohort_receipt(){
-                    if let Some(a)=r.advance{ui.label(format!("{} {} · {} {:?}",tr("Advanced ticks"),a.ticks,tr("Fixed gains"),a.fixed_gain));}
-                    if let Some(a)=r.stroke{
-                        ui.small(format!("{}: {:?} · {}: {:?}",tr("Returned fresh"),a.returned_fresh,tr("Returned older"),a.returned_existing));
+                if let Some(r) = session.wet_cohort_receipt() {
+                    if let Some(a) = r.advance {
+                        ui.label(format!(
+                            "{} {} · {} {:?}",
+                            tr("Advanced ticks"),
+                            a.ticks,
+                            tr("Fixed gains"),
+                            a.fixed_gain
+                        ));
                     }
-                    if let Some(f)=r.flow{
-                        ui.small(format!("{}: {} · {}: {} · {}: {}",tr("Mobile face transfers"),f.moved,tr("Accepted faces"),f.edges,tr("Transported cohorts"),f.cohorts.len()));
-                        ui.monospace(format!("{}: {:?}\n{}: [{}, {}]",tr("North / East / South / West"),f.directions.map(|a|a.iter().sum::<u64>()),
-                            tr("Signed net cell movement"),f.signed[0],f.signed[1]));
+                    if let Some(a) = r.stroke {
+                        ui.small(format!(
+                            "{}: {:?} · {}: {:?}",
+                            tr("Returned fresh"),
+                            a.returned_fresh,
+                            tr("Returned older"),
+                            a.returned_existing
+                        ));
+                    }
+                    if let Some(f) = r.flow {
+                        ui.small(format!(
+                            "{}: {} · {}: {} · {}: {}",
+                            tr("Mobile face transfers"),
+                            f.moved,
+                            tr("Accepted faces"),
+                            f.edges,
+                            tr("Transported cohorts"),
+                            f.cohorts.len()
+                        ));
+                        ui.monospace(format!(
+                            "{}: {:?}\n{}: [{}, {}]",
+                            tr("North / East / South / West"),
+                            f.directions.map(|a| a.iter().sum::<u64>()),
+                            tr("Signed net cell movement"),
+                            f.signed[0],
+                            f.signed[1]
+                        ));
                     }
                 }
             }
         }
         ui.strong(tr("Model-derived setting target"));
-        if current.as_ref().is_some_and(|i|i.aged){
+        if current.as_ref().is_some_and(|i| i.aged) {
             ui.weak(tr("Absolute sample setting is unavailable for chronological material; advance its own retained chemistry instead."));
-        }else if let Some(proposal)=proposal{
-            let target=proposal.target_fixed_q16();
-            ui.label(format!("{} {} · {:.2}% {}",tr("Prepared sample"),proposal.model_ticks(),100.*f64::from(target)/65535.,tr("absolute fixed fraction")));
+        } else if let Some(proposal) = proposal {
+            let target = proposal.target_fixed_q16();
+            ui.label(format!(
+                "{} {} · {:.2}% {}",
+                tr("Prepared sample"),
+                proposal.model_ticks(),
+                100. * f64::from(target) / 65535.,
+                tr("absolute fixed fraction")
+            ));
             ui.small(tr("Applies this sample's proposed absolute target to existing material as one undoable edit, conserving pigment and binder. It cannot rewet already fixed material. This is not a chemical history of your painting."));
-            if ui.button(tr("Apply model setting target to current material layer")).clicked(){
-                let _=session.apply_wet_setting_target(target);self.notice=session.take_wet_material_notice();
+            if ui.button(tr("Apply model setting target to current material layer")).clicked() {
+                let _ = session.apply_wet_setting_target(target);
+                self.notice = session.take_wet_material_notice();
             }
-        }else{
-            ui.weak(tr("Open Oil Curing, explicitly prepare a sample target, then return here. No automatic time progression."));
+        } else {
+            ui.weak(tr(
+                "Open Oil Curing, explicitly prepare a sample target, then return here. No automatic time progression.",
+            ));
         }
-        if let Some((said,warning))=&self.notice{
-            if *warning{ui.colored_label(ui.visuals().warn_fg_color,said);}else{ui.label(said);}
+        if let Some((said, warning)) = &self.notice {
+            if *warning {
+                ui.colored_label(ui.visuals().warn_fg_color, said);
+            } else {
+                ui.label(said);
+            }
         }
     }
 }
-fn control(ui:&mut Ui,n:&mut u16,label:&str){
-    ui.add(egui::Slider::new(n,0..=1024).text(label));
+fn control(ui: &mut Ui, n: &mut u16, label: &str) {
+    ui.add(egui::Slider::new(n, 0..=1024).text(label));
 }
 
-fn slot_label(p:WetPigment,palette:Option<&Palette>)->String{
-    let slot=WetPigment::ALL.iter().position(|&v|v==p).unwrap_or(0);
-    palette.map(|v|format!("{} · {}",slot+1,v.slots()[slot].name())).unwrap_or_else(||p.label().into())
+fn slot_label(p: WetPigment, palette: Option<&Palette>) -> String {
+    let slot = WetPigment::ALL.iter().position(|&v| v == p).unwrap_or(0);
+    palette.map(|v| format!("{} · {}", slot + 1, v.slots()[slot].name())).unwrap_or_else(|| p.label().into())
 }

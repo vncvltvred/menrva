@@ -1211,10 +1211,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "ਅਗਲੀ ਵਾਰ ਖੁੱਲ੍ਹਣ 'ਤੇ Menrva ਇਸ ਨੂੰ ਵਰਤੇਗਾ। ਆਟੋ ਮੋਡ ਗ੍ਰਾਫਿਕਸ ਕਾਰਡ ਚੁਣਦਾ ਹੈ। ਜੇ ਕਾਰਡ ਪੁਰਾਣਾ ਜਾਂ ਮੁੱਢਲੇ ਦਰਜੇ ਦਾ ਹੈ ਅਤੇ ਕੰਪਿਊਟਰ ਦੇ ਅੰਦਰਲੇ ਗ੍ਰਾਫਿਕਸ ਨਵੇਂ ਹਨ, ਤਾਂ ਉਹ ਚੁਣੇ ਜਾਂਦੇ ਹਨ।",
     ),
     ("Menrva plugins", "Menrva ਪਲੱਗਇਨ"),
-    (
-        "Menrva starts again, with the artwork as it was last saved.",
-        "Menrva ਪਿਛਲੀ ਵਾਰ ਸੇਵ ਕੀਤੀ ਰਚਨਾ ਨਾਲ ਮੁੜ ਖੁੱਲ੍ਹਦਾ ਹੈ।",
-    ),
+    ("Menrva starts again, with the artwork as it was last saved.", "Menrva ਪਿਛਲੀ ਵਾਰ ਸੇਵ ਕੀਤੀ ਰਚਨਾ ਨਾਲ ਮੁੜ ਖੁੱਲ੍ਹਦਾ ਹੈ।"),
     ("Menrva stopped", "Menrva ਰੁਕ ਗਿਆ"),
     ("Menrva stopped: {0}.{1}\n\nIts log is {2}", "Menrva ਰੁਕ ਗਿਆ: {0}।{1}\n\nਲੌਗ: {2}"),
     ("ProCraft.brushLibrary", "ProCraft.brushLibrary"),

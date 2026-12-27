@@ -28,6 +28,7 @@ pub(crate) mod filter_layers;
 mod fragments;
 pub(crate) mod history_file;
 mod kept_view;
+mod oil_material;
 mod outside;
 mod place_check;
 pub(crate) mod plugin_compute;
@@ -41,7 +42,6 @@ mod second_marks;
 mod second_waits;
 mod smudge;
 mod store;
-mod oil_material;
 mod tip_pace;
 pub(crate) mod window_check;
 
@@ -53,6 +53,10 @@ use copies::Copies;
 pub use display_check::DisplayCheck;
 #[doc(hidden)]
 pub use kept_view::ShownCost;
+pub use oil_material::{
+    OIL_MATERIAL_MAX_PIXELS, OIL_MATERIAL_PLANES, OilMaterialRead, STORE_OIL_BOUND, STORE_OIL_MATERIAL,
+    is_material_kind, is_oil_kind, valid_oil_material_planes,
+};
 pub use outside::OutsideTransform;
 #[cfg(all(test, not(target_vendor = "apple")))]
 pub(crate) use outside::outside_transform_source;
@@ -64,7 +68,6 @@ pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
-pub use oil_material::{OilMaterialRead,STORE_OIL_MATERIAL,STORE_OIL_BOUND,OIL_MATERIAL_PLANES,OIL_MATERIAL_MAX_PIXELS,is_oil_kind,is_material_kind,valid_oil_material_planes};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
 
@@ -777,13 +780,12 @@ impl StrokeStyle {
         // a smudge lays down what it picked up, so its blur goes by its own setting, water or not;
         // painting, only wet paint has anything to blur
         let blurs = wet || tool == StrokeTool::Smudge;
-        let preserve_pressure_bleed = brush.engine.is_none() && tool != StrokeTool::Smudge
-            && brush.setting("pressure_bleed_preserve")>=0.5;
+        let preserve_pressure_bleed =
+            brush.engine.is_none() && tool != StrokeTool::Smudge && brush.setting("pressure_bleed_preserve") >= 0.5;
         // The exact pressure-only share produced by StrokeBuilder's Extras.
         // It is not a guess at the pressure/lean of an individual stamp.
-        let pressure_bleed_base = if preserve_pressure_bleed {
-            brush.setting("pressure_bleed").clamp(0.0,1.0).powf(2.2)
-        } else { 0.0 };
+        let pressure_bleed_base =
+            if preserve_pressure_bleed { brush.setting("pressure_bleed").clamp(0.0, 1.0).powf(2.2) } else { 0.0 };
         StrokeStyle {
             tool,
             color,
@@ -3712,63 +3714,77 @@ fn deposit_runs(boxes: &[(usize, IRect)]) -> Vec<(usize, usize, IRect)> {
 
 /// Conservative square held by the original wet stamp; same arithmetic for dry
 /// deposit, wet group windows, and individual pass entries.
-fn wet_stamp_box(s:&StampInstance,full:IRect)->IRect {
-    let center=menrva_engine::geom::Vec2::new(s.center[0],s.center[1]);
-    let bbox=IRect::around(center,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);
-    if s.radius<=0.0{IRect::EMPTY}else{bbox}
+fn wet_stamp_box(s: &StampInstance, full: IRect) -> IRect {
+    let center = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
+    let bbox = IRect::around(center, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
+        .intersect(full);
+    if s.radius <= 0.0 { IRect::EMPTY } else { bbox }
 }
 
 struct WetGroupPlan {
-    count:usize,
-    reach:IRect,
-    boxes:[IRect;WET_PASS_MOST],
+    count: usize,
+    reach: IRect,
+    boxes: [IRect; WET_PASS_MOST],
     #[cfg(test)]
-    evaluated:usize,
+    evaluated: usize,
 }
 
 /// The identical binary-search window cutoff as smudge::longest(0, min(64,n)),
 /// but each candidate stamp's geometry is built once, in original stamp order.
 /// An oversized first stamp still forms a one-stamp group for the existing
 /// tiled fallback. No pass width, plot resolution, arithmetic or shader changes.
-fn wet_group_plan(stamps:&[PacedStamp],full:IRect,mut fits:impl FnMut(IRect)->bool)->WetGroupPlan{
+fn wet_group_plan(stamps: &[PacedStamp], full: IRect, mut fits: impl FnMut(IRect) -> bool) -> WetGroupPlan {
     debug_assert!(!stamps.is_empty());
-    let limit=stamps.len().min(WET_PASS_MOST).max(1);
-    let mut prefix=[IRect::EMPTY;WET_PASS_MOST+1];
-    let mut boxes=[IRect::EMPTY;WET_PASS_MOST];
-    let mut evaluated=0;
-    let mut reach=|n:usize|{
-        while evaluated<n{
-            let s=&stamps[evaluated].0;
-            boxes[evaluated]=wet_stamp_box(s,full);
-            prefix[evaluated+1]=prefix[evaluated].union(smudge::plot_reach(s,1,None,full)).union(boxes[evaluated]);
-            evaluated+=1;
+    let limit = stamps.len().min(WET_PASS_MOST).max(1);
+    let mut prefix = [IRect::EMPTY; WET_PASS_MOST + 1];
+    let mut boxes = [IRect::EMPTY; WET_PASS_MOST];
+    let mut evaluated = 0;
+    let mut reach = |n: usize| {
+        while evaluated < n {
+            let s = &stamps[evaluated].0;
+            boxes[evaluated] = wet_stamp_box(s, full);
+            prefix[evaluated + 1] =
+                prefix[evaluated].union(smudge::plot_reach(s, 1, None, full)).union(boxes[evaluated]);
+            evaluated += 1;
         }
         prefix[n]
     };
-    let(mut good,mut bad)=(1,limit+1);
-    while good+1<bad{
-        let mid=good+(bad-good)/2;
-        if fits(reach(mid)){good=mid;}else{bad=mid;}
+    let (mut good, mut bad) = (1, limit + 1);
+    while good + 1 < bad {
+        let mid = good + (bad - good) / 2;
+        if fits(reach(mid)) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
     }
-    let selected=reach(good);
-    WetGroupPlan{count:good,reach:selected,boxes,#[cfg(test)] evaluated}
+    let selected = reach(good);
+    WetGroupPlan {
+        count: good,
+        reach: selected,
+        boxes,
+        #[cfg(test)]
+        evaluated,
+    }
 }
 
 /// The usual native stroke has only one symmetry copy. Borrow that input
 /// directly rather than allocating/sorting a second list and copying each stamp.
 /// Multi-copy rendering retains the exact old stable ascending-copy ordering.
-fn wet_copy_groups(frame:&[PacedStamp])->Vec<(usize,std::borrow::Cow<'_,[PacedStamp]>)>{
+fn wet_copy_groups(frame: &[PacedStamp]) -> Vec<(usize, std::borrow::Cow<'_, [PacedStamp]>)> {
     use std::borrow::Cow;
-    let Some(first)=frame.first() else{return Vec::new()};
-    let copy=first.2.copy;
-    if frame.iter().all(|s|s.2.copy==copy){return vec![(copy,Cow::Borrowed(frame))];}
-    let paced:Vec<Paced>=frame.iter().map(|s|s.2).collect();
-    let mut copies:Vec<(usize,Cow<'_,[PacedStamp]>)>=Vec::new();
-    for k in by_copy(&paced){
-        let Some(stamp)=frame.get(k) else{continue};
-        match copies.last_mut(){
-            Some((copy,list)) if *copy==stamp.2.copy=>list.to_mut().push(*stamp),
-            _=>copies.push((stamp.2.copy,Cow::Owned(vec![*stamp]))),
+    let Some(first) = frame.first() else { return Vec::new() };
+    let copy = first.2.copy;
+    if frame.iter().all(|s| s.2.copy == copy) {
+        return vec![(copy, Cow::Borrowed(frame))];
+    }
+    let paced: Vec<Paced> = frame.iter().map(|s| s.2).collect();
+    let mut copies: Vec<(usize, Cow<'_, [PacedStamp]>)> = Vec::new();
+    for k in by_copy(&paced) {
+        let Some(stamp) = frame.get(k) else { continue };
+        match copies.last_mut() {
+            Some((copy, list)) if *copy == stamp.2.copy => list.to_mut().push(*stamp),
+            _ => copies.push((stamp.2.copy, Cow::Owned(vec![*stamp]))),
         }
     }
     copies
@@ -4038,7 +4054,18 @@ impl ActiveStroke {
     /// A stroke on `layer` in `style` with nothing drawn yet.
     fn new(layer: LayerId, style: StrokeStyle, pencil: bool, within: Option<IRect>) -> ActiveStroke {
         let (bounds, first, second_reach) = (IRect::EMPTY, IRect::EMPTY, IRect::EMPTY);
-        ActiveStroke { layer, style, oil_pick: None, bounds, number: 0, first, second_reach, pencil, second: None, within }
+        ActiveStroke {
+            layer,
+            style,
+            oil_pick: None,
+            bounds,
+            number: 0,
+            first,
+            second_reach,
+            pencil,
+            second: None,
+            within,
+        }
     }
 }
 
@@ -6714,11 +6741,18 @@ impl Canvas {
     /// held a set's worth of the GPU's memory for nothing (a brush engine's set of shapes can be
     /// hundreds of MB). Not while a stroke is open or work waits.
     pub fn let_go_of_full_images(&mut self) {
-        if self.active.is_some() || self.smudge.is_some() || self.held.is_some()
-            || self.lays_over_frames() || !self.full_shapes.due.is_empty() || !self.full_grains.due.is_empty() {
+        if self.active.is_some()
+            || self.smudge.is_some()
+            || self.held.is_some()
+            || self.lays_over_frames()
+            || !self.full_shapes.due.is_empty()
+            || !self.full_grains.due.is_empty()
+        {
             return;
         }
-        if self.full_shapes.held.is_empty()&&self.full_grains.held.is_empty(){return;}
+        if self.full_shapes.held.is_empty() && self.full_grains.held.is_empty() {
+            return;
+        }
         self.full_shapes.let_go();
         self.full_grains.let_go();
         // No device creation/submission on the app's memory-warning thread.
@@ -6847,10 +6881,17 @@ impl Canvas {
     /// Ordinary native render use, never a GPU operation on the memory
     /// warning thread. All previous eager rebinds remain unchanged; only
     /// a genuinely removed idle binding needs this one lazy reconstruction.
-    fn stroke_bind(&self)->&wgpu::BindGroup{
-        self.stroke_bind.get_or_init(||quad_bind(
-            &self.gpu.device,&self.pipelines.quad_layout,[&self.stroke_view;7],
-            self.grain_view(),&self.grain_sampler,&self.paper_view))
+    fn stroke_bind(&self) -> &wgpu::BindGroup {
+        self.stroke_bind.get_or_init(|| {
+            quad_bind(
+                &self.gpu.device,
+                &self.pipelines.quad_layout,
+                [&self.stroke_view; 7],
+                self.grain_view(),
+                &self.grain_sampler,
+                &self.paper_view,
+            )
+        })
     }
 
     /// Whether the queued work or the stroke open reads the shape or grain images: stamps, the
@@ -7171,7 +7212,9 @@ impl Canvas {
 
     /// Starts a stroke on `layer` (finishing one still open).
     pub fn begin_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.drawn_replaced = false;
         // (another brush's rates tell nothing of how fast this one's work goes, until one of its
@@ -7226,7 +7269,9 @@ impl Canvas {
     /// Begins a stroke as [`Canvas::begin_stroke`] does, with a dual brush's second (its stamps
     /// given with [`Canvas::add_second_stamps`]).
     pub fn begin_dual_stroke(&mut self, layer: LayerId, style: StrokeStyle, second: SecondStroke) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.begin_stroke(layer, style);
         if let Some(active) = self.active.as_mut() {
             active.second = Some(second);
@@ -7556,7 +7601,9 @@ impl Canvas {
     /// painting carries a stroke drawn on the screen onto a model's texture); each draw is told
     /// with [`Canvas::stroke_drawn`], and the stroke ends (into `layer`) as any other.
     pub fn begin_drawn_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.begin_stroke(layer, style);
     }
 
@@ -8405,7 +8452,9 @@ impl Canvas {
     /// [`Canvas::lay_within`] says, if it says one; nothing while measuring (see
     /// [`Canvas::measure`]). Pixels of the wrong size are left out.
     pub fn lay_over(&mut self, layer: LayerId, rect: IRect, pixels: Vec<u8>) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         if self.measuring || rect.is_empty() || pixels.len() != rect.width() as usize * rect.height() as usize * 4 {
             return;
         }
@@ -9372,10 +9421,8 @@ impl Canvas {
         let waited = if last || self.paced_each { self.paced_in_flight.take() } else { before };
         let Some((piece, sent)) = waited else { return };
         let polled = if gpu.is_gl() && self.paced_holding {
-            let wait = wgpu::PollType::Wait {
-                submission_index: Some(piece.index.clone()),
-                timeout: Some(PACED_WAIT_MOST),
-            };
+            let wait =
+                wgpu::PollType::Wait { submission_index: Some(piece.index.clone()), timeout: Some(PACED_WAIT_MOST) };
             crate::poll(&gpu.device, wait).map(|_| ())
         } else {
             gpu.wait_paced_submission(&piece, PACED_WAIT_MOST, PACED_LOOK)
@@ -9619,7 +9666,9 @@ impl Canvas {
     }
 
     pub fn clear_layer(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Clear(layer, None));
     }
@@ -9627,7 +9676,9 @@ impl Canvas {
     /// Inverts a layer's colours within `rect` (where it is painted), as one undo step; on the
     /// GPU, nothing read back.
     pub fn invert_layer(&mut self, layer: LayerId, rect: IRect) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Invert(layer, rect));
     }
@@ -9635,7 +9686,9 @@ impl Canvas {
     /// Fills a layer all over with the opaque colour `rgb`, as one undo step; on the GPU, nothing
     /// sent.
     pub fn fill_layer(&mut self, layer: LayerId, rgb: [u8; 3]) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Fill(layer, rgb));
     }
@@ -9643,7 +9696,9 @@ impl Canvas {
     /// Clears a layer painted only within `painted` (as [`Canvas::painted_boxes`] finds), the undo
     /// step keeping only that.
     pub fn clear_layer_within(&mut self, layer: LayerId, painted: IRect) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Clear(layer, Some(painted)));
     }
@@ -9656,7 +9711,9 @@ impl Canvas {
 
     /// Replaces a layer's pixels with no undo step; a picture of the wrong size is left out.
     pub fn put_layer(&mut self, layer: LayerId, pixels: Vec<u8>) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         if pixels.len() == self.width as usize * self.height as usize * 4 {
             self.ops.push(Op::Put(layer, pixels));
             self.invalidate();
@@ -9669,7 +9726,9 @@ impl Canvas {
     /// again, around the pictures of the rest when the layer is the one worked on (text typed, a
     /// fill dragged).
     pub fn put_layer_region(&mut self, layer: LayerId, x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8>) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         let on = width > 0
             && height > 0
             && x.checked_add(width).is_some_and(|r| r <= self.width)
@@ -9682,7 +9741,9 @@ impl Canvas {
     /// Sets a layer's pixels aside, for an edit made of many changes (with [`Canvas::put_layer`])
     /// that ends with [`Canvas::release_layer`].
     pub fn hold_layer(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Hold(layer));
     }
@@ -9691,7 +9752,9 @@ impl Canvas {
     /// clearing (laying a layer's strokes again, say): until [`Canvas::release_layer`], what changes
     /// it makes no undo step of its own, so the edit keeps one copy of the layer, not one for each.
     pub fn hold_layer_quietly(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.hold_layer(layer);
         self.ops.push(Op::HoldQuietly);
     }
@@ -9853,7 +9916,9 @@ impl Canvas {
     /// rows) as one undo step keeping only that part. Left out if `rect` isn't wholly on the
     /// canvas or `part` isn't its size.
     pub fn write_layer_part(&mut self, layer: LayerId, rect: IRect, part: Vec<u8>) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         let fits = !rect.is_empty() && rect.intersect(self.full()) == rect;
         if !fits || part.len() != rect.width() as usize * rect.height() as usize * 4 {
             return;
@@ -9865,7 +9930,9 @@ impl Canvas {
     /// Mirrors `layers`, left to right (`horizontal`) or top to bottom, as one undo step; on the
     /// GPU, nothing read back.
     pub fn flip_layers(&mut self, layers: Vec<LayerId>, horizontal: bool) {
-        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
+        if layers.iter().any(|&id| self.oil_material_reserved_plane(id)) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Flip { layers, horizontal, before: None });
     }
@@ -9873,7 +9940,9 @@ impl Canvas {
     /// [`Canvas::flip_layers`], changing the document together: one undo step back to the layers
     /// as they were and to `before` (the document as it was).
     pub fn flip_layers_and_document(&mut self, layers: Vec<LayerId>, horizontal: bool, before: Document) {
-        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
+        if layers.iter().any(|&id| self.oil_material_reserved_plane(id)) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Flip { layers, horizontal, before: Some(Box::new(before)) });
         self.invalidate();
@@ -9882,7 +9951,9 @@ impl Canvas {
     /// Replaces several layers' pixels at once, as one undo step; pictures of the wrong size are
     /// left out.
     pub fn write_layers(&mut self, layers: Vec<(LayerId, Vec<u8>)>) {
-        if layers.iter().any(|p|self.oil_material_reserved_plane(p.0)){return;}
+        if layers.iter().any(|p| self.oil_material_reserved_plane(p.0)) {
+            return;
+        }
         let (size, full) = (self.width as usize * self.height as usize * 4, self.full());
         let layers: Vec<(LayerId, IRect, Vec<u8>)> =
             layers.into_iter().filter(|(_, p)| p.len() == size).map(|(id, p)| (id, full, p)).collect();
@@ -9897,7 +9968,9 @@ impl Canvas {
     /// the pixels and to `before` (the document as it was); parts that don't fit their rectangle,
     /// or the canvas, are left out.
     pub fn write_layer_parts_and_document(&mut self, layers: Vec<(LayerId, IRect, Vec<u8>)>, before: Document) {
-        if layers.iter().any(|p|self.oil_material_reserved_plane(p.0)){return;}
+        if layers.iter().any(|p| self.oil_material_reserved_plane(p.0)) {
+            return;
+        }
         let full = self.full();
         let fits = |rect: &IRect, part: &[u8]| {
             !rect.is_empty()
@@ -9912,7 +9985,10 @@ impl Canvas {
 
     /// Clears a layer without recording it (for scratch canvases such as brush previews).
     pub fn wipe_layer(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer)||self.stores.get(&layer).is_some_and(|s|is_material_kind(s.kind)){return;}
+        if self.oil_material_reserved_plane(layer) || self.stores.get(&layer).is_some_and(|s| is_material_kind(s.kind))
+        {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Wipe(layer));
     }
@@ -9993,8 +10069,13 @@ impl Canvas {
     /// Layers (already in the document) were made as copies, each pair (from, to), as one undo
     /// step; `before` is the document without them.
     pub fn duplicate_layers(&mut self, pairs: Vec<(LayerId, LayerId)>, before: Document) {
-        if pairs.iter().any(|(from,to)|self.oil_material_reserved_plane(*from)||self.oil_material_reserved_plane(*to)
-            ||self.stores.get(to).is_some_and(|s|is_material_kind(s.kind))){return;}
+        if pairs.iter().any(|(from, to)| {
+            self.oil_material_reserved_plane(*from)
+                || self.oil_material_reserved_plane(*to)
+                || self.stores.get(to).is_some_and(|s| is_material_kind(s.kind))
+        }) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Duplicate { pairs, before: Box::new(before) });
         self.invalidate();
@@ -10019,8 +10100,12 @@ impl Canvas {
         before: Document,
         within: Option<IRect>,
     ) {
-        if self.oil_material_reserved_plane(upper)||self.oil_material_reserved_plane(lower)
-            ||masks.iter().any(|(a,b)|self.oil_material_reserved_plane(*a)||self.oil_material_reserved_plane(*b)){return;}
+        if self.oil_material_reserved_plane(upper)
+            || self.oil_material_reserved_plane(lower)
+            || masks.iter().any(|(a, b)| self.oil_material_reserved_plane(*a) || self.oil_material_reserved_plane(*b))
+        {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::MergeDown { upper, lower, before: Box::new(before), within, masks, drop_lower });
         self.invalidate();
@@ -10029,7 +10114,9 @@ impl Canvas {
     /// Layer `layer` takes on its mask `mask` (shown as much as the mask is light) as one undo
     /// step; the caller removes the mask once this is queued (`before` is the document with it).
     pub fn apply_mask(&mut self, layer: LayerId, mask: LayerId, before: Document) {
-        if self.oil_material_reserved_plane(layer)||self.oil_material_reserved_plane(mask){return;}
+        if self.oil_material_reserved_plane(layer) || self.oil_material_reserved_plane(mask) {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::ApplyMask { layer, mask, before: Box::new(before) });
         self.invalidate();
@@ -10055,8 +10142,12 @@ impl Canvas {
         before: Document,
         within: Option<IRect>,
     ) {
-        if uppers.iter().any(|&id|self.oil_material_reserved_plane(id))||self.oil_material_reserved_plane(lower)
-            ||masks.iter().any(|(a,b)|self.oil_material_reserved_plane(*a)||self.oil_material_reserved_plane(*b)){return;}
+        if uppers.iter().any(|&id| self.oil_material_reserved_plane(id))
+            || self.oil_material_reserved_plane(lower)
+            || masks.iter().any(|(a, b)| self.oil_material_reserved_plane(*a) || self.oil_material_reserved_plane(*b))
+        {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::MergeMany { uppers, lower, before: Box::new(before), within, masks, drop_lower });
         self.invalidate();
@@ -10065,8 +10156,12 @@ impl Canvas {
     /// Draws group `group` into `into`, a new layer already in the document. `before` is the
     /// document with the group; the caller changes the document once this is queued.
     pub fn flatten_group(&mut self, group: LayerId, into: LayerId, before: Document) {
-        if self.oil_material_reserved_plane(group)||self.oil_material_reserved_plane(into)
-            ||self.stores.get(&into).is_some_and(|s|is_material_kind(s.kind)){return;}
+        if self.oil_material_reserved_plane(group)
+            || self.oil_material_reserved_plane(into)
+            || self.stores.get(&into).is_some_and(|s| is_material_kind(s.kind))
+        {
+            return;
+        }
         self.end_stroke();
         self.ops.push(Op::Flatten { group, into, before: Box::new(before) });
         self.invalidate();
@@ -10729,8 +10824,12 @@ impl Canvas {
     /// Replaces layer `layer`'s pixels with `source` (premultiplied, the layer's format and the
     /// canvas's size), on the GPU, with no undo step. False if the layer has none there yet.
     pub fn copy_to_layer(&mut self, gpu: &Gpu, layer: LayerId, source: &wgpu::Texture) -> bool {
-        if self.oil_material_reserved_plane(layer){return false;}
-        if self.stores.get(&layer).is_some_and(|s|is_material_kind(s.kind)){return false;}
+        if self.oil_material_reserved_plane(layer) {
+            return false;
+        }
+        if self.stores.get(&layer).is_some_and(|s| is_material_kind(s.kind)) {
+            return false;
+        }
         let Some(target) = self.layers.get(&layer) else { return false };
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to layer") });
@@ -10867,7 +10966,9 @@ impl Canvas {
 
     /// Copies `layer` aside to transform it (ending a transform still open, kept).
     pub fn begin_transform(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         if self.is_transforming() {
             self.end_transform(true);
@@ -10877,7 +10978,9 @@ impl Canvas {
 
     /// Starts transforming `layers` together (the first as [`Self::begin_transform`] does).
     pub fn begin_transform_layers(&mut self, layers: &[LayerId]) {
-        if layers.iter().any(|&id|self.oil_material_reserved_plane(id)){return;}
+        if layers.iter().any(|&id| self.oil_material_reserved_plane(id)) {
+            return;
+        }
         let Some((first, rest)) = layers.split_first() else { return };
         self.begin_transform(*first);
         self.ops.extend(rest.iter().map(|id| Op::TransformAlso(*id)));
@@ -10908,7 +11011,9 @@ impl Canvas {
     /// Layer `layer` is edited along with the one begun with [`Self::begin_transform`]: liquify
     /// pushes it the same way (a layer's mask), and the edit's end keeps or puts back both.
     pub fn transform_also(&mut self, layer: LayerId) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.ops.push(Op::TransformAlso(layer));
     }
 
@@ -10935,7 +11040,9 @@ impl Canvas {
     /// any stroke and [`Self::end_stroke`] ends it, a step of the mask's (see
     /// [`Self::pencil_undo`]), not the canvas's, which the edit's end makes.
     pub fn begin_pencil_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
-        if self.oil_material_reserved_plane(layer){return;}
+        if self.oil_material_reserved_plane(layer) {
+            return;
+        }
         self.end_stroke();
         self.prediction.clear();
         (self.laid_count, self.laid_second_count) = (0, 0);
@@ -12070,7 +12177,9 @@ impl Canvas {
                     let how = (clear, tip, false, defer_synthesis);
                     self.pass_is(&mut encoder, crate::pass_times::Pass::InPlace);
                     if style.store == STORE_OIL_RELIEF && !store::oil_document(doc) {
-                        if let Some(s) = self.smudge.as_mut() { s.stalled = true; }
+                        if let Some(s) = self.smudge.as_mut() {
+                            s.stalled = true;
+                        }
                         self.smudge_refused = true;
                         self.smudge_untold = true;
                     } else {
@@ -12730,8 +12839,9 @@ impl Canvas {
                     self.dirty = self.full();
                 }
                 Op::Put(id, pixels) => {
-                    if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind))
-                        && self.held.as_ref().is_none_or(|h|h.layer!=id){
+                    if self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind))
+                        && self.held.as_ref().is_none_or(|h| h.layer != id)
+                    {
                         log::warn!("Untracked Put refused for material-owned layer");
                         continue;
                     }
@@ -12742,14 +12852,20 @@ impl Canvas {
                     self.dirty = self.full();
                 }
                 Op::PutRegion { layer: id, x, y, width, height, pixels } => {
-                    if self.oil_material_reserved_plane(id){continue;}
-                    if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
+                    if self.oil_material_reserved_plane(id) {
+                        continue;
+                    }
+                    if self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
                         // Like whole Put, only an actual matching held edit
                         // can preview visible bytes without changing the
                         // raw owner. Release/keep records the flatten;
                         // Release/cancel keeps the original material.
-                        if self.held.as_ref().is_none_or(|h|h.layer!=id){continue;}
-                    }else{self.dry(id);}
+                        if self.held.as_ref().is_none_or(|h| h.layer != id) {
+                            continue;
+                        }
+                    } else {
+                        self.dry(id);
+                    }
                     let at = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
                     let rect = IRect::new(at(x), at(y), at(x.saturating_add(width)), at(y.saturating_add(height)));
                     if let Some(layer) = self.layers.get(&id) {
@@ -12796,10 +12912,10 @@ impl Canvas {
                 Op::Flip { layers, horizontal, before } => {
                     // undone by flipping again: nothing kept (but the document as it was, if it
                     // changed too); the planes of their stores flipped with them
-                    let mut material_stores=Vec::new();
-                    for &id in &layers{
-                        if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
-                            material_stores.push((id,self.stores.remove(&id)));
+                    let mut material_stores = Vec::new();
+                    for &id in &layers {
+                        if self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
+                            material_stores.push((id, self.stores.remove(&id)));
                         }
                     }
                     let layers = self.with_planes(&layers);
@@ -13166,7 +13282,11 @@ impl Canvas {
                     }
                 }
                 Op::Wipe(id) => {
-                    if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){continue;}
+                    if self.oil_material_reserved_plane(id)
+                        || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind))
+                    {
+                        continue;
+                    }
                     self.dry(id);
                     if let Some(layer) = self.layers.get(&id) {
                         drop(render_pass(
@@ -13285,9 +13405,8 @@ impl Canvas {
                             self.draw_clip_group_onto(gpu, &mut encoder, &mut uniforms, &before, upper, clipped, lower);
                         }
                     }
-                    let retired = uppers.iter().flat_map(|&id| {
-                        std::iter::once(id).chain(before.contents(id))
-                    }).chain([lower]);
+                    let retired =
+                        uppers.iter().flat_map(|&id| std::iter::once(id).chain(before.contents(id))).chain([lower]);
                     let stores = self.retire_oil_stores(retired);
                     self.push_step(Step {
                         made: 0,
@@ -13713,20 +13832,44 @@ impl Canvas {
         // a tip laid in place, only over the stroke under way where what it writes is kept (see
         // `Canvas::save_in_place_tip`)
         if style.store == STORE_OIL_RELIEF {
-            if self.smudge_refused { return; }
+            if self.smudge_refused {
+                return;
+            }
             // Only explicit normal picked stamps. Unsupported calls cannot fall through to
             // ordinary wet/flat behavior. Host validates the entire proposed batch first.
-            let valid = style.tool == StrokeTool::Smudge && !style.preserve_alpha && !style.from_image
-                && !style.paints_in_place() && style.shape.is_some() && style.full_shape.is_some()
-                && style.grain.is_none() && !tip && picks.len() == instances.len()
-                && picks.iter().all(|p| p.is_some_and(|p| !p.clear && p.thin == 0.0 && p.over && p.here
-                    && p.from.is_none() && !p.before && p.warp.is_none() && p.dull.is_none()
-                    && p.blur == 0.0 && p.sharpen == 0.0 && p.paint.is_none()
-                    && p.paint_share.is_finite() && (0.0..=1.0).contains(&p.paint_share)
-                    && p.height.is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))));
+            let valid = style.tool == StrokeTool::Smudge
+                && !style.preserve_alpha
+                && !style.from_image
+                && !style.paints_in_place()
+                && style.shape.is_some()
+                && style.full_shape.is_some()
+                && style.grain.is_none()
+                && !tip
+                && picks.len() == instances.len()
+                && picks.iter().all(|p| {
+                    p.is_some_and(|p| {
+                        !p.clear
+                            && p.thin == 0.0
+                            && p.over
+                            && p.here
+                            && p.from.is_none()
+                            && !p.before
+                            && p.warp.is_none()
+                            && p.dull.is_none()
+                            && p.blur == 0.0
+                            && p.sharpen == 0.0
+                            && p.paint.is_none()
+                            && p.paint_share.is_finite()
+                            && (0.0..=1.0).contains(&p.paint_share)
+                            && p.height.is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                    })
+                });
             if !valid {
-                if let Some(s)=self.smudge.as_mut(){s.stalled=true;}
-                self.smudge_refused = true; self.smudge_untold = true;
+                if let Some(s) = self.smudge.as_mut() {
+                    s.stalled = true;
+                }
+                self.smudge_refused = true;
+                self.smudge_untold = true;
                 return;
             }
         }
@@ -13742,7 +13885,9 @@ impl Canvas {
                 }
                 // (what was put together where its second reaches past the paint is gone too)
                 smudge.stale_whole = true;
-                if let Some(store) = smudge.store.as_mut() { store.oil_drawn = IRect::EMPTY; }
+                if let Some(store) = smudge.store.as_mut() {
+                    store.oil_drawn = IRect::EMPTY;
+                }
                 if let Some(wet) = &smudge.wet_textures {
                     wet.clear(encoder);
                     smudge.tiles.clear();
@@ -13900,11 +14045,14 @@ impl Canvas {
         let pieces = self.smudged_pieces(laid);
         if style.store == STORE_OIL_RELIEF {
             let rects: Vec<_> = instances.iter().map(|s| store::oil_rect(s, full)).filter(|r| !r.is_empty()).collect();
-            if !self.smudge_keep(gpu, encoder, &rects) { self.smudge_refused=true; return; }
+            if !self.smudge_keep(gpu, encoder, &rects) {
+                self.smudge_refused = true;
+                return;
+            }
         }
         self.lay_pieces(gpu, encoder, params, &pieces, (&brush, None));
-        if style.store==STORE_OIL_RELIEF && self.smudge.as_ref().is_some_and(|s|s.stalled) {
-            self.smudge_refused=true;
+        if style.store == STORE_OIL_RELIEF && self.smudge.as_ref().is_some_and(|s| s.stalled) {
+            self.smudge_refused = true;
             return;
         }
         // into a store: the stamps' heights after their paint, and the layer drawn from them
@@ -14200,7 +14348,7 @@ impl Canvas {
         // what its stamps change: the layer, unless laid apart (put together after), and what the
         // stroke keeps when it keeps any
         let changes = (laid_apart == 0, modulated == 1 || laid_apart == 1);
-        let bbox_of=|s:&StampInstance|wet_stamp_box(s,full);
+        let bbox_of = |s: &StampInstance| wet_stamp_box(s, full);
         let mut changed = IRect::EMPTY;
         // Wet paint laid apart reads the saved layer and the stroke's own coverage and mixed
         // colour. During a redraw, several batches can share the synthesis of the displayed layer.
@@ -14309,18 +14457,19 @@ impl Canvas {
             let frame = stamps.iter().skip(from).take_while(|s| wet_pass(s.2.time_ms, style.preview) == key).count();
             let frame = stamps.get(from..from + frame.max(1)).unwrap_or_default();
             from += frame.len().max(1);
-            if let Some(smudge)=self.smudge.as_mut()
-                && let Some(most)=frame.iter().map(|s|s.2).max_by_key(|p|p.copy){
+            if let Some(smudge) = self.smudge.as_mut()
+                && let Some(most) = frame.iter().map(|s| s.2).max_by_key(|p| p.copy)
+            {
                 smudge.carries_for(std::slice::from_ref(&most));
             }
-            let copies=wet_copy_groups(frame);
+            let copies = wet_copy_groups(frame);
             let mut laid = vec![0usize; copies.len()];
             while laid.iter().zip(&copies).any(|(done, (_, list))| *done < list.len()) {
                 for ((copy, list), done) in copies.iter().zip(laid.iter_mut()) {
                     let Some(rest) = list.get(*done..).filter(|rest| !rest.is_empty()) else { continue };
                     // at most the most a pass takes, and a pass whose stamps reach further than a
                     // window holds laid as several
-                    let plan=wet_group_plan(rest,full,|reach|self.fits_window(reach));
+                    let plan = wet_group_plan(rest, full, |reach| self.fits_window(reach));
                     let group = rest.get(..plan.count).unwrap_or_default();
                     *done += group.len().max(1);
                     let n = group.len();
@@ -14468,7 +14617,7 @@ impl Canvas {
         }
         let oil = self.smudge.as_ref().and_then(|s| s.store.as_ref()).filter(|s| s.kind == STORE_OIL_RELIEF);
         let rect = oil.map_or(bounds, |s| s.oil_drawn).intersect(self.full());
-        let cancel = cancel || (oil.is_some() && (rect.is_empty() || self.smudge.as_ref().is_some_and(|s|s.stalled)));
+        let cancel = cancel || (oil.is_some() && (rect.is_empty() || self.smudge.as_ref().is_some_and(|s| s.stalled)));
         if cancel || rect.is_empty() {
             if cancel {
                 self.smudge_put_back(gpu, encoder);
@@ -14615,7 +14764,7 @@ impl Canvas {
                             StrokeTool::Erase => &self.pipelines.commit_erase,
                         });
                         scissor(&mut pass, rect);
-                        pass.set_bind_group(0, dual.as_ref().unwrap_or_else(||self.stroke_bind()), &[]);
+                        pass.set_bind_group(0, dual.as_ref().unwrap_or_else(|| self.stroke_bind()), &[]);
                         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                         pass.draw(0..3, 0..1);
                     }
@@ -14944,9 +15093,10 @@ impl Canvas {
         let stores = self.swap_stores(step.stores);
         // Binding-only or structural oil retirement undo/redo may have
         // no pixel Snapshot. Mark the actual owner save receipt dirty.
-        for (layer,prior) in &stores{
-            if prior.as_ref().is_some_and(|s|is_oil_kind(s.kind))
-                ||self.stores.get(layer).is_some_and(|s|is_oil_kind(s.kind)){
+        for (layer, prior) in &stores {
+            if prior.as_ref().is_some_and(|s| is_oil_kind(s.kind))
+                || self.stores.get(layer).is_some_and(|s| is_oil_kind(s.kind))
+            {
                 self.touched(*layer);
             }
         }
@@ -15053,14 +15203,23 @@ impl Canvas {
     }
 
     fn relight_oil_flips(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, layers: &[LayerId]) {
-        let actual: Vec<_> = layers.iter().filter_map(|&layer| {
-            let s = self.stores.get(&layer)?;
-            if s.kind != STORE_OIL_RELIEF { return None; }
-            let [a,b] = s.planes.as_slice() else { return None; };
-            Some((layer,[*a,*b]))
-        }).collect();
+        let actual: Vec<_> = layers
+            .iter()
+            .filter_map(|&layer| {
+                let s = self.stores.get(&layer)?;
+                if s.kind != STORE_OIL_RELIEF {
+                    return None;
+                }
+                let [a, b] = s.planes.as_slice() else {
+                    return None;
+                };
+                Some((layer, [*a, *b]))
+            })
+            .collect();
         let full = self.full();
-        for (layer, planes) in actual { self.draw_lit(device, encoder, layer, planes, &[full]); }
+        for (layer, planes) in actual {
+            self.draw_lit(device, encoder, layer, planes, &[full]);
+        }
     }
 
     /// Draws `layers` mirrored (across when `horizontal`, else down) into themselves.
@@ -17198,8 +17357,9 @@ impl Canvas {
     /// Keeps layer `id`'s pixels (premultiplied RGBA, the canvas's size) compressed, without a
     /// texture, as a layer parked: for an artwork opening with more layers than fit.
     pub fn park_pixels(&mut self, id: LayerId, rgba: &[u8]) -> Result<(), GpuError> {
-        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
-            return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
+        if self.oil_material_reserved_plane(id) || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
+            return Err(GpuError::Failed("Private or unflattened oil material owner".into()));
+        }
         let expected = self.width as usize * self.height as usize * 4;
         if rgba.len() != expected {
             return Err(GpuError::Readback(format!("layer {id:?}: {} bytes, expected {expected}", rgba.len())));
@@ -17228,11 +17388,13 @@ impl Canvas {
     /// Parks layer `id` with pixels already made ready (by [`ReadyToPark::of`], with this
     /// canvas's size).
     pub fn park_ready(&mut self, id: LayerId, ready: ReadyToPark) {
-        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return;}
-        self.park_ready_inner(id,ready);
+        if self.oil_material_reserved_plane(id) || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
+            return;
+        }
+        self.park_ready_inner(id, ready);
     }
     /// Restore uses already validated, exactly grouped private pixels.
-    fn park_ready_inner(&mut self,id:LayerId,ready:ReadyToPark){
+    fn park_ready_inner(&mut self, id: LayerId, ready: ReadyToPark) {
         self.layers.remove(&id);
         self.parked.insert(id, ready.parked);
         self.pictures.insert(id, ready.pictures);
@@ -17940,7 +18102,8 @@ impl Canvas {
                     target.convert,
                     target.lut.is_some(),
                 )
-                .looking(target.look).studying(target.study),
+                .looking(target.look)
+                .studying(target.study),
             );
             pass.set_bind_group(0, &sharp.bind, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
@@ -17997,7 +18160,8 @@ impl Canvas {
                     target.convert,
                     target.lut.is_some(),
                 )
-                .looking(target.look).studying(target.study)
+                .looking(target.look)
+                .studying(target.study)
                 .spanning(1.0 / target.to_screen.scale_factor().max(1e-6)),
             );
             pass.set_pipeline(pipeline);
@@ -18380,7 +18544,8 @@ impl Canvas {
             target.convert,
             target.lut.is_some(),
         )
-        .looking(target.look).studying(target.study)
+        .looking(target.look)
+        .studying(target.study)
         .smoothed(&m, (w, h));
         // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
         // blurred: see `Copies`)
@@ -18526,7 +18691,7 @@ impl Canvas {
                 convert: target.convert,
                 lut: target.lut.map(|l| l.id),
                 look: target.look,
-            study: target.study,
+                study: target.study,
                 board: self.board.id(),
             },
             origin,
@@ -18551,7 +18716,8 @@ impl Canvas {
             target.convert,
             target.lut.is_some(),
         )
-        .looking(target.look).studying(target.study)
+        .looking(target.look)
+        .studying(target.study)
         .smoothed(&m, (tw, th));
         // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
         // blurred: see `Copies`)
@@ -18905,8 +19071,12 @@ impl Canvas {
     /// where that is off `from`. Copied on the GPU; false (nothing done) if `from` has no texture
     /// for it (a parked layer). Not an undo step.
     pub fn copy_layer_from(&mut self, gpu: &Gpu, from: &Canvas, id: LayerId, offset: (i64, i64)) -> bool {
-        if self.oil_material_reserved_plane(id)||from.oil_material_reserved_plane(id)
-            ||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return false;}
+        if self.oil_material_reserved_plane(id)
+            || from.oil_material_reserved_plane(id)
+            || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind))
+        {
+            return false;
+        }
         let Some(source) = from.layers.get(&id) else { return false };
         if !self.layers.contains_key(&id) {
             let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
@@ -18945,8 +19115,12 @@ impl Canvas {
     /// CPU. Drawn on the GPU; false (nothing done) if `from` has no texture for it (a parked
     /// layer). Not an undo step.
     pub fn resample_layer_from(&mut self, gpu: &Gpu, from: &Canvas, id: LayerId, to_old: [f32; 6]) -> bool {
-        if self.oil_material_reserved_plane(id)||from.oil_material_reserved_plane(id)
-            ||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return false;}
+        if self.oil_material_reserved_plane(id)
+            || from.oil_material_reserved_plane(id)
+            || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind))
+        {
+            return false;
+        }
         let Some(source) = from.layers.get(&id) else { return false };
         if !self.layers.contains_key(&id) {
             let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
@@ -18993,8 +19167,10 @@ impl Canvas {
     /// [`Canvas::upload_layer`] for the pixels inside `rect` only (`part`, its rows): for a layer
     /// with nothing on it elsewhere (a new one). Not an undo step.
     pub fn upload_layer_part(&mut self, gpu: &Gpu, id: LayerId, rect: IRect, part: &[u8]) -> Result<(), GpuError> {
-        if self.oil_material_reserved_plane(id){return Err(GpuError::Failed("Private oil material plane".into()));}
-        if self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){
+        if self.oil_material_reserved_plane(id) {
+            return Err(GpuError::Failed("Private oil material plane".into()));
+        }
+        if self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
             return Err(GpuError::Failed("Flatten oil material before an untracked upload".into()));
         }
         let expected = rect.width() as usize * rect.height() as usize * 4;
@@ -19014,7 +19190,9 @@ impl Canvas {
         rgba: &[u8],
         painted: Option<IRect>,
     ) -> Result<(), GpuError> {
-        if self.oil_material_reserved_plane(id)||self.stores.get(&id).is_some_and(|s|is_material_kind(s.kind)){return Err(GpuError::Failed("Private or unflattened oil material owner".into()));}
+        if self.oil_material_reserved_plane(id) || self.stores.get(&id).is_some_and(|s| is_material_kind(s.kind)) {
+            return Err(GpuError::Failed("Private or unflattened oil material owner".into()));
+        }
         let full = self.full();
         let expected = full.width() as usize * full.height() as usize * 4;
         if rgba.len() != expected {
@@ -20840,7 +21018,8 @@ fn shown_uniform(size: (u32, u32), target: &Target<'_>) -> (Affine, DisplayUnifo
     let srgb = if target.format.is_srgb() { 1.0 } else { 0.0 };
     let uniform =
         DisplayUniform::new([m.a, m.b, m.c, m.d], [m.e, m.f, srgb, 0.0], target.convert, target.lut.is_some())
-            .looking(target.look).studying(target.study)
+            .looking(target.look)
+            .studying(target.study)
             .smoothed(&m, (w, h));
     (m, uniform)
 }
@@ -24344,8 +24523,8 @@ mod tests {
     pub(super) fn fails(label: &str) -> bool {
         FAILING.with(|f| f.get() == Some(label))
     }
-    pub(super) fn material_failure(label:Option<&'static str>){
-        FAILING.with(|f|f.set(label));
+    pub(super) fn material_failure(label: Option<&'static str>) {
+        FAILING.with(|f| f.set(label));
     }
 
     /// A big texture (a canvas's composite, as an export reads it) comes back in strips: what the
@@ -25126,50 +25305,67 @@ mod tests {
     }
 
     #[test]
-    fn wet_native_planner_preserves_old_cut_bounds_and_stable_symmetry_order(){
+    fn wet_native_planner_preserves_old_cut_bounds_and_stable_symmetry_order() {
         use std::cell::Cell;
-        let full=IRect::from_size(1000,1100);
-        let stamps:Vec<PacedStamp>=(0..144).map(|i|{
-            let mut s:StampInstance=bytemuck::Zeroable::zeroed();
-            s.center=[(i*17%1060)as f32-30.0,(i*53%1180)as f32-40.0];
-            s.radius=if i%11==0{0.0}else{(i%37+4)as f32};
-            s.roundness=if i%3==0{0.5}else{1.0};s.angle=i as f32*0.15;
-            (s,[0.;8],Paced{time_ms:i as f64,distance:i as f32,copy:0})
-        }).collect();
-        let mut old_total=0usize;
-        let mut now_total=0usize;
-        for limit in [0u64,500,8000,125000,u64::MAX]{
-            let fits=|r:IRect|r.area()<=limit;
-            let mut from=0;
-            while from<stamps.len(){
-                let rest=&stamps[from..];
-                let old_calls=Cell::new(0usize);
-                let prior=|n:usize|rest[..n].iter().fold(IRect::EMPTY,|r,(s,..)|{
-                    old_calls.set(old_calls.get()+1);
-                    let c=menrva_engine::geom::Vec2::new(s.center[0],s.center[1]);let old_box=IRect::around(c,(s.radius+QUAD_REACH)*s.roundness.max(1.0)*std::f32::consts::SQRT_2).intersect(full);let old_box=if s.radius<=0.0{IRect::EMPTY}else{old_box};r.union(smudge::plot_reach(s,1,None,full)).union(old_box)
-                });
-                let old=smudge::longest(0,rest.len().min(WET_PASS_MOST)as u32,|_,n|fits(prior(n as usize)))as usize;
-                let expected=prior(old);
-                let got=wet_group_plan(rest,full,fits);
-                assert_eq!((got.count,got.reach),(old,expected));
-                for i in 0..old{assert_eq!(got.boxes[i],wet_stamp_box(&rest[i].0,full));}
-                assert!(got.evaluated<=old_calls.get());
-                old_total+=old_calls.get();now_total+=got.evaluated;
-                from+=old;
+        let full = IRect::from_size(1000, 1100);
+        let stamps: Vec<PacedStamp> = (0..144)
+            .map(|i| {
+                let mut s: StampInstance = bytemuck::Zeroable::zeroed();
+                s.center = [(i * 17 % 1060) as f32 - 30.0, (i * 53 % 1180) as f32 - 40.0];
+                s.radius = if i % 11 == 0 { 0.0 } else { (i % 37 + 4) as f32 };
+                s.roundness = if i % 3 == 0 { 0.5 } else { 1.0 };
+                s.angle = i as f32 * 0.15;
+                (s, [0.; 8], Paced { time_ms: i as f64, distance: i as f32, copy: 0 })
+            })
+            .collect();
+        let mut old_total = 0usize;
+        let mut now_total = 0usize;
+        for limit in [0u64, 500, 8000, 125000, u64::MAX] {
+            let fits = |r: IRect| r.area() <= limit;
+            let mut from = 0;
+            while from < stamps.len() {
+                let rest = &stamps[from..];
+                let old_calls = Cell::new(0usize);
+                let prior = |n: usize| {
+                    rest[..n].iter().fold(IRect::EMPTY, |r, (s, ..)| {
+                        old_calls.set(old_calls.get() + 1);
+                        let c = menrva_engine::geom::Vec2::new(s.center[0], s.center[1]);
+                        let old_box =
+                            IRect::around(c, (s.radius + QUAD_REACH) * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
+                                .intersect(full);
+                        let old_box = if s.radius <= 0.0 { IRect::EMPTY } else { old_box };
+                        r.union(smudge::plot_reach(s, 1, None, full)).union(old_box)
+                    })
+                };
+                let old =
+                    smudge::longest(0, rest.len().min(WET_PASS_MOST) as u32, |_, n| fits(prior(n as usize))) as usize;
+                let expected = prior(old);
+                let got = wet_group_plan(rest, full, fits);
+                assert_eq!((got.count, got.reach), (old, expected));
+                for i in 0..old {
+                    assert_eq!(got.boxes[i], wet_stamp_box(&rest[i].0, full));
+                }
+                assert!(got.evaluated <= old_calls.get());
+                old_total += old_calls.get();
+                now_total += got.evaluated;
+                from += old;
             }
         }
-        assert!(now_total<old_total,"{now_total} geometry evaluations vs {old_total}");
+        assert!(now_total < old_total, "{now_total} geometry evaluations vs {old_total}");
         eprintln!("wet group reach evaluations: old {old_total}, now {now_total}");
-        let one=wet_copy_groups(&stamps);
-        assert_eq!(one.len(),1);
-        assert!(matches!(&one[0].1,std::borrow::Cow::Borrowed(_)));
-        assert!(std::ptr::eq(one[0].1.as_ptr(),stamps.as_ptr()));
-        let mut mixed=stamps;
-        for(i,s)in mixed.iter_mut().enumerate(){s.2.copy=(i*5+2)%4;}
-        let expected=by_copy(&mixed.iter().map(|s|s.2).collect::<Vec<_>>());
-        let got=wet_copy_groups(&mixed);
-        let order:Vec<_>=got.iter().flat_map(|(copy,list)|list.iter().map(move|s|(*copy,s.2.time_ms as usize))).collect();
-        assert_eq!(order,expected.into_iter().map(|i|(mixed[i].2.copy,i)).collect::<Vec<_>>());
+        let one = wet_copy_groups(&stamps);
+        assert_eq!(one.len(), 1);
+        assert!(matches!(&one[0].1, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(one[0].1.as_ptr(), stamps.as_ptr()));
+        let mut mixed = stamps;
+        for (i, s) in mixed.iter_mut().enumerate() {
+            s.2.copy = (i * 5 + 2) % 4;
+        }
+        let expected = by_copy(&mixed.iter().map(|s| s.2).collect::<Vec<_>>());
+        let got = wet_copy_groups(&mixed);
+        let order: Vec<_> =
+            got.iter().flat_map(|(copy, list)| list.iter().map(move |s| (*copy, s.2.time_ms as usize))).collect();
+        assert_eq!(order, expected.into_iter().map(|i| (mixed[i].2.copy, i)).collect::<Vec<_>>());
     }
 
     /// A pass's stamps are cut into runs that each reach little further together than one by one:
@@ -26007,54 +26203,69 @@ mod tests {
     }
 
     #[test]
-    fn idle_full_source_trim_releases_actual_texture_bind_and_preserves_queued_stroke(){
+    fn idle_full_source_trim_releases_actual_texture_bind_and_preserves_queued_stroke() {
         use menrva_engine::geom::Vec2;
-        let Ok(gpu)=Gpu::headless()else{return eprintln!("skipped: full brush texture trim requires actual GPU");};
-        let mut doc=menrva_engine::document::Document::new(96,96);
-        let mut c=Canvas::new(&gpu,&doc).unwrap();c.render(&gpu,&mut doc,None);
-        let mask:Vec<u8>=(0..256*256).map(|i|if (i%256/9+i/256/13)%2==0{255}else{70}).collect();
-        let layer=doc.current();
-        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.1,0.2,0.3],1.);
-        style.grain_depth=1.;style.grain_scale=48.;
-        c.use_full_shape(&gpu,&mut style,771,256,&mask);
-        c.use_full_grain(&gpu,&mut style,772,256,&mask);
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("skipped: full brush texture trim requires actual GPU");
+        };
+        let mut doc = menrva_engine::document::Document::new(96, 96);
+        let mut c = Canvas::new(&gpu, &doc).unwrap();
+        c.render(&gpu, &mut doc, None);
+        let mask: Vec<u8> =
+            (0..256 * 256).map(|i| if (i % 256 / 9 + i / 256 / 13) % 2 == 0 { 255 } else { 70 }).collect();
+        let layer = doc.current();
+        let mut style = StrokeStyle::new(StrokeTool::Paint, [0.1, 0.2, 0.3], 1.);
+        style.grain_depth = 1.;
+        style.grain_scale = 48.;
+        c.use_full_shape(&gpu, &mut style, 771, 256, &mask);
+        c.use_full_grain(&gpu, &mut style, 772, 256, &mask);
         // Ready source due but no stroke yet: trim cannot discard this input.
         c.let_go_of_full_images();
-        assert_eq!((c.full_shapes.due.len(),c.full_grains.due.len()),(1,1));
-        c.begin_stroke(layer,style);
-        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
-        c.render(&gpu,&mut doc,None);
-        assert_eq!(c.full_images_held(),(1,1));
-        let bytes=c.full_image_bytes();assert!(bytes>0);
+        assert_eq!((c.full_shapes.due.len(), c.full_grains.due.len()), (1, 1));
+        c.begin_stroke(layer, style);
+        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30., 48.), 16., 1.)]);
+        c.render(&gpu, &mut doc, None);
+        assert_eq!(c.full_images_held(), (1, 1));
+        let bytes = c.full_image_bytes();
+        assert!(bytes > 0);
         assert!(c.stroke_bind.get().is_some());
-        c.let_go_of_full_images();assert_eq!(c.full_image_bytes(),bytes,"active stroke retains exact source");
-        c.end_stroke();
-        c.let_go_of_full_images();assert_eq!(c.full_image_bytes(),bytes,"queued commit retains exact source");
-        c.render_finished(&gpu,&mut doc);
-        let first=c.read_layer(&gpu,layer).unwrap();
-        assert!(first.chunks_exact(4).any(|p|p[3]>0));let steps=c.steps_made();
-        let sent=crate::work_sent_here();
         c.let_go_of_full_images();
-        assert_eq!(crate::work_sent_here(),sent,"trim sends no GPU work");
-        assert_eq!(c.full_images_held(),(0,0));assert_eq!(c.full_image_bytes(),0);
-        assert!(c.stroke_bind.get().is_none(),"last possible retained view is removed");
-        assert_eq!(c.steps_made(),steps);
-        assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
-        c.undo();c.render_finished(&gpu,&mut doc);
-        assert!(c.read_layer(&gpu,layer).unwrap().iter().all(|&v|v==0));
-        c.redo();c.render_finished(&gpu,&mut doc);assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
-        c.undo();c.render_finished(&gpu,&mut doc);
+        assert_eq!(c.full_image_bytes(), bytes, "active stroke retains exact source");
+        c.end_stroke();
+        c.let_go_of_full_images();
+        assert_eq!(c.full_image_bytes(), bytes, "queued commit retains exact source");
+        c.render_finished(&gpu, &mut doc);
+        let first = c.read_layer(&gpu, layer).unwrap();
+        assert!(first.chunks_exact(4).any(|p| p[3] > 0));
+        let steps = c.steps_made();
+        let sent = crate::work_sent_here();
+        c.let_go_of_full_images();
+        assert_eq!(crate::work_sent_here(), sent, "trim sends no GPU work");
+        assert_eq!(c.full_images_held(), (0, 0));
+        assert_eq!(c.full_image_bytes(), 0);
+        assert!(c.stroke_bind.get().is_none(), "last possible retained view is removed");
+        assert_eq!(c.steps_made(), steps);
+        assert_eq!(c.read_layer(&gpu, layer).unwrap(), first);
+        c.undo();
+        c.render_finished(&gpu, &mut doc);
+        assert!(c.read_layer(&gpu, layer).unwrap().iter().all(|&v| v == 0));
+        c.redo();
+        c.render_finished(&gpu, &mut doc);
+        assert_eq!(c.read_layer(&gpu, layer).unwrap(), first);
+        c.undo();
+        c.render_finished(&gpu, &mut doc);
         // Reacquire the same actual source through the ordinary registration
         // owner and draw exactly the same stamp, no lower-resolution fallback.
-        let mut again=style;
-        c.use_full_shape(&gpu,&mut again,771,256,&mask);
-        c.use_full_grain(&gpu,&mut again,772,256,&mask);
-        c.begin_stroke(layer,again);
-        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30.,48.),16.,1.)]);
-        c.end_stroke();c.render_finished(&gpu,&mut doc);
-        assert_eq!(c.full_images_held(),(1,1));
-        assert_eq!(c.read_layer(&gpu,layer).unwrap(),first);
-        assert_eq!(gpu.errors(),0);
+        let mut again = style;
+        c.use_full_shape(&gpu, &mut again, 771, 256, &mask);
+        c.use_full_grain(&gpu, &mut again, 772, 256, &mask);
+        c.begin_stroke(layer, again);
+        c.add_stamps(&[menrva_engine::stroke::Stamp::round(Vec2::new(30., 48.), 16., 1.)]);
+        c.end_stroke();
+        c.render_finished(&gpu, &mut doc);
+        assert_eq!(c.full_images_held(), (1, 1));
+        assert_eq!(c.read_layer(&gpu, layer).unwrap(), first);
+        assert_eq!(gpu.errors(), 0);
         eprintln!("actual idle full-source texture cache released {bytes} bytes before exact reacquisition");
     }
 
@@ -26114,16 +26325,15 @@ mod tests {
             canvas.render_finished(&gpu, &mut doc);
             let style = |canvas: &mut Canvas, k: usize| {
                 let mut style = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.7], 1.0);
-                let shape: Vec<u8> = (0..64 * 64).map(|x| if (x / 64 + x % 64 + k * 5) % 19 < 11 {
-                    (34 + k * 24) as u8
-                } else {
-                    (100 + k * 20) as u8
-                }).collect();
-                let grain: Vec<u8> = (0..64 * 64).map(|x| if (x / 64 + k * 7) % 23 < 9 {
-                    (75 + k * 22) as u8
-                } else {
-                    (130 + k * 18) as u8
-                }).collect();
+                let shape: Vec<u8> =
+                    (0..64 * 64)
+                        .map(|x| {
+                            if (x / 64 + x % 64 + k * 5) % 19 < 11 { (34 + k * 24) as u8 } else { (100 + k * 20) as u8 }
+                        })
+                        .collect();
+                let grain: Vec<u8> = (0..64 * 64)
+                    .map(|x| if (x / 64 + k * 7) % 23 < 9 { (75 + k * 22) as u8 } else { (130 + k * 18) as u8 })
+                    .collect();
                 canvas.use_full_shape(&gpu, &mut style, 1000 + k as u64, 64, &shape);
                 canvas.use_full_grain(&gpu, &mut style, 2000 + k as u64, 64, &grain);
                 // Exercise both per-stamp and layer-commit grain lookups.
@@ -26217,11 +26427,9 @@ mod tests {
             canvas.render_finished(&gpu, &mut doc);
             let style = |canvas: &mut Canvas, key: usize| {
                 let mut s = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
-                let pixels: Vec<u8> = (0..64 * 64).map(|i| if (i / 64 + key * 3) % 13 < 7 {
-                    50 + key as u8 * 24
-                } else {
-                    170 + key as u8 * 13
-                }).collect();
+                let pixels: Vec<u8> = (0..64 * 64)
+                    .map(|i| if (i / 64 + key * 3) % 13 < 7 { 50 + key as u8 * 24 } else { 170 + key as u8 * 13 })
+                    .collect();
                 canvas.use_full_shape(&gpu, &mut s, 3000 + key as u64, 64, &pixels);
                 canvas.use_full_grain(&gpu, &mut s, 4000 + key as u64, 64, &pixels);
                 s.grain_mode = GrainMode::Moving;
@@ -26232,9 +26440,11 @@ mod tests {
             for k in 0..3 {
                 let first = style(&mut canvas, 2 * k);
                 let second = style(&mut canvas, 2 * k + 1);
-                canvas.begin_dual_stroke(id, first, SecondStroke {
-                    style: second, mode: 0, threshold: -1.0, classic: false
-                });
+                canvas.begin_dual_stroke(
+                    id,
+                    first,
+                    SecondStroke { style: second, mode: 0, threshold: -1.0, classic: false },
+                );
                 canvas.add_second_stamps(&[Stamp::round(Vec2::new(32.0 + k as f32 * 64.0, 35.0), 10.0, 0.8)]);
                 canvas.add_stamps(&[Stamp::round(Vec2::new(32.0 + k as f32 * 64.0, 29.0), 10.0, 0.8)]);
                 canvas.end_stroke();
@@ -26261,121 +26471,163 @@ mod tests {
 
     #[test]
     fn issue_64_pressure_safe_bleed_actual_shader_endpoints_monotonic_and_reference_tilt() {
-        let Ok(gpu)=Gpu::headless() else{return eprintln!("skipped: pressure bleed expression needs GPU");};
-        if !gpu.computes(){return eprintln!("skipped: pressure bleed expression needs compute");}
-        let levels=[0.0,0.004,0.1,0.25,0.5,0.9,1.0_f32];
-        let strengths=[0.0,0.1_f32.powf(2.2),0.5_f32.powf(2.2),1.0];
-        let pressures=[0.0,0.1,0.3,0.5,0.94,1.0];
-        let mut inputs=Vec::new();
-        for a in levels{for b in strengths{for p in pressures{inputs.push([a,b,p,b]);}}}
-        let got=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&inputs);
-        let reference=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)",&inputs);
-        for (&[a,b,p,_],(&v,&old)) in inputs.iter().zip(got.iter().zip(&reference)){
-            let d=8.0*b*(1.0-p);
-            let expected=a-a*(1.0-a)*d/(1.0+d);
-            assert!((v-expected).abs()<=2e-6,"actual protected {a} {b} {p}: {v} vs {expected}");
-            assert!(v>=0.0&&v<=a+2e-6&&v+2e-6>=a/9.0);
-            if b==0.0||p==1.0||a==0.0||a==1.0{assert!((v-a).abs()<1e-6);}
-            let legacy_b=8.0*b;
-            let want=((1.0+legacy_b)*a-legacy_b/(legacy_b*p).max(1e-4).sqrt()).clamp(0.0,1.0);
-            assert!((old-want).abs()<=3e-6,"historical transfer unchanged");
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("skipped: pressure bleed expression needs GPU");
+        };
+        if !gpu.computes() {
+            return eprintln!("skipped: pressure bleed expression needs compute");
         }
-        for by_a in got.chunks_exact(strengths.len()*pressures.len()){
-            for by_b in by_a.chunks_exact(pressures.len()){
-                assert!(by_b.windows(2).all(|w|w[0]<=w[1]+2e-6),"more actual pressure must not remove coverage");
+        let levels = [0.0, 0.004, 0.1, 0.25, 0.5, 0.9, 1.0_f32];
+        let strengths = [0.0, 0.1_f32.powf(2.2), 0.5_f32.powf(2.2), 1.0];
+        let pressures = [0.0, 0.1, 0.3, 0.5, 0.94, 1.0];
+        let mut inputs = Vec::new();
+        for a in levels {
+            for b in strengths {
+                for p in pressures {
+                    inputs.push([a, b, p, b]);
+                }
             }
-            for p in 0..pressures.len(){
-                assert!(by_a[p..].iter().step_by(pressures.len()).collect::<Vec<_>>().windows(2)
-                    .all(|w|*w[0]+2e-6>=*w[1]),"more pressure bleed must not add coverage");
+        }
+        let got = probe_on_gpu(&gpu, "pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)", &inputs);
+        let reference = probe_on_gpu(&gpu, "pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)", &inputs);
+        for (&[a, b, p, _], (&v, &old)) in inputs.iter().zip(got.iter().zip(&reference)) {
+            let d = 8.0 * b * (1.0 - p);
+            let expected = a - a * (1.0 - a) * d / (1.0 + d);
+            assert!((v - expected).abs() <= 2e-6, "actual protected {a} {b} {p}: {v} vs {expected}");
+            assert!(v >= 0.0 && v <= a + 2e-6 && v + 2e-6 >= a / 9.0);
+            if b == 0.0 || p == 1.0 || a == 0.0 || a == 1.0 {
+                assert!((v - a).abs() < 1e-6);
+            }
+            let legacy_b = 8.0 * b;
+            let want = ((1.0 + legacy_b) * a - legacy_b / (legacy_b * p).max(1e-4).sqrt()).clamp(0.0, 1.0);
+            assert!((old - want).abs() <= 3e-6, "historical transfer unchanged");
+        }
+        for by_a in got.chunks_exact(strengths.len() * pressures.len()) {
+            for by_b in by_a.chunks_exact(pressures.len()) {
+                assert!(by_b.windows(2).all(|w| w[0] <= w[1] + 2e-6), "more actual pressure must not remove coverage");
+            }
+            for p in 0..pressures.len() {
+                assert!(
+                    by_a[p..]
+                        .iter()
+                        .step_by(pressures.len())
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .all(|w| *w[0] + 2e-6 >= *w[1]),
+                    "more pressure bleed must not add coverage"
+                );
             }
         }
         // A pure tilt share at effective full pressure is still the reference
         // contrast. Combined actual pressure+lean uses the exact pressure deficit
         // and the same independently obtained tilt-only result.
-        let pure:Vec<_>=levels.into_iter().map(|a|[a,0.45,1.0,0.0]).collect();
-        let combined:Vec<_>=levels.into_iter().map(|a|[a,0.70,(0.25*0.4+0.45)/0.70,0.25]).collect();
-        let tilt=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)",&pure);
-        let kept=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&pure);
-        let mixed=probe_on_gpu(&gpu,"pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)",&combined);
-        for ((a,b),c) in tilt.iter().zip(&kept).zip(&mixed){
-            assert!((a-b).abs()<2e-6);
-            let d=8.0*0.25*0.6;
-            assert!((c-(a-a*(1.0-a)*d/(1.0+d))).abs()<3e-6);
+        let pure: Vec<_> = levels.into_iter().map(|a| [a, 0.45, 1.0, 0.0]).collect();
+        let combined: Vec<_> = levels.into_iter().map(|a| [a, 0.70, (0.25 * 0.4 + 0.45) / 0.70, 0.25]).collect();
+        let tilt = probe_on_gpu(&gpu, "pressure_safe_bleed(v.x,v.y,v.z,0u,v.w)", &pure);
+        let kept = probe_on_gpu(&gpu, "pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)", &pure);
+        let mixed = probe_on_gpu(&gpu, "pressure_safe_bleed(v.x,v.y,v.z,1u,v.w)", &combined);
+        for ((a, b), c) in tilt.iter().zip(&kept).zip(&mixed) {
+            assert!((a - b).abs() < 2e-6);
+            let d = 8.0 * 0.25 * 0.6;
+            assert!((c - (a - a * (1.0 - a) * d / (1.0 + d))).abs() < 3e-6);
         }
-        assert_eq!(gpu.errors(),0);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
     fn issue_64_protected_bleed_actual_shaped_batched_and_scalar_rule() {
-        let Ok(gpu)=Gpu::headless() else{return eprintln!("skipped: protected rule comparison needs GPU");};
-        if !gpu.computes(){return eprintln!("skipped: protected rule comparison needs compute");}
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("skipped: protected rule comparison needs GPU");
+        };
+        if !gpu.computes() {
+            return eprintln!("skipped: protected rule comparison needs compute");
+        }
         // The live policy still excludes CPU batching. Construct two isolated
         // native pipelines on this exact device so the otherwise unexercised
         // WGSL branch cannot silently pass through the scalar fallback.
-        let make=|batched:bool|{
-            let mut abilities=Abilities::of(&gpu);
-            abilities.rule_out=crate::RuleOut::Buffer;
-            abilities.rule_batched=batched;
-            let pipelines=Arc::new(Pipelines::new(&gpu.device,abilities,None,None));
-            let compute=pipelines.compute.as_ref().expect("actual native rule compute");
-            assert_eq!(compute.stamp_rule_batched.is_some(),batched,
-                "test must execute the requested native pipeline, not fall back");
-            Gpu{canvas_pipelines:Arc::new(std::sync::OnceLock::from(pipelines)),..gpu.clone()}
+        let make = |batched: bool| {
+            let mut abilities = Abilities::of(&gpu);
+            abilities.rule_out = crate::RuleOut::Buffer;
+            abilities.rule_batched = batched;
+            let pipelines = Arc::new(Pipelines::new(&gpu.device, abilities, None, None));
+            let compute = pipelines.compute.as_ref().expect("actual native rule compute");
+            assert_eq!(
+                compute.stamp_rule_batched.is_some(),
+                batched,
+                "test must execute the requested native pipeline, not fall back"
+            );
+            Gpu { canvas_pipelines: Arc::new(std::sync::OnceLock::from(pipelines)), ..gpu.clone() }
         };
-        let scalar=make(false);
-        let batched=make(true);
-        let draw=|device:&Gpu,rendering:Rendering,protected:bool,bleed:f32,press:f32,lean:f32|{
-            let mut brush=Brush::round_pen();
-            brush.shape.image=Some(menrva_engine::textures::shape::SOFT_ROUND);
-            brush.rendering=rendering;
-            brush.set_setting("pressure_bleed",bleed);
-            brush.set_setting("pressure_bleed_preserve",if protected{1.0}else{0.0});
-            let style=StrokeStyle::for_brush(&brush,StrokeTool::Paint,[0.0;3],1.0,false);
+        let scalar = make(false);
+        let batched = make(true);
+        let draw = |device: &Gpu, rendering: Rendering, protected: bool, bleed: f32, press: f32, lean: f32| {
+            let mut brush = Brush::round_pen();
+            brush.shape.image = Some(menrva_engine::textures::shape::SOFT_ROUND);
+            brush.rendering = rendering;
+            brush.set_setting("pressure_bleed", bleed);
+            brush.set_setting("pressure_bleed_preserve", if protected { 1.0 } else { 0.0 });
+            let style = StrokeStyle::for_brush(&brush, StrokeTool::Paint, [0.0; 3], 1.0, false);
             assert!(style.shape.is_some());
             assert!(!style.in_place());
-            let mut doc=menrva_engine::document::Document::new(48,48);
-            let mut canvas=Canvas::new(device,&doc).unwrap();
-            let base=bleed.powf(2.2);let amount=base+lean;
-            let effective=if amount>0.0{(base*press+lean)/amount}else{1.0};
-            let stamp=Stamp{grain_bleed:amount,grain_press:effective,transfer:0.8,
-                ..Stamp::round(menrva_engine::geom::Vec2::new(24.5,24.5),17.0,0.6)};
-            canvas.begin_stroke(doc.current(),style);
+            let mut doc = menrva_engine::document::Document::new(48, 48);
+            let mut canvas = Canvas::new(device, &doc).unwrap();
+            let base = bleed.powf(2.2);
+            let amount = base + lean;
+            let effective = if amount > 0.0 { (base * press + lean) / amount } else { 1.0 };
+            let stamp = Stamp {
+                grain_bleed: amount,
+                grain_press: effective,
+                transfer: 0.8,
+                ..Stamp::round(menrva_engine::geom::Vec2::new(24.5, 24.5), 17.0, 0.6)
+            };
+            canvas.begin_stroke(doc.current(), style);
             canvas.add_stamps(&[stamp]);
-            canvas.end_stroke();canvas.render(device,&mut doc,None);
-            assert!(canvas.rule_listed()>0,"actual rule compute must have listed native stamps");
-            assert!(canvas.rule_passed().0>0,"actual rule compute must have processed pixels");
-            canvas.read_layer(device,doc.current()).unwrap()
+            canvas.end_stroke();
+            canvas.render(device, &mut doc, None);
+            assert!(canvas.rule_listed() > 0, "actual rule compute must have listed native stamps");
+            assert!(canvas.rule_passed().0 > 0, "actual rule compute must have processed pixels");
+            canvas.read_layer(device, doc.current()).unwrap()
         };
-        let total=|v:&[u8]|v.chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
-        for rendering in [Rendering::Gradual,Rendering::Capped]{
-            let cases=[(false,0.0,1.0,0.0),(true,1.0,1.0,0.0),
-                (true,1.0,0.25,0.0),(false,0.1,1.0,0.0),
-                (false,0.0,1.0,0.45),(true,0.0,1.0,0.45),
-                (true,0.5,0.4,0.45)];
-            let mut all=Vec::new();
-            for (protected,bleed,press,lean) in cases{
-                let a=draw(&scalar,rendering,protected,bleed,press,lean);
-                let b=draw(&batched,rendering,protected,bleed,press,lean);
+        let total = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+        for rendering in [Rendering::Gradual, Rendering::Capped] {
+            let cases = [
+                (false, 0.0, 1.0, 0.0),
+                (true, 1.0, 1.0, 0.0),
+                (true, 1.0, 0.25, 0.0),
+                (false, 0.1, 1.0, 0.0),
+                (false, 0.0, 1.0, 0.45),
+                (true, 0.0, 1.0, 0.45),
+                (true, 0.5, 0.4, 0.45),
+            ];
+            let mut all = Vec::new();
+            for (protected, bleed, press, lean) in cases {
+                let a = draw(&scalar, rendering, protected, bleed, press, lean);
+                let b = draw(&batched, rendering, protected, bleed, press, lean);
                 // All paths read actual shape mips and execute genuine rule
                 // coverage. The existing shader may differ by one byte on
                 // a driver that interpolates precomputed floats differently;
                 // this is tightly bounded, not a relaxed appearance comparison.
-                assert!(a.iter().zip(&b).all(|(&x,&y)|x.abs_diff(y)<=1),
-                    "actual scalar/batched coverage differs: {rendering:?} {protected} {bleed} {press} {lean}");
-                all.push((a,b));
+                assert!(
+                    a.iter().zip(&b).all(|(&x, &y)| x.abs_diff(y) <= 1),
+                    "actual scalar/batched coverage differs: {rendering:?} {protected} {bleed} {press} {lean}"
+                );
+                all.push((a, b));
             }
-            for which in [0,1]{
-                let at=|k:usize|if which==0{&all[k].0}else{&all[k].1};
-                assert!(total(at(0))>0);
-                assert_eq!(at(0),at(1),"full pressure must be exact in each real pipeline");
-                assert!(total(at(2))>0&&total(at(2))<total(at(0)));
-                assert_ne!(at(3),at(0),"reference .1 remains the previous contrast");
-                assert_eq!(at(4),at(5),"pure tilt remains the previous contrast");
-                assert_ne!(at(6),at(5),"actual additional pressure deficit must affect coverage");
+            for which in [0, 1] {
+                let at = |k: usize| if which == 0 { &all[k].0 } else { &all[k].1 };
+                assert!(total(at(0)) > 0);
+                assert_eq!(at(0), at(1), "full pressure must be exact in each real pipeline");
+                assert!(total(at(2)) > 0 && total(at(2)) < total(at(0)));
+                assert_ne!(at(3), at(0), "reference .1 remains the previous contrast");
+                assert_eq!(at(4), at(5), "pure tilt remains the previous contrast");
+                assert_ne!(at(6), at(5), "actual additional pressure deficit must affect coverage");
             }
-            eprintln!("ISSUE64 actual shaped {rendering:?} scalar/batched alpha sums {:?}",all.iter().map(|(a,b)|(total(a),total(b))).collect::<Vec<_>>());
+            eprintln!(
+                "ISSUE64 actual shaped {rendering:?} scalar/batched alpha sums {:?}",
+                all.iter().map(|(a, b)| (total(a), total(b))).collect::<Vec<_>>()
+            );
         }
-        assert_eq!(gpu.errors(),0);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
@@ -26554,62 +26806,71 @@ mod tests {
     /// Exact two opaque colours in the native layer, one centered mark and a
     /// separate directional drag. Both actual compute and old fragment paths.
     #[test]
-    fn issue_598_zero_smudge_pull_still_blurs_in_place_on_compute_and_fragments(){
+    fn issue_598_zero_smudge_pull_still_blurs_in_place_on_compute_and_fragments() {
         use menrva_engine::geom::Vec2;
-        let (Ok(full),Ok(old))=(Gpu::headless(),Gpu::headless_old()) else {
+        let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else {
             return eprintln!("issue #598 GPU witness skipped: no full/old GPU");
         };
-        if !full.computes(){return eprintln!("issue #598 compute witness skipped: no compute-capable GPU");}
+        if !full.computes() {
+            return eprintln!("issue #598 compute witness skipped: no compute-capable GPU");
+        }
         assert!(!old.computes());
-        let source:Vec<u8>=(0..96*96).flat_map(|i|{
-            if i%96<48{[255,0,0,255]}else{[0,0,255,255]}
-        }).collect();
-        let dot=|x:f32|Stamp::round(Vec2::new(x,48.0),24.0,1.0);
-        let drag:Vec<_>=(0..23).map(|i|Stamp{
-            time_ms:f64::from(i)*20.0,..Stamp::round(Vec2::new(24.0+2.5*i as f32,48.0),10.0,1.0)
-        }).collect();
-        for (kind,gpu) in [("compute",&full),("fragments",&old)]{
-            let run=|pull:f32,blur:f32,stamps:&[Stamp]|{
-                let mut doc=menrva_engine::document::Document::new(96,96);
-                let mut canvas=Canvas::new(gpu,&doc).unwrap();
-                let id=doc.current();
-                canvas.upload_layer(gpu,id,&source).unwrap();
-                let mut b=Brush::round_pen();
-                b.set_setting("smudge_pull",pull);
-                b.set_setting("wet_blur",blur);
-                b.set_setting("wet_blur_jitter",0.0);
-                let style=StrokeStyle::for_brush(&b,StrokeTool::Smudge,[0.0;3],1.0,false);
-                assert_eq!((style.pull,style.blur),(pull,blur));
-                canvas.begin_stroke(id,style);
-                for batch in stamps.chunks(4){
+        let source: Vec<u8> =
+            (0..96 * 96).flat_map(|i| if i % 96 < 48 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let dot = |x: f32| Stamp::round(Vec2::new(x, 48.0), 24.0, 1.0);
+        let drag: Vec<_> = (0..23)
+            .map(|i| Stamp {
+                time_ms: f64::from(i) * 20.0,
+                ..Stamp::round(Vec2::new(24.0 + 2.5 * i as f32, 48.0), 10.0, 1.0)
+            })
+            .collect();
+        for (kind, gpu) in [("compute", &full), ("fragments", &old)] {
+            let run = |pull: f32, blur: f32, stamps: &[Stamp]| {
+                let mut doc = menrva_engine::document::Document::new(96, 96);
+                let mut canvas = Canvas::new(gpu, &doc).unwrap();
+                let id = doc.current();
+                canvas.upload_layer(gpu, id, &source).unwrap();
+                let mut b = Brush::round_pen();
+                b.set_setting("smudge_pull", pull);
+                b.set_setting("wet_blur", blur);
+                b.set_setting("wet_blur_jitter", 0.0);
+                let style = StrokeStyle::for_brush(&b, StrokeTool::Smudge, [0.0; 3], 1.0, false);
+                assert_eq!((style.pull, style.blur), (pull, blur));
+                canvas.begin_stroke(id, style);
+                for batch in stamps.chunks(4) {
                     canvas.add_stamps(batch);
-                    canvas.render(gpu,&mut doc,None);
+                    canvas.render(gpu, &mut doc, None);
                 }
                 canvas.end_stroke();
-                canvas.render(gpu,&mut doc,None);
+                canvas.render(gpu, &mut doc, None);
                 assert!(!canvas.take_smudge_refused());
-                assert_eq!(gpu.errors(),0);
-                canvas.read_layer(gpu,id).unwrap()
+                assert_eq!(gpu.errors(), 0);
+                canvas.read_layer(gpu, id).unwrap()
             };
-            let at=|bytes:&[u8],x:usize,y:usize|-> [u8;4] {
-                bytes[(y*96+x)*4..(y*96+x)*4+4].try_into().unwrap()
+            let at = |bytes: &[u8], x: usize, y: usize| -> [u8; 4] {
+                bytes[(y * 96 + x) * 4..(y * 96 + x) * 4 + 4].try_into().unwrap()
             };
-            let no=run(0.0,0.0,&[dot(48.0)]);
-            assert_eq!(no,source,"{kind}: no drag, no blur is a no-op");
-            let blurred=run(0.0,0.5,&[dot(48.0)]);
-            let a=at(&blurred,45,48);let b=at(&blurred,50,48);
-            assert!(a[0]>80&&a[2]>12&&b[0]>12&&b[2]>80,
-                "{kind}: actual local red/blue blending, left {a:?}, right {b:?}");
-            assert!(a[0].abs_diff(b[2])<=3&&a[2].abs_diff(b[0])<=3,
-                "{kind}: in-place not a one-sided move {a:?} {b:?}");
-            assert_eq!((a[3],b[3]),(255,255));
-            for (x,y) in [(0,0),(95,95),(48,5),(48,90),(10,48),(85,48)]{
-                assert_eq!(at(&blurred,x,y),at(&source,x,y),"{kind}: outside contact");
+            let no = run(0.0, 0.0, &[dot(48.0)]);
+            assert_eq!(no, source, "{kind}: no drag, no blur is a no-op");
+            let blurred = run(0.0, 0.5, &[dot(48.0)]);
+            let a = at(&blurred, 45, 48);
+            let b = at(&blurred, 50, 48);
+            assert!(
+                a[0] > 80 && a[2] > 12 && b[0] > 12 && b[2] > 80,
+                "{kind}: actual local red/blue blending, left {a:?}, right {b:?}"
+            );
+            assert!(
+                a[0].abs_diff(b[2]) <= 3 && a[2].abs_diff(b[0]) <= 3,
+                "{kind}: in-place not a one-sided move {a:?} {b:?}"
+            );
+            assert_eq!((a[3], b[3]), (255, 255));
+            for (x, y) in [(0, 0), (95, 95), (48, 5), (48, 90), (10, 48), (85, 48)] {
+                assert_eq!(at(&blurred, x, y), at(&source, x, y), "{kind}: outside contact");
             }
-            assert_eq!(run(0.0,0.0,&drag),source,"{kind}: no directional retention");
-            let dragged=run(1.0,0.0,&drag);
-            let far=at(&dragged,72,48);
-            assert!(far[0]>120&&far[0]>far[2],"{kind}: nonzero pull really drags red {far:?}");
+            assert_eq!(run(0.0, 0.0, &drag), source, "{kind}: no directional retention");
+            let dragged = run(1.0, 0.0, &drag);
+            let far = at(&dragged, 72, 48);
+            assert!(far[0] > 120 && far[0] > far[2], "{kind}: nonzero pull really drags red {far:?}");
             println!("issue #598 {kind}: zero pull blur .5 {a:?}/{b:?}, actual drag {far:?}, no blur/pull exact");
         }
     }

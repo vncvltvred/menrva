@@ -17,26 +17,55 @@ use menrva_core::{
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
 
-fn profile_capability_rows(ui:&mut Ui,title:&str,p:&menrva_core::IccCapability){
+fn profile_capability_rows(ui: &mut Ui, title: &str, p: &menrva_core::IccCapability) {
     ui.separator();
-    ui.label(format!("{title}: {} ({:?}, {})",p.name,p.device,p.pcs));
-    let header=match p.header_intent{Some(0)=>"0 perceptual",Some(1)=>"1 media-relative colorimetric",
-        Some(2)=>"2 saturation",Some(3)=>"3 ICC-absolute colorimetric",_=>"unknown"};
-    ui.label(format!("{}: {header} ({})",tr("Header intent"),tr("informational, not selected")));
-    ui.label(format!("{}: {}; {}: {}",tr("Device to PCS"),p.to_pcs.label(),tr("PCS to device"),p.from_pcs.label()));
-    ui.label(format!("A2B0/1/2: {} / {} / {}",p.a2b[0].label(),p.a2b[1].label(),p.a2b[2].label()));
-    ui.label(format!("B2A0/1/2: {} / {} / {}",p.b2a[0].label(),p.b2a[1].label(),p.b2a[2].label()));
-    ui.label(format!("{} XYZ: {:.5}, {:.5}, {:.5}",tr("PCS white (D50, Y=1)"),p.pcs_white[0],p.pcs_white[1],p.pcs_white[2]));
-    if let Some(w)=p.media_white{
-        ui.label(format!("{} XYZ: {:.5}, {:.5}, {:.5}",tr("Declared media white tag (not measured here)"),w[0],w[1],w[2]));
-    }else{ui.label(tr("Media white tag unavailable"));}
-    if p.modern_tags>0||p.gamut_tag{
-        ui.label(format!("{}: {}; gamut tag {}",tr("Unsupported modern transform tag declarations"),p.modern_tags,
-            if p.gamut_tag{"declared, not evaluated"}else{"absent"}));
+    ui.label(format!("{title}: {} ({:?}, {})", p.name, p.device, p.pcs));
+    let header = match p.header_intent {
+        Some(0) => "0 perceptual",
+        Some(1) => "1 media-relative colorimetric",
+        Some(2) => "2 saturation",
+        Some(3) => "3 ICC-absolute colorimetric",
+        _ => "unknown",
+    };
+    ui.label(format!("{}: {header} ({})", tr("Header intent"), tr("informational, not selected")));
+    ui.label(format!("{}: {}; {}: {}", tr("Device to PCS"), p.to_pcs.label(), tr("PCS to device"), p.from_pcs.label()));
+    ui.label(format!("A2B0/1/2: {} / {} / {}", p.a2b[0].label(), p.a2b[1].label(), p.a2b[2].label()));
+    ui.label(format!("B2A0/1/2: {} / {} / {}", p.b2a[0].label(), p.b2a[1].label(), p.b2a[2].label()));
+    ui.label(format!(
+        "{} XYZ: {:.5}, {:.5}, {:.5}",
+        tr("PCS white (D50, Y=1)"),
+        p.pcs_white[0],
+        p.pcs_white[1],
+        p.pcs_white[2]
+    ));
+    if let Some(w) = p.media_white {
+        ui.label(format!(
+            "{} XYZ: {:.5}, {:.5}, {:.5}",
+            tr("Declared media white tag (not measured here)"),
+            w[0],
+            w[1],
+            w[2]
+        ));
+    } else {
+        ui.label(tr("Media white tag unavailable"));
     }
-    if p.directory_limited{ui.label(tr("Profile directory inspection capped at 200 entries"));}
-    if p.generated_fallback{ui.label(tr("Generated fallback: original built-in ICC bytes unavailable"));}
-    if !p.legacy_can_receive{ui.label(tr("No usable PCS-to-device transform"));}
+    if p.modern_tags > 0 || p.gamut_tag {
+        ui.label(format!(
+            "{}: {}; gamut tag {}",
+            tr("Unsupported modern transform tag declarations"),
+            p.modern_tags,
+            if p.gamut_tag { "declared, not evaluated" } else { "absent" }
+        ));
+    }
+    if p.directory_limited {
+        ui.label(tr("Profile directory inspection capped at 200 entries"));
+    }
+    if p.generated_fallback {
+        ui.label(tr("Generated fallback: original built-in ICC bytes unavailable"));
+    }
+    if !p.legacy_can_receive {
+        ui.label(tr("No usable PCS-to-device transform"));
+    }
 }
 
 const SCREEN: Themed = Themed(0xFF1F1F1F, 0xFFF3F3F3);
@@ -93,7 +122,8 @@ pub struct CanvasInfo {
     profile: String,
     /// Independent preview target, never assigned to the artwork.
     proof_target: String,
-    uv_report:Option<(u32,Result<menrva_engine::mesh::uv_diagnostic::Report,menrva_engine::mesh::uv_diagnostic::Error>)>,
+    uv_report:
+        Option<(u32, Result<menrva_engine::mesh::uv_diagnostic::Report, menrva_engine::mesh::uv_diagnostic::Error>)>,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
     /// The time-lapse recorded so far: its frames and what they take on disk (bytes), and its
@@ -128,7 +158,7 @@ impl CanvasInfo {
             new_photo: None,
             profile: session.profile(),
             proof_target: session.profile(),
-            uv_report:None,
+            uv_report: None,
             lapse,
             video: menrva_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),

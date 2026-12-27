@@ -99,8 +99,11 @@ fn candidate_app_dirs() -> (PathBuf, PathBuf) {
     } else if cfg!(target_os = "macos") {
         (home().join("Library/Application Support"), "ProCraft", "Menrva")
     } else {
-        (std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".local/share")), "procraft", "menrva")
+        (
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")),
+            "procraft",
+            "menrva",
+        )
     };
     (base.join(legacy), base.join(current))
 }
@@ -132,10 +135,14 @@ fn choose_app_dir(legacy: &Path, current: &Path) -> std::io::Result<PathBuf> {
                 // Two names for the same physical root: keep the existing lexical path.
                 return Ok(legacy.to_owned());
             }
-            Err(Error::new(ErrorKind::AlreadyExists, format!(
-                "Two different application data folders exist:\n{}\n{}\nNeither has been modified. Close other copies of the app and resolve which data folder to retain before starting Menrva.",
-                legacy.display(), current.display()
-            )))
+            Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "Two different application data folders exist:\n{}\n{}\nNeither has been modified. Close other copies of the app and resolve which data folder to retain before starting Menrva.",
+                    legacy.display(),
+                    current.display()
+                ),
+            ))
         }
     }
 }
@@ -685,11 +692,11 @@ const MODEL_EXTENSIONS: [&str; 5] = ["obj", "usdz", "usdc", "usda", "usd"];
 /// The actual model format, including the model named in a ZIP's bounded
 /// central directory. A brush/palette/whole artwork ZIP is not a model
 /// source merely because its extension is .zip.
-fn model_extension(path:&Path)->Option<String>{
-    let ext=extension_of(path);
-    if ext=="zip"{
-        if let menrva_core::ZipKind::Model{name}=menrva_core::zip_file_kind(path.to_string_lossy().into_owned()){
-            let inner=extension_of(Path::new(&name));
+fn model_extension(path: &Path) -> Option<String> {
+    let ext = extension_of(path);
+    if ext == "zip" {
+        if let menrva_core::ZipKind::Model { name } = menrva_core::zip_file_kind(path.to_string_lossy().into_owned()) {
+            let inner = extension_of(Path::new(&name));
             return MODEL_EXTENSIONS.contains(&inner.as_str()).then_some(inner);
         }
         return None;
@@ -697,9 +704,9 @@ fn model_extension(path:&Path)->Option<String>{
     MODEL_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportSource {
-    Model{pictures:bool,libraries:bool},
+    Model { pictures: bool, libraries: bool },
     MaterialLibrary,
     Picture,
     Artwork,
@@ -708,14 +715,14 @@ pub(crate) enum ImportSource {
 /// The existing model owner accepts external pictures except for USDZ,
 /// whose images are packed, and accepts external material libraries only
 /// for OBJ. Ordinary pictures also stand independently as artworks.
-pub(crate) fn import_source(path:&Path)->ImportSource{
-    if let Some(ext)=model_extension(path){
-        return ImportSource::Model{pictures:ext!="usdz",libraries:ext=="obj"};
+pub(crate) fn import_source(path: &Path) -> ImportSource {
+    if let Some(ext) = model_extension(path) {
+        return ImportSource::Model { pictures: ext != "usdz", libraries: ext == "obj" };
     }
-    match extension_of(path).as_str(){
-        "mtl"=>ImportSource::MaterialLibrary,
-        "png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp"|"tif"|"tiff"=>ImportSource::Picture,
-        _=>ImportSource::Artwork,
+    match extension_of(path).as_str() {
+        "mtl" => ImportSource::MaterialLibrary,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => ImportSource::Picture,
+        _ => ImportSource::Artwork,
     }
 }
 
@@ -728,9 +735,10 @@ const PALETTE_EXTENSIONS: [&str; 3] = ["swatches", "ase", "aco"];
 
 /// Whether `path` is a palette's file, by its recognized extension or actual ZIP contents.
 pub fn is_palette_file(path: &Path) -> bool {
-    let extension=extension_of(path);
+    let extension = extension_of(path);
     PALETTE_EXTENSIONS.contains(&extension.as_str())
-        ||(extension=="zip"&&menrva_core::zip_file_kind(path.to_string_lossy().into_owned())==menrva_core::ZipKind::Swatches)
+        || (extension == "zip"
+            && menrva_core::zip_file_kind(path.to_string_lossy().into_owned()) == menrva_core::ZipKind::Swatches)
 }
 
 /// The files the gallery's Import brings in, as the user picks them: an artwork or a model (as
@@ -779,28 +787,35 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     // A planned model job contains exactly one root and explicit
     // compatible companions. This worker also refuses a malformed caller
     // instead of opening only its first file or swallowing another artwork.
-    let sources:Vec<_>=paths.iter().map(|p|import_source(p)).collect();
-    if let Some((i,ImportSource::Model{pictures,libraries}))=sources.iter().copied().enumerate()
-        .find(|(_,k)|matches!(k,ImportSource::Model{..})){
-        if sources.iter().copied().enumerate().any(|(j,k)|{
-            let compatible=match k{
-                ImportSource::Picture=>pictures,
-                ImportSource::MaterialLibrary=>libraries,
-                _=>false,
+    let sources: Vec<_> = paths.iter().map(|p| import_source(p)).collect();
+    if let Some((i, ImportSource::Model { pictures, libraries })) =
+        sources.iter().copied().enumerate().find(|(_, k)| matches!(k, ImportSource::Model { .. }))
+    {
+        if sources.iter().copied().enumerate().any(|(j, k)| {
+            let compatible = match k {
+                ImportSource::Picture => pictures,
+                ImportSource::MaterialLibrary => libraries,
+                _ => false,
             };
-            j!=i&&!compatible
-        }){
-            tell_later(tr("Can't open the model"),tr("Select exactly one model with only its compatible companion files."));
+            j != i && !compatible
+        }) {
+            tell_later(
+                tr("Can't open the model"),
+                tr("Select exactly one model with only its compatible companion files."),
+            );
             return None;
         }
-        return open_model(paths.get(i)?,&paths)
-            .map(|s|(s,None))
-            .map_err(|e|tell_later(tr("Can't open the model"),&e))
+        return open_model(paths.get(i)?, &paths)
+            .map(|s| (s, None))
+            .map_err(|e| tell_later(tr("Can't open the model"), &e))
             .ok();
     }
-    if paths.len()!=1||sources.first()==Some(&ImportSource::MaterialLibrary){
-        if !paths.is_empty(){
-            tell_later(tr("Can't open the file"),tr("An artwork import job must have one artwork; a material library requires its OBJ model."));
+    if paths.len() != 1 || sources.first() == Some(&ImportSource::MaterialLibrary) {
+        if !paths.is_empty() {
+            tell_later(
+                tr("Can't open the file"),
+                tr("An artwork import job must have one artwork; a material library requires its OBJ model."),
+            );
         }
         return None;
     }
@@ -809,9 +824,11 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // An explicitly selected ORA has one layered-raster owner. Do not
     // reclassify a malformed .ora as a model or another compatible package.
-    if extension=="ora"{
-        return menrva_core::openraster::open(&path,&name).map(|s|(s,None))
-            .map_err(|e|tell_later(tr("Can't open OpenRaster"),&e)).ok();
+    if extension == "ora" {
+        return menrva_core::openraster::open(&path, &name)
+            .map(|s| (s, None))
+            .map_err(|e| tell_later(tr("Can't open OpenRaster"), &e))
+            .ok();
     }
     // a model's artwork opens from where it is unpacked, and is kept as any new artwork is
     if menrva_core::zip_file_kind(path.to_string_lossy().into_owned()) == menrva_core::ZipKind::ModelArtwork {
@@ -821,7 +838,7 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
     let opened = match extension.as_str() {
         "psd" | "psb" => open_psd(&path, &name),
         "pdf" => open_pdf(&path, &name),
-        "png" => menrva_core::tagged_png::open(&path,&name),
+        "png" => menrva_core::tagged_png::open(&path, &name),
         "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => menrva_core::open_upright(&path)
             .map(|picture| {
                 let rgba = picture.to_rgba8();
@@ -901,21 +918,28 @@ fn open_pdf(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
 fn open_model(path: &Path, picked: &[PathBuf]) -> Result<Arc<CanvasSession>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut names=std::collections::HashSet::new();
-    let files=picked.iter().filter(|p|p.as_path()!=path).map(|p|{
-        let name=file_name(p);
-        // The shared model resolver compares companion base names ignoring
-        // case. Distinct chosen files with the same name must not silently
-        // choose the first one. Read every explicitly selected input or fail.
-        if name.is_empty()||!names.insert(name.to_lowercase()){
-            return Err(tr("Two selected model companion files have the same name, or a file has no name.").to_owned());
-        }
-        let bytes=std::fs::read(p).map_err(|e|
-            menrva_core::trf("Can't read companion file {0}: {1}",&[("0",&name),("1",&e)]))?;
-        Ok(ModelFile{name,bytes})
-    }).collect::<Result<Vec<_>,String>>()?;
+    let mut names = std::collections::HashSet::new();
+    let files = picked
+        .iter()
+        .filter(|p| p.as_path() != path)
+        .map(|p| {
+            let name = file_name(p);
+            // The shared model resolver compares companion base names ignoring
+            // case. Distinct chosen files with the same name must not silently
+            // choose the first one. Read every explicitly selected input or fail.
+            if name.is_empty() || !names.insert(name.to_lowercase()) {
+                return Err(
+                    tr("Two selected model companion files have the same name, or a file has no name.").to_owned()
+                );
+            }
+            let bytes = std::fs::read(p)
+                .map_err(|e| menrva_core::trf("Can't read companion file {0}: {1}", &[("0", &name), ("1", &e)]))?;
+            Ok(ModelFile { name, bytes })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
-    let session = CanvasSession::open_model(bytes, file_name(path), files, name.unwrap_or_default(), 0).map_err(|e| e.to_string())?;
+    let session = CanvasSession::open_model(bytes, file_name(path), files, name.unwrap_or_default(), 0)
+        .map_err(|e| e.to_string())?;
     session.load_model_textures();
     Ok(session)
 }
@@ -1063,7 +1087,9 @@ pub fn about() {
 /// was): written on a thread of its own (a large one takes seconds), the interface told when it
 /// is ([`Interface::saved_as`]).
 pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
-    if session.has_private_oil_material_for_export()&&!confirm_compatible_material_copy(){return;}
+    if session.has_private_oil_material_for_export() && !confirm_compatible_material_copy() {
+        return;
+    }
     let path = match ui.path.clone().filter(|_| !ask) {
         Some(p) => p,
         None => {
@@ -1203,25 +1229,34 @@ fn message() -> MessageDialog {
 /// sources. Standard portable buttons; the text explains both alternatives.
 /// The calling picker is synchronous already, and no import runs before
 /// this decision. Other layered artworks are always separate jobs.
-pub(crate) fn choose_import_pictures(several:bool)->Option<bool>{
-    use rfd::{MessageButtons,MessageDialogResult};
-    let words=if several{
-        tr("Several selected models can use external pictures. Import these pictures as separate artworks, without attaching them to a model? Yes: import separately. No or Cancel: stop this artwork/model import and select one model with its companions.")
-    }else{
-        tr("A selected model can use the selected picture files. Use these pictures only as model companion textures? Yes: attach them to the model. No: open each picture as its own artwork. Cancel: stop this artwork/model import. Layered artwork and PDF files always stay separate.")
+pub(crate) fn choose_import_pictures(several: bool) -> Option<bool> {
+    use rfd::{MessageButtons, MessageDialogResult};
+    let words = if several {
+        tr(
+            "Several selected models can use external pictures. Import these pictures as separate artworks, without attaching them to a model? Yes: import separately. No or Cancel: stop this artwork/model import and select one model with its companions.",
+        )
+    } else {
+        tr(
+            "A selected model can use the selected picture files. Use these pictures only as model companion textures? Yes: attach them to the model. No: open each picture as its own artwork. Cancel: stop this artwork/model import. Layered artwork and PDF files always stay separate.",
+        )
     };
-    match message().set_title(tr("Import model companions")).set_level(MessageLevel::Info)
-        .set_description(words).set_buttons(MessageButtons::YesNoCancel).show(){
-        MessageDialogResult::Yes=>Some(!several),
-        MessageDialogResult::No if !several=>Some(false),
-        _=>None,
+    match message()
+        .set_title(tr("Import model companions"))
+        .set_level(MessageLevel::Info)
+        .set_description(words)
+        .set_buttons(MessageButtons::YesNoCancel)
+        .show()
+    {
+        MessageDialogResult::Yes => Some(!several),
+        MessageDialogResult::No if !several => Some(false),
+        _ => None,
     }
 }
 
 /// Explicit visual-exchange terms. Never label this as a native backup
 /// or claim it retains an unsupported private/physical owner.
-fn confirm_openraster_exchange()->bool{
-    use rfd::{MessageButtons,MessageDialogResult};
+fn confirm_openraster_exchange() -> bool {
+    use rfd::{MessageButtons, MessageDialogResult};
     message().set_title(tr("OpenRaster layered copy")).set_level(MessageLevel::Info)
         .set_description(tr("This interoperable copy supports ordinary 8-bit sRGB raster layers, Normal blending and isolated groups. Masks, clipping, private or material layers, non-sRGB, models, and other unsupported structures are refused. Visible canvas background becomes a bottom raster. Undo history, references, guides, brush settings, time-lapse and project metadata are not part of this exchange; use native project backup where supported. Low-alpha RGB is subject to the app's ordinary 8-bit premultiplication. Your source is unchanged."))
         .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
@@ -1237,9 +1272,13 @@ pub fn export(
     if card.busy() {
         return;
     }
-    if compatible_layers(format)&&session.has_private_oil_material_for_export()
-        &&!confirm_compatible_material_copy(){return;}
-    if format==Format::Ora&&!confirm_openraster_exchange(){return;}
+    if compatible_layers(format) && session.has_private_oil_material_for_export() && !confirm_compatible_material_copy()
+    {
+        return;
+    }
+    if format == Format::Ora && !confirm_openraster_exchange() {
+        return;
+    }
     // each layer (or a model's texture set) a PNG file, in a folder the user picks
     if matches!(format, Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelTextures) {
         let title = if format == Format::ModelTextures {
@@ -1310,17 +1349,23 @@ fn pngs_into(
     let mut seen = std::collections::HashSet::new();
     for file in files {
         let from = PathBuf::from(file);
-        if from.parent() != Some(area.0.as_path()) || !seen.insert(from.clone())
+        if from.parent() != Some(area.0.as_path())
+            || !seen.insert(from.clone())
             || !std::fs::symlink_metadata(&from).map_err(export_io_error)?.is_file()
         {
             return Err(export_io_error(std::io::Error::other("export returned a file outside its staging ownership")));
         }
-        let name = from.file_stem().ok_or_else(|| export_io_error(std::io::Error::other("export returned an unnamed file")))?;
+        let name = from
+            .file_stem()
+            .ok_or_else(|| export_io_error(std::io::Error::other("export returned an unnamed file")))?;
         names.push(name.to_string_lossy().into_owned());
         sources.push(from);
     }
-    let files = sources.into_iter().zip(free_names(dir, names, "png"))
-        .map(|(from, path)| (from, ExportTarget { path, replace: None })).collect();
+    let files = sources
+        .into_iter()
+        .zip(free_names(dir, names, "png"))
+        .map(|(from, path)| (from, ExportTarget { path, replace: None }))
+        .collect();
     Ok(StagedExport { _area: area, files })
 }
 
@@ -1360,7 +1405,9 @@ impl ExistingExportTarget {
         #[cfg(windows)]
         use std::os::windows::fs::MetadataExt;
         Ok(Self {
-            length: meta.len(), modified: meta.modified()?, created: meta.created().ok(),
+            length: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
             #[cfg(unix)]
             unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
             #[cfg(windows)]
@@ -1399,7 +1446,9 @@ struct ExportDirectoryIdentity {
 impl ExportDirectoryIdentity {
     fn read(path: &Path) -> std::io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_dir() { return Err(std::io::Error::other("export staging is not a directory")); }
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("export staging is not a directory"));
+        }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -1492,8 +1541,12 @@ impl StagedExport {
                 }
                 std::fs::rename(from, &target.path)?;
             } else {
-                publish_new_export(from, &target.path).map_err(|e| std::io::Error::new(e.kind(),
-                    format!("cannot publish export without replacing an existing file: {e}")))?;
+                publish_new_export(from, &target.path).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("cannot publish export without replacing an existing file: {e}"),
+                    )
+                })?;
             }
         }
         Ok(())
@@ -1504,14 +1557,14 @@ impl StagedExport {
 /// The first capsule format is intentionally create-only: even a file chosen
 /// in the save dialog is not overwritten. Reuse native staging and exclusive
 /// publication, preserving every unrelated destination and .part file.
-pub(crate) fn write_reference_study_capsule(picked:PathBuf,bytes:&[u8])->std::io::Result<()> {
+pub(crate) fn write_reference_study_capsule(picked: PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    if bytes.len() as u64>menrva_core::scientific_reference::capsule::MAX_STUDY_CAPSULE_BYTES{
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"reference study capsule exceeds its limit"));
+    if bytes.len() as u64 > menrva_core::scientific_reference::capsule::MAX_STUDY_CAPSULE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "reference study capsule exceeds its limit"));
     }
-    let path=with_extension(picked,"json");
-    let staged=StagedExport::single(ExportTarget{path,replace:None})?;
-    let mut out=std::fs::OpenOptions::new().write(true).create_new(true).open(staged.single_path()?)?;
+    let path = with_extension(picked, "json");
+    let staged = StagedExport::single(ExportTarget { path, replace: None })?;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(staged.single_path()?)?;
     out.write_all(bytes)?;
     out.sync_all()?;
     drop(out);
@@ -1544,10 +1597,14 @@ fn exclusive_export_rename(from: &Path, to: &Path) -> std::io::Result<bool> {
     // older libc symbols without downgrading nonempty flags to plain rename.
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(true),
-        Err(e) if e == Errno::NOSYS || e == Errno::NOTSUP || e == Errno::OPNOTSUPP
+        Err(e)
+            if e == Errno::NOSYS || e == Errno::NOTSUP || e == Errno::OPNOTSUPP
             // Linux documents EINVAL for an unsupported flag on a filesystem.
             // We always supply the known, single valid NOREPLACE flag.
-            || (cfg!(target_os = "linux") && e == Errno::INVAL) => Ok(false),
+            || (cfg!(target_os = "linux") && e == Errno::INVAL) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -1652,7 +1709,8 @@ fn writing(
                 let reason = format!("it stopped: {}", menrva_gpu::panic_message(panic.as_ref()));
                 Err(menrva_core::MobileError::File { reason })
             });
-        let placed = written.map_err(|e| e.to_string()).and_then(|stage| place_written(vec![stage], exporting.cancelled()));
+        let placed =
+            written.map_err(|e| e.to_string()).and_then(|stage| place_written(vec![stage], exporting.cancelled()));
         match placed {
             Ok(made) => exporting.ended(made),
             Err(e) => {
@@ -1698,16 +1756,18 @@ fn free_names(dir: &Path, names: Vec<String>, extension: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn compatible_layers(format:Format)->bool{matches!(format,Format::Procraft|Format::Package)}
+fn compatible_layers(format: Format) -> bool {
+    matches!(format, Format::Procraft | Format::Package)
+}
 
 /// True only for an ordinary compatible layer package with actual retained
 /// private oil source headers in its selected closed Gallery artwork(s).
-pub(crate) fn gallery_package_needs_material_notice(list:&[menrva_core::GalleryArtwork],format:Format)->bool{
-    compatible_layers(format)&&list.iter().any(|a|menrva_core::saved_artwork_has_oil_store(&a.dir))
+pub(crate) fn gallery_package_needs_material_notice(list: &[menrva_core::GalleryArtwork], format: Format) -> bool {
+    compatible_layers(format) && list.iter().any(|a| menrva_core::saved_artwork_has_oil_store(&a.dir))
 }
 
-fn confirm_compatible_material_copy()->bool{
-    use rfd::{MessageButtons,MessageDialogResult};
+fn confirm_compatible_material_copy() -> bool {
+    use rfd::{MessageButtons, MessageDialogResult};
     message().set_title(tr("Export compatible layer copy")).set_level(MessageLevel::Warning)
         .set_description(tr("This compatible layered package keeps the visible layer pixels but not native oil relief, Wet Material, spectral pigment or curing records, or undo history. Your original Gallery files are not changed. Continue exporting this pixel-layer copy?"))
         .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
@@ -1717,40 +1777,57 @@ fn confirm_compatible_material_copy()->bool{
 /// layered package. It includes the exact saved private material and active
 /// undo files, plus saved embedded references and About pictures. The first
 /// version explicitly excludes time-lapse and previous-version copies.
-pub fn share_native_backup(a:&menrva_core::GalleryArtwork,card:&mut crate::export_card::ExportCard){
-    if card.busy(){return;}
-    use rfd::{MessageButtons,MessageDialogResult};
+pub fn share_native_backup(a: &menrva_core::GalleryArtwork, card: &mut crate::export_card::ExportCard) {
+    if card.busy() {
+        return;
+    }
+    use rfd::{MessageButtons, MessageDialogResult};
     let accepted=message().set_title(tr("Native project backup"))
         .set_level(MessageLevel::Info).set_buttons(MessageButtons::OkCancel)
         .set_description(tr("A native backup keeps the saved 2D project, its active undo/redo history, private material data, and any embedded references or About pictures. Time-lapse and previous versions are not included. Unsupported or damaged projects are refused. The source remains unchanged and an existing destination is never overwritten."))
         .show()==MessageDialogResult::Ok;
-    if !accepted{return;}
-    let Some(path)=dialog().set_title(tr("Share native project backup"))
-        .add_filter(tr("Native project backup"),&["pcbak"])
-        .set_file_name(format!("{}.pcbak",export_file_name(a.name.clone(),false))).save_file()else{return;};
-    let path=with_extension(path,"pcbak");
+    if !accepted {
+        return;
+    }
+    let Some(path) = dialog()
+        .set_title(tr("Share native project backup"))
+        .add_filter(tr("Native project backup"), &["pcbak"])
+        .set_file_name(format!("{}.pcbak", export_file_name(a.name.clone(), false)))
+        .save_file()
+    else {
+        return;
+    };
+    let path = with_extension(path, "pcbak");
     // Acquire the saved-owner guard before the export is handed off. Do not
     // use the ordinary Gallery lock's fail-open behavior for exact backups.
-    let lease=match crate::held_artwork::hold_native_backup(&a.dir,&crate::held_artwork::locks()){
-        Ok(lease)=>lease,
-        Err(e)=>{tell(tr("Can't make native backup"),&e);return;}
+    let lease = match crate::held_artwork::hold_native_backup(&a.dir, &crate::held_artwork::locks()) {
+        Ok(lease) => lease,
+        Err(e) => {
+            tell(tr("Can't make native backup"), &e);
+            return;
+        }
     };
-    let source=PathBuf::from(&a.dir);
-    let progress=Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let following=Arc::clone(&progress);
-    let exporting=card.start(move||f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
-    write_meanwhile(false,move||{
-        let _lease=lease;
-        let result=menrva_core::export_saved_native_backup(&source,&path,&||exporting.cancelled(),
-            &|v|progress.store(v.to_bits(),std::sync::atomic::Ordering::Relaxed));
+    let source = PathBuf::from(&a.dir);
+    let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let following = Arc::clone(&progress);
+    let exporting = card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
+    write_meanwhile(false, move || {
+        let _lease = lease;
+        let result = menrva_core::export_saved_native_backup(&source, &path, &|| exporting.cancelled(), &|v| {
+            progress.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed)
+        });
         exporting.ended(result.is_ok());
-        if let Err(e)=result{
-            if !exporting.cancelled(){tell_later(tr("Can't make native backup"),&e.to_string());}
+        if let Err(e) = result {
+            if !exporting.cancelled() {
+                tell_later(tr("Can't make native backup"), &e.to_string());
+            }
         }
     });
 }
 
-pub(crate) fn is_native_backup_file(path:&Path)->bool{extension_of(path)=="pcbak"}
+pub(crate) fn is_native_backup_file(path: &Path) -> bool {
+    extension_of(path) == "pcbak"
+}
 
 /// Artworks from the gallery written as `format`: one where the user picks, several into a folder
 /// the user picks, each named by its name (a number after it when two share one). Each is opened
@@ -1765,8 +1842,12 @@ pub fn share_artworks(
     if card.busy() {
         return;
     }
-    if gallery_package_needs_material_notice(list,format)&&!confirm_compatible_material_copy(){return;}
-    if format==Format::Ora&&!confirm_openraster_exchange(){return;}
+    if gallery_package_needs_material_notice(list, format) && !confirm_compatible_material_copy() {
+        return;
+    }
+    if format == Format::Ora && !confirm_openraster_exchange() {
+        return;
+    }
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
     let targets: Vec<(menrva_core::GalleryArtwork, ExportTarget)> = if let [one] = list {
@@ -1798,25 +1879,37 @@ pub fn share_artworks(
     );
     let count = targets.len().max(1);
     write_meanwhile(false, move || {
-        let result = write_gallery_artworks(targets, format, pdf_quality, &open,
+        let result = write_gallery_artworks(
+            targets,
+            format,
+            pdf_quality,
+            &open,
             || exporting.cancelled(),
-            |completed| done.store((completed as f32 / count as f32).to_bits(), std::sync::atomic::Ordering::Relaxed));
+            |completed| done.store((completed as f32 / count as f32).to_bits(), std::sync::atomic::Ordering::Relaxed),
+        );
         match result {
             Ok(made) => exporting.ended(made),
             Err(e) => {
                 exporting.ended(false);
-                if !exporting.cancelled() { tell_later(tr("Can't share"), &e); }
+                if !exporting.cancelled() {
+                    tell_later(tr("Can't share"), &e);
+                }
             }
         }
     });
 }
 
-fn gallery_share_targets(list: &[menrva_core::GalleryArtwork], dir: &Path, extension: &str)
-    -> Vec<(menrva_core::GalleryArtwork, ExportTarget)>
-{
+fn gallery_share_targets(
+    list: &[menrva_core::GalleryArtwork],
+    dir: &Path,
+    extension: &str,
+) -> Vec<(menrva_core::GalleryArtwork, ExportTarget)> {
     let names = list.iter().map(|a| export_file_name(a.name.clone(), false)).collect();
-    list.iter().cloned().zip(free_names(dir, names, extension))
-        .map(|(a, path)| (a, ExportTarget { path, replace: None })).collect()
+    list.iter()
+        .cloned()
+        .zip(free_names(dir, names, extension))
+        .map(|(a, path)| (a, ExportTarget { path, replace: None }))
+        .collect()
 }
 
 /// The same saved-artwork worker is used by the Gallery share UI and native
@@ -1832,10 +1925,18 @@ fn write_gallery_artworks(
 ) -> Result<bool, String> {
     let mut written = Vec::new();
     for (i, (a, target)) in targets.into_iter().enumerate() {
-        if cancelled() { break; }
+        if cancelled() {
+            break;
+        }
         let made = (|| -> Result<StagedExport, String> {
             let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
-            write_artwork_open(&a, format, &staged.single_path().map_err(|e| e.to_string())?.to_string_lossy(), pdf_quality, open)?;
+            write_artwork_open(
+                &a,
+                format,
+                &staged.single_path().map_err(|e| e.to_string())?.to_string_lossy(),
+                pdf_quality,
+                open,
+            )?;
             Ok(staged)
         })();
         match made {
@@ -1843,7 +1944,10 @@ fn write_gallery_artworks(
             Err(e) => {
                 let stopping = cancelled();
                 if let Err(placed) = place_written(written, stopping) {
-                    log::warn!("sharing from the gallery: what was made before {} couldn't be put in place: {placed}", a.name);
+                    log::warn!(
+                        "sharing from the gallery: what was made before {} couldn't be put in place: {placed}",
+                        a.name
+                    );
                 }
                 return if stopping { Ok(false) } else { Err(format!("{}: {e}", a.name)) };
             }
@@ -1894,8 +1998,11 @@ pub fn share_pdf(
         let count = list.len() as f32;
         let written = (|| -> Result<bool, String> {
             let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
-            let book = menrva_core::PdfBook::create(staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(), quality)
-                .map_err(|e| e.to_string())?;
+            let book = menrva_core::PdfBook::create(
+                staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
+                quality,
+            )
+            .map_err(|e| e.to_string())?;
             for (i, a) in list.iter().enumerate() {
                 // left unfinished, the book leaves nothing
                 if exporting.cancelled() {
@@ -1913,7 +2020,9 @@ pub fn share_pdf(
                 let progress = (i + 1) as f32 / count;
                 done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
             }
-            if exporting.cancelled() { return Ok(false); }
+            if exporting.cancelled() {
+                return Ok(false);
+            }
             book.finish().map_err(|e| e.to_string())?;
             place_written(vec![staged], exporting.cancelled())
         })();
@@ -1952,7 +2061,11 @@ impl OpenToExport {
         #[cfg(test)]
         {
             drop(open);
-            if s.is_some() && let Some(hook) = &self.1 { hook(self); }
+            if s.is_some()
+                && let Some(hook) = &self.1
+            {
+                hook(self);
+            }
         }
     }
 
@@ -2155,147 +2268,167 @@ mod tests {
     }
 
     #[test]
-    fn zip_import_role_uses_actual_directory_names_and_explicit_companion_reads_fail_closed(){
-        let dir=folder("import-role-zip-companions");
-        let zip=|name:&str,entries:&[&str]|{
-            let path=dir.join(name);
-            let mut writer=menrva_engine::zip::ZipWriter::new();
-            for entry in entries{writer.add(entry,b"x");}
-            std::fs::write(&path,writer.finish()).unwrap();
+    fn zip_import_role_uses_actual_directory_names_and_explicit_companion_reads_fail_closed() {
+        let dir = folder("import-role-zip-companions");
+        let zip = |name: &str, entries: &[&str]| {
+            let path = dir.join(name);
+            let mut writer = menrva_engine::zip::ZipWriter::new();
+            for entry in entries {
+                writer.add(entry, b"x");
+            }
+            std::fs::write(&path, writer.finish()).unwrap();
             path
         };
-        let model_zip=zip("actual-model.zip",&["mesh/mesh.obj","mesh/mesh.mtl"]);
-        assert_eq!(import_source(&model_zip),ImportSource::Model{pictures:true,libraries:true});
-        let whole=zip("model-artwork.zip",&["artwork.json","model.obj"]);
-        assert_eq!(menrva_core::zip_file_kind(whole.to_string_lossy().into_owned()),menrva_core::ZipKind::ModelArtwork);
-        assert_eq!(import_source(&whole),ImportSource::Artwork,"whole native model artwork is never a raw mesh");
-        let ordinary=zip("ordinary-art.zip",&["Document.archive","random.obj"]);
-        assert_eq!(import_source(&ordinary),ImportSource::Artwork);
-        let swatches=zip("palette.zip",&["Swatches.json"]);
+        let model_zip = zip("actual-model.zip", &["mesh/mesh.obj", "mesh/mesh.mtl"]);
+        assert_eq!(import_source(&model_zip), ImportSource::Model { pictures: true, libraries: true });
+        let whole = zip("model-artwork.zip", &["artwork.json", "model.obj"]);
+        assert_eq!(
+            menrva_core::zip_file_kind(whole.to_string_lossy().into_owned()),
+            menrva_core::ZipKind::ModelArtwork
+        );
+        assert_eq!(import_source(&whole), ImportSource::Artwork, "whole native model artwork is never a raw mesh");
+        let ordinary = zip("ordinary-art.zip", &["Document.archive", "random.obj"]);
+        assert_eq!(import_source(&ordinary), ImportSource::Artwork);
+        let swatches = zip("palette.zip", &["Swatches.json"]);
         assert!(is_palette_file(&swatches));
-        assert_eq!(import_source(&dir.join("packed.usdz")),ImportSource::Model{pictures:false,libraries:false});
+        assert_eq!(import_source(&dir.join("packed.usdz")), ImportSource::Model { pictures: false, libraries: false });
 
-        let model=dir.join("model.obj");
-        std::fs::write(&model,b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
-        let absent=dir.join("missing.mtl");
-        assert!(open_model(&model,&[model.clone(),absent]).is_err(),"explicit missing companion must not silently vanish");
-        let d1=dir.join("one");let d2=dir.join("two");
-        std::fs::create_dir_all(&d1).unwrap();std::fs::create_dir_all(&d2).unwrap();
-        let a=d1.join("Texture.PNG");let b=d2.join("texture.png");
-        std::fs::write(&a,b"a").unwrap();std::fs::write(&b,b"b").unwrap();
-        assert!(open_model(&model,&[model.clone(),a,b]).is_err(),"case-insensitive basename collision must refuse");
+        let model = dir.join("model.obj");
+        std::fs::write(&model, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
+        let absent = dir.join("missing.mtl");
+        assert!(
+            open_model(&model, &[model.clone(), absent]).is_err(),
+            "explicit missing companion must not silently vanish"
+        );
+        let d1 = dir.join("one");
+        let d2 = dir.join("two");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let a = d1.join("Texture.PNG");
+        let b = d2.join("texture.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(open_model(&model, &[model.clone(), a, b]).is_err(), "case-insensitive basename collision must refuse");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn actual_desktop_psd_refusal_does_not_claim_supported_modes_are_unsupported(){
-        use menrva_engine::psd::{self,PsdError};
+    fn actual_desktop_psd_refusal_does_not_claim_supported_modes_are_unsupported() {
+        use menrva_engine::psd::{self, PsdError};
         // Independent minimal PSD/PSB header, zero image resources and layer
         // section, genuine uncompressed planar merged picture, 2x1. No
         // writer that assumes RGB can accidentally validate the wrong header.
-        fn raw(big:bool,mode:u16,depth:u16,channels:u16,table:&[u8],planes:&[u8])->Vec<u8>{
-            let mut out=b"8BPS".to_vec();
-            out.extend_from_slice(&(if big{2u16}else{1}).to_be_bytes());
-            out.extend_from_slice(&[0;6]);
+        fn raw(big: bool, mode: u16, depth: u16, channels: u16, table: &[u8], planes: &[u8]) -> Vec<u8> {
+            let mut out = b"8BPS".to_vec();
+            out.extend_from_slice(&(if big { 2u16 } else { 1 }).to_be_bytes());
+            out.extend_from_slice(&[0; 6]);
             out.extend_from_slice(&channels.to_be_bytes());
             out.extend_from_slice(&1u32.to_be_bytes());
             out.extend_from_slice(&2u32.to_be_bytes());
             out.extend_from_slice(&depth.to_be_bytes());
             out.extend_from_slice(&mode.to_be_bytes());
-            out.extend_from_slice(&(table.len()as u32).to_be_bytes());
+            out.extend_from_slice(&(table.len() as u32).to_be_bytes());
             out.extend_from_slice(table);
             out.extend_from_slice(&0u32.to_be_bytes()); // image resources
-            if big{out.extend_from_slice(&0u64.to_be_bytes());}
-            else{out.extend_from_slice(&0u32.to_be_bytes());}
+            if big {
+                out.extend_from_slice(&0u64.to_be_bytes());
+            } else {
+                out.extend_from_slice(&0u32.to_be_bytes());
+            }
             out.extend_from_slice(&0u16.to_be_bytes()); // raw compression
             out.extend_from_slice(planes);
             out
         }
-        let root=folder("psd-actual-supported-refusal");
-        let mut table=vec![0;768];
-        (table[5],table[256+5],table[512+5])=(10,20,30);
-        (table[9],table[256+9],table[512+9])=(80,90,100);
-        let f32s=[1.0f32,0.0,0.0,1.0,0.0,0.0].into_iter()
-            .flat_map(f32::to_be_bytes).collect::<Vec<_>>();
-        let gallery=menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
-        for big in [false,true]{
-            let cases:[(&str,Vec<u8>,[u8;8]);5]=[
-                ("bitmap",raw(big,0,1,1,&[],&[0b1000_0000]),[0,0,0,255,255,255,255,255]),
-                ("grey",raw(big,1,8,1,&[],&[19,197]),[19,19,19,255,197,197,197,255]),
-                ("indexed",raw(big,2,8,1,&table,&[5,9]),[10,20,30,255,80,90,100,255]),
-                ("lab",raw(big,9,8,3,&[],&[0,255,128,128,128,128]),[0,0,0,255,255,255,255,255]),
-                ("rgb-f32",raw(big,3,32,3,&[],&f32s),[255,0,0,255,0,255,0,255]),
+        let root = folder("psd-actual-supported-refusal");
+        let mut table = vec![0; 768];
+        (table[5], table[256 + 5], table[512 + 5]) = (10, 20, 30);
+        (table[9], table[256 + 9], table[512 + 9]) = (80, 90, 100);
+        let f32s = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0].into_iter().flat_map(f32::to_be_bytes).collect::<Vec<_>>();
+        let gallery = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        for big in [false, true] {
+            let cases: [(&str, Vec<u8>, [u8; 8]); 5] = [
+                ("bitmap", raw(big, 0, 1, 1, &[], &[0b1000_0000]), [0, 0, 0, 255, 255, 255, 255, 255]),
+                ("grey", raw(big, 1, 8, 1, &[], &[19, 197]), [19, 19, 19, 255, 197, 197, 197, 255]),
+                ("indexed", raw(big, 2, 8, 1, &table, &[5, 9]), [10, 20, 30, 255, 80, 90, 100, 255]),
+                ("lab", raw(big, 9, 8, 3, &[], &[0, 255, 128, 128, 128, 128]), [0, 0, 0, 255, 255, 255, 255, 255]),
+                ("rgb-f32", raw(big, 3, 32, 3, &[], &f32s), [255, 0, 0, 255, 0, 255, 0, 255]),
             ];
-            let ext=if big{"psb"}else{"psd"};
-            for (name,bytes,expected) in cases{
-                let path=root.join(format!("{name}.{ext}"));
-                std::fs::write(&path,&bytes).unwrap();
-                let parsed=psd::read(&bytes).expect("supported real planar sample");
-                assert_eq!(parsed.pixels.len(),1);
-                assert_eq!(parsed.pixels[0].1,expected);
-                let (session,package)=open_artwork_files(vec![path.clone()])
-                    .expect("actual desktop import accepts its supported modes");
-                assert!(package.is_none(),"opened PSD is an independent editable native artwork");
-                assert_eq!((session.info().width,session.info().height),(2,1));
-                assert!(session.layers().iter().any(|l|l.name=="Layer 1"));
+            let ext = if big { "psb" } else { "psd" };
+            for (name, bytes, expected) in cases {
+                let path = root.join(format!("{name}.{ext}"));
+                std::fs::write(&path, &bytes).unwrap();
+                let parsed = psd::read(&bytes).expect("supported real planar sample");
+                assert_eq!(parsed.pixels.len(), 1);
+                assert_eq!(parsed.pixels[0].1, expected);
+                let (session, package) =
+                    open_artwork_files(vec![path.clone()]).expect("actual desktop import accepts its supported modes");
+                assert!(package.is_none(), "opened PSD is an independent editable native artwork");
+                assert_eq!((session.info().width, session.info().height), (2, 1));
+                assert!(session.layers().iter().any(|l| l.name == "Layer 1"));
                 drop(session);
-                assert_eq!(std::fs::read(&path).unwrap(),bytes);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
             }
-            for (name,bytes,reason) in [
-                ("multichannel",raw(big,7,8,3,&[],&[1,2,3,4,5,6]),"colour mode"),
-                ("bad-depth",raw(big,3,4,3,&[],&[1,2,3]),"bit depth"),
-            ]{
-                let path=root.join(format!("{name}.{ext}"));
-                std::fs::write(&path,&bytes).unwrap();
-                assert_eq!(psd::read(&bytes).err(),Some(PsdError::Unsupported(reason)));
-                let message=open_psd(&path,name).err().expect("actual desktop refusal");
+            for (name, bytes, reason) in [
+                ("multichannel", raw(big, 7, 8, 3, &[], &[1, 2, 3, 4, 5, 6]), "colour mode"),
+                ("bad-depth", raw(big, 3, 4, 3, &[], &[1, 2, 3]), "bit depth"),
+            ] {
+                let path = root.join(format!("{name}.{ext}"));
+                std::fs::write(&path, &bytes).unwrap();
+                assert_eq!(psd::read(&bytes).err(), Some(PsdError::Unsupported(reason)));
+                let message = open_psd(&path, name).err().expect("actual desktop refusal");
                 // This is the exact reason forwarded through open_artwork_files'
                 // existing error dialog, shared with Android and iOS.
-                assert_eq!(message,tr("This kind of PSD can't be opened."));
-                let target=gallery.new_folder(None);
-                assert_eq!(import_psd(path.to_string_lossy().into_owned(),target.clone(),name.into()),PsdOutcome::Unsupported);
+                assert_eq!(message, tr("This kind of PSD can't be opened."));
+                let target = gallery.new_folder(None);
+                assert_eq!(
+                    import_psd(path.to_string_lossy().into_owned(), target.clone(), name.into()),
+                    PsdOutcome::Unsupported
+                );
                 assert!(!Path::new(&target).join("artwork.json").exists());
                 assert!(!Path::new(&target).join("layers").exists());
                 assert!(gallery.list(None).is_empty());
-                assert_eq!(std::fs::read(&path).unwrap(),bytes);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
             }
         }
-        let damaged=root.join("damaged.psd");
-        std::fs::write(&damaged,b"not a PSD").unwrap();
-        assert_eq!(open_psd(&damaged,"damaged").err().unwrap(),tr("It isn't a PSD, or it's damaged."));
-        assert_eq!(std::fs::read(damaged).unwrap(),b"not a PSD");
+        let damaged = root.join("damaged.psd");
+        std::fs::write(&damaged, b"not a PSD").unwrap();
+        assert_eq!(open_psd(&damaged, "damaged").err().unwrap(), tr("It isn't a PSD, or it's damaged."));
+        assert_eq!(std::fs::read(damaged).unwrap(), b"not a PSD");
         drop(gallery);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn actual_desktop_openraster_import_is_independent_layered_artwork(){
-        let dir=folder("openraster-desktop");
-        let source=dir.join("exchange.ora");
-        let mut picture=Vec::new();
+    fn actual_desktop_openraster_import_is_independent_layered_artwork() {
+        let dir = folder("openraster-desktop");
+        let source = dir.join("exchange.ora");
+        let mut picture = Vec::new();
         {
-            let mut e=png::Encoder::new(&mut picture,2,3);
-            e.set_color(png::ColorType::Rgba);e.set_depth(png::BitDepth::Eight);
-            let mut out=e.write_header().unwrap();
-            out.write_image_data(&[31,63,127,255].repeat(6)).unwrap();out.finish().unwrap();
+            let mut e = png::Encoder::new(&mut picture, 2, 3);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut out = e.write_header().unwrap();
+            out.write_image_data(&[31, 63, 127, 255].repeat(6)).unwrap();
+            out.finish().unwrap();
         }
-        let mut zip=menrva_engine::zip::ZipWriter::new();
-        zip.add_aligned("mimetype",b"image/openraster",1);
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add_aligned("mimetype", b"image/openraster", 1);
         zip.add("stack.xml",br#"<image version="0.0.6" w="2" h="3"><stack><layer name="Real ORA source" src="data/layer.png"/></stack></image>"#);
-        zip.add("data/layer.png",&picture);
-        zip.add("mergedimage.png",&picture);
-        zip.add("Thumbnails/thumbnail.png",&picture);
-        std::fs::write(&source,zip.finish()).unwrap();
-        let bytes=std::fs::read(&source).unwrap();
-        assert_eq!(import_source(&source),ImportSource::Artwork);
-        assert_eq!(Format::Ora.name(),"OpenRaster");
-        assert_eq!(Format::Ora.extension(),"ora");
-        let(session,package)=open_artwork_files(vec![source.clone()]).expect("real ORA desktop import");
-        assert!(package.is_none(),"ORA is neither a model nor a compatible time-lapse package");
-        assert_eq!((session.info().width,session.info().height),(2,3));
-        assert!(session.layers().iter().any(|l|l.name=="Real ORA source"));
-        assert_eq!(std::fs::read(source).unwrap(),bytes);
-        drop(session);std::fs::remove_dir_all(dir).unwrap();
+        zip.add("data/layer.png", &picture);
+        zip.add("mergedimage.png", &picture);
+        zip.add("Thumbnails/thumbnail.png", &picture);
+        std::fs::write(&source, zip.finish()).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        assert_eq!(import_source(&source), ImportSource::Artwork);
+        assert_eq!(Format::Ora.name(), "OpenRaster");
+        assert_eq!(Format::Ora.extension(), "ora");
+        let (session, package) = open_artwork_files(vec![source.clone()]).expect("real ORA desktop import");
+        assert!(package.is_none(), "ORA is neither a model nor a compatible time-lapse package");
+        assert_eq!((session.info().width, session.info().height), (2, 3));
+        assert!(session.layers().iter().any(|l| l.name == "Real ORA source"));
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Every file dialog and message box the app opens is made by `dialog()` or `message`, so
@@ -2764,13 +2897,25 @@ the run before's line
             std::fs::write(second.single_path().unwrap(), &blue).unwrap();
             let barrier = std::sync::Barrier::new(2);
             let (a, b) = std::thread::scope(|scope| {
-                let a = scope.spawn(|| { barrier.wait(); first.publish() });
-                let b = scope.spawn(|| { barrier.wait(); second.publish() });
+                let a = scope.spawn(|| {
+                    barrier.wait();
+                    first.publish()
+                });
+                let b = scope.spawn(|| {
+                    barrier.wait();
+                    second.publish()
+                });
                 (a.join().unwrap(), b.join().unwrap())
             });
             let expected = match (a, b) {
-                (Ok(()), Err(e)) => { assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists); &red }
-                (Err(e), Ok(())) => { assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists); &blue }
+                (Ok(()), Err(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+                    &red
+                }
+                (Err(e), Ok(())) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+                    &blue
+                }
                 pair => panic!("expected exactly one successful atomic publisher: {pair:?}"),
             };
             drop(first);
@@ -2820,10 +2965,14 @@ the run before's line
             let folder = store.new_folder(None);
             session.save(folder.clone()).unwrap();
             drop(session);
-            let artwork = store.list(None).into_iter().find_map(|entry| match entry {
-                menrva_core::GalleryEntry::Artwork { artwork } if artwork.dir == folder => Some(artwork),
-                _ => None,
-            }).expect("real saved Gallery artwork");
+            let artwork = store
+                .list(None)
+                .into_iter()
+                .find_map(|entry| match entry {
+                    menrva_core::GalleryEntry::Artwork { artwork } if artwork.dir == folder => Some(artwork),
+                    _ => None,
+                })
+                .expect("real saved Gallery artwork");
             assert_eq!(artwork.name, name);
             list.push(artwork);
         }
@@ -2854,8 +3003,14 @@ the run before's line
                 }
             }));
             let mut completed = 0;
-            let result = write_gallery_artworks(gallery_share_targets(&list, &dir, "png"), Format::Png, 100,
-                &open, || stopped.load(Ordering::SeqCst), |n| completed = n);
+            let result = write_gallery_artworks(
+                gallery_share_targets(&list, &dir, "png"),
+                Format::Png,
+                100,
+                &open,
+                || stopped.load(Ordering::SeqCst),
+                |n| completed = n,
+            );
             assert_eq!(opened.load(Ordering::SeqCst), 2);
             let after = inventory(&dir);
             if cancel {
@@ -2866,7 +3021,9 @@ the run before's line
                 assert_eq!(result, Ok(true));
                 assert_eq!(completed, 2);
                 assert_eq!(after.len(), before.len() + 2);
-                for (name, data) in before { assert_eq!(after.get(&name), Some(&data)); }
+                for (name, data) in before {
+                    assert_eq!(after.get(&name), Some(&data));
+                }
                 for (name, rgba) in [("Cat 2.png", colors[0].1), ("Dog.png", colors[1].1)] {
                     let png = image::open(dir.join(name)).unwrap().to_rgba8();
                     assert_eq!(png.dimensions(), (32, 32));

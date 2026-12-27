@@ -162,13 +162,8 @@ fn heavy_brush_frames() {
                 s.studio_end(true);
             }
             let brush = s.shared.lock().brush(crate::ToolKind::Paint).clone();
-            let style = menrva_gpu::StrokeStyle::for_brush(
-                &brush,
-                menrva_gpu::StrokeTool::Paint,
-                [0.8, 0.2, 0.1],
-                1.0,
-                false,
-            );
+            let style =
+                menrva_gpu::StrokeStyle::for_brush(&brush, menrva_gpu::StrokeTool::Paint, [0.8, 0.2, 0.1], 1.0, false);
             let pictures = Instant::now();
             crate::big_pictures::wait_for_big_pictures(std::time::Duration::from_secs(60));
             let pictures = ms(pictures);
@@ -448,13 +443,7 @@ fn heavy_frame_parts() {
                 }
             }
             s.stroke_end(vec![]);
-            s.shared.lock().draw_frame(
-                &view,
-                format,
-                (width, height),
-                menrva_engine::profile::Profile::Srgb,
-                started,
-            );
+            s.shared.lock().draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             gpu.flush();
             println!(
                 "{name} {size}: whole frame {:.2} ms (cpu {:.2}), nothing new {:.2}, canvas work alone {:.2} (cpu {:.2})",
@@ -465,13 +454,7 @@ fn heavy_frame_parts() {
                 median(&mut cpu_canvas)
             );
             s.undo();
-            s.shared.lock().draw_frame(
-                &view,
-                format,
-                (width, height),
-                menrva_engine::profile::Profile::Srgb,
-                started,
-            );
+            s.shared.lock().draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             gpu.flush();
         }
     }
@@ -1397,13 +1380,7 @@ fn heavy_input_cost() {
                 }
             }
             s.touch_up(1, vec![at(360)]);
-            s.shared.lock().draw_frame(
-                &view,
-                format,
-                (width, height),
-                menrva_engine::profile::Profile::Srgb,
-                started,
-            );
+            s.shared.lock().draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
             s.undo();
         }
         println!(

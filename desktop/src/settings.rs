@@ -157,9 +157,7 @@ const GROUPS: [(&str, &[Row]); 5] = [
             Row::Toggle(
                 Setting::TapAssistance,
                 menrva_core::message!("Tap Assistance - Initial Touch Location Support"),
-                menrva_core::message!(
-                    "A tap lands where the finger first touched, even if it drifts before lifting."
-                ),
+                menrva_core::message!("A tap lands where the finger first touched, even if it drifts before lifting."),
             ),
         ],
     ),

@@ -639,7 +639,7 @@ impl CanvasSession {
     /// A gradient map: the gradient through `stops` (position and red, green, blue, all 0..1, four
     /// numbers a stop) by brightness, `amount` (0..1) of the way.
     pub fn adjust_gradient_map(&self, stops: Vec<f32>, amount: f32) {
-        self.adjust_gradient_map_mode(stops,amount,0);
+        self.adjust_gradient_map_mode(stops, amount, 0);
     }
 
     /// Starts liquifying what is chosen: the current layer, or with several chosen or a group
@@ -879,9 +879,9 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
-    pub(crate) fn adjust_gradient_map_mode(&self,stops:Vec<f32>,amount:f32,mode:u32){
+    pub(crate) fn adjust_gradient_map_mode(&self, stops: Vec<f32>, amount: f32, mode: u32) {
         let stops: Vec<(f32, [f32; 3])> = stops.as_chunks::<4>().0.iter().map(|&[p, r, g, b]| (p, [r, g, b])).collect();
-        let table = tone::gradient_table_with(&stops,tone::GradientInterpolation::from_code(mode));
+        let table = tone::gradient_table_with(&stops, tone::GradientInterpolation::from_code(mode));
         let entries: Vec<u8> = table.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
         let a = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 1.0 };
         let mut guard = self.shared.lock();
@@ -892,7 +892,6 @@ impl CanvasSession {
         st.adjust(Filter::GradientMap { amount: a });
         self.shared.frame(st);
     }
-
 
     /// Painting an adjustment on (not cloning, whose strokes are the canvas's steps): undo takes
     /// its last stroke back off its mask, redo paints the last taken back again, and it stays open;

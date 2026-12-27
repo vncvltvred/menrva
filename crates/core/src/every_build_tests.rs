@@ -75,8 +75,7 @@ fn every_build_logs_the_same_lines() {
     // the touches' times are the platform's events' own: Android's `MotionEvent` times (on the
     // uptime clock the core reads), the iPad's `UITouch` times
     assert!(
-        read("android/app/src/main/java/hex/vncvltvred/menrva/canvas/PenLean.kt")
-            .contains("e.eventTime.toDouble()")
+        read("android/app/src/main/java/hex/vncvltvred/menrva/canvas/PenLean.kt").contains("e.eventTime.toDouble()")
     );
     assert!(read("ios/Menrva/CanvasView.swift").contains("timeMs: touch.timestamp * 1000"));
 }

@@ -118,7 +118,7 @@ impl<'a> ZipReader<'a> {
             let plain = (kind == 0 || kind == 0o100_000) && e.attributes & 0x10 == 0 && !e.name.ends_with('/');
             let size = usize::try_from(e.size).unwrap_or(usize::MAX);
             let compressed = usize::try_from(e.compressed).unwrap_or(usize::MAX);
-            let directory=e.name.ends_with('/')&&(kind==0||kind==0o040_000);
+            let directory = e.name.ends_with('/') && (kind == 0 || kind == 0o040_000);
             EntryFacts { name: &e.name, size, compressed, encrypted: e.flags & 1 != 0, plain, directory }
         })
     }
@@ -140,15 +140,24 @@ impl<'a> ZipReader<'a> {
     /// True only when this is the actual first physical stored entry,
     /// with matching central/local identity. OpenRaster's mimetype entry
     /// must be uncompressed and first, not just named somewhere in ZIP.
-    pub fn first_stored_entry(&self,name:&str)->bool{
-        let Some(e)=self.entries.first()else{return false;};
-        if e.name!=name||e.local!=0||e.method!=0||e.flags&1!=0||e.size!=e.compressed{return false;}
-        let Some(header)=self.source.get(0,30)else{return false;};
-        if u32le(&header,0)!=Some(0x0403_4B50)||u16le(&header,6)!=Some(e.flags)||u16le(&header,8)!=Some(0){
+    pub fn first_stored_entry(&self, name: &str) -> bool {
+        let Some(e) = self.entries.first() else {
+            return false;
+        };
+        if e.name != name || e.local != 0 || e.method != 0 || e.flags & 1 != 0 || e.size != e.compressed {
             return false;
         }
-        let Some(len)=u16le(&header,26)else{return false;};
-        self.source.get(30,usize::from(len)).is_some_and(|n|n.as_ref()==name.as_bytes())
+        let Some(header) = self.source.get(0, 30) else {
+            return false;
+        };
+        if u32le(&header, 0) != Some(0x0403_4B50) || u16le(&header, 6) != Some(e.flags) || u16le(&header, 8) != Some(0)
+        {
+            return false;
+        }
+        let Some(len) = u16le(&header, 26) else {
+            return false;
+        };
+        self.source.get(30, usize::from(len)).is_some_and(|n| n.as_ref() == name.as_bytes())
     }
 
     /// The size entry `name` says it has once read (`read` gives no more).
@@ -737,55 +746,61 @@ mod tests {
     }
 
     #[test]
-    fn strict_indexed_zip_keeps_legacy_salvage_narrow_and_uses_physical_first_file(){
-        let mut w=ZipWriter::new();
-        w.add_aligned("mimetype",b"image/openraster",1);
-        let payload=vec![0xA6;9000];
-        w.add("data/one.png",&payload);
-        let bytes=w.finish();
-        let exact=StrictZipReader::new(&bytes,2,16_384).unwrap();
+    fn strict_indexed_zip_keeps_legacy_salvage_narrow_and_uses_physical_first_file() {
+        let mut w = ZipWriter::new();
+        w.add_aligned("mimetype", b"image/openraster", 1);
+        let payload = vec![0xA6; 9000];
+        w.add("data/one.png", &payload);
+        let bytes = w.finish();
+        let exact = StrictZipReader::new(&bytes, 2, 16_384).unwrap();
         assert!(exact.first_stored_entry("mimetype"));
-        assert_eq!(exact.read("data/one.png"),Some(payload.clone()));
+        assert_eq!(exact.read("data/one.png"), Some(payload.clone()));
 
         // Central order need not match physical order. Exact admitted
         // local boundaries still start with the real stored mimetype.
-        let eos=bytes.len()-22;
-        let central=u32le(&bytes,eos+16).unwrap()as usize;
-        let first=46+usize::from(u16le(&bytes,central+28).unwrap())
-            +usize::from(u16le(&bytes,central+30).unwrap())+usize::from(u16le(&bytes,central+32).unwrap());
-        let swapped=[&bytes[..central],&bytes[central+first..eos],&bytes[central..central+first],&bytes[eos..]].concat();
-        let exact=StrictZipReader::new(&swapped,2,16_384).unwrap();
+        let eos = bytes.len() - 22;
+        let central = u32le(&bytes, eos + 16).unwrap() as usize;
+        let first = 46
+            + usize::from(u16le(&bytes, central + 28).unwrap())
+            + usize::from(u16le(&bytes, central + 30).unwrap())
+            + usize::from(u16le(&bytes, central + 32).unwrap());
+        let swapped =
+            [&bytes[..central], &bytes[central + first..eos], &bytes[central..central + first], &bytes[eos..]].concat();
+        let exact = StrictZipReader::new(&swapped, 2, 16_384).unwrap();
         assert!(exact.first_stored_entry("mimetype"));
-        assert_eq!(exact.read("data/one.png"),Some(payload.clone()));
+        assert_eq!(exact.read("data/one.png"), Some(payload.clone()));
 
         // A local CRC discrepancy was invisible to the older directory-led
         // salvage reader and still is for callers intentionally using it.
-        let mut bad=bytes.clone();
-        let body_local=u32le(&bytes,central+first+42).unwrap()as usize;
-        bad[body_local+14]^=1;
-        let old=ZipReader::new(&bad).unwrap();
+        let mut bad = bytes.clone();
+        let body_local = u32le(&bytes, central + first + 42).unwrap() as usize;
+        bad[body_local + 14] ^= 1;
+        let old = ZipReader::new(&bad).unwrap();
         assert!(old.names_agree());
-        assert_eq!(old.read("data/one.png"),Some(payload.clone()));
-        assert!(StrictZipReader::new(&bad,2,16_384).is_none());
+        assert_eq!(old.read("data/one.png"), Some(payload.clone()));
+        assert!(StrictZipReader::new(&bad, 2, 16_384).is_none());
 
-        for (at,mask) in [(eos+12,1u8),(eos+8,1),(eos+4,1),(central+first+34,1)]{
-            let mut bad=bytes.clone();bad[at]^=mask;
-            assert!(StrictZipReader::new(&bad,2,16_384).is_none());
+        for (at, mask) in [(eos + 12, 1u8), (eos + 8, 1), (eos + 4, 1), (central + first + 34, 1)] {
+            let mut bad = bytes.clone();
+            bad[at] ^= mask;
+            assert!(StrictZipReader::new(&bad, 2, 16_384).is_none());
         }
         // A valid ordinary central comment can coincidentally look like
         // the locator marker. Its complete narrow layout still identifies
         // itself; a real broken ZIP64 layout cannot fall back that way.
-        let mut comment=[0u8;20];comment[..4].copy_from_slice(&0x0706_4B50u32.to_le_bytes());
-        let mut with_comment=bytes.clone();
-        with_comment[central+first+32..central+first+34].copy_from_slice(&20u16.to_le_bytes());
-        with_comment.splice(eos..eos,comment);
-        let old_size=u32le(&bytes,eos+12).unwrap();
-        with_comment[eos+20+12..eos+20+16].copy_from_slice(&(old_size+20).to_le_bytes());
-        assert_eq!(StrictZipReader::new(&with_comment,2,16_384).unwrap().read("data/one.png"),Some(payload.clone()));
-        let mut tail=bytes.clone();tail.push(0xB5);
-        assert!(StrictZipReader::new(&tail,2,16_384).is_none());
-        assert!(StrictZipReader::new(&bytes,1,16_384).is_none());
-        assert!(StrictZipReader::new(&bytes,2,100).is_none());
+        let mut comment = [0u8; 20];
+        comment[..4].copy_from_slice(&0x0706_4B50u32.to_le_bytes());
+        let mut with_comment = bytes.clone();
+        with_comment[central + first + 32..central + first + 34].copy_from_slice(&20u16.to_le_bytes());
+        with_comment.splice(eos..eos, comment);
+        let old_size = u32le(&bytes, eos + 12).unwrap();
+        with_comment[eos + 20 + 12..eos + 20 + 16].copy_from_slice(&(old_size + 20).to_le_bytes());
+        assert_eq!(StrictZipReader::new(&with_comment, 2, 16_384).unwrap().read("data/one.png"), Some(payload.clone()));
+        let mut tail = bytes.clone();
+        tail.push(0xB5);
+        assert!(StrictZipReader::new(&tail, 2, 16_384).is_none());
+        assert!(StrictZipReader::new(&bytes, 1, 16_384).is_none());
+        assert!(StrictZipReader::new(&bytes, 2, 100).is_none());
     }
 
     #[test]
@@ -796,8 +811,8 @@ mod tests {
         assert_eq!(r.size("Brush.archive"), Some(16));
         assert_eq!(r.read("Brush.archive").as_deref(), Some(&b"bplist00 a brush"[..]));
         assert!(r.names_agree());
-        let exact=StrictZipReader::new(&bytes,4,1024).expect("genuine wide directory/entry fields");
-        assert_eq!(exact.read("Brush.archive").as_deref(),Some(&b"bplist00 a brush"[..]));
+        let exact = StrictZipReader::new(&bytes, 4, 1024).expect("genuine wide directory/entry fields");
+        assert_eq!(exact.read("Brush.archive").as_deref(), Some(&b"bplist00 a brush"[..]));
     }
 
     #[test]

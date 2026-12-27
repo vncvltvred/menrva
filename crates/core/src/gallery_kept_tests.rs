@@ -419,18 +419,28 @@ fn stale_order_inventory_cannot_write_into_a_replacement_stack() {
     let replacing = stack.clone();
     let moved = aside.clone();
     let foreign_order = b"D\nB\nA\n";
-    crate::gallery::listing_hook::after_inventory(&stack, move || {
-        fs::rename(&replacing, &moved).unwrap();
-        fs::create_dir(&replacing).unwrap();
-        fs::write(replacing.join("stack.json"), "{\"name\":\"Replacement\"}").unwrap();
-        for n in ["D", "B", "A"] { fs::create_dir(replacing.join(n)).unwrap(); }
-        fs::write(replacing.join("order.txt"), foreign_order).unwrap();
-    }, || { store.list(Some(stack.to_string_lossy().into_owned())); });
+    crate::gallery::listing_hook::after_inventory(
+        &stack,
+        move || {
+            fs::rename(&replacing, &moved).unwrap();
+            fs::create_dir(&replacing).unwrap();
+            fs::write(replacing.join("stack.json"), "{\"name\":\"Replacement\"}").unwrap();
+            for n in ["D", "B", "A"] {
+                fs::create_dir(replacing.join(n)).unwrap();
+            }
+            fs::write(replacing.join("order.txt"), foreign_order).unwrap();
+        },
+        || {
+            store.list(Some(stack.to_string_lossy().into_owned()));
+        },
+    );
     assert_eq!(fs::read(aside.join("order.txt")).unwrap(), old_bytes);
     assert_eq!(fs::read(stack.join("order.txt")).unwrap(), foreign_order);
     assert!(stack.join("D").is_dir() && !stack.join("C").exists());
-    assert_eq!(fs::read_dir(&aside).unwrap().filter_map(Result::ok)
-        .filter(|e| e.file_type().unwrap().is_dir()).count(), 3);
+    assert_eq!(
+        fs::read_dir(&aside).unwrap().filter_map(Result::ok).filter(|e| e.file_type().unwrap().is_dir()).count(),
+        3
+    );
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&aside);
 }
@@ -447,18 +457,28 @@ fn staged_order_cleanup_stays_with_the_original_directory() {
     let _ = fs::remove_dir_all(&aside);
     let target = stack.clone();
     let moved = aside.clone();
-    crate::gallery::listing_hook::after_order_stage(&stack, move || {
-        fs::rename(&target, &moved).unwrap();
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("stack.json"), "{\"name\":\"Foreign\"}").unwrap();
-        fs::write(target.join("order.txt"), "foreign\n").unwrap();
-        fs::write(target.join("foreign.bin"), b"keep").unwrap();
-    }, || { store.list(Some(stack.to_string_lossy().into_owned())); });
+    crate::gallery::listing_hook::after_order_stage(
+        &stack,
+        move || {
+            fs::rename(&target, &moved).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("stack.json"), "{\"name\":\"Foreign\"}").unwrap();
+            fs::write(target.join("order.txt"), "foreign\n").unwrap();
+            fs::write(target.join("foreign.bin"), b"keep").unwrap();
+        },
+        || {
+            store.list(Some(stack.to_string_lossy().into_owned()));
+        },
+    );
     assert_eq!(fs::read_to_string(aside.join("order.txt")).unwrap(), "old-missing\n");
     assert_eq!(fs::read_to_string(stack.join("order.txt")).unwrap(), "foreign\n");
     assert_eq!(fs::read(stack.join("foreign.bin")).unwrap(), b"keep");
-    assert!(fs::read_dir(&aside).unwrap().filter_map(Result::ok)
-        .all(|e| !e.file_name().to_string_lossy().starts_with(".order-")));
+    assert!(
+        fs::read_dir(&aside)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".order-"))
+    );
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&aside);
 }
@@ -481,7 +501,13 @@ fn interrupted_order_inventory_and_newer_manual_order_are_not_overwritten() {
     let newer = format!("{}\n{}\n{}\n", name(&c), name(&b), name(&a));
     let path = root.join("order.txt");
     let expected = newer.clone();
-    crate::gallery::listing_hook::after_inventory(&root, move || fs::write(path, newer).unwrap(), || { store.list(None); });
+    crate::gallery::listing_hook::after_inventory(
+        &root,
+        move || fs::write(path, newer).unwrap(),
+        || {
+            store.list(None);
+        },
+    );
     assert_eq!(fs::read_to_string(root.join("order.txt")).unwrap(), expected);
     assert_eq!(shown(&store, None), ["C", "B", "A"]);
     let _ = fs::remove_dir_all(&root);
@@ -1035,10 +1061,14 @@ fn recovery_refuses_interrupted_visible_and_hidden_inventory_before_any_mutation
     assert_eq!(files_in(&root), before);
     assert_eq!(store.recover_lost_artworks(), 1);
     assert!(stack.join(b_name).join("artwork.json").is_file());
-    let recovered = store.list(None).into_iter().find_map(|e| match e {
-        GalleryEntry::Stack { name, artworks, .. } if name == "Recovered Artworks" => Some(artworks),
-        _ => None,
-    }).unwrap();
+    let recovered = store
+        .list(None)
+        .into_iter()
+        .find_map(|e| match e {
+            GalleryEntry::Stack { name, artworks, .. } if name == "Recovered Artworks" => Some(artworks),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].name, "Lost");
     assert_eq!(fs::read(Path::new(&recovered[0].dir).join("unknown-note")).unwrap(), b"retain");
@@ -1072,30 +1102,42 @@ fn active_stack_duplicate_children_are_never_taken_by_gallery_recovery() {
     let witness = Arc::new(AtomicUsize::new(0));
     let counted = witness.clone();
     let reader = store.clone();
-    let copy = with_child(Box::new(move |stage, child| {
-        assert!(stage.join("making.run").is_file() && !stage.join("stack.json").exists());
-        assert!(child.join("artwork.json").is_file() && !child.join("making.run").exists());
-        let first = counted.fetch_add(1, Ordering::Relaxed) == 0;
-        let before = files_in(child);
-        assert_eq!(reader.recover_lost_artworks(), usize::from(first) as u32);
-        assert_eq!(files_in(child), before, "Recovery took a completed child from the held outer duplicate");
-        assert!(reader.list(Some(stage.to_string_lossy().into_owned())).is_empty(), "unpublished stack was browsable");
-        assert!(reader.unreadable().iter().all(|p| !Path::new(p).starts_with(stage)));
-    }), || store.duplicate(stack.clone()));
+    let copy = with_child(
+        Box::new(move |stage, child| {
+            assert!(stage.join("making.run").is_file() && !stage.join("stack.json").exists());
+            assert!(child.join("artwork.json").is_file() && !child.join("making.run").exists());
+            let first = counted.fetch_add(1, Ordering::Relaxed) == 0;
+            let before = files_in(child);
+            assert_eq!(reader.recover_lost_artworks(), usize::from(first) as u32);
+            assert_eq!(files_in(child), before, "Recovery took a completed child from the held outer duplicate");
+            assert!(
+                reader.list(Some(stage.to_string_lossy().into_owned())).is_empty(),
+                "unpublished stack was browsable"
+            );
+            assert!(reader.unreadable().iter().all(|p| !Path::new(p).starts_with(stage)));
+        }),
+        || store.duplicate(stack.clone()),
+    );
     assert_eq!(witness.load(Ordering::Relaxed), 2);
     assert!(Path::new(&copy).join("stack.json").is_file());
     assert!(!Path::new(&copy).join("making.run").exists());
     assert_eq!(files_in(&original), expected_source, "duplicate or Recovery changed original stack");
     let list = store.list(None);
-    let children = list.iter().find_map(|e| match e {
-        GalleryEntry::Stack { dir, artworks, .. } if dir == &copy => Some(artworks),
-        _ => None,
-    }).expect("published duplicate");
+    let children = list
+        .iter()
+        .find_map(|e| match e {
+            GalleryEntry::Stack { dir, artworks, .. } if dir == &copy => Some(artworks),
+            _ => None,
+        })
+        .expect("published duplicate");
     assert_eq!(children.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
-    let recovered = list.iter().find_map(|e| match e {
-        GalleryEntry::Stack { name, artworks, .. } if name == "Recovered Artworks" => Some(artworks),
-        _ => None,
-    }).expect("genuine lost artwork was recovered");
+    let recovered = list
+        .iter()
+        .find_map(|e| match e {
+            GalleryEntry::Stack { name, artworks, .. } if name == "Recovered Artworks" => Some(artworks),
+            _ => None,
+        })
+        .expect("genuine lost artwork was recovered");
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].name, "Genuine lost");
     assert_eq!(fs::read(Path::new(&recovered[0].dir).join("unknown-note")).unwrap(), b"must come back");
@@ -1114,11 +1156,14 @@ fn duplicate_publication_refuses_a_missing_completed_child_without_publishing_su
     let before = files_in(Path::new(&stack));
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let copy = with_child(Box::new(move |_, child| {
-        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
-            fs::remove_file(child.join("artwork.json")).unwrap();
-        }
-    }), || store.duplicate(stack.clone()));
+    let copy = with_child(
+        Box::new(move |_, child| {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                fs::remove_file(child.join("artwork.json")).unwrap();
+            }
+        }),
+        || store.duplicate(stack.clone()),
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert!(!Path::new(&copy).exists(), "partial owned copy was published or left");
     assert_eq!(files_in(Path::new(&stack)), before);
@@ -1158,11 +1203,18 @@ fn duplicate_source_admission_refuses_active_foreign_or_changed_artwork() {
     let to_change = b_doc.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let refused = with_child(Box::new(move |_, _| {
-        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
-            fs::write(&to_change, br#"{"name":"Changed by actual source writer","document":{"width":64,"height":32}}"#).unwrap();
-        }
-    }), || store.duplicate(stack.clone()));
+    let refused = with_child(
+        Box::new(move |_, _| {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                fs::write(
+                    &to_change,
+                    br#"{"name":"Changed by actual source writer","document":{"width":64,"height":32}}"#,
+                )
+                .unwrap();
+            }
+        }),
+        || store.duplicate(stack.clone()),
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(!Path::new(&refused).exists());
     assert!(fs::read_to_string(&b_doc).unwrap().contains("Changed by actual source writer"));

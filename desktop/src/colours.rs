@@ -666,7 +666,9 @@ impl Colours {
     }
 
     /// A Pigment Lab preview must not select a mask or a background color.
-    pub(crate) fn accepts_pigment_preview(&self)->bool{!self.on_mask&&!self.background}
+    pub(crate) fn accepts_pigment_preview(&self) -> bool {
+        !self.on_mask && !self.background
+    }
 
     /// The brush colour and masks', whichever is in use.
     pub fn brush_and_mask(&self) -> ([f32; 3], [f32; 3]) {
@@ -880,15 +882,18 @@ impl Colours {
                 Mode::Harmony => self.harmony(ui, session, body, top, shape),
                 Mode::Value => hex_row = self.value(ui, session, body, top, shape),
                 Mode::Munsell => {
-                    let area = Rect::from_min_size(pos2(body.left()+8.0,top+2.0),vec2(body.width()-16.0,picker_height-4.0));
+                    let area = Rect::from_min_size(
+                        pos2(body.left() + 8.0, top + 2.0),
+                        vec2(body.width() - 16.0, picker_height - 4.0),
+                    );
                     let current = to_hex(self.rgb());
-                    if let Some(rgb) = self.munsell.show(ui,area,current,self.palettes.as_ref()) {
-                        self.set_rgb(session,rgb);
+                    if let Some(rgb) = self.munsell.show(ui, area, current, self.palettes.as_ref()) {
+                        self.set_rgb(session, rgb);
                     }
                 }
             }
 
-            if !matches!(self.mode,Mode::Palettes|Mode::Munsell) && short {
+            if !matches!(self.mode, Mode::Palettes | Mode::Munsell) && short {
                 // the history or the palette, as the "•••" beside its title says
                 let y = top + picker_height;
                 let band = if history { 44.0 } else { 34.0 };
@@ -912,7 +917,7 @@ impl Colours {
                 if ui.interact(dots, ui.scope_id().with("short menu"), Sense::click()).clicked() {
                     self.short_menu.open();
                 }
-            } else if !matches!(self.mode,Mode::Palettes|Mode::Munsell) {
+            } else if !matches!(self.mode, Mode::Palettes | Mode::Munsell) {
                 let mut y = top + picker_height;
                 // the history: its title, Clear, and the last ten colours
                 let ink = argb(PANEL_TITLE);
@@ -970,7 +975,7 @@ impl Colours {
         if self.mode == Mode::Harmony {
             self.harmony_menu(ctx, look, rect, backdrops);
         }
-        if !matches!(self.mode,Mode::Palettes|Mode::Munsell) {
+        if !matches!(self.mode, Mode::Palettes | Mode::Munsell) {
             self.model_menu(ctx, look, backdrops);
         }
         if self.mode == Mode::Classic {
@@ -1635,13 +1640,15 @@ impl Colours {
         if ui.interact(button, ui.scope_id().with("harmony kind"), Sense::click()).clicked() {
             self.harmony_menu.open();
         }
-        let left=(body.right()-116.).max(button.right()+4.);
-        let width=(body.right()-20.-left).max(0.);
-        let compact=width<44.;
-        let alternative=if compact{
-            Rect::from_min_size(pos2(body.left()+4.,body.top()+81.),vec2(26.,28.))
-        }else{Rect::from_min_size(pos2(left,body.top()+51.),vec2(width,26.))};
-        self.pickers.reference_lab.toggle(ui,alternative,compact);
+        let left = (body.right() - 116.).max(button.right() + 4.);
+        let width = (body.right() - 20. - left).max(0.);
+        let compact = width < 44.;
+        let alternative = if compact {
+            Rect::from_min_size(pos2(body.left() + 4., body.top() + 81.), vec2(26., 28.))
+        } else {
+            Rect::from_min_size(pos2(left, body.top() + 51.), vec2(width, 26.))
+        };
+        self.pickers.reference_lab.toggle(ui, alternative, compact);
     }
 
     /// Harmony's kinds: a menu left of the panel, its top level with the wheel; the kind shown
@@ -1681,11 +1688,13 @@ impl Colours {
             pos2(body.left() + 20.0, wheel.bottom() + shape.harmony_gap),
             vec2(body.width() - 40.0, SLIDER_ROW),
         );
-        if self.pickers.reference_lab.open{
-            let current=to_hex(self.rgb());let second=to_hex(self.secondary);let b=session.background();
-            let backing=Some((to_hex([b.r,b.g,b.b]),b.visible));
-            let area=Rect::from_min_max(pos2(body.left()+36.,top+2.),pos2(body.right()-12.,row.bottom()));
-            self.pickers.reference_lab.show(ui,area,current,self.harmony,backing,Some(second));
+        if self.pickers.reference_lab.open {
+            let current = to_hex(self.rgb());
+            let second = to_hex(self.secondary);
+            let b = session.background();
+            let backing = Some((to_hex([b.r, b.g, b.b]), b.visible));
+            let area = Rect::from_min_max(pos2(body.left() + 36., top + 2.), pos2(body.right() - 12., row.bottom()));
+            self.pickers.reference_lab.show(ui, area, current, self.harmony, backing, Some(second));
             return;
         }
         let mut changed = self.pickers.harmony(ui, &mut self.hsv, wheel, self.harmony, p3);
@@ -1906,8 +1915,10 @@ pub(crate) fn hex_pad(ctx: &egui::Context, look: &mut Look, typed: &mut Option<S
 impl Colours {
     /// The hex keypad or discrete atlas receives keys, not canvas shortcuts.
     pub fn takes_keys(&self) -> bool {
-        self.palette_note.is_some() || self.renaming_palette.is_some()
-            || self.mode == Mode::Munsell || self.mode == Mode::Harmony && self.pickers.reference_lab.open
+        self.palette_note.is_some()
+            || self.renaming_palette.is_some()
+            || self.mode == Mode::Munsell
+            || self.mode == Mode::Harmony && self.pickers.reference_lab.open
             || self.mode == Mode::Value && self.hex.is_some()
     }
 
@@ -2123,8 +2134,17 @@ impl Colours {
     }
 
     /// Shared actual inline name field for both docked and floating cards.
-    fn palette_name_field(&mut self, ui: &mut Ui, painter: &egui::Painter, i: u32,
-        p: &menrva_core::PaletteInfo, at: Pos2, more: Rect, size: f32, ink: Color32) {
+    fn palette_name_field(
+        &mut self,
+        ui: &mut Ui,
+        painter: &egui::Painter,
+        i: u32,
+        p: &menrva_core::PaletteInfo,
+        at: Pos2,
+        more: Rect,
+        size: f32,
+        ink: Color32,
+    ) {
         if let Some((_, typed, focused, initial)) = self.renaming_palette.as_mut().filter(|(r, _, _, _)| *r == i) {
             let field = Rect::from_min_max(pos2(at.x, at.y - 10.0), pos2(more.left() - 4.0, at.y + 10.0));
             let mut output = egui::TextEdit::singleline(typed)
@@ -2147,7 +2167,9 @@ impl Colours {
                 let name = typed.clone();
                 let edited = name.trim() != initial.trim();
                 self.renaming_palette = None;
-                if edited { self.palettes.rename(i, name); }
+                if edited {
+                    self.palettes.rename(i, name);
+                }
             }
         } else {
             let shown = text(painter, at, Align2::LEFT_CENTER, &p.name, size, Weight::SemiBold, ink);
@@ -2205,7 +2227,10 @@ impl Colours {
         self.palette_menu.close();
         match *label {
             "Set as active" => self.palettes.choose_default(i),
-            "Rename" => { self.begin_palette_rename(i); ctx.request_repaint(); }
+            "Rename" => {
+                self.begin_palette_rename(i);
+                ctx.request_repaint();
+            }
             "Duplicate" => self.palettes.duplicate(i),
             "Palette notes" => {
                 self.begin_palette_note(i);
@@ -2244,8 +2269,12 @@ impl Colours {
             ui.heading(tr("Palette notes"));
             ui.label(editor.draft.name());
             ui.label(tr("Local notes are not included in shared swatches."));
-            ui.add(egui::TextEdit::multiline(&mut editor.text)
-                .desired_width(320.0).desired_rows(5).char_limit(Palettes::NOTE_CHARS_MAX));
+            ui.add(
+                egui::TextEdit::multiline(&mut editor.text)
+                    .desired_width(320.0)
+                    .desired_rows(5)
+                    .char_limit(Palettes::NOTE_CHARS_MAX),
+            );
             if editor.failed {
                 ui.label(tr("The palette changed, or the notes are invalid. Copy your text if needed and reopen."));
             }
@@ -2253,7 +2282,8 @@ impl Colours {
                 let cancel = ui.button(tr("Cancel")).clicked();
                 let save = ui.button(tr("Save")).clicked();
                 (cancel, save)
-            }).inner
+            })
+            .inner
         });
         let (cancel, save) = response.inner;
         if save {
@@ -2355,7 +2385,10 @@ impl Colours {
     fn palette_from_picture_perceptual(&mut self, bytes: &[u8]) {
         let pixels = match crate::files::picture_pixels_bounded(bytes) {
             Ok(pixels) => pixels,
-            Err(reason) => { crate::files::say(&reason); return; }
+            Err(reason) => {
+                crate::files::say(&reason);
+                return;
+            }
         };
         if !self.palettes.add_from_pixels_perceptual(&pixels) {
             crate::files::say(tr("No visible colors were found."));
@@ -2565,9 +2598,14 @@ pub(crate) fn paint_row(
 
 /// A small hue-leaf silhouette: irregular chroma extent and value rows.
 const MODE_MUNSELL: icons::Icon = icons::Icon {
-    name:"mode-munsell", width:40.0,height:40.0,parts:&[icons::Part {
-        d:"M8 10h6v6H8z M8 18h6v6H8z M16 18h6v6h-6z M24 18h6v6h-6z M8 26h6v6H8z M16 26h6v6h-6z",
-        stroke:0.0,fill:true,even_odd:false,
+    name: "mode-munsell",
+    width: 40.0,
+    height: 40.0,
+    parts: &[icons::Part {
+        d: "M8 10h6v6H8z M8 18h6v6H8z M16 18h6v6h-6z M24 18h6v6h-6z M8 26h6v6H8z M16 26h6v6h-6z",
+        stroke: 0.0,
+        fill: true,
+        even_odd: false,
     }],
 };
 /// The modes, as their tabs list them.
@@ -2588,8 +2626,10 @@ fn mode_tabs(ui: &Ui, look: &mut Look, rect: Rect, mode: Mode) -> Option<Mode> {
         let selected = m == mode;
         let tab = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
         let response = ui.interact(tab, ui.scope_id().with(("mode tab", i)), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button,true,selected,tr(label)));
-        if response.clicked() { chosen = Some(m); }
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, tr(label)));
+        if response.clicked() {
+            chosen = Some(m);
+        }
         let x = rect.left() + w * (i as f32 + 0.5);
         // a 36 frame centred 27 down
         look.icon(
@@ -2713,124 +2753,211 @@ mod tests {
     use super::*;
 
     #[test]
-    fn actual_munsell_palette_unchanged_inline_submit_preserves_generated_title(){
-        use egui::{Event,Key,Modifiers,RawInput};
-        use menrva_core::munsell::{Reference,lookup_notation};
-        let file=std::env::temp_dir().join(format!("munsell-palette-inline-{}-{}.json",std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let palettes=Palettes::open(file.to_string_lossy().into_owned());
-        let anchor=lookup_notation("5R 5/2").unwrap();
-        assert!(palettes.add_munsell_study(anchor,Reference::Hue).unwrap().added);
-        let mut c=Colours{palettes,..Colours::default()};
-        let before=c.palettes.list();
-        let raw=std::fs::read(&file).unwrap();
-        let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
-        let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
-        let name_at=pos2(100.,150.);let more=Rect::from_min_size(pos2(600.,130.),vec2(30.,44.));
+    fn actual_munsell_palette_unchanged_inline_submit_preserves_generated_title() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        use menrva_core::munsell::{Reference, lookup_notation};
+        let file = std::env::temp_dir().join(format!(
+            "munsell-palette-inline-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        assert!(palettes.add_munsell_study(anchor, Reference::Hue).unwrap().added);
+        let mut c = Colours { palettes, ..Colours::default() };
+        let before = c.palettes.list();
+        let raw = std::fs::read(&file).unwrap();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let name_at = pos2(100., 150.);
+        let more = Rect::from_min_size(pos2(600., 130.), vec2(30., 44.));
         c.begin_palette_rename(2);
-        let enter=Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
         // Real field focus/submit; an unchanged value is not an artist rename.
-        for (frame,events) in [vec![],vec![],vec![enter],vec![]].into_iter().enumerate(){
-            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(frame as f64/60.),events,..Default::default()},|ui|{
-                let painter=ui.painter().clone();
-                c.palette_name_field(ui,&painter,2,&before[2],name_at,more,15.,Color32::WHITE);
-            });output.textures_delta.clear();
+        for (frame, events) in [vec![], vec![], vec![enter], vec![]].into_iter().enumerate() {
+            let mut output = ctx.clone().run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.), events, ..Default::default() },
+                |ui| {
+                    let painter = ui.painter().clone();
+                    c.palette_name_field(ui, &painter, 2, &before[2], name_at, more, 15., Color32::WHITE);
+                },
+            );
+            output.textures_delta.clear();
         }
         assert!(c.renaming_palette.is_none());
-        assert_eq!(c.palettes.list(),before);
-        assert_eq!(std::fs::read(&file).unwrap(),raw);
-        assert!(!c.palettes.add_munsell_study(anchor,Reference::Hue).unwrap().added);
-        let _=std::fs::remove_file(file);
+        assert_eq!(c.palettes.list(), before);
+        assert_eq!(std::fs::read(&file).unwrap(), raw);
+        assert!(!c.palettes.add_munsell_study(anchor, Reference::Hue).unwrap().added);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
     fn actual_palette_rename_menu_opens_shared_editor_and_preserves_swatches() {
         use egui::{Event, Key, Modifiers, PointerButton, RawInput};
-        let file=std::env::temp_dir().join(format!("palette-rename-menu-{}-{}.json",std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let palettes=Palettes::open(file.to_string_lossy().into_owned());
-        let mut c=Colours{palettes,..Colours::default()};
-        c.palettes.choose_default(1);c.palettes.set_swatch(1,29,Some(0x3267AB));
-        let before=c.palettes.list();let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
-        let mut look=Look::default();let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
-        let button=Rect::from_min_size(pos2(600.,100.),vec2(30.,44.));
-        c.palette_menu_for=Some((1,button));c.palette_menu.open_whole();
+        let file = std::env::temp_dir().join(format!(
+            "palette-rename-menu-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let mut c = Colours { palettes, ..Colours::default() };
+        c.palettes.choose_default(1);
+        c.palettes.set_swatch(1, 29, Some(0x3267AB));
+        let before = c.palettes.list();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut look = Look::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let button = Rect::from_min_size(pos2(600., 100.), vec2(30., 44.));
+        c.palette_menu_for = Some((1, button));
+        c.palette_menu.open_whole();
         // Since index 1 is active, Rename is the first actual menu row.
-        let row=pos2(button.left()-5.-crate::menu::LIBRARY_WIDTH/2.,button.top()+25.+7.+crate::menu::ITEM_HEIGHT/2.);
-        let press=|pressed|Event::PointerButton{pos:row,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
-        for (frame,events) in [vec![],vec![Event::PointerMoved(row)],vec![press(true)],vec![press(false)]].into_iter().enumerate(){
-            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(frame as f64/60.),events,..Default::default()},|ui|{
-                c.palette_menu(ui.ctx(),&mut look,&mut Vec::new());
-            });output.textures_delta.clear();
+        let row = pos2(
+            button.left() - 5. - crate::menu::LIBRARY_WIDTH / 2.,
+            button.top() + 25. + 7. + crate::menu::ITEM_HEIGHT / 2.,
+        );
+        let press = |pressed| Event::PointerButton {
+            pos: row,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (frame, events) in
+            [vec![], vec![Event::PointerMoved(row)], vec![press(true)], vec![press(false)]].into_iter().enumerate()
+        {
+            let mut output = ctx.clone().run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.), events, ..Default::default() },
+                |ui| {
+                    c.palette_menu(ui.ctx(), &mut look, &mut Vec::new());
+                },
+            );
+            output.textures_delta.clear();
         }
-        assert_eq!(c.renaming_palette.as_ref().map(|(i,n,_,_)|(*i,n.as_str())),Some((1,before[1].name.as_str())));
-        assert!(c.takes_keys());assert_eq!(c.palettes.list(),before,"menu does not rename until edit");
-        let name_at=pos2(100.,150.);let more=Rect::from_min_size(pos2(500.,130.),vec2(30.,44.));
-        let enter=Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
-        for (frame,events) in [vec![],vec![],vec![Event::Text("Skin tones".into())],vec![enter],vec![]].into_iter().enumerate(){
-            let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(screen),time:Some(1.+frame as f64/60.),events,..Default::default()},|ui|{
-                let painter=ui.painter().clone();c.palette_name_field(ui,&painter,1,&before[1],name_at,more,15.,Color32::WHITE);
-            });output.textures_delta.clear();
+        assert_eq!(
+            c.renaming_palette.as_ref().map(|(i, n, _, _)| (*i, n.as_str())),
+            Some((1, before[1].name.as_str()))
+        );
+        assert!(c.takes_keys());
+        assert_eq!(c.palettes.list(), before, "menu does not rename until edit");
+        let name_at = pos2(100., 150.);
+        let more = Rect::from_min_size(pos2(500., 130.), vec2(30., 44.));
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (frame, events) in
+            [vec![], vec![], vec![Event::Text("Skin tones".into())], vec![enter], vec![]].into_iter().enumerate()
+        {
+            let mut output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1. + frame as f64 / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter().clone();
+                    c.palette_name_field(ui, &painter, 1, &before[1], name_at, more, 15., Color32::WHITE);
+                },
+            );
+            output.textures_delta.clear();
         }
-        let after=c.palettes.list();assert_eq!(after[1].name,"Skin tones");assert_eq!(after[1].colors,before[1].colors);
-        assert_eq!(after[0],before[0]);assert_eq!(c.palettes.default_palette(),1);assert!(c.renaming_palette.is_none());
-        assert_eq!(Palettes::open(file.to_string_lossy().into_owned()).list(),after);let _=std::fs::remove_file(&file);
+        let after = c.palettes.list();
+        assert_eq!(after[1].name, "Skin tones");
+        assert_eq!(after[1].colors, before[1].colors);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(c.palettes.default_palette(), 1);
+        assert!(c.renaming_palette.is_none());
+        assert_eq!(Palettes::open(file.to_string_lossy().into_owned()).list(), after);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
     fn desktop_perceptual_image_png_and_native_palette_note_modal_owner() {
         use egui::{Event, Key, Modifiers, RawInput};
         let file = std::env::temp_dir().join(format!(
-            "desktop-perceptual-palette-{}-{}.json",std::process::id(),
+            "desktop-perceptual-palette-{}-{}.json",
+            std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let palettes = Palettes::open(file.to_string_lossy().into_owned());
         let mut colours = Colours { palettes, ..Colours::default() };
         colours.palettes.choose_default(1);
         let mut rgba = Vec::new();
-        for b in 0..31u8 { for _ in 0..10 { rgba.extend([0xCC,0x20,b,255]); }}
-        rgba.extend([0,0x10,0xEE,255]);rgba.extend([0,0xFF,0,0]);
-        let mut bytes=Vec::new();
+        for b in 0..31u8 {
+            for _ in 0..10 {
+                rgba.extend([0xCC, 0x20, b, 255]);
+            }
+        }
+        rgba.extend([0, 0x10, 0xEE, 255]);
+        rgba.extend([0, 0xFF, 0, 0]);
+        let mut bytes = Vec::new();
         {
-            let mut encoder=png::Encoder::new(&mut bytes,(rgba.len()/4)as u32,1);
+            let mut encoder = png::Encoder::new(&mut bytes, (rgba.len() / 4) as u32, 1);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
-            let mut writer=encoder.write_header().unwrap();
+            let mut writer = encoder.write_header().unwrap();
             writer.write_image_data(&rgba).unwrap();
         }
         // Actual desktop action owner: bounded PNG decoder and new core
         // path, not a mocked swatch result or changed default picker.
         colours.palette_from_picture_perceptual(&bytes);
-        let list=colours.palettes.list();assert_eq!(list.len(),3);
-        assert_eq!(colours.palettes.default_palette(),1);
+        let list = colours.palettes.list();
+        assert_eq!(list.len(), 3);
+        assert_eq!(colours.palettes.default_palette(), 1);
         assert!(list[2].colors.contains(&Some(0x0010EE)));
         assert!(!list[2].colors.contains(&Some(0x00FF00)));
 
-        colours.mode=Mode::Palettes;
+        colours.mode = Mode::Palettes;
         colours.begin_palette_note(2);
-        assert!(colours.modal()&&colours.takes_keys());
-        colours.palette_note.as_mut().unwrap().text="Unsaved draft".into();
-        let ctx=egui::Context::default();crate::look::install_fonts(&ctx);
-        let rect=Rect::from_min_size(Pos2::ZERO,vec2(800.,600.));
-        let mut output=ctx.clone().run_ui(RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+        assert!(colours.modal() && colours.takes_keys());
+        colours.palette_note.as_mut().unwrap().text = "Unsaved draft".into();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let mut output = ctx.clone().run_ui(RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             colours.palette_note_dialog(ui.ctx());
         });
         output.textures_delta.clear();
-        let mut output=ctx.clone().run_ui(RawInput{
-            screen_rect:Some(rect),events:vec![Event::Key{key:Key::Escape,physical_key:Some(Key::Escape),
-                pressed:true,repeat:false,modifiers:Modifiers::NONE}],..Default::default()
-        },|ui|{colours.palette_note_dialog(ui.ctx());});
+        let mut output = ctx.clone().run_ui(
+            RawInput {
+                screen_rect: Some(rect),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                colours.palette_note_dialog(ui.ctx());
+            },
+        );
         output.textures_delta.clear();
         assert!(colours.palette_note.is_none());
-        assert_eq!(colours.palettes.note_draft(2).unwrap().note(),"");
+        assert_eq!(colours.palettes.note_draft(2).unwrap().note(), "");
         colours.begin_palette_note(2);
-        colours.palette_note.as_mut().unwrap().text="Actual artist annotation".into();
-        colours.save_palette_note();assert!(!colours.modal());
-        assert_eq!(colours.palettes.note_draft(2).unwrap().note(),"Actual artist annotation");
-        let reopen=Palettes::open(file.to_string_lossy().into_owned());
-        assert_eq!(reopen.list(),list);assert_eq!(reopen.default_palette(),1);
-        assert_eq!(reopen.note_draft(2).unwrap().note(),"Actual artist annotation");
-        let _=std::fs::remove_file(file);
+        colours.palette_note.as_mut().unwrap().text = "Actual artist annotation".into();
+        colours.save_palette_note();
+        assert!(!colours.modal());
+        assert_eq!(colours.palettes.note_draft(2).unwrap().note(), "Actual artist annotation");
+        let reopen = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopen.list(), list);
+        assert_eq!(reopen.default_palette(), 1);
+        assert_eq!(reopen.note_draft(2).unwrap().note(), "Actual artist annotation");
+        let _ = std::fs::remove_file(file);
     }
 
     /// Let go, the pinched disc springs to where it settles in about a third of a second, at any

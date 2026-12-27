@@ -287,8 +287,8 @@ fn clear_pair_fits(parts: &[Part<'_>]) -> bool {
         let format = texture.format();
         let (block_w, block_h) = format.block_dimensions();
         let size = texture.size().mip_level_size(mip, texture.dimension()).physical_size(format);
-        let blocks = u64::from(size.width.checked_div(block_w)?)
-            .checked_mul(u64::from(size.height.checked_div(block_h)?))?;
+        let blocks =
+            u64::from(size.width.checked_div(block_w)?).checked_mul(u64::from(size.height.checked_div(block_h)?))?;
         let bytes = blocks.checked_mul(u64::from(format.block_copy_size(None)?))?;
         if bytes == 0 {
             return None;
@@ -1396,9 +1396,13 @@ mod tests {
     fn a_texture_of_many_layers_is_cleared_a_few_dozen_parts_a_command_buffer() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         gpu.emulate_stale_textures(StaleTextures::Cleared);
-        let counts = || (gpu.stale.clear_submits.load(Ordering::Relaxed),
-            gpu.stale.parts_cleared.load(Ordering::Relaxed),
-            gpu.stale.clear_encoders.load(Ordering::Relaxed));
+        let counts = || {
+            (
+                gpu.stale.clear_submits.load(Ordering::Relaxed),
+                gpu.stale.parts_cleared.load(Ordering::Relaxed),
+                gpu.stale.clear_encoders.load(Ordering::Relaxed),
+            )
+        };
         let (layers, levels) = (70u32, 9u32);
         let parts = u64::from(layers * levels);
         let encoders = parts.div_ceil(CLEARS_A_SUBMIT as u64);
@@ -1459,12 +1463,21 @@ mod tests {
                 });
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
                     wgpu::TexelCopyBufferInfo {
                         buffer: &buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(size.height) }
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: Some(size.height),
+                        },
                     },
-                    size
+                    size,
                 );
                 gpu.queue.submit([encoder.finish()]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
@@ -1481,18 +1494,24 @@ mod tests {
         let mut views = Vec::new();
         for (apart, submits) in [(true, 5), (false, 3)] {
             gpu.clear_textures_apart(apart);
-            let count = || (gpu.texture_clears_sent(), gpu.stale.parts_cleared.load(Ordering::Relaxed), gpu.stale.clear_encoders.load(Ordering::Relaxed));
+            let count = || {
+                (
+                    gpu.texture_clears_sent(),
+                    gpu.stale.parts_cleared.load(Ordering::Relaxed),
+                    gpu.stale.clear_encoders.load(Ordering::Relaxed),
+                )
+            };
             let before = count();
             let texture = gpu.texture(&desc);
             let after = count();
-            assert_eq!((after.0-before.0,after.1-before.1,after.2-before.2),(submits,130,5));
+            assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (submits, 130, 5));
             let parts = parts_of(&texture);
             assert!(clear_pair_fits(parts.get(..64).unwrap()));
             assert!(!clear_pair_fits(parts.get(..32).unwrap()));
             assert!(!clear_pair_fits(&parts));
             let zero = read_all(&texture);
-            assert_eq!(zero.len(), (16*16+8*8)*65*4);
-            assert!(zero.iter().all(|&b| b==0));
+            assert_eq!(zero.len(), (16 * 16 + 8 * 8) * 65 * 4);
+            assert!(zero.iter().all(|&b| b == 0));
             let mut expected = Vec::new();
             for mip in 0..desc.mip_level_count {
                 let level = desc.mip_level_size(mip).unwrap();
@@ -1500,12 +1519,19 @@ mod tests {
                 for layer in 0..level.depth_or_array_layers {
                     let bytes = row * level.height;
                     if layer % 5 == 0 || layer == level.depth_or_array_layers - 1 {
-                        let mixed = (0..bytes).map(|i| if i % 7 == 0 { 0 } else { ((i+layer*13+mip*31)%251) as u8 }).collect::<Vec<_>>();
+                        let mixed = (0..bytes)
+                            .map(|i| if i % 7 == 0 { 0 } else { ((i + layer * 13 + mip * 31) % 251) as u8 })
+                            .collect::<Vec<_>>();
                         gpu.write_texture(
-                            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip,
-                                origin: wgpu::Origin3d { x:0,y:0,z:layer }, aspect: wgpu::TextureAspect::All },
-                            &mixed, wgpu::TexelCopyBufferLayout { offset:0, bytes_per_row:Some(row), rows_per_image:None },
-                            wgpu::Extent3d { depth_or_array_layers:1, ..level }
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &texture,
+                                mip_level: mip,
+                                origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &mixed,
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+                            wgpu::Extent3d { depth_or_array_layers: 1, ..level },
                         );
                         expected.extend_from_slice(&mixed);
                     } else {
@@ -1527,13 +1553,14 @@ mod tests {
         // repeat the same real 512 RGBA8 subresource for a probe of storage.
         let wide = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("clear pair bytes boundary"),
-            size: wgpu::Extent3d { width:512,height:512,depth_or_array_layers:1 },
-            mip_level_count:1, ..desc.clone()
+            size: wgpu::Extent3d { width: 512, height: 512, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            ..desc.clone()
         });
-        assert!(!clear_pair_fits(&vec![(&wide,0,0);33]));
+        assert!(!clear_pair_fits(&vec![(&wide, 0, 0); 33]));
         gpu.clear_textures_apart(false);
         gpu.emulate_stale_textures(StaleTextures::Fresh);
-        assert_eq!(gpu.errors(),0);
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// Textures made together, as a smudge window's new tiles are, are cleared in one submission,

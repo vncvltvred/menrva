@@ -218,7 +218,7 @@ mod tests {
             Affine::scale(0.0),
             Affine::scale(1e-9), // determinant below engine inverse limit
             Affine::scale(1e20), // f32 determinant overflow
-            Affine::scale(1e7), // inverse determinant below engine inverse limit
+            Affine::scale(1e7),  // inverse determinant below engine inverse limit
             Affine { c: 0.125, ..Affine::IDENTITY },
             Affine { d: -1.125, ..Affine::IDENTITY },
             Affine { b: f32::NAN, ..Affine::IDENTITY },

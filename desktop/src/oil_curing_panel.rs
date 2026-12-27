@@ -5,25 +5,42 @@
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use menrva_core::{
+    oil_curing::{
+        Advance, DEPTH_CELLS, Environment, Error, Film, Formulation, Inventory, MAX_DEPTH, MAX_TEMPERATURE_C,
+        MIN_DEPTH, MIN_TEMPERATURE_C, Medium, OilFamily, Rheology, Summary, TICKS_PER_MODEL_HOUR, WorkingStage,
+    },
     tr,
-    oil_curing::{Advance, DEPTH_CELLS, Environment, Error, Film, Formulation,
-        Inventory, MAX_DEPTH, MAX_TEMPERATURE_C, MIN_DEPTH, MIN_TEMPERATURE_C,
-        Medium, OilFamily, Rheology, Summary, TICKS_PER_MODEL_HOUR, WorkingStage},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum Sample { A, B }
+pub(crate) enum Sample {
+    A,
+    B,
+}
 impl Sample {
-    fn label(self) -> &'static str { match self {Self::A=>"A",Self::B=>"B"} }
+    fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Target { Both, A, B }
+enum Target {
+    Both,
+    A,
+    B,
+}
 impl Target {
     fn includes(self, sample: Sample) -> bool {
-        matches!(self,Self::Both) || matches!((self,sample),(Self::A,Sample::A)|(Self::B,Sample::B))
+        matches!(self, Self::Both) || matches!((self, sample), (Self::A, Sample::A) | (Self::B, Sample::B))
     }
-    fn label(self)-> &'static str {
-        match self {Self::Both=>tr("Both"),Self::A=>"A",Self::B=>"B"}
+    fn label(self) -> &'static str {
+        match self {
+            Self::Both => tr("Both"),
+            Self::A => "A",
+            Self::B => "B",
+        }
     }
 }
 
@@ -39,43 +56,71 @@ pub(crate) struct SettingProposal {
     film: Film,
 }
 impl SettingProposal {
-    fn new(sample:Sample,film:Film)->Self { Self{sample,film} }
-    pub fn target_fixed_q16(self)->u16 {
-        (self.film.summary().average_network.clamp(0.0,1.0)*f64::from(u16::MAX)).floor() as u16
+    fn new(sample: Sample, film: Film) -> Self {
+        Self { sample, film }
     }
-    pub fn surface_workability(self)->f64 { self.film.summary().surface.workability }
-    pub fn pickup_hint(self)->f64 { self.film.summary().surface.pickup_hint }
-    pub fn model_ticks(self)->u64 { self.film.ticks() }
-    pub fn formulation(self)->Formulation { self.film.formulation() }
-    pub fn depth(self)->f64 { self.film.depth() }
+    pub fn target_fixed_q16(self) -> u16 {
+        (self.film.summary().average_network.clamp(0.0, 1.0) * f64::from(u16::MAX)).floor() as u16
+    }
+    pub fn surface_workability(self) -> f64 {
+        self.film.summary().surface.workability
+    }
+    pub fn pickup_hint(self) -> f64 {
+        self.film.summary().surface.pickup_hint
+    }
+    pub fn model_ticks(self) -> u64 {
+        self.film.ticks()
+    }
+    pub fn formulation(self) -> Formulation {
+        self.film.formulation()
+    }
+    pub fn depth(self) -> f64 {
+        self.film.depth()
+    }
 
     /// Pure arithmetic only. The caller owns the actual finite channel
     /// and must still stage its exact mobile->fixed custody transaction.
     /// Converting to an absolute target rather than a fraction of the
     /// remainder makes the same target idempotent, with no rewetting.
-    pub fn mobile_to_fixed(self,mobile:u16,fixed:u16)->Option<u16>{
-        let total=u64::from(mobile)+u64::from(fixed);
-        if total>u64::from(u16::MAX) {return None}
-        let target=total*u64::from(self.target_fixed_q16())/u64::from(u16::MAX);
-        let delta=target.saturating_sub(u64::from(fixed)).min(u64::from(mobile));
+    pub fn mobile_to_fixed(self, mobile: u16, fixed: u16) -> Option<u16> {
+        let total = u64::from(mobile) + u64::from(fixed);
+        if total > u64::from(u16::MAX) {
+            return None;
+        }
+        let target = total * u64::from(self.target_fixed_q16()) / u64::from(u16::MAX);
+        let delta = target.saturating_sub(u64::from(fixed)).min(u64::from(mobile));
         u16::try_from(delta).ok()
     }
 
-    fn receipt(self)->String{
-        let formulation=self.formulation();
-        let s=self.film.summary();
-        let example=self.mobile_to_fixed(u16::MAX,0).unwrap_or_default();
-        format!("{} {}\n{}: {} / {}\n{}: {:.3}\n{}: {} ({:.3} {})\n{}: {:.8}\n{}: {}/65535\n{}: {:.8}\n{}: {:.8}\n{}: {}\n{}",
-            tr("Illustrative setting proposal from study"),self.sample.label(),
-            tr("Formulation"),tr(formulation.oil.label()),tr(formulation.medium.label()),
-            tr("Virtual film depth"),self.depth(),
-            tr("Explicit model ticks"),self.model_ticks(),self.film.model_hours(),tr("model hours"),
-            tr("Mean network fraction"),s.average_network,
-            tr("Conservative fixed target"),self.target_fixed_q16(),
-            tr("Surface workability hint"),self.surface_workability(),
-            tr("Surface pickup hint"),self.pickup_hint(),
-            tr("Example fixed units from a fully mobile 65535-unit channel"),example,
-            tr("No artwork or material layer changed. No physical curing history is asserted."))
+    fn receipt(self) -> String {
+        let formulation = self.formulation();
+        let s = self.film.summary();
+        let example = self.mobile_to_fixed(u16::MAX, 0).unwrap_or_default();
+        format!(
+            "{} {}\n{}: {} / {}\n{}: {:.3}\n{}: {} ({:.3} {})\n{}: {:.8}\n{}: {}/65535\n{}: {:.8}\n{}: {:.8}\n{}: {}\n{}",
+            tr("Illustrative setting proposal from study"),
+            self.sample.label(),
+            tr("Formulation"),
+            tr(formulation.oil.label()),
+            tr(formulation.medium.label()),
+            tr("Virtual film depth"),
+            self.depth(),
+            tr("Explicit model ticks"),
+            self.model_ticks(),
+            self.film.model_hours(),
+            tr("model hours"),
+            tr("Mean network fraction"),
+            s.average_network,
+            tr("Conservative fixed target"),
+            self.target_fixed_q16(),
+            tr("Surface workability hint"),
+            self.surface_workability(),
+            tr("Surface pickup hint"),
+            self.pickup_hint(),
+            tr("Example fixed units from a fully mobile 65535-unit channel"),
+            example,
+            tr("No artwork or material layer changed. No physical curing history is asserted.")
+        )
     }
 }
 
@@ -87,28 +132,32 @@ struct Setup {
     conditioning: f64,
 }
 impl Setup {
-    fn fresh(depth:f64)->Self{
-        Self{formulation:Formulation::default(),depth,oxygen:0.0,conditioning:0.5}
+    fn fresh(depth: f64) -> Self {
+        Self { formulation: Formulation::default(), depth, oxygen: 0.0, conditioning: 0.5 }
     }
-    fn film(self)->Result<Film,Error>{
-        Film::new(self.formulation,self.depth,self.oxygen,self.conditioning)
+    fn film(self) -> Result<Film, Error> {
+        Film::new(self.formulation, self.depth, self.oxygen, self.conditioning)
     }
-    fn show(&mut self,ui:&mut Ui,id:Sample){
-        egui::ComboBox::from_id_salt(("curing oil",id)).selected_text(tr(self.formulation.oil.label()))
-            .show_ui(ui,|ui|{
-                for oil in OilFamily::ALL{
-                    ui.selectable_value(&mut self.formulation.oil,oil,tr(oil.label()));
+    fn show(&mut self, ui: &mut Ui, id: Sample) {
+        egui::ComboBox::from_id_salt(("curing oil", id)).selected_text(tr(self.formulation.oil.label())).show_ui(
+            ui,
+            |ui| {
+                for oil in OilFamily::ALL {
+                    ui.selectable_value(&mut self.formulation.oil, oil, tr(oil.label()));
                 }
-            });
-        egui::ComboBox::from_id_salt(("curing medium",id)).selected_text(tr(self.formulation.medium.label()))
-            .show_ui(ui,|ui|{
-                for medium in Medium::ALL{
-                    ui.selectable_value(&mut self.formulation.medium,medium,tr(medium.label()));
+            },
+        );
+        egui::ComboBox::from_id_salt(("curing medium", id)).selected_text(tr(self.formulation.medium.label())).show_ui(
+            ui,
+            |ui| {
+                for medium in Medium::ALL {
+                    ui.selectable_value(&mut self.formulation.medium, medium, tr(medium.label()));
                 }
-            });
-        number(ui,tr("Virtual film depth"),&mut self.depth,MIN_DEPTH..=MAX_DEPTH,0.05);
-        number(ui,tr("Starting oxygen activity"),&mut self.oxygen,0.0..=1.0,0.01);
-        number(ui,tr("Starting conditioning proxy"),&mut self.conditioning,0.0..=1.0,0.01);
+            },
+        );
+        number(ui, tr("Virtual film depth"), &mut self.depth, MIN_DEPTH..=MAX_DEPTH, 0.05);
+        number(ui, tr("Starting oxygen activity"), &mut self.oxygen, 0.0..=1.0, 0.01);
+        number(ui, tr("Starting conditioning proxy"), &mut self.conditioning, 0.0..=1.0, 0.01);
     }
 }
 
@@ -116,41 +165,52 @@ impl Setup {
 /// retained material. No edit here advances time or changes a saved cohort.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BoundaryExchangeDraft {
-    exposure:f64,
-    independent:bool,
-    volatile:f64,
-    conditioning:f64,
-    #[cfg(test)] independence_rect:Option<Rect>,
+    exposure: f64,
+    independent: bool,
+    volatile: f64,
+    conditioning: f64,
+    #[cfg(test)]
+    independence_rect: Option<Rect>,
 }
 impl Default for BoundaryExchangeDraft {
-    fn default()->Self {
-        let e=Environment::default();
-        Self {exposure:e.exposure(),independent:false,volatile:e.volatile_exchange(),
-            conditioning:e.conditioning_exchange(),#[cfg(test)] independence_rect:None}
+    fn default() -> Self {
+        let e = Environment::default();
+        Self {
+            exposure: e.exposure(),
+            independent: false,
+            volatile: e.volatile_exchange(),
+            conditioning: e.conditioning_exchange(),
+            #[cfg(test)]
+            independence_rect: None,
+        }
     }
 }
 impl BoundaryExchangeDraft {
-    pub(crate) fn environment(self,temperature:f64,rh:f64,oxygen:f64)->Result<Environment,Error>{
+    pub(crate) fn environment(self, temperature: f64, rh: f64, oxygen: f64) -> Result<Environment, Error> {
         if self.independent {
-            Environment::new_independent(temperature,rh,oxygen,self.exposure,self.volatile,self.conditioning)
+            Environment::new_independent(temperature, rh, oxygen, self.exposure, self.volatile, self.conditioning)
         } else {
-            Environment::new(temperature,rh,oxygen,self.exposure)
+            Environment::new(temperature, rh, oxygen, self.exposure)
         }
     }
-    pub(crate) fn show(&mut self,ui:&mut Ui,mut control:impl FnMut(&mut Ui,&str,&mut f64)){
-        let label=if self.independent{tr("Oxygen exchange factor (0–1)")}else{tr("Exposed surface factor (0–1)")};
-        control(ui,label,&mut self.exposure);
-        let response=ui.checkbox(&mut self.independent,tr("Independent boundary exchange"));
-        #[cfg(test)] {self.independence_rect=Some(response.rect);}
+    pub(crate) fn show(&mut self, ui: &mut Ui, mut control: impl FnMut(&mut Ui, &str, &mut f64)) {
+        let label =
+            if self.independent { tr("Oxygen exchange factor (0–1)") } else { tr("Exposed surface factor (0–1)") };
+        control(ui, label, &mut self.exposure);
+        let response = ui.checkbox(&mut self.independent, tr("Independent boundary exchange"));
+        #[cfg(test)]
+        {
+            self.independence_rect = Some(response.rect);
+        }
         // Opening independent control starts from the exact linked values;
         // returning to linked mode uses the common/oxygen factor.
-        if response.changed()&&self.independent{
-            self.volatile=self.exposure;
-            self.conditioning=self.exposure;
+        if response.changed() && self.independent {
+            self.volatile = self.exposure;
+            self.conditioning = self.exposure;
         }
-        if self.independent{
-            control(ui,tr("Volatile loss factor (0–1)"),&mut self.volatile);
-            control(ui,tr("Humidity conditioning factor (0–1)"),&mut self.conditioning);
+        if self.independent {
+            control(ui, tr("Volatile loss factor (0–1)"), &mut self.volatile);
+            control(ui, tr("Humidity conditioning factor (0–1)"), &mut self.conditioning);
             ui.small(tr("Virtual boundary hypotheses only. Zero closes external exchange for that process, not trapped oxygen or internal reactions. No real airflow or barrier prediction."));
         }
     }
@@ -158,144 +218,232 @@ impl BoundaryExchangeDraft {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Climate {
-    temperature_c:f64,
-    rh:f64,
-    oxygen:f64,
-    boundary:BoundaryExchangeDraft,
+    temperature_c: f64,
+    rh: f64,
+    oxygen: f64,
+    boundary: BoundaryExchangeDraft,
 }
-impl Default for Climate{
-    fn default()->Self{
-        let e=Environment::default();
-        Self{temperature_c:e.temperature_c(),rh:e.relative_humidity(),oxygen:e.oxygen_activity(),
-            boundary:BoundaryExchangeDraft::default()}
+impl Default for Climate {
+    fn default() -> Self {
+        let e = Environment::default();
+        Self {
+            temperature_c: e.temperature_c(),
+            rh: e.relative_humidity(),
+            oxygen: e.oxygen_activity(),
+            boundary: BoundaryExchangeDraft::default(),
+        }
     }
 }
-impl Climate{
-    fn environment(self)->Result<Environment,Error>{
-        self.boundary.environment(self.temperature_c,self.rh,self.oxygen)
+impl Climate {
+    fn environment(self) -> Result<Environment, Error> {
+        self.boundary.environment(self.temperature_c, self.rh, self.oxygen)
     }
-    fn show(&mut self,ui:&mut Ui){
-        number(ui,tr("Temperature hypothesis (°C)"),&mut self.temperature_c,MIN_TEMPERATURE_C..=MAX_TEMPERATURE_C,0.25);
-        number(ui,tr("Relative humidity (0–1)"),&mut self.rh,0.0..=1.0,0.01);
-        number(ui,tr("Ambient oxygen activity (0–1)"),&mut self.oxygen,0.0..=1.0,0.01);
-        self.boundary.show(ui,|ui,label,value|number(ui,label,value,0.0..=1.0,0.01));
+    fn show(&mut self, ui: &mut Ui) {
+        number(
+            ui,
+            tr("Temperature hypothesis (°C)"),
+            &mut self.temperature_c,
+            MIN_TEMPERATURE_C..=MAX_TEMPERATURE_C,
+            0.25,
+        );
+        number(ui, tr("Relative humidity (0–1)"), &mut self.rh, 0.0..=1.0, 0.01);
+        number(ui, tr("Ambient oxygen activity (0–1)"), &mut self.oxygen, 0.0..=1.0, 0.01);
+        self.boundary.show(ui, |ui, label, value| number(ui, label, value, 0.0..=1.0, 0.01));
     }
 }
-fn number(ui:&mut Ui,label:&str,value:&mut f64,range:std::ops::RangeInclusive<f64>,speed:f64){
-    ui.horizontal_wrapped(|ui|{
+fn number(ui: &mut Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64) {
+    ui.horizontal_wrapped(|ui| {
         ui.label(label);
         ui.add(egui::DragValue::new(value).range(range).speed(speed).max_decimals(3));
     });
 }
-#[derive(Clone,Copy,Default)]
-struct CardAction{
-    reset:bool,
-    proposal:Option<SettingProposal>,
+#[derive(Clone, Copy, Default)]
+struct CardAction {
+    reset: bool,
+    proposal: Option<SettingProposal>,
 }
 struct Study {
-    setup:Setup,
-    climate:Climate,
-    film:Option<Film>,
-    last:Option<Advance>,
-    error:Option<String>,
-    #[cfg(test)] reset_rect:Option<Rect>,
-    #[cfg(test)] proposal_rect:Option<Rect>,
+    setup: Setup,
+    climate: Climate,
+    film: Option<Film>,
+    last: Option<Advance>,
+    error: Option<String>,
+    #[cfg(test)]
+    reset_rect: Option<Rect>,
+    #[cfg(test)]
+    proposal_rect: Option<Rect>,
 }
-impl Study{
-    fn new(depth:f64)->Self{
-        let setup=Setup::fresh(depth);
-        let (film,error)=match setup.film(){Ok(f)=>(Some(f),None),Err(e)=>(None,Some(e.to_string()))};
-        Self{setup,climate:Climate::default(),film,last:None,error,
-            #[cfg(test)] reset_rect:None,#[cfg(test)] proposal_rect:None}
-    }
-    fn advanced(&self,ticks:u32)->Result<(Film,Advance),Error>{
-        let mut f=self.film.ok_or(Error::InvalidState)?;
-        let step=f.advance(self.climate.environment()?,ticks)?;
-        Ok((f,step))
-    }
-    fn install(&mut self,step:(Film,Advance)){
-        self.film=Some(step.0);self.last=Some(step.1);self.error=None;
-    }
-    fn reset(&mut self)->bool{
-        match self.setup.film(){
-            Ok(f)=>{self.film=Some(f);self.last=None;self.error=None;true}
-            Err(e)=>{self.error=Some(e.to_string());false}
+impl Study {
+    fn new(depth: f64) -> Self {
+        let setup = Setup::fresh(depth);
+        let (film, error) = match setup.film() {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Self {
+            setup,
+            climate: Climate::default(),
+            film,
+            last: None,
+            error,
+            #[cfg(test)]
+            reset_rect: None,
+            #[cfg(test)]
+            proposal_rect: None,
         }
     }
-    fn card(&mut self,ui:&mut Ui,id:Sample)->CardAction{
-        let mut result=CardAction::default();
-        ui.group(|ui|{
-            ui.heading(format!("{} {}",tr("Film"),id.label()));
+    fn advanced(&self, ticks: u32) -> Result<(Film, Advance), Error> {
+        let mut f = self.film.ok_or(Error::InvalidState)?;
+        let step = f.advance(self.climate.environment()?, ticks)?;
+        Ok((f, step))
+    }
+    fn install(&mut self, step: (Film, Advance)) {
+        self.film = Some(step.0);
+        self.last = Some(step.1);
+        self.error = None;
+    }
+    fn reset(&mut self) -> bool {
+        match self.setup.film() {
+            Ok(f) => {
+                self.film = Some(f);
+                self.last = None;
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        }
+    }
+    fn card(&mut self, ui: &mut Ui, id: Sample) -> CardAction {
+        let mut result = CardAction::default();
+        ui.group(|ui| {
+            ui.heading(format!("{} {}", tr("Film"), id.label()));
             // Draft source identity and future climate are independent of the
             // actual current film. Neither checkbox/edit mutates model time.
-            egui::CollapsingHeader::new(tr("New sample setup")).id_salt(("curing setup",id))
-                .default_open(true).show(ui,|ui|{
-                    self.setup.show(ui,id);
-                    let reset=ui.button(format!("{} {}",tr("Reset film"),id.label()));
-                    #[cfg(test)] {self.reset_rect=Some(reset.rect);}
-                    if reset.clicked(){result.reset=self.reset();}
-                });
-            egui::CollapsingHeader::new(tr("Next advance conditions")).id_salt(("curing climate",id))
-                .default_open(true).show(ui,|ui|self.climate.show(ui));
-            if let Some(error)=&self.error {ui.label(error);}
+            egui::CollapsingHeader::new(tr("New sample setup")).id_salt(("curing setup", id)).default_open(true).show(
+                ui,
+                |ui| {
+                    self.setup.show(ui, id);
+                    let reset = ui.button(format!("{} {}", tr("Reset film"), id.label()));
+                    #[cfg(test)]
+                    {
+                        self.reset_rect = Some(reset.rect);
+                    }
+                    if reset.clicked() {
+                        result.reset = self.reset();
+                    }
+                },
+            );
+            egui::CollapsingHeader::new(tr("Next advance conditions"))
+                .id_salt(("curing climate", id))
+                .default_open(true)
+                .show(ui, |ui| self.climate.show(ui));
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
             ui.separator();
-            let Some(film)=self.film else{ui.label(tr("Reset a valid sample to begin."));return};
-            let actual=film.formulation();
-            ui.label(format!("{} / {}",tr(actual.oil.label()),tr(actual.medium.label())));
-            ui.monospace(format!("{} {:.2}  ·  {} {:.3}  ·  {} {}",tr("Actual depth"),film.depth(),
-                tr("Model hours"),film.model_hours(),tr("Ticks"),film.ticks()));
-            if actual!=self.setup.formulation || (film.depth()-self.setup.depth).abs()>1.0e-12{
+            let Some(film) = self.film else {
+                ui.label(tr("Reset a valid sample to begin."));
+                return;
+            };
+            let actual = film.formulation();
+            ui.label(format!("{} / {}", tr(actual.oil.label()), tr(actual.medium.label())));
+            ui.monospace(format!(
+                "{} {:.2}  ·  {} {:.3}  ·  {} {}",
+                tr("Actual depth"),
+                film.depth(),
+                tr("Model hours"),
+                film.model_hours(),
+                tr("Ticks"),
+                film.ticks()
+            ));
+            if actual != self.setup.formulation || (film.depth() - self.setup.depth).abs() > 1.0e-12 {
                 ui.small(tr("New setup is a draft; Reset film is required to replace this sample."));
             }
-            let summary=film.summary();
+            let summary = film.summary();
             ui.strong(stage(summary.stage));
-            depth_plot(ui,&film);
-            endpoints(ui,summary);
-            inventory(ui,summary.inventory);
-            if let Some(last)=self.last{
-                ui.small(format!("{}: {} {} · {} {:.6} · {} {:.6} · {} {:.6} / {:.6}",
-                    tr("Last advance"),last.ticks,tr("ticks"),tr("Network gain"),last.network_gain,
-                    tr("Oxygen consumed"),last.oxygen_consumed,
-                    tr("Oxygen supplied / released"),last.oxygen_supplied,last.oxygen_released));
-                ui.small(format!("{}: {:.6}",tr("Volatile tracer emitted"),last.volatile_emitted));
+            depth_plot(ui, &film);
+            endpoints(ui, summary);
+            inventory(ui, summary.inventory);
+            if let Some(last) = self.last {
+                ui.small(format!(
+                    "{}: {} {} · {} {:.6} · {} {:.6} · {} {:.6} / {:.6}",
+                    tr("Last advance"),
+                    last.ticks,
+                    tr("ticks"),
+                    tr("Network gain"),
+                    last.network_gain,
+                    tr("Oxygen consumed"),
+                    last.oxygen_consumed,
+                    tr("Oxygen supplied / released"),
+                    last.oxygen_supplied,
+                    last.oxygen_released
+                ));
+                ui.small(format!("{}: {:.6}", tr("Volatile tracer emitted"), last.volatile_emitted));
             }
-            let prepare=ui.button(format!("{} {}",tr("Prepare setting target from film"),id.label()));
-            #[cfg(test)] {self.proposal_rect=Some(prepare.rect);}
-            if prepare.clicked(){result.proposal=Some(SettingProposal::new(id,film));}
+            let prepare = ui.button(format!("{} {}", tr("Prepare setting target from film"), id.label()));
+            #[cfg(test)]
+            {
+                self.proposal_rect = Some(prepare.rect);
+            }
+            if prepare.clicked() {
+                result.proposal = Some(SettingProposal::new(id, film));
+            }
         });
         result
     }
 }
 
-pub(crate) struct CuringPanel{
-    samples:[Study;2],
-    target:Target,
-    prepared:Option<SettingProposal>,
-    status:Option<String>,
-    #[cfg(test)] day_rect:Option<Rect>,
+pub(crate) struct CuringPanel {
+    samples: [Study; 2],
+    target: Target,
+    prepared: Option<SettingProposal>,
+    status: Option<String>,
+    #[cfg(test)]
+    day_rect: Option<Rect>,
 }
-impl Default for CuringPanel{
-    fn default()->Self{
-        Self{samples:[Study::new(0.5),Study::new(4.0)],target:Target::Both,prepared:None,status:None,
-            #[cfg(test)] day_rect:None}
+impl Default for CuringPanel {
+    fn default() -> Self {
+        Self {
+            samples: [Study::new(0.5), Study::new(4.0)],
+            target: Target::Both,
+            prepared: None,
+            status: None,
+            #[cfg(test)]
+            day_rect: None,
+        }
     }
 }
-impl CuringPanel{
-    fn advance(&mut self,ticks:u32){
-        let [a,b]=&mut self.samples;
+impl CuringPanel {
+    fn advance(&mut self, ticks: u32) {
+        let [a, b] = &mut self.samples;
         // An explicitly paired advance is staged atomically. On refusal
         // neither sample advances; the previous prepared proposal survives.
-        let next_a=if self.target.includes(Sample::A){a.advanced(ticks).map(Some)}else{Ok(None)};
-        let next_b=if self.target.includes(Sample::B){b.advanced(ticks).map(Some)}else{Ok(None)};
-        match (next_a,next_b){
-            (Ok(a_next),Ok(b_next))=>{
-                if let Some(n)=a_next{a.install(n);}
-                if let Some(n)=b_next{b.install(n);}
-                if self.prepared.is_some_and(|p|self.target.includes(p.sample)){self.prepared=None;}
-                self.status=Some(format!("{} {} {} · {}",tr("Advanced"),ticks,tr("explicit model ticks"),self.target.label()));
+        let next_a = if self.target.includes(Sample::A) { a.advanced(ticks).map(Some) } else { Ok(None) };
+        let next_b = if self.target.includes(Sample::B) { b.advanced(ticks).map(Some) } else { Ok(None) };
+        match (next_a, next_b) {
+            (Ok(a_next), Ok(b_next)) => {
+                if let Some(n) = a_next {
+                    a.install(n);
+                }
+                if let Some(n) = b_next {
+                    b.install(n);
+                }
+                if self.prepared.is_some_and(|p| self.target.includes(p.sample)) {
+                    self.prepared = None;
+                }
+                self.status = Some(format!(
+                    "{} {} {} · {}",
+                    tr("Advanced"),
+                    ticks,
+                    tr("explicit model ticks"),
+                    self.target.label()
+                ));
             }
-            (Err(e),_)|(_,Err(e))=>{
-                self.status=Some(format!("{}: {e}",tr("No sample advanced")));
+            (Err(e), _) | (_, Err(e)) => {
+                self.status = Some(format!("{}: {e}", tr("No sample advanced")));
             }
         }
     }
@@ -303,324 +451,459 @@ impl CuringPanel{
     /// The only return value is the explicit transient sample-derived target
     /// on its Prepare button. Until the actual layer owner admits a separate
     /// user action, this return has no effect on artwork or transport.
-    pub(crate) fn show(&mut self,ui:&mut Ui)->Option<SettingProposal>{
+    pub(crate) fn show(&mut self, ui: &mut Ui) -> Option<SettingProposal> {
         ui.heading(tr("Oil Curing Studio"));
         ui.small(tr("Two independent depth-resolved virtual oil films. Oxidative network formation, dissolved oxygen, volatile loss and workability are separate. No measured chemical constants, real drying advice or automatic time advancement."));
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Advance target"));
-            for target in [Target::Both,Target::A,Target::B]{
-                ui.selectable_value(&mut self.target,target,target.label());
+            for target in [Target::Both, Target::A, Target::B] {
+                ui.selectable_value(&mut self.target, target, target.label());
             }
         });
-        ui.horizontal_wrapped(|ui|{
-            if ui.button(tr("Advance 1 model tick (7.5 min)")).clicked(){self.advance(1);}
-            if ui.button(tr("Advance 1 model hour")).clicked(){self.advance(TICKS_PER_MODEL_HOUR);}
-            let day=ui.button(tr("Advance 1 model day"));
-            #[cfg(test)] {self.day_rect=Some(day.rect);}
-            if day.clicked(){self.advance(24*TICKS_PER_MODEL_HOUR);}
-            if ui.button(tr("Advance 7 model days")).clicked(){self.advance(7*24*TICKS_PER_MODEL_HOUR);}
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Advance 1 model tick (7.5 min)")).clicked() {
+                self.advance(1);
+            }
+            if ui.button(tr("Advance 1 model hour")).clicked() {
+                self.advance(TICKS_PER_MODEL_HOUR);
+            }
+            let day = ui.button(tr("Advance 1 model day"));
+            #[cfg(test)]
+            {
+                self.day_rect = Some(day.rect);
+            }
+            if day.clicked() {
+                self.advance(24 * TICKS_PER_MODEL_HOUR);
+            }
+            if ui.button(tr("Advance 7 model days")).clicked() {
+                self.advance(7 * 24 * TICKS_PER_MODEL_HOUR);
+            }
         });
-        if let Some(s)=&self.status{ui.small(s);}
-        ui.small(tr("Time is explicitly simulated, not the time spent in the app or away from it. Setup drafts require Reset film. Next-advance conditions act only when you advance. Samples are local to this open study."));
-        let mut cards=[CardAction::default();2];
-        if ui.available_width()>=800.0{
-            ui.columns(2,|cols|{
-                let [left,right]=cols else{return};
-                let [a,b]=&mut self.samples;
-                let [ra,rb]=&mut cards;
-                *ra=a.card(left,Sample::A);
-                *rb=b.card(right,Sample::B);
-            });
-        }else{
-            let [a,b]=&mut self.samples;
-            let [ra,rb]=&mut cards;
-            *ra=a.card(ui,Sample::A);
-            ui.separator();
-            *rb=b.card(ui,Sample::B);
+        if let Some(s) = &self.status {
+            ui.small(s);
         }
-        let mut emitted=None;
-        for (sample,action) in [Sample::A,Sample::B].into_iter().zip(cards){
-            if action.reset && self.prepared.is_some_and(|p|p.sample==sample){self.prepared=None;}
-            if let Some(proposal)=action.proposal{
-                self.prepared=Some(proposal);
-                emitted=Some(proposal);
+        ui.small(tr("Time is explicitly simulated, not the time spent in the app or away from it. Setup drafts require Reset film. Next-advance conditions act only when you advance. Samples are local to this open study."));
+        let mut cards = [CardAction::default(); 2];
+        if ui.available_width() >= 800.0 {
+            ui.columns(2, |cols| {
+                let [left, right] = cols else { return };
+                let [a, b] = &mut self.samples;
+                let [ra, rb] = &mut cards;
+                *ra = a.card(left, Sample::A);
+                *rb = b.card(right, Sample::B);
+            });
+        } else {
+            let [a, b] = &mut self.samples;
+            let [ra, rb] = &mut cards;
+            *ra = a.card(ui, Sample::A);
+            ui.separator();
+            *rb = b.card(ui, Sample::B);
+        }
+        let mut emitted = None;
+        for (sample, action) in [Sample::A, Sample::B].into_iter().zip(cards) {
+            if action.reset && self.prepared.is_some_and(|p| p.sample == sample) {
+                self.prepared = None;
+            }
+            if let Some(proposal) = action.proposal {
+                self.prepared = Some(proposal);
+                emitted = Some(proposal);
             }
         }
         ui.separator();
         ui.label(tr("Optional artistic setting proposal (not an application)"));
-        if let Some(proposal)=self.prepared{
+        if let Some(proposal) = self.prepared {
             ui.monospace(proposal.receipt());
-            if ui.button(tr("Copy setting proposal")).clicked(){ui.ctx().copy_text(proposal.receipt());}
-            if ui.button(tr("Clear prepared proposal")).clicked(){self.prepared=None;}
-        }else{ui.small(tr("Prepare a sample target explicitly. No chemical timeline is assigned to existing Live Oil or ordinary paint layers."));}
+            if ui.button(tr("Copy setting proposal")).clicked() {
+                ui.ctx().copy_text(proposal.receipt());
+            }
+            if ui.button(tr("Clear prepared proposal")).clicked() {
+                self.prepared = None;
+            }
+        } else {
+            ui.small(tr("Prepare a sample target explicitly. No chemical timeline is assigned to existing Live Oil or ordinary paint layers."));
+        }
         ui.small(tr("Depth and inventories are virtual units; oxygen activity is not the literal percentage in air. Every modeled network reaction is conserved separately from tracer evaporation. Humidity changes a reversible conditioning hint, not a calibrated hydrolysis or curing rate. No chemical identity, pigment spectrum or real safe handling time is predicted."));
         emitted
     }
 }
 
-fn stage(s:WorkingStage)-> &'static str{
-    match s{
-        WorkingStage::Open=>tr("Open · model working state"),
-        WorkingStage::Tacky=>tr("Tacky · model working state"),
-        WorkingStage::SurfaceSet=>tr("Surface set · deeper film not through-set"),
-        WorkingStage::ThroughSet=>tr("Through-set · model endpoint"),
+fn stage(s: WorkingStage) -> &'static str {
+    match s {
+        WorkingStage::Open => tr("Open · model working state"),
+        WorkingStage::Tacky => tr("Tacky · model working state"),
+        WorkingStage::SurfaceSet => tr("Surface set · deeper film not through-set"),
+        WorkingStage::ThroughSet => tr("Through-set · model endpoint"),
     }
 }
 
-fn endpoints(ui:&mut Ui,s:Summary){
-    fn line(ui:&mut Ui,label:&str,r:Rheology){
-        ui.monospace(format!("{}: {} {:.3}  ·  {} {:.3}  ·  {} {:.3}",
-            label,tr("workability"),r.workability,tr("yield hint"),r.yield_resistance,tr("tack"),r.tack));
+fn endpoints(ui: &mut Ui, s: Summary) {
+    fn line(ui: &mut Ui, label: &str, r: Rheology) {
+        ui.monospace(format!(
+            "{}: {} {:.3}  ·  {} {:.3}  ·  {} {:.3}",
+            label,
+            tr("workability"),
+            r.workability,
+            tr("yield hint"),
+            r.yield_resistance,
+            tr("tack"),
+            r.tack
+        ));
     }
-    line(ui,tr("Surface"),s.surface);
-    line(ui,tr("Backing side"),s.deepest);
-    ui.monospace(format!("{} {:.3}  ·  {} {:.3}  ·  {} {:.3}",
-        tr("Mean network"),s.average_network,tr("Deep network"),s.deepest_network,
-        tr("Conditioning proxy"),s.conditioning));
+    line(ui, tr("Surface"), s.surface);
+    line(ui, tr("Backing side"), s.deepest);
+    ui.monospace(format!(
+        "{} {:.3}  ·  {} {:.3}  ·  {} {:.3}",
+        tr("Mean network"),
+        s.average_network,
+        tr("Deep network"),
+        s.deepest_network,
+        tr("Conditioning proxy"),
+        s.conditioning
+    ));
 }
-fn inventory(ui:&mut Ui,i:Inventory){
-    ui.collapsing(tr("Conservation ledger"),|ui|{
-        ui.monospace(format!("{} {:.7}",tr("Binder-site inventory"),i.binder_sites));
-        ui.monospace(format!("{}: {:.7} + {:.7} − {:.7} − {:.7} = {:.7}",
+fn inventory(ui: &mut Ui, i: Inventory) {
+    ui.collapsing(tr("Conservation ledger"), |ui| {
+        ui.monospace(format!("{} {:.7}", tr("Binder-site inventory"), i.binder_sites));
+        ui.monospace(format!(
+            "{}: {:.7} + {:.7} − {:.7} − {:.7} = {:.7}",
             tr("Oxygen start + supplied − released − consumed = dissolved"),
-            i.initial_oxygen,i.oxygen_in,i.oxygen_out,i.oxygen_consumed,i.oxygen_remaining));
-        ui.monospace(format!("{}: {:.7} − {:.7} = {:.7}",tr("Volatile start − emitted = retained"),
-            i.initial_volatile,i.volatile_emitted,i.volatile_remaining));
-        ui.monospace(format!("{} {:+.3e} / {:+.3e}",tr("Balance residuals (oxygen / volatile)"),
-            i.oxygen_balance_error(),i.volatile_balance_error()));
+            i.initial_oxygen,
+            i.oxygen_in,
+            i.oxygen_out,
+            i.oxygen_consumed,
+            i.oxygen_remaining
+        ));
+        ui.monospace(format!(
+            "{}: {:.7} − {:.7} = {:.7}",
+            tr("Volatile start − emitted = retained"),
+            i.initial_volatile,
+            i.volatile_emitted,
+            i.volatile_remaining
+        ));
+        ui.monospace(format!(
+            "{} {:+.3e} / {:+.3e}",
+            tr("Balance residuals (oxygen / volatile)"),
+            i.oxygen_balance_error(),
+            i.volatile_balance_error()
+        ));
     });
 }
 
 /// Actual eight depth bins and exact material fraction bars plus oxygen and
 /// workability curves. Numeric tooltips and different curve glyphs avoid
 /// requiring color discrimination. Colors are chart keys, never paint colors.
-fn depth_plot(ui:&mut Ui,film:&Film){
+fn depth_plot(ui: &mut Ui, film: &Film) {
     ui.small(tr("Surface ↓ backing · binder sites (left) / oxygen & workability (right)"));
-    let dark=ui.visuals().dark_mode;
-    let binder=[Color32::from_rgb(194,166,105),Color32::from_rgb(176,114,92),
-        Color32::from_rgb(82,144,138),Color32::from_gray(137)];
-    ui.horizontal_wrapped(|ui|{
-        for (color,label) in binder.into_iter().zip([tr("U mobile"),tr("P intermediate"),tr("N network"),tr("X other")]){
-            let (r,_)=ui.allocate_exact_size(vec2(11.,11.),Sense::hover());
-            ui.painter().rect_filled(r,1,color);
+    let dark = ui.visuals().dark_mode;
+    let binder = [
+        Color32::from_rgb(194, 166, 105),
+        Color32::from_rgb(176, 114, 92),
+        Color32::from_rgb(82, 144, 138),
+        Color32::from_gray(137),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (color, label) in
+            binder.into_iter().zip([tr("U mobile"), tr("P intermediate"), tr("N network"), tr("X other")])
+        {
+            let (r, _) = ui.allocate_exact_size(vec2(11., 11.), Sense::hover());
+            ui.painter().rect_filled(r, 1, color);
             ui.small(label);
         }
     });
-    let oxygen=if dark{Color32::from_rgb(126,197,232)}else{Color32::from_rgb(36,100,146)};
-    let work=ui.visuals().text_color();
-    let tracer=if dark{Color32::from_rgb(222,163,105)}else{Color32::from_rgb(142,87,30)};
-    let has_volatile=film.inventory().initial_volatile>0.0;
-    ui.horizontal_wrapped(|ui|{
-        ui.colored_label(oxygen,tr("○ Oxygen"));
-        ui.colored_label(work,tr("□ Workability"));
-        if has_volatile{ui.colored_label(tracer,tr("+ Volatile tracer (raw)"));}
+    let oxygen = if dark { Color32::from_rgb(126, 197, 232) } else { Color32::from_rgb(36, 100, 146) };
+    let work = ui.visuals().text_color();
+    let tracer = if dark { Color32::from_rgb(222, 163, 105) } else { Color32::from_rgb(142, 87, 30) };
+    let has_volatile = film.inventory().initial_volatile > 0.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(oxygen, tr("○ Oxygen"));
+        ui.colored_label(work, tr("□ Workability"));
+        if has_volatile {
+            ui.colored_label(tracer, tr("+ Volatile tracer (raw)"));
+        }
     });
-    let width=ui.available_width().min(520.0);
-    if width<90.0{
-        for (i,c) in film.cells().iter().enumerate(){
-            ui.monospace(format!("{} N {:.3} O₂ {:.3}",i+1,c.network,c.oxygen));
+    let width = ui.available_width().min(520.0);
+    if width < 90.0 {
+        for (i, c) in film.cells().iter().enumerate() {
+            ui.monospace(format!("{} N {:.3} O₂ {:.3}", i + 1, c.network, c.oxygen));
         }
         return;
     }
-    let (rect,response)=ui.allocate_exact_size(vec2(width,196.0),Sense::hover());
-    let p=ui.painter_at(rect);
-    let inner=rect.shrink2(vec2(6.0,8.0));
-    let middle=inner.left()+inner.width()*0.48;
-    let left=Rect::from_min_max(inner.min,pos2(middle-5.0,inner.bottom()));
-    let right=Rect::from_min_max(pos2(middle+5.0,inner.top()),inner.max);
-    let bg=ui.visuals().faint_bg_color;
-    let border=ui.visuals().weak_text_color();
-    for frame in [left,right]{
-        p.rect_filled(frame,1,bg);
-        p.rect_stroke(frame,1,Stroke::new(0.6,border),StrokeKind::Inside);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 196.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let inner = rect.shrink2(vec2(6.0, 8.0));
+    let middle = inner.left() + inner.width() * 0.48;
+    let left = Rect::from_min_max(inner.min, pos2(middle - 5.0, inner.bottom()));
+    let right = Rect::from_min_max(pos2(middle + 5.0, inner.top()), inner.max);
+    let bg = ui.visuals().faint_bg_color;
+    let border = ui.visuals().weak_text_color();
+    for frame in [left, right] {
+        p.rect_filled(frame, 1, bg);
+        p.rect_stroke(frame, 1, Stroke::new(0.6, border), StrokeKind::Inside);
     }
-    for fraction in [0.25_f32,0.5,0.75]{
-        let x=right.left()+right.width()*fraction;
-        p.line_segment([pos2(x,right.top()),pos2(x,right.bottom())],Stroke::new(0.5,border));
+    for fraction in [0.25_f32, 0.5, 0.75] {
+        let x = right.left() + right.width() * fraction;
+        p.line_segment([pos2(x, right.top()), pos2(x, right.bottom())], Stroke::new(0.5, border));
     }
-    let height=inner.height()/DEPTH_CELLS as f32;
-    let mut previous:Option<[egui::Pos2;3]>=None;
-    for (i,c) in film.cells().iter().enumerate(){
-        let y=inner.top()+(i as f32+0.5)*height;
-        let mut x=left.left();
-        for (val,color) in [c.unreacted,c.intermediate,c.network,c.non_network].into_iter().zip(binder){
-            let end=(x+left.width()*val as f32).min(left.right());
-            if end>x{
-                p.rect_filled(Rect::from_min_max(pos2(x,y-height*0.39),pos2(end,y+height*0.39)),0,color);
-                x=end;
+    let height = inner.height() / DEPTH_CELLS as f32;
+    let mut previous: Option<[egui::Pos2; 3]> = None;
+    for (i, c) in film.cells().iter().enumerate() {
+        let y = inner.top() + (i as f32 + 0.5) * height;
+        let mut x = left.left();
+        for (val, color) in [c.unreacted, c.intermediate, c.network, c.non_network].into_iter().zip(binder) {
+            let end = (x + left.width() * val as f32).min(left.right());
+            if end > x {
+                p.rect_filled(Rect::from_min_max(pos2(x, y - height * 0.39), pos2(end, y + height * 0.39)), 0, color);
+                x = end;
             }
         }
-        let Some(r)=film.rheology_at(i)else{return};
-        let pt=|v:f64|pos2(right.left()+right.width()*(v as f32).clamp(0.0,1.0),y);
-        let points=[pt(c.oxygen),pt(r.workability),pt(c.volatile)];
-        if let Some(before)=previous{
-            let [ao,aw,av]=before;let [bo,bw,bv]=points;
-            p.line_segment([ao,bo],Stroke::new(1.6,oxygen));
-            p.line_segment([aw,bw],Stroke::new(1.4,work));
-            if has_volatile{p.line_segment([av,bv],Stroke::new(1.3,tracer));}
+        let Some(r) = film.rheology_at(i) else { return };
+        let pt = |v: f64| pos2(right.left() + right.width() * (v as f32).clamp(0.0, 1.0), y);
+        let points = [pt(c.oxygen), pt(r.workability), pt(c.volatile)];
+        if let Some(before) = previous {
+            let [ao, aw, av] = before;
+            let [bo, bw, bv] = points;
+            p.line_segment([ao, bo], Stroke::new(1.6, oxygen));
+            p.line_segment([aw, bw], Stroke::new(1.4, work));
+            if has_volatile {
+                p.line_segment([av, bv], Stroke::new(1.3, tracer));
+            }
         }
-        let [op,wp,vp]=points;
-        p.circle_stroke(op,3.0,Stroke::new(1.5,oxygen));
-        p.rect_stroke(Rect::from_center_size(wp,vec2(5.0,5.0)),0,Stroke::new(1.5,work),StrokeKind::Inside);
-        if has_volatile{
-            p.line_segment([vp-vec2(3.0,0.0),vp+vec2(3.0,0.0)],Stroke::new(1.5,tracer));
-            p.line_segment([vp-vec2(0.0,3.0),vp+vec2(0.0,3.0)],Stroke::new(1.5,tracer));
+        let [op, wp, vp] = points;
+        p.circle_stroke(op, 3.0, Stroke::new(1.5, oxygen));
+        p.rect_stroke(Rect::from_center_size(wp, vec2(5.0, 5.0)), 0, Stroke::new(1.5, work), StrokeKind::Inside);
+        if has_volatile {
+            p.line_segment([vp - vec2(3.0, 0.0), vp + vec2(3.0, 0.0)], Stroke::new(1.5, tracer));
+            p.line_segment([vp - vec2(0.0, 3.0), vp + vec2(0.0, 3.0)], Stroke::new(1.5, tracer));
         }
-        previous=Some(points);
+        previous = Some(points);
     }
-    let font=FontId::proportional(11.0);
-    p.text(pos2(right.left(),rect.bottom()),Align2::LEFT_BOTTOM,"0",font.clone(),work);
-    p.text(pos2(right.right(),rect.bottom()),Align2::RIGHT_BOTTOM,"1",font,work);
-    if let Some(at)=response.hover_pos(){
-        let i=((at.y-inner.top())/height).floor().clamp(0.0,(DEPTH_CELLS-1)as f32)as usize;
-        if let (Some(c),Some(r))=(film.cells().get(i),film.rheology_at(i)){
-            let _=response.on_hover_text(format!("{} {} / {}\nU {:.6}  P {:.6}  N {:.6}  X {:.6}\n{} {:.6}  {} {:.6}  {} {:.6}",
-                tr("Depth bin"),i+1,DEPTH_CELLS,c.unreacted,c.intermediate,c.network,c.non_network,
-                tr("Oxygen"),c.oxygen,tr("Workability"),r.workability,tr("Volatile"),c.volatile));
+    let font = FontId::proportional(11.0);
+    p.text(pos2(right.left(), rect.bottom()), Align2::LEFT_BOTTOM, "0", font.clone(), work);
+    p.text(pos2(right.right(), rect.bottom()), Align2::RIGHT_BOTTOM, "1", font, work);
+    if let Some(at) = response.hover_pos() {
+        let i = ((at.y - inner.top()) / height).floor().clamp(0.0, (DEPTH_CELLS - 1) as f32) as usize;
+        if let (Some(c), Some(r)) = (film.cells().get(i), film.rheology_at(i)) {
+            let _ = response.on_hover_text(format!(
+                "{} {} / {}\nU {:.6}  P {:.6}  N {:.6}  X {:.6}\n{} {:.6}  {} {:.6}  {} {:.6}",
+                tr("Depth bin"),
+                i + 1,
+                DEPTH_CELLS,
+                c.unreacted,
+                c.intermediate,
+                c.network,
+                c.non_network,
+                tr("Oxygen"),
+                c.oxygen,
+                tr("Workability"),
+                r.workability,
+                tr("Volatile"),
+                c.volatile
+            ));
         }
     }
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    use egui::{Context,Event,Modifiers,PointerButton,Pos2,RawInput};
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
     #[test]
-    fn native_curing_explicit_paired_time_plot_proposal_reset_and_no_auto(){
-        let ctx=Context::default();crate::look::install_fonts(&ctx);
-        let mut panel=CuringPanel::default();
-        let mut time=0.0;
-        let mut frame=|p:&mut CuringPanel,events:Vec<Event>|{
-            time+=1.0/60.0;
-            let mut proposal=None;
-            let mut out=ctx.run_ui(RawInput{
-                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1600.,1200.))),
-                time:Some(time),events,..Default::default()
-            },|ui|{proposal=p.show(ui);});
+    fn native_curing_explicit_paired_time_plot_proposal_reset_and_no_auto() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut panel = CuringPanel::default();
+        let mut time = 0.0;
+        let mut frame = |p: &mut CuringPanel, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let mut proposal = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 1200.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    proposal = p.show(ui);
+                },
+            );
             out.textures_delta.clear();
-            (proposal,out.shapes)
+            (proposal, out.shapes)
         };
-        for _ in 0..4{assert!(frame(&mut panel,Vec::new()).0.is_none());}
-        let [a,b]=&panel.samples;assert_eq!(a.film.unwrap().ticks(),0);assert_eq!(b.film.unwrap().ticks(),0);
-        let press=|at,pressed|vec![Event::PointerMoved(at),Event::PointerButton{
-            pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE
-        }];
-        for _ in 0..3{
-            let at=panel.day_rect.unwrap().center();
-            assert!(frame(&mut panel,press(at,true)).0.is_none());
-            assert!(frame(&mut panel,press(at,false)).0.is_none());
-            frame(&mut panel,Vec::new());
+        for _ in 0..4 {
+            assert!(frame(&mut panel, Vec::new()).0.is_none());
         }
-        let [a,b]=&panel.samples;
-        let mut expected_a=Setup::fresh(0.5).film().unwrap();
-        let mut expected_b=Setup::fresh(4.0).film().unwrap();
-        expected_a.advance(Environment::default(),3*24*TICKS_PER_MODEL_HOUR).unwrap();
-        expected_b.advance(Environment::default(),3*24*TICKS_PER_MODEL_HOUR).unwrap();
-        assert_eq!(a.film.unwrap().encode(),expected_a.encode());
-        assert_eq!(b.film.unwrap().encode(),expected_b.encode());
-        assert_eq!(b.film.unwrap().summary().stage,WorkingStage::SurfaceSet);
-        assert!(a.film.unwrap().summary().deepest_network>b.film.unwrap().summary().deepest_network+0.25);
-        let (no,shapes)=frame(&mut panel,Vec::new());assert!(no.is_none());
-        fn lines(s:&egui::Shape)->usize{
-            match s {egui::Shape::Vec(v)=>v.iter().map(lines).sum(),egui::Shape::LineSegment{..}=>1,_=>0}
+        let [a, b] = &panel.samples;
+        assert_eq!(a.film.unwrap().ticks(), 0);
+        assert_eq!(b.film.unwrap().ticks(), 0);
+        let press = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        for _ in 0..3 {
+            let at = panel.day_rect.unwrap().center();
+            assert!(frame(&mut panel, press(at, true)).0.is_none());
+            assert!(frame(&mut panel, press(at, false)).0.is_none());
+            frame(&mut panel, Vec::new());
         }
-        assert!(shapes.iter().map(|s|lines(&s.shape)).sum::<usize>()>=28,"actual two depth curves drawn for both samples");
-        let [a,_]=&panel.samples;let at=a.proposal_rect.unwrap().center();
-        assert!(frame(&mut panel,press(at,true)).0.is_none());
-        let p=frame(&mut panel,press(at,false)).0.expect("actual Prepare button returns typed study target");
-        assert_eq!(p.sample,Sample::A);
-        assert_eq!(p.model_ticks(),expected_a.ticks());
-        assert_eq!(p.target_fixed_q16(),(expected_a.summary().average_network*65535.0).floor()as u16);
-        assert_eq!(p.surface_workability(),expected_a.summary().surface.workability);
-        assert_eq!(p.pickup_hint(),expected_a.summary().surface.pickup_hint);
-        for total in [0_u16,1,10,117,1000,65535] {
-            for fixed in [0,total/2,total]{
-                let mobile=total-fixed;let moved=p.mobile_to_fixed(mobile,fixed).unwrap();
-                assert!(moved<=mobile);
-                assert_eq!(p.mobile_to_fixed(mobile-moved,fixed+moved),Some(0),"absolute target, not repeat fraction");
+        let [a, b] = &panel.samples;
+        let mut expected_a = Setup::fresh(0.5).film().unwrap();
+        let mut expected_b = Setup::fresh(4.0).film().unwrap();
+        expected_a.advance(Environment::default(), 3 * 24 * TICKS_PER_MODEL_HOUR).unwrap();
+        expected_b.advance(Environment::default(), 3 * 24 * TICKS_PER_MODEL_HOUR).unwrap();
+        assert_eq!(a.film.unwrap().encode(), expected_a.encode());
+        assert_eq!(b.film.unwrap().encode(), expected_b.encode());
+        assert_eq!(b.film.unwrap().summary().stage, WorkingStage::SurfaceSet);
+        assert!(a.film.unwrap().summary().deepest_network > b.film.unwrap().summary().deepest_network + 0.25);
+        let (no, shapes) = frame(&mut panel, Vec::new());
+        assert!(no.is_none());
+        fn lines(s: &egui::Shape) -> usize {
+            match s {
+                egui::Shape::Vec(v) => v.iter().map(lines).sum(),
+                egui::Shape::LineSegment { .. } => 1,
+                _ => 0,
             }
         }
-        assert_eq!(p.mobile_to_fixed(65535,1),None);
+        assert!(
+            shapes.iter().map(|s| lines(&s.shape)).sum::<usize>() >= 28,
+            "actual two depth curves drawn for both samples"
+        );
+        let [a, _] = &panel.samples;
+        let at = a.proposal_rect.unwrap().center();
+        assert!(frame(&mut panel, press(at, true)).0.is_none());
+        let p = frame(&mut panel, press(at, false)).0.expect("actual Prepare button returns typed study target");
+        assert_eq!(p.sample, Sample::A);
+        assert_eq!(p.model_ticks(), expected_a.ticks());
+        assert_eq!(p.target_fixed_q16(), (expected_a.summary().average_network * 65535.0).floor() as u16);
+        assert_eq!(p.surface_workability(), expected_a.summary().surface.workability);
+        assert_eq!(p.pickup_hint(), expected_a.summary().surface.pickup_hint);
+        for total in [0_u16, 1, 10, 117, 1000, 65535] {
+            for fixed in [0, total / 2, total] {
+                let mobile = total - fixed;
+                let moved = p.mobile_to_fixed(mobile, fixed).unwrap();
+                assert!(moved <= mobile);
+                assert_eq!(
+                    p.mobile_to_fixed(mobile - moved, fixed + moved),
+                    Some(0),
+                    "absolute target, not repeat fraction"
+                );
+            }
+        }
+        assert_eq!(p.mobile_to_fixed(65535, 1), None);
         // Draft and climate changes alone cannot reroll or advance either film.
-        let [a,_]=&mut panel.samples;a.setup.depth=1.0;a.climate.rh=0.8;
-        frame(&mut panel,Vec::new());
-        let [a,b]=&panel.samples;
-        assert_eq!(a.film.unwrap().encode(),expected_a.encode());
-        assert_eq!(b.film.unwrap().encode(),expected_b.encode());
-        let at=a.reset_rect.unwrap().center();
-        frame(&mut panel,press(at,true));frame(&mut panel,press(at,false));frame(&mut panel,Vec::new());
-        let [a,b]=&panel.samples;
-        assert_eq!(a.film.unwrap().depth(),1.0);
-        assert_eq!(a.film.unwrap().ticks(),0);
-        assert_eq!(b.film.unwrap().encode(),expected_b.encode());
-        assert!(panel.prepared.is_none(),"reset invalidates only that sample's prepared proposal");
+        let [a, _] = &mut panel.samples;
+        a.setup.depth = 1.0;
+        a.climate.rh = 0.8;
+        frame(&mut panel, Vec::new());
+        let [a, b] = &panel.samples;
+        assert_eq!(a.film.unwrap().encode(), expected_a.encode());
+        assert_eq!(b.film.unwrap().encode(), expected_b.encode());
+        let at = a.reset_rect.unwrap().center();
+        frame(&mut panel, press(at, true));
+        frame(&mut panel, press(at, false));
+        frame(&mut panel, Vec::new());
+        let [a, b] = &panel.samples;
+        assert_eq!(a.film.unwrap().depth(), 1.0);
+        assert_eq!(a.film.unwrap().ticks(), 0);
+        assert_eq!(b.film.unwrap().encode(), expected_b.encode());
+        assert!(panel.prepared.is_none(), "reset invalidates only that sample's prepared proposal");
     }
 
     #[test]
-    fn native_independent_boundary_widget_starts_linked_and_edits_only_future_environment(){
-        let ctx=Context::default();
-        let mut draft=BoundaryExchangeDraft{exposure:0.375,..BoundaryExchangeDraft::default()};
-        let mut time=0.0;
-        let mut frame=|d:&mut BoundaryExchangeDraft,events:Vec<Event>|{
-            time+=1./60.;
-            let mut output=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(800.,600.))),
-                time:Some(time),events,..Default::default()},|ui|{
-                d.show(ui,|ui,label,value|number(ui,label,value,0.0..=1.0,0.01));
-            });
+    fn native_independent_boundary_widget_starts_linked_and_edits_only_future_environment() {
+        let ctx = Context::default();
+        let mut draft = BoundaryExchangeDraft { exposure: 0.375, ..BoundaryExchangeDraft::default() };
+        let mut time = 0.0;
+        let mut frame = |d: &mut BoundaryExchangeDraft, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    d.show(ui, |ui, label, value| number(ui, label, value, 0.0..=1.0, 0.01));
+                },
+            );
             // This test inspects the actual widgets without installing a painter.
             output.textures_delta.clear();
         };
-        let click=|at,pressed|vec![Event::PointerMoved(at),Event::PointerButton{
-            pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}];
-        for _ in 0..3{let _=frame(&mut draft,Vec::new());}
-        let linked=draft.environment(20.,0.75,1.).unwrap();
-        let at=draft.independence_rect.unwrap().center();
-        let _=frame(&mut draft,click(at,true));let _=frame(&mut draft,click(at,false));
+        let click = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        for _ in 0..3 {
+            let _ = frame(&mut draft, Vec::new());
+        }
+        let linked = draft.environment(20., 0.75, 1.).unwrap();
+        let at = draft.independence_rect.unwrap().center();
+        let _ = frame(&mut draft, click(at, true));
+        let _ = frame(&mut draft, click(at, false));
         assert!(draft.independent);
-        assert_eq!(draft.environment(20.,0.75,1.).unwrap(),linked);
-        draft.exposure=0.;draft.volatile=1.;draft.conditioning=0.;
-        let _=frame(&mut draft,Vec::new());
-        let opened=draft.environment(20.,0.75,1.).unwrap();
-        assert_eq!((opened.oxygen_exchange(),opened.volatile_exchange(),opened.conditioning_exchange()),(0.,1.,0.));
-        let mut panel=CuringPanel::default();
-        let before=panel.samples[0].film.unwrap();
-        panel.samples[0].setup.formulation.medium=Medium::VolatileBearing;
+        assert_eq!(draft.environment(20., 0.75, 1.).unwrap(), linked);
+        draft.exposure = 0.;
+        draft.volatile = 1.;
+        draft.conditioning = 0.;
+        let _ = frame(&mut draft, Vec::new());
+        let opened = draft.environment(20., 0.75, 1.).unwrap();
+        assert_eq!(
+            (opened.oxygen_exchange(), opened.volatile_exchange(), opened.conditioning_exchange()),
+            (0., 1., 0.)
+        );
+        let mut panel = CuringPanel::default();
+        let before = panel.samples[0].film.unwrap();
+        panel.samples[0].setup.formulation.medium = Medium::VolatileBearing;
         assert!(panel.samples[0].reset());
-        let fresh=panel.samples[0].film.unwrap();
-        assert_ne!(before,fresh);
-        panel.samples[0].climate.rh=0.75;
-        panel.samples[0].climate.boundary=draft;
-        let second=panel.samples[1].film;
-        let cg=panel.samples[0].climate.environment().unwrap();
-        assert_eq!(cg,opened);
-        assert_eq!(panel.samples[0].film,Some(fresh));
-        panel.target=Target::A;panel.advance(8*72);
-        let f=panel.samples[0].film.unwrap();
-        assert!(f.inventory().volatile_emitted>0.0);
-        assert_eq!(f.summary().average_network,0.0);
-        assert_eq!(f.summary().conditioning,0.5);
-        assert_eq!(panel.samples[1].film,second);
+        let fresh = panel.samples[0].film.unwrap();
+        assert_ne!(before, fresh);
+        panel.samples[0].climate.rh = 0.75;
+        panel.samples[0].climate.boundary = draft;
+        let second = panel.samples[1].film;
+        let cg = panel.samples[0].climate.environment().unwrap();
+        assert_eq!(cg, opened);
+        assert_eq!(panel.samples[0].film, Some(fresh));
+        panel.target = Target::A;
+        panel.advance(8 * 72);
+        let f = panel.samples[0].film.unwrap();
+        assert!(f.inventory().volatile_emitted > 0.0);
+        assert_eq!(f.summary().average_network, 0.0);
+        assert_eq!(f.summary().conditioning, 0.5);
+        assert_eq!(panel.samples[1].film, second);
 
-        let at=draft.independence_rect.unwrap().center();
-        let _=frame(&mut draft,click(at,true));let _=frame(&mut draft,click(at,false));
+        let at = draft.independence_rect.unwrap().center();
+        let _ = frame(&mut draft, click(at, true));
+        let _ = frame(&mut draft, click(at, false));
         assert!(!draft.independent);
-        let closed=draft.environment(20.,0.75,1.).unwrap();
-        assert_eq!((closed.oxygen_exchange(),closed.volatile_exchange(),closed.conditioning_exchange()),(0.,0.,0.));
+        let closed = draft.environment(20., 0.75, 1.).unwrap();
+        assert_eq!(
+            (closed.oxygen_exchange(), closed.volatile_exchange(), closed.conditioning_exchange()),
+            (0., 0., 0.)
+        );
     }
 
     #[test]
-    fn curing_pair_refusal_is_atomic_and_proposal_depends_on_network_not_volatile(){
-        let mut p=CuringPanel::default();
+    fn curing_pair_refusal_is_atomic_and_proposal_depends_on_network_not_volatile() {
+        let mut p = CuringPanel::default();
         p.advance(8);
-        let a=p.samples[0].film.unwrap();let b=p.samples[1].film.unwrap();
-        p.samples[1].climate.temperature_c=f64::NAN;
+        let a = p.samples[0].film.unwrap();
+        let b = p.samples[1].film.unwrap();
+        p.samples[1].climate.temperature_c = f64::NAN;
         p.advance(8);
-        assert_eq!(p.samples[0].film,Some(a));assert_eq!(p.samples[1].film,Some(b));
-        let mut film=Film::new(Formulation{oil:OilFamily::LinseedLike,medium:Medium::VolatileBearing},0.5,0.0,0.5).unwrap();
-        film.advance(Environment::new(20.0,0.5,0.0,1.0).unwrap(),24*8).unwrap();
-        assert!(film.summary().surface.workability<1.0);
-        assert!(film.inventory().volatile_emitted>0.0);
-        let proposal=SettingProposal::new(Sample::B,film);
-        assert_eq!(proposal.target_fixed_q16(),0,"volatile setting alone is not network");
+        assert_eq!(p.samples[0].film, Some(a));
+        assert_eq!(p.samples[1].film, Some(b));
+        let mut film =
+            Film::new(Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing }, 0.5, 0.0, 0.5)
+                .unwrap();
+        film.advance(Environment::new(20.0, 0.5, 0.0, 1.0).unwrap(), 24 * 8).unwrap();
+        assert!(film.summary().surface.workability < 1.0);
+        assert!(film.inventory().volatile_emitted > 0.0);
+        let proposal = SettingProposal::new(Sample::B, film);
+        assert_eq!(proposal.target_fixed_q16(), 0, "volatile setting alone is not network");
     }
 }

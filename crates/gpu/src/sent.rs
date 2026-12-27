@@ -197,10 +197,20 @@ struct FlightProbeRow {
 
 impl FlightProbeRow {
     fn new(kind: FlightProbeKind, guarded: bool, site: Option<FlightSite>, at: &'static Location<'static>) -> Self {
-        Self { kind, guarded, site, calls: 0, total_us: 0, max_us: 0, long: 0, max_at: at, clear: ClearShape::default() }
+        Self {
+            kind,
+            guarded,
+            site,
+            calls: 0,
+            total_us: 0,
+            max_us: 0,
+            long: 0,
+            max_at: at,
+            clear: ClearShape::default(),
+        }
     }
 
-    fn observe(&mut self, us: u64, at: &'static Location<'static>, clear_shape: Option<(usize,usize)>) {
+    fn observe(&mut self, us: u64, at: &'static Location<'static>, clear_shape: Option<(usize, usize)>) {
         self.calls = self.calls.saturating_add(1);
         self.total_us = self.total_us.saturating_add(us);
         self.long = self.long.saturating_add(u64::from(us >= 5000));
@@ -208,8 +218,8 @@ impl FlightProbeRow {
             self.max_us = us;
             self.max_at = at;
         }
-        if let Some((buffers,parts)) = clear_shape {
-            self.clear.record(buffers,parts);
+        if let Some((buffers, parts)) = clear_shape {
+            self.clear.record(buffers, parts);
         }
     }
 }
@@ -225,12 +235,19 @@ impl FlightProbeBook {
         Self { thread, rows: Vec::new(), native_sites: Vec::new() }
     }
 
-    fn record(&mut self, kind: FlightProbeKind, guarded: bool, elapsed: Duration, at: &'static Location<'static>, clear_shape: Option<(usize,usize)>) {
+    fn record(
+        &mut self,
+        kind: FlightProbeKind,
+        guarded: bool,
+        elapsed: Duration,
+        at: &'static Location<'static>,
+        clear_shape: Option<(usize, usize)>,
+    ) {
         let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         // At most two rows per finite stage, regardless of thread life.
         Self::record_row(&mut self.rows, kind, guarded, None, us, at, clear_shape);
         if kind == FlightProbeKind::NativeSubmit {
-            self.record_native_site(guarded, (at.file(),at.line(),at.column()), us, at);
+            self.record_native_site(guarded, (at.file(), at.line(), at.column()), us, at);
         }
     }
 
@@ -239,16 +256,28 @@ impl FlightProbeBook {
         // sites continue to accrue their own counts after the cap.
         let site = if self.native_sites.iter().any(|r| r.guarded == guarded && r.site == Some(candidate))
             || self.native_sites.iter().filter(|r| r.site.is_some()).count() < FLIGHT_SUBMIT_SITE_MAX
-        { Some(candidate) } else { None };
+        {
+            Some(candidate)
+        } else {
+            None
+        };
         Self::record_row(&mut self.native_sites, FlightProbeKind::NativeSubmit, guarded, site, us, at, None);
     }
 
-    fn record_row(rows: &mut Vec<FlightProbeRow>, kind: FlightProbeKind, guarded: bool, site: Option<FlightSite>, us: u64, at: &'static Location<'static>, clear_shape: Option<(usize,usize)>) {
+    fn record_row(
+        rows: &mut Vec<FlightProbeRow>,
+        kind: FlightProbeKind,
+        guarded: bool,
+        site: Option<FlightSite>,
+        us: u64,
+        at: &'static Location<'static>,
+        clear_shape: Option<(usize, usize)>,
+    ) {
         if let Some(row) = rows.iter_mut().find(|row| row.kind == kind && row.guarded == guarded && row.site == site) {
-            row.observe(us,at,clear_shape);
+            row.observe(us, at, clear_shape);
         } else {
-            let mut row = FlightProbeRow::new(kind,guarded,site,at);
-            row.observe(us,at,clear_shape);
+            let mut row = FlightProbeRow::new(kind, guarded, site, at);
+            row.observe(us, at, clear_shape);
             rows.push(row);
         }
     }
@@ -263,24 +292,46 @@ impl Drop for FlightProbeBook {
             let _ = writeln!(
                 message,
                 "FLIGHT TRACE {} guarded={} {:?}: calls={} total_ms={:.3} max_ms={:.3} jobs_ge_5ms={} max_at={}:{}",
-                self.thread, row.guarded, row.kind, row.calls,
-                row.total_us as f64 / 1000.0, row.max_us as f64 / 1000.0,
-                row.long, row.max_at.file(), row.max_at.line()
+                self.thread,
+                row.guarded,
+                row.kind,
+                row.calls,
+                row.total_us as f64 / 1000.0,
+                row.max_us as f64 / 1000.0,
+                row.long,
+                row.max_at.file(),
+                row.max_at.line()
             );
             if row.kind == FlightProbeKind::ClearSubmit {
                 // Requested protective clear submission shape, not a
                 // hardware completion receipt. This span includes the
                 // native submit and its wrapper; do not add stage times.
-                let _ = writeln!(message,
+                let _ = writeln!(
+                    message,
                     "FLIGHT CLEAR SHAPE {} guarded={} calls={} buffers={} parts={} max_buffers={} max_parts={}",
-                    self.thread,row.guarded,row.calls,row.clear.buffers,row.clear.parts,row.clear.max_buffers,row.clear.max_parts);
+                    self.thread,
+                    row.guarded,
+                    row.calls,
+                    row.clear.buffers,
+                    row.clear.parts,
+                    row.clear.max_buffers,
+                    row.clear.max_parts
+                );
             }
         }
         for row in &self.native_sites {
-            let site = row.site.map_or_else(|| "other".to_owned(), |(f,l,c)| format!("{f}:{l}:{c}"));
-            let _ = writeln!(message,
+            let site = row.site.map_or_else(|| "other".to_owned(), |(f, l, c)| format!("{f}:{l}:{c}"));
+            let _ = writeln!(
+                message,
                 "FLIGHT SUBMIT SITE {} guarded={} source={} calls={} total_ms={:.3} max_ms={:.3} jobs_ge_5ms={}",
-                self.thread,row.guarded,site,row.calls,row.total_us as f64/1000.0,row.max_us as f64/1000.0,row.long);
+                self.thread,
+                row.guarded,
+                site,
+                row.calls,
+                row.total_us as f64 / 1000.0,
+                row.max_us as f64 / 1000.0,
+                row.long
+            );
         }
         let _ = std::io::stderr().lock().write_all(message.as_bytes());
     }
@@ -295,7 +346,7 @@ pub(crate) struct FlightProbeSpan {
     kind: FlightProbeKind,
     guarded: bool,
     at: &'static Location<'static>,
-    clear_shape: Option<(usize,usize)>,
+    clear_shape: Option<(usize, usize)>,
 }
 
 #[track_caller]
@@ -314,9 +365,9 @@ pub(crate) fn flight_probe(kind: FlightProbeKind) -> FlightProbeSpan {
 /// Optional diagnostic for the actual protective clear owner. No clocks,
 /// TLS or allocation on the disabled path, and no native API calls here.
 #[track_caller]
-pub(crate) fn flight_clear_probe(buffers:usize,parts:usize) -> FlightProbeSpan {
+pub(crate) fn flight_clear_probe(buffers: usize, parts: usize) -> FlightProbeSpan {
     let mut span = flight_probe(FlightProbeKind::ClearSubmit);
-    span.clear_shape = Some((buffers,parts));
+    span.clear_shape = Some((buffers, parts));
     span
 }
 
@@ -332,7 +383,7 @@ impl Drop for FlightProbeSpan {
                 let thread = std::thread::current();
                 FlightProbeBook::new(format!("{} {:?}", thread.name().unwrap_or("unnamed"), thread.id()))
             });
-            book.record(self.kind, self.guarded, elapsed, self.at,self.clear_shape);
+            book.record(self.kind, self.guarded, elapsed, self.at, self.clear_shape);
         });
     }
 }
@@ -405,18 +456,14 @@ impl Flight {
 
     fn collect(&mut self, now: Instant) {
         for mark in &self.marks {
-            if mark.signal.observed.get().is_some_and(|at| *at <= now)
-                && mark.due.is_none_or(|due| due <= now)
-            {
+            if mark.signal.observed.get().is_some_and(|at| *at <= now) && mark.due.is_none_or(|due| due <= now) {
                 self.proved = self.proved.max(mark.through);
             }
         }
         // A later acknowledged prefix proves every earlier submission.
         // live separately bounds closures which have not yet run/dropped.
         let proved = self.proved;
-        self.marks.retain(|mark| {
-            mark.through > proved && !mark.signal.abandoned.load(Ordering::Acquire)
-        });
+        self.marks.retain(|mark| mark.through > proved && !mark.signal.abandoned.load(Ordering::Acquire));
     }
 
     fn retire(&mut self, through: u128) -> bool {
@@ -607,7 +654,9 @@ impl Queue {
 
     /// Capture before the existing native observation, never afterwards.
     pub(crate) fn before_completion(&self) -> Option<FlightPrefix<'_>> {
-        if self.lost.load(Ordering::Acquire) { return None; }
+        if self.lost.load(Ordering::Acquire) {
+            return None;
+        }
         let flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
         Some(FlightPrefix { owner: &self.in_flight, through: flight.published, due: flight.due })
     }
@@ -627,7 +676,9 @@ impl Queue {
             return;
         }
         let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.lost.load(Ordering::Acquire) || prefix.through > flight.published { return; }
+        if self.lost.load(Ordering::Acquire) || prefix.through > flight.published {
+            return;
+        }
         flight.proved = flight.proved.max(prefix.through);
         flight.collect(now);
     }
@@ -638,9 +689,13 @@ impl Queue {
     /// A stale earlier idle observation cannot retire a newer prefix.
     pub fn seen_idle(&self) {
         let _probe = flight_probe(FlightProbeKind::SeenIdleWall);
-        if self.lost.load(Ordering::Acquire) { return; }
+        if self.lost.load(Ordering::Acquire) {
+            return;
+        }
         let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.lost.load(Ordering::Acquire) { return; }
+        if self.lost.load(Ordering::Acquire) {
+            return;
+        }
         flight.collect(Instant::now());
         let through = flight.proved;
         flight.retire(through);
@@ -649,7 +704,9 @@ impl Queue {
     /// Register only after the reservation mutex is released. All native
     /// submissions in this prefix have already returned from submit.
     fn register(&self, callback: Option<FlightCallback>) {
-        if !self.lost.load(Ordering::Acquire) && let Some(callback) = callback {
+        if !self.lost.load(Ordering::Acquire)
+            && let Some(callback) = callback
+        {
             // MarkSignal::abandoned also covers a registration that unwinds
             // before storing the closure. A later valid prefix can recover.
             let _probe = flight_probe(FlightProbeKind::MarkerRegister);
@@ -668,7 +725,9 @@ impl Queue {
 
     #[track_caller]
     fn wait_past_for(&self, most: usize, budget: Duration) -> Option<Duration> {
-        if self.lost.load(Ordering::Acquire) { return None; }
+        if self.lost.load(Ordering::Acquire) {
+            return None;
+        }
         let target = {
             let flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
             (flight.len() > most).then_some(flight.published.saturating_sub((MOST_IN_FLIGHT / 2) as u128))
@@ -679,10 +738,14 @@ impl Queue {
         let mut kept = crate::KeptOut::none();
         loop {
             let now = Instant::now();
-            if self.lost.load(Ordering::Acquire) { break; }
+            if self.lost.load(Ordering::Acquire) {
+                break;
+            }
             let (callback, due) = {
                 let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-                if self.lost.load(Ordering::Acquire) { break; }
+                if self.lost.load(Ordering::Acquire) {
+                    break;
+                }
                 flight.collect(now.min(deadline));
                 if flight.retire(target) || now >= deadline {
                     break;
@@ -709,7 +772,9 @@ impl Queue {
                 let mut flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
                 if !self.lost.load(Ordering::Acquire) {
                     flight.collect(Instant::now().min(deadline));
-                    if flight.retire(target) { break; }
+                    if flight.retire(target) {
+                        break;
+                    }
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -937,17 +1002,15 @@ mod tests {
         }
     }
 
-
-
     #[test]
     fn flight_trace_rows_keep_guarded_and_free_samples_distinct() {
         use super::{FlightProbeBook, FlightProbeKind};
         let mut book = FlightProbeBook::new("trace fixture".to_owned());
         let at = std::panic::Location::caller();
-        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(7), at,None);
-        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(2), at,None);
-        book.record(FlightProbeKind::MarkerRegister, false, Duration::from_millis(3), at,None);
-        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(4), at,None);
+        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(7), at, None);
+        book.record(FlightProbeKind::MarkerRegister, true, Duration::from_millis(2), at, None);
+        book.record(FlightProbeKind::MarkerRegister, false, Duration::from_millis(3), at, None);
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(4), at, None);
         assert_eq!(book.rows.len(), 3);
         let guarded = book.rows.iter().find(|r| r.kind == FlightProbeKind::MarkerRegister && r.guarded).unwrap();
         assert_eq!((guarded.calls, guarded.total_us, guarded.max_us, guarded.long), (2, 9000, 7000, 1));
@@ -957,41 +1020,51 @@ mod tests {
 
     #[test]
     fn flight_trace_native_submit_callers_and_clear_shapes_bounded_without_losing_aggregate() {
-        use super::{FLIGHT_SUBMIT_SITE_MAX,FlightProbeBook,FlightProbeKind};
+        use super::{FLIGHT_SUBMIT_SITE_MAX, FlightProbeBook, FlightProbeKind};
         let mut book = FlightProbeBook::new("site fixture".to_owned());
         let a = std::panic::Location::caller();
         let b = std::panic::Location::caller();
-        book.record(FlightProbeKind::NativeSubmit,true,Duration::from_millis(8),a,None);
-        book.record(FlightProbeKind::NativeSubmit,true,Duration::from_millis(6),b,None);
-        book.record(FlightProbeKind::NativeSubmit,true,Duration::from_millis(1),a,None);
-        let sum=book.rows.iter().find(|r|r.kind==FlightProbeKind::NativeSubmit).unwrap();
-        assert_eq!((sum.calls,sum.total_us,sum.max_us),(3,15000,8000));
-        assert_eq!(book.native_sites.len(),2);
-        let first=book.native_sites.iter().find(|r|r.site==Some((a.file(),a.line(),a.column()))).unwrap();
-        assert_eq!((first.calls,first.total_us,first.max_us),(2,9000,8000));
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(8), a, None);
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(6), b, None);
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(1), a, None);
+        let sum = book.rows.iter().find(|r| r.kind == FlightProbeKind::NativeSubmit).unwrap();
+        assert_eq!((sum.calls, sum.total_us, sum.max_us), (3, 15000, 8000));
+        assert_eq!(book.native_sites.len(), 2);
+        let first = book.native_sites.iter().find(|r| r.site == Some((a.file(), a.line(), a.column()))).unwrap();
+        assert_eq!((first.calls, first.total_us, first.max_us), (2, 9000, 8000));
 
         // Deterministic synthetic caller keys exercise only the diagnostic
         // cap (not a GPU or timing claim). Actual record() above proves
         // two language-provided source locations remain distinct.
         for line in 0..1000 {
-            for guarded in [true,false] {
-                book.record_native_site(guarded,("site_fixture",line,1),5,a);
+            for guarded in [true, false] {
+                book.record_native_site(guarded, ("site_fixture", line, 1), 5, a);
             }
         }
-        assert_eq!(book.native_sites.iter().filter(|r|r.site.is_some()).count(),FLIGHT_SUBMIT_SITE_MAX);
-        assert_eq!(book.native_sites.iter().filter(|r|r.site.is_none()).count(),2);
-        assert_eq!(book.native_sites.iter().map(|r|r.calls).sum::<u64>(),2003);
-        book.record(FlightProbeKind::NativeSubmit,true,Duration::from_millis(3),a,None);
-        let first=book.native_sites.iter().find(|r|r.site==Some((a.file(),a.line(),a.column()))).unwrap();
-        assert_eq!((first.calls,first.total_us),(3,12000));
+        assert_eq!(book.native_sites.iter().filter(|r| r.site.is_some()).count(), FLIGHT_SUBMIT_SITE_MAX);
+        assert_eq!(book.native_sites.iter().filter(|r| r.site.is_none()).count(), 2);
+        assert_eq!(book.native_sites.iter().map(|r| r.calls).sum::<u64>(), 2003);
+        book.record(FlightProbeKind::NativeSubmit, true, Duration::from_millis(3), a, None);
+        let first = book.native_sites.iter().find(|r| r.site == Some((a.file(), a.line(), a.column()))).unwrap();
+        assert_eq!((first.calls, first.total_us), (3, 12000));
 
-        book.record(FlightProbeKind::ClearSubmit,true,Duration::from_millis(2),a,Some((2,64)));
-        book.record(FlightProbeKind::ClearSubmit,true,Duration::from_millis(4),a,Some((1,2)));
-        book.record(FlightProbeKind::ClearSubmit,false,Duration::from_millis(1),a,Some((1,8)));
-        let clear=book.rows.iter().find(|r|r.kind==FlightProbeKind::ClearSubmit&&r.guarded).unwrap();
-        assert_eq!((clear.calls,clear.total_us,clear.clear.buffers,clear.clear.parts,clear.clear.max_buffers,clear.clear.max_parts),(2,6000,3,66,2,64));
-        let clear=book.rows.iter().find(|r|r.kind==FlightProbeKind::ClearSubmit&&!r.guarded).unwrap();
-        assert_eq!((clear.calls,clear.clear.buffers,clear.clear.parts),(1,1,8));
+        book.record(FlightProbeKind::ClearSubmit, true, Duration::from_millis(2), a, Some((2, 64)));
+        book.record(FlightProbeKind::ClearSubmit, true, Duration::from_millis(4), a, Some((1, 2)));
+        book.record(FlightProbeKind::ClearSubmit, false, Duration::from_millis(1), a, Some((1, 8)));
+        let clear = book.rows.iter().find(|r| r.kind == FlightProbeKind::ClearSubmit && r.guarded).unwrap();
+        assert_eq!(
+            (
+                clear.calls,
+                clear.total_us,
+                clear.clear.buffers,
+                clear.clear.parts,
+                clear.clear.max_buffers,
+                clear.clear.max_parts
+            ),
+            (2, 6000, 3, 66, 2, 64)
+        );
+        let clear = book.rows.iter().find(|r| r.kind == FlightProbeKind::ClearSubmit && !r.guarded).unwrap();
+        assert_eq!((clear.calls, clear.clear.buffers, clear.clear.parts), (1, 1, 8));
     }
 
     /// A pending/dropped marker never proves the prefix, and model time
@@ -1060,12 +1133,12 @@ mod tests {
     /// bytes for each worker after all sends, not just tracker arithmetic.
     #[test]
     fn native_flight_callback_backpressure_concurrent_submit_and_poll_preserves_bytes() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let gpu = crate::Gpu::headless().expect("actual native GPU required");
         gpu.wait().unwrap();
         gpu.queue.seen_idle();
-        let base= gpu.queue.in_flight.lock().unwrap().published;
+        let base = gpu.queue.in_flight.lock().unwrap().published;
         const THREADS: usize = 3;
         const ROUNDS: u32 = 160;
         let ready = Barrier::new(THREADS + 1);
@@ -1117,7 +1190,7 @@ mod tests {
         });
         assert_eq!(done.load(Ordering::Acquire), THREADS);
         let book = gpu.queue.in_flight.lock().unwrap();
-        assert_eq!(book.published-base, THREADS as u128 * u128::from(ROUNDS));
+        assert_eq!(book.published - base, THREADS as u128 * u128::from(ROUNDS));
         assert!(book.retired <= book.proved && book.proved <= book.published);
         assert!(book.marks.len() <= super::FLIGHT_MARKS);
         assert!(book.live.load(Ordering::Acquire) <= super::FLIGHT_MARKS);
@@ -1144,7 +1217,6 @@ mod tests {
         assert_eq!(book.retired, book.published);
     }
 
-
     /// Use actual native QueueEmpty observations with explicit earlier
     /// snapshots. A stale or foreign observation cannot acknowledge a new
     /// unmarked wrapper ticket simply because its current queue is empty.
@@ -1165,7 +1237,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let status = g.device.poll(wgpu::PollType::Poll).unwrap();
-                if matches!(status, wgpu::PollStatus::QueueEmpty) { break status; }
+                if matches!(status, wgpu::PollStatus::QueueEmpty) {
+                    break status;
+                }
                 assert!(Instant::now() < deadline, "actual native queue did not become idle");
                 std::thread::yield_now();
             }
@@ -1211,10 +1285,16 @@ mod tests {
         gpu.queue.seen_idle();
         let retired = gpu.queue.in_flight.lock().unwrap().retired;
         assert!(gpu.idle()); // observation from before the following sends
-        crate::model_slow(&gpu.device, Some(crate::SlowModel {
-            in_place_rate: 1.0, dry_rate: 1.0, render_ms: 0.0,
-            pass_rate: f64::INFINITY, queue_ms: None,
-        }));
+        crate::model_slow(
+            &gpu.device,
+            Some(crate::SlowModel {
+                in_place_rate: 1.0,
+                dry_rate: 1.0,
+                render_ms: 0.0,
+                pass_rate: f64::INFINITY,
+                queue_ms: None,
+            }),
+        );
         crate::model_work(&gpu.device, 1500.0);
         {
             let _hold = super::waits_for_none();
@@ -1223,8 +1303,10 @@ mod tests {
             }
         }
         let due = gpu.queue.in_flight.lock().unwrap().due.unwrap();
-        assert!(due.saturating_duration_since(Instant::now()) > Duration::from_millis(100),
-            "test must actually begin while the model is still busy");
+        assert!(
+            due.saturating_duration_since(Instant::now()) > Duration::from_millis(100),
+            "test must actually begin while the model is still busy"
+        );
         // Deliberately use the earlier idle observation after publishing
         // new native work. A stale idle observation is not completion.
         gpu.queue.seen_idle();

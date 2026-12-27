@@ -402,14 +402,19 @@ impl HostShared {
     /// Platform acceptance makes an opening request live. A false return discards even a
     /// buffered early answer. Delivery under this gate linearizes grant persistence with stop.
     pub(crate) fn finish_folder_request(
-        &self, request: u64, shown: bool, deliver: impl FnOnce(FolderPickAnswer),
+        &self,
+        request: u64,
+        shown: bool,
+        deliver: impl FnOnce(FolderPickAnswer),
     ) -> bool {
         let mut gate = locked(&self.folder_requests);
         if gate.closed || self.stopping() || !matches!(gate.pending.get(&request), Some(FolderRequest::Opening(_))) {
             return false;
         }
         let Some(FolderRequest::Opening(answer)) = gate.pending.remove(&request) else { return false };
-        if !shown { return false; }
+        if !shown {
+            return false;
+        }
         if let Some(answer) = answer {
             deliver(answer);
         } else {
@@ -421,13 +426,20 @@ impl HostShared {
     /// Consume exactly one native callback. No event, write or grant for unknown/replayed IDs,
     /// including a second success after cancellation. Early replies wait for acceptance.
     pub(crate) fn folder_request_answer(
-        &self, request: u64, answer: FolderPickAnswer, deliver: impl FnOnce(FolderPickAnswer),
+        &self,
+        request: u64,
+        answer: FolderPickAnswer,
+        deliver: impl FnOnce(FolderPickAnswer),
     ) -> bool {
         let mut gate = locked(&self.folder_requests);
-        if gate.closed || self.stopping() { return false; }
+        if gate.closed || self.stopping() {
+            return false;
+        }
         let Some(state) = gate.pending.get_mut(&request) else { return false };
         if let FolderRequest::Opening(early) = state {
-            if early.is_none() { *early = Some(answer); }
+            if early.is_none() {
+                *early = Some(answer);
+            }
             return false;
         }
         gate.pending.remove(&request);
@@ -571,7 +583,12 @@ impl HostShared {
         self.set_timer_for(after, every, None)
     }
 
-    pub(crate) fn set_timer_for(&self, after: Duration, every: Option<Duration>, folder_generation: Option<u64>) -> u64 {
+    pub(crate) fn set_timer_for(
+        &self,
+        after: Duration,
+        every: Option<Duration>,
+        folder_generation: Option<u64>,
+    ) -> u64 {
         let id = self.number();
         let mut queue = locked(&self.queue);
         queue.timers.push(Timer { id, due: Instant::now() + after, every, folder_generation });
@@ -611,8 +628,10 @@ impl HostShared {
             // a timer due goes first
             if let Some(at) = queue.timers.iter().position(|t| t.due <= now) {
                 let timer = queue.timers.remove(at);
-                if timer.folder_generation.is_some_and(|old|
-                    self.plugins.upgrade().is_none_or(|p| p.folders().generation() != old)) {
+                if timer
+                    .folder_generation
+                    .is_some_and(|old| self.plugins.upgrade().is_none_or(|p| p.folders().generation() != old))
+                {
                     continue;
                 }
                 if let Some(every) = timer.every {
@@ -621,7 +640,9 @@ impl HostShared {
                 // (on it from here, under the queue's lock: never idle between)
                 self.busy.store(true, Ordering::Release);
                 let mut message = json!({ "type": "timer", "timer": timer.id });
-                if let Some(generation) = timer.folder_generation { message["_menrva_card_epoch"] = json!(generation); }
+                if let Some(generation) = timer.folder_generation {
+                    message["_menrva_card_epoch"] = json!(generation);
+                }
                 return Some(message.to_string());
             }
             if let Some((_, text)) = queue.waiting.pop_front() {
@@ -1079,7 +1100,9 @@ pub(crate) fn run(shared: Arc<HostShared>, bytes: Vec<u8>, ended: Box<dyn FnOnce
             while let Some(text) = shared.next_message() {
                 shared.message_begins(&text);
                 let delivered = guarded(|| running.deliver(&text));
-                if delivered.is_err() { shared.close_folder_requests(); }
+                if delivered.is_err() {
+                    shared.close_folder_requests();
+                }
                 shared.message_ends();
                 shared.busy.store(false, Ordering::Release);
                 // a command it replaced, if this was its `instead`: taken, or going ahead

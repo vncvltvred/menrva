@@ -639,14 +639,20 @@ fn storage_folder_quarantines_partial_ambiguous_and_unreadable_receipts() {
         app.save_over(&dir, "Renamed", [4, 5, 6, 255]);
         let mut partial = valid.clone();
         let fields = partial["files"]["Cat.procraft"].as_object_mut().unwrap();
-        for key in ["revision", "artwork_changes", "artwork_size", "artwork_modified_ns"] { fields.remove(key); }
+        for key in ["revision", "artwork_changes", "artwork_size", "artwork_modified_ns"] {
+            fields.remove(key);
+        }
         fields.insert("revision".into(), json!(false));
         let mut duplicate = valid.clone();
         duplicate["files"]["other.procraft"] = valid["files"]["Cat.procraft"].clone();
         let mut case_alias = valid.clone();
         case_alias["files"]["CAT.procraft"] = valid["files"]["Cat.procraft"].clone();
-        for bytes in [serde_json::to_vec(&partial).unwrap(), serde_json::to_vec(&duplicate).unwrap(),
-            serde_json::to_vec(&case_alias).unwrap(), b"{ unreadable JSON".to_vec()] {
+        for bytes in [
+            serde_json::to_vec(&partial).unwrap(),
+            serde_json::to_vec(&duplicate).unwrap(),
+            serde_json::to_vec(&case_alias).unwrap(),
+            b"{ unreadable JSON".to_vec(),
+        ] {
             std::fs::write(&path, &bytes).unwrap();
             app.saved(&dir);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1209,7 +1215,10 @@ fn folder_card_selection_and_clear_are_atomic_across_restart_and_old_receipt_nam
         assert!(app.plugins.clear_file(key.clone()));
         assert_ne!(app.folders().generation(), old_generation);
         assert!(app.plugins.folder_grants(ID).get("folder").is_none());
-        assert!(craft_plugin_host::folders::FolderAccess::write_whole(&stale, &location, "Stale.procraft", &source).is_err());
+        assert!(
+            craft_plugin_host::folders::FolderAccess::write_whole(&stale, &location, "Stale.procraft", &source)
+                .is_err()
+        );
         assert!(!app.folder.join("Stale.procraft").exists());
         assert_eq!(std::fs::read(&prior).unwrap(), receipt);
         assert!(legacy.is_file(), "legacy location may survive; its tombstone is authoritative");
@@ -1244,11 +1253,22 @@ fn storage_folder_pending_message_and_job_refuse_newly_selected_destination() {
     let key = format!("{ID}.folder");
     assert!(app.plugins.clear_file(key.clone()));
     assert!(app.plugins.set_folder(key, app.folder.to_string_lossy().into_owned(), "Again".into()));
-    assert_eq!(crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" })).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
-    assert_eq!(crate::plugin_api::call(&mut state, "timers.after", json!({ "ms": 10 })).map_err(|e| e.to_json()["error"].clone()), Err(json!("refused")));
+    assert_eq!(
+        crate::plugin_api::call(&mut state, "files.note", json!({ "folder": "folder" }))
+            .map_err(|e| e.to_json()["error"].clone()),
+        Err(json!("refused"))
+    );
+    assert_eq!(
+        crate::plugin_api::call(&mut state, "timers.after", json!({ "ms": 10 }))
+            .map_err(|e| e.to_json()["error"].clone()),
+        Err(json!("refused"))
+    );
     let dir = app.artwork("Stale job", [1, 2, 3, 255]);
-    let job = Job { work: Work::Artwork { dir, session: Weak::new(), first: Instant::now(), tries: 0 },
-        due: Instant::now(), generation: old };
+    let job = Job {
+        work: Work::Artwork { dir, session: Weak::new(), first: Instant::now(), tries: 0 },
+        due: Instant::now(),
+        generation: old,
+    };
     assert!(app.folders().run(job).is_none());
     assert_eq!(app.cpu.made.load(Ordering::Relaxed), 0);
     assert_eq!(app.access.writes.load(Ordering::Relaxed), 0);
@@ -1283,7 +1303,9 @@ fn legacy_folder_choice_preserves_exact_location_whitespace_on_restart() {
         let grant = grants.get("folder").unwrap();
         assert_eq!(grant.location, location);
         assert_eq!(grant.label, "Art shelf");
-        PlainFolderAccess.write_whole(grant.location.clone(), "kept.procraft".into(), source.to_string_lossy().into_owned()).unwrap();
+        PlainFolderAccess
+            .write_whole(grant.location.clone(), "kept.procraft".into(), source.to_string_lossy().into_owned())
+            .unwrap();
         assert_eq!(std::fs::read(actual.join("kept.procraft")).unwrap(), bytes);
         assert!(!plain.join("kept.procraft").exists());
     }

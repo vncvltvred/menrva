@@ -888,7 +888,8 @@ const MOST_PLUGIN_ROW_KEY: usize = 256;
 /// Settings of ours the file format has no key for, kept beside the plugins' rows: a wet stamp keeps
 /// its body where nothing lies under it, and how far its water thins that (0 to 1 each); and a
 /// brush's own speed range (see `speed_straight` in the stroke's speed), screen points a second.
-const OWN_ROWS: [&str; 6] = ["wet_body", "wet_thins", "speed_straight", "speed_from", "speed_full", "pressure_bleed_preserve"];
+const OWN_ROWS: [&str; 6] =
+    ["wet_body", "wet_thins", "speed_straight", "speed_from", "speed_full", "pressure_bleed_preserve"];
 /// The most one of [`OWN_ROWS`] may be: a speed, screen points a second; any other, 1.
 fn own_row_most(key: &str) -> f32 {
     if matches!(key, "speed_from" | "speed_full") { crate::studio::MOST_SPEED } else { 1.0 }
@@ -1568,25 +1569,37 @@ mod tests {
 
     #[test]
     fn issue_64_pressure_safe_bleed_explicit_brush_file_roundtrip_and_exact_legacy() {
-        let mut b=Brush::round_pen();
-        let pictures=Pictures{shape_png:b"s",grain_png:None,metallic_png:None,roughness_png:None,
-            thumbnail_png:b"t",author_png:None,signature_png:None,secondary:None};
-        let old=write(&b,"",&pictures);
-        assert_eq!(b.setting("pressure_bleed_preserve"),0.0);
-        b.set_setting("pressure_bleed_preserve",0.0);
-        assert_eq!(write(&b,"",&pictures),old);
-        b.set_setting("pressure_bleed_preserve",1.0);
-        let new=write(&b,"",&pictures);
-        assert_ne!(old,new);
-        let kept=read(&new).unwrap();
-        assert!(kept.settings.iter().any(|(k,v)|k=="pressure_bleed_preserve"&&*v==1.0));
-        let mut restored=Brush::round_pen();
-        for (k,v) in kept.settings{restored.set_setting(&k,v);}
-        assert_eq!(restored.setting("pressure_bleed_preserve"),1.0);
-        b.set_setting("pressure_bleed_preserve",0.0);
-        assert_eq!(write(&b,"",&pictures),old,"returning to Reference removes the new row");
-        assert!(b.changes_from(&restored).iter().any(|(k,v)|k=="pressure_bleed_preserve"&&*v==0.0),
-            "explicit off against a protected source remains a saved difference");
+        let mut b = Brush::round_pen();
+        let pictures = Pictures {
+            shape_png: b"s",
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: b"t",
+            author_png: None,
+            signature_png: None,
+            secondary: None,
+        };
+        let old = write(&b, "", &pictures);
+        assert_eq!(b.setting("pressure_bleed_preserve"), 0.0);
+        b.set_setting("pressure_bleed_preserve", 0.0);
+        assert_eq!(write(&b, "", &pictures), old);
+        b.set_setting("pressure_bleed_preserve", 1.0);
+        let new = write(&b, "", &pictures);
+        assert_ne!(old, new);
+        let kept = read(&new).unwrap();
+        assert!(kept.settings.iter().any(|(k, v)| k == "pressure_bleed_preserve" && *v == 1.0));
+        let mut restored = Brush::round_pen();
+        for (k, v) in kept.settings {
+            restored.set_setting(&k, v);
+        }
+        assert_eq!(restored.setting("pressure_bleed_preserve"), 1.0);
+        b.set_setting("pressure_bleed_preserve", 0.0);
+        assert_eq!(write(&b, "", &pictures), old, "returning to Reference removes the new row");
+        assert!(
+            b.changes_from(&restored).iter().any(|(k, v)| k == "pressure_bleed_preserve" && *v == 0.0),
+            "explicit off against a protected source remains a saved difference"
+        );
         assert!(plugin_rows(b"pressure_bleed_preserve 2").is_empty());
     }
 

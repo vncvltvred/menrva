@@ -686,8 +686,7 @@ mod tests {
         let mut doc = menrva_engine::document::Document::new(64, 64);
         let mut canvas = menrva_gpu::Canvas::new(&gl, &doc).unwrap();
         let layer = doc.current();
-        canvas
-            .begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+        canvas.begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
         let stamps: Vec<_> = (0..24)
             .map(|i| {
                 menrva_engine::stroke::Stamp::round(
@@ -810,8 +809,7 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
         assert_eq!(tried_before, [vulkan, opengl]);
         // and it draws there
         let layer = doc.current();
-        canvas
-            .begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+        canvas.begin_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
         let stamps: Vec<_> = (0..24)
             .map(|i| {
                 menrva_engine::stroke::Stamp::round(

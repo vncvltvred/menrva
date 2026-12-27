@@ -108,15 +108,15 @@ fn psd_import_retains_editable_uniform_multiply_and_unknown_blend_pixels_after_r
     ];
     let mut bytes = psd(w, h, 72.0, &[], &layers, &base, None);
     // Change one genuine layer record's blend key to an unsupported literal.
-    let keys: Vec<_> = bytes.windows(8).enumerate()
-        .filter_map(|(i, s)| (s == b"8BIMnorm").then_some(i)).collect();
+    let keys: Vec<_> = bytes.windows(8).enumerate().filter_map(|(i, s)| (s == b"8BIMnorm").then_some(i)).collect();
     assert_eq!(keys.len(), 1);
     bytes[keys[0] + 4..keys[0] + 8].copy_from_slice(b"uNkn");
     let art = menrva_engine::psd::open(bytes.as_slice()).unwrap();
     let [bottom, top] = art.document.layers() else { panic!("two native paint layers") };
-    assert_eq!(art.blend_approximations(), [
-        menrva_engine::psd::BlendApproximation { layer: top.id, source_key: *b"uNkn" },
-    ]);
+    assert_eq!(
+        art.blend_approximations(),
+        [menrva_engine::psd::BlendApproximation { layer: top.id, source_key: *b"uNkn" },]
+    );
     let (bottom_id, top_id) = (bottom.id, top.id);
     assert_eq!(art.pixels(bottom_id).unwrap(), base);
     assert_eq!(art.pixels(top_id).unwrap(), dot);
@@ -125,7 +125,10 @@ fn psd_import_retains_editable_uniform_multiply_and_unknown_blend_pixels_after_r
     fs::write(&path, &bytes).unwrap();
     let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
     let dir = store.new_folder(None);
-    assert_eq!(import_psd(path.to_string_lossy().into_owned(), dir.clone(), "Editable".to_owned()), PsdOutcome::Imported);
+    assert_eq!(
+        import_psd(path.to_string_lossy().into_owned(), dir.clone(), "Editable".to_owned()),
+        PsdOutcome::Imported
+    );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(listed(&store), ["Editable"]);
     let session = CanvasSession::open(dir.clone()).unwrap();

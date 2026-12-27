@@ -762,8 +762,8 @@ fn layer_shape_of(id: &str, f: &RawFilter, interface: Option<u32>) -> Result<Opt
         }
         let mut control = raw.clone();
         if let Some(source) = control.starts_from.take() {
-            if source != "document_dpi" || control.kind != "slider"
-                || !interface.is_some_and(|i| i >= FILTER_DPI_FROM) {
+            if source != "document_dpi" || control.kind != "slider" || !interface.is_some_and(|i| i >= FILTER_DPI_FROM)
+            {
                 return Err(Refusal::Described);
             }
             dpi_starts.push(values.len());
@@ -1147,7 +1147,11 @@ fn with_colours(id: &str, raw: &[RawControl], others: Vec<PluginControl>) -> Res
 
 /// `control` as the list has it, its key under the plugin's id.
 fn checked_control(id: &str, raw: RawControl) -> Result<PluginControl, Refusal> {
-    if raw.starts_from.is_some() || !valid_key(&raw.key) || raw.label.trim().is_empty() || !shows_plainly(&raw.label, 40) {
+    if raw.starts_from.is_some()
+        || !valid_key(&raw.key)
+        || raw.label.trim().is_empty()
+        || !shows_plainly(&raw.label, 40)
+    {
         return Err(Refusal::Described);
     }
     // what the app no longer has stays where it was kept, for the plugin that took it over
@@ -2114,8 +2118,10 @@ impl ChosenFolder {
     }
 
     fn valid(&self) -> bool {
-        !self.location.trim().is_empty() && !self.location.contains('\0')
-            && !self.label.trim().is_empty() && !self.label.chars().any(char::is_control)
+        !self.location.trim().is_empty()
+            && !self.location.contains('\0')
+            && !self.label.trim().is_empty()
+            && !self.label.chars().any(char::is_control)
             && self.generation.as_deref().is_none_or(crate::gallery::is_fresh_name)
     }
 }
@@ -2126,10 +2132,9 @@ pub(crate) fn read_folder_choice(dir: &Path, id: &str, key: &str) -> std::io::Re
     let path = folder_choice_path(dir, id, key);
     let read = |p: &Path| -> std::io::Result<Option<Vec<u8>>> {
         match std::fs::symlink_metadata(p) {
-            Ok(m) if m.file_type().is_file() && m.len() <= 1024 * 1024 => {
-                read_capped(p, 1024 * 1024).map(Some)
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "cannot read chosen folder"))
-            }
+            Ok(m) if m.file_type().is_file() && m.len() <= 1024 * 1024 => read_capped(p, 1024 * 1024)
+                .map(Some)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "cannot read chosen folder")),
             Ok(_) => Err(Error::new(ErrorKind::InvalidData, "chosen folder is not a bounded regular file")),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -2137,7 +2142,9 @@ pub(crate) fn read_folder_choice(dir: &Path, id: &str, key: &str) -> std::io::Re
     };
     if let Some(bytes) = read(&path)? {
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-        if value.get("choice").is_none() { return Err(Error::new(ErrorKind::InvalidData, "missing folder choice")); }
+        if value.get("choice").is_none() {
+            return Err(Error::new(ErrorKind::InvalidData, "missing folder choice"));
+        }
         let saved: FolderChoice = serde_json::from_value(value).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         if saved.version != 1 || saved.choice.as_ref().is_some_and(|choice| !choice.valid()) {
             return Err(Error::new(ErrorKind::InvalidData, "invalid chosen folder"));
@@ -2149,24 +2156,41 @@ pub(crate) fn read_folder_choice(dir: &Path, id: &str, key: &str) -> std::io::Re
     let (location, name, _) = legacy_folder_paths(dir, id, key);
     let Some(bytes) = read(&location)? else { return Ok(None) };
     let location = String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-    if location.trim().is_empty() { return Ok(None); }
-    if location.contains('\0') { return Err(Error::new(ErrorKind::InvalidData, "invalid legacy folder location")); }
+    if location.trim().is_empty() {
+        return Ok(None);
+    }
+    if location.contains('\0') {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid legacy folder location"));
+    }
     let label = match read(&name)? {
         Some(bytes) => String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?.trim().to_owned(),
         None => "Folder".to_owned(),
     };
-    let choice = ChosenFolder { location, label: if label.is_empty() { "Folder".into() } else { label }, generation: None };
-    if !choice.valid() { return Err(Error::new(ErrorKind::InvalidData, "invalid legacy chosen folder")); }
+    let choice =
+        ChosenFolder { location, label: if label.is_empty() { "Folder".into() } else { label }, generation: None };
+    if !choice.valid() {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid legacy chosen folder"));
+    }
     Ok(Some(choice))
 }
 
-pub(crate) fn choose_folder(dir: &Path, id: &str, key: &str, location: String, label: String) -> std::io::Result<ChosenFolder> {
+pub(crate) fn choose_folder(
+    dir: &Path,
+    id: &str,
+    key: &str,
+    location: String,
+    label: String,
+) -> std::io::Result<ChosenFolder> {
     let previous = read_folder_choice(dir, id, key)?;
     if let Some(previous) = previous.filter(|old| old.location == location) {
         return Ok(ChosenFolder { location, label, ..previous });
     }
     for _ in 0..32 {
-        let choice = ChosenFolder { location: location.clone(), label: label.clone(), generation: Some(crate::gallery::fresh_name()) };
+        let choice = ChosenFolder {
+            location: location.clone(),
+            label: label.clone(),
+            generation: Some(crate::gallery::fresh_name()),
+        };
         match std::fs::symlink_metadata(choice.records(dir, id, key)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(choice),
             Err(e) => return Err(e),
@@ -2180,18 +2204,23 @@ pub(crate) fn choose_folder(dir: &Path, id: &str, key: &str, location: String, l
 /// label or note. A failed write leaves their last committed owner exactly as it was.
 pub(crate) fn write_folder_choice(dir: &Path, id: &str, key: &str, choice: Option<ChosenFolder>) -> bool {
     let path = folder_choice_path(dir, id, key);
-    if choice.as_ref().is_some_and(|c| !c.valid()) { return false; }
+    if choice.as_ref().is_some_and(|c| !c.valid()) {
+        return false;
+    }
     let allowed = match std::fs::symlink_metadata(&path) {
         Ok(m) => m.file_type().is_file(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     };
-    if !allowed || !path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) { return false; }
+    if !allowed || !path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) {
+        return false;
+    }
     let Ok(bytes) = serde_json::to_vec(&FolderChoice { version: 1, choice }) else { return false };
     crate::project::write_atomically(&path, |tmp| {
         crate::storage::write(tmp, &bytes)
             .and_then(|()| std::fs::OpenOptions::new().write(true).open(tmp)?.sync_all())
             .map_err(|e| crate::project::file_error(crate::message!("saving"), crate::storage::noted(e)))
-    }).is_ok()
+    })
+    .is_ok()
 }
 
 /// Legacy loc/name paths, plus the current private receipt namespace (or the legacy path when
@@ -4128,15 +4157,22 @@ pub(crate) mod tests {
         let files = [("filters/warm.wgsl", WARM.as_bytes()), ("filters/smear.wgsl", SMEAR.as_bytes())];
         manifest["compat"]["procraft"]["interface"] = json!(26);
         manifest["filters"][0]["values"][0]["starts_from"] = json!("document_dpi");
-        let parsed=read_package(&pack(&manifest,&files)).unwrap();
-        assert_eq!(parsed.manifest.shape.filters[0].layer.as_ref().unwrap().dpi_starts,vec![0]);
+        let parsed = read_package(&pack(&manifest, &files)).unwrap();
+        assert_eq!(parsed.manifest.shape.filters[0].layer.as_ref().unwrap().dpi_starts, vec![0]);
         assert!(parsed.manifest.shape.filters[1].layer.as_ref().unwrap().dpi_starts.is_empty());
-        let bad=|key:&str,value:Value|refusal(&pack(&with(manifest.clone(),key,value), &files));
-        assert_eq!(bad("/compat/procraft/interface",json!(25)),Refusal::Described);
-        assert_eq!(bad("/filters/0/values/0/starts_from",json!("random")),Refusal::Described);
-        assert_eq!(bad("/filters/0/values/0",json!({"key":"value","type":"switch","label":"DPI","starts":true,"starts_from":"document_dpi"})),Refusal::Described);
-        let mut ordinary=manifest.clone();ordinary["controls"][0]["starts_from"]=json!("document_dpi");
-        assert_eq!(refusal(&pack(&ordinary,&files)),Refusal::Described);
+        let bad = |key: &str, value: Value| refusal(&pack(&with(manifest.clone(), key, value), &files));
+        assert_eq!(bad("/compat/procraft/interface", json!(25)), Refusal::Described);
+        assert_eq!(bad("/filters/0/values/0/starts_from", json!("random")), Refusal::Described);
+        assert_eq!(
+            bad(
+                "/filters/0/values/0",
+                json!({"key":"value","type":"switch","label":"DPI","starts":true,"starts_from":"document_dpi"})
+            ),
+            Refusal::Described
+        );
+        let mut ordinary = manifest.clone();
+        ordinary["controls"][0]["starts_from"] = json!("document_dpi");
+        assert_eq!(refusal(&pack(&ordinary, &files)), Refusal::Described);
     }
 
     #[test]

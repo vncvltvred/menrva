@@ -99,7 +99,10 @@ pub(crate) fn opening_memory_to_spare() -> Option<u64> {
         log::info!(
             "Pocket opening: process headroom {} MiB (advisory), layer-opening allowance {}",
             available >> 20,
-            room.map_or_else(|| "unknown; finite launch budget remains".to_owned(), |bytes| format!("{} MiB", bytes >> 20)) // i18n: literal (diagnostic log)
+            room.map_or_else(
+                || "unknown; finite launch budget remains".to_owned(),
+                |bytes| format!("{} MiB", bytes >> 20)
+            ) // i18n: literal (diagnostic log)
         );
         return room;
     }

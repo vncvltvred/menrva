@@ -491,8 +491,7 @@ fn non_normal_or_unsupported_uniform_bottom_is_an_editable_layer_not_the_backgro
         ] {
             let solid = Raw { rect: [0, 0, 4, 4], name: "Solid editable", blend: key, ..Raw::default() }
                 .filled([17, 35, 63, 255]);
-            let dot = Raw { rect: [0, 0, 1, 1], name: "Soft dot", ..Raw::default() }
-                .filled([200, 100, 50, 128]);
+            let dot = Raw { rect: [0, 0, 1, 1], name: "Soft dot", ..Raw::default() }.filled([200, 100, 50, 128]);
             let bytes = make_psd(w, h, &[solid, dot], [0; 4], &Make { big, ..Make::default() });
             let art = open(bytes.as_slice()).unwrap();
             assert!(!art.document.background_visible);
@@ -512,10 +511,9 @@ fn non_normal_or_unsupported_uniform_bottom_is_an_editable_layer_not_the_backgro
         }
 
         // Exact normal is still a promoted background, even under the one-pixel-layer cap.
-        let normal = Raw { rect: [0, 0, 4, 4], name: "Ordinary background", ..Raw::default() }
-            .filled([17, 35, 63, 255]);
-        let dot = Raw { rect: [0, 0, 1, 1], name: "Soft dot", ..Raw::default() }
-            .filled([200, 100, 50, 128]);
+        let normal =
+            Raw { rect: [0, 0, 4, 4], name: "Ordinary background", ..Raw::default() }.filled([17, 35, 63, 255]);
+        let dot = Raw { rect: [0, 0, 1, 1], name: "Soft dot", ..Raw::default() }.filled([200, 100, 50, 128]);
         let bytes = make_psd(w, h, &[normal, dot], [0; 4], &Make { big, ..Make::default() });
         let art = open_within(parse(bytes.as_slice()).unwrap(), 1).unwrap();
         assert!(art.document.background_visible);
@@ -530,9 +528,9 @@ fn non_normal_or_unsupported_uniform_bottom_is_an_editable_layer_not_the_backgro
 #[test]
 fn unsupported_paint_blends_report_only_the_actual_admitted_layers_with_exact_keys() {
     let (w, h) = (4, 4);
-    let dot = |name: &'static str, blend: &'static [u8; 4]| Raw {
-        rect: [0, 0, 1, 1], name, blend, ..Raw::default()
-    }.filled([200, 100, 50, 128]);
+    let dot = |name: &'static str, blend: &'static [u8; 4]| {
+        Raw { rect: [0, 0, 1, 1], name, blend, ..Raw::default() }.filled([200, 100, 50, 128])
+    };
     let records = [
         dot("Normal", b"norm"),
         dot("Multiply", b"mul "),
@@ -542,13 +540,20 @@ fn unsupported_paint_blends_report_only_the_actual_admitted_layers_with_exact_ke
     ];
     let bytes = raw_psd(w, h, &records, [0; 4]);
     let art = open(bytes.as_slice()).unwrap();
-    let [normal, multiply, dissolve, unknown] = art.document.layers() else { panic!("four admitted paint layers expected") };
-    assert_eq!((normal.blend, multiply.blend, dissolve.blend, unknown.blend),
-        (BlendMode::Normal, BlendMode::Multiply, BlendMode::Normal, BlendMode::Normal));
-    assert_eq!(art.blend_approximations(), [
-        BlendApproximation { layer: dissolve.id, source_key: *b"diss" },
-        BlendApproximation { layer: unknown.id, source_key: [0xff, 0x00, 0x7f, 0x01] },
-    ]);
+    let [normal, multiply, dissolve, unknown] = art.document.layers() else {
+        panic!("four admitted paint layers expected")
+    };
+    assert_eq!(
+        (normal.blend, multiply.blend, dissolve.blend, unknown.blend),
+        (BlendMode::Normal, BlendMode::Multiply, BlendMode::Normal, BlendMode::Normal)
+    );
+    assert_eq!(
+        art.blend_approximations(),
+        [
+            BlendApproximation { layer: dissolve.id, source_key: *b"diss" },
+            BlendApproximation { layer: unknown.id, source_key: [0xff, 0x00, 0x7f, 0x01] },
+        ]
+    );
     for &id in &[dissolve.id, unknown.id] {
         assert_eq!(&art.pixels(id).unwrap()[..4], &[100, 50, 25, 128]);
     }
@@ -627,91 +632,140 @@ fn group_divider_key_and_opacity_retain_nested_editable_isolation_and_pass_throu
         let mut data = u32s(&[kind]);
         data.extend_from_slice(b"8BIM");
         data.extend_from_slice(key);
-        if subtype { data.extend_from_slice(&0u32.to_be_bytes()); }
+        if subtype {
+            data.extend_from_slice(&0u32.to_be_bytes());
+        }
         data
     };
     let end = || Raw { name: "</Layer group>", blocks: vec![(b"lsct", u32s(&[3]))], ..Raw::default() };
     for big in [false, true] {
-        let mut base = Raw { rect:[0,0,4,4], name:"Base", ..Raw::default() }.filled([255,0,0,255]);
+        let mut base = Raw { rect: [0, 0, 4, 4], name: "Base", ..Raw::default() }.filled([255, 0, 0, 255]);
         base.channels[1].1[0] = 0; // not a promoted uniform background
         let records = [
             base,
             end(), // outer
             end(), // inner
-            Raw { rect:[0,0,2,2], name:"Inner paint", ..Raw::default() }.filled([200,100,50,128]),
-            Raw { rect:[0,0,1,1], name:"Inner clipping", clipping:1, ..Raw::default() }.filled([30,60,90,255]),
-            Raw { name:"Inner", blend:b"norm", opacity:128, blocks:vec![(b"lsdk", divider(2,b"mul ",true))], ..Raw::default() },
-            Raw { rect:[2,2,4,4], name:"Outer paint", ..Raw::default() }.filled([100,100,100,255]),
-            Raw { name:"Outer", blend:b"scrn", blocks:vec![(b"lsct", divider(1,b"pass",false))], ..Raw::default() },
+            Raw { rect: [0, 0, 2, 2], name: "Inner paint", ..Raw::default() }.filled([200, 100, 50, 128]),
+            Raw { rect: [0, 0, 1, 1], name: "Inner clipping", clipping: 1, ..Raw::default() }.filled([30, 60, 90, 255]),
+            Raw {
+                name: "Inner",
+                blend: b"norm",
+                opacity: 128,
+                blocks: vec![(b"lsdk", divider(2, b"mul ", true))],
+                ..Raw::default()
+            },
+            Raw { rect: [2, 2, 4, 4], name: "Outer paint", ..Raw::default() }.filled([100, 100, 100, 255]),
+            Raw {
+                name: "Outer",
+                blend: b"scrn",
+                blocks: vec![(b"lsct", divider(1, b"pass", false))],
+                ..Raw::default()
+            },
         ];
-        let bytes=make_psd(w,h,&records,[0;4],&Make { big, ..Make::default() });
-        let art=open(bytes.as_slice()).unwrap();
-        let [base, inner_paint, clipped, inner, outer_paint, outer]=art.document.layers()
-            else { panic!("expected four paint layers, two editable nested groups") };
-        assert_eq!((base.name.as_str(),inner.name.as_str(),outer.name.as_str()),("Base","Inner","Outer"));
-        assert_eq!((inner.kind,inner.blend,inner.opacity,inner.collapsed,inner.passes_through()),
-            (LayerKind::Group,BlendMode::Multiply,128.0/255.0,true,false));
-        assert_eq!((outer.kind,outer.blend,outer.opacity,outer.collapsed,outer.passes_through()),
-            (LayerKind::Group,BlendMode::Normal,1.0,false,true));
-        assert_eq!((inner_paint.parent,clipped.parent,inner.parent,outer_paint.parent,outer.parent),
-            (Some(inner.id),Some(inner.id),Some(outer.id),Some(outer.id),None));
+        let bytes = make_psd(w, h, &records, [0; 4], &Make { big, ..Make::default() });
+        let art = open(bytes.as_slice()).unwrap();
+        let [base, inner_paint, clipped, inner, outer_paint, outer] = art.document.layers() else {
+            panic!("expected four paint layers, two editable nested groups")
+        };
+        assert_eq!((base.name.as_str(), inner.name.as_str(), outer.name.as_str()), ("Base", "Inner", "Outer"));
+        assert_eq!(
+            (inner.kind, inner.blend, inner.opacity, inner.collapsed, inner.passes_through()),
+            (LayerKind::Group, BlendMode::Multiply, 128.0 / 255.0, true, false)
+        );
+        assert_eq!(
+            (outer.kind, outer.blend, outer.opacity, outer.collapsed, outer.passes_through()),
+            (LayerKind::Group, BlendMode::Normal, 1.0, false, true)
+        );
+        assert_eq!(
+            (inner_paint.parent, clipped.parent, inner.parent, outer_paint.parent, outer.parent),
+            (Some(inner.id), Some(inner.id), Some(outer.id), Some(outer.id), None)
+        );
         assert!(clipped.clipped);
-        assert_eq!(art.document.clip_base(clipped.id),Some(inner_paint.id));
-        assert_eq!((inner_paint.blend,inner_paint.opacity),(BlendMode::Normal,1.0));
-        assert_eq!(&art.pixels(inner_paint.id).unwrap()[..4],&[100,50,25,128]);
-        assert_eq!(&art.pixels(clipped.id).unwrap()[..4],&[30,60,90,255]);
+        assert_eq!(art.document.clip_base(clipped.id), Some(inner_paint.id));
+        assert_eq!((inner_paint.blend, inner_paint.opacity), (BlendMode::Normal, 1.0));
+        assert_eq!(&art.pixels(inner_paint.id).unwrap()[..4], &[100, 50, 25, 128]);
+        assert_eq!(&art.pixels(clipped.id).unwrap()[..4], &[30, 60, 90, 255]);
         assert!(art.pixels(inner.id).is_none() && art.pixels(outer.id).is_none());
         assert!(art.blend_approximations().is_empty() && art.composition_approximations().is_empty());
 
         // GPU allocates two texture pairs down to the isolated inner group at depth 1;
         // four paint layers + four scratch layers fit exactly, never silently flatten past cap.
-        assert!(open_within(parse(bytes.as_slice()).unwrap(),8).is_ok());
-        assert_eq!(open_within(parse(bytes.as_slice()).unwrap(),7).err(),Some(PsdError::TooManyLayers(3)));
+        assert!(open_within(parse(bytes.as_slice()).unwrap(), 8).is_ok());
+        assert_eq!(open_within(parse(bytes.as_slice()).unwrap(), 7).err(), Some(PsdError::TooManyLayers(3)));
     }
 }
 
 #[test]
 fn unsupported_group_isolation_pass_opacity_clipping_and_bad_dividers_are_reported() {
-    let (w,h)=(4,4);
-    let end=|| Raw { name:"</Layer group>", blocks:vec![(b"lsct",u32s(&[3]))], ..Raw::default() };
-    let dot=|name:&'static str| Raw { rect:[0,0,1,1],name,..Raw::default() }.filled([200,100,50,128]);
-    let mut invalid=u32s(&[1]);
+    let (w, h) = (4, 4);
+    let end = || Raw { name: "</Layer group>", blocks: vec![(b"lsct", u32s(&[3]))], ..Raw::default() };
+    let dot = |name: &'static str| Raw { rect: [0, 0, 1, 1], name, ..Raw::default() }.filled([200, 100, 50, 128]);
+    let mut invalid = u32s(&[1]);
     invalid.extend_from_slice(b"NOPEpass"); // invalid signature must not overwrite real header mode
-    let records=[
-        end(),dot("Normal member"),
-        Raw { name:"Normal isolated",blocks:vec![(b"lsct",u32s(&[1]))], ..Raw::default() },
-        end(),dot("Partial member"),
-        Raw { name:"Partial pass",blend:b"pass",opacity:128,clipping:1,blocks:vec![(b"lsct",u32s(&[1]))], ..Raw::default() },
-        end(),dot("Unknown member"),
-        Raw { name:"Unknown group",blend:b"uNkn",blocks:vec![(b"lsct",u32s(&[1]))], ..Raw::default() },
-        end(),dot("Malformed member"),
-        Raw { name:"Header fallback",blend:b"mul ",opacity:51,blocks:vec![(b"lsct",invalid)], ..Raw::default() },
-        Raw { rect:[0,0,1,1],name:"Clipped to group",clipping:1,..Raw::default() }.filled([50,60,70,255]),
+    let records = [
+        end(),
+        dot("Normal member"),
+        Raw { name: "Normal isolated", blocks: vec![(b"lsct", u32s(&[1]))], ..Raw::default() },
+        end(),
+        dot("Partial member"),
+        Raw {
+            name: "Partial pass",
+            blend: b"pass",
+            opacity: 128,
+            clipping: 1,
+            blocks: vec![(b"lsct", u32s(&[1]))],
+            ..Raw::default()
+        },
+        end(),
+        dot("Unknown member"),
+        Raw { name: "Unknown group", blend: b"uNkn", blocks: vec![(b"lsct", u32s(&[1]))], ..Raw::default() },
+        end(),
+        dot("Malformed member"),
+        Raw {
+            name: "Header fallback",
+            blend: b"mul ",
+            opacity: 51,
+            blocks: vec![(b"lsct", invalid)],
+            ..Raw::default()
+        },
+        Raw { rect: [0, 0, 1, 1], name: "Clipped to group", clipping: 1, ..Raw::default() }.filled([50, 60, 70, 255]),
     ];
-    let bytes=raw_psd(w,h,&records,[0;4]);
-    let art=open(bytes.as_slice()).unwrap();
-    let find=|name:&str| art.document.layers().iter().find(|l|l.name==name).unwrap();
-    let (normal,partial,unknown,fallback,clipped)=(find("Normal isolated"),find("Partial pass"),
-        find("Unknown group"),find("Header fallback"),find("Clipped to group"));
+    let bytes = raw_psd(w, h, &records, [0; 4]);
+    let art = open(bytes.as_slice()).unwrap();
+    let find = |name: &str| art.document.layers().iter().find(|l| l.name == name).unwrap();
+    let (normal, partial, unknown, fallback, clipped) = (
+        find("Normal isolated"),
+        find("Partial pass"),
+        find("Unknown group"),
+        find("Header fallback"),
+        find("Clipped to group"),
+    );
     assert!(normal.passes_through()); // explicit approximation, never silently isolated
     assert!(!partial.passes_through());
-    assert_eq!((partial.blend,partial.opacity,partial.clipped),(BlendMode::Normal,128.0/255.0,false));
-    assert_eq!((fallback.blend,fallback.opacity),(BlendMode::Multiply,51.0/255.0));
-    assert_eq!((unknown.blend,clipped.clipped),(BlendMode::Normal,false));
-    assert_eq!(art.composition_approximations(),[
-        CompositionApproximation::FullOpacityNormalIsolation{layer:normal.id},
-        CompositionApproximation::PartialOpacityPassThrough{layer:partial.id,opacity:128},
-        CompositionApproximation::GroupClippingDropped{layer:partial.id},
-        CompositionApproximation::UnknownGroupBlend{layer:unknown.id,source_key:*b"uNkn"},
-        CompositionApproximation::MalformedDividerBlend{layer:fallback.id},
-        CompositionApproximation::PaintClippingDropped{layer:clipped.id},
-    ]);
+    assert_eq!((partial.blend, partial.opacity, partial.clipped), (BlendMode::Normal, 128.0 / 255.0, false));
+    assert_eq!((fallback.blend, fallback.opacity), (BlendMode::Multiply, 51.0 / 255.0));
+    assert_eq!((unknown.blend, clipped.clipped), (BlendMode::Normal, false));
+    assert_eq!(
+        art.composition_approximations(),
+        [
+            CompositionApproximation::FullOpacityNormalIsolation { layer: normal.id },
+            CompositionApproximation::PartialOpacityPassThrough { layer: partial.id, opacity: 128 },
+            CompositionApproximation::GroupClippingDropped { layer: partial.id },
+            CompositionApproximation::UnknownGroupBlend { layer: unknown.id, source_key: *b"uNkn" },
+            CompositionApproximation::MalformedDividerBlend { layer: fallback.id },
+            CompositionApproximation::PaintClippingDropped { layer: clipped.id },
+        ]
+    );
     assert!(art.blend_approximations().is_empty());
-    for (name,parent) in [("Normal member",normal.id),("Partial member",partial.id),
-        ("Unknown member",unknown.id),("Malformed member",fallback.id)] {
-        let member=find(name);
-        assert_eq!((member.parent,member.opacity,member.blend),(Some(parent),1.0,BlendMode::Normal));
-        assert_eq!(&art.pixels(member.id).unwrap()[..4],&[100,50,25,128]);
+    for (name, parent) in [
+        ("Normal member", normal.id),
+        ("Partial member", partial.id),
+        ("Unknown member", unknown.id),
+        ("Malformed member", fallback.id),
+    ] {
+        let member = find(name);
+        assert_eq!((member.parent, member.opacity, member.blend), (Some(parent), 1.0, BlendMode::Normal));
+        assert_eq!(&art.pixels(member.id).unwrap()[..4], &[100, 50, 25, 128]);
     }
 }
 

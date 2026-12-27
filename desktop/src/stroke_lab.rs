@@ -1,79 +1,132 @@
 //! Studio conformance, explicit bounded background native comparison. This panel
 //! never edits a brush or artwork.
-use std::{sync::{Arc,mpsc},time::Duration};
-use egui::{Color32,Id,Pos2,Rect,Sense,TextureHandle,pos2,vec2};
-use menrva_core::{CanvasSession,tr,stroke_lab::{self,Report,Scenario,Side}};
+use egui::{Color32, Id, Pos2, Rect, Sense, TextureHandle, pos2, vec2};
+use menrva_core::{
+    CanvasSession,
+    stroke_lab::{self, Report, Scenario, Side},
+    tr,
+};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
-pub(super) struct Panel{
-    open:bool,scenario:Scenario,diameter:u8,
-    generation:u64,pending:Option<(u64,mpsc::Receiver<Result<Report,stroke_lab::Error>>)>,
-    report:Option<Report>,textures:[Option<TextureHandle>;2],index:[usize;2],message:Option<String>,
+pub(super) struct Panel {
+    open: bool,
+    scenario: Scenario,
+    diameter: u8,
+    generation: u64,
+    pending: Option<(u64, mpsc::Receiver<Result<Report, stroke_lab::Error>>)>,
+    report: Option<Report>,
+    textures: [Option<TextureHandle>; 2],
+    index: [usize; 2],
+    message: Option<String>,
 }
-impl Default for Panel{
-    fn default()->Self{
-        Self{open:false,scenario:Scenario::Pressure,diameter:32,generation:0,pending:None,
-            report:None,textures:[None,None],index:[0,0],message:None}
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            open: false,
+            scenario: Scenario::Pressure,
+            diameter: 32,
+            generation: 0,
+            pending: None,
+            report: None,
+            textures: [None, None],
+            index: [0, 0],
+            message: None,
+        }
     }
 }
-impl Panel{
-    pub(super) fn is_open(&self)->bool{self.open}
-    pub(super) fn open(&mut self){self.open=true;}
-    pub(super) fn close(&mut self){
-        self.open=false;self.generation=self.generation.wrapping_add(1);
-        self.report=None;self.textures=[None,None];self.message=None;
+impl Panel {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+    pub(super) fn open(&mut self) {
+        self.open = true;
+    }
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.report = None;
+        self.textures = [None, None];
+        self.message = None;
         // Keep a pending receiver until its bounded job returns, preventing
         // rapid close/open from queuing abandoned jobs.
     }
-    fn poll(&mut self,ctx:&egui::Context){
-        let Some((generation,rx))=&self.pending else{return;};
-        let generation=*generation;
-        match rx.try_recv(){
-            Ok(result)=>{
-                self.pending=None;
-                if generation!=self.generation{return;}
-                match result{
-                    Ok(report)=>{
-                        let picture=|name:&str,side:&Side|{
-                            let img=&side.image;
-                            ctx.load_texture(name,egui::ColorImage::from_rgba_premultiplied(
-                                [img.width as usize,img.height as usize],&img.rgba),egui::TextureOptions::LINEAR)
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some((generation, rx)) = &self.pending else {
+            return;
+        };
+        let generation = *generation;
+        match rx.try_recv() {
+            Ok(result) => {
+                self.pending = None;
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        let picture = |name: &str, side: &Side| {
+                            let img = &side.image;
+                            ctx.load_texture(
+                                name,
+                                egui::ColorImage::from_rgba_premultiplied(
+                                    [img.width as usize, img.height as usize],
+                                    &img.rgba,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            )
                         };
-                        self.textures=[Some(picture("lab original",&report.original)),Some(picture("lab current",&report.current))];
-                        self.index=[0,0];self.report=Some(report);
+                        self.textures = [
+                            Some(picture("lab original", &report.original)),
+                            Some(picture("lab current", &report.current)),
+                        ];
+                        self.index = [0, 0];
+                        self.report = Some(report);
                     }
-                    Err(error)=>self.message=Some(tr(error.message()).to_owned()),
+                    Err(error) => self.message = Some(tr(error.message()).to_owned()),
                 }
             }
-            Err(mpsc::TryRecvError::Disconnected)=>{
-                self.pending=None;
-                if generation==self.generation{self.message=Some(tr("The conformance worker stopped.").to_owned());}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                if generation == self.generation {
+                    self.message = Some(tr("The conformance worker stopped.").to_owned());
+                }
             }
-            Err(mpsc::TryRecvError::Empty)=>ctx.request_repaint_after(Duration::from_millis(50)),
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
         }
     }
-    fn run(&mut self,session:&Arc<CanvasSession>){
-        if self.pending.is_some(){return;}
-        self.report=None;self.textures=[None,None];self.message=None;
-        let (send,rx)=mpsc::channel();
-        let session=Arc::clone(session);let scenario=self.scenario;let diameter=self.diameter;
-        match std::thread::Builder::new().name("stroke conformance".into()).spawn(move||{
-            let result=session.studio_stroke_lab(scenario,diameter);
-            let _=send.send(result);
-        }){
-            Ok(_)=>self.pending=Some((self.generation,rx)),
-            Err(_)=>self.message=Some(tr("Could not start the conformance worker.").to_owned()),
+    fn run(&mut self, session: &Arc<CanvasSession>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.report = None;
+        self.textures = [None, None];
+        self.message = None;
+        let (send, rx) = mpsc::channel();
+        let session = Arc::clone(session);
+        let scenario = self.scenario;
+        let diameter = self.diameter;
+        match std::thread::Builder::new().name("stroke conformance".into()).spawn(move || {
+            let result = session.studio_stroke_lab(scenario, diameter);
+            let _ = send.send(result);
+        }) {
+            Ok(_) => self.pending = Some((self.generation, rx)),
+            Err(_) => self.message = Some(tr("Could not start the conformance worker.").to_owned()),
         }
     }
-    pub(super) fn show(&mut self,ctx:&egui::Context,session:&Arc<CanvasSession>){
+    pub(super) fn show(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
         self.poll(ctx);
-        if crate::ui::escape(ctx)&&ctx.memory(|m|m.focused().is_none()){
-            self.close();return;
+        if crate::ui::escape(ctx) && ctx.memory(|m| m.focused().is_none()) {
+            self.close();
+            return;
         }
-        let screen=ctx.content_rect();
-        let mut close=false;let mut run=false;
-        let width=(screen.width()-24.0).clamp(1.0,1120.0);
-        let height=(screen.height()-24.0).max(1.0);
-        let id=Id::unique("stroke conformance lab");
+        let screen = ctx.content_rect();
+        let mut close = false;
+        let mut run = false;
+        let width = (screen.width() - 24.0).clamp(1.0, 1120.0);
+        let height = (screen.height() - 24.0).max(1.0);
+        let id = Id::unique("stroke conformance lab");
         // Native Modal separates its full-screen shield from ordinary foreground
         // content. Keep the default Foreground order so the recipe ComboBox's
         // own Foreground popup can appear above the modal instead of below an
@@ -141,7 +194,10 @@ impl Panel{
                     }
                 });
             });
-        if close{self.close();}
-        else if run{self.run(session);}
+        if close {
+            self.close();
+        } else if run {
+            self.run(session);
+        }
     }
 }

@@ -2743,13 +2743,17 @@ impl CanvasSession {
         if !t.is_finite() || t.inverse().is_none() {
             return false;
         }
-        self.on_taken_items(crate::message!("Move strokes"), |_, items| items.iter().filter_map(|i| moved_change(i, t)).collect())
+        self.on_taken_items(crate::message!("Move strokes"), |_, items| {
+            items.iter().filter_map(|i| moved_change(i, t)).collect()
+        })
     }
 
     /// Gives those items (masks aside) the paint tool's colour (`colour`), brush (`brush`), size
     /// (`size`) and opacity (`opacity`) as they are now, as one step. False if none changed.
     pub fn restyle_plugin_items(&self, colour: bool, brush: bool, size: bool, opacity: bool) -> bool {
-        self.on_taken_items(crate::message!("Restyle strokes"), |st, items| st.restyled(items, colour, brush, size, opacity))
+        self.on_taken_items(crate::message!("Restyle strokes"), |st, items| {
+            st.restyled(items, colour, brush, size, opacity)
+        })
     }
 
     /// Lays those items with `amount` of smoothing (0..1) in place of their brushes' own, as one

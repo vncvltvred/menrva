@@ -208,7 +208,9 @@ pub struct Adjustments {
 }
 
 impl Adjustments {
-    pub(crate) fn takes_keys(&self) -> bool { self.toolbars.takes_keys() }
+    pub(crate) fn takes_keys(&self) -> bool {
+        self.toolbars.takes_keys()
+    }
     /// While an adjustment is open: its bar under the top bar (at `bar_top`), its panel and the tap
     /// menu. Returns what the tap menu asked.
     pub fn show(

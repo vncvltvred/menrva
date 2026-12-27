@@ -63,7 +63,7 @@ pub struct StepNow {
     pub needs: Vec<(LayerId, u64)>,
     /// Arc-backed binding refs in this exact step's store snapshots.
     /// The durable index writes each chosen unique body once.
-    pub material_bindings:Vec<menrva_engine::material_binding::MaterialBinding>,
+    pub material_bindings: Vec<menrva_engine::material_binding::MaterialBinding>,
 }
 
 /// A canvas's history as it is now, its pixels left out (see the module). In each stack the last
@@ -283,15 +283,26 @@ impl HistoryKept {
                     raw: step.pixels.iter().map(|r| region_bytes(r.rect)).sum(),
                     changes,
                     needs: needs.into_iter().filter_map(|id| Some((id, *keys.get(&id)?))).collect(),
-                    material_bindings:step.stores.iter().filter_map(|(_,s)|s.as_ref()?.material.clone()).collect(),
+                    material_bindings: step.stores.iter().filter_map(|(_, s)| s.as_ref()?.material.clone()).collect(),
                 }
             };
             steps.iter().map(tell).collect()
         };
-        let mut material_planes:Vec<LayerId>=self.stores.iter().map(|(_,s)|s)
-            .chain(self.undo.iter().chain(&self.redo).flat_map(|(_,step)|step.stores.iter().filter_map(|(_,s)|s.as_ref())))
-            .filter(|s|super::is_material_kind(s.kind)).flat_map(|s|s.planes.iter().copied()).collect();
-        material_planes.sort_unstable();material_planes.dedup();
+        let mut material_planes: Vec<LayerId> = self
+            .stores
+            .iter()
+            .map(|(_, s)| s)
+            .chain(
+                self.undo
+                    .iter()
+                    .chain(&self.redo)
+                    .flat_map(|(_, step)| step.stores.iter().filter_map(|(_, s)| s.as_ref())),
+            )
+            .filter(|s| super::is_material_kind(s.kind))
+            .flat_map(|s| s.planes.iter().copied())
+            .collect();
+        material_planes.sort_unstable();
+        material_planes.dedup();
         HistoryNow {
             material_planes,
             steps_made: self.steps_made,
@@ -384,10 +395,17 @@ impl Canvas {
     /// each step needs. With `whole`, the document's own layers and the planes of their stores too
     /// (a canvas on the other side of a crop, whose layers no other file has).
     pub fn history_now(&mut self, doc: &Document, whole: bool) -> HistoryNow {
-        let mut material_planes:Vec<LayerId>=self.stores.values()
-            .chain(self.undo.iter().chain(&self.redo).flat_map(|step|step.stores.iter().filter_map(|(_,s)|s.as_ref())))
-            .filter(|s|super::is_material_kind(s.kind)).flat_map(|s|s.planes.iter().copied()).collect();
-        material_planes.sort_unstable();material_planes.dedup();
+        let mut material_planes: Vec<LayerId> = self
+            .stores
+            .values()
+            .chain(
+                self.undo.iter().chain(&self.redo).flat_map(|step| step.stores.iter().filter_map(|(_, s)| s.as_ref())),
+            )
+            .filter(|s| super::is_material_kind(s.kind))
+            .flat_map(|s| s.planes.iter().copied())
+            .collect();
+        material_planes.sort_unstable();
+        material_planes.dedup();
         let Canvas { undo, redo, keys, versions, layers, parked, stores, .. } = self;
         let here = |id: &LayerId| layers.contains_key(id) || parked.contains_key(id);
         let around = Around::new(doc, stores.iter().map(|(id, s)| (*id, s.planes.as_slice())).collect());
@@ -414,7 +432,7 @@ impl Canvas {
                         .sum::<u64>(),
                     changes,
                     needs: needs.into_iter().map(|id| (id, keys.layer(id, version(id)))).collect(),
-                    material_bindings:step.stores.iter().filter_map(|(_,s)|s.as_ref()?.material.clone()).collect(),
+                    material_bindings: step.stores.iter().filter_map(|(_, s)| s.as_ref()?.material.clone()).collect(),
                 });
             }
             out
@@ -501,128 +519,199 @@ impl Canvas {
         let steps = || history.undo.iter().chain(&history.redo).map(|(_, s)| s);
         let masks = steps().filter(|s| matches!(&s.selection, Some(file::Selection::Mask(_)))).count() as u64;
         let made: HashSet<u64> = steps().map(|s| s.made).collect();
-        if history.undo.len().saturating_add(history.redo.len()) > MAX_UNDO {return Err(invalid());}
+        if history.undo.len().saturating_add(history.redo.len()) > MAX_UNDO {
+            return Err(invalid());
+        }
         // Kind3 raw material snapshots are whole-owner sets in this first
         // transaction API. Validate actual grouped data and roles before
         // creating any live textures or publishing the restored history.
         // Legacy kind1/2 use their existing validation below.
-        let material_kind=super::is_material_kind;
-        let stores_with_owner=||history.stores.iter().map(|(id,s)|(*id,s))
-            .chain(steps().flat_map(|step|step.stores.iter().filter_map(|(id,s)|s.as_ref().map(|s|(*id,s)))));
-        let mut groups:Vec<(LayerId,Vec<LayerId>)>=Vec::new();
-        let mut roles:std::collections::HashMap<LayerId,(LayerId,usize)>=std::collections::HashMap::new();
-        let mut binding_ids:HashMap<Vec<LayerId>,(u32,Option<menrva_engine::material_binding::BlobId>)>=HashMap::new();
-        let mut binding_budget=menrva_engine::material_binding::BlobTable::default();
-        for (owner,s) in stores_with_owner().filter(|(_,s)|material_kind(s.kind)){
-            let palette=if s.kind==super::STORE_OIL_BOUND{
-                let b=s.material.as_ref().ok_or_else(invalid)?;
-                binding_budget.add_binding(b).map_err(|_|invalid())?;
+        let material_kind = super::is_material_kind;
+        let stores_with_owner =
+            || {
+                history.stores.iter().map(|(id, s)| (*id, s)).chain(
+                    steps().flat_map(|step| step.stores.iter().filter_map(|(id, s)| s.as_ref().map(|s| (*id, s)))),
+                )
+            };
+        let mut groups: Vec<(LayerId, Vec<LayerId>)> = Vec::new();
+        let mut roles: std::collections::HashMap<LayerId, (LayerId, usize)> = std::collections::HashMap::new();
+        let mut binding_ids: HashMap<Vec<LayerId>, (u32, Option<menrva_engine::material_binding::BlobId>)> =
+            HashMap::new();
+        let mut binding_budget = menrva_engine::material_binding::BlobTable::default();
+        for (owner, s) in stores_with_owner().filter(|(_, s)| material_kind(s.kind)) {
+            let palette = if s.kind == super::STORE_OIL_BOUND {
+                let b = s.material.as_ref().ok_or_else(invalid)?;
+                binding_budget.add_binding(b).map_err(|_| invalid())?;
                 Some(b.palette().id())
-            }else{
-                if s.material.is_some(){return Err(invalid())}
+            } else {
+                if s.material.is_some() {
+                    return Err(invalid());
+                }
                 None
             };
-            let identity=(s.kind,palette);
-            if binding_ids.insert(s.planes.clone(),identity).is_some_and(|old|old!=identity){
-                return Err(invalid())
+            let identity = (s.kind, palette);
+            if binding_ids.insert(s.planes.clone(), identity).is_some_and(|old| old != identity) {
+                return Err(invalid());
             }
-            if full.width()>1024||full.height()>1024||full.area()>super::OIL_MATERIAL_MAX_PIXELS as u64||s.planes.len()!=super::OIL_MATERIAL_PLANES
-                ||s.planes.iter().any(|id|*id==owner||id.0<=super::store::PLANE_IDS
-                    ||id.0-super::store::PLANE_IDS>history.next_plane)
-                ||s.planes.iter().enumerate().any(|(i,id)|s.planes[..i].contains(id)){
-                return Err(invalid())
+            if full.width() > 1024
+                || full.height() > 1024
+                || full.area() > super::OIL_MATERIAL_MAX_PIXELS as u64
+                || s.planes.len() != super::OIL_MATERIAL_PLANES
+                || s.planes.iter().any(|id| {
+                    *id == owner
+                        || id.0 <= super::store::PLANE_IDS
+                        || id.0 - super::store::PLANE_IDS > history.next_plane
+                })
+                || s.planes.iter().enumerate().any(|(i, id)| s.planes[..i].contains(id))
+            {
+                return Err(invalid());
             }
-            for (i,id) in s.planes.iter().enumerate(){
-                if roles.insert(*id,(owner,i)).is_some_and(|old|old!=(owner,i)){return Err(invalid())}
-            }
-            if !groups.iter().any(|(id,p)|*id==owner&&p==&s.planes){groups.push((owner,s.planes.clone()));}
-        }
-        if !groups.is_empty(){
-            if groups.iter().enumerate().any(|(i,(_,ids))|groups[..i].iter().any(|(_,old)|old.iter().any(|id|ids.contains(id)))){
-                return Err(invalid())
-            }
-            if stores_with_owner().any(|(owner,s)|s.planes.iter().enumerate().any(|(i,id)|
-                roles.get(id).is_some_and(|&(actual,role)|!material_kind(s.kind)||actual!=owner||role!=i)))
-                ||history.stores.iter().filter(|(_,s)|super::is_oil_kind(s.kind)).count()>1
-                ||stores_with_owner().any(|(owner,_)|roles.contains_key(&owner)){
-                return Err(invalid())
-            }
-            let mut checked_bytes=0_u64;
-            let mut check_room=|bytes:u64|{
-                checked_bytes=checked_bytes.saturating_add(bytes);checked_bytes<=MAX_UNDO_BYTES
-            };
-            for (owner,ids) in &groups{
-                let mut full_planes=Vec::with_capacity(ids.len());
-                for id in ids{
-                    let mut matches=history.layers.iter().filter(|(p,_,_)|p==id);
-                    let Some((_,_,packed))=matches.next() else{return Err(invalid())};
-                    if matches.next().is_some()||!check_room(full.area()*4){return Err(invalid())}
-                    full_planes.push(packed.unpack(area*4).ok_or_else(invalid)?);
+            for (i, id) in s.planes.iter().enumerate() {
+                if roles.insert(*id, (owner, i)).is_some_and(|old| old != (owner, i)) {
+                    return Err(invalid());
                 }
-                if !super::valid_oil_material_planes(&full_planes,area){return Err(invalid())}
-                for step in steps(){
+            }
+            if !groups.iter().any(|(id, p)| *id == owner && p == &s.planes) {
+                groups.push((owner, s.planes.clone()));
+            }
+        }
+        if !groups.is_empty() {
+            if groups
+                .iter()
+                .enumerate()
+                .any(|(i, (_, ids))| groups[..i].iter().any(|(_, old)| old.iter().any(|id| ids.contains(id))))
+            {
+                return Err(invalid());
+            }
+            if stores_with_owner().any(|(owner, s)| {
+                s.planes.iter().enumerate().any(|(i, id)| {
+                    roles.get(id).is_some_and(|&(actual, role)| !material_kind(s.kind) || actual != owner || role != i)
+                })
+            }) || history.stores.iter().filter(|(_, s)| super::is_oil_kind(s.kind)).count() > 1
+                || stores_with_owner().any(|(owner, _)| roles.contains_key(&owner))
+            {
+                return Err(invalid());
+            }
+            let mut checked_bytes = 0_u64;
+            let mut check_room = |bytes: u64| {
+                checked_bytes = checked_bytes.saturating_add(bytes);
+                checked_bytes <= MAX_UNDO_BYTES
+            };
+            for (owner, ids) in &groups {
+                let mut full_planes = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let mut matches = history.layers.iter().filter(|(p, _, _)| p == id);
+                    let Some((_, _, packed)) = matches.next() else { return Err(invalid()) };
+                    if matches.next().is_some() || !check_room(full.area() * 4) {
+                        return Err(invalid());
+                    }
+                    full_planes.push(packed.unpack(area * 4).ok_or_else(invalid)?);
+                }
+                if !super::valid_oil_material_planes(&full_planes, area) {
+                    return Err(invalid());
+                }
+                for step in steps() {
                     // No raw flips in this tranche; the ordinary visible
                     // flip operation instead retains its former store.
-                    if step.flip.as_ref().is_some_and(|(flipped,_)|flipped.iter().any(|id|ids.contains(id))){
-                        return Err(invalid())
+                    if step.flip.as_ref().is_some_and(|(flipped, _)| flipped.iter().any(|id| ids.contains(id))) {
+                        return Err(invalid());
                     }
                     // Snapshot groups may be reverse order after applying a
                     // step, or repeated after a collapsed native history.
-                    let mut copies:Vec<Vec<Vec<u8>>>=(0..ids.len()).map(|_|Vec::new()).collect();
-                    for p in &step.pixels{
-                        let Some(role)=ids.iter().position(|id|*id==p.layer)else{continue};
-                        let [x0,y0,x1,y1]=p.rect;let r=IRect::new(x0,y0,x1,y1);
-                        if r!=full||!check_room(full.area()*4){return Err(invalid())}
-                        let pixels=p.pixels.region(r.width(),r.height()).ok_or_else(invalid)?;
-                        if !pixels.as_it_is.is_empty(){return Err(invalid())}
+                    let mut copies: Vec<Vec<Vec<u8>>> = (0..ids.len()).map(|_| Vec::new()).collect();
+                    for p in &step.pixels {
+                        let Some(role) = ids.iter().position(|id| *id == p.layer) else { continue };
+                        let [x0, y0, x1, y1] = p.rect;
+                        let r = IRect::new(x0, y0, x1, y1);
+                        if r != full || !check_room(full.area() * 4) {
+                            return Err(invalid());
+                        }
+                        let pixels = p.pixels.region(r.width(), r.height()).ok_or_else(invalid)?;
+                        if !pixels.as_it_is.is_empty() {
+                            return Err(invalid());
+                        }
                         copies[role].push(pixels.rows);
                     }
-                    let count=copies.first().map_or(0,Vec::len);
-                    if copies.iter().any(|v|v.len()!=count){return Err(invalid())}
-                    if count>0&&!step.pixels.iter().any(|p|p.layer==*owner&&p.rect==[full.x0,full.y0,full.x1,full.y1]){
-                        return Err(invalid())
+                    let count = copies.first().map_or(0, Vec::len);
+                    if copies.iter().any(|v| v.len() != count) {
+                        return Err(invalid());
                     }
-                    for n in 0..count{
-                        let set:Vec<Vec<u8>>=copies.iter().map(|v|v[n].clone()).collect();
-                        if !super::valid_oil_material_planes(&set,area){return Err(invalid())}
+                    if count > 0
+                        && !step
+                            .pixels
+                            .iter()
+                            .any(|p| p.layer == *owner && p.rect == [full.x0, full.y0, full.x1, full.y1])
+                    {
+                        return Err(invalid());
+                    }
+                    for n in 0..count {
+                        let set: Vec<Vec<u8>> = copies.iter().map(|v| v[n].clone()).collect();
+                        if !super::valid_oil_material_planes(&set, area) {
+                            return Err(invalid());
+                        }
                     }
                 }
             }
         }
         let oil_kind = super::STORE_OIL_RELIEF;
-        let all_stores = || history.stores.iter().map(|(_,s)|s)
-            .chain(steps().flat_map(|step|step.stores.iter().filter_map(|(_,s)|s.as_ref())));
+        let all_stores = || {
+            history
+                .stores
+                .iter()
+                .map(|(_, s)| s)
+                .chain(steps().flat_map(|step| step.stores.iter().filter_map(|(_, s)| s.as_ref())))
+        };
         let mut oil_amounts = HashSet::new();
-        for s in all_stores().filter(|s|s.kind == oil_kind) {
-            let [paint, amount] = s.planes.as_slice() else { return Err(invalid()); };
-            if paint == amount || full.area() > 2048*2048 { return Err(invalid()); }
+        for s in all_stores().filter(|s| s.kind == oil_kind) {
+            let [paint, amount] = s.planes.as_slice() else {
+                return Err(invalid());
+            };
+            if paint == amount || full.area() > 2048 * 2048 {
+                return Err(invalid());
+            }
             oil_amounts.insert(*amount);
         }
         if !oil_amounts.is_empty() {
             // A given amount-plane ID must not also serve as any paint/legacy plane.
-            if all_stores().any(|s| s.planes.iter().enumerate().any(|(i,id)|
-                oil_amounts.contains(id) && (s.kind != oil_kind || i != 1)))
-                || history.stores.iter().filter(|(_,s)|s.kind == oil_kind).count() > 1
-            { return Err(invalid()); }
-            let scalar = |p:&[u8]|p.chunks_exact(4).all(|q| {
-                let [r,g,b,a] = q else { return false; }; r==a && g==a && b==a
-            });
-            let mut checked_bytes=0_u64;
-            let mut check_room=|pixels:u64| {
-                checked_bytes=checked_bytes.saturating_add(pixels.saturating_mul(4));
+            if all_stores().any(|s| {
+                s.planes.iter().enumerate().any(|(i, id)| oil_amounts.contains(id) && (s.kind != oil_kind || i != 1))
+            }) || history.stores.iter().filter(|(_, s)| s.kind == oil_kind).count() > 1
+            {
+                return Err(invalid());
+            }
+            let scalar = |p: &[u8]| {
+                p.chunks_exact(4).all(|q| {
+                    let [r, g, b, a] = q else {
+                        return false;
+                    };
+                    r == a && g == a && b == a
+                })
+            };
+            let mut checked_bytes = 0_u64;
+            let mut check_room = |pixels: u64| {
+                checked_bytes = checked_bytes.saturating_add(pixels.saturating_mul(4));
                 checked_bytes <= MAX_UNDO_BYTES
             };
-            for (_,_,p) in history.layers.iter().filter(|(id,_,_)|oil_amounts.contains(id)) {
-                if !check_room(full.area()) || p.unpack(area*4).is_none_or(|bytes|!scalar(&bytes)){return Err(invalid());}
+            for (_, _, p) in history.layers.iter().filter(|(id, _, _)| oil_amounts.contains(id)) {
+                if !check_room(full.area()) || p.unpack(area * 4).is_none_or(|bytes| !scalar(&bytes)) {
+                    return Err(invalid());
+                }
             }
             // Existing restore already checks region geometry; perform same bounds first
             // here to avoid unsafe decoding of oversized/corrupt optional amount regions.
-            for p in steps().flat_map(|step|step.pixels.iter()).filter(|p|oil_amounts.contains(&p.layer)) {
-                let [x0,y0,x1,y1]=p.rect;
-                let r=IRect::new(x0,y0,x1,y1);
-                if x0<0 || y0<0 || x1>full.x1 || y1>full.y1 || r.is_empty()
-                    || !check_room(r.area()) || p.pixels.region(r.width(),r.height()).is_none_or(|v|!scalar(&v.rows))
-                { return Err(invalid()); }
+            for p in steps().flat_map(|step| step.pixels.iter()).filter(|p| oil_amounts.contains(&p.layer)) {
+                let [x0, y0, x1, y1] = p.rect;
+                let r = IRect::new(x0, y0, x1, y1);
+                if x0 < 0
+                    || y0 < 0
+                    || x1 > full.x1
+                    || y1 > full.y1
+                    || r.is_empty()
+                    || !check_room(r.area())
+                    || p.pixels.region(r.width(), r.height()).is_none_or(|v| !scalar(&v.rows))
+                {
+                    return Err(invalid());
+                }
             }
         }
         if history.undo.len().saturating_add(history.redo.len()) > MAX_UNDO
@@ -639,10 +728,14 @@ impl Canvas {
             if count == 0 || count != s.planes.len() {
                 return Err(invalid());
             }
-            if s.kind==super::STORE_OIL_BOUND{
-                if s.material.as_ref().is_none_or(|b|b.validate().is_err()){return Err(invalid())}
-            }else if s.material.is_some(){return Err(invalid())}
-            Ok(LayerStore { kind: s.kind, planes: s.planes,material:s.material })
+            if s.kind == super::STORE_OIL_BOUND {
+                if s.material.as_ref().is_none_or(|b| b.validate().is_err()) {
+                    return Err(invalid());
+                }
+            } else if s.material.is_some() {
+                return Err(invalid());
+            }
+            Ok(LayerStore { kind: s.kind, planes: s.planes, material: s.material })
         };
         let mut load_steps = |steps: Vec<(u64, file::Step)>| {
             steps
@@ -726,5 +819,5 @@ impl Canvas {
 }
 
 fn keep_store(store: &LayerStore) -> file::Store {
-    file::Store { kind: store.kind, planes: store.planes.clone(),material:store.material.clone() }
+    file::Store { kind: store.kind, planes: store.planes.clone(), material: store.material.clone() }
 }

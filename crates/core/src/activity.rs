@@ -157,8 +157,11 @@ impl Nudge {
     /// it with each change. Stopping/replacing the saver or closing the session ends it early.
     pub(crate) fn saver_delay(&self, mine: u64, delay: Duration) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = self.changed.wait_timeout_while(state, delay, |s| !s.1 && s.2 == mine)
-            .unwrap_or_else(PoisonError::into_inner).0;
+        let state = self
+            .changed
+            .wait_timeout_while(state, delay, |s| !s.1 && s.2 == mine)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
         (!state.1 && state.2 == mine).then_some(state.0)
     }
 }
@@ -219,11 +222,8 @@ mod tests {
             let (nudge, ready, tx) = (Arc::clone(&nudge), Arc::clone(&ready), tx.clone());
             workers.push(std::thread::spawn(move || {
                 ready.wait();
-                let result = if delay {
-                    nudge.saver_delay(1, Duration::from_secs(30))
-                } else {
-                    nudge.wait_past(1, 1, None)
-                };
+                let result =
+                    if delay { nudge.saver_delay(1, Duration::from_secs(30)) } else { nudge.wait_past(1, 1, None) };
                 tx.send((delay, result)).unwrap();
             }));
         }

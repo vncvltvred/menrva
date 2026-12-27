@@ -243,38 +243,44 @@ fn a_damaged_library_is_set_aside_with_no_room_left() {
 }
 
 #[test]
-fn explicit_palette_study_survives_inaccessible_store_recovery_and_retry(){
-    use crate::{PaletteSaveStatus,munsell::{Reference,lookup_notation}};
-    let dir=folder("palettes-study-shut");
-    let file=dir.join("palettes.json");
-    let mine=Palettes::open(text(&file));
-    mine.rename(0,"Existing artist title".into()); // i18n: literal — fixture's artist-authored title.
+fn explicit_palette_study_survives_inaccessible_store_recovery_and_retry() {
+    use crate::{
+        PaletteSaveStatus,
+        munsell::{Reference, lookup_notation},
+    };
+    let dir = folder("palettes-study-shut");
+    let file = dir.join("palettes.json");
+    let mine = Palettes::open(text(&file));
+    mine.rename(0, "Existing artist title".into()); // i18n: literal — fixture's artist-authored title.
     mine.choose_default(1);
-    let old=std::fs::read(&file).unwrap();
-    let Some(shut)=Shut::at(&file) else {let _=std::fs::remove_dir_all(&dir);return};
-    let owner=Palettes::open(text(&file));
-    let a=lookup_notation("5R 5/2").unwrap();
-    let pending=owner.add_munsell_study(a,Reference::Hue).unwrap();
-    assert_eq!((pending.persistence,pending.palettes_added),(PaletteSaveStatus::Pending,2));
-    owner.rename(2,"Study artist title".into()); // i18n: literal — fixture's artist-authored title.
-    assert!(owner.commit_note(&owner.note_draft(2).unwrap(),"Study annotation"));
+    let old = std::fs::read(&file).unwrap();
+    let Some(shut) = Shut::at(&file) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let owner = Palettes::open(text(&file));
+    let a = lookup_notation("5R 5/2").unwrap();
+    let pending = owner.add_munsell_study(a, Reference::Hue).unwrap();
+    assert_eq!((pending.persistence, pending.palettes_added), (PaletteSaveStatus::Pending, 2));
+    owner.rename(2, "Study artist title".into()); // i18n: literal — fixture's artist-authored title.
+    assert!(owner.commit_note(&owner.note_draft(2).unwrap(), "Study annotation"));
     drop(shut);
     // Actual readable original is still present and the explicit pending
     // generated export (unlike ordinary stand-in placeholder changes) is
     // reconciled with it. The pending artist title/note are not discarded.
-    assert_eq!(std::fs::read(&file).unwrap(),old);
-    let list=owner.list();
-    assert_eq!(list.len(),4);
-    assert!(list.iter().any(|p|p.name=="Existing artist title")); // i18n: literal — fixture's artist-authored title.
-    assert!(list.iter().any(|p|p.name=="Study artist title")); // i18n: literal — fixture's artist-authored title.
-    let retry=owner.add_munsell_study(a,Reference::Hue).unwrap();
-    assert_eq!((retry.persistence,retry.palettes_added),(PaletteSaveStatus::Saved,0));
-    let reopen=Palettes::open(text(&file));
-    assert_eq!(reopen.list(),list);
-    assert_eq!(reopen.default_palette(),1);
-    let i=list.iter().position(|p|p.name=="Study artist title").unwrap(); // i18n: literal — fixture's artist-authored title.
-    assert_eq!(reopen.note_draft(i as u32).unwrap().note(),"Study annotation");
-    let _=std::fs::remove_dir_all(&dir);
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    let list = owner.list();
+    assert_eq!(list.len(), 4);
+    assert!(list.iter().any(|p| p.name == "Existing artist title")); // i18n: literal — fixture's artist-authored title.
+    assert!(list.iter().any(|p| p.name == "Study artist title")); // i18n: literal — fixture's artist-authored title.
+    let retry = owner.add_munsell_study(a, Reference::Hue).unwrap();
+    assert_eq!((retry.persistence, retry.palettes_added), (PaletteSaveStatus::Saved, 0));
+    let reopen = Palettes::open(text(&file));
+    assert_eq!(reopen.list(), list);
+    assert_eq!(reopen.default_palette(), 1);
+    let i = list.iter().position(|p| p.name == "Study artist title").unwrap(); // i18n: literal — fixture's artist-authored title.
+    assert_eq!(reopen.note_draft(i as u32).unwrap().note(), "Study annotation");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

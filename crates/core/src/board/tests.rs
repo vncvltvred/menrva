@@ -56,14 +56,8 @@ impl Stage {
         // a window pixel to a point, so what is taken by hand is as far off as the tests say
         s.set_display_scale(1.0);
         // twice as big, 100 window pixels round it
-        s.shared.lock().view = Some(menrva_engine::view::View::from_affine(Affine {
-            a: 2.0,
-            b: 0.0,
-            c: 0.0,
-            d: 2.0,
-            e: 100.0,
-            f: 100.0,
-        }));
+        s.shared.lock().view =
+            Some(menrva_engine::view::View::from_affine(Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 100.0, f: 100.0 }));
         let store = folder(&format!("{name}-store"));
         let plugins = Plugins::with_store(store.to_string_lossy().into_owned());
         let host = crate::plugin_host::HostShared::new(

@@ -706,8 +706,7 @@ mod tests {
         for (name, first, count) in sets {
             let kept = std::fs::read(legacy_folder().join(format!("{name}.brushset"))).unwrap();
             let (kept_name, kept) = menrva_engine::brushfile::read_set(&kept).unwrap();
-            let (_, now) =
-                menrva_engine::brushfile::read_set(&legacy_set_file(&session, name, first, count)).unwrap();
+            let (_, now) = menrva_engine::brushfile::read_set(&legacy_set_file(&session, name, first, count)).unwrap();
             assert_eq!(kept_name, name, "{REWRITE}");
             assert_eq!(kept.len(), count, "{name}: {REWRITE}");
             assert!(kept.iter().all(|f| f.thumbnail.is_some()), "{name}: each with its preview");

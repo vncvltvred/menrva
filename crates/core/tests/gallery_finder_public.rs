@@ -36,7 +36,8 @@ impl Gallery {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "name": title, "turns": 6,
             "document": {"width": width, "height": 32, "layers": []}
-        })).unwrap();
+        }))
+        .unwrap();
         self.write(&format!("{relative}/artwork.json"), &bytes);
     }
 
@@ -45,7 +46,9 @@ impl Gallery {
     }
 }
 impl Drop for Gallery {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 // Capture identities, byte contents, and write/change times (not access times)
@@ -77,8 +80,14 @@ fn tree(root: &Path) -> Vec<TreeEntry> {
         };
         rows.push(TreeEntry {
             relative: path.strip_prefix(root).unwrap().to_owned(),
-            device: meta.dev(), inode: meta.ino(), mode: meta.mode(), links: meta.nlink(), length: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()), changed: (meta.ctime(), meta.ctime_nsec()), contents,
+            device: meta.dev(),
+            inode: meta.ino(),
+            mode: meta.mode(),
+            links: meta.nlink(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            contents,
         });
         if ty.is_dir() {
             for entry in fs::read_dir(path).unwrap() {
@@ -88,13 +97,12 @@ fn tree(root: &Path) -> Vec<TreeEntry> {
     }
     let mut rows = Vec::new();
     recurse(root, root, &mut rows);
-    rows.sort_by(|a,b| a.relative.cmp(&b.relative));
+    rows.sort_by(|a, b| a.relative.cmp(&b.relative));
     rows
 }
 
 fn mtime(path: &Path, time: SystemTime) {
-    fs::OpenOptions::new().write(true).open(path).unwrap()
-        .set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+    fs::OpenOptions::new().write(true).open(path).unwrap().set_times(fs::FileTimes::new().set_modified(time)).unwrap();
 }
 
 #[test]
@@ -124,12 +132,17 @@ fn finder_public_read_only_gallery_order_and_exact_selection() {
     // Stable tie order follows actual directory iteration, not a guessed
     // alphabetic order. Saved duplicates appear only once.
     let equal = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    for path in ["new-a/artwork.json", "new-b/artwork.json"] { mtime(&g.0.join(path), equal); }
-    let mut expected: Vec<u32> = fs::read_dir(&g.0).unwrap().filter_map(|entry| {
-        match entry.unwrap().file_name().to_str().unwrap() {
-            "new-a" => Some(8), "new-b" => Some(16), _ => None,
-        }
-    }).collect();
+    for path in ["new-a/artwork.json", "new-b/artwork.json"] {
+        mtime(&g.0.join(path), equal);
+    }
+    let mut expected: Vec<u32> = fs::read_dir(&g.0)
+        .unwrap()
+        .filter_map(|entry| match entry.unwrap().file_name().to_str().unwrap() {
+            "new-a" => Some(8),
+            "new-b" => Some(16),
+            _ => None,
+        })
+        .collect();
     expected.extend([64, 32, 128]);
     let before = tree(&g.0);
     let index = g.capture();
@@ -169,14 +182,8 @@ fn finder_public_stale_targets_links_and_foreign_snapshot() {
     fs::hard_link(outside.0.join("real/artwork.json"), g.0.join("linked-file/artwork.json")).unwrap();
     let external_before = tree(&outside.0);
     let root_before = tree(&g.0);
-    assert!(matches!(
-        FinderIndex::capture(g.0.join("linked-root"), || false),
-        Err(FinderError::RootUnavailable)
-    ));
-    assert!(matches!(
-        FinderIndex::capture(g.0.join("stack/../stack"), || false),
-        Err(FinderError::RootUnavailable)
-    ));
+    assert!(matches!(FinderIndex::capture(g.0.join("linked-root"), || false), Err(FinderError::RootUnavailable)));
+    assert!(matches!(FinderIndex::capture(g.0.join("stack/../stack"), || false), Err(FinderError::RootUnavailable)));
     let index = g.capture();
     assert_eq!(index.rows().len(), 2);
     assert!(index.coverage().incomplete());
@@ -240,7 +247,9 @@ fn finder_public_stale_targets_links_and_foreign_snapshot() {
 fn wait(worker: &FinderWorker) -> FinderCompletion {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Some(done) = worker.poll() { return done; }
+        if let Some(done) = worker.poll() {
+            return done;
+        }
         assert!(Instant::now() < until, "Finder worker did not publish completion");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -267,7 +276,7 @@ fn finder_public_limits_cancel_and_latest_generation() {
     assert!(index.coverage().incomplete());
     assert!(index.coverage().budget_limited);
     assert!(index.coverage().bytes_read < 16 * 1024 * 1024);
-    let target = index.select(index.query("Precise target", Some((1000,32)), FinderSort::Title).unwrap()[0]).unwrap();
+    let target = index.select(index.query("Precise target", Some((1000, 32)), FinderSort::Title).unwrap()[0]).unwrap();
     assert_eq!(index.validate(&target).unwrap().bytes(), fs::read(g.0.join("target/artwork.json")).unwrap().as_slice());
     assert_eq!(fs::metadata(&oversize).unwrap().len(), before_size);
 

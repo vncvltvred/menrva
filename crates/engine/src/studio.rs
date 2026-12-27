@@ -342,8 +342,11 @@ impl Brush {
             // A native alternative to the reference bleed transfer. Absent/off
             // remains the exact historical extra map, including on exported brushes.
             "pressure_bleed_preserve" => {
-                if on { self.extra.insert(key.to_owned(), 1.0); }
-                else { self.extra.remove(key); }
+                if on {
+                    self.extra.insert(key.to_owned(), 1.0);
+                } else {
+                    self.extra.remove(key);
+                }
             }
             "tilt_angle" => self.tilt.angle = unit * PI / 2.0,
             "tilt_opacity" => self.tilt.opacity = unit,

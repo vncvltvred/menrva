@@ -32,24 +32,40 @@ pub(crate) struct FinderReadLease<'a> {
 
 impl<'a> FinderReadLease<'a> {
     pub(super) fn new(
-        index: &'a FinderIndex, row: &'a FinderRow, root: File, stack: Option<File>,
-        artwork: File, manifest: Vec<u8>,
+        index: &'a FinderIndex,
+        row: &'a FinderRow,
+        root: File,
+        stack: Option<File>,
+        artwork: File,
+        manifest: Vec<u8>,
     ) -> Self {
         Self { index, row, root, stack, artwork, manifest }
     }
 
-    pub(crate) fn manifest(&self) -> &[u8] { &self.manifest }
-    pub(super) fn into_manifest(self) -> Vec<u8> { self.manifest }
-    fn current(&self) -> bool { self.index.is_current() }
+    pub(crate) fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+    pub(super) fn into_manifest(self) -> Vec<u8> {
+        self.manifest
+    }
+    fn current(&self) -> bool {
+        self.index.is_current()
+    }
 
     fn check_cancel(&self, cancelled: &impl Fn() -> bool) -> SourceResult<()> {
-        if !self.current() { return Err(FinderSourceError::Stale); }
+        if !self.current() {
+            return Err(FinderSourceError::Stale);
+        }
         let stop = cancelled();
         // The callback itself may revoke the generation. Check again before
         // accepting its answer, especially at the final receipt boundary.
-        if !self.current() { Err(FinderSourceError::Stale) }
-        else if stop { Err(FinderSourceError::Cancelled) }
-        else { Ok(()) }
+        if !self.current() {
+            Err(FinderSourceError::Stale)
+        } else if stop {
+            Err(FinderSourceError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     // This lexical key is used ONLY for the in-process ownership registry,
@@ -58,7 +74,9 @@ impl<'a> FinderReadLease<'a> {
     // It is a cooperative idle check, not an inter-process lock or a freeze.
     fn owner_idle(&self) -> bool {
         let mut key = self.index.root.clone();
-        if let Some(stack) = &self.row.identity.stack { key.push(&stack.component); }
+        if let Some(stack) = &self.row.identity.stack {
+            key.push(&stack.component);
+        }
         key.push(&self.row.identity.directory);
         crate::folders::unless_in_use(&key, || !crate::project::being_saved(&key)).unwrap_or(false)
     }
@@ -77,32 +95,40 @@ impl<'a> FinderReadLease<'a> {
         let stack = if let Some(expected) = &self.row.identity.stack {
             let held = self.stack.as_ref().ok_or(FinderSourceError::Stale)?;
             let current = open_directory(&root, OsStr::new(&expected.component)).map_err(stale)?;
-            if Identity::of(held).map_err(|_| FinderSourceError::Stale)? != expected.id ||
-                Identity::of(&current).map_err(|_| FinderSourceError::Stale)? != expected.id ||
-                stamp(&pin(held, STACK_FILE).map_err(stale)?).map_err(stale)? != expected.descriptor.stamp ||
-                stamp(&pin(&current, STACK_FILE).map_err(stale)?).map_err(stale)? != expected.descriptor.stamp ||
-                being_imported(held) || being_imported(&current)
+            if Identity::of(held).map_err(|_| FinderSourceError::Stale)? != expected.id
+                || Identity::of(&current).map_err(|_| FinderSourceError::Stale)? != expected.id
+                || stamp(&pin(held, STACK_FILE).map_err(stale)?).map_err(stale)? != expected.descriptor.stamp
+                || stamp(&pin(&current, STACK_FILE).map_err(stale)?).map_err(stale)? != expected.descriptor.stamp
+                || being_imported(held)
+                || being_imported(&current)
             {
                 return Err(FinderSourceError::Stale);
             }
             Some(current)
         } else {
-            if self.stack.is_some() { return Err(FinderSourceError::Stale); }
+            if self.stack.is_some() {
+                return Err(FinderSourceError::Stale);
+            }
             None
         };
         let parent = stack.as_ref().unwrap_or(&root);
         let current = open_directory(parent, OsStr::new(&self.row.identity.directory)).map_err(stale)?;
         let expected = self.row.identity.manifest.stamp;
-        if Identity::of(&self.artwork).map_err(|_| FinderSourceError::Stale)? != self.row.identity.id ||
-            Identity::of(&current).map_err(|_| FinderSourceError::Stale)? != self.row.identity.id ||
-            stamp(&pin(&self.artwork, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != expected ||
-            stamp(&pin(&current, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != expected ||
-            being_imported(&self.artwork) || being_imported(&current)
+        if Identity::of(&self.artwork).map_err(|_| FinderSourceError::Stale)? != self.row.identity.id
+            || Identity::of(&current).map_err(|_| FinderSourceError::Stale)? != self.row.identity.id
+            || stamp(&pin(&self.artwork, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != expected
+            || stamp(&pin(&current, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != expected
+            || being_imported(&self.artwork)
+            || being_imported(&current)
         {
             return Err(FinderSourceError::Stale);
         }
-        if !self.current() { return Err(FinderSourceError::Stale); }
-        if !self.owner_idle() { return Err(FinderSourceError::Refused); }
+        if !self.current() {
+            return Err(FinderSourceError::Stale);
+        }
+        if !self.owner_idle() {
+            return Err(FinderSourceError::Refused);
+        }
         Ok(())
     }
 
@@ -125,7 +151,9 @@ impl<'a> FinderReadLease<'a> {
             let stack = self.stack.as_ref().ok_or(FinderSourceError::Stale)?;
             let (_, evidence) = bounded_read(stack, STACK_FILE, MAX_STACK, &mut remaining, &stop)
                 .map_err(|e| self.late_read_error(e))?;
-            if evidence != expected.descriptor { return Err(FinderSourceError::Stale); }
+            if evidence != expected.descriptor {
+                return Err(FinderSourceError::Stale);
+            }
         }
         let (bytes, evidence) = bounded_read(&self.artwork, ARTWORK_FILE, MAX_MANIFEST, &mut remaining, &stop)
             .map_err(|e| self.late_read_error(e))?;
@@ -148,11 +176,17 @@ impl<'a> FinderReadLease<'a> {
         for entry in root_entries {
             self.check_cancel(&|| false)?;
             root_count += 1;
-            if root_count > MAX_ROOT_ENTRIES { return Err(FinderSourceError::Limit); }
+            if root_count > MAX_ROOT_ENTRIES {
+                return Err(FinderSourceError::Limit);
+            }
             let entry = entry.map_err(|_| FinderSourceError::Refused)?;
             let name = entry.file_name().to_str().map_err(|_| FinderSourceError::Refused)?;
-            if matches!(name, "." | "..") { continue; }
-            if !seen_root.insert(name.to_owned()) { return Err(FinderSourceError::Refused); }
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            if !seen_root.insert(name.to_owned()) {
+                return Err(FinderSourceError::Refused);
+            }
             match name {
                 ARTWORK_FILE => {}
                 "layers" => {}
@@ -191,11 +225,17 @@ impl<'a> FinderReadLease<'a> {
         for entry in entries {
             self.check_cancel(&|| false)?;
             layer_entries += 1;
-            if layer_entries > MAX_LAYER_ENTRIES { return Err(FinderSourceError::Limit); }
+            if layer_entries > MAX_LAYER_ENTRIES {
+                return Err(FinderSourceError::Limit);
+            }
             let entry = entry.map_err(|_| FinderSourceError::Refused)?;
             let name = entry.file_name().to_str().map_err(|_| FinderSourceError::Refused)?;
-            if matches!(name, "." | "..") { continue; }
-            if !seen.insert(name.to_owned()) { return Err(FinderSourceError::Refused); }
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            if !seen.insert(name.to_owned()) {
+                return Err(FinderSourceError::Refused);
+            }
             // Even a .store or .layerdata next to a valid PNG refuses; we
             // must not pretend that the raster alone is the complete owner.
             let id = allowed.get(name).ok_or(FinderSourceError::Unsupported)?;
@@ -207,9 +247,13 @@ impl<'a> FinderReadLease<'a> {
                 if len > MAX_LAYER_BYTES || total > MAX_COMPRESSED_PASS {
                     return Err(FinderSourceError::Limit);
                 }
-                if pinned.insert(*id, PinnedLayer {
-                    id: *id, name: name.to_owned(), file, stamp: pinned_stamp, evidence: None,
-                }).is_some() {
+                if pinned
+                    .insert(
+                        *id,
+                        PinnedLayer { id: *id, name: name.to_owned(), file, stamp: pinned_stamp, evidence: None },
+                    )
+                    .is_some()
+                {
                     return Err(FinderSourceError::Refused);
                 }
             }
@@ -217,12 +261,21 @@ impl<'a> FinderReadLease<'a> {
         // The native save writer ensures every own-pixel layer has a PNG.
         // The legacy reader tolerates absent files as empty, but this strict
         // lane refuses missing bytes rather than inventing transparent pixels.
-        let files: Vec<_> = layer_ids.iter().filter(|(_, pixel)| *pixel).map(|(id, _)| {
-            pinned.remove(id).ok_or(FinderSourceError::Refused)
-        }).collect::<SourceResult<_>>()?;
-        if !pinned.is_empty() || files.is_empty() { return Err(FinderSourceError::Refused); }
+        let files: Vec<_> = layer_ids
+            .iter()
+            .filter(|(_, pixel)| *pixel)
+            .map(|(id, _)| pinned.remove(id).ok_or(FinderSourceError::Refused))
+            .collect::<SourceResult<_>>()?;
+        if !pinned.is_empty() || files.is_empty() {
+            return Err(FinderSourceError::Refused);
+        }
         let prepared = FinderRasterSource {
-            lease: self, artwork_stamp, layers, layer_stamp, files, next: 0,
+            lease: self,
+            artwork_stamp,
+            layers,
+            layer_stamp,
+            files,
+            next: 0,
             remaining: MAX_COMPRESSED_PASS,
         };
         prepared.check_structure()?;
@@ -240,7 +293,9 @@ fn initial_failure(error: ReadFailure) -> FinderSourceError {
 
 fn directory_stamp(dir: &File) -> SourceResult<Stamp> {
     let meta = dir.metadata().map_err(|_| FinderSourceError::Stale)?;
-    if !meta.is_dir() { return Err(FinderSourceError::Stale); }
+    if !meta.is_dir() {
+        return Err(FinderSourceError::Stale);
+    }
     Ok(Stamp::from(&meta))
 }
 
@@ -267,11 +322,11 @@ impl FinderRasterSource<'_> {
     /// mtime/ctime also catches an unsupported new sibling/dependency.
     fn check_structure(&self) -> SourceResult<()> {
         self.lease.check_ancestry()?;
-        let current = open_directory(&self.lease.artwork, OsStr::new("layers"))
-            .map_err(|_| FinderSourceError::Stale)?;
-        if directory_stamp(&self.lease.artwork)? != self.artwork_stamp ||
-            directory_stamp(&self.layers)? != self.layer_stamp ||
-            directory_stamp(&current)? != self.layer_stamp
+        let current =
+            open_directory(&self.lease.artwork, OsStr::new("layers")).map_err(|_| FinderSourceError::Stale)?;
+        if directory_stamp(&self.lease.artwork)? != self.artwork_stamp
+            || directory_stamp(&self.layers)? != self.layer_stamp
+            || directory_stamp(&current)? != self.layer_stamp
         {
             return Err(FinderSourceError::Stale);
         }
@@ -283,13 +338,21 @@ impl FinderRasterSource<'_> {
     pub(crate) fn read_next(&mut self, cancelled: &impl Fn() -> bool) -> SourceResult<Option<(u64, Vec<u8>)>> {
         self.lease.check_cancel(cancelled)?;
         self.check_structure()?;
-        let Some(layer) = self.files.get_mut(self.next) else { return Ok(None); };
+        let Some(layer) = self.files.get_mut(self.next) else {
+            return Ok(None);
+        };
         let lease = &self.lease;
         let stop = || lease.check_cancel(cancelled).is_err();
         let (bytes, evidence) = read_pinned(
-            &self.layers, &layer.name, &layer.file, layer.stamp, MAX_LAYER_BYTES,
-            &mut self.remaining, &stop,
-        ).map_err(|e| lease.late_read_error(e))?;
+            &self.layers,
+            &layer.name,
+            &layer.file,
+            layer.stamp,
+            MAX_LAYER_BYTES,
+            &mut self.remaining,
+            &stop,
+        )
+        .map_err(|e| lease.late_read_error(e))?;
         layer.evidence = Some(evidence);
         let id = layer.id;
         self.next += 1;
@@ -301,7 +364,9 @@ impl FinderRasterSource<'_> {
     /// same-size late content mutation is refused even if mtime is restored.
     /// No fresh input path escapes this source owner.
     pub(crate) fn confirm(self, cancelled: &impl Fn() -> bool) -> SourceResult<()> {
-        if self.next != self.files.len() { return Err(FinderSourceError::Refused); }
+        if self.next != self.files.len() {
+            return Err(FinderSourceError::Refused);
+        }
         self.lease.check_cancel(cancelled)?;
         self.check_structure()?;
         let mut remaining = MAX_COMPRESSED_PASS;
@@ -309,10 +374,18 @@ impl FinderRasterSource<'_> {
         for layer in &self.files {
             self.lease.check_cancel(cancelled)?;
             let (_, evidence) = read_pinned(
-                &self.layers, &layer.name, &layer.file, layer.stamp, MAX_LAYER_BYTES,
-                &mut remaining, &stop,
-            ).map_err(|e| self.lease.late_read_error(e))?;
-            if Some(evidence) != layer.evidence { return Err(FinderSourceError::Stale); }
+                &self.layers,
+                &layer.name,
+                &layer.file,
+                layer.stamp,
+                MAX_LAYER_BYTES,
+                &mut remaining,
+                &stop,
+            )
+            .map_err(|e| self.lease.late_read_error(e))?;
+            if Some(evidence) != layer.evidence {
+                return Err(FinderSourceError::Stale);
+            }
         }
         self.lease.confirm_manifest(cancelled)?;
         self.check_structure()?;

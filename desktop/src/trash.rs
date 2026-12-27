@@ -98,14 +98,16 @@ fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
 fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     // Metadata-only handle with delete sharing: do not create a refusal by holding a read-data
     // handle while the Recycle Bin moves the directory.
-    std::fs::File::options().access_mode(FILE_READ_ATTRIBUTES.0)
+    std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
 }
 
 #[cfg(unix)]
@@ -130,9 +132,14 @@ fn key_of(file: &std::fs::File) -> std::io::Result<DirectoryKey> {
     let mut id = FILE_ID_INFO::default();
     // SAFETY: File owns a live handle; id is initialized, writable, and its exact size is passed.
     unsafe {
-        GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo,
-            (&mut id as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32)
-    }.map_err(|e| std::io::Error::other(e.to_string()))?;
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
     if id.FileId.Identifier == [0; 16] {
         return Err(std::io::Error::other("directory identity is unavailable"));
     }
@@ -237,7 +244,9 @@ impl DeleteOwner {
             let parent = DirectoryPin::capture(path)?;
             item_kind(&parent.path, true)?;
             Some(parent)
-        } else { None };
+        } else {
+            None
+        };
         let target = DirectoryPin::capture(dir)?;
         item_kind(dir, stack)?;
         let (dirs, stack_files) = if stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
@@ -257,8 +266,9 @@ impl DeleteOwner {
         item_kind(&self.target.path, self.stack)?;
         if self.stack {
             let (dirs, files) = stack_entries(&self.target.path)?;
-            if files != self.stack_files || dirs.iter().map(PathBuf::as_path)
-                .ne(self.members.iter().map(|p| p.path.as_path())) {
+            if files != self.stack_files
+                || dirs.iter().map(PathBuf::as_path).ne(self.members.iter().map(|p| p.path.as_path()))
+            {
                 return Err(std::io::Error::other("deletion stack membership changed"));
             }
             for member in &self.members {
@@ -279,11 +289,13 @@ pub struct Doomed {
 
 impl PartialEq for Doomed {
     fn eq(&self, other: &Self) -> bool {
-        self.dir == other.dir && self.name == other.name && match (&self.owner, &other.owner) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
+        self.dir == other.dir
+            && self.name == other.name
+            && match (&self.owner, &other.owner) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 impl Eq for Doomed {}
@@ -291,7 +303,9 @@ impl Eq for Doomed {}
 impl Doomed {
     pub fn capture(root: &Path, dir: String, name: String, stack: bool) -> Self {
         let owner = DeleteOwner::capture(root, Path::new(&dir), stack)
-            .inspect_err(|e| log::warn!("not authorizing Gallery deletion: {e}")).ok().map(std::sync::Arc::new);
+            .inspect_err(|e| log::warn!("not authorizing Gallery deletion: {e}"))
+            .ok()
+            .map(std::sync::Arc::new);
         Self { dir, name, owner }
     }
 
@@ -312,8 +326,10 @@ impl Doomed {
         if Path::new(&self.dir) != owner.target.path || owner.verify().is_err() {
             return Err(Blocked::Changed);
         }
-        let dirs = std::iter::once(Some(self.dir.as_str())).chain(owner.members.iter().map(|p| p.path.to_str()))
-            .collect::<Option<Vec<_>>>().ok_or(Blocked::Changed)?;
+        let dirs = std::iter::once(Some(self.dir.as_str()))
+            .chain(owner.members.iter().map(|p| p.path.to_str()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Blocked::Changed)?;
         let lease = crate::held_artwork::hold_for_delete(dirs.into_iter(), locks).map_err(|why| match why {
             crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
             crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
@@ -609,10 +625,7 @@ mod tests {
     }
 
     /// A gallery of its own on a temporary folder holding artworks named `names`.
-    fn with_artworks(
-        test: &str,
-        names: &[&str],
-    ) -> (PathBuf, std::sync::Arc<menrva_core::ArtworkStore>, Vec<Doomed>) {
+    fn with_artworks(test: &str, names: &[&str]) -> (PathBuf, std::sync::Arc<menrva_core::ArtworkStore>, Vec<Doomed>) {
         let root = std::env::temp_dir().join(format!("procraft-trash-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
@@ -742,7 +755,10 @@ mod tests {
         let mut deletes = Deletes::new(Box::new(move |path| {
             called.set(called.get() + 1);
             let mut other = crate::held_artwork::Held::default();
-            assert!(!other.take(&path.to_string_lossy(), &attempt_locks), "actual Trash call has no exclusive open lock");
+            assert!(
+                !other.take(&path.to_string_lossy(), &attempt_locks),
+                "actual Trash call has no exclusive open lock"
+            );
             if called.get() == 1 {
                 Err(Refused::CantTake("in use by a reader".into()))
             } else {
@@ -784,8 +800,12 @@ mod tests {
         let called = calls.clone();
         let mut deletes = Deletes::new(Box::new(move |path| {
             called.set(called.get() + 1);
-            if called.get() == 1 { Err(Refused::CantTake("try later".into())) }
-            else { std::fs::remove_dir_all(path).unwrap(); Ok(()) }
+            if called.get() == 1 {
+                Err(Refused::CantTake("try later".into()))
+            } else {
+                std::fs::remove_dir_all(path).unwrap();
+                Ok(())
+            }
         }));
         let now = Instant::now();
         deletes.start(art.clone(), now, &locks);
@@ -876,7 +896,10 @@ mod tests {
                 std::fs::create_dir_all(&art[0].dir).unwrap();
                 std::fs::write(Path::new(&art[0].dir).join("artwork.json"), "replacement").unwrap();
                 assert_eq!(erase(&store, &kept[0], &locks), Err(Blocked::Changed));
-                assert_eq!(std::fs::read_to_string(Path::new(&art[0].dir).join("artwork.json")).unwrap(), "replacement");
+                assert_eq!(
+                    std::fs::read_to_string(Path::new(&art[0].dir).join("artwork.json")).unwrap(),
+                    "replacement"
+                );
                 assert_eq!(std::fs::read_to_string(moved.join("layers/1")).unwrap(), "paint");
             } else {
                 assert!(other.take(&art[0].dir, &locks));

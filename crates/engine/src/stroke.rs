@@ -6,10 +6,10 @@ use crate::brush::{
     Brush, CLASSIC_TAPER_SPAN, FLOW_POWER, PressureCurve, Rendering, TAPER_TIME_MS, Taper, Tilt, run_out,
 };
 use crate::curve::Curve;
-use crate::oil_bristle::{self, BrushContact, MaskIndex, Pose};
-use crate::oil_bristle_continuous::{ContinuousBrush, Footprint, Journal};
 use crate::geom::{IRect, Vec2};
 use crate::input::{Pointer, Sample};
+use crate::oil_bristle::{self, BrushContact, MaskIndex, Pose};
+use crate::oil_bristle_continuous::{ContinuousBrush, Footprint, Journal};
 use crate::shared_list::SharedList;
 use crate::studio::{SPACING_FLOOR, SPACING_SPAN};
 use std::collections::VecDeque;
@@ -1022,7 +1022,11 @@ impl OutsideEngine for Unseen {
 const MOST_AHEAD: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
-struct NativeContinuous { model: ContinuousBrush, journal: Journal, refused: bool }
+struct NativeContinuous {
+    model: ContinuousBrush,
+    journal: Journal,
+    refused: bool,
+}
 #[derive(Clone, Debug)]
 struct NativeBristle {
     model: BrushContact,
@@ -1040,35 +1044,52 @@ impl NativeBristle {
             // alpha still reflects actual native pressure. An invalid reversal
             // cannot advance the model.
             if pose.time_ms <= last.pose.time_ms {
-                return (pose.time_ms == last.pose.time_ms && pose.pressure > 0.0)
-                    .then(|| last.mask_index()).flatten();
+                return (pose.time_ms == last.pose.time_ms && pose.pressure > 0.0).then(|| last.mask_index()).flatten();
             }
         }
         self.model.advance(pose).ok()?.mask_index()
     }
-    fn index(&mut self, mut pose:Pose)->Option<u32>{
-        if self.continuous.is_none(){return self.mask(pose).map(MaskIndex::get);}
-        let continuous=self.continuous.as_mut()?;
-        let start=*self.origin_ms.get_or_insert(pose.time_ms);
-        pose.time_ms-=start;
-        let base=if let Some(last)=self.model.last().filter(|last|pose.time_ms<=last.pose.time_ms){
-            if pose.time_ms<last.pose.time_ms{continuous.refused=true;return None;}
-            if pose.pressure<=0.{return None;}
+    fn index(&mut self, mut pose: Pose) -> Option<u32> {
+        if self.continuous.is_none() {
+            return self.mask(pose).map(MaskIndex::get);
+        }
+        let continuous = self.continuous.as_mut()?;
+        let start = *self.origin_ms.get_or_insert(pose.time_ms);
+        pose.time_ms -= start;
+        let base = if let Some(last) = self.model.last().filter(|last| pose.time_ms <= last.pose.time_ms) {
+            if pose.time_ms < last.pose.time_ms {
+                continuous.refused = true;
+                return None;
+            }
+            if pose.pressure <= 0. {
+                return None;
+            }
             *last
-        }else{
-            match self.model.advance(pose){
-                Ok(base)=>base,
-                Err(_)=>{continuous.refused=true;return None;}
+        } else {
+            match self.model.advance(pose) {
+                Ok(base) => base,
+                Err(_) => {
+                    continuous.refused = true;
+                    return None;
+                }
             }
         };
-        let f=match continuous.model.advance(base){
-            Ok(f)=>f,
-            Err(_)=>{continuous.refused=true;return None;}
+        let f = match continuous.model.advance(base) {
+            Ok(f) => f,
+            Err(_) => {
+                continuous.refused = true;
+                return None;
+            }
         };
-        if pose.pressure<=0.||f.active()==0{return None;}
-        match continuous.journal.push(f){
-            Ok(id)=>Some(id),
-            Err(_)=>{continuous.refused=true;None}
+        if pose.pressure <= 0. || f.active() == 0 {
+            return None;
+        }
+        match continuous.journal.push(f) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                continuous.refused = true;
+                None
+            }
         }
     }
 }
@@ -1812,24 +1833,38 @@ impl StrokeBuilder {
         self
     }
     /// CPU-only contact journal; these indices must not reach a GPU tip bank.
-    pub fn with_continuous_oil_bristle(mut self,contact:BrushContact)->Self{
-        self.bristle=Some(Arc::new(NativeBristle{model:contact,origin_ms:None,
-            continuous:Some(NativeContinuous::default())}));
+    pub fn with_continuous_oil_bristle(mut self, contact: BrushContact) -> Self {
+        self.bristle = Some(Arc::new(NativeBristle {
+            model: contact,
+            origin_ms: None,
+            continuous: Some(NativeContinuous::default()),
+        }));
         self
     }
     /// Opt-in bounded shape strain on the same continuous contact journal.
     /// No other brush, cached tip or outside engine gains this geometry.
-    pub fn with_continuous_oil_ribbon(mut self,contact:BrushContact,strength:u16)
-        ->Result<Self,crate::oil_bristle_continuous::Error>{
-        let model=ContinuousBrush::with_ribbon_strength(strength)?;
-        self.bristle=Some(Arc::new(NativeBristle{model:contact,origin_ms:None,
-            continuous:Some(NativeContinuous{model,..NativeContinuous::default()})}));
+    pub fn with_continuous_oil_ribbon(
+        mut self,
+        contact: BrushContact,
+        strength: u16,
+    ) -> Result<Self, crate::oil_bristle_continuous::Error> {
+        let model = ContinuousBrush::with_ribbon_strength(strength)?;
+        self.bristle = Some(Arc::new(NativeBristle {
+            model: contact,
+            origin_ms: None,
+            continuous: Some(NativeContinuous { model, ..NativeContinuous::default() }),
+        }));
         Ok(self)
     }
-    pub fn settled_oil_footprints(&self)->Result<Vec<Footprint>,crate::oil_bristle_continuous::Error>{
-        let c=self.bristle.as_ref().and_then(|n|n.continuous.as_ref())
+    pub fn settled_oil_footprints(&self) -> Result<Vec<Footprint>, crate::oil_bristle_continuous::Error> {
+        let c = self
+            .bristle
+            .as_ref()
+            .and_then(|n| n.continuous.as_ref())
             .ok_or(crate::oil_bristle_continuous::Error::Contact)?;
-        if c.refused{return Err(crate::oil_bristle_continuous::Error::Budget);}
+        if c.refused {
+            return Err(crate::oil_bristle_continuous::Error::Budget);
+        }
         c.journal.settled()
     }
 
@@ -3912,7 +3947,11 @@ impl StrokeBuilder {
                     position: [f64::from(center.x), f64::from(center.y)],
                     radius_px: f64::from((self.diameter * 0.5).clamp(0.25, 512.0)),
                     pressure: if pen { f64::from(p.soft[4].clamp(0.0, 1.0)) } else { 1.0 },
-                    tilt: if pen && self.input.tilt_known { f64::from(p.tilt.clamp(0.0, std::f32::consts::FRAC_PI_2)) } else { 0.0 },
+                    tilt: if pen && self.input.tilt_known {
+                        f64::from(p.tilt.clamp(0.0, std::f32::consts::FRAC_PI_2))
+                    } else {
+                        0.0
+                    },
                     azimuth: if pen { f64::from(pen_turn(p.azimuth) - self.screen_turn) } else { 0.0 },
                     ferrule_angle: f64::from(angle),
                     time_ms: p.ms,
@@ -3920,7 +3959,9 @@ impl StrokeBuilder {
                 };
                 let Some(tip) = Arc::make_mut(contact).index(pose) else { continue };
                 (tip, oil_bristle::MASK_RADIUS_SCALE as f32)
-            } else { (0, 1.0) };
+            } else {
+                (0, 1.0)
+            };
             let placed = Placed {
                 center,
                 contact_tip,
@@ -8578,103 +8619,167 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod actual_bristle_stroke_tests {
     use super::*;
-    use crate::oil_bristle::{BrushContact, Layout, Parameters, MASK_STATES};
+    use crate::oil_bristle::{BrushContact, Layout, MASK_STATES, Parameters};
 
     fn builder() -> StrokeBuilder {
-        let mut brush=Brush::round_pen();
-        brush.spacing=0.20;
-        brush.pressure_size=0.0;
-        brush.pressure_opacity=0.0;
-        brush.set_setting("pressure_flow",1.0);
-        brush.set_setting("input_style",2.0);
-        brush.pen_taper=Taper::NONE;
-        brush.touch_taper=Taper::NONE;
-        StrokeBuilder::with_seed(brush,20.,Pointer::Stylus,53)
+        let mut brush = Brush::round_pen();
+        brush.spacing = 0.20;
+        brush.pressure_size = 0.0;
+        brush.pressure_opacity = 0.0;
+        brush.set_setting("pressure_flow", 1.0);
+        brush.set_setting("input_style", 2.0);
+        brush.pen_taper = Taper::NONE;
+        brush.touch_taper = Taper::NONE;
+        StrokeBuilder::with_seed(brush, 20., Pointer::Stylus, 53)
             .exact_path()
-            .with_oil_bristle(BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap())
+            .with_oil_bristle(BrushContact::new(Parameters { layout: Layout::Flat, ..Parameters::default() }).unwrap())
     }
 
     #[test]
-    fn native_continuous_contact_journal_matches_settled_stamps_and_prediction(){
-        fn continuous()->StrokeBuilder{
-            let mut brush=Brush::round_pen();brush.spacing=0.20;
-            brush.pressure_size=0.;brush.pressure_opacity=0.;
-            brush.set_setting("pressure_flow",1.);
-            brush.set_setting("input_style",2.);
-            brush.shape.follow=0.;brush.pen_taper=Taper::NONE;brush.touch_taper=Taper::NONE;
-            StrokeBuilder::with_seed(brush,20.,Pointer::Stylus,53).exact_path()
-                .with_continuous_oil_bristle(BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap())
+    fn native_continuous_contact_journal_matches_settled_stamps_and_prediction() {
+        fn continuous() -> StrokeBuilder {
+            let mut brush = Brush::round_pen();
+            brush.spacing = 0.20;
+            brush.pressure_size = 0.;
+            brush.pressure_opacity = 0.;
+            brush.set_setting("pressure_flow", 1.);
+            brush.set_setting("input_style", 2.);
+            brush.shape.follow = 0.;
+            brush.pen_taper = Taper::NONE;
+            brush.touch_taper = Taper::NONE;
+            StrokeBuilder::with_seed(brush, 20., Pointer::Stylus, 53).exact_path().with_continuous_oil_bristle(
+                BrushContact::new(Parameters { layout: Layout::Flat, ..Parameters::default() }).unwrap(),
+            )
         }
-        let samples:Vec<_>=(0..28).map(|i|Sample{
-            pos:Vec2::new(60.+i as f32*3.,70.+(i as f32*0.2).sin()*3.),
-            pressure:if i<10{0.20}else if i<18{0.6}else{0.95},
-            tilt:if i<14{0.0}else{1.1},azimuth:1.1,roll:0.,
-            time_ms:5.+f64::from(i)*8.,
-        }).collect();
-        let mut all=continuous();all.add(&samples);all.finish();
-        let stamps=all.stamps();let journal=all.settled_oil_footprints().unwrap();
-        assert!(stamps.len()>5);
-        assert!(stamps.iter().all(|s|journal.get(s.tip as usize).is_some_and(|f|f.active()>0)));
-        assert!(journal.windows(2).any(|w|w[0]!=w[1]));
-        let mut partitioned=continuous();
-        partitioned.add(&samples[..13]);let mut prediction=partitioned.clone();
-        prediction.add(&[Sample::at(Vec2::new(180.,150.),1.,130.)]);prediction.finish();
-        partitioned.add(&samples[13..]);partitioned.finish();
-        assert_eq!(partitioned.stamps(),stamps);
-        assert_eq!(partitioned.settled_oil_footprints().unwrap(),journal);
+        let samples: Vec<_> = (0..28)
+            .map(|i| Sample {
+                pos: Vec2::new(60. + i as f32 * 3., 70. + (i as f32 * 0.2).sin() * 3.),
+                pressure: if i < 10 {
+                    0.20
+                } else if i < 18 {
+                    0.6
+                } else {
+                    0.95
+                },
+                tilt: if i < 14 { 0.0 } else { 1.1 },
+                azimuth: 1.1,
+                roll: 0.,
+                time_ms: 5. + f64::from(i) * 8.,
+            })
+            .collect();
+        let mut all = continuous();
+        all.add(&samples);
+        all.finish();
+        let stamps = all.stamps();
+        let journal = all.settled_oil_footprints().unwrap();
+        assert!(stamps.len() > 5);
+        assert!(stamps.iter().all(|s| journal.get(s.tip as usize).is_some_and(|f| f.active() > 0)));
+        assert!(journal.windows(2).any(|w| w[0] != w[1]));
+        let mut partitioned = continuous();
+        partitioned.add(&samples[..13]);
+        let mut prediction = partitioned.clone();
+        prediction.add(&[Sample::at(Vec2::new(180., 150.), 1., 130.)]);
+        prediction.finish();
+        partitioned.add(&samples[13..]);
+        partitioned.finish();
+        assert_eq!(partitioned.stamps(), stamps);
+        assert_eq!(partitioned.settled_oil_footprints().unwrap(), journal);
     }
 
     #[test]
-    fn native_ribbon_contact_replays_settled_direction_without_prediction(){
-        fn build(strength:Option<u16>)->StrokeBuilder{
-            let mut b=Brush::round_pen();b.spacing=0.20;b.pressure_size=0.;b.pressure_opacity=0.;
-            b.set_setting("pressure_flow",1.);b.set_setting("input_style",2.);
-            b.shape.follow=0.;b.pen_taper=Taper::NONE;b.touch_taper=Taper::NONE;
-            let s=StrokeBuilder::with_seed(b,20.,Pointer::Stylus,53).exact_path();
-            let model=BrushContact::new(Parameters{layout:Layout::Flat,..Parameters::default()}).unwrap();
-            match strength{None=>s.with_continuous_oil_bristle(model),Some(v)=>s.with_continuous_oil_ribbon(model,v).unwrap()}
+    fn native_ribbon_contact_replays_settled_direction_without_prediction() {
+        fn build(strength: Option<u16>) -> StrokeBuilder {
+            let mut b = Brush::round_pen();
+            b.spacing = 0.20;
+            b.pressure_size = 0.;
+            b.pressure_opacity = 0.;
+            b.set_setting("pressure_flow", 1.);
+            b.set_setting("input_style", 2.);
+            b.shape.follow = 0.;
+            b.pen_taper = Taper::NONE;
+            b.touch_taper = Taper::NONE;
+            let s = StrokeBuilder::with_seed(b, 20., Pointer::Stylus, 53).exact_path();
+            let model = BrushContact::new(Parameters { layout: Layout::Flat, ..Parameters::default() }).unwrap();
+            match strength {
+                None => s.with_continuous_oil_bristle(model),
+                Some(v) => s.with_continuous_oil_ribbon(model, v).unwrap(),
+            }
         }
-        let samples:Vec<_>=(0..28).map(|i|Sample{
-            pos:if i<14{Vec2::new(60.+i as f32*3.,70.)}
-                else{Vec2::new(99.,70.+(i-13) as f32*3.)},
-            pressure:if i<10{0.2}else{0.9},tilt:0.5,azimuth:0.8,roll:0.,
-            time_ms:5.+f64::from(i)*8.,
-        }).collect();
-        let settled=|mut b:StrokeBuilder|{b.add(&samples);b.finish();(b.stamps(),b.settled_oil_footprints().unwrap())};
-        let old=settled(build(None));assert_eq!(settled(build(Some(0))),old);
-        let strained=settled(build(Some(1024)));
-        assert_eq!(strained.0,old.0,"shape strain does not own pressure, spacing or stamp alpha");
-        assert_ne!(strained.1,old.1);
-        assert!(strained.0.iter().all(|p|strained.1.get(p.tip as usize).is_some_and(|f|f.active()>0)));
-        let mut b=build(Some(1024));b.add(&samples[..13]);
-        let mut prediction=b.clone();prediction.add(&[Sample::at(Vec2::new(190.,150.),1.,130.)]);prediction.finish();
-        b.add(&samples[13..]);b.finish();
-        assert_eq!((b.stamps(),b.settled_oil_footprints().unwrap()),strained);
+        let samples: Vec<_> = (0..28)
+            .map(|i| Sample {
+                pos: if i < 14 {
+                    Vec2::new(60. + i as f32 * 3., 70.)
+                } else {
+                    Vec2::new(99., 70. + (i - 13) as f32 * 3.)
+                },
+                pressure: if i < 10 { 0.2 } else { 0.9 },
+                tilt: 0.5,
+                azimuth: 0.8,
+                roll: 0.,
+                time_ms: 5. + f64::from(i) * 8.,
+            })
+            .collect();
+        let settled = |mut b: StrokeBuilder| {
+            b.add(&samples);
+            b.finish();
+            (b.stamps(), b.settled_oil_footprints().unwrap())
+        };
+        let old = settled(build(None));
+        assert_eq!(settled(build(Some(0))), old);
+        let strained = settled(build(Some(1024)));
+        assert_eq!(strained.0, old.0, "shape strain does not own pressure, spacing or stamp alpha");
+        assert_ne!(strained.1, old.1);
+        assert!(strained.0.iter().all(|p| strained.1.get(p.tip as usize).is_some_and(|f| f.active() > 0)));
+        let mut b = build(Some(1024));
+        b.add(&samples[..13]);
+        let mut prediction = b.clone();
+        prediction.add(&[Sample::at(Vec2::new(190., 150.), 1., 130.)]);
+        prediction.finish();
+        b.add(&samples[13..]);
+        b.finish();
+        assert_eq!((b.stamps(), b.settled_oil_footprints().unwrap()), strained);
     }
 
     #[test]
     fn native_bristle_indices_derive_from_settled_path_and_replay() {
-        let samples:Vec<_>=(0..28).map(|i| Sample{
-            pos:Vec2::new(60.+i as f32*3.,70.+(i as f32*0.2).sin()*3.),
-            pressure:if i<10{0.20}else if i<18{0.6}else{0.95},
-            tilt:if i<14{0.0}else{1.1},azimuth:1.1,roll:0.0,
-            time_ms:5.+f64::from(i)*8.,
-        }).collect();
-        let mut all=builder();all.add(&samples);all.finish();
-        let a=all.stamps();
-        assert!(a.len()>5);
-        assert!(a.iter().all(|p|p.tip<MASK_STATES as u32 && p.radius.is_finite() && p.alpha>0.));
-        assert!(a.iter().any(|p|p.tip>=27)&&a.iter().any(|p|p.tip<9));
-        assert!(a.iter().any(|p|p.tip%9!=0));
-        let mut partitioned=builder();
-        partitioned.add(&samples[..13]);let mut prediction=partitioned.clone();
-        prediction.add(&[Sample::at(Vec2::new(180.,150.),1.,130.)]);
+        let samples: Vec<_> = (0..28)
+            .map(|i| Sample {
+                pos: Vec2::new(60. + i as f32 * 3., 70. + (i as f32 * 0.2).sin() * 3.),
+                pressure: if i < 10 {
+                    0.20
+                } else if i < 18 {
+                    0.6
+                } else {
+                    0.95
+                },
+                tilt: if i < 14 { 0.0 } else { 1.1 },
+                azimuth: 1.1,
+                roll: 0.0,
+                time_ms: 5. + f64::from(i) * 8.,
+            })
+            .collect();
+        let mut all = builder();
+        all.add(&samples);
+        all.finish();
+        let a = all.stamps();
+        assert!(a.len() > 5);
+        assert!(a.iter().all(|p| p.tip < MASK_STATES as u32 && p.radius.is_finite() && p.alpha > 0.));
+        assert!(a.iter().any(|p| p.tip >= 27) && a.iter().any(|p| p.tip < 9));
+        assert!(a.iter().any(|p| p.tip % 9 != 0));
+        let mut partitioned = builder();
+        partitioned.add(&samples[..13]);
+        let mut prediction = partitioned.clone();
+        prediction.add(&[Sample::at(Vec2::new(180., 150.), 1., 130.)]);
         prediction.finish();
-        partitioned.add(&samples[13..]);partitioned.finish();
-        assert_eq!(partitioned.stamps(),a,"prediction clone and event batching cannot change canonical mask assignment");
+        partitioned.add(&samples[13..]);
+        partitioned.finish();
+        assert_eq!(
+            partitioned.stamps(),
+            a,
+            "prediction clone and event batching cannot change canonical mask assignment"
+        );
     }
 }

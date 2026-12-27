@@ -168,9 +168,7 @@ fn read_pinned(
     cancelled: &impl Fn() -> bool,
 ) -> ReadResult<(Vec<u8>, Evidence)> {
     check_cancel(cancelled)?;
-    if stamp(pinned)? != before ||
-        stamp(&pin(parent, name).map_err(|_| ReadFailure::Refused)?)? != before
-    {
+    if stamp(pinned)? != before || stamp(&pin(parent, name).map_err(|_| ReadFailure::Refused)?)? != before {
         return Err(ReadFailure::Refused);
     }
     let len = usize::try_from(before.len).map_err(|_| ReadFailure::Limit)?;
@@ -178,8 +176,10 @@ fn read_pinned(
         return Err(ReadFailure::Limit);
     }
     let proc = format!("/proc/self/fd/{}", pinned.as_raw_fd());
-    let mut reader = File::from(open(proc.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|_| ReadFailure::Refused)?);
+    let mut reader = File::from(
+        open(proc.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|_| ReadFailure::Refused)?,
+    );
     if stamp(&reader)? != before {
         return Err(ReadFailure::Refused);
     }
@@ -212,8 +212,13 @@ fn being_imported(dir: &File) -> bool {
 }
 
 fn valid_component(name: &str) -> bool {
-    name != "." && name != ".." && !name.is_empty() && !name.contains('/') && !name.contains('\0')
-        && !super::is_deleted(Path::new(name)) && !name.ends_with(GONE)
+    name != "."
+        && name != ".."
+        && !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\0')
+        && !super::is_deleted(Path::new(name))
+        && !name.ends_with(GONE)
         && !matches!(name, "previous" | "previous.making" | "previous.replaced" | "previous.restoring")
 }
 
@@ -334,7 +339,9 @@ pub struct ValidatedFinderManifest {
     bytes: Vec<u8>,
 }
 impl ValidatedFinderManifest {
-    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 struct Entry {
@@ -382,11 +389,14 @@ impl<F: Fn() -> bool> Scan<'_, F> {
 
     fn make_row(&mut self, dir: &File, component: &str, stack: Option<Arc<StackReceipt>>) -> ReadResult<FinderRow> {
         let (bytes, manifest) = self.read(dir, ARTWORK_FILE, MAX_MANIFEST)?;
-        if being_imported(dir) { return Err(ReadFailure::Refused); }
+        if being_imported(dir) {
+            return Err(ReadFailure::Refused);
+        }
         let header: Header = serde_json::from_slice(&bytes).map_err(|_| ReadFailure::Refused)?;
-        let generated = header.name.as_deref().is_some_and(|raw| {
-            crate::artwork_title::generated(raw, header.generated_untitled_name.as_deref())
-        });
+        let generated = header
+            .name
+            .as_deref()
+            .is_some_and(|raw| crate::artwork_title::generated(raw, header.generated_untitled_name.as_deref()));
         let raw = header.name.unwrap_or_else(|| self.untitled.to_owned());
         if raw.len() > MAX_TITLE {
             return Err(ReadFailure::Limit);
@@ -414,13 +424,17 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         }
         let id = Identity::of(dir).map_err(|_| ReadFailure::Refused)?;
         let (seconds, nanos) = manifest.stamp.modified;
-        let modified_ms = if seconds < 0 { 0 } else { seconds.saturating_mul(1000)
-            .saturating_add(nanos.max(0) / 1_000_000) };
+        let modified_ms =
+            if seconds < 0 { 0 } else { seconds.saturating_mul(1000).saturating_add(nanos.max(0) / 1_000_000) };
         self.count += 1;
         self.used += charged;
         Ok(FinderRow {
-            title, width: header.document.width.unwrap_or(0) as u32, height: header.document.height.unwrap_or(0) as u32,
-            modified_ms, turns: (header.turns.unwrap_or(0) % 4) as u32, searchable,
+            title,
+            width: header.document.width.unwrap_or(0) as u32,
+            height: header.document.height.unwrap_or(0) as u32,
+            modified_ms,
+            turns: (header.turns.unwrap_or(0) % 4) as u32,
+            searchable,
             identity: RowIdentity { directory: component.to_owned(), id, manifest, stack },
         })
     }
@@ -433,8 +447,11 @@ impl<F: Fn() -> bool> Scan<'_, F> {
             return Err(ReadFailure::Limit);
         }
         let receipt = Arc::new(StackReceipt {
-            component: component.to_owned(), id: Identity::of(dir).map_err(|_| ReadFailure::Refused)?,
-            descriptor, searchable: title.to_lowercase(), title,
+            component: component.to_owned(),
+            id: Identity::of(dir).map_err(|_| ReadFailure::Refused)?,
+            descriptor,
+            searchable: title.to_lowercase(),
+            title,
         });
         let entries = self.enumerate(dir, Some(receipt));
         let rows: Vec<_> = entries.into_iter().flat_map(|entry| entry.rows).collect();
@@ -449,39 +466,55 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         let mut results = Vec::new();
         let entries = match Dir::read_from(parent) {
             Ok(entries) => entries,
-            Err(_) => { self.note(ReadFailure::Refused); return results; }
+            Err(_) => {
+                self.note(ReadFailure::Refused);
+                return results;
+            }
         };
         for entry in entries {
-            if !self.live() { break; }
+            if !self.live() {
+                break;
+            }
             self.coverage.visited += 1;
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => { self.note(ReadFailure::Refused); break; }
+                Err(_) => {
+                    self.note(ReadFailure::Refused);
+                    break;
+                }
             };
             let Ok(component) = entry.file_name().to_str() else {
                 self.note(ReadFailure::Refused);
                 continue;
             };
-            if !valid_component(component) { continue; }
+            if !valid_component(component) {
+                continue;
+            }
             // Directory enumeration may report unknown type. Opening every
             // candidate through its actual parent still refuses symlinks.
             match entry.file_type() {
                 rustix::fs::FileType::Directory | rustix::fs::FileType::Unknown => {}
-                rustix::fs::FileType::Symlink => { self.note(ReadFailure::Refused); continue; }
+                rustix::fs::FileType::Symlink => {
+                    self.note(ReadFailure::Refused);
+                    continue;
+                }
                 _ => continue,
             }
             let dir = match open_directory(parent, OsStr::new(component)) {
                 Ok(dir) => dir,
-                Err(failure) => { self.note(failure); continue; }
+                Err(failure) => {
+                    self.note(failure);
+                    continue;
+                }
             };
             if being_imported(&dir) {
                 self.coverage.omitted += 1;
                 continue;
             }
             match self.make_row(&dir, component, stack.clone()) {
-                Ok(row) => results.push(Entry {
-                    component: component.to_owned(), modified: row.modified_ms, rows: vec![row],
-                }),
+                Ok(row) => {
+                    results.push(Entry { component: component.to_owned(), modified: row.modified_ms, rows: vec![row] })
+                }
                 // A missing artwork file may designate a valid direct stack.
                 // A damaged/refused artwork is never treated as a stack.
                 Err(ReadFailure::Missing) if stack.is_none() => match self.stack(&dir, component) {
@@ -502,9 +535,12 @@ impl<F: Fn() -> bool> Scan<'_, F> {
                     Ok(order) => {
                         // Keep only present names; repeated lines cannot
                         // amplify retained state.
-                        let present: std::collections::HashSet<_> = results.iter().map(|e| e.component.as_str()).collect();
+                        let present: std::collections::HashSet<_> =
+                            results.iter().map(|e| e.component.as_str()).collect();
                         for (index, line) in order.lines().enumerate() {
-                            if !line.trim().is_empty() && present.contains(line) { saved.entry(line.to_owned()).or_insert(index); }
+                            if !line.trim().is_empty() && present.contains(line) {
+                                saved.entry(line.to_owned()).or_insert(index);
+                            }
                         }
                     }
                     Err(_) => self.note(ReadFailure::Refused),
@@ -528,16 +564,26 @@ impl FinderIndex {
     }
 
     fn capture_with_untitled(root: PathBuf, cancelled: impl Fn() -> bool, untitled: &str) -> Result<Self, FinderError> {
-        if cancelled() { return Err(FinderError::Cancelled); }
+        if cancelled() {
+            return Err(FinderError::Cancelled);
+        }
         let opened = open_root(&root).map_err(|_| FinderError::RootUnavailable)?;
         let root_id = Identity::of(&opened).map_err(|_| FinderError::RootUnavailable)?;
         let mut scan = Scan {
-            cancelled: &cancelled, untitled, coverage: FinderCoverage::default(), remaining: MAX_READ, used: 0, count: 0,
+            cancelled: &cancelled,
+            untitled,
+            coverage: FinderCoverage::default(),
+            remaining: MAX_READ,
+            used: 0,
+            count: 0,
         };
         let entries = scan.enumerate(&opened, None);
-        if cancelled() { return Err(FinderError::Cancelled); }
+        if cancelled() {
+            return Err(FinderError::Cancelled);
+        }
         if Identity::of(&open_root(&root).map_err(|_| FinderError::RootUnavailable)?)
-            .map_err(|_| FinderError::RootUnavailable)? != root_id
+            .map_err(|_| FinderError::RootUnavailable)?
+            != root_id
         {
             return Err(FinderError::RootUnavailable);
         }
@@ -549,27 +595,46 @@ impl FinderIndex {
         self.epoch.as_ref().is_none_or(|(current, generation)| current.load(Ordering::Acquire) == *generation)
     }
 
-    pub fn rows(&self) -> &[FinderRow] { &self.rows }
-    pub fn coverage(&self) -> FinderCoverage { self.coverage }
+    pub fn rows(&self) -> &[FinderRow] {
+        &self.rows
+    }
+    pub fn coverage(&self) -> FinderCoverage {
+        self.coverage
+    }
 
     /// In-memory only. The returned indices refer to this exact immutable snapshot.
     /// Empty text matches all; tokens may match either artwork or stack title.
     /// Dimensions, when supplied, are exact, independent of text matching.
     pub fn query(
-        &self, text: &str, dimensions: Option<(u32, u32)>, sort: FinderSort,
+        &self,
+        text: &str,
+        dimensions: Option<(u32, u32)>,
+        sort: FinderSort,
     ) -> Result<Vec<usize>, FinderError> {
-        if text.len() > MAX_QUERY { return Err(FinderError::QueryTooLong); }
+        if text.len() > MAX_QUERY {
+            return Err(FinderError::QueryTooLong);
+        }
         let lowered = text.to_lowercase();
         let mut words: Vec<_> = lowered.split_whitespace().collect();
         words.sort_unstable();
         words.dedup();
-        if words.len() > MAX_QUERY_TERMS { return Err(FinderError::QueryTooLong); }
-        if !self.is_current() { return Err(FinderError::StaleSelection); }
-        let mut matches: Vec<_> = self.rows.iter().enumerate().filter_map(|(index, row)| {
-            let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
-            (dimensions.is_none_or(|d| d == (row.width, row.height)) &&
-                words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))).then_some(index)
-        }).collect();
+        if words.len() > MAX_QUERY_TERMS {
+            return Err(FinderError::QueryTooLong);
+        }
+        if !self.is_current() {
+            return Err(FinderError::StaleSelection);
+        }
+        let mut matches: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
+                (dimensions.is_none_or(|d| d == (row.width, row.height))
+                    && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word)))
+                .then_some(index)
+            })
+            .collect();
         match sort {
             FinderSort::GalleryOrder => {}
             FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(self.rows[i].modified_ms)),
@@ -595,7 +660,9 @@ impl FinderIndex {
         if !Arc::ptr_eq(&self.token, &selected.owner) {
             return Err(FinderError::ForeignSelection);
         }
-        if !self.is_current() { return Err(FinderError::StaleSelection); }
+        if !self.is_current() {
+            return Err(FinderError::StaleSelection);
+        }
         let cancelled = || !self.is_current();
         let stale = |_| FinderError::StaleSelection;
         let row = self.rows.get(selected.row).ok_or(FinderError::ForeignSelection)?;
@@ -610,15 +677,20 @@ impl FinderIndex {
                 return Err(FinderError::StaleSelection);
             }
             let (_, evidence) = bounded_read(&dir, STACK_FILE, MAX_STACK, &mut remaining, &cancelled).map_err(stale)?;
-            if evidence != stack.descriptor { return Err(FinderError::StaleSelection); }
+            if evidence != stack.descriptor {
+                return Err(FinderError::StaleSelection);
+            }
             Some(dir)
-        } else { None };
+        } else {
+            None
+        };
         let parent = stack_dir.as_ref().unwrap_or(&root);
         let dir = open_directory(parent, OsStr::new(&row.identity.directory)).map_err(stale)?;
         if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != row.identity.id || being_imported(&dir) {
             return Err(FinderError::StaleSelection);
         }
-        let (bytes, evidence) = bounded_read(&dir, ARTWORK_FILE, MAX_MANIFEST, &mut remaining, &cancelled).map_err(stale)?;
+        let (bytes, evidence) =
+            bounded_read(&dir, ARTWORK_FILE, MAX_MANIFEST, &mut remaining, &cancelled).map_err(stale)?;
         if evidence != row.identity.manifest || being_imported(&dir) {
             return Err(FinderError::StaleSelection);
         }
@@ -631,22 +703,27 @@ impl FinderIndex {
         }
         let now_stack = if let Some(stack) = &row.identity.stack {
             let dir = open_directory(&now, OsStr::new(&stack.component)).map_err(stale)?;
-            if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != stack.id ||
-                stamp(&pin(&dir, STACK_FILE).map_err(stale)?).map_err(stale)? != stack.descriptor.stamp ||
-                being_imported(&dir)
+            if Identity::of(&dir).map_err(|_| FinderError::StaleSelection)? != stack.id
+                || stamp(&pin(&dir, STACK_FILE).map_err(stale)?).map_err(stale)? != stack.descriptor.stamp
+                || being_imported(&dir)
             {
                 return Err(FinderError::StaleSelection);
             }
             Some(dir)
-        } else { None };
-        let now_dir = open_directory(now_stack.as_ref().unwrap_or(&now), OsStr::new(&row.identity.directory)).map_err(stale)?;
-        if Identity::of(&now_dir).map_err(|_| FinderError::StaleSelection)? != row.identity.id ||
-            stamp(&pin(&now_dir, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != evidence.stamp ||
-            being_imported(&now_dir)
+        } else {
+            None
+        };
+        let now_dir =
+            open_directory(now_stack.as_ref().unwrap_or(&now), OsStr::new(&row.identity.directory)).map_err(stale)?;
+        if Identity::of(&now_dir).map_err(|_| FinderError::StaleSelection)? != row.identity.id
+            || stamp(&pin(&now_dir, ARTWORK_FILE).map_err(stale)?).map_err(stale)? != evidence.stamp
+            || being_imported(&now_dir)
         {
             return Err(FinderError::StaleSelection);
         }
-        if cancelled() { return Err(FinderError::StaleSelection); }
+        if cancelled() {
+            return Err(FinderError::StaleSelection);
+        }
         Ok(FinderReadLease::new(self, row, root, stack_dir, dir, bytes))
     }
 }
@@ -689,7 +766,9 @@ impl FinderWorker {
                     while !slots.stopped && slots.pending.is_none() {
                         slots = runner.work.wait(slots).unwrap_or_else(|p| p.into_inner());
                     }
-                    if slots.stopped { break; }
+                    if slots.stopped {
+                        break;
+                    }
                     slots.pending.take().expect("pending finder request")
                 };
                 let cancelled = || runner.generation.load(Ordering::Acquire) != generation;
@@ -708,7 +787,9 @@ impl FinderWorker {
 
     pub fn request(&self, root: PathBuf) -> Option<u64> {
         let mut slots = self.shared.slots.lock().unwrap_or_else(|p| p.into_inner());
-        if slots.stopped { return None; }
+        if slots.stopped {
+            return None;
+        }
         let generation = slots.next.checked_add(1)?;
         slots.next = generation;
         self.shared.generation.store(generation, Ordering::Release);
@@ -765,16 +846,22 @@ mod tests {
             fs::write(path, bytes).unwrap();
         }
         fn artwork(&self, relative: &str, name: &str, width: u32) {
-            self.write(&format!("{relative}/{ARTWORK_FILE}"), &serde_json::to_vec(&serde_json::json!({
-                "name": name, "turns": 6, "document": {"width": width, "height": 32, "layers": []}
-            })).unwrap());
+            self.write(
+                &format!("{relative}/{ARTWORK_FILE}"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "name": name, "turns": 6, "document": {"width": width, "height": 32, "layers": []}
+                }))
+                .unwrap(),
+            );
         }
         fn capture(&self) -> FinderIndex {
             FinderIndex::capture(self.0.clone(), || false).unwrap()
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -805,15 +892,27 @@ mod tests {
         let f = Fixture::new();
         let raw = crate::DEFAULT_NAME;
         f.artwork("authored", raw, 8);
-        f.write("generated/artwork.json", &serde_json::to_vec(&serde_json::json!({
-            "name":raw, "generated_untitled_name":raw, "document":{"width":16,"height":32}
-        })).unwrap());
-        f.write("stale/artwork.json", &serde_json::to_vec(&serde_json::json!({
-            "name":"模型: {0}", "generated_untitled_name":raw, "document":{"width":24,"height":32}
-        })).unwrap());
-        f.write("malformed/artwork.json", &serde_json::to_vec(&serde_json::json!({
-            "name":raw, "generated_untitled_name":{"kind":"unknown"}, "document":{"width":32,"height":32}
-        })).unwrap());
+        f.write(
+            "generated/artwork.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "name":raw, "generated_untitled_name":raw, "document":{"width":16,"height":32}
+            }))
+            .unwrap(),
+        );
+        f.write(
+            "stale/artwork.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "name":"模型: {0}", "generated_untitled_name":raw, "document":{"width":24,"height":32}
+            }))
+            .unwrap(),
+        );
+        f.write(
+            "malformed/artwork.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "name":raw, "generated_untitled_name":{"kind":"unknown"}, "document":{"width":32,"height":32}
+            }))
+            .unwrap(),
+        );
         let before = tree(&f.0);
         let catalog = crate::i18n::messages_for(&[crate::i18n::language_tag("zh-Hans")]);
         let chinese = catalog[raw];
@@ -828,8 +927,12 @@ mod tests {
             assert_eq!(title(24), "模型: {0}");
             assert_eq!(title(32), raw);
             let found = |query: &str| {
-                let mut widths = index.query(query, None, FinderSort::GalleryOrder).unwrap().into_iter()
-                    .map(|i| index.rows[i].width).collect::<Vec<_>>();
+                let mut widths = index
+                    .query(query, None, FinderSort::GalleryOrder)
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| index.rows[i].width)
+                    .collect::<Vec<_>>();
                 widths.sort_unstable();
                 widths
             };
@@ -901,8 +1004,12 @@ mod tests {
         let offset = altered.windows(b"Original".len()).position(|w| w == b"Original").unwrap();
         altered[offset] = b'o';
         fs::write(&path, &altered).unwrap();
-        fs::OpenOptions::new().write(true).open(&path).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(old_mtime)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_mtime))
+            .unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old_mtime);
         assert_eq!(before.len(), altered.len());
         assert_ne!(Sha256::digest(before), Sha256::digest(altered));
@@ -949,8 +1056,12 @@ mod tests {
         let f = Fixture::new();
         f.artwork("a", "Target", 100);
         f.write("oversize/artwork.json", b"");
-        fs::OpenOptions::new().write(true).open(f.0.join("oversize/artwork.json")).unwrap()
-            .set_len((MAX_MANIFEST + 1) as u64).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(f.0.join("oversize/artwork.json"))
+            .unwrap()
+            .set_len((MAX_MANIFEST + 1) as u64)
+            .unwrap();
         let mut index = f.capture();
         assert!(index.coverage().budget_limited);
         assert_eq!(index.rows().len(), 1);
@@ -961,9 +1072,18 @@ mod tests {
         let manifest = exact.identity.manifest;
         for n in 0..10_000 {
             index.rows.push(FinderRow {
-                title: format!("Book {n}"), width: 1, height: 1, modified_ms: 0, turns: 0,
+                title: format!("Book {n}"),
+                width: 1,
+                height: 1,
+                modified_ms: 0,
+                turns: 0,
                 searchable: format!("book {n}"),
-                identity: RowIdentity { directory: format!("not-found-{n}"), id: Identity(0, 0), manifest, stack: None },
+                identity: RowIdentity {
+                    directory: format!("not-found-{n}"),
+                    id: Identity(0, 0),
+                    manifest,
+                    stack: None,
+                },
             });
         }
         index.rows.push(exact);
@@ -979,7 +1099,9 @@ mod tests {
     fn wait(worker: &FinderWorker) -> FinderCompletion {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(done) = worker.poll() { return done; }
+            if let Some(done) = worker.poll() {
+                return done;
+            }
             assert!(Instant::now() < deadline, "finder worker did not finish");
             thread::sleep(Duration::from_millis(2));
         }

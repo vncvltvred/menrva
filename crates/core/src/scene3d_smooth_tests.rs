@@ -152,231 +152,284 @@ fn differs(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, u8)> {
 /// as it comes, a smudge (which changes what is under it) and an eraser; on a model whose faces
 /// share texels too, and painting through it.
 #[test]
-fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint(){
-    use crate::{live_oil::OilReliefPreset,wet_material::{WetSettings,CureSettings},oil_curing::Environment};
-    let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL OIL ADMISSION NATIVE")};
-    let shown=Shown::new(&gpu,CUBE,64,(400,300));
-    let s=&shown.s;
-    let id=menrva_engine::document::LayerId(s.add_layer());
-    assert_ne!(id.0,0);
-    let guard="Oil material stores are not yet supported on model texture sets.";
-    let actual=||{
-        let mut st=s.shared.lock();let st=&mut *st;
-        let canvas=st.canvas.as_mut().unwrap();canvas.render(&gpu,&mut st.doc,None);
-        assert!(canvas.stores().iter().all(|(_,v)|!menrva_gpu::is_oil_kind(v.kind)));
-        (canvas.read_layer(&gpu,id).unwrap(),canvas.steps_made())
+fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint() {
+    use crate::{
+        live_oil::OilReliefPreset,
+        oil_curing::Environment,
+        wet_material::{CureSettings, WetSettings},
     };
-    let before=actual();
-    assert!(before.0.iter().all(|&v|v==0),"real newly added blank model layer");
-    for flat in [false,true]{
-        s.set_model_flat(flat);shown.frame();
-        assert_eq!(s.model_flat(),flat);
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED MODEL OIL ADMISSION NATIVE") };
+    let shown = Shown::new(&gpu, CUBE, 64, (400, 300));
+    let s = &shown.s;
+    let id = menrva_engine::document::LayerId(s.add_layer());
+    assert_ne!(id.0, 0);
+    let guard = "Oil material stores are not yet supported on model texture sets.";
+    let actual = || {
+        let mut st = s.shared.lock();
+        let st = &mut *st;
+        let canvas = st.canvas.as_mut().unwrap();
+        canvas.render(&gpu, &mut st.doc, None);
+        assert!(canvas.stores().iter().all(|(_, v)| !menrva_gpu::is_oil_kind(v.kind)));
+        (canvas.read_layer(&gpu, id).unwrap(), canvas.steps_made())
+    };
+    let before = actual();
+    assert!(before.0.iter().all(|&v| v == 0), "real newly added blank model layer");
+    for flat in [false, true] {
+        s.set_model_flat(flat);
+        shown.frame();
+        assert_eq!(s.model_flat(), flat);
         assert!(!s.set_live_oil_preset(Some(OilReliefPreset::Body)));
-        assert_eq!(s.take_live_oil_notice(),Some((guard.into(),true)));
+        assert_eq!(s.take_live_oil_notice(), Some((guard.into(), true)));
         assert!(s.live_oil_preset().is_none());
-        let wet=WetSettings::default();
+        let wet = WetSettings::default();
         assert!(!s.set_wet_material_settings(Some(wet)));
-        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
-        assert!(!s.set_bound_wet_material_settings(wet,None,None));
-        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
-        let aged=WetSettings{drag:0,leveling:0,pickup:0,..wet};
-        assert!(!s.set_bound_wet_material_settings(aged,None,Some(CureSettings::default())));
-        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert_eq!(s.take_wet_material_notice(), Some((guard.into(), true)));
+        assert!(!s.set_bound_wet_material_settings(wet, None, None));
+        assert_eq!(s.take_wet_material_notice(), Some((guard.into(), true)));
+        let aged = WetSettings { drag: 0, leveling: 0, pickup: 0, ..wet };
+        assert!(!s.set_bound_wet_material_settings(aged, None, Some(CureSettings::default())));
+        assert_eq!(s.take_wet_material_notice(), Some((guard.into(), true)));
         assert!(!s.apply_wet_setting_target(12345));
-        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
-        assert!(!s.advance_bound_wet_material(Environment::default(),1));
-        assert_eq!(s.take_wet_material_notice(),Some((guard.into(),true)));
+        assert_eq!(s.take_wet_material_notice(), Some((guard.into(), true)));
+        assert!(!s.advance_bound_wet_material(Environment::default(), 1));
+        assert_eq!(s.take_wet_material_notice(), Some((guard.into(), true)));
         assert!(s.wet_material_settings().is_none());
         assert!(s.wet_prepared_palette().is_none());
-        assert_eq!(actual(),before,"refusal must not edit actual raw texture or history");
+        assert_eq!(actual(), before, "refusal must not edit actual raw texture or history");
     }
     // Actual ordinary UV paint remains admitted, not a blanket model refusal.
-    assert!(s.model_flat());s.set_color(0.9,0.2,0.1);s.set_brush_size(0.20);
-    s.stroke_begin(PointerKind::Stylus,vec![sample(200.,150.,100.)]);
-    s.stroke_add(vec![sample(204.,150.,108.)]);
-    s.stroke_end(vec![sample(208.,150.,116.)]);
-    let painted=actual();
-    assert_ne!(painted.0,before.0);
-    assert!(painted.0.chunks_exact(4).any(|p|p[3]>0));
-    assert!(painted.1>before.1);
-    assert_eq!(gpu.errors(),0);
+    assert!(s.model_flat());
+    s.set_color(0.9, 0.2, 0.1);
+    s.set_brush_size(0.20);
+    s.stroke_begin(PointerKind::Stylus, vec![sample(200., 150., 100.)]);
+    s.stroke_add(vec![sample(204., 150., 108.)]);
+    s.stroke_end(vec![sample(208., 150., 116.)]);
+    let painted = actual();
+    assert_ne!(painted.0, before.0);
+    assert!(painted.0.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(painted.1 > before.1);
+    assert_eq!(gpu.errors(), 0);
     eprintln!("MODEL OIL ADMISSION NATIVE EXECUTED: real shown and flat model refusal, ordinary UV paint intact");
 }
 
 #[test]
-fn actual_model_albedo_region_palette_exact_source_set_channel_and_stale_refusal(){
-    use crate::{ScientificSource,ScientificRoute,ScientificSnapshotError,
-        scientific_analysis::{AnalysisOptions,Region}};
-    let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL ALBEDO REGION PALETTE NATIVE")};
-    let shown=Shown::new(&gpu,TWO_PARTS,64,(400,300));
-    let s=&shown.s;
-    assert_eq!(s.model_info().unwrap().texture_sets.len(),2);
-    assert!(s.set_model_texture(0,0,[180,31,57,255].repeat(64*64)));
-    assert!(s.set_model_texture(1,0,[17,93,201,255].repeat(64*64)));
+fn actual_model_albedo_region_palette_exact_source_set_channel_and_stale_refusal() {
+    use crate::{
+        ScientificRoute, ScientificSnapshotError, ScientificSource,
+        scientific_analysis::{AnalysisOptions, Region},
+    };
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED MODEL ALBEDO REGION PALETTE NATIVE") };
+    let shown = Shown::new(&gpu, TWO_PARTS, 64, (400, 300));
+    let s = &shown.s;
+    assert_eq!(s.model_info().unwrap().texture_sets.len(), 2);
+    assert!(s.set_model_texture(0, 0, [180, 31, 57, 255].repeat(64 * 64)));
+    assert!(s.set_model_texture(1, 0, [17, 93, 201, 255].repeat(64 * 64)));
     shown.frame();
-    let owner=crate::Palettes::in_memory();
-    let n=owner.list().len();
-    let src=ScientificSource::ModelAlbedo;
-    let opts=AnalysisOptions::new(Region{x:5,y:7,width:11,height:13});
-    let capture=||{
+    let owner = crate::Palettes::in_memory();
+    let n = owner.list().len();
+    let src = ScientificSource::ModelAlbedo;
+    let opts = AnalysisOptions::new(Region { x: 5, y: 7, width: 11, height: 13 });
+    let capture = || {
         shown.frame();
-        match s.scientific_snapshot(src){
-            Ok(v)=>v,
-            Err(ScientificSnapshotError::Changed)=>{shown.frame();s.scientific_snapshot(src).expect("actual settled texture capture")},
-            Err(e)=>panic!("current model albedo source refused: {e}"),
+        match s.scientific_snapshot(src) {
+            Ok(v) => v,
+            Err(ScientificSnapshotError::Changed) => {
+                shown.frame();
+                s.scientific_snapshot(src).expect("actual settled texture capture")
+            }
+            Err(e) => panic!("current model albedo source refused: {e}"),
         }
     };
     shown.frame();
-    let before=(s.edits(),s.color(),s.layers(),s.current_brush(),shown.textures());
-    let a=capture();
-    assert_eq!(a.stamp.route,ScientificRoute::ModelAlbedoSrgb);
-    assert_eq!(a.stamp.model_texture_set(),Some(0));
-    assert_eq!(&a.pixels.rgba,before.4.first().unwrap());
-    let d=s.prepare_scientific_region_palette(&a,&opts).unwrap();
-    assert_eq!(d.entries().len(),1);
-    assert_eq!(d.entries()[0].rgb,0xb41f39);
-    assert_eq!(d.entries()[0].count,143);
-    assert_eq!(d.entries()[0].weight,143*255);
-    let nearest=crate::munsell::nearest(0xb41f39).unwrap();
-    assert_eq!(d.entries()[0].nearest,nearest.0);
-    assert_eq!(d.entries()[0].delta_e00,nearest.1);
+    let before = (s.edits(), s.color(), s.layers(), s.current_brush(), shown.textures());
+    let a = capture();
+    assert_eq!(a.stamp.route, ScientificRoute::ModelAlbedoSrgb);
+    assert_eq!(a.stamp.model_texture_set(), Some(0));
+    assert_eq!(&a.pixels.rgba, before.4.first().unwrap());
+    let d = s.prepare_scientific_region_palette(&a, &opts).unwrap();
+    assert_eq!(d.entries().len(), 1);
+    assert_eq!(d.entries()[0].rgb, 0xb41f39);
+    assert_eq!(d.entries()[0].count, 143);
+    assert_eq!(d.entries()[0].weight, 143 * 255);
+    let nearest = crate::munsell::nearest(0xb41f39).unwrap();
+    assert_eq!(d.entries()[0].nearest, nearest.0);
+    assert_eq!(d.entries()[0].delta_e00, nearest.1);
     // Unchanged actual owner, changed public bytes are not a native receipt.
-    let mut forged=a.clone();forged.pixels.rgba[0]^=1;
-    assert!(s.prepare_scientific_region_palette(&forged,&opts).is_err());
-    assert_eq!(owner.list().len(),n);
+    let mut forged = a.clone();
+    forged.pixels.rgba[0] ^= 1;
+    assert!(s.prepare_scientific_region_palette(&forged, &opts).is_err());
+    assert_eq!(owner.list().len(), n);
     // Prepare is read-only; explicit writes use the existing palette owner.
-    assert!(s.save_scientific_region_palette(&owner,&d,false).unwrap().added);
-    assert!(s.save_scientific_region_palette(&owner,&d,true).unwrap().added);
-    let list=owner.list();
-    assert_eq!(list.len(),n+2);
-    assert_eq!(list[n].colors.iter().flatten().copied().collect::<Vec<_>>(),[0xb41f39]);
-    assert_eq!(list[n+1].colors.iter().flatten().copied().collect::<Vec<_>>(),
-        [crate::munsell::chips().get(nearest.0).unwrap().rgb]);
-    assert_eq!((s.edits(),s.color(),s.layers(),s.current_brush(),shown.textures()),before);
+    assert!(s.save_scientific_region_palette(&owner, &d, false).unwrap().added);
+    assert!(s.save_scientific_region_palette(&owner, &d, true).unwrap().added);
+    let list = owner.list();
+    assert_eq!(list.len(), n + 2);
+    assert_eq!(list[n].colors.iter().flatten().copied().collect::<Vec<_>>(), [0xb41f39]);
+    assert_eq!(
+        list[n + 1].colors.iter().flatten().copied().collect::<Vec<_>>(),
+        [crate::munsell::chips().get(nearest.0).unwrap().rgb]
+    );
+    assert_eq!((s.edits(), s.color(), s.layers(), s.current_brush(), shown.textures()), before);
 
     // Data channels may contain genuine native grey values, but are not
     // scientifically valid display-color snapshots or palette owners.
     s.set_model_flat(true);
-    for channel in [1,2]{
-        s.set_model_channel(channel);shown.frame();
-        assert_eq!(s.model_channel(),channel);
-        assert!(matches!(s.scientific_snapshot(src),Err(ScientificSnapshotError::ModelColorOnly)));
-        assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas),Err(ScientificSnapshotError::FlatOnly)));
-        assert!(s.save_scientific_region_palette(&owner,&d,true).is_err());
-        assert!(s.prepare_scientific_region_palette(&a,&opts).is_err());
-        assert_eq!(owner.list().len(),n+2);
+    for channel in [1, 2] {
+        s.set_model_channel(channel);
+        shown.frame();
+        assert_eq!(s.model_channel(), channel);
+        assert!(matches!(s.scientific_snapshot(src), Err(ScientificSnapshotError::ModelColorOnly)));
+        assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas), Err(ScientificSnapshotError::FlatOnly)));
+        assert!(s.save_scientific_region_palette(&owner, &d, true).is_err());
+        assert!(s.prepare_scientific_region_palette(&a, &opts).is_err());
+        assert_eq!(owner.list().len(), n + 2);
     }
-    s.set_model_channel(0);s.set_model_flat(false);shown.frame();
-    s.choose_texture_set(1);shown.frame();
-    let b=capture();
-    assert_eq!(b.stamp.model_texture_set(),Some(1));
-    assert_ne!(b.stamp,a.stamp);
-    assert!(s.save_scientific_region_palette(&owner,&d,false).is_err());
-    assert!(s.prepare_scientific_region_palette(&a,&opts).is_err());
-    let second=s.prepare_scientific_region_palette(&b,&opts).unwrap();
-    assert_eq!(second.entries().len(),1);
-    assert_eq!(second.entries()[0].rgb,0x115dc9);
-    assert!(s.save_scientific_region_palette(&owner,&second,false).unwrap().added);
-    assert_eq!(owner.list().len(),n+3);
-    assert_eq!(owner.list()[n+2].colors.iter().flatten().copied().collect::<Vec<_>>(),[0x115dc9]);
-    assert_eq!(capture().pixels,b.pixels);
-    let foreign=Shown::new(&gpu,TWO_PARTS,64,(400,300));
-    assert!(foreign.s.save_scientific_region_palette(&owner,&second,false).is_err());
-    assert!(foreign.s.prepare_scientific_region_palette(&b,&opts).is_err());
-    assert_eq!(owner.list().len(),n+3);
-    assert_eq!(gpu.errors(),0);
-    eprintln!("MODEL ALBEDO REGION PALETTE NATIVE EXECUTED: actual texture RGB and Munsell owner, immutable source, stale channel/set and foreign refusal");
+    s.set_model_channel(0);
+    s.set_model_flat(false);
+    shown.frame();
+    s.choose_texture_set(1);
+    shown.frame();
+    let b = capture();
+    assert_eq!(b.stamp.model_texture_set(), Some(1));
+    assert_ne!(b.stamp, a.stamp);
+    assert!(s.save_scientific_region_palette(&owner, &d, false).is_err());
+    assert!(s.prepare_scientific_region_palette(&a, &opts).is_err());
+    let second = s.prepare_scientific_region_palette(&b, &opts).unwrap();
+    assert_eq!(second.entries().len(), 1);
+    assert_eq!(second.entries()[0].rgb, 0x115dc9);
+    assert!(s.save_scientific_region_palette(&owner, &second, false).unwrap().added);
+    assert_eq!(owner.list().len(), n + 3);
+    assert_eq!(owner.list()[n + 2].colors.iter().flatten().copied().collect::<Vec<_>>(), [0x115dc9]);
+    assert_eq!(capture().pixels, b.pixels);
+    let foreign = Shown::new(&gpu, TWO_PARTS, 64, (400, 300));
+    assert!(foreign.s.save_scientific_region_palette(&owner, &second, false).is_err());
+    assert!(foreign.s.prepare_scientific_region_palette(&b, &opts).is_err());
+    assert_eq!(owner.list().len(), n + 3);
+    assert_eq!(gpu.errors(), 0);
+    eprintln!(
+        "MODEL ALBEDO REGION PALETTE NATIVE EXECUTED: actual texture RGB and Munsell owner, immutable source, stale channel/set and foreign refusal"
+    );
 }
 
 #[test]
-fn actual_model_albedo_scientific_texture_owner_and_view_independence(){
-    use crate::{ScientificSource,ScientificRoute,ScientificSnapshotError,scientific_analysis::Encoding};
-    let Ok(gpu)=Gpu::headless()else{return eprintln!("SKIPPED MODEL ALBEDO SCIENTIFIC NATIVE")};
-    let shown=Shown::new(&gpu,TWO_PARTS,64,(400,300));
-    let s=&shown.s;
-    assert_eq!(s.model_info().unwrap().texture_sets.len(),2);
-    assert!(s.set_model_texture(0,0,[180,31,57,255].repeat(64*64)));
-    assert!(s.set_model_texture(1,0,[17,93,201,255].repeat(64*64)));
+fn actual_model_albedo_scientific_texture_owner_and_view_independence() {
+    use crate::{ScientificRoute, ScientificSnapshotError, ScientificSource, scientific_analysis::Encoding};
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED MODEL ALBEDO SCIENTIFIC NATIVE") };
+    let shown = Shown::new(&gpu, TWO_PARTS, 64, (400, 300));
+    let s = &shown.s;
+    assert_eq!(s.model_info().unwrap().texture_sets.len(), 2);
+    assert!(s.set_model_texture(0, 0, [180, 31, 57, 255].repeat(64 * 64)));
+    assert!(s.set_model_texture(1, 0, [17, 93, 201, 255].repeat(64 * 64)));
     shown.frame();
-    let src=ScientificSource::ModelAlbedo;
-    let capture=||{
+    let src = ScientificSource::ModelAlbedo;
+    let capture = || {
         shown.frame();
-        match s.scientific_snapshot(src){
-            Ok(v)=>v,
-            Err(ScientificSnapshotError::Changed)=>{shown.frame();s.scientific_snapshot(src).expect("settled actual texture")},
-            Err(e)=>panic!("actual model albedo snapshot refused: {e}"),
+        match s.scientific_snapshot(src) {
+            Ok(v) => v,
+            Err(ScientificSnapshotError::Changed) => {
+                shown.frame();
+                s.scientific_snapshot(src).expect("settled actual texture")
+            }
+            Err(e) => panic!("actual model albedo snapshot refused: {e}"),
         }
     };
-    let before=s.edits();let profile=s.profile();let colour=s.color();let layers=s.layers();
-    let a=capture();
-    assert_eq!(a.stamp.route,ScientificRoute::ModelAlbedoSrgb);
-    assert_eq!(a.stamp.model_texture_set(),Some(0));
-    assert_eq!(a.encoding,Encoding::SrgbPremultipliedRgba8);
-    assert_eq!(a.source_dimensions,[64,64]);
-    assert_eq!(a.pixels.rgba,shown.textures().first().unwrap().clone());
-    assert!(a.pixels.rgba.chunks_exact(4).all(|p|p==[180,31,57,255]));
-    assert_eq!(s.edits(),before);assert_eq!(s.profile(),profile);assert_eq!(s.color(),colour);assert_eq!(s.layers(),layers);
-    assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas),Err(ScientificSnapshotError::FlatOnly)));
-    shown.turn(0.7);s.set_model_exposure(0.35);
-    assert_eq!(capture().pixels,a.pixels,"camera/light does not recolor the texture owner");
+    let before = s.edits();
+    let profile = s.profile();
+    let colour = s.color();
+    let layers = s.layers();
+    let a = capture();
+    assert_eq!(a.stamp.route, ScientificRoute::ModelAlbedoSrgb);
+    assert_eq!(a.stamp.model_texture_set(), Some(0));
+    assert_eq!(a.encoding, Encoding::SrgbPremultipliedRgba8);
+    assert_eq!(a.source_dimensions, [64, 64]);
+    assert_eq!(a.pixels.rgba, shown.textures().first().unwrap().clone());
+    assert!(a.pixels.rgba.chunks_exact(4).all(|p| p == [180, 31, 57, 255]));
+    assert_eq!(s.edits(), before);
+    assert_eq!(s.profile(), profile);
+    assert_eq!(s.color(), colour);
+    assert_eq!(s.layers(), layers);
+    assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas), Err(ScientificSnapshotError::FlatOnly)));
+    shown.turn(0.7);
+    s.set_model_exposure(0.35);
+    assert_eq!(capture().pixels, a.pixels, "camera/light does not recolor the texture owner");
     s.set_model_flat(true);
-    assert_eq!(capture().pixels,a.pixels);
-    assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas),Err(ScientificSnapshotError::FlatOnly)));
-    s.set_model_channel(1);shown.frame();
-    assert!(matches!(s.scientific_snapshot(src),Err(ScientificSnapshotError::ModelColorOnly)));
-    s.set_model_channel(2);shown.frame();
-    assert!(matches!(s.scientific_stamp(src),Err(ScientificSnapshotError::ModelColorOnly)));
-    s.set_model_channel(0);s.set_model_flat(false);shown.frame();
-    s.choose_texture_set(1);shown.frame();
-    let b=capture();
-    assert_eq!(b.stamp.model_texture_set(),Some(1));assert_ne!(a.stamp,b.stamp);
-    assert!(b.pixels.rgba.chunks_exact(4).all(|p|p==[17,93,201,255]));
-    assert_eq!(b.pixels.rgba,shown.textures().first().unwrap().clone());
+    assert_eq!(capture().pixels, a.pixels);
+    assert!(matches!(s.scientific_snapshot(ScientificSource::Canvas), Err(ScientificSnapshotError::FlatOnly)));
+    s.set_model_channel(1);
+    shown.frame();
+    assert!(matches!(s.scientific_snapshot(src), Err(ScientificSnapshotError::ModelColorOnly)));
+    s.set_model_channel(2);
+    shown.frame();
+    assert!(matches!(s.scientific_stamp(src), Err(ScientificSnapshotError::ModelColorOnly)));
+    s.set_model_channel(0);
+    s.set_model_flat(false);
+    shown.frame();
+    s.choose_texture_set(1);
+    shown.frame();
+    let b = capture();
+    assert_eq!(b.stamp.model_texture_set(), Some(1));
+    assert_ne!(a.stamp, b.stamp);
+    assert!(b.pixels.rgba.chunks_exact(4).all(|p| p == [17, 93, 201, 255]));
+    assert_eq!(b.pixels.rgba, shown.textures().first().unwrap().clone());
     // Actual ordinary projected pen reaches the selected set, not invented UVs.
     // Find a real point belonging to its visible mesh through the native hit owner.
-    shown.turn(0.);shown.frame();
-    let at={
-        let st=s.shared.lock();
-        (20..280).step_by(5).find_map(|y|(20..380).step_by(5).find_map(|x|
-            st.scene_texel(x as f32,y as f32).map(|_|(x as f32,y as f32))))
+    shown.turn(0.);
+    shown.frame();
+    let at = {
+        let st = s.shared.lock();
+        (20..280)
+            .step_by(5)
+            .find_map(|y| {
+                (20..380).step_by(5).find_map(|x| st.scene_texel(x as f32, y as f32).map(|_| (x as f32, y as f32)))
+            })
             .expect("visible selected set through actual camera")
     };
-    s.set_color(0.8,0.6,0.1);s.set_brush_size(0.15);
-    s.stroke_begin(PointerKind::Stylus,vec![sample(at.0,at.1,100.)]);
-    assert!(matches!(s.scientific_stamp(src),Err(ScientificSnapshotError::Changed)));
-    s.stroke_end(vec![sample(at.0,at.1,108.)]);shown.frame();
-    let c=capture();
-    assert_eq!(c.stamp.model_texture_set(),Some(1));
-    assert_ne!(c.stamp,b.stamp);assert_ne!(c.pixels,b.pixels);
-    assert_eq!(c.pixels.rgba,shown.textures().first().unwrap().clone());
-    s.choose_texture_set(0);shown.frame();
-    assert_eq!(capture().pixels,a.pixels,"other set did not acquire selected mesh's paint");
-    assert_eq!(gpu.errors(),0);
-    eprintln!("MODEL ALBEDO SCIENTIFIC NATIVE EXECUTED: actual texture owner, lit-vs-flat, material channel refusal, scoped projected pen");
+    s.set_color(0.8, 0.6, 0.1);
+    s.set_brush_size(0.15);
+    s.stroke_begin(PointerKind::Stylus, vec![sample(at.0, at.1, 100.)]);
+    assert!(matches!(s.scientific_stamp(src), Err(ScientificSnapshotError::Changed)));
+    s.stroke_end(vec![sample(at.0, at.1, 108.)]);
+    shown.frame();
+    let c = capture();
+    assert_eq!(c.stamp.model_texture_set(), Some(1));
+    assert_ne!(c.stamp, b.stamp);
+    assert_ne!(c.pixels, b.pixels);
+    assert_eq!(c.pixels.rgba, shown.textures().first().unwrap().clone());
+    s.choose_texture_set(0);
+    shown.frame();
+    assert_eq!(capture().pixels, a.pixels, "other set did not acquire selected mesh's paint");
+    assert_eq!(gpu.errors(), 0);
+    eprintln!(
+        "MODEL ALBEDO SCIENTIFIC NATIVE EXECUTED: actual texture owner, lit-vs-flat, material channel refusal, scoped projected pen"
+    );
 }
 
 #[test]
-fn native_model_uv_report_is_actual_selected_set_not_color_or_view(){
+fn native_model_uv_report_is_actual_selected_set_not_color_or_view() {
     use menrva_engine::mesh::uv_diagnostic::Coverage;
     // Two imported actual texture sets: first fills a square, second repeats.
-    let obj="v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 2 0\nusemtl first\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\nusemtl second\nf 5/1 6/5 7/4\n";
-    let s=CanvasSession::open_model(obj.as_bytes().to_vec(),"uv.obj".into(),Vec::new(),"UV".into(),128).unwrap();
-    assert_eq!(s.model_info().unwrap().texture_sets.len(),2);
-    let before=(s.edits(),s.current_brush(),s.layers(),s.model_channel(),s.model_flat());
-    let a=s.model_uv_diagnostic().unwrap().unwrap();
-    assert_eq!((a.set,a.texture_side,a.triangles),(0,128,2));
-    assert!(matches!(a.coverage,Coverage::Sampled{unused:0,unique:65536,shared:0,..}));
-    assert_eq!((s.edits(),s.current_brush(),s.layers(),s.model_channel(),s.model_flat()),before);
+    let obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 2 0\nusemtl first\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\nusemtl second\nf 5/1 6/5 7/4\n";
+    let s = CanvasSession::open_model(obj.as_bytes().to_vec(), "uv.obj".into(), Vec::new(), "UV".into(), 128).unwrap();
+    assert_eq!(s.model_info().unwrap().texture_sets.len(), 2);
+    let before = (s.edits(), s.current_brush(), s.layers(), s.model_channel(), s.model_flat());
+    let a = s.model_uv_diagnostic().unwrap().unwrap();
+    assert_eq!((a.set, a.texture_side, a.triangles), (0, 128, 2));
+    assert!(matches!(a.coverage, Coverage::Sampled { unused: 0, unique: 65536, shared: 0, .. }));
+    assert_eq!((s.edits(), s.current_brush(), s.layers(), s.model_channel(), s.model_flat()), before);
     s.set_model_flat(true);
     s.set_model_channel(1);
-    assert_eq!(s.model_uv_diagnostic().unwrap().unwrap(),a,"geometry report independent of scalar vs color channel or camera");
+    assert_eq!(
+        s.model_uv_diagnostic().unwrap().unwrap(),
+        a,
+        "geometry report independent of scalar vs color channel or camera"
+    );
     s.choose_texture_set(1);
-    let b=s.model_uv_diagnostic().unwrap().unwrap();
-    assert_eq!((b.set,b.texture_side,b.triangles),(1,128,1));
-    assert_eq!(b.outside_unit,1);
-    assert_eq!(b.coverage,Coverage::OutsideUnitDomain);
+    let b = s.model_uv_diagnostic().unwrap().unwrap();
+    assert_eq!((b.set, b.texture_side, b.triangles), (1, 128, 1));
+    assert_eq!(b.outside_unit, 1);
+    assert_eq!(b.coverage, Coverage::OutsideUnitDomain);
     s.choose_texture_set(0);
-    assert_eq!(s.model_uv_diagnostic().unwrap().unwrap(),a);
+    assert_eq!(s.model_uv_diagnostic().unwrap().unwrap(), a);
     eprintln!("NATIVE MODEL UV REPORT EXECUTED: actual selected OBJ set, unique/repeat semantics, no source mutation");
 }
 

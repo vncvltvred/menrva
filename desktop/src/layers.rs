@@ -31,7 +31,7 @@ use crate::look::{Look, Themed, Weight, argb, pc, round_rect, text};
 use crate::menu::{self, Entry, Menu};
 use crate::overlays::ease;
 use crate::panel::{self, PANEL_GLYPH, PANEL_TITLE};
-use crate::studio_skin::{LayerMark,LayerTreatment,layer_mark,layer_treatment};
+use crate::studio_skin::{LayerMark, LayerTreatment, layer_mark, layer_treatment};
 
 pub(crate) const LAYERS_WIDTH: f32 = 384.0;
 const HEADER_HEIGHT: f32 = 64.0;
@@ -65,11 +65,11 @@ pub(crate) const THUMB_BACKGROUND: Themed = Themed(0xFF4F4F4F, 0xFFC8C8C8);
 /// A text layer's glyph on its thumbnail.
 const TEXT_GLYPH: Themed = Themed(0xFFB8B8B8, 0xFF000000);
 const THUMB: (f32, f32) = (93.0, 61.0);
-fn name_gap(ctx:&egui::Context)->f32{
-    if crate::studio_skin::compact_layer_names(ctx){22.0}else{29.0}
+fn name_gap(ctx: &egui::Context) -> f32 {
+    if crate::studio_skin::compact_layer_names(ctx) { 22.0 } else { 29.0 }
 }
-fn thumb_size(ctx:&egui::Context,paired:bool)->(f32,f32){
-    if crate::studio_skin::compact_layer_names(ctx){(72.0,if paired{THUMB.1}else{48.0})}else{THUMB}
+fn thumb_size(ctx: &egui::Context, paired: bool) -> (f32, f32) {
+    if crate::studio_skin::compact_layer_names(ctx) { (72.0, if paired { THUMB.1 } else { 48.0 }) } else { THUMB }
 }
 /// On a model: a texture set's name heading its meshes (16 under the set before it), an open
 /// mesh's row, a mesh's picture's tile; a layer's channels under it, each a tile.
@@ -91,15 +91,19 @@ const THUMB_RETRY: std::time::Duration = std::time::Duration::from_millis(33);
 #[derive(Default)]
 struct ThumbnailFrame {
     frame: Option<u64>,
-    scope: (u32,u32),
-    versions: HashMap<u64,u64>,
+    scope: (u32, u32),
+    versions: HashMap<u64, u64>,
     ready: bool,
     attempted: usize,
-    missing: HashMap<ThumbKey,Instant>,
+    missing: HashMap<ThumbKey, Instant>,
 }
-#[derive(Clone,Copy,Hash,PartialEq,Eq)]
-enum ThumbKey { Layer(u64,u64), Mesh(usize), Channel(u32,u64,Option<u64>) }
-const THUMB_MISSING_COOLDOWN: std::time::Duration=std::time::Duration::from_millis(250);
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ThumbKey {
+    Layer(u64, u64),
+    Mesh(usize),
+    Channel(u32, u64, Option<u64>),
+}
+const THUMB_MISSING_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The options sit this far left of the panel's left edge, as wide as this, never higher than this
 /// from the window's top.
@@ -421,8 +425,8 @@ impl Layers {
     /// Another artwork is shown: its thumbnails are read anew.
     pub fn forget(&mut self) {
         self.thumbnails.clear();
-        self.thumb_frame=ThumbnailFrame::default();
-        self.channel_pictured=None;
+        self.thumb_frame = ThumbnailFrame::default();
+        self.channel_pictured = None;
         self.options = None;
         self.options_menu.close();
         self.title_menu.close();
@@ -442,60 +446,66 @@ impl Layers {
 
     /// Scope is the actual selected texture/channel owner, whose distinct canvases can
     /// have equal layer ids and version counters. A different scope never reuses their pictures.
-    fn thumbnail_frame(&mut self, ctx:&egui::Context, session:&CanvasSession) {
-        let frame=ctx.cumulative_frame_nr();
-        let scope=(session.texture_set(),session.model_channel());
-        if self.thumb_frame.frame==Some(frame) && self.thumb_frame.scope==scope { return; }
+    fn thumbnail_frame(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let frame = ctx.cumulative_frame_nr();
+        let scope = (session.texture_set(), session.model_channel());
+        if self.thumb_frame.frame == Some(frame) && self.thumb_frame.scope == scope {
+            return;
+        }
         // Even if navigation changes its source inside a multi-pass UI frame, do not
         // replenish that frame's read allowance.
-        let new_frame=self.thumb_frame.frame!=Some(frame);
-        if self.thumb_frame.scope!=scope {
+        let new_frame = self.thumb_frame.frame != Some(frame);
+        if self.thumb_frame.scope != scope {
             self.thumbnails.clear();
             self.channel_pictures.clear();
-            self.channel_pictured=None;
+            self.channel_pictured = None;
             self.thumb_frame.missing.clear();
         }
-        if new_frame { self.thumb_frame.attempted=0; }
-        self.thumb_frame.frame=Some(frame);
-        self.thumb_frame.missing.retain(|_,when|when.elapsed()<THUMB_MISSING_COOLDOWN);
-        self.thumb_frame.scope=scope;
-        self.thumb_frame.ready=new_frame && session.desktop_thumbnail_work_allowed();
+        if new_frame {
+            self.thumb_frame.attempted = 0;
+        }
+        self.thumb_frame.frame = Some(frame);
+        self.thumb_frame.missing.retain(|_, when| when.elapsed() < THUMB_MISSING_COOLDOWN);
+        self.thumb_frame.scope = scope;
+        self.thumb_frame.ready = new_frame && session.desktop_thumbnail_work_allowed();
         self.thumb_frame.versions.clear();
         if self.thumb_frame.ready {
-            self.thumb_frame.versions=session.layer_versions().into_iter().map(|v|(v.id,v.version)).collect();
-            self.thumbnails.retain(|id,_|self.thumb_frame.versions.contains_key(id));
+            self.thumb_frame.versions = session.layer_versions().into_iter().map(|v| (v.id, v.version)).collect();
+            self.thumbnails.retain(|id, _| self.thumb_frame.versions.contains_key(id));
         } else {
             ctx.request_repaint_after(THUMB_RETRY);
         }
     }
 
-    fn admit_thumbnail(&mut self, ctx:&egui::Context, session:&CanvasSession, key:ThumbKey)->bool {
+    fn admit_thumbnail(&mut self, ctx: &egui::Context, session: &CanvasSession, key: ThumbKey) -> bool {
         // Already attempted this exact missing source recently. Skip it so later
         // visible rows can get the budget. No idle timer merely for an absent map.
-        if self.thumb_frame.missing.get(&key).is_some_and(|when|when.elapsed()<THUMB_MISSING_COOLDOWN){
+        if self.thumb_frame.missing.get(&key).is_some_and(|when| when.elapsed() < THUMB_MISSING_COOLDOWN) {
             return false;
         }
         if !self.thumb_frame.ready
-            || self.thumb_frame.scope!=(session.texture_set(),session.model_channel())
+            || self.thumb_frame.scope != (session.texture_set(), session.model_channel())
             || !session.desktop_thumbnail_work_allowed()
         {
             ctx.request_repaint_after(THUMB_RETRY);
             return false;
         }
-        if self.thumb_frame.attempted>=THUMBS_A_FRAME {
+        if self.thumb_frame.attempted >= THUMBS_A_FRAME {
             ctx.request_repaint();
             return false;
         }
-        self.thumb_frame.attempted+=1;
+        self.thumb_frame.attempted += 1;
         true
     }
 
-    fn thumbnail_missing(&mut self,key:ThumbKey){
+    fn thumbnail_missing(&mut self, key: ThumbKey) {
         // Bounded admission history, no full-image or per-document unbounded cache.
-        if self.thumb_frame.missing.len()>=32
-            && let Some(oldest)=self.thumb_frame.missing.iter().min_by_key(|(_,when)|**when).map(|(key,_)|*key)
-        { self.thumb_frame.missing.remove(&oldest); }
-        self.thumb_frame.missing.insert(key,Instant::now());
+        if self.thumb_frame.missing.len() >= 32
+            && let Some(oldest) = self.thumb_frame.missing.iter().min_by_key(|(_, when)| **when).map(|(key, _)| *key)
+        {
+            self.thumb_frame.missing.remove(&oldest);
+        }
+        self.thumb_frame.missing.insert(key, Instant::now());
     }
 
     /// A menu of the panel's is open: a press elsewhere only closes it.
@@ -535,10 +545,10 @@ impl Layers {
         self.last_frame = frame;
         let top = screen.top() + pc::BAR_HEIGHT;
         let layers = session.layers();
-        self.thumbnail_frame(ctx,session);
+        self.thumbnail_frame(ctx, session);
         // The ordinary row loop may mutate self as it draws; own this one metadata
         // snapshot. Nested miniatures and the channel tray use the same snapshot.
-        let versions=self.thumb_frame.versions.clone();
+        let versions = self.thumb_frame.versions.clone();
         let modes = menrva_core::blend_modes();
         // a closed group's layers are left out
         let collapsed: Vec<u64> =
@@ -698,15 +708,22 @@ impl Layers {
                                 || (l.kind == LayerType::Mask && l.parent.is_some() && l.parent == current);
                             // on a model with a channel's tile chosen, the tile is blue, not the row
                             let chosen = l.current && !chosen_tile;
-                            let mark=layer_mark(chosen,l.picked,owner);
-                            let quiet=mark.and_then(|m|layer_treatment(ui.ctx(),m));
-                            let fill=quiet.map_or_else(||if chosen{
-                                argb(pc::ACCENT)
-                            }else if l.picked{
-                                argb(PICKED_ROW)
-                            }else if owner{
-                                argb(MASK_OWNER_ROW)
-                            }else{argb(LAYER_ROW)},|q|q.fill);
+                            let mark = layer_mark(chosen, l.picked, owner);
+                            let quiet = mark.and_then(|m| layer_treatment(ui.ctx(), m));
+                            let fill = quiet.map_or_else(
+                                || {
+                                    if chosen {
+                                        argb(pc::ACCENT)
+                                    } else if l.picked {
+                                        argb(PICKED_ROW)
+                                    } else if owner {
+                                        argb(MASK_OWNER_ROW)
+                                    } else {
+                                        argb(LAYER_ROW)
+                                    }
+                                },
+                                |q| q.fill,
+                            );
                             let looks = RowLook {
                                 corners: (t, b),
                                 fill,
@@ -738,11 +755,21 @@ impl Layers {
                                 }
                                 let id = ui.scope_id().with(("row", l.id));
                                 let response = ui.interact(at.intersect(row), id, Sense::click_and_drag());
-                                if crate::studio_skin::current(ui.ctx()).is_some(){
-                                    response.widget_info(||egui::WidgetInfo::selected(egui::Role::Button,true,chosen||l.picked,&l.name));
-                                    if response.hovered(){
-                                        let label=mark.map_or_else(||l.name.clone(),|m|format!("{} — {}",l.name,tr(m.label())));
-                                        let _=response.clone().on_hover_text(label);
+                                if crate::studio_skin::current(ui.ctx()).is_some() {
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::Button,
+                                            true,
+                                            chosen || l.picked,
+                                            &l.name,
+                                        )
+                                    });
+                                    if response.hovered() {
+                                        let label = mark.map_or_else(
+                                            || l.name.clone(),
+                                            |m| format!("{} — {}", l.name, tr(m.label())),
+                                        );
+                                        let _ = response.clone().on_hover_text(label);
                                     }
                                 }
                                 if response.is_pointer_button_down_on()
@@ -880,8 +907,10 @@ impl Layers {
         if self.deleting_shared.show(ctx, look) == Some(Answer::Action)
             && let Some(id) = self.shared_going.take()
         {
-            if session.layer_destructive_locked(id) || (!session.delete_layer(id)&&session.layer_destructive_locked(id)){
-                self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED));
+            if session.layer_destructive_locked(id)
+                || (!session.delete_layer(id) && session.layer_destructive_locked(id))
+            {
+                self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED));
             }
         }
         self.locked.show(ctx, look);
@@ -1012,19 +1041,35 @@ impl Layers {
         read: &mut usize,
     ) -> bool {
         let (t, b) = looks.corners;
-        let corners=egui::CornerRadius {nw:t as u8,ne:t as u8,sw:b as u8,se:b as u8};
-        ui.painter().rect_filled(at,corners,looks.fill);
-        if let Some(q)=looks.quiet{q.marker(ui.painter(),at,corners);}
+        let corners = egui::CornerRadius { nw: t as u8, ne: t as u8, sw: b as u8, se: b as u8 };
+        ui.painter().rect_filled(at, corners, looks.fill);
+        if let Some(q) = looks.quiet {
+            q.marker(ui.painter(), at, corners);
+        }
         // the colour a plugin labels it with, down its left edge
         if let Some(label) = l.label {
             let edge = Rect::from_min_size(at.min, vec2(LABEL_WIDTH, at.height()));
             let corners = egui::CornerRadius { nw: t as u8, sw: b as u8, ..Default::default() };
             ui.painter().rect_filled(edge, corners, labelled(label));
         }
-        let ink=looks.quiet.map_or_else(||if looks.chosen||l.picked{Color32::WHITE}else{argb(PANEL_TITLE)},|q|q.ink);
-        let box_fill=looks.quiet.map_or_else(||if looks.chosen||l.picked{Color32::WHITE}else{argb(CHECK_FILL)},|q|q.check);
+        let ink = looks
+            .quiet
+            .map_or_else(|| if looks.chosen || l.picked { Color32::WHITE } else { argb(PANEL_TITLE) }, |q| q.ink);
+        let box_fill = looks
+            .quiet
+            .map_or_else(|| if looks.chosen || l.picked { Color32::WHITE } else { argb(CHECK_FILL) }, |q| q.check);
         if l.kind == LayerType::Group {
-            self.group_row(ui, look, session, l, at.translate(vec2(looks.indent, 0.0)), ink, box_fill, looks.held, modes)
+            self.group_row(
+                ui,
+                look,
+                session,
+                l,
+                at.translate(vec2(looks.indent, 0.0)),
+                ink,
+                box_fill,
+                looks.held,
+                modes,
+            )
         } else {
             self.layer_row(ui, look, session, l, at, ink, box_fill, looks, modes, read)
         }
@@ -1100,26 +1145,34 @@ impl Layers {
         ui.set_clip_rect(clip.intersect(place));
         let corners = egui::CornerRadius { nw: t as u8, ne: t as u8, sw: b as u8, se: b as u8 };
         let picked = session.active_submeshes().contains(&(index as u32));
-        let quiet=layer_mark(false,picked,open).and_then(|m|layer_treatment(ui.ctx(),m));
-        ui.painter().rect_filled(row,corners,quiet.map_or_else(||if open||picked{argb(SUBMESH_OPEN)}else{argb(LAYER_ROW)},|q|q.fill));
-        if let Some(q)=quiet{q.marker(ui.painter(),row,corners);}
-        let (tw,th)=thumb_size(ui.ctx(),false);
-        let tile=Rect::from_center_size(pos2(row.left()+4.0+tw/2.0,row.center().y),vec2(tw,th));
+        let quiet = layer_mark(false, picked, open).and_then(|m| layer_treatment(ui.ctx(), m));
+        ui.painter().rect_filled(
+            row,
+            corners,
+            quiet.map_or_else(|| if open || picked { argb(SUBMESH_OPEN) } else { argb(LAYER_ROW) }, |q| q.fill),
+        );
+        if let Some(q) = quiet {
+            q.marker(ui.painter(), row, corners);
+        }
+        let (tw, th) = thumb_size(ui.ctx(), false);
+        let tile = Rect::from_center_size(pos2(row.left() + 4.0 + tw / 2.0, row.center().y), vec2(tw, th));
         ui.painter().rect_filled(tile, 4, argb(SUBMESH_TILE));
         if !self.mesh_pictures.contains_key(&index)
             && ui.is_rect_visible(tile)
-            && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Mesh(index))
+            && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Mesh(index))
         {
-            if let Some(t)=session.submesh_thumbnail(index as u32,THUMB_SIDE){
-                let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
-                let texture=ui.ctx().load_texture(format!("mesh {index}"),image,TextureOptions::LINEAR);
-                self.mesh_pictures.insert(index,texture);
-            }else{self.thumbnail_missing(ThumbKey::Mesh(index));}
+            if let Some(t) = session.submesh_thumbnail(index as u32, THUMB_SIDE) {
+                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                let texture = ui.ctx().load_texture(format!("mesh {index}"), image, TextureOptions::LINEAR);
+                self.mesh_pictures.insert(index, texture);
+            } else {
+                self.thumbnail_missing(ThumbKey::Mesh(index));
+            }
         }
         if let Some(texture) = self.mesh_pictures.get(&index) {
             fit_picture(ui, texture, tile.shrink(4.0));
         }
-        let ink=quiet.map_or_else(||argb(PANEL_TITLE),|q|q.ink);
+        let ink = quiet.map_or_else(|| argb(PANEL_TITLE), |q| q.ink);
         let visibility = Rect::from_min_size(pos2(row.right() - 8.0 - 44.0, row.center().y - 23.5), vec2(44.0, 47.0));
         let arrow = Rect::from_min_size(pos2(visibility.left() - 44.0 + 8.0, row.center().y - 25.5), vec2(44.0, 51.0));
         let left = tile.right() + name_gap(ui.ctx());
@@ -1130,7 +1183,7 @@ impl Layers {
             look.icon(ui, &icons::PAGE_LOCKED, pos2(arrow.left() - 4.0, row.center().y), 16.0, ink);
         }
         let hidden = session.submeshes_hidden().get(index).copied().unwrap_or(false);
-        check_box(ui, look, visibility.center(), !hidden, quiet.map_or_else(||argb(CHECK_FILL),|q|q.check));
+        check_box(ui, look, visibility.center(), !hidden, quiet.map_or_else(|| argb(CHECK_FILL), |q| q.check));
         if ui.interact(visibility, ui.scope_id().with(("mesh box", index)), Sense::click()).clicked() {
             session.set_submesh_hidden(index as u32, !hidden);
             self.notice = Some((
@@ -1222,45 +1275,58 @@ impl Layers {
     /// A model's layer's channels in `tray`: Color, Roughness and Metallic, each its picture of
     /// the layer; the one painted on (of the current layer) blue. A click paints on it.
     fn channel_tray(&mut self, ui: &Ui, session: &CanvasSession, colours: &mut Colours, l: &LayerInfo, tray: Rect) {
-        let skin=crate::studio_skin::current(ui.ctx()).filter(|s|s.quiet_layers);
-        ui.painter().rect_filled(tray,0,skin.map_or_else(||argb(TRAY_FILL),|s|s.group));
+        let skin = crate::studio_skin::current(ui.ctx()).filter(|s| s.quiet_layers);
+        ui.painter().rect_filled(tray, 0, skin.map_or_else(|| argb(TRAY_FILL), |s| s.group));
         let inner = tray.shrink(4.0);
         let w = (inner.width() - 12.0) / 3.0;
         let painted = session.model_channel();
         let tile_chosen = session.channel_tile_chosen();
-        let now=self.thumb_frame.versions.get(&l.id).map(|v|(l.id,*v));
+        let now = self.thumb_frame.versions.get(&l.id).map(|v| (l.id, *v));
         // If admission was deferred, keep the existing approximate-age picture until
         // its true owner can be checked. Never label a deferred snapshot as new.
         if self.thumb_frame.ready && now != self.channel_pictured {
-            self.channel_pictured=now;
-            self.channel_pictures.retain(|(_,id),_|*id!=l.id);
+            self.channel_pictured = now;
+            self.channel_pictures.retain(|(_, id), _| *id != l.id);
         }
         for (c, label) in CHANNELS.iter().enumerate() {
             let c = c as u32;
             let tile =
                 Rect::from_min_size(pos2(inner.left() + (w + 6.0) * c as f32, inner.top()), vec2(w, inner.height()));
             let chosen = l.current && tile_chosen && painted == c;
-            let quiet=chosen.then(||layer_treatment(ui.ctx(),LayerMark::Current)).flatten();
-            ui.painter().rect_filled(tile,6,quiet.map_or_else(
-                ||if chosen{argb(pc::ACCENT)}else{skin.map_or_else(||argb(TILE_FILL),|s|s.panel)},|q|q.fill));
-            if let Some(q)=quiet{q.marker(ui.painter(),tile,6u8.into());}
+            let quiet = chosen.then(|| layer_treatment(ui.ctx(), LayerMark::Current)).flatten();
+            ui.painter().rect_filled(
+                tile,
+                6,
+                quiet.map_or_else(
+                    || if chosen { argb(pc::ACCENT) } else { skin.map_or_else(|| argb(TILE_FILL), |s| s.panel) },
+                    |q| q.fill,
+                ),
+            );
+            if let Some(q) = quiet {
+                q.marker(ui.painter(), tile, 6u8.into());
+            }
             let picture = Rect::from_min_size(tile.min + vec2(6.0, 6.0), vec2(w - 12.0, 102.0));
             ui.painter().rect_filled(picture, 3, argb(THUMB_BACKGROUND));
             if !self.channel_pictures.contains_key(&(c, l.id))
                 && ui.is_rect_visible(picture)
-                && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Channel(c,l.id,now.map(|(_,v)|v)))
+                && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Channel(c, l.id, now.map(|(_, v)| v)))
             {
-                if let Some(t)=session.channel_layer_thumbnail(c,l.id,THUMB_SIDE){
-                    let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
-                    let texture=ui.ctx().load_texture(format!("channel {c} {}",l.id),image,TextureOptions::LINEAR);
-                    self.channel_pictures.insert((c,l.id),texture);
-                }else{self.thumbnail_missing(ThumbKey::Channel(c,l.id,now.map(|(_,v)|v)));}
+                if let Some(t) = session.channel_layer_thumbnail(c, l.id, THUMB_SIDE) {
+                    let image =
+                        egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                    let texture = ui.ctx().load_texture(format!("channel {c} {}", l.id), image, TextureOptions::LINEAR);
+                    self.channel_pictures.insert((c, l.id), texture);
+                } else {
+                    self.thumbnail_missing(ThumbKey::Channel(c, l.id, now.map(|(_, v)| v)));
+                }
             }
             if let Some(texture) = self.channel_pictures.get(&(c, l.id)) {
                 fit_picture(ui, texture, picture);
             }
-            let ink=quiet.map_or_else(
-                ||if chosen{Color32::WHITE}else{skin.map_or_else(||argb(PANEL_TITLE),|s|s.text)},|q|q.ink);
+            let ink = quiet.map_or_else(
+                || if chosen { Color32::WHITE } else { skin.map_or_else(|| argb(PANEL_TITLE), |s| s.text) },
+                |q| q.ink,
+            );
             text(
                 ui.painter(),
                 pos2(picture.left() + 2.0, picture.bottom() + 9.0),
@@ -1304,7 +1370,7 @@ impl Layers {
             buttons.push((message!("Duplicate"), SWIPE_FILL, SWIPE_INK));
         }
         // The last ordinary paint source stays; masks and other data-backed layers are deletable.
-        let alone = last_clearable_paint(l,alone);
+        let alone = last_clearable_paint(l, alone);
         buttons.push((if alone { message!("Clear") } else { message!("Delete") }, SWIPE_DELETE, 0xFFFFFFFF));
         let mut right = row.right();
         for (label, fill, ink) in buttons.into_iter().rev() {
@@ -1334,8 +1400,12 @@ impl Layers {
                         }
                     }
                     "Duplicate" => _ = session.duplicate_layer(l.id),
-                    "Clear" if l.locked => self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED)),
-                    "Clear" => {clear_row(session,l.id);}
+                    "Clear" if l.locked => {
+                        self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED))
+                    }
+                    "Clear" => {
+                        clear_row(session, l.id);
+                    }
                     // as measured, a locked one is told about, not deleted
                     _ if l.locked || session.layer_destructive_locked(l.id) => {
                         self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED))
@@ -1354,8 +1424,12 @@ impl Layers {
                         );
                     }
                     _ => {
-                        if !session.delete_layer(l.id)&&session.layer_destructive_locked(l.id){
-                            self.locked.tell(tr("Locked layer selection"),tr(LOCKED_DELETE),Some(&icons::PAGE_LOCKED));
+                        if !session.delete_layer(l.id) && session.layer_destructive_locked(l.id) {
+                            self.locked.tell(
+                                tr("Locked layer selection"),
+                                tr(LOCKED_DELETE),
+                                Some(&icons::PAGE_LOCKED),
+                            );
                         }
                     }
                 }
@@ -1763,21 +1837,27 @@ impl Layers {
             LayerOption::Rename => self.renaming = Some((l.id, l.name.clone(), false)),
             LayerOption::Ungroup => _ = session.ungroup(l.id),
             LayerOption::Flatten => {
-                if session.flatten_group(l.id).is_none()&&session.layer_destructive_locked(l.id){
-                    self.notice=Some((tr("Unlock the locked layers in this group before flattening.").to_owned(),true,NoticeKind::Problem));
+                if session.flatten_group(l.id).is_none() && session.layer_destructive_locked(l.id) {
+                    self.notice = Some((
+                        tr("Unlock the locked layers in this group before flattening.").to_owned(),
+                        true,
+                        NoticeKind::Problem,
+                    ));
                 }
             }
             LayerOption::Select => _ = session.select_layer_contents(l.id),
             LayerOption::Copy => {
-                if let Some(copied)=session.copy_layer_contents(l.id){
-                    self.copied=Some(copied);
-                    if let Some(notice)=session.raster_clipboard_notice(Some(l.id),false,false){
-                        self.notice=Some((notice,false,NoticeKind::Problem));
+                if let Some(copied) = session.copy_layer_contents(l.id) {
+                    self.copied = Some(copied);
+                    if let Some(notice) = session.raster_clipboard_notice(Some(l.id), false, false) {
+                        self.notice = Some((notice, false, NoticeKind::Problem));
                     }
                 }
             }
             LayerOption::Fill => _ = session.fill_layer(l.id),
-            LayerOption::Clear => {clear_row(session,l.id);}
+            LayerOption::Clear => {
+                clear_row(session, l.id);
+            }
             LayerOption::Invert => _ = session.invert_layer(l.id),
             LayerOption::AlphaLock => _ = session.set_layer_alpha_lock(l.id, !l.alpha_lock),
             LayerOption::Mask => _ = session.add_mask(l.id),
@@ -1852,7 +1932,7 @@ impl Layers {
         ui.painter().rect_filled(
             Rect::from_min_size(track.min, vec2(track.width() * l.opacity, h)),
             h / 2.0,
-            layer_treatment(ui.ctx(),LayerMark::Current).map_or_else(||argb(pc::ACCENT),|q|q.ink),
+            layer_treatment(ui.ctx(), LayerMark::Current).map_or_else(|| argb(pc::ACCENT), |q| q.ink),
         );
         let knob = vec2(26.0, 15.0);
         let x = crate::panel::within(
@@ -1974,8 +2054,8 @@ impl Layers {
         } else {
             0.0
         };
-        let (tw,th)=thumb_size(ui.ctx(),mask||masked);
-        let thumb=Rect::from_center_size(pos2(x+4.0+tw/2.0,row.center().y+shift),vec2(tw,th));
+        let (tw, th) = thumb_size(ui.ctx(), mask || masked);
+        let thumb = Rect::from_center_size(pos2(x + 4.0 + tw / 2.0, row.center().y + shift), vec2(tw, th));
         self.thumbnail(ui, look, session, l, thumb, version, read);
         if looks.held {
             ui.painter().rect_stroke(thumb, 4, egui::Stroke::new(2.0, HELD_OUTLINE), egui::StrokeKind::Inside);
@@ -2013,7 +2093,7 @@ impl Layers {
         };
         self.name(ui, look, session, l, pos2(name_left, row.center().y), name_right, ink);
         if let Some(tag) = tag {
-            let gap=name_gap(ui.ctx());
+            let gap = name_gap(ui.ctx());
             let g = galley(ui, tag, 13.0, Weight::Regular, ink, name_right - name_left - gap);
             crate::look::draw_layout(
                 ui.painter(),
@@ -2026,12 +2106,16 @@ impl Layers {
             // The row loses its current-layer highlight while a material tile
             // owns the active channel. Retain an independent structural cue
             // on the cube even when both glyphs would have identical ink.
-            let icon_ink=if lit{
-                if layer_treatment(ui.ctx(),LayerMark::Current).is_some(){
-                    crate::studio_skin::control(ui,c,true).unwrap_or(ink)
-                }else{argb(pc::ACCENT)}
-            }else{ink};
-            look.icon(ui,&icons::TAB3_D,c.center(),48.0,icon_ink);
+            let icon_ink = if lit {
+                if layer_treatment(ui.ctx(), LayerMark::Current).is_some() {
+                    crate::studio_skin::control(ui, c, true).unwrap_or(ink)
+                } else {
+                    argb(pc::ACCENT)
+                }
+            } else {
+                ink
+            };
+            look.icon(ui, &icons::TAB3_D, c.center(), 48.0, icon_ink);
             if ui.interact(c, ui.scope_id().with(("channels", l.id)), Sense::click()).clicked() {
                 self.toggle_tray(l.id);
             }
@@ -2136,15 +2220,33 @@ impl Layers {
             Rect::from_min_size(pos2(visibility.left() - 44.0 + 8.0, visibility.top()), vec2(44.0, GROUP_HEIGHT));
         let blend = group_blend_rect(row);
         self.name(ui, look, session, l, pos2(line.right(), row.center().y), blend.left() - 5.0, ink);
-        let label = if l.opacity >= 0.995 { "100%".to_owned() } else { format!("{}%", (l.opacity*100.0).round() as i32) };
-        let code=blend_code(modes,l.blend);
-        let letter=if l.locked && !l.current && !l.picked {argb(LOCKED_LETTER)}else{ink};
-        text(ui.painter(),blend.center()-vec2(0.0,7.0),Align2::CENTER_CENTER,&code,14.0,Weight::SemiBold,letter);
-        text(ui.painter(),blend.center()+vec2(0.0,8.0),Align2::CENTER_CENTER,&label,11.0,Weight::Regular,letter);
-        let response=ui.interact(blend,ui.scope_id().with(("group blend",l.id)),Sense::click_and_drag());
-        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,tr("Group opacity and blend mode")));
-        let clicked=response.clicked();
-        let _=response.on_hover_text(tr("Group opacity and blend mode"));
+        let label =
+            if l.opacity >= 0.995 { "100%".to_owned() } else { format!("{}%", (l.opacity * 100.0).round() as i32) };
+        let code = blend_code(modes, l.blend);
+        let letter = if l.locked && !l.current && !l.picked { argb(LOCKED_LETTER) } else { ink };
+        text(
+            ui.painter(),
+            blend.center() - vec2(0.0, 7.0),
+            Align2::CENTER_CENTER,
+            &code,
+            14.0,
+            Weight::SemiBold,
+            letter,
+        );
+        text(
+            ui.painter(),
+            blend.center() + vec2(0.0, 8.0),
+            Align2::CENTER_CENTER,
+            &label,
+            11.0,
+            Weight::Regular,
+            letter,
+        );
+        let response = ui.interact(blend, ui.scope_id().with(("group blend", l.id)), Sense::click_and_drag());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Group opacity and blend mode")));
+        let clicked = response.clicked();
+        let _ = response.on_hover_text(tr("Group opacity and blend mode"));
         let icon = if l.collapsed { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN };
         look.icon(ui, icon, arrow.center(), 16.0, ink);
         if ui.interact(arrow, ui.scope_id().with(("fold", l.id)), Sense::click()).clicked() {
@@ -2183,15 +2285,29 @@ impl Layers {
             if row.top() > window.bottom() {
                 break;
             }
-            let quiet=layer_mark(l.current,l.picked,false).and_then(|m|layer_treatment(mini.ctx(),m));
-            let fill=quiet.map_or_else(||if l.current{argb(pc::ACCENT)}else if l.picked{argb(PICKED_ROW)}else{argb(LAYER_ROW)},|q|q.fill);
-            mini.painter().rect_filled(row,0,fill);
-            if let Some(q)=quiet{q.marker(mini.painter(),row,0u8.into());}
+            let quiet = layer_mark(l.current, l.picked, false).and_then(|m| layer_treatment(mini.ctx(), m));
+            let fill = quiet.map_or_else(
+                || {
+                    if l.current {
+                        argb(pc::ACCENT)
+                    } else if l.picked {
+                        argb(PICKED_ROW)
+                    } else {
+                        argb(LAYER_ROW)
+                    }
+                },
+                |q| q.fill,
+            );
+            mini.painter().rect_filled(row, 0, fill);
+            if let Some(q) = quiet {
+                q.marker(mini.painter(), row, 0u8.into());
+            }
             if let Some(label) = l.label {
                 let edge = Rect::from_min_size(row.min, vec2(LABEL_WIDTH * scale, row.height()));
                 mini.painter().rect_filled(edge, 0, labelled(label));
             }
-            let ink=quiet.map_or_else(||if l.current||l.picked{Color32::WHITE}else{argb(PANEL_TITLE)},|q|q.ink);
+            let ink =
+                quiet.map_or_else(|| if l.current || l.picked { Color32::WHITE } else { argb(PANEL_TITLE) }, |q| q.ink);
             let left = row.left() + (GROUP_INDENT * *depth as f32 + 4.0) * scale;
             let name_left = left + THUMB.0 * scale;
             if group {
@@ -2212,7 +2328,7 @@ impl Layers {
                     pos2(left + THUMB.0 * scale / 2.0, row.center().y + shift * scale),
                     vec2(THUMB.0, THUMB.1) * scale,
                 );
-                let version=self.thumb_frame.versions.get(&l.id).copied();
+                let version = self.thumb_frame.versions.get(&l.id).copied();
                 self.thumbnail(&mini, look, session, l, thumb, version, &mut read);
             }
             let name = galley(
@@ -2237,7 +2353,8 @@ impl Layers {
                 text(mini.painter(), at, Align2::CENTER_CENTER, &code, 14.0 * scale, Weight::SemiBold, letter);
             }
             let box_at = pos2(right - 22.0 * scale, row.center().y);
-            let box_fill=quiet.map_or_else(||if l.current||l.picked{Color32::WHITE}else{argb(CHECK_FILL)},|q|q.check);
+            let box_fill = quiet
+                .map_or_else(|| if l.current || l.picked { Color32::WHITE } else { argb(CHECK_FILL) }, |q| q.check);
             let check = Rect::from_center_size(box_at, vec2(18.0, 18.0) * scale);
             if l.visible && !l.soloed_out {
                 mini.painter().rect_filled(check, 5.0 * scale, box_fill);
@@ -2291,17 +2408,20 @@ impl Layers {
             return;
         }
         let stale = version.is_some_and(|v| self.thumbnails.get(&l.id).is_none_or(|(at, _)| *at != v));
-        if stale && ui.is_rect_visible(rect)
-            && let Some(v)=version
-            && self.admit_thumbnail(ui.ctx(),session,ThumbKey::Layer(l.id,v))
+        if stale
+            && ui.is_rect_visible(rect)
+            && let Some(v) = version
+            && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Layer(l.id, v))
         {
-            *read+=1;
-            if let Some(t)=session.layer_thumbnail(l.id,THUMB_SIDE){
-                let image=egui::ColorImage::from_rgba_premultiplied([t.width as usize,t.height as usize],&t.rgba);
+            *read += 1;
+            if let Some(t) = session.layer_thumbnail(l.id, THUMB_SIDE) {
+                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                 // small drawings show their pixels
-                let texture=ui.ctx().load_texture(format!("layer {}",l.id),image,TextureOptions::NEAREST);
-                self.thumbnails.insert(l.id,(v,texture));
-            }else{self.thumbnail_missing(ThumbKey::Layer(l.id,v));}
+                let texture = ui.ctx().load_texture(format!("layer {}", l.id), image, TextureOptions::NEAREST);
+                self.thumbnails.insert(l.id, (v, texture));
+            } else {
+                self.thumbnail_missing(ThumbKey::Layer(l.id, v));
+            }
         }
         if let Some((_, t)) = self.thumbnails.get(&l.id) {
             let size = t.size_vec2();
@@ -2352,13 +2472,7 @@ fn plugin_badge(painter: &egui::Painter, rect: Rect, badge: &menrva_core::Plugin
 
 /// A plugin's badge's lines and dots in `ink` over `area` (its box, 0 to 1 across and down): its
 /// lines `width` thick, its dots squares twice that across.
-pub fn badge_drawing(
-    painter: &egui::Painter,
-    area: Rect,
-    badge: &menrva_core::PluginBadge,
-    ink: Color32,
-    width: f32,
-) {
+pub fn badge_drawing(painter: &egui::Painter, area: Rect, badge: &menrva_core::PluginBadge, ink: Color32, width: f32) {
     let at = |x: f32, y: f32| pos2(area.left() + area.width() * x, area.top() + area.height() * y);
     let stroke = egui::Stroke::new(width, ink);
     for line in &badge.lines {
@@ -2408,24 +2522,26 @@ fn fit_picture(ui: &Ui, texture: &TextureHandle, rect: Rect) {
 /// A row's name, where it always is: 29 in from `at`, ending by `right`; a small padlock in the gap
 /// before it when locked.
 /// Group blend chip fits entirely to the left of the existing fold and visibility hit boxes.
-fn last_clearable_paint(l:&LayerInfo,alone:bool)->bool {
-    alone && l.kind==LayerType::Paint && !l.text && l.filter.is_none() && l.plugin_kind.is_none()
+fn last_clearable_paint(l: &LayerInfo, alone: bool) -> bool {
+    alone && l.kind == LayerType::Paint && !l.text && l.filter.is_none() && l.plugin_kind.is_none()
 }
 /// A stale/deleted row must never clear the previously current layer.
-fn clear_row(session:&CanvasSession,id:u64) {
-    if session.select_layer(id){session.clear_layer();}
+fn clear_row(session: &CanvasSession, id: u64) {
+    if session.select_layer(id) {
+        session.clear_layer();
+    }
 }
 
-fn group_blend_rect(row:Rect)->Rect {
-    let right=row.right()-8.0-44.0-44.0+8.0-4.0;
-    Rect::from_min_size(pos2(right-40.0,row.center().y-GROUP_HEIGHT/2.0),vec2(40.0,GROUP_HEIGHT))
+fn group_blend_rect(row: Rect) -> Rect {
+    let right = row.right() - 8.0 - 44.0 - 44.0 + 8.0 - 4.0;
+    Rect::from_min_size(pos2(right - 40.0, row.center().y - GROUP_HEIGHT / 2.0), vec2(40.0, GROUP_HEIGHT))
 }
 
 fn locked_name(ui: &Ui, look: &mut Look, l: &LayerInfo, at: Pos2, right: f32, ink: Color32) {
     if l.locked {
         look.icon(ui, &icons::LOCK_ROW, pos2(at.x + 3.0 + 8.5, at.y), 17.0, ink);
     }
-    let gap=name_gap(ui.ctx());
+    let gap = name_gap(ui.ctx());
     let g = galley(ui, &l.name, 17.0, Weight::Regular, ink, (right - at.x - gap - 6.0).max(10.0));
     crate::look::draw_layout(ui.painter(), pos2(at.x + gap, at.y - g.size().y / 2.0), g, ink);
 }
@@ -2436,7 +2552,7 @@ fn locked_name(ui: &Ui, look: &mut Look, l: &LayerInfo, at: Pos2, right: f32, in
 struct RowLook {
     corners: (f32, f32),
     fill: Color32,
-    quiet:Option<LayerTreatment>,
+    quiet: Option<LayerTreatment>,
     version: Option<u64>,
     masked: bool,
     /// On a model: how far in it sits under its mesh, whether its texture set's meshes share it,
@@ -2500,10 +2616,12 @@ fn swipe_reach(l: &LayerInfo) -> f32 {
 fn blend_rows(ui: &Ui, look: &mut Look, list: Rect, modes: &[BlendModeInfo], scroll: f32) {
     let pad = (BLEND_LIST_HEIGHT - BLEND_ROW) / 2.0;
     let band = Rect::from_min_size(list.min + vec2(0.0, pad), vec2(list.width(), BLEND_ROW));
-    let quiet=layer_treatment(ui.ctx(),LayerMark::Current);
-    let painter=ui.painter_at(list);
-    painter.rect_filled(band,0,quiet.map_or_else(||argb(pc::ACCENT),|q|q.fill));
-    if let Some(q)=quiet{q.marker(&painter,band,0u8.into());}
+    let quiet = layer_treatment(ui.ctx(), LayerMark::Current);
+    let painter = ui.painter_at(list);
+    painter.rect_filled(band, 0, quiet.map_or_else(|| argb(pc::ACCENT), |q| q.fill));
+    if let Some(q) = quiet {
+        q.marker(&painter, band, 0u8.into());
+    }
     let above = Rect::from_min_max(list.min, pos2(list.right(), band.top()));
     let below = Rect::from_min_max(pos2(list.left(), band.bottom()), list.max);
     for (i, m) in modes.iter().enumerate() {
@@ -2517,8 +2635,12 @@ fn blend_rows(ui: &Ui, look: &mut Look, list: Rect, modes: &[BlendModeInfo], scr
                 continue;
             }
             let painter = ui.painter_at(shown);
-            let (ink, tint) =
-                if on { let ink=quiet.map_or(Color32::WHITE,|q|q.ink);(ink,ink) } else { (argb(PANEL_TITLE), argb(BLEND_GLYPH_INK)) };
+            let (ink, tint) = if on {
+                let ink = quiet.map_or(Color32::WHITE, |q| q.ink);
+                (ink, ink)
+            } else {
+                (argb(PANEL_TITLE), argb(BLEND_GLYPH_INK))
+            };
             text(
                 &painter,
                 pos2(row.left() + 12.0, row.center().y),
@@ -3174,7 +3296,8 @@ mod tests {
         );
         let entries = add_entries(&kinds, false);
         assert_eq!(entries.len(), 3);
-        let first = matches!(&entries[0], Entry::Item(icon, menrva_core::message!("Layer"), _) if icon.name == "menunewlayer");
+        let first =
+            matches!(&entries[0], Entry::Item(icon, menrva_core::message!("Layer"), _) if icon.name == "menunewlayer");
         assert!(first, "a plain layer first, beside the new layer glyph");
         assert!(
             matches!(&entries[1], Entry::Badge(b, menrva_core::message!("Curves"), _) if *b == badge),
@@ -3379,150 +3502,193 @@ mod tests {
     }
 
     #[test]
-    fn native_quiet_model_row_preserves_channel_owner_marker_and_light_tray(){
-        use crate::studio_skin::{self,AppearancePrefs};
+    fn native_quiet_model_row_preserves_channel_owner_marker_and_light_tray() {
+        use crate::studio_skin::{self, AppearancePrefs};
         // An actual imported texture-set owner with UVs. The panel needs no
         // GPU raster to demonstrate its state-bearing interface geometry.
-        let obj=b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
-        let session=CanvasSession::open_model(obj.to_vec(),"sheet.obj".into(),Vec::new(),"Sheet".into(),64).unwrap();
-        let id=session.layers().iter().find(|l|l.current).unwrap().id;
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "sheet.obj".into(), Vec::new(), "Sheet".into(), 64).unwrap();
+        let id = session.layers().iter().find(|l| l.current).unwrap().id;
         assert!(session.model_info().is_some());
         session.pick_submesh(0);
-        assert_eq!(session.active_submeshes(),vec![0]);
-        let mut run=PanelRun::new(session);
+        assert_eq!(session.active_submeshes(), vec![0]);
+        let mut run = PanelRun::new(session);
         run.layers.follow_picked_mesh(&run.session);
         assert!(run.layers.open_mesh.is_some());
         run.layers.toggle_tray(id);
-        fn capture(run:&mut PanelRun)->Vec<egui::epaint::ClippedShape>{
-            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,800.))),
-                time:Some(f64::from(run.step)/60.),..Default::default()};
-            run.step+=1;
-            let PanelRun{ctx,look,session,layers,colours,..}=run;
-            let button=Rect::from_min_size(pos2(1000.,10.),vec2(40.,40.));
-            let mut out=ctx.clone().run_ui(raw,|ui|{
-                layers.show(ui.ctx(),look,session,colours,crate::panel::Hang::Button(button),&mut Vec::new());
+        fn capture(run: &mut PanelRun) -> Vec<egui::epaint::ClippedShape> {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                time: Some(f64::from(run.step) / 60.),
+                ..Default::default()
+            };
+            run.step += 1;
+            let PanelRun { ctx, look, session, layers, colours, .. } = run;
+            let button = Rect::from_min_size(pos2(1000., 10.), vec2(40., 40.));
+            let mut out = ctx.clone().run_ui(raw, |ui| {
+                layers.show(ui.ctx(), look, session, colours, crate::panel::Hang::Button(button), &mut Vec::new());
             });
-            out.textures_delta.clear();out.shapes
+            out.textures_delta.clear();
+            out.shapes
         }
-        fn filled(shapes:&[egui::epaint::ClippedShape],rect:Rect,color:Color32)->bool{
-            fn contains(shape:&egui::Shape,rect:Rect,color:Color32)->bool{
-                match shape{
-                    egui::Shape::Vec(v)=>v.iter().any(|s|contains(s,rect,color)),
-                    egui::Shape::Rect(r)=>r.fill==color&&(r.rect.min-rect.min).length()<0.5&&(r.rect.max-rect.max).length()<0.5,
-                    _=>false,
+        fn filled(shapes: &[egui::epaint::ClippedShape], rect: Rect, color: Color32) -> bool {
+            fn contains(shape: &egui::Shape, rect: Rect, color: Color32) -> bool {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().any(|s| contains(s, rect, color)),
+                    egui::Shape::Rect(r) => {
+                        r.fill == color
+                            && (r.rect.min - rect.min).length() < 0.5
+                            && (r.rect.max - rect.max).length() < 0.5
+                    }
+                    _ => false,
                 }
             }
-            shapes.iter().any(|s|contains(&s.shape,rect,color))
+            shapes.iter().any(|s| contains(&s.shape, rect, color))
         }
-        studio_skin::configure_appearance(&run.ctx,true,true,"3D Texture",None,true,AppearancePrefs::default());
-        let skin=studio_skin::current(&run.ctx).unwrap();
+        studio_skin::configure_appearance(&run.ctx, true, true, "3D Texture", None, true, AppearancePrefs::default());
+        let skin = studio_skin::current(&run.ctx).unwrap();
         assert!(!run.session.channel_tile_chosen());
-        let off=capture(&mut run);
-        let row=run.row(id);
+        let off = capture(&mut run);
+        let row = run.row(id);
         assert!(row.is_positive());
-        let cube=Rect::from_center_size(pos2(row.right()-102.,row.center().y),vec2(44.,47.));
-        let inner=cube.shrink(3.);
-        let marker=Rect::from_center_size(pos2(inner.center().x,inner.bottom()-2.),vec2(15.,1.5));
-        assert!(!filled(&off,marker,skin.accent),"inactive channel cube has no active mark");
+        let cube = Rect::from_center_size(pos2(row.right() - 102., row.center().y), vec2(44., 47.));
+        let inner = cube.shrink(3.);
+        let marker = Rect::from_center_size(pos2(inner.center().x, inner.bottom() - 2.), vec2(15., 1.5));
+        assert!(!filled(&off, marker, skin.accent), "inactive channel cube has no active mark");
         // Actual session owner chooses Color tile (same channel; distinct
         // native selection). Presentation must not turn that choice into a
         // row selection, alter any texture, or erase the active cube state.
         run.session.choose_channel_tile(0);
         assert!(run.session.channel_tile_chosen());
-        assert_eq!(run.session.model_channel(),0);
-        let before=run.session.layers();let edits=run.session.edits();
-        let on=capture(&mut run);
-        assert_eq!(run.row(id),row);
-        assert!(filled(&on,marker,skin.accent),"actual active material-tile owner keeps its row cue");
-        assert_eq!(skin.text,Color32::from_rgb(32,32,32));
-        let tray=Rect::from_min_size(pos2(row.left(),row.bottom()),vec2(row.width(),TRAY_HEIGHT));
-        let inside=tray.shrink(4.);
-        let w=(inside.width()-12.)/3.;
-        let first=Rect::from_min_size(inside.min,vec2(w,inside.height()));
-        let second=first.translate(vec2(w+6.,0.));
-        assert!(filled(&on,first,skin.group));
-        assert!(filled(&on,second,skin.panel),"actual unselected tile no longer has dark legacy fill under light text");
-        assert!(!filled(&on,second,argb(TILE_FILL)));
-        assert_eq!(run.session.layers(),before);
-        assert_eq!(run.session.edits(),edits);
-        studio_skin::configure_appearance(&run.ctx,true,true,"3D Texture",None,true,
-            AppearancePrefs{quiet_layers:false,..Default::default()});
-        let classic=capture(&mut run);
-        assert!(!filled(&classic,marker,skin.accent));
-        assert!(filled(&classic,first,argb(pc::ACCENT))&&filled(&classic,second,argb(TILE_FILL)));
-        assert_eq!(run.session.layers(),before);assert_eq!(run.session.edits(),edits);
+        assert_eq!(run.session.model_channel(), 0);
+        let before = run.session.layers();
+        let edits = run.session.edits();
+        let on = capture(&mut run);
+        assert_eq!(run.row(id), row);
+        assert!(filled(&on, marker, skin.accent), "actual active material-tile owner keeps its row cue");
+        assert_eq!(skin.text, Color32::from_rgb(32, 32, 32));
+        let tray = Rect::from_min_size(pos2(row.left(), row.bottom()), vec2(row.width(), TRAY_HEIGHT));
+        let inside = tray.shrink(4.);
+        let w = (inside.width() - 12.) / 3.;
+        let first = Rect::from_min_size(inside.min, vec2(w, inside.height()));
+        let second = first.translate(vec2(w + 6., 0.));
+        assert!(filled(&on, first, skin.group));
+        assert!(
+            filled(&on, second, skin.panel),
+            "actual unselected tile no longer has dark legacy fill under light text"
+        );
+        assert!(!filled(&on, second, argb(TILE_FILL)));
+        assert_eq!(run.session.layers(), before);
+        assert_eq!(run.session.edits(), edits);
+        studio_skin::configure_appearance(
+            &run.ctx,
+            true,
+            true,
+            "3D Texture",
+            None,
+            true,
+            AppearancePrefs { quiet_layers: false, ..Default::default() },
+        );
+        let classic = capture(&mut run);
+        assert!(!filled(&classic, marker, skin.accent));
+        assert!(filled(&classic, first, argb(pc::ACCENT)) && filled(&classic, second, argb(TILE_FILL)));
+        assert_eq!(run.session.layers(), before);
+        assert_eq!(run.session.edits(), edits);
     }
 
     #[test]
-    fn native_quiet_layer_rows_real_current_picked_mask_and_name_space(){
-        use crate::studio_skin::{self,AppearancePrefs,LayerMark};
-        let session=CanvasSession::new(64,64);
-        let picked=session.layers().first().unwrap().id;
-        assert!(session.rename_layer(picked,"Water and foreground detail".to_owned()));
-        let owner=session.add_layer();assert_ne!(owner,0);
-        assert!(session.rename_layer(owner,"Distant forms".to_owned()));
-        let mask=session.add_mask(owner).unwrap();
+    fn native_quiet_layer_rows_real_current_picked_mask_and_name_space() {
+        use crate::studio_skin::{self, AppearancePrefs, LayerMark};
+        let session = CanvasSession::new(64, 64);
+        let picked = session.layers().first().unwrap().id;
+        assert!(session.rename_layer(picked, "Water and foreground detail".to_owned()));
+        let owner = session.add_layer();
+        assert_ne!(owner, 0);
+        assert!(session.rename_layer(owner, "Distant forms".to_owned()));
+        let mask = session.add_mask(owner).unwrap();
         assert!(session.pick_layer(picked));
-        let original=session.layers();let edits=session.edits();
-        assert!(original.iter().any(|l|l.id==mask&&l.current&&l.parent==Some(owner)));
-        assert!(original.iter().any(|l|l.id==picked&&l.picked));
-        let mut run=PanelRun::new(session);
-        fn capture(run:&mut PanelRun)->Vec<egui::epaint::ClippedShape>{
-            let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1200.,800.))),
-                time:Some(f64::from(run.step)/60.),..Default::default()};
-            run.step+=1;
-            let PanelRun{ctx,look,session,layers,colours,..}=run;
-            let button=Rect::from_min_size(pos2(1000.,10.),vec2(40.,40.));
-            let mut out=ctx.clone().run_ui(raw,|ui|{
-                layers.show(ui.ctx(),look,session,colours,crate::panel::Hang::Button(button),&mut Vec::new());
+        let original = session.layers();
+        let edits = session.edits();
+        assert!(original.iter().any(|l| l.id == mask && l.current && l.parent == Some(owner)));
+        assert!(original.iter().any(|l| l.id == picked && l.picked));
+        let mut run = PanelRun::new(session);
+        fn capture(run: &mut PanelRun) -> Vec<egui::epaint::ClippedShape> {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                time: Some(f64::from(run.step) / 60.),
+                ..Default::default()
+            };
+            run.step += 1;
+            let PanelRun { ctx, look, session, layers, colours, .. } = run;
+            let button = Rect::from_min_size(pos2(1000., 10.), vec2(40., 40.));
+            let mut out = ctx.clone().run_ui(raw, |ui| {
+                layers.show(ui.ctx(), look, session, colours, crate::panel::Hang::Button(button), &mut Vec::new());
             });
-            out.textures_delta.clear();out.shapes
+            out.textures_delta.clear();
+            out.shapes
         }
-        fn count(shapes:&[egui::epaint::ClippedShape],test:&impl Fn(&egui::Shape)->bool)->usize{
-            fn visit(s:&egui::Shape,test:&impl Fn(&egui::Shape)->bool)->usize{
-                match s{
-                    egui::Shape::Vec(v)=>v.iter().map(|s|visit(s,test)).sum(),
-                    _=>usize::from(test(s)),
+        fn count(shapes: &[egui::epaint::ClippedShape], test: &impl Fn(&egui::Shape) -> bool) -> usize {
+            fn visit(s: &egui::Shape, test: &impl Fn(&egui::Shape) -> bool) -> usize {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().map(|s| visit(s, test)).sum(),
+                    _ => usize::from(test(s)),
                 }
             }
-            shapes.iter().map(|s|visit(&s.shape,test)).sum()
+            shapes.iter().map(|s| visit(&s.shape, test)).sum()
         }
-        fn filled(shapes:&[egui::epaint::ClippedShape],row:Rect,ink:Color32)->bool{
-            count(shapes,&|s|matches!(s,egui::Shape::Rect(r) if r.fill==ink&&(r.rect.min-row.min).length()<0.5&&(r.rect.max-row.max).length()<0.5))>0
+        fn filled(shapes: &[egui::epaint::ClippedShape], row: Rect, ink: Color32) -> bool {
+            count(
+                shapes,
+                &|s| matches!(s,egui::Shape::Rect(r) if r.fill==ink&&(r.rect.min-row.min).length()<0.5&&(r.rect.max-row.max).length()<0.5),
+            ) > 0
         }
-        fn thumb(shapes:&[egui::epaint::ClippedShape],row:Rect,w:f32,h:f32)->bool{
-            count(shapes,&|s|matches!(s,egui::Shape::Rect(r) if (r.rect.width()-w).abs()<0.5&&(r.rect.height()-h).abs()<0.5&&row.expand(0.5).contains_rect(r.rect)))>0
+        fn thumb(shapes: &[egui::epaint::ClippedShape], row: Rect, w: f32, h: f32) -> bool {
+            count(
+                shapes,
+                &|s| matches!(s,egui::Shape::Rect(r) if (r.rect.width()-w).abs()<0.5&&(r.rect.height()-h).abs()<0.5&&row.expand(0.5).contains_rect(r.rect)),
+            ) > 0
         }
-        let before=capture(&mut run);
-        let positions=[run.row(mask),run.row(owner),run.row(picked)];
-        assert!(filled(&before,positions[0],argb(pc::ACCENT)));
-        assert!(thumb(&before,positions[2],93.,61.));
-        studio_skin::configure_appearance(&run.ctx,true,false,"Studio",None,true,AppearancePrefs::default());
-        let active=capture(&mut run);
-        for (i,mark) in [LayerMark::Current,LayerMark::Related,LayerMark::Picked].into_iter().enumerate(){
-            let q=studio_skin::layer_treatment(&run.ctx,mark).unwrap();
-            assert!(filled(&active,positions[i],q.fill),"actual semantic row {mark:?}");
-            assert!(!filled(&active,positions[i],argb(pc::ACCENT)));
+        let before = capture(&mut run);
+        let positions = [run.row(mask), run.row(owner), run.row(picked)];
+        assert!(filled(&before, positions[0], argb(pc::ACCENT)));
+        assert!(thumb(&before, positions[2], 93., 61.));
+        studio_skin::configure_appearance(&run.ctx, true, false, "Studio", None, true, AppearancePrefs::default());
+        let active = capture(&mut run);
+        for (i, mark) in [LayerMark::Current, LayerMark::Related, LayerMark::Picked].into_iter().enumerate() {
+            let q = studio_skin::layer_treatment(&run.ctx, mark).unwrap();
+            assert!(filled(&active, positions[i], q.fill), "actual semantic row {mark:?}");
+            assert!(!filled(&active, positions[i], argb(pc::ACCENT)));
         }
-        let markers=|row:Rect|count(&active,&|s|match s{
-            egui::Shape::LineSegment{points,..}=>points.iter().all(|p|row.contains(*p)&&p.x>=row.right()-10.),
-            _=>false,
-        });
-        assert_eq!([markers(positions[0]),markers(positions[1]),markers(positions[2])],[1,1,2]);
-        assert!(thumb(&active,positions[2],72.,48.));
-        assert!(thumb(&active,positions[0],72.,61.)&&thumb(&active,positions[1],72.,61.),"actual mask-owner height stays joined");
-        assert_eq!([run.row(mask),run.row(owner),run.row(picked)],positions,"no change to drag/hit row geometry");
-        assert_eq!(run.session.layers(),original);
-        assert_eq!(run.session.edits(),edits);
-        let classic=AppearancePrefs{quiet_layers:false,compact_names:false,..Default::default()};
-        studio_skin::configure_appearance(&run.ctx,true,false,"Studio",None,true,classic);
-        let overridden=capture(&mut run);
-        assert!(filled(&overridden,positions[0],argb(pc::ACCENT)));
-        assert!(thumb(&overridden,positions[2],93.,61.));
-        studio_skin::configure_appearance(&run.ctx,true,false,"Studio",None,true,AppearancePrefs::default());
-        let _=capture(&mut run);
+        let markers = |row: Rect| {
+            count(&active, &|s| match s {
+                egui::Shape::LineSegment { points, .. } => {
+                    points.iter().all(|p| row.contains(*p) && p.x >= row.right() - 10.)
+                }
+                _ => false,
+            })
+        };
+        assert_eq!([markers(positions[0]), markers(positions[1]), markers(positions[2])], [1, 1, 2]);
+        assert!(thumb(&active, positions[2], 72., 48.));
+        assert!(
+            thumb(&active, positions[0], 72., 61.) && thumb(&active, positions[1], 72., 61.),
+            "actual mask-owner height stays joined"
+        );
+        assert_eq!([run.row(mask), run.row(owner), run.row(picked)], positions, "no change to drag/hit row geometry");
+        assert_eq!(run.session.layers(), original);
+        assert_eq!(run.session.edits(), edits);
+        let classic = AppearancePrefs { quiet_layers: false, compact_names: false, ..Default::default() };
+        studio_skin::configure_appearance(&run.ctx, true, false, "Studio", None, true, classic);
+        let overridden = capture(&mut run);
+        assert!(filled(&overridden, positions[0], argb(pc::ACCENT)));
+        assert!(thumb(&overridden, positions[2], 93., 61.));
+        studio_skin::configure_appearance(&run.ctx, true, false, "Studio", None, true, AppearancePrefs::default());
+        let _ = capture(&mut run);
         run.tap(run.row(picked).center());
-        assert!(run.session.layers().iter().any(|l|l.id==picked&&l.current),"actual native row click still selects the picked layer");
+        assert!(
+            run.session.layers().iter().any(|l| l.id == picked && l.current),
+            "actual native row click still selects the picked layer"
+        );
     }
 
     /// Top down: x, a closed group (c, b), z. Then x's row dragged with a mouse until its middle is
@@ -3640,138 +3806,154 @@ mod tests {
     }
 
     #[test]
-    fn native_layer_thumbnails_share_one_frame_budget_and_defer_actual_pen_work(){
-        let Ok(gpu)=menrva_gpu::Gpu::headless() else{return eprintln!("skipped: no GPU")};
-        let session=CanvasSession::new(64,64);
-        let upper=session.add_layer();
-        let group=session.combine_down(upper).unwrap();
-        assert!(session.set_group_collapsed(group,true));
+    fn native_layer_thumbnails_share_one_frame_budget_and_defer_actual_pen_work() {
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let session = CanvasSession::new(64, 64);
+        let upper = session.add_layer();
+        let group = session.combine_down(upper).unwrap();
+        assert!(session.set_group_collapsed(group, true));
         assert!(session.select_layer(group));
-        for _ in 0..7 { assert_ne!(session.add_layer(),0); }
-        assert!(session.layers().iter().filter(|l|l.parent.is_none()&&l.kind==LayerType::Paint).count()>=7);
-        let current=session.layers().into_iter().find(|l|l.current).unwrap().id;
+        for _ in 0..7 {
+            assert_ne!(session.add_layer(), 0);
+        }
+        assert!(session.layers().iter().filter(|l| l.parent.is_none() && l.kind == LayerType::Paint).count() >= 7);
+        let current = session.layers().into_iter().find(|l| l.current).unwrap().id;
         session.use_gpu(gpu.clone());
-        session.show_in(200,200);
-        let mut run=PanelRun::new(session);
+        session.show_in(200, 200);
+        let mut run = PanelRun::new(session);
         assert!(run.layers.thumb_frame.ready);
         assert!(run.layers.thumb_frame.versions.contains_key(&current));
         // The same admission used by all routes skips an exact failed key but never
         // suppresses a new version or another tile. No GPU read is simulated as success.
-        let failed=ThumbKey::Layer(current,0);
+        let failed = ThumbKey::Layer(current, 0);
         run.layers.thumbnail_missing(failed);
-        let used=run.layers.thumb_frame.attempted;
-        assert!(!run.layers.admit_thumbnail(&run.ctx,&run.session,failed));
-        assert_eq!(run.layers.thumb_frame.attempted,used);
+        let used = run.layers.thumb_frame.attempted;
+        assert!(!run.layers.admit_thumbnail(&run.ctx, &run.session, failed));
+        assert_eq!(run.layers.thumb_frame.attempted, used);
         run.layers.thumb_frame.missing.clear();
         // Force actual missing native thumbnail work, not a mock counter.
         run.layers.thumbnails.clear();
-        let mut most=0;
+        let mut most = 0;
         for _ in 0..12 {
             run.frame(Vec::new());
-            assert!(run.layers.thumb_frame.attempted<=THUMBS_A_FRAME);
-            most=most.max(run.layers.thumb_frame.attempted);
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            most = most.max(run.layers.thumb_frame.attempted);
         }
-        assert_eq!(most,THUMBS_A_FRAME,"native rows reach the shared budget");
+        assert_eq!(most, THUMBS_A_FRAME, "native rows reach the shared budget");
         assert!(run.layers.thumbnails.contains_key(&current));
-        let before=run.layers.thumbnails.get(&current).unwrap().0;
-        let at=|x:f32,t:f64|menrva_core::PenSample{x,y:100.0,pressure:1.,tilt:0.,orientation:0.,roll:0.,time_ms:t};
-        run.session.stroke_begin(menrva_core::PointerKind::Stylus,vec![at(60.,0.)]);
-        run.session.stroke_add(vec![at(100.,8.)]);
-        assert!(!run.session.desktop_thumbnail_work_allowed(),"actual pen owner is busy");
+        let before = run.layers.thumbnails.get(&current).unwrap().0;
+        let at = |x: f32, t: f64| menrva_core::PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.,
+            tilt: 0.,
+            orientation: 0.,
+            roll: 0.,
+            time_ms: t,
+        };
+        run.session.stroke_begin(menrva_core::PointerKind::Stylus, vec![at(60., 0.)]);
+        run.session.stroke_add(vec![at(100., 8.)]);
+        assert!(!run.session.desktop_thumbnail_work_allowed(), "actual pen owner is busy");
         run.frame(Vec::new());
         assert!(!run.layers.thumb_frame.ready);
         assert!(run.layers.thumb_frame.versions.is_empty());
-        assert_eq!(run.layers.thumb_frame.attempted,0);
-        assert_eq!(run.layers.thumbnails.get(&current).unwrap().0,before);
-        run.session.stroke_end(vec![at(140.,16.)]);
+        assert_eq!(run.layers.thumb_frame.attempted, 0);
+        assert_eq!(run.layers.thumbnails.get(&current).unwrap().0, before);
+        run.session.stroke_end(vec![at(140., 16.)]);
         // PanelRun draws only the egui layer panel, not the canvas. Pump
         // the actual canvas frame owner just as the desktop screen does:
         // otherwise queued pen completion has no rendering opportunity.
         use menrva_gpu::wgpu;
-        let format=wgpu::TextureFormat::Rgba8Unorm;
-        let target=gpu.device.create_texture(&wgpu::TextureDescriptor{
-            label:Some("native layer thumbnail pen completion"),
-            size:wgpu::Extent3d{width:200,height:200,depth_or_array_layers:1},
-            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,
-            usage:wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[],
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native layer thumbnail pen completion"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         });
-        let view=target.create_view(&Default::default());
-        let until=Instant::now()+std::time::Duration::from_secs(30);
-        while Instant::now()<until {
-            run.session.draw(&view,format,(200,200),menrva_engine::profile::Profile::Srgb,Instant::now());
+        let view = target.create_view(&Default::default());
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        while Instant::now() < until {
+            run.session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
             gpu.flush();
             run.frame(Vec::new());
-            assert!(run.layers.thumb_frame.attempted<=THUMBS_A_FRAME);
-            if run.layers.thumb_frame.ready && run.layers.thumbnails.get(&current).is_some_and(|t|t.0!=before){
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            if run.layers.thumb_frame.ready && run.layers.thumbnails.get(&current).is_some_and(|t| t.0 != before) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(run.layers.thumb_frame.ready,"native canvas did not become idle");
-        let kept=run.layers.thumbnails.get(&current).unwrap();
-        assert_ne!(kept.0,before,"exact version refresh after pen lift");
-        let actual=run.session.layer_thumbnail(current,THUMB_SIDE).unwrap();
-        assert_eq!(kept.1.size(),[actual.width as usize,actual.height as usize]);
-        assert_eq!(gpu.errors(),0);
+        assert!(run.layers.thumb_frame.ready, "native canvas did not become idle");
+        let kept = run.layers.thumbnails.get(&current).unwrap();
+        assert_ne!(kept.0, before, "exact version refresh after pen lift");
+        let actual = run.session.layer_thumbnail(current, THUMB_SIDE).unwrap();
+        assert_eq!(kept.1.size(), [actual.width as usize, actual.height as usize]);
+        assert_eq!(gpu.errors(), 0);
         eprintln!("LAYER THUMBNAIL FRAME BUDGET NATIVE EXECUTED");
     }
 
     #[test]
-    fn native_group_blend_chip_opens_actual_editor_and_changes_only_group(){
-        let session=CanvasSession::new(64,64);
-        let bottom=session.layers()[0].id;
-        let upper=session.add_layer();
-        let group=session.combine_down(upper).unwrap();
-        let children=session.layers().into_iter().filter(|l|l.parent==Some(group)).collect::<Vec<_>>();
-        assert_eq!(children.len(),2);
-        let mut run=PanelRun::new(session);
-        let row=run.row(group);
+    fn native_group_blend_chip_opens_actual_editor_and_changes_only_group() {
+        let session = CanvasSession::new(64, 64);
+        let bottom = session.layers()[0].id;
+        let upper = session.add_layer();
+        let group = session.combine_down(upper).unwrap();
+        let children = session.layers().into_iter().filter(|l| l.parent == Some(group)).collect::<Vec<_>>();
+        assert_eq!(children.len(), 2);
+        let mut run = PanelRun::new(session);
+        let row = run.row(group);
         assert!(row.is_positive());
         run.tap(group_blend_rect(row).center());
-        assert_eq!(run.layers.blend.as_ref().map(|b|b.id),Some(group));
+        assert_eq!(run.layers.blend.as_ref().map(|b| b.id), Some(group));
         assert!(!run.layers.options_menu.is_open());
         // Reuse the exact existing native editor frame to manipulate the opened group owner.
-        let mut editor=BlendEditorRun::new(std::sync::Arc::clone(&run.session));
-        editor.id=group;
+        let mut editor = BlendEditorRun::new(std::sync::Arc::clone(&run.session));
+        editor.id = group;
         editor.put(0);
         editor.frame(Vec::new());
-        let half=pos2(192.0,22.0+23.0+10.0);
-        editor.frame(vec![Event::PointerMoved(half),BlendEditorRun::press(half,true)]);
-        editor.frame(vec![BlendEditorRun::press(half,false)]);
-        let after=run.session.layers();
-        let current=after.iter().find(|l|l.id==group).unwrap();
-        assert!((current.opacity-0.5).abs()<0.025,"{}",current.opacity);
+        let half = pos2(192.0, 22.0 + 23.0 + 10.0);
+        editor.frame(vec![Event::PointerMoved(half), BlendEditorRun::press(half, true)]);
+        editor.frame(vec![BlendEditorRun::press(half, false)]);
+        let after = run.session.layers();
+        let current = after.iter().find(|l| l.id == group).unwrap();
+        assert!((current.opacity - 0.5).abs() < 0.025, "{}", current.opacity);
         // Select a non-normal row through the existing picker; modes are stable actual catalogue IDs.
-        let second=editor.row(1.0);
-        assert_eq!(editor.click(second).0,editor.modes[1].id);
+        let second = editor.row(1.0);
+        assert_eq!(editor.click(second).0, editor.modes[1].id);
         editor.settle(90);
-        assert_eq!(editor.mode(),editor.modes[1].id);
-        for child in children{
-            let kept=run.session.layers().into_iter().find(|l|l.id==child.id).unwrap();
-            assert_eq!((kept.opacity,kept.blend,kept.parent),(child.opacity,child.blend,Some(group)));
+        assert_eq!(editor.mode(), editor.modes[1].id);
+        for child in children {
+            let kept = run.session.layers().into_iter().find(|l| l.id == child.id).unwrap();
+            assert_eq!((kept.opacity, kept.blend, kept.parent), (child.opacity, child.blend, Some(group)));
         }
-        assert!(run.session.layers().iter().any(|l|l.id==bottom));
+        assert!(run.session.layers().iter().any(|l| l.id == bottom));
     }
 
     #[test]
-    fn native_last_paint_mask_swipe_deletes_mask_and_stale_clear_keeps_current(){
-        let session=CanvasSession::new(64,64);
-        let paint=session.layers()[0].id;
-        let mask=session.add_mask(paint).unwrap();
-        let l=session.layers();
-        assert!(last_clearable_paint(l.iter().find(|l|l.id==paint).unwrap(),true));
-        assert!(!last_clearable_paint(l.iter().find(|l|l.id==mask).unwrap(),true));
-        let mut run=PanelRun::new(session);
-        let row=run.row(mask);
-        let from=pos2(row.left()+150.0,row.center().y);
-        run.button(from,true);
-        for k in 1..=10{run.hold(from-vec2(30.0*k as f32,0.0),1);}
-        run.button(from-vec2(300.0,0.0),false);
-        run.hold(pos2(5.0,5.0),20);
-        run.tap(pos2(row.right()-SWIPE_BUTTON/2.0,row.center().y));
-        assert_eq!(run.stack(),[(paint,None)],"mask is removed, not merely cleared");
-        clear_row(&run.session,mask);
-        assert_eq!(run.stack(),[(paint,None)]);
+    fn native_last_paint_mask_swipe_deletes_mask_and_stale_clear_keeps_current() {
+        let session = CanvasSession::new(64, 64);
+        let paint = session.layers()[0].id;
+        let mask = session.add_mask(paint).unwrap();
+        let l = session.layers();
+        assert!(last_clearable_paint(l.iter().find(|l| l.id == paint).unwrap(), true));
+        assert!(!last_clearable_paint(l.iter().find(|l| l.id == mask).unwrap(), true));
+        let mut run = PanelRun::new(session);
+        let row = run.row(mask);
+        let from = pos2(row.left() + 150.0, row.center().y);
+        run.button(from, true);
+        for k in 1..=10 {
+            run.hold(from - vec2(30.0 * k as f32, 0.0), 1);
+        }
+        run.button(from - vec2(300.0, 0.0), false);
+        run.hold(pos2(5.0, 5.0), 20);
+        run.tap(pos2(row.right() - SWIPE_BUTTON / 2.0, row.center().y));
+        assert_eq!(run.stack(), [(paint, None)], "mask is removed, not merely cleared");
+        clear_row(&run.session, mask);
+        assert_eq!(run.stack(), [(paint, None)]);
         assert!(run.session.layers()[0].current);
     }
 

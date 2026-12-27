@@ -1332,9 +1332,9 @@ mod tests {
         {
             let mut st = s.shared.lock();
             st.view_motion = None;
-            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::translate(
-                Vec2::new(300.0, 250.0),
-            )));
+            st.view = Some(menrva_engine::view::View::from_affine(menrva_engine::geom::Affine::translate(Vec2::new(
+                300.0, 250.0,
+            ))));
             st.doc.background_visible = true;
         }
         s.crop_press(300.0, 250.0);

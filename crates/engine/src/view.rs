@@ -262,46 +262,49 @@ mod tests {
 
     #[test]
     fn reflected_navigation_keeps_real_geometry_and_refuses_parity_crossing() {
-        let p=Vec2::new(73.0,41.0);
-        let ordinary=View::centred(p,2.4,0.45,(440,330)).unwrap();
-        let reflected=ordinary.with_mirror(true,p).unwrap();
-        let at=ordinary.to_screen().apply(p);
-        let close=|a:Vec2,b:Vec2|assert!(a.distance(b)<1e-3,"{a:?} != {b:?}");
+        let p = Vec2::new(73.0, 41.0);
+        let ordinary = View::centred(p, 2.4, 0.45, (440, 330)).unwrap();
+        let reflected = ordinary.with_mirror(true, p).unwrap();
+        let at = ordinary.to_screen().apply(p);
+        let close = |a: Vec2, b: Vec2| assert!(a.distance(b) < 1e-3, "{a:?} != {b:?}");
         assert!(reflected.mirrored());
-        assert!((reflected.rotation()-ordinary.rotation()).abs()<1e-6);
-        close(reflected.to_screen().apply(p),at);
-        for q in [Vec2::ZERO,Vec2::new(12.,14.),Vec2::new(110.,60.)] {
-            let on=reflected.to_screen().apply(q);
-            close(on,ordinary.to_screen().apply(Vec2::new(2.*p.x-q.x,q.y)));
-            close(reflected.screen_to_canvas(on).unwrap(),q);
+        assert!((reflected.rotation() - ordinary.rotation()).abs() < 1e-6);
+        close(reflected.to_screen().apply(p), at);
+        for q in [Vec2::ZERO, Vec2::new(12., 14.), Vec2::new(110., 60.)] {
+            let on = reflected.to_screen().apply(q);
+            close(on, ordinary.to_screen().apply(Vec2::new(2. * p.x - q.x, q.y)));
+            close(reflected.screen_to_canvas(on).unwrap(), q);
         }
-        assert_eq!(reflected.with_mirror(true,p),Some(reflected));
-        assert_eq!(reflected.with_mirror(false,Vec2::new(f32::NAN,0.0)),None);
-        close(reflected.with_mirror(false,p).unwrap().to_screen().apply(Vec2::ZERO),ordinary.to_screen().apply(Vec2::ZERO));
-        let old=View::centred(p,1.7,0.2,(600,320)).unwrap();
-        assert_eq!(ordinary.recentered(p,1.7,0.2,(600,320)),Some(old));
-        let resized=reflected.recentered(p,1.7,0.2,(600,320)).unwrap();
+        assert_eq!(reflected.with_mirror(true, p), Some(reflected));
+        assert_eq!(reflected.with_mirror(false, Vec2::new(f32::NAN, 0.0)), None);
+        close(
+            reflected.with_mirror(false, p).unwrap().to_screen().apply(Vec2::ZERO),
+            ordinary.to_screen().apply(Vec2::ZERO),
+        );
+        let old = View::centred(p, 1.7, 0.2, (600, 320)).unwrap();
+        assert_eq!(ordinary.recentered(p, 1.7, 0.2, (600, 320)), Some(old));
+        let resized = reflected.recentered(p, 1.7, 0.2, (600, 320)).unwrap();
         assert!(resized.mirrored());
-        close(resized.to_screen().apply(p),Vec2::new(300.,160.));
+        close(resized.to_screen().apply(p), Vec2::new(300., 160.));
 
-        let mut moved=reflected;
-        moved.gesture(at,Vec2::new(10.,-5.),1.6,0.2);
+        let mut moved = reflected;
+        moved.gesture(at, Vec2::new(10., -5.), 1.6, 0.2);
         assert!(moved.mirrored());
-        assert!((moved.rotation()-0.65).abs()<1e-5);
-        close(moved.to_screen().apply(p),at+Vec2::new(10.,-5.));
-        for t in [0.,0.2,0.5,0.8,1.] {
-            let v=View::between(&reflected,&moved,p,t);
+        assert!((moved.rotation() - 0.65).abs() < 1e-5);
+        close(moved.to_screen().apply(p), at + Vec2::new(10., -5.));
+        for t in [0., 0.2, 0.5, 0.8, 1.] {
+            let v = View::between(&reflected, &moved, p, t);
             assert!(v.mirrored() && v.signed().is_some());
-            close(v.to_screen().apply(p),at+Vec2::new(10.,-5.)*t);
-            assert_eq!(View::between(&ordinary,&reflected,p,t),ordinary);
-            assert_eq!(View::between(&reflected,&ordinary,p,t),reflected);
+            close(v.to_screen().apply(p), at + Vec2::new(10., -5.) * t);
+            assert_eq!(View::between(&ordinary, &reflected, p, t), ordinary);
+            assert_eq!(View::between(&reflected, &ordinary, p, t), reflected);
         }
-        let near=View::centred(p,2.0,0.04,(440,330)).unwrap().with_mirror(true,p).unwrap();
-        let snapped=near.snapped_turn(at).unwrap();
-        assert!(snapped.mirrored() && snapped.rotation().abs()<1e-5);
-        close(snapped.to_screen().apply(p),at);
-        let invalid=View::from_affine(Affine{a:-1.,c:0.3,..Affine::IDENTITY});
-        assert!(invalid.mirrored() && invalid.with_mirror(false,p).is_none());
+        let near = View::centred(p, 2.0, 0.04, (440, 330)).unwrap().with_mirror(true, p).unwrap();
+        let snapped = near.snapped_turn(at).unwrap();
+        assert!(snapped.mirrored() && snapped.rotation().abs() < 1e-5);
+        close(snapped.to_screen().apply(p), at);
+        let invalid = View::from_affine(Affine { a: -1., c: 0.3, ..Affine::IDENTITY });
+        assert!(invalid.mirrored() && invalid.with_mirror(false, p).is_none());
         assert!(invalid.screen_to_canvas(at).is_none());
     }
 

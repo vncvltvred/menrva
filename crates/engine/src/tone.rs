@@ -103,83 +103,121 @@ pub fn gradient_table(stops: &[(f32, [f32; 3])]) -> [[u8; 3]; 256] {
 /// unchanged at the stops. P3 and sRGB share the same transfer curve;
 /// their OKLab paths differ by primaries. A different ICC profile is not
 /// inferred from numbers alone.
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub enum GradientInterpolation{
-    #[default] Encoded,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GradientInterpolation {
+    #[default]
+    Encoded,
     Linear,
     OklabSrgb,
     OklabP3,
 }
-impl GradientInterpolation{
-    pub const fn code(self)->u32{match self{
-        Self::Encoded=>0,Self::Linear=>1,Self::OklabSrgb=>2,Self::OklabP3=>3,
-    }}
-    pub const fn from_code(code:u32)->Self{match code{
-        1=>Self::Linear,2=>Self::OklabSrgb,3=>Self::OklabP3,_=>Self::Encoded,
-    }}
-    pub fn from_table(values:Option<&[f32]>)->Self{
-        match values{Some([1.])=>Self::Linear,Some([2.])=>Self::OklabSrgb,
-            Some([3.])=>Self::OklabP3,_=>Self::Encoded}
+impl GradientInterpolation {
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Encoded => 0,
+            Self::Linear => 1,
+            Self::OklabSrgb => 2,
+            Self::OklabP3 => 3,
+        }
+    }
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Linear,
+            2 => Self::OklabSrgb,
+            3 => Self::OklabP3,
+            _ => Self::Encoded,
+        }
+    }
+    pub fn from_table(values: Option<&[f32]>) -> Self {
+        match values {
+            Some([1.]) => Self::Linear,
+            Some([2.]) => Self::OklabSrgb,
+            Some([3.]) => Self::OklabP3,
+            _ => Self::Encoded,
+        }
     }
 }
 // Same OKLab transforms as the existing core colour-model picker.
 // Extended linear sRGB is intentional for P3; never clip the
 // intermediate conversion or the interpolated Lab coordinates.
-fn linear_to_lab([r,g,b]:[f32;3])->[f32;3]{
-    let l=(0.412_221_47*r+0.536_332_55*g+0.051_445_995*b).cbrt();
-    let m=(0.211_903_5*r+0.680_699_5*g+0.107_396_96*b).cbrt();
-    let s=(0.088_302_46*r+0.281_718_85*g+0.629_978_7*b).cbrt();
-    [0.210_454_26*l+0.793_617_8*m-0.004_072_047*s,
-        1.977_998_5*l-2.428_592_2*m+0.450_593_7*s,
-        0.025_904_037*l+0.782_771_77*m-0.808_675_77*s]
+fn linear_to_lab([r, g, b]: [f32; 3]) -> [f32; 3] {
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
 }
-fn lab_to_linear([l,a,b]:[f32;3])->[f32;3]{
-    let (l,m,s)=((l+0.396_337_78*a+0.215_803_76*b).powi(3),
-        (l-0.105_561_346*a-0.063_854_17*b).powi(3),
-        (l-0.089_484_18*a-1.291_485_5*b).powi(3));
-    [4.076_741_7*l-3.307_711_6*m+0.230_969_94*s,
-        -1.268_438*l+2.609_757_4*m-0.341_319_38*s,
-        -0.004_196_086_3*l-0.703_418_6*m+1.707_614_7*s]
+fn lab_to_linear([l, a, b]: [f32; 3]) -> [f32; 3] {
+    let (l, m, s) = (
+        (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3),
+        (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3),
+        (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3),
+    );
+    [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
 }
 /// Interpolate a pair in its explicit numerical RGB basis. OKLab is
 /// rectangular, not OKLCH or pigment mixing. Out-of-gamut result channels
 /// are clipped only at final output; this is not a CSS gamut-map claim.
-pub fn gradient_mix(a:[f32;3],b:[f32;3],t:f32,mode:GradientInterpolation)->[f32;3]{
-    use crate::profile::{apply,decode,encode,Profile};
-    if t<=0.{return a;}if t>=1.{return b;}
-    let lerp=|[ax,ay,az]:[f32;3],[bx,by,bz]:[f32;3]|[ax+(bx-ax)*t,ay+(by-ay)*t,az+(bz-az)*t];
-    if mode==GradientInterpolation::Encoded{return lerp(a,b);}
-    let a=a.map(|v|decode(v.clamp(0.,1.)));
-    let b=b.map(|v|decode(v.clamp(0.,1.)));
-    let linear=match mode{
-        GradientInterpolation::Linear=>lerp(a,b),
-        GradientInterpolation::OklabSrgb=>lab_to_linear(lerp(linear_to_lab(a),linear_to_lab(b))),
-        GradientInterpolation::OklabP3=>{
-            let f=Profile::DisplayP3.matrix_to(Profile::Srgb);
-            let v=lab_to_linear(lerp(linear_to_lab(apply(f,a)),linear_to_lab(apply(f,b))));
-            apply(Profile::Srgb.matrix_to(Profile::DisplayP3),v)
+pub fn gradient_mix(a: [f32; 3], b: [f32; 3], t: f32, mode: GradientInterpolation) -> [f32; 3] {
+    use crate::profile::{Profile, apply, decode, encode};
+    if t <= 0. {
+        return a;
+    }
+    if t >= 1. {
+        return b;
+    }
+    let lerp =
+        |[ax, ay, az]: [f32; 3], [bx, by, bz]: [f32; 3]| [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t];
+    if mode == GradientInterpolation::Encoded {
+        return lerp(a, b);
+    }
+    let a = a.map(|v| decode(v.clamp(0., 1.)));
+    let b = b.map(|v| decode(v.clamp(0., 1.)));
+    let linear = match mode {
+        GradientInterpolation::Linear => lerp(a, b),
+        GradientInterpolation::OklabSrgb => lab_to_linear(lerp(linear_to_lab(a), linear_to_lab(b))),
+        GradientInterpolation::OklabP3 => {
+            let f = Profile::DisplayP3.matrix_to(Profile::Srgb);
+            let v = lab_to_linear(lerp(linear_to_lab(apply(f, a)), linear_to_lab(apply(f, b))));
+            apply(Profile::Srgb.matrix_to(Profile::DisplayP3), v)
         }
-        GradientInterpolation::Encoded=>lerp(a,b),
+        GradientInterpolation::Encoded => lerp(a, b),
     };
-    linear.map(|v|encode(v.clamp(0.,1.)))
+    linear.map(|v| encode(v.clamp(0., 1.)))
 }
 /// Both destructive and layer filter paths use this same nonlegacy
 /// 256-entry table. The original encoded path remains byte-identical.
-pub fn gradient_table_with(stops:&[(f32,[f32;3])],mode:GradientInterpolation)->[[u8;3];256]{
-    if mode==GradientInterpolation::Encoded{return gradient_table(stops);}
-    let mut s:Vec<_>=stops.iter().copied().filter(|(p,c)|p.is_finite()&&c.iter().all(|v|v.is_finite())).collect();
-    s.sort_by(|a,b|a.0.total_cmp(&b.0));
-    if s.is_empty(){s=vec![(0.,[0.;3]),(1.,[1.;3])];}
-    std::array::from_fn(|i|{
-        let x=i as f32/255.;
-        let next=s.iter().position(|st|st.0>=x);
-        let c=match next{
-            None=>s[s.len()-1].1,Some(0)=>s[0].1,
-            Some(k)=>{let a=s[k-1];let b=s[k];
-                let t=if b.0>a.0{(x-a.0)/(b.0-a.0)}else{0.};
-                gradient_mix(a.1,b.1,t,mode)}
+pub fn gradient_table_with(stops: &[(f32, [f32; 3])], mode: GradientInterpolation) -> [[u8; 3]; 256] {
+    if mode == GradientInterpolation::Encoded {
+        return gradient_table(stops);
+    }
+    let mut s: Vec<_> =
+        stops.iter().copied().filter(|(p, c)| p.is_finite() && c.iter().all(|v| v.is_finite())).collect();
+    s.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if s.is_empty() {
+        s = vec![(0., [0.; 3]), (1., [1.; 3])];
+    }
+    std::array::from_fn(|i| {
+        let x = i as f32 / 255.;
+        let next = s.iter().position(|st| st.0 >= x);
+        let c = match next {
+            None => s[s.len() - 1].1,
+            Some(0) => s[0].1,
+            Some(k) => {
+                let a = s[k - 1];
+                let b = s[k];
+                let t = if b.0 > a.0 { (x - a.0) / (b.0 - a.0) } else { 0. };
+                gradient_mix(a.1, b.1, t, mode)
+            }
         };
-        c.map(|v|(v.clamp(0.,1.)*255.).round()as u8)
+        c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
     })
 }
 #[cfg(test)]
@@ -205,34 +243,40 @@ mod tests {
     }
 
     #[test]
-    fn gradient_interpolation_analytic_midpoints_endpoints_and_legacy_table(){
+    fn gradient_interpolation_analytic_midpoints_endpoints_and_legacy_table() {
         use GradientInterpolation::*;
-        let stops=[(0.,[0.;3]),(1.,[1.;3])];
-        let byte=|v:f32|(v*255.).round()as u8;
-        assert_eq!(gradient_mix([0.;3],[1.;3],0.5,Encoded).map(byte),[128;3]);
-        assert_eq!(gradient_mix([0.;3],[1.;3],0.5,Linear).map(byte),[188;3]);
-        assert_eq!(gradient_mix([0.;3],[1.;3],0.5,OklabSrgb).map(byte),[99;3]);
-        assert_eq!(gradient_mix([0.;3],[1.;3],0.5,OklabP3).map(byte),[99;3]);
-        let a=[0.12,0.82,0.06];let b=[0.94,0.11,0.63];
-        for mode in [Encoded,Linear,OklabSrgb,OklabP3]{
-            assert_eq!(gradient_mix(a,b,0.,mode),a);
-            assert_eq!(gradient_mix(a,b,1.,mode),b);
-            let m=gradient_mix(a,b,0.5,mode);
-            assert!(m.iter().all(|v|(0.0..=1.0).contains(v)));
-            let t=gradient_table_with(&stops,mode);
-            assert_eq!(t[0],[0;3]);assert_eq!(t[255],[255;3]);
-            if mode==Encoded{assert_eq!(t,gradient_table(&stops));}
+        let stops = [(0., [0.; 3]), (1., [1.; 3])];
+        let byte = |v: f32| (v * 255.).round() as u8;
+        assert_eq!(gradient_mix([0.; 3], [1.; 3], 0.5, Encoded).map(byte), [128; 3]);
+        assert_eq!(gradient_mix([0.; 3], [1.; 3], 0.5, Linear).map(byte), [188; 3]);
+        assert_eq!(gradient_mix([0.; 3], [1.; 3], 0.5, OklabSrgb).map(byte), [99; 3]);
+        assert_eq!(gradient_mix([0.; 3], [1.; 3], 0.5, OklabP3).map(byte), [99; 3]);
+        let a = [0.12, 0.82, 0.06];
+        let b = [0.94, 0.11, 0.63];
+        for mode in [Encoded, Linear, OklabSrgb, OklabP3] {
+            assert_eq!(gradient_mix(a, b, 0., mode), a);
+            assert_eq!(gradient_mix(a, b, 1., mode), b);
+            let m = gradient_mix(a, b, 0.5, mode);
+            assert!(m.iter().all(|v| (0.0..=1.0).contains(v)));
+            let t = gradient_table_with(&stops, mode);
+            assert_eq!(t[0], [0; 3]);
+            assert_eq!(t[255], [255; 3]);
+            if mode == Encoded {
+                assert_eq!(t, gradient_table(&stops));
+            }
         }
-        assert_ne!(gradient_mix(a,b,0.5,OklabSrgb).map(byte),gradient_mix(a,b,0.5,OklabP3).map(byte));
-        assert_eq!(GradientInterpolation::from_table(Some(&[1.,2.])),Encoded);
-        assert_eq!(GradientInterpolation::from_table(Some(&[2.5])),Encoded);
+        assert_ne!(gradient_mix(a, b, 0.5, OklabSrgb).map(byte), gradient_mix(a, b, 0.5, OklabP3).map(byte));
+        assert_eq!(GradientInterpolation::from_table(Some(&[1., 2.])), Encoded);
+        assert_eq!(GradientInterpolation::from_table(Some(&[2.5])), Encoded);
         // Keep held endpoints and duplicate ordering, including a boundary
         // falling exactly on the first stop of a hard edge.
-        let hard=[(0.4,[1.,0.,0.]),(0.4,[0.,0.,1.]),(0.6,[0.,1.,0.])];
-        for mode in [Linear,OklabSrgb,OklabP3]{
-            let t=gradient_table_with(&hard,mode);
-            assert_eq!(t[0],[255,0,0]);assert_eq!(t[102],[255,0,0]);
-            assert!(t[103][2]>t[103][0]);assert_eq!(t[255],[0,255,0]);
+        let hard = [(0.4, [1., 0., 0.]), (0.4, [0., 0., 1.]), (0.6, [0., 1., 0.])];
+        for mode in [Linear, OklabSrgb, OklabP3] {
+            let t = gradient_table_with(&hard, mode);
+            assert_eq!(t[0], [255, 0, 0]);
+            assert_eq!(t[102], [255, 0, 0]);
+            assert!(t[103][2] > t[103][0]);
+            assert_eq!(t[255], [0, 255, 0]);
         }
     }
 

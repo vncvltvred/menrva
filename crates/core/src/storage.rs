@@ -392,7 +392,9 @@ impl OwnedPath {
         self.verify()?;
         rustix::fs::unlinkat(parent, leaf, rustix::fs::AtFlags::empty())?;
         #[cfg(test)]
-        if let Some(disk) = simulated::disk_for(&self.path) { disk.give(self.len); }
+        if let Some(disk) = simulated::disk_for(&self.path) {
+            disk.give(self.len);
+        }
         Ok(())
     }
 }
@@ -406,13 +408,21 @@ impl File {
         simulated::stall(path);
         #[cfg(not(test))]
         let _ = path;
-        Self { file, #[cfg(test)] disk: simulated::disk_for(path) }
+        Self {
+            file,
+            #[cfg(test)]
+            disk: simulated::disk_for(path),
+        }
     }
 
     /// A streaming writer may consume its handle, including on error. Keep
     /// another handle to this exact reservation for the final custody receipt.
     pub(crate) fn clone_writer(&self) -> io::Result<Self> {
-        Ok(Self { file: self.file.try_clone().map_err(noted)?, #[cfg(test)] disk: self.disk.clone() })
+        Ok(Self {
+            file: self.file.try_clone().map_err(noted)?,
+            #[cfg(test)]
+            disk: self.disk.clone(),
+        })
     }
 
     /// A receipt for this opened file, after the writer has finished (including

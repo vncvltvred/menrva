@@ -1913,10 +1913,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "This plugin adds filters to Adjustments, which change only the layer you use them on.",
         "Este plugin adiciona filtros ao menu Ajustes. Cada filtro altera apenas a camada em que você o aplica.",
     ),
-    (
-        "This plugin asks for permissions Menrva doesn't give.",
-        "O plugin solicita permissões que o Menrva não concede.",
-    ),
+    ("This plugin asks for permissions Menrva doesn't give.", "O plugin solicita permissões que o Menrva não concede."),
     (
         "This plugin can act on your artwork each time you add a layer.",
         "Pode modificar sua arte sempre que você adicionar uma camada.",

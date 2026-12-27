@@ -583,17 +583,21 @@ impl CanvasSession {
             let st = self.shared.lock();
             (st.doc.guide.on || st.doc.guide.set_up, st.doc.raster_merge_privacy([LayerId(id)]).is_some())
         };
-        let mut options=layer_options(l, masked, guided);
+        let mut options = layer_options(l, masked, guided);
         if !homogeneous {
             for row in &mut options {
-                if matches!(row.option, LayerOption::Flatten | LayerOption::MergeMask) { row.enabled = false; }
+                if matches!(row.option, LayerOption::Flatten | LayerOption::MergeMask) {
+                    row.enabled = false;
+                }
             }
         }
-        if self.layer_destructive_locked(id){
+        if self.layer_destructive_locked(id) {
             // The group itself may remain unlocked: only the destructive
             // whole-group operation is disabled, not its Ungroup action.
-            for row in &mut options{
-                if row.option==LayerOption::Flatten{row.enabled=false;}
+            for row in &mut options {
+                if row.option == LayerOption::Flatten {
+                    row.enabled = false;
+                }
             }
         }
         options
@@ -787,13 +791,15 @@ impl CanvasSession {
     /// Exact live destructive scope lock, for a row Delete or whole-group
     /// Flatten. Does not relabel the row itself as locked, and does not
     /// select, settle, or mutate anything.
-    pub fn layer_destructive_locked(&self,id:u64)->bool{
+    pub fn layer_destructive_locked(&self, id: u64) -> bool {
         self.shared.lock().doc.destructive_unit_locked(LayerId(id))
     }
 
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
-        if self.chosen_locked(){return false;}
+        if self.chosen_locked() {
+            return false;
+        }
         self.change(crate::message!("delete layers"), |d| d.delete_chosen().then_some(())).is_some()
     }
 
@@ -816,7 +822,9 @@ impl CanvasSession {
     pub fn delete_layer(&self, id: u64) -> bool {
         // Refuse a locked destructive scope before even settling an edit.
         // Recheck under the change owner before the sole-group fallback.
-        if self.layer_destructive_locked(id){return false;}
+        if self.layer_destructive_locked(id) {
+            return false;
+        }
         self.change(crate::message!("delete layer"), |d| {
             let id = LayerId(id);
             if d.layer(id).is_none() || d.destructive_unit_locked(id) {
@@ -884,14 +892,16 @@ impl CanvasSession {
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
         {
             let st = self.shared.lock();
-            if st.doc.destructive_unit_locked(LayerId(id))
-                || st.doc.raster_merge_privacy([LayerId(id)]).is_none() { return None; }
+            if st.doc.destructive_unit_locked(LayerId(id)) || st.doc.raster_merge_privacy([LayerId(id)]).is_none() {
+                return None;
+            }
         }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if st.doc.destructive_unit_locked(LayerId(id))
-            || st.doc.raster_merge_privacy([LayerId(id)]).is_none() { return None; }
+        if st.doc.destructive_unit_locked(LayerId(id)) || st.doc.raster_merge_privacy([LayerId(id)]).is_none() {
+            return None;
+        }
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {
@@ -1121,7 +1131,9 @@ impl CanvasSession {
 
     /// Blends layer or group `id` into the layer below and removes it.
     pub fn merge_down(&self, id: u64) -> bool {
-        if self.shared.lock().doc.merge_down_pair(LayerId(id)).is_none() { return false; }
+        if self.shared.lock().doc.merge_down_pair(LayerId(id)).is_none() {
+            return false;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -1143,7 +1155,10 @@ impl CanvasSession {
         let filter = st.doc.layer(upper).is_some_and(|l| l.filter.is_some());
         let within = (!filter).then(|| st.painted_box(upper).unwrap_or(menrva_engine::geom::IRect::new(0, 0, 0, 0)));
         if st.doc.merge_down_pair(id) != Some((upper, lower))
-            || [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) { return false; }
+            || [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l))
+        {
+            return false;
+        }
         let before = st.doc.clone();
         let prior_current = before.current();
         if let Some(canvas) = st.canvas.as_mut() {
@@ -1332,11 +1347,14 @@ impl CanvasSession {
     }
 
     pub fn set_background_visible(&self, visible: bool) -> bool {
-        self.change(if visible { crate::message!("show background") } else { crate::message!("hide background") }, |d| {
-            (d.background_visible != visible).then(|| {
-                d.background_visible = visible;
-            })
-        })
+        self.change(
+            if visible { crate::message!("show background") } else { crate::message!("hide background") },
+            |d| {
+                (d.background_visible != visible).then(|| {
+                    d.background_visible = visible;
+                })
+            },
+        )
         .is_some()
     }
 
@@ -1562,12 +1580,16 @@ impl CanvasSession {
     /// This is an admission hint, not a fence: the thumbnail's own synchronization
     /// still applies if work begins after this check. Never wait for the canvas here.
     pub fn desktop_thumbnail_work_allowed(&self) -> bool {
-        if self.laying_stroke() { return false; }
+        if self.laying_stroke() {
+            return false;
+        }
         self.shared.try_lock().is_some_and(|st| {
-            !st.closed && st.stroke.is_none() && st.second.is_none()
-                && !st.stamps_for_frames() && !st.paced_work_waiting()
-                && st.canvas.as_deref().is_none_or(|c|
-                    !c.relaying() && !c.catching_up() && !c.lays_over_frames())
+            !st.closed
+                && st.stroke.is_none()
+                && st.second.is_none()
+                && !st.stamps_for_frames()
+                && !st.paced_work_waiting()
+                && st.canvas.as_deref().is_none_or(|c| !c.relaying() && !c.catching_up() && !c.lays_over_frames())
         })
     }
 
@@ -1624,7 +1646,9 @@ impl CanvasSession {
             }
             None => st.doc.merge_chosen_plan().is_some(),
         };
-        if !admitted { return false; }
+        if !admitted {
+            return false;
+        }
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {
@@ -1668,9 +1692,10 @@ impl CanvasSession {
         };
         // Only the exact rasterized rows/descendants belong to this
         // transition, not unrelated wet owners or mere selection changes.
-        let affected = std::iter::once(base).chain(uppers.iter().copied()).flat_map(|id| {
-            std::iter::once(id).chain(st.doc.contents(id))
-        }).collect::<Vec<_>>();
+        let affected = std::iter::once(base)
+            .chain(uppers.iter().copied())
+            .flat_map(|id| std::iter::once(id).chain(st.doc.contents(id)))
+            .collect::<Vec<_>>();
         let prior_current = chosen_before.current();
         // undone, the layers come back chosen as they were before the pinch
         let before = chosen_before;
@@ -1769,13 +1794,11 @@ impl CanvasSession {
         st.settle_but_beside();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
-        if (st.doc.profile != before.profile || st.doc.icc != before.icc)
-            && st.retains_oil_material()
-        {
+        if (st.doc.profile != before.profile || st.doc.icc != before.icc) && st.retains_oil_material() {
             st.doc = before;
             return None;
         }
-        let removed = before.pixel_layer_ids().filter(|id|st.doc.layer(*id).is_none()).collect::<Vec<_>>();
+        let removed = before.pixel_layer_ids().filter(|id| st.doc.layer(*id).is_none()).collect::<Vec<_>>();
         let prior_current = before.current();
         note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {

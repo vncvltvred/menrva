@@ -3039,27 +3039,27 @@ fn a_blend_tap_after_a_movement_is_a_step_of_its_own() {
 }
 
 #[test]
-fn native_merge_down_multiply_different_colours_preserves_actual_pixel_and_history(){
+fn native_merge_down_multiply_different_colours_preserves_actual_pixel_and_history() {
     use menrva_engine::document::BlendMode;
-    let s=session(32,32).expect("native GPU required for actual compositing");
-    let lower=s.layers()[0].id;
-    s.set_color(1.0,0.0,0.0);
+    let s = session(32, 32).expect("native GPU required for actual compositing");
+    let lower = s.layers()[0].id;
+    s.set_color(1.0, 0.0, 0.0);
     assert!(s.fill_layer(lower));
-    let top=s.add_layer();
-    s.set_color(0.5,0.5,0.5);
+    let top = s.add_layer();
+    s.set_color(0.5, 0.5, 0.5);
     assert!(s.fill_layer(top));
-    assert!(s.set_layer_blend(top,BlendMode::Multiply.id()));
-    let before=pixel(&s,16,16);
-    assert!(before[0].abs_diff(128)<=2 && before[1]<=2 && before[2]<=2,"{before:?}");
+    assert!(s.set_layer_blend(top, BlendMode::Multiply.id()));
+    let before = pixel(&s, 16, 16);
+    assert!(before[0].abs_diff(128) <= 2 && before[1] <= 2 && before[2] <= 2, "{before:?}");
     assert!(s.merge_down(top));
-    assert_eq!(s.layers().iter().map(|l|l.id).collect::<Vec<_>>(),[lower]);
-    assert_eq!(pixel(&s,16,16),before);
+    assert_eq!(s.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [lower]);
+    assert_eq!(pixel(&s, 16, 16), before);
     s.undo();
-    assert!(s.layers().iter().any(|l|l.id==top && l.blend==BlendMode::Multiply.id()));
-    assert_eq!(pixel(&s,16,16),before);
+    assert!(s.layers().iter().any(|l| l.id == top && l.blend == BlendMode::Multiply.id()));
+    assert_eq!(pixel(&s, 16, 16), before);
     s.redo();
-    assert_eq!(s.layers().len(),1);
-    assert_eq!(pixel(&s,16,16),before);
+    assert_eq!(s.layers().len(), 1);
+    assert_eq!(pixel(&s, 16, 16), before);
 }
 
 #[test]
@@ -3507,47 +3507,50 @@ fn smudge_tool_moves_paint_and_is_one_undo_step() {
 /// #598: through actual Studio controls, tool, input and ordinary canvas/history,
 /// not just shader uniforms. Zero pull still mixes a local edge when blur is positive.
 #[test]
-fn issue_598_native_studio_smudge_zero_pull_blur_and_undo(){
+fn issue_598_native_studio_smudge_zero_pull_blur_and_undo() {
     use menrva_engine::geom::IRect;
-    let Some(s)=session(128,128) else {return eprintln!("issue #598 Studio witness skipped: no GPU");};
-    let source:Vec<u8>=(0..128*128).flat_map(|i|{
-        if i%128<64{[255,0,0,255]}else{[0,0,255,255]}
-    }).collect();
-    let id=s.shared.lock().doc.current();
-    s.shared.lock().rewrite_layer(id,IRect::from_size(128,128),source.clone());
-    let pixels=||s.shared.lock().layer_pixels(id).unwrap();
-    assert_eq!(pixels(),source);
+    let Some(s) = session(128, 128) else {
+        return eprintln!("issue #598 Studio witness skipped: no GPU");
+    };
+    let source: Vec<u8> =
+        (0..128 * 128).flat_map(|i| if i % 128 < 64 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+    let id = s.shared.lock().doc.current();
+    s.shared.lock().rewrite_layer(id, IRect::from_size(128, 128), source.clone());
+    let pixels = || s.shared.lock().layer_pixels(id).unwrap();
+    assert_eq!(pixels(), source);
     s.set_tool(ToolKind::Smudge);
-    let (set,index)=library_brush(&s,|b|b.name=="Round Brush"&&b.engine.is_none()&&b.secondary.is_none()).unwrap();
-    assert!(s.select_brush(set,index));
-    let size=s.shared.lock().brush(ToolKind::Smudge).slider_at(48.0).expect("real brush size");
+    let (set, index) =
+        library_brush(&s, |b| b.name == "Round Brush" && b.engine.is_none() && b.secondary.is_none()).unwrap();
+    assert!(s.select_brush(set, index));
+    let size = s.shared.lock().brush(ToolKind::Smudge).slider_at(48.0).expect("real brush size");
     s.set_brush_size(size);
     s.set_brush_opacity(1.0);
-    let set_blur=|blur:f32|{
+    let set_blur = |blur: f32| {
         s.studio_begin();
-        for (key,value) in [("smudge_pull",0.0),("wet_blur",blur),("wet_blur_jitter",0.0)]{
-            s.set_studio_setting(key.into(),value);
+        for (key, value) in [("smudge_pull", 0.0), ("wet_blur", blur), ("wet_blur_jitter", 0.0)] {
+            s.set_studio_setting(key.into(), value);
         }
-        assert_eq!(s.studio_settings(vec!["smudge_pull".into(),"wet_blur".into()]),[0.0,blur]);
+        assert_eq!(s.studio_settings(vec!["smudge_pull".into(), "wet_blur".into()]), [0.0, blur]);
         s.studio_end(true);
     };
-    let tap=|ms:f64|{
-        s.stroke_begin(PointerKind::Finger,vec![sample(64.0,64.0,ms)]);
+    let tap = |ms: f64| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(64.0, 64.0, ms)]);
         s.stroke_end(vec![]);
         pixels()
     };
     set_blur(0.0);
-    assert_eq!(tap(0.0),source,"zero directional or local mix must not alter opaque primary blocks");
+    assert_eq!(tap(0.0), source, "zero directional or local mix must not alter opaque primary blocks");
     set_blur(0.5);
-    let blurred=tap(80.0);
-    let at=|x:usize,y:usize|(blurred[(y*128+x)*4..(y*128+x)*4+4]).try_into().unwrap();
-    let a:[u8;4]=at(62,64);let b:[u8;4]=at(65,64);
-    assert!(a[0]>80&&a[2]>8&&b[0]>8&&b[2]>80,"actual Studio-controlled edge {a:?} {b:?}");
-    assert_eq!((a[3],b[3]),(255,255));
-    assert_eq!(&blurred[..4],&source[..4]);
+    let blurred = tap(80.0);
+    let at = |x: usize, y: usize| (blurred[(y * 128 + x) * 4..(y * 128 + x) * 4 + 4]).try_into().unwrap();
+    let a: [u8; 4] = at(62, 64);
+    let b: [u8; 4] = at(65, 64);
+    assert!(a[0] > 80 && a[2] > 8 && b[0] > 8 && b[2] > 80, "actual Studio-controlled edge {a:?} {b:?}");
+    assert_eq!((a[3], b[3]), (255, 255));
+    assert_eq!(&blurred[..4], &source[..4]);
     assert!(s.undo().is_some());
-    assert_eq!(pixels(),source,"native actual smudge undo restores the exact original layer");
-    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+    assert_eq!(pixels(), source, "native actual smudge undo restores the exact original layer");
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     println!("issue #598 native Studio: pull 0, blur .5 {a:?}/{b:?}, exact original restored");
 }
 
@@ -5539,7 +5542,8 @@ fn autosave_title_and_author_only_wake_and_refresh_a_held_pretool_snapshot() {
     }
     let _cleanup = Cleanup(&s, &dir);
     let header = || {
-        std::fs::read(dir.join("artwork.json")).ok()
+        std::fs::read(dir.join("artwork.json"))
+            .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
     };
     let wait_for = |test: &dyn Fn() -> bool| {
@@ -5554,7 +5558,9 @@ fn autosave_title_and_author_only_wake_and_refresh_a_held_pretool_snapshot() {
     s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, 60.0, 0.0)]);
     s.stroke_add((1..20).map(|i| sample(60.0 + i as f32 * 5.0, 120.0, i as f64 * 8.0)).collect());
     s.stroke_end(vec![]);
-    for _ in 0..5 { frame(); }
+    for _ in 0..5 {
+        frame();
+    }
     let layer = s.shared.lock().doc.current();
     let pixels = || {
         let mut st = s.shared.lock();
@@ -5576,9 +5582,10 @@ fn autosave_title_and_author_only_wake_and_refresh_a_held_pretool_snapshot() {
 
     // Same exact raw string, but explicit authorship changes persistent origin.
     assert!(s.set_name(original_name.clone()));
-    wait_for(&|| header().is_some_and(|h| h["name"] == original_name
-        && h.get("generated_untitled_name").is_none())
-        && s.edits_saved() == Some(s.edits()));
+    wait_for(&|| {
+        header().is_some_and(|h| h["name"] == original_name && h.get("generated_untitled_name").is_none())
+            && s.edits_saved() == Some(s.edits())
+    });
     assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
 
     let seen = s.shared.nudge.seen();
@@ -5590,14 +5597,19 @@ fn autosave_title_and_author_only_wake_and_refresh_a_held_pretool_snapshot() {
     assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(), unchanged);
 
     s.set_author("literal author {0}".into());
-    wait_for(&|| header().is_some_and(|h| h["info"]["author"] == "literal author {0}")
-        && s.edits_saved() == Some(s.edits()));
+    wait_for(&|| {
+        header().is_some_and(|h| h["info"]["author"] == "literal author {0}") && s.edits_saved() == Some(s.edits())
+    });
     assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
 
     // Now hold a real transform. Its live pixels differ from the saved pretool layer.
     assert!(s.transform_begin().is_some());
-    for _ in 0..20 { s.transform_arrow(1.0, 0.0); }
-    for _ in 0..3 { frame(); }
+    for _ in 0..20 {
+        s.transform_arrow(1.0, 0.0);
+    }
+    for _ in 0..3 {
+        frame();
+    }
     assert_ne!(pixels(), before);
     assert!(!s.shared.lock().settled());
     std::thread::sleep(Duration::from_millis(120));
@@ -7000,43 +7012,65 @@ fn where_layers_are_painted_is_found_on_the_gpu_as_on_the_cpu() {
 }
 
 #[test]
-fn issue_651_shared_copy_closes_real_lifted_freehand_and_copies_only_mask(){
-    use crate::{SelectionJoin,touch::{SelectTouch,SelectKind}};
-    let Some(s)=session(300,300)else{return};
+fn issue_651_shared_copy_closes_real_lifted_freehand_and_copies_only_mask() {
+    use crate::{
+        SelectionJoin,
+        touch::{SelectKind, SelectTouch},
+    };
+    let Some(s) = session(300, 300) else { return };
     s.set_brush_size(0.3);
-    s.stroke_begin(PointerKind::Stylus,vec![sample(40.,150.,0.)]);
-    s.stroke_add(vec![sample(260.,150.,100.)]);s.stroke_end(Vec::new());
-    let source=s.layers()[0].id;
-    let _=pixel(&s,0,0);
-    let before=s.copy_layer_contents(source).unwrap().rgba;
-    s.set_touch_selecting(Some(SelectTouch{kind:SelectKind::Freehand,join:SelectionJoin::Add,threshold:0.5}));
+    s.stroke_begin(PointerKind::Stylus, vec![sample(40., 150., 0.)]);
+    s.stroke_add(vec![sample(260., 150., 100.)]);
+    s.stroke_end(Vec::new());
+    let source = s.layers()[0].id;
+    let _ = pixel(&s, 0, 0);
+    let before = s.copy_layer_contents(source).unwrap().rgba;
+    s.set_touch_selecting(Some(SelectTouch { kind: SelectKind::Freehand, join: SelectionJoin::Add, threshold: 0.5 }));
     // A real pen path with the last point deliberately short of closing.
-    let point=|i:u32|{let a=i as f32/40.*std::f32::consts::TAU*0.95;
-        vec![sample(150.+75.*a.cos(),150.+75.*a.sin(),1000.+16.*f64::from(i))]};
-    let _=s.touch_down(1,PointerKind::Stylus,point(0));
-    for i in 1..=40{let _=s.touch_move(1,point(i));}
-    let _=s.touch_up(1,vec![sample(150.+75.*(std::f32::consts::TAU*0.95).cos(),150.+75.*(std::f32::consts::TAU*0.95).sin(),1680.)]);
-    assert!(s.freehand_path().len()>=40);assert!(!s.has_selection());
-    let count=s.layers().len();
+    let point = |i: u32| {
+        let a = i as f32 / 40. * std::f32::consts::TAU * 0.95;
+        vec![sample(150. + 75. * a.cos(), 150. + 75. * a.sin(), 1000. + 16. * f64::from(i))]
+    };
+    let _ = s.touch_down(1, PointerKind::Stylus, point(0));
+    for i in 1..=40 {
+        let _ = s.touch_move(1, point(i));
+    }
+    let _ = s.touch_up(
+        1,
+        vec![sample(
+            150. + 75. * (std::f32::consts::TAU * 0.95).cos(),
+            150. + 75. * (std::f32::consts::TAU * 0.95).sin(),
+            1680.,
+        )],
+    );
+    assert!(s.freehand_path().len() >= 40);
+    assert!(!s.has_selection());
+    let count = s.layers().len();
     // The public action itself owns closure. Do NOT call close_freehand or
     // select_polygon first; otherwise this would pass on the old core API.
-    let id=s.copy_selection_to_layer().expect("actual lifted open lasso can be copied");
-    assert_eq!(s.layers().len(),count+1);
+    let id = s.copy_selection_to_layer().expect("actual lifted open lasso can be copied");
+    assert_eq!(s.layers().len(), count + 1);
     assert!(s.freehand_path().is_empty());
     assert!(s.selection_outlines().is_empty());
-    let mask=s.shared.lock().selection.clone().unwrap();
-    let _=pixel(&s,0,0);
-    let copied=s.copy_layer_contents(id).unwrap().rgba;
-    let expected=before.as_chunks::<4>().0.iter().zip(&mask.data)
-        .flat_map(|(px,&m)|px.map(|c|((u16::from(c)*u16::from(m)+127)/255)as u8)).collect::<Vec<_>>();
-    assert_eq!(copied,expected);assert_ne!(copied,before);
-    assert!(copied.iter().any(|&v|v>0));
-    assert_eq!(s.copy_layer_contents(source).unwrap().rgba,before);
+    let mask = s.shared.lock().selection.clone().unwrap();
+    let _ = pixel(&s, 0, 0);
+    let copied = s.copy_layer_contents(id).unwrap().rgba;
+    let expected = before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(&mask.data)
+        .flat_map(|(px, &m)| px.map(|c| ((u16::from(c) * u16::from(m) + 127) / 255) as u8))
+        .collect::<Vec<_>>();
+    assert_eq!(copied, expected);
+    assert_ne!(copied, before);
+    assert!(copied.iter().any(|&v| v > 0));
+    assert_eq!(s.copy_layer_contents(source).unwrap().rgba, before);
     s.set_touch_selecting(None);
     s.select_none();
-    let count=s.layers().len();
+    let count = s.layers().len();
     assert!(s.copy_selection_to_layer().is_none());
-    assert_eq!(s.layers().len(),count,"no selection cannot invent an empty copy");
+    assert_eq!(s.layers().len(), count, "no selection cannot invent an empty copy");
 }
 #[test]
 fn a_selection_copied_to_a_layer_is_what_it_takes_of_the_layer() {
@@ -8360,22 +8394,32 @@ fn perspective_blur_opens_positional_and_directional_blurs_only_ahead_of_its_arr
 }
 
 #[test]
-fn gradient_interpolation_actual_adjustment_gpu_midpoints_and_undo(){
-    let Some(s)=session(100,100)else{return;};
-    s.set_brush_size(0.4);s.set_color(0.5,0.5,0.5);
-    s.stroke_begin(PointerKind::Finger,vec![sample(50.,50.,0.)]);s.stroke_end(vec![]);
-    let before=pixel(&s,50,50);
-    assert_eq!(before[3],255);assert!(before[..3].iter().all(|&v|v.abs_diff(128)<=1));
-    assert!(s.adjust_begin());let stops=vec![0.,0.,0.,0.,1.,1.,1.,1.];
-    s.adjust_gradient_map(stops.clone(),1.);
-    let legacy=pixel(&s,50,50);assert!(legacy[..3].iter().all(|&v|v.abs_diff(128)<=2));
-    for (mode,mid) in [(1,188u8),(2,99u8),(3,99u8)]{
-        s.adjust_gradient_map_mode(stops.clone(),1.,mode);
-        let after=pixel(&s,50,50);
-        assert_eq!(after[3],255);assert!(after[..3].iter().all(|&v|v.abs_diff(mid)<=3),"{mode}: {after:?}");
+fn gradient_interpolation_actual_adjustment_gpu_midpoints_and_undo() {
+    let Some(s) = session(100, 100) else {
+        return;
+    };
+    s.set_brush_size(0.4);
+    s.set_color(0.5, 0.5, 0.5);
+    s.stroke_begin(PointerKind::Finger, vec![sample(50., 50., 0.)]);
+    s.stroke_end(vec![]);
+    let before = pixel(&s, 50, 50);
+    assert_eq!(before[3], 255);
+    assert!(before[..3].iter().all(|&v| v.abs_diff(128) <= 1));
+    assert!(s.adjust_begin());
+    let stops = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    s.adjust_gradient_map(stops.clone(), 1.);
+    let legacy = pixel(&s, 50, 50);
+    assert!(legacy[..3].iter().all(|&v| v.abs_diff(128) <= 2));
+    for (mode, mid) in [(1, 188u8), (2, 99u8), (3, 99u8)] {
+        s.adjust_gradient_map_mode(stops.clone(), 1., mode);
+        let after = pixel(&s, 50, 50);
+        assert_eq!(after[3], 255);
+        assert!(after[..3].iter().all(|&v| v.abs_diff(mid) <= 3), "{mode}: {after:?}");
     }
-    s.adjust_gradient_map(stops,1.);assert_eq!(pixel(&s,50,50),legacy);
-    s.adjust_end(false);assert_eq!(pixel(&s,50,50),before);
+    s.adjust_gradient_map(stops, 1.);
+    assert_eq!(pixel(&s, 50, 50), legacy);
+    s.adjust_end(false);
+    assert_eq!(pixel(&s, 50, 50), before);
 }
 
 #[test]
@@ -14988,67 +15032,68 @@ fn a_brush_paints_with_a_shape_of_the_users_own_and_keeps_it() {
 
 #[test]
 fn procedural_tip_native_owner_refusal_cancel_and_library_roundtrip() {
-    use crate::procedural_tip::{TipFamily,TipRecipe};
     use crate::SourceKind::Shape;
+    use crate::procedural_tip::{TipFamily, TipRecipe};
     use std::sync::Arc;
-    let s=CanvasSession::new(128,128);
+    let s = CanvasSession::new(128, 128);
     assert!(s.studio_native_tip_owner().is_none());
     s.studio_begin();
-    let initial=s.studio_source_picture(Shape);
-    let owner=s.studio_native_tip_owner().expect("native ordinary brush");
-    let mask=TipRecipe::new(TipFamily::SplitChisel,55,75).unwrap().raster();
-    let foreign=CanvasSession::new(128,128);
+    let initial = s.studio_source_picture(Shape);
+    let owner = s.studio_native_tip_owner().expect("native ordinary brush");
+    let mask = TipRecipe::new(TipFamily::SplitChisel, 55, 75).unwrap().raster();
+    let foreign = CanvasSession::new(128, 128);
     foreign.studio_begin();
-    assert!(!foreign.apply_studio_native_tip(&owner,mask.clone()));
+    assert!(!foreign.apply_studio_native_tip(&owner, mask.clone()));
     foreign.studio_end(false);
-    assert!(!s.apply_studio_native_tip(&owner,vec![255;10]));
-    assert_eq!(s.studio_source_picture(Shape),initial);
+    assert!(!s.apply_studio_native_tip(&owner, vec![255; 10]));
+    assert_eq!(s.studio_source_picture(Shape), initial);
     // The unchanged original brush is preserved until an actual accept, and a changed
     // exact baseline makes the prospective source receipt stale.
-    s.set_studio_setting("spacing".to_owned(),0.73);
-    assert!(!s.apply_studio_native_tip(&owner,mask.clone()));
-    assert_eq!(s.studio_source_picture(Shape),initial);
+    s.set_studio_setting("spacing".to_owned(), 0.73);
+    assert!(!s.apply_studio_native_tip(&owner, mask.clone()));
+    assert_eq!(s.studio_source_picture(Shape), initial);
     s.studio_end(false);
-    assert!(!s.apply_studio_native_tip(&owner,mask.clone()));
+    assert!(!s.apply_studio_native_tip(&owner, mask.clone()));
     s.studio_begin();
-    let fresh=s.studio_native_tip_owner().unwrap();
-    assert!(s.apply_studio_native_tip(&fresh,mask.clone()));
-    assert_eq!(s.studio_source_picture(Shape),mask);
-    assert!(!s.apply_studio_native_tip(&fresh,mask.clone()));
+    let fresh = s.studio_native_tip_owner().unwrap();
+    assert!(s.apply_studio_native_tip(&fresh, mask.clone()));
+    assert_eq!(s.studio_source_picture(Shape), mask);
+    assert!(!s.apply_studio_native_tip(&fresh, mask.clone()));
     s.studio_end(false);
     s.studio_begin();
-    assert_eq!(s.studio_source_picture(Shape),initial);
-    let fresh=s.studio_native_tip_owner().unwrap();
-    assert!(s.apply_studio_native_tip(&fresh,mask.clone()));
+    assert_eq!(s.studio_source_picture(Shape), initial);
+    let fresh = s.studio_native_tip_owner().unwrap();
+    assert!(s.apply_studio_native_tip(&fresh, mask.clone()));
     s.studio_end(true);
-    let saved=s.saved_brush_library();
-    let t=CanvasSession::new(128,128);
+    let saved = s.saved_brush_library();
+    let t = CanvasSession::new(128, 128);
     assert!(t.load_brush_library(saved));
     t.studio_begin();
-    assert_eq!(t.studio_source_picture(Shape),mask);
+    assert_eq!(t.studio_source_picture(Shape), mask);
     t.studio_end(false);
 
     // Ordinary editor ownership cannot be used to claim that an outside engine obeys
     // our native shape. Real outside-brush metadata disqualifies the exact studio owner,
     // even with the plugin unavailable. The existing fallback route is not rewritten.
-    let refused=CanvasSession::new(64,64);
+    let refused = CanvasSession::new(64, 64);
     {
-        let mut st=refused.shared.lock();
-        let at=st.brush_ref(st.tool);
-        st.library[at.0].brushes[at.1].engine=Some(menrva_engine::brush::OutsideBrush {
-            engine:"test.unavailable".into(),data:Arc::from([1u8,2,3].as_slice()),
+        let mut st = refused.shared.lock();
+        let at = st.brush_ref(st.tool);
+        st.library[at.0].brushes[at.1].engine = Some(menrva_engine::brush::OutsideBrush {
+            engine: "test.unavailable".into(),
+            data: Arc::from([1u8, 2, 3].as_slice()),
         });
     }
     refused.studio_begin();
     assert!(refused.studio_native_tip_owner().is_none());
     refused.studio_end(false);
-    let dual=CanvasSession::new(64,64);
+    let dual = CanvasSession::new(64, 64);
     {
-        let mut st=dual.shared.lock();
-        let at=st.brush_ref(st.tool);
-        let brush=&mut st.library[at.0].brushes[at.1];
-        let second=brush.clone();
-        brush.secondary=Some(Box::new(second));
+        let mut st = dual.shared.lock();
+        let at = st.brush_ref(st.tool);
+        let brush = &mut st.library[at.0].brushes[at.1];
+        let second = brush.clone();
+        brush.secondary = Some(Box::new(second));
     }
     dual.studio_begin();
     assert!(dual.studio_native_tip_owner().is_none());
@@ -15057,162 +15102,206 @@ fn procedural_tip_native_owner_refusal_cancel_and_library_roundtrip() {
 
 #[test]
 fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
-    use crate::procedural_tip::{TipFamily,TipRecipe};
     use crate::SourceKind::Shape;
-    let Some(s)=session(256,256) else { return eprintln!("procedural native witness SKIPPED: no headless GPU"); };
-    let (set,index)=library_brush(&s,|b|b.name=="Round Brush" && b.engine.is_none() && b.secondary.is_none())
+    use crate::procedural_tip::{TipFamily, TipRecipe};
+    let Some(s) = session(256, 256) else {
+        return eprintln!("procedural native witness SKIPPED: no headless GPU");
+    };
+    let (set, index) = library_brush(&s, |b| b.name == "Round Brush" && b.engine.is_none() && b.secondary.is_none())
         .expect("ordinary native Round Brush");
-    assert!(s.select_brush(set,index));
-    s.set_color(0.0,0.0,0.0);
+    assert!(s.select_brush(set, index));
+    s.set_color(0.0, 0.0, 0.0);
     s.set_brush_opacity(1.0);
     s.set_brush_size(0.45);
-    let mut previews=Vec::new();
-    let mut marks=Vec::new();
-    for (i,family) in TipFamily::ALL.into_iter().enumerate() {
+    let mut previews = Vec::new();
+    let mut marks = Vec::new();
+    for (i, family) in TipFamily::ALL.into_iter().enumerate() {
         s.studio_begin();
-        let owner=s.studio_native_tip_owner().unwrap();
-        let mask=TipRecipe::new(family,60,70).unwrap().raster();
-        assert!(s.apply_studio_native_tip(&owner,mask.clone()));
-        assert_eq!(s.studio_source_picture(Shape),mask);
+        let owner = s.studio_native_tip_owner().unwrap();
+        let mask = TipRecipe::new(family, 60, 70).unwrap().raster();
+        assert!(s.apply_studio_native_tip(&owner, mask.clone()));
+        assert_eq!(s.studio_source_picture(Shape), mask);
         // Genuine native studio renderer, not the workshop's grayscale tip image.
-        let preview=s.studio_preview(530,162).expect("native Studio sample").rgba;
-        assert!(preview.chunks_exact(4).filter(|p| p[3]>0).count()>50);
+        let preview = s.studio_preview(530, 162).expect("native Studio sample").rgba;
+        assert!(preview.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
         previews.push(preview);
         s.studio_end(true);
-        let layer=s.add_layer();
-        s.stroke_begin(PointerKind::Finger,vec![sample(128.0,128.0,100.0*i as f64)]);
+        let layer = s.add_layer();
+        s.stroke_begin(PointerKind::Finger, vec![sample(128.0, 128.0, 100.0 * i as f64)]);
         s.stroke_end(vec![]);
-        let rgba=s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
-        let alpha:Vec<_>=rgba.chunks_exact(4).map(|p|p[3]).collect();
-        let covered=alpha.iter().filter(|&&a|a>32).count();
-        assert!(covered>20,"actual admitted selected mark: {family:?}, {covered}");
-        assert_eq!(alpha[0],0);
-        println!("actual procedural tip {family:?}: {covered} canvas alpha>32; {} native Studio preview alpha>0", previews.last().unwrap().chunks_exact(4).filter(|p|p[3]>0).count());
+        let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
+        let alpha: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+        let covered = alpha.iter().filter(|&&a| a > 32).count();
+        assert!(covered > 20, "actual admitted selected mark: {family:?}, {covered}");
+        assert_eq!(alpha[0], 0);
+        println!(
+            "actual procedural tip {family:?}: {covered} canvas alpha>32; {} native Studio preview alpha>0",
+            previews.last().unwrap().chunks_exact(4).filter(|p| p[3] > 0).count()
+        );
         marks.push(alpha);
     }
     for i in 0..marks.len() {
-        for j in i+1..marks.len() {
-            assert_ne!(marks[i],marks[j],"genuinely different native canvas marks");
-            assert_ne!(previews[i],previews[j],"genuinely different actual Studio previews");
+        for j in i + 1..marks.len() {
+            assert_ne!(marks[i], marks[j], "genuinely different native canvas marks");
+            assert_ne!(previews[i], previews[j], "genuinely different actual Studio previews");
         }
     }
-    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
 }
 
 #[test]
-fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_undo(){
-    use menrva_engine::{document::LayerId,brushfile};
-    let Some(s)=session(320,320) else{return eprintln!("skipped: issue64 actual pen GPU unavailable");};
-    let (set,index)=library_brush(&s,|b| b.name=="Round Pen"&&b.round_tip()
-        &&b.grain.image.is_none()&&b.grain.source.is_none()
-        &&b.engine.is_none()&&b.secondary.is_none()).expect("stock actual grainless Round Pen");
-    assert!(s.select_brush(set,index));
-    let brush=s.shared.lock().brush(ToolKind::Paint).clone();
-    assert_eq!(brush.setting("tilt_bleed"),0.0,"ordinary pressure-only repro");
+fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_undo() {
+    use menrva_engine::{brushfile, document::LayerId};
+    let Some(s) = session(320, 320) else {
+        return eprintln!("skipped: issue64 actual pen GPU unavailable");
+    };
+    let (set, index) = library_brush(&s, |b| {
+        b.name == "Round Pen"
+            && b.round_tip()
+            && b.grain.image.is_none()
+            && b.grain.source.is_none()
+            && b.engine.is_none()
+            && b.secondary.is_none()
+    })
+    .expect("stock actual grainless Round Pen");
+    assert!(s.select_brush(set, index));
+    let brush = s.shared.lock().brush(ToolKind::Paint).clone();
+    assert_eq!(brush.setting("tilt_bleed"), 0.0, "ordinary pressure-only repro");
     s.set_brush_size(brush.slider_at(20.0).expect("ordinary stock size range"));
-    s.set_brush_opacity(1.0);s.set_color(0.0,0.0,0.0);
-    let draw=|x:f32,y:f32,dx:f32,n:u32,p:f32,time:f64|{
-        let points:Vec<_>=(0..n).map(|i|{
-            let t=i as f32/(n-1) as f32;
-            PenSample{pressure:p,..sample(x+dx*t,y,time+8.0*f64::from(i))}
-        }).collect();
-        s.stroke_begin(PointerKind::Stylus,points[..1].to_vec());
-        for point in &points[1..]{s.stroke_add(vec![*point]);}
+    s.set_brush_opacity(1.0);
+    s.set_color(0.0, 0.0, 0.0);
+    let draw = |x: f32, y: f32, dx: f32, n: u32, p: f32, time: f64| {
+        let points: Vec<_> = (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32;
+                PenSample { pressure: p, ..sample(x + dx * t, y, time + 8.0 * f64::from(i)) }
+            })
+            .collect();
+        s.stroke_begin(PointerKind::Stylus, points[..1].to_vec());
+        for point in &points[1..] {
+            s.stroke_add(vec![*point]);
+        }
         s.stroke_end(vec![]);
     };
-    let experiment=|amount:f32,protect:bool|{
+    let experiment = |amount: f32, protect: bool| {
         s.studio_begin();
-        s.set_studio_setting("pressure_bleed".into(),amount);
-        s.set_studio_setting("pressure_bleed_preserve".into(),if protect{1.0}else{0.0});
+        s.set_studio_setting("pressure_bleed".into(), amount);
+        s.set_studio_setting("pressure_bleed_preserve".into(), if protect { 1.0 } else { 0.0 });
         s.studio_end(true);
-        let id=LayerId(s.add_layer());assert_ne!(id.0,0);
+        let id = LayerId(s.add_layer());
+        assert_ne!(id.0, 0);
         // Reporter specified sample counts and pressures, not x/y or sample times.
         // Original declared test fixture: eight grainless taps (3 samples),
         // eight short 11-sample dabs at 0.1..0.94 pressure, long stroke control,
         // and independent constant-full-pressure 3-sample tap on its own row.
-        let mut at=0.0;
-        for i in 0..8{
-            let p=0.1+0.84*i as f32/7.0;
-            let x=25.0+38.0*i as f32;
-            draw(x,32.0,0.0,3,p,at);at+=300.0;
-            draw(x-5.0,112.0,10.0,11,p,at);at+=300.0;
+        let mut at = 0.0;
+        for i in 0..8 {
+            let p = 0.1 + 0.84 * i as f32 / 7.0;
+            let x = 25.0 + 38.0 * i as f32;
+            draw(x, 32.0, 0.0, 3, p, at);
+            at += 300.0;
+            draw(x - 5.0, 112.0, 10.0, 11, p, at);
+            at += 300.0;
         }
-        draw(24.0,196.0,272.0,41,0.5,at);at+=500.0;
-        draw(160.0,276.0,0.0,3,1.0,at);
-        let rgba=s.shared.lock().layer_pixels(id).expect("actual committed native paint");
-        let total=|lo:usize,hi:usize|rgba[(lo*320*4)..(hi*320*4)].chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
-        let sums=[total(0,72),total(72,152),total(152,236)];
-        let full=rgba[(236*320*4)..].to_vec();
-        assert!(sums.iter().all(|&n|n>0)&&full.chunks_exact(4).any(|p|p[3]>0));
-        assert!(s.delete_layer(id.0),"leave one ordinary active layer");
-        (sums,full)
+        draw(24.0, 196.0, 272.0, 41, 0.5, at);
+        at += 500.0;
+        draw(160.0, 276.0, 0.0, 3, 1.0, at);
+        let rgba = s.shared.lock().layer_pixels(id).expect("actual committed native paint");
+        let total = |lo: usize, hi: usize| {
+            rgba[(lo * 320 * 4)..(hi * 320 * 4)].chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>()
+        };
+        let sums = [total(0, 72), total(72, 152), total(152, 236)];
+        let full = rgba[(236 * 320 * 4)..].to_vec();
+        assert!(sums.iter().all(|&n| n > 0) && full.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(s.delete_layer(id.0), "leave one ordinary active layer");
+        (sums, full)
     };
-    let reference=experiment(0.0,false);
-    let legacy=experiment(0.1,false);
-    let gentle=experiment(0.1,true);
-    let middle=experiment(0.5,true);
-    let strong=experiment(1.0,true);
-    assert!(legacy.0[0]<reference.0[0]&&gentle.0[0]>legacy.0[0],
-        "actual reporter-shaped small-bleed tap loss and better protected tap: {:?} {:?} {:?}",reference.0,legacy.0,gentle.0);
-    for (a,b) in [(&reference,&gentle),(&gentle,&middle),(&middle,&strong)] {
-        assert!(a.0.iter().zip(b.0).all(|(&before,after)|before>=after),
-            "more protected bleed must not add paint: {:?} {:?}",a.0,b.0);
+    let reference = experiment(0.0, false);
+    let legacy = experiment(0.1, false);
+    let gentle = experiment(0.1, true);
+    let middle = experiment(0.5, true);
+    let strong = experiment(1.0, true);
+    assert!(
+        legacy.0[0] < reference.0[0] && gentle.0[0] > legacy.0[0],
+        "actual reporter-shaped small-bleed tap loss and better protected tap: {:?} {:?} {:?}",
+        reference.0,
+        legacy.0,
+        gentle.0
+    );
+    for (a, b) in [(&reference, &gentle), (&gentle, &middle), (&middle, &strong)] {
+        assert!(
+            a.0.iter().zip(b.0).all(|(&before, after)| before >= after),
+            "more protected bleed must not add paint: {:?} {:?}",
+            a.0,
+            b.0
+        );
     }
-    for run in [&gentle,&middle,&strong]{assert_eq!(run.1,reference.1,"full-pressure tap exactly unchanged");}
-    eprintln!("ISSUE64 actual native tap/dab/long darkness {:?} legacy .1 {:?} protected .1 {:?} .5 {:?} 1 {:?}",reference.0,legacy.0,gentle.0,middle.0,strong.0);
+    for run in [&gentle, &middle, &strong] {
+        assert_eq!(run.1, reference.1, "full-pressure tap exactly unchanged");
+    }
+    eprintln!(
+        "ISSUE64 actual native tap/dab/long darkness {:?} legacy .1 {:?} protected .1 {:?} .5 {:?} 1 {:?}",
+        reference.0, legacy.0, gentle.0, middle.0, strong.0
+    );
     // The actual brush setting is persisted through native library and portable
     // brush file, not only in the live shader. Studio Cancel preserves the kept mode.
-    let kept=s.saved_brush_library();
-    let reopened=CanvasSession::new(64,64);
+    let kept = s.saved_brush_library();
+    let reopened = CanvasSession::new(64, 64);
     assert!(reopened.load_brush_library(kept));
-    assert!(reopened.select_brush(set,index));
+    assert!(reopened.select_brush(set, index));
     reopened.studio_begin();
-    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]),vec![1.0]);
-    reopened.set_studio_setting("pressure_bleed_preserve".into(),0.0);
-    reopened.studio_end(false);reopened.studio_begin();
-    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]),vec![1.0]);
+    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]), vec![1.0]);
+    reopened.set_studio_setting("pressure_bleed_preserve".into(), 0.0);
     reopened.studio_end(false);
-    let file=brushfile::read(&s.brush_as_file(set,index).unwrap()).unwrap();
-    assert!(file.settings.iter().any(|(k,v)|k=="pressure_bleed_preserve"&&*v==1.0));
-    let id=LayerId(s.add_layer());
-    let empty=s.shared.lock().layer_pixels(id).unwrap();
-    draw(160.0,160.0,0.0,3,0.7,0.0);
-    assert_ne!(s.shared.lock().layer_pixels(id).unwrap(),empty);
+    reopened.studio_begin();
+    assert_eq!(reopened.studio_settings(vec!["pressure_bleed_preserve".into()]), vec![1.0]);
+    reopened.studio_end(false);
+    let file = brushfile::read(&s.brush_as_file(set, index).unwrap()).unwrap();
+    assert!(file.settings.iter().any(|(k, v)| k == "pressure_bleed_preserve" && *v == 1.0));
+    let id = LayerId(s.add_layer());
+    let empty = s.shared.lock().layer_pixels(id).unwrap();
+    draw(160.0, 160.0, 0.0, 3, 0.7, 0.0);
+    assert_ne!(s.shared.lock().layer_pixels(id).unwrap(), empty);
     assert!(s.undo().is_some());
-    assert_eq!(s.shared.lock().layer_pixels(id).unwrap(),empty);
-    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+    assert_eq!(s.shared.lock().layer_pixels(id).unwrap(), empty);
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
 }
 
 #[test]
-fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation(){
-    use crate::stroke_lab::{Scenario,Error};
-    let Some(s)=session(128,128) else{return eprintln!("stroke lab actual GPU witness skipped");};
-    let (set,index)=library_brush(&s,|b| b.name=="Round Brush"&&b.engine.is_none()&&b.secondary.is_none()).unwrap();
-    assert!(s.select_brush(set,index));
-    assert!(matches!(s.studio_stroke_lab(Scenario::Uniform,32),Err(Error::NoStudio)));
+fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation() {
+    use crate::stroke_lab::{Error, Scenario};
+    let Some(s) = session(128, 128) else {
+        return eprintln!("stroke lab actual GPU witness skipped");
+    };
+    let (set, index) =
+        library_brush(&s, |b| b.name == "Round Brush" && b.engine.is_none() && b.secondary.is_none()).unwrap();
+    assert!(s.select_brush(set, index));
+    assert!(matches!(s.studio_stroke_lab(Scenario::Uniform, 32), Err(Error::NoStudio)));
     s.studio_begin();
-    let library=s.saved_brush_library();
-    let before=s.studio_stroke_lab(Scenario::Uniform,32).expect("actual paired native preview");
+    let library = s.saved_brush_library();
+    let before = s.studio_stroke_lab(Scenario::Uniform, 32).expect("actual paired native preview");
     assert!(before.same_final_stamps);
-    assert_eq!(before.original.dabs,before.current.dabs);
-    assert!(before.original.image.rgba.chunks_exact(4).filter(|p|p[3]>0).count()>50);
-    assert!(before.current.image.rgba.chunks_exact(4).filter(|p|p[3]>0).count()>50);
-    assert_eq!(s.saved_brush_library(),library);
-    let doc_before=s.shared.lock().doc.clone();
-    s.set_studio_setting("spacing".into(),0.9);
-    let edited=s.saved_brush_library();
-    let after=s.studio_stroke_lab(Scenario::Uniform,32).expect("actual edited native preview");
-    assert_eq!(after.original.dabs,before.original.dabs);
+    assert_eq!(before.original.dabs, before.current.dabs);
+    assert!(before.original.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+    assert!(before.current.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+    assert_eq!(s.saved_brush_library(), library);
+    let doc_before = s.shared.lock().doc.clone();
+    s.set_studio_setting("spacing".into(), 0.9);
+    let edited = s.saved_brush_library();
+    let after = s.studio_stroke_lab(Scenario::Uniform, 32).expect("actual edited native preview");
+    assert_eq!(after.original.dabs, before.original.dabs);
     assert!(!after.same_final_stamps);
-    assert_ne!(after.original.summary.dabs,after.current.summary.dabs);
-    assert_ne!(after.original.image.rgba,after.current.image.rgba);
-    assert_eq!(s.saved_brush_library(),edited);
-    assert_eq!(s.shared.lock().doc,doc_before);
+    assert_ne!(after.original.summary.dabs, after.current.summary.dabs);
+    assert_ne!(after.original.image.rgba, after.current.image.rgba);
+    assert_eq!(s.saved_brush_library(), edited);
+    assert_eq!(s.shared.lock().doc, doc_before);
     assert!(!s.info().can_undo);
-    println!("actual stroke lab {} vs {} final dabs, native render {}×{}",
-        after.original.summary.dabs,after.current.summary.dabs,after.current.image.width,after.current.image.height);
+    println!(
+        "actual stroke lab {} vs {} final dabs, native render {}×{}",
+        after.original.summary.dabs, after.current.summary.dabs, after.current.image.width, after.current.image.height
+    );
     s.studio_end(false);
-    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(),0);
+    assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
 }
 
 #[test]
@@ -18265,49 +18354,86 @@ fn a_layered_psd_comes_in_as_an_artwork() {
 #[test]
 fn psd_imported_group_opacity_and_blend_render_on_native_reopen_without_flattening() {
     use menrva_engine::document::BlendMode;
-    use menrva_engine::formats::{PsdKind,PsdLayer,psd};
-    let gpu=headless_gpu().expect("native GPU required for imported group compositing");
-    let root=std::env::temp_dir().join(format!("menrva-psd-group-composite-{}",std::process::id()));
-    let _=std::fs::remove_dir_all(&root);
+    use menrva_engine::formats::{PsdKind, PsdLayer, psd};
+    let gpu = headless_gpu().expect("native GPU required for imported group compositing");
+    let root = std::env::temp_dir().join(format!("menrva-psd-group-composite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let (w,h)=(32,32);
-    let mut red=[255,0,0,255].repeat((w*h) as usize);
-    red[..4].copy_from_slice(&[0,0,255,255]); // retain an actual paint base, not background promotion
-    let grey=[128,128,128,255].repeat((w*h) as usize);
-    let half=128.0/255.0;
-    for (n,(group_mode,opacity,child_mode,expected)) in [
-        (BlendMode::Normal,1.0,BlendMode::Multiply,[128,0,0,255]), // writer emits true pass-through
-        (BlendMode::Multiply,half,BlendMode::Normal,[191,0,0,255]), // isolated group multiplies once
-        (BlendMode::Normal,half,BlendMode::Multiply,[191,64,64,255]), // isolated group fades once
-    ].into_iter().enumerate() {
-        let layers=[
-            PsdLayer{name:"Folder",kind:PsdKind::GroupStart{open:true},opacity,visible:true,blend:group_mode,clipped:false},
-            PsdLayer{name:"Child",kind:PsdKind::Pixels{rgba:&grey,mask:None},opacity:1.0,visible:true,blend:child_mode,clipped:false},
-            PsdLayer{name:"",kind:PsdKind::GroupEnd,opacity:1.0,visible:true,blend:BlendMode::Normal,clipped:false},
-            PsdLayer{name:"Base",kind:PsdKind::Pixels{rgba:&red,mask:None},opacity:1.0,visible:true,blend:BlendMode::Normal,clipped:false},
+    let (w, h) = (32, 32);
+    let mut red = [255, 0, 0, 255].repeat((w * h) as usize);
+    red[..4].copy_from_slice(&[0, 0, 255, 255]); // retain an actual paint base, not background promotion
+    let grey = [128, 128, 128, 255].repeat((w * h) as usize);
+    let half = 128.0 / 255.0;
+    for (n, (group_mode, opacity, child_mode, expected)) in [
+        (BlendMode::Normal, 1.0, BlendMode::Multiply, [128, 0, 0, 255]), // writer emits true pass-through
+        (BlendMode::Multiply, half, BlendMode::Normal, [191, 0, 0, 255]), // isolated group multiplies once
+        (BlendMode::Normal, half, BlendMode::Multiply, [191, 64, 64, 255]), // isolated group fades once
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let layers = [
+            PsdLayer {
+                name: "Folder",
+                kind: PsdKind::GroupStart { open: true },
+                opacity,
+                visible: true,
+                blend: group_mode,
+                clipped: false,
+            },
+            PsdLayer {
+                name: "Child",
+                kind: PsdKind::Pixels { rgba: &grey, mask: None },
+                opacity: 1.0,
+                visible: true,
+                blend: child_mode,
+                clipped: false,
+            },
+            PsdLayer {
+                name: "",
+                kind: PsdKind::GroupEnd,
+                opacity: 1.0,
+                visible: true,
+                blend: BlendMode::Normal,
+                clipped: false,
+            },
+            PsdLayer {
+                name: "Base",
+                kind: PsdKind::Pixels { rgba: &red, mask: None },
+                opacity: 1.0,
+                visible: true,
+                blend: BlendMode::Normal,
+                clipped: false,
+            },
         ];
-        let bytes=psd(w,h,72.0,&[],&layers,&red,None);
-        let read=menrva_engine::psd::open(bytes.as_slice()).unwrap();
+        let bytes = psd(w, h, 72.0, &[], &layers, &red, None);
+        let read = menrva_engine::psd::open(bytes.as_slice()).unwrap();
         assert!(read.composition_approximations().is_empty());
-        let path=root.join(format!("{n}.psd"));
-        let art=root.join(format!("art-{n}"));
-        std::fs::write(&path,&bytes).unwrap();
-        assert_eq!(crate::project::import_psd(path.to_string_lossy().into_owned(),
-            art.to_string_lossy().into_owned(),format!("Group {n}")),crate::project::PsdOutcome::Imported);
-        assert_eq!(std::fs::read(&path).unwrap(),bytes);
-        let s=opened_shown(&art.to_string_lossy(),w,true,&gpu);
-        let info=s.layers();
-        assert_eq!(info.len(),3,"editable group and two paint layers");
-        let group=info.iter().find(|l|l.name=="Folder").unwrap();
-        let child=info.iter().find(|l|l.name=="Child").unwrap();
-        assert_eq!(group.kind,crate::layers::LayerType::Group);
-        assert_eq!((group.blend,group.opacity),(group_mode.id(),opacity));
-        assert_eq!((child.blend,child.opacity,child.parent),(child_mode.id(),1.0,Some(group.id)));
-        let actual=pixel(&s,16,16);
-        assert!(actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=2),"{n}: {actual:?} vs {expected:?}");
+        let path = root.join(format!("{n}.psd"));
+        let art = root.join(format!("art-{n}"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            crate::project::import_psd(
+                path.to_string_lossy().into_owned(),
+                art.to_string_lossy().into_owned(),
+                format!("Group {n}")
+            ),
+            crate::project::PsdOutcome::Imported
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let s = opened_shown(&art.to_string_lossy(), w, true, &gpu);
+        let info = s.layers();
+        assert_eq!(info.len(), 3, "editable group and two paint layers");
+        let group = info.iter().find(|l| l.name == "Folder").unwrap();
+        let child = info.iter().find(|l| l.name == "Child").unwrap();
+        assert_eq!(group.kind, crate::layers::LayerType::Group);
+        assert_eq!((group.blend, group.opacity), (group_mode.id(), opacity));
+        assert_eq!((child.blend, child.opacity, child.parent), (child_mode.id(), 1.0, Some(group.id)));
+        let actual = pixel(&s, 16, 16);
+        assert!(actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2), "{n}: {actual:?} vs {expected:?}");
         drop(s);
     }
-    let _=std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -19459,34 +19585,49 @@ lines gj"
 }
 
 #[test]
-fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint(){
-    use menrva_engine::{geom::Vec2,stroke::Stamp};
-    use menrva_gpu::{StrokeStyle,StrokeTool};
-    let Some(s)=session(96,96)else{return eprintln!("skipped full native source trim");};
-    let source:Vec<u8>=(0..256*256).map(|i|if (i%256/11+i/256/17)%2==0{255}else{80}).collect();
-    let(layer,before,bytes,steps)={
-        let mut st=s.shared.lock();let st=&mut *st;let id=st.doc.current();
-        let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
-        let mut style=StrokeStyle::new(StrokeTool::Paint,[0.0;3],1.);
-        style.grain_depth=1.;style.grain_scale=44.;
-        c.use_full_shape(g,&mut style,601,256,&source);
-        c.use_full_grain(g,&mut style,602,256,&source);
-        c.begin_stroke(id,style);c.add_stamps(&[Stamp::round(Vec2::new(48.,48.),20.,1.)]);c.end_stroke();
-        c.render_finished(g,&mut st.doc);
-        let pixels=c.read_layer(g,id).unwrap();assert!(pixels.chunks_exact(4).any(|p|p[3]>0));
-        (id,pixels,c.full_image_bytes(),c.steps_made())
+fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint() {
+    use menrva_engine::{geom::Vec2, stroke::Stamp};
+    use menrva_gpu::{StrokeStyle, StrokeTool};
+    let Some(s) = session(96, 96) else {
+        return eprintln!("skipped full native source trim");
     };
-    assert!(bytes>0);
+    let source: Vec<u8> =
+        (0..256 * 256).map(|i| if (i % 256 / 11 + i / 256 / 17) % 2 == 0 { 255 } else { 80 }).collect();
+    let (layer, before, bytes, steps) = {
+        let mut st = s.shared.lock();
+        let st = &mut *st;
+        let id = st.doc.current();
+        let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        let mut style = StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.);
+        style.grain_depth = 1.;
+        style.grain_scale = 44.;
+        c.use_full_shape(g, &mut style, 601, 256, &source);
+        c.use_full_grain(g, &mut style, 602, 256, &source);
+        c.begin_stroke(id, style);
+        c.add_stamps(&[Stamp::round(Vec2::new(48., 48.), 20., 1.)]);
+        c.end_stroke();
+        c.render_finished(g, &mut st.doc);
+        let pixels = c.read_layer(g, id).unwrap();
+        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        (id, pixels, c.full_image_bytes(), c.steps_made())
+    };
+    assert!(bytes > 0);
     s.trim_memory();
-    let mut st=s.shared.lock();let st=&mut *st;
-    let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
-    assert_eq!(c.full_images_held(),(0,0),"actual public memory trim releases dormant full sources");
-    assert_eq!(c.full_image_bytes(),0);
-    assert_eq!(c.steps_made(),steps);
-    c.render_finished(g,&mut st.doc);assert_eq!(c.read_layer(g,layer).unwrap(),before);
-    c.undo();c.render_finished(g,&mut st.doc);assert!(c.read_layer(g,layer).unwrap().iter().all(|&v|v==0));
-    c.redo();c.render_finished(g,&mut st.doc);assert_eq!(c.read_layer(g,layer).unwrap(),before);
-    assert_eq!(g.errors(),0);
+    let mut st = s.shared.lock();
+    let st = &mut *st;
+    let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    assert_eq!(c.full_images_held(), (0, 0), "actual public memory trim releases dormant full sources");
+    assert_eq!(c.full_image_bytes(), 0);
+    assert_eq!(c.steps_made(), steps);
+    c.render_finished(g, &mut st.doc);
+    assert_eq!(c.read_layer(g, layer).unwrap(), before);
+    c.undo();
+    c.render_finished(g, &mut st.doc);
+    assert!(c.read_layer(g, layer).unwrap().iter().all(|&v| v == 0));
+    c.redo();
+    c.render_finished(g, &mut st.doc);
+    assert_eq!(c.read_layer(g, layer).unwrap(), before);
+    assert_eq!(g.errors(), 0);
     eprintln!("actual CanvasSession trim released {bytes} cached texture bytes, pixels+history exact");
 }
 
@@ -21988,29 +22129,29 @@ fn merging_down_keeps_only_where_the_upper_layer_is_painted() {
 }
 
 #[test]
-fn native_group_mode_and_opacity_composite_once_not_child_mutation(){
+fn native_group_mode_and_opacity_composite_once_not_child_mutation() {
     use menrva_engine::document::BlendMode;
-    let s=session(32,32).expect("native GPU required for real compositing");
-    let bottom=s.layers()[0].id;
-    s.set_color(1.0,0.0,0.0);
+    let s = session(32, 32).expect("native GPU required for real compositing");
+    let bottom = s.layers()[0].id;
+    s.set_color(1.0, 0.0, 0.0);
     assert!(s.fill_layer(bottom));
-    let grey=s.add_layer();
-    s.set_color(0.5,0.5,0.5);
+    let grey = s.add_layer();
+    s.set_color(0.5, 0.5, 0.5);
     assert!(s.fill_layer(grey));
-    let group=s.group_picked();
-    assert_ne!(group,0);
-    assert!(s.set_layer_opacity(group,0.5,true));
-    let before=pixel(&s,16,16);
-    assert!(before[0].abs_diff(192)<=2 && before[1].abs_diff(64)<=2 && before[2].abs_diff(64)<=2,"{before:?}");
-    assert!(s.set_layer_blend(group,BlendMode::Multiply.id()));
-    let after=pixel(&s,16,16);
-    assert!(after[0].abs_diff(192)<=2 && after[1]<=2 && after[2]<=2,"{after:?}");
-    let child=s.layers().into_iter().find(|l|l.id==grey).unwrap();
-    assert_eq!((child.opacity,child.blend,child.parent),(1.0,BlendMode::Normal.id(),Some(group)));
+    let group = s.group_picked();
+    assert_ne!(group, 0);
+    assert!(s.set_layer_opacity(group, 0.5, true));
+    let before = pixel(&s, 16, 16);
+    assert!(before[0].abs_diff(192) <= 2 && before[1].abs_diff(64) <= 2 && before[2].abs_diff(64) <= 2, "{before:?}");
+    assert!(s.set_layer_blend(group, BlendMode::Multiply.id()));
+    let after = pixel(&s, 16, 16);
+    assert!(after[0].abs_diff(192) <= 2 && after[1] <= 2 && after[2] <= 2, "{after:?}");
+    let child = s.layers().into_iter().find(|l| l.id == grey).unwrap();
+    assert_eq!((child.opacity, child.blend, child.parent), (1.0, BlendMode::Normal.id(), Some(group)));
     s.undo();
-    assert_eq!(pixel(&s,16,16),before);
+    assert_eq!(pixel(&s, 16, 16), before);
     s.redo();
-    assert_eq!(pixel(&s,16,16),after);
+    assert_eq!(pixel(&s, 16, 16), after);
 }
 
 #[test]
@@ -28251,119 +28392,138 @@ fn framed(s: &CanvasSession, texture: &menrva_gpu::wgpu::Texture, gpu: &menrva_g
 fn signed_view_navigation_prerequisite_frames_pick_point_input_and_keeps_artwork() {
     use menrva_engine::geom::Vec2;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-    let Some(gpu)=headless_gpu() else {
+    let Some(gpu) = headless_gpu() else {
         eprintln!("SIGNED VIEW OWNER SKIPPED: no headless GPU");
         return;
     };
-    let side=200;
+    let side = 200;
     // An imported asymmetric picture, not a raw texture or a synthetic display mock.
-    let rgba:Vec<u8>=(0..100*100).flat_map(|i|{
-        let (x,y)=(i%100,i/100);
-        if x<40 && (y<33 || x<15) { [255,0,0,255] }
-        else if x>65 && y<30 { [0,0,255,255] }
-        else { [255;4] }
-    }).collect();
-    let s=CanvasSession::from_image(crate::layers::ThumbnailImage{width:100,height:100,rgba},"Mirror owner proof".to_owned());
+    let rgba: Vec<u8> = (0..100 * 100)
+        .flat_map(|i| {
+            let (x, y) = (i % 100, i / 100);
+            if x < 40 && (y < 33 || x < 15) {
+                [255, 0, 0, 255]
+            } else if x > 65 && y < 30 {
+                [0, 0, 255, 255]
+            } else {
+                [255; 4]
+            }
+        })
+        .collect();
+    let s = CanvasSession::from_image(
+        crate::layers::ThumbnailImage { width: 100, height: 100, rgba },
+        "Mirror owner proof".to_owned(),
+    );
     s.use_gpu(gpu.clone());
-    s.show_in(side,side);
-    let (texture,frame_gpu)=frame_target(&s,side);
-    let at=|image:&[u8],x:usize,y:usize|image[(y*side as usize+x)*4..(y*side as usize+x)*4+4].to_vec();
-    let original=framed(&s,&texture,&frame_gpu,side);
-    assert_eq!(at(&original,50,20),[255,0,0,255]);
-    assert_eq!(at(&original,150,20),[0,0,255,255]);
-    let before=s.info().can_undo;
-    let turns=s.shown_turns();
-    let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir=std::env::temp_dir().join(format!("procraft-signed-view-{}-{nonce}",std::process::id()));
+    s.show_in(side, side);
+    let (texture, frame_gpu) = frame_target(&s, side);
+    let at =
+        |image: &[u8], x: usize, y: usize| image[(y * side as usize + x) * 4..(y * side as usize + x) * 4 + 4].to_vec();
+    let original = framed(&s, &texture, &frame_gpu, side);
+    assert_eq!(at(&original, 50, 20), [255, 0, 0, 255]);
+    assert_eq!(at(&original, 150, 20), [0, 0, 255, 255]);
+    let before = s.info().can_undo;
+    let turns = s.shown_turns();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("procraft-signed-view-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     struct OwnDir(std::path::PathBuf);
     impl Drop for OwnDir {
-        fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
-    let _owned=OwnDir(dir.clone());
-    let export=|s:&CanvasSession,name:&str|{
-        let path=dir.join(name);
+    let _owned = OwnDir(dir.clone());
+    let export = |s: &CanvasSession, name: &str| {
+        let path = dir.join(name);
         s.export_png(path.to_string_lossy().into_owned()).unwrap();
         std::fs::read(path).unwrap()
     };
-    let before_png=export(&s,"before.png");
+    let before_png = export(&s, "before.png");
     {
-        let mut st=s.shared.lock();
-        let ordinary=st.view.unwrap();
-        st.view=Some(ordinary.with_mirror(true,Vec2::new(50.,50.)).unwrap());
-        let raw=PenSample{x:50.,y:20.,pressure:0.63,tilt:0.4,orientation:1.2,roll:-0.25,time_ms:33.};
-        let mapped=st.to_canvas(&[raw]);
-        assert_eq!(mapped.len(),1);
-        assert!(mapped[0].pos.distance(Vec2::new(75.,10.))<1e-4);
+        let mut st = s.shared.lock();
+        let ordinary = st.view.unwrap();
+        st.view = Some(ordinary.with_mirror(true, Vec2::new(50., 50.)).unwrap());
+        let raw = PenSample { x: 50., y: 20., pressure: 0.63, tilt: 0.4, orientation: 1.2, roll: -0.25, time_ms: 33. };
+        let mapped = st.to_canvas(&[raw]);
+        assert_eq!(mapped.len(), 1);
+        assert!(mapped[0].pos.distance(Vec2::new(75., 10.)) < 1e-4);
         // Position ownership is qualified here; the existing raw orientation values must
         // not be silently converted twice. Actual asymmetric stamp ownership is a later gate.
-        assert_eq!((mapped[0].pressure,mapped[0].tilt,mapped[0].azimuth,mapped[0].roll,mapped[0].time_ms),
-            (raw.pressure,raw.tilt,raw.orientation,raw.roll,raw.time_ms));
+        assert_eq!(
+            (mapped[0].pressure, mapped[0].tilt, mapped[0].azimuth, mapped[0].roll, mapped[0].time_ms),
+            (raw.pressure, raw.tilt, raw.orientation, raw.roll, raw.time_ms)
+        );
         // Real motion owner refuses even a completed opposite-handed transition.
-        st.view_motion=Some(crate::ViewMotion{from:st.view.unwrap(),to:ordinary,start:Instant::now()-Duration::from_secs(10),curve:crate::ViewCurve::Settle});
+        st.view_motion = Some(crate::ViewMotion {
+            from: st.view.unwrap(),
+            to: ordinary,
+            start: Instant::now() - Duration::from_secs(10),
+            curve: crate::ViewCurve::Settle,
+        });
         assert!(!st.step_view_motion());
         assert!(st.view.unwrap().mirrored() && st.view_motion.is_none());
     }
-    assert_eq!(s.cursor_point(50.,20.),vec![50.,20.]); // point only, not tip orientation
-    let mirrored=framed(&s,&texture,&frame_gpu,side);
-    assert_eq!(at(&mirrored,50,20),[0,0,255,255]);
-    assert_eq!(at(&mirrored,150,20),[255,0,0,255]);
-    assert_eq!(s.pick(50.,20.,16).unwrap().rgb,Some(0x0000ff));
-    assert_eq!(pixel(&s,25,10),[255,0,0,255]);
-    assert_eq!(s.info().can_undo,before);
-    assert_eq!(s.shown_turns(),turns);
-    assert_eq!(export(&s,"mirror.png"),before_png);
+    assert_eq!(s.cursor_point(50., 20.), vec![50., 20.]); // point only, not tip orientation
+    let mirrored = framed(&s, &texture, &frame_gpu, side);
+    assert_eq!(at(&mirrored, 50, 20), [0, 0, 255, 255]);
+    assert_eq!(at(&mirrored, 150, 20), [255, 0, 0, 255]);
+    assert_eq!(s.pick(50., 20., 16).unwrap().rgb, Some(0x0000ff));
+    assert_eq!(pixel(&s, 25, 10), [255, 0, 0, 255]);
+    assert_eq!(s.info().can_undo, before);
+    assert_eq!(s.shown_turns(), turns);
+    assert_eq!(export(&s, "mirror.png"), before_png);
 
-    let finish=||{
-        let mut st=s.shared.lock();
-        let motion=st.view_motion.as_mut().expect("settle motion");
+    let finish = || {
+        let mut st = s.shared.lock();
+        let motion = st.view_motion.as_mut().expect("settle motion");
         assert!(motion.from.mirrored() && motion.to.mirrored());
-        motion.start=Instant::now()-Duration::from_secs(10);
+        motion.start = Instant::now() - Duration::from_secs(10);
         assert!(!st.step_view_motion());
         assert!(st.view.unwrap().mirrored());
     };
     s.fit_view();
     s.settle_to_actual_size();
     finish();
-    assert!((s.shared.lock().view.unwrap().zoom()-1.).abs()<1e-5);
-    assert_eq!(s.settle_to_fit_share(0.65).len(),6);
+    assert!((s.shared.lock().view.unwrap().zoom() - 1.).abs() < 1e-5);
+    assert_eq!(s.settle_to_fit_share(0.65).len(), 6);
     finish();
     assert!(s.turn_view_to(0.5));
     finish();
-    assert!((s.view_turn()-0.5).abs()<1e-5);
+    assert!((s.view_turn() - 0.5).abs() < 1e-5);
     assert!(s.settle_upright());
     finish();
-    s.settle_to_show([1.,2.,60.,80.]);
+    s.settle_to_show([1., 2., 60., 80.]);
     finish();
-    s.resize_window(240,180);
+    s.resize_window(240, 180);
     s.fit_view();
     assert!(s.shared.lock().view.unwrap().mirrored());
-    s.resize_window(side,side);
+    s.resize_window(side, side);
     s.fit_view();
-    s.set_room_insets(12.,0.,0.,0.);
+    s.set_room_insets(12., 0., 0., 0.);
     assert!(s.shared.lock().view.unwrap().mirrored());
-    s.set_room_insets(0.,0.,0.,0.);
+    s.set_room_insets(0., 0., 0., 0.);
     s.fit_view();
 
     // Ordinary round pen only: actual point-to-paint ownership, undo, and persisted artwork.
-    s.set_color(0.,0.,0.);
+    s.set_color(0., 0., 0.);
     s.set_brush_opacity(1.);
     s.set_brush_size(0.18);
-    stroke_line(&s,(35.,100.),(65.,100.));
-    assert_ne!(pixel(&s,75,50),[255;4]);
-    assert_eq!(pixel(&s,25,50),[255;4]);
+    stroke_line(&s, (35., 100.), (65., 100.));
+    assert_ne!(pixel(&s, 75, 50), [255; 4]);
+    assert_eq!(pixel(&s, 25, 50), [255; 4]);
     assert!(s.info().can_undo);
     s.undo();
-    assert_eq!(export(&s,"undone.png"),before_png);
-    let saved=dir.join("artwork");
+    assert_eq!(export(&s, "undone.png"), before_png);
+    let saved = dir.join("artwork");
     s.save(saved.to_string_lossy().into_owned()).unwrap();
-    let reopened=CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
+    let reopened = CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
     reopened.use_gpu(gpu.clone());
-    reopened.show_in(side,side);
+    reopened.show_in(side, side);
     assert!(!reopened.shared.lock().view.unwrap().mirrored());
-    assert_eq!(reopened.shown_turns(),turns);
-    assert_eq!(export(&reopened,"reopened.png"),before_png);
-    assert_eq!(gpu.errors(),0);
+    assert_eq!(reopened.shown_turns(), turns);
+    assert_eq!(export(&reopened, "reopened.png"), before_png);
+    assert_eq!(gpu.errors(), 0);
     eprintln!("SIGNED VIEW OWNER EXECUTED: point-only round pen, display and export; directional tip withheld");
 }
 
@@ -32618,200 +32778,263 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
 fn view_study_is_transient_and_keeps_legacy_grey_and_display_profile_preference() {
     use crate::ViewStudy;
     use menrva_engine::profile::Profile;
-    let s = CanvasSession::new(8,8);
-    assert_eq!(s.view_study(),ViewStudy::Off);assert!(!s.grey_view());
+    let s = CanvasSession::new(8, 8);
+    assert_eq!(s.view_study(), ViewStudy::Off);
+    assert!(!s.grey_view());
     assert!(s.set_new_profile(Profile::DisplayP3.name().to_owned()));
     assert!(s.shows_wide_colour());
-    let original=s.profile();let colour=s.color();
-    assert!(s.set_view_study(ViewStudy::Value5));assert!(!s.shows_wide_colour());
-    assert!(s.shared.lock().projected_wide_colour(),"main study cannot clip the independent projection");
-    assert_eq!(s.profile(),original);assert_eq!(s.color(),colour);
+    let original = s.profile();
+    let colour = s.color();
+    assert!(s.set_view_study(ViewStudy::Value5));
+    assert!(!s.shows_wide_colour());
+    assert!(s.shared.lock().projected_wide_colour(), "main study cannot clip the independent projection");
+    assert_eq!(s.profile(), original);
+    assert_eq!(s.color(), colour);
     s.set_grey_view(true);
-    assert!(s.grey_view()&&s.shows_wide_colour()&&s.view_study()==ViewStudy::Off);
-    assert!(s.set_view_study(ViewStudy::Deutan100));assert!(!s.grey_view()&&!s.shows_wide_colour());
-    assert!(s.set_view_study(ViewStudy::Off));assert!(s.shows_wide_colour());
+    assert!(s.grey_view() && s.shows_wide_colour() && s.view_study() == ViewStudy::Off);
+    assert!(s.set_view_study(ViewStudy::Deutan100));
+    assert!(!s.grey_view() && !s.shows_wide_colour());
+    assert!(s.set_view_study(ViewStudy::Off));
+    assert!(s.shows_wide_colour());
     s.set_wide_colour(false);
-    assert!(s.set_view_study(ViewStudy::Protan50));assert!(s.set_view_study(ViewStudy::Off));
-    assert!(!s.shows_wide_colour(),"study must not overwrite existing display preference");
-    assert_eq!(s.profile(),original);assert_eq!(s.color(),colour);
+    assert!(s.set_view_study(ViewStudy::Protan50));
+    assert!(s.set_view_study(ViewStudy::Off));
+    assert!(!s.shows_wide_colour(), "study must not overwrite existing display preference");
+    assert_eq!(s.profile(), original);
+    assert_eq!(s.color(), colour);
 }
 
 #[test]
 fn view_study_actual_paint_pick_png_history_and_save_unchanged() {
     use crate::ViewStudy;
-    let Some(s)=session(64,64) else{return;};
-    s.set_color(1.,0.,0.);s.set_brush_size(0.3);
-    s.stroke_begin(PointerKind::Finger,vec![sample(32.,32.,0.)]);s.stroke_end(vec![]);
-    let _=pixel(&s,32,32);
-    let art=s.copy_canvas().unwrap();
-    let pick=s.pick(32.,32.,7).expect("real eyedropper");
-    let history=||s.shared.lock().canvas.as_ref().unwrap().history_at();
-    let original_steps=history();
-    let root=std::env::temp_dir().join(format!("procraft-view-study-{}",std::process::id()));
-    let _=std::fs::remove_dir_all(&root);std::fs::create_dir(&root).unwrap();
+    let Some(s) = session(64, 64) else {
+        return;
+    };
+    s.set_color(1., 0., 0.);
+    s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Finger, vec![sample(32., 32., 0.)]);
+    s.stroke_end(vec![]);
+    let _ = pixel(&s, 32, 32);
+    let art = s.copy_canvas().unwrap();
+    let pick = s.pick(32., 32., 7).expect("real eyedropper");
+    let history = || s.shared.lock().canvas.as_ref().unwrap().history_at();
+    let original_steps = history();
+    let root = std::env::temp_dir().join(format!("procraft-view-study-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
     struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
-    let root=Cleanup(root);
-    let before_file=root.0.join("before.png");s.export_png(before_file.to_string_lossy().into_owned()).unwrap();
-    let original_png=std::fs::read(&before_file).unwrap();
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Cleanup(root);
+    let before_file = root.0.join("before.png");
+    s.export_png(before_file.to_string_lossy().into_owned()).unwrap();
+    let original_png = std::fs::read(&before_file).unwrap();
     for mode in ViewStudy::ALL {
-        assert!(s.set_view_study(mode));assert_eq!(s.copy_canvas().unwrap(),art);
-        let after=s.pick(32.,32.,7).unwrap();
-        assert_eq!((after.rgb,after.pixels,after.from_layer),(pick.rgb,pick.pixels.clone(),pick.from_layer));
-        assert_eq!(history(),original_steps);
-        assert_eq!(s.color(),vec![1.,0.,0.]);
+        assert!(s.set_view_study(mode));
+        assert_eq!(s.copy_canvas().unwrap(), art);
+        let after = s.pick(32., 32., 7).unwrap();
+        assert_eq!((after.rgb, after.pixels, after.from_layer), (pick.rgb, pick.pixels.clone(), pick.from_layer));
+        assert_eq!(history(), original_steps);
+        assert_eq!(s.color(), vec![1., 0., 0.]);
     }
     assert!(s.set_view_study(ViewStudy::Protan100));
-    let after_file=root.0.join("after.png");s.export_png(after_file.to_string_lossy().into_owned()).unwrap();
-    assert_eq!(std::fs::read(&after_file).unwrap(),original_png);
-    let saved=root.0.join("art");s.save(saved.to_string_lossy().into_owned()).unwrap();
-    let reopened=CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
-    assert_eq!(reopened.view_study(),ViewStudy::Off);assert!(!reopened.grey_view());
-    assert_eq!(s.copy_canvas().unwrap(),art);assert_eq!(history(),original_steps);
-    let metadata=std::fs::read_to_string(saved.join("artwork.json")).unwrap();
-    assert!(!metadata.contains("view_study")&&!metadata.contains("Protan100"));
+    let after_file = root.0.join("after.png");
+    s.export_png(after_file.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(std::fs::read(&after_file).unwrap(), original_png);
+    let saved = root.0.join("art");
+    s.save(saved.to_string_lossy().into_owned()).unwrap();
+    let reopened = CanvasSession::open(saved.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(reopened.view_study(), ViewStudy::Off);
+    assert!(!reopened.grey_view());
+    assert_eq!(s.copy_canvas().unwrap(), art);
+    assert_eq!(history(), original_steps);
+    let metadata = std::fs::read_to_string(saved.join("artwork.json")).unwrap();
+    assert!(!metadata.contains("view_study") && !metadata.contains("Protan100"));
 }
-
 
 // Scientific Atelier actual native canvas owner proof. Unlike most GPU
 // fixtures this selector MUST fail if the test host has no headless adapter.
 #[test]
-fn scientific_canvas_actual_native_profiles_readback_and_nonmutation(){
-    use crate::{ScientificSnapshot,ScientificSnapshotError,ScientificSource,ScientificRoute};
-    use crate::scientific_analysis::{self,AnalysisOptions,Region,Encoding};
+fn scientific_canvas_actual_native_profiles_readback_and_nonmutation() {
+    use crate::scientific_analysis::{self, AnalysisOptions, Encoding, Region};
+    use crate::{ScientificRoute, ScientificSnapshot, ScientificSnapshotError, ScientificSource};
     use menrva_engine::profile::Profile;
     use std::time::Instant;
-    let gpu=Gpu::headless().expect("Scientific Atelier qualification requires an actual GPU backend");
-    let info=gpu.adapter.get_info();
-    println!("Scientific Atelier native adapter: {} ({:?})",info.name,info.backend);
-    let root=std::env::temp_dir().join(format!("procraft-scientific-canvas-{}",std::process::id()));
-    let _=std::fs::remove_dir_all(&root);
+    let gpu = Gpu::headless().expect("Scientific Atelier qualification requires an actual GPU backend");
+    let info = gpu.adapter.get_info();
+    println!("Scientific Atelier native adapter: {} ({:?})", info.name, info.backend);
+    let root = std::env::temp_dir().join(format!("procraft-scientific-canvas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir(&root).unwrap();
     struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
-    let root=Cleanup(root);
-    for (i,(name,route)) in [
-        (Profile::Srgb.name(),ScientificRoute::BuiltinSrgb),
-        (Profile::DisplayP3.name(),ScientificRoute::P3ToSrgb),
-        (menrva_engine::cmyk::NAME,ScientificRoute::PressProofP3ToSrgb),
-    ].into_iter().enumerate(){
-        let s=session_on(gpu.clone(),64,64);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Cleanup(root);
+    for (i, (name, route)) in [
+        (Profile::Srgb.name(), ScientificRoute::BuiltinSrgb),
+        (Profile::DisplayP3.name(), ScientificRoute::P3ToSrgb),
+        (menrva_engine::cmyk::NAME, ScientificRoute::PressProofP3ToSrgb),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = session_on(gpu.clone(), 64, 64);
         assert!(s.set_new_profile(name.to_owned()));
-        let purple=if route==ScientificRoute::BuiltinSrgb {0xD404F2}
-            else {Profile::Srgb.convert_rgb(0xD404F2,Profile::DisplayP3)};
-        let [r,g,b]=[16,8,0].map(|k|((purple>>k)&255) as f32/255.);
-        assert!(s.set_background_color(r,g,b,true));
-        s.set_color(0.07,0.8,0.25);
+        let purple = if route == ScientificRoute::BuiltinSrgb {
+            0xD404F2
+        } else {
+            Profile::Srgb.convert_rgb(0xD404F2, Profile::DisplayP3)
+        };
+        let [r, g, b] = [16, 8, 0].map(|k| ((purple >> k) & 255) as f32 / 255.);
+        assert!(s.set_background_color(r, g, b, true));
+        s.set_color(0.07, 0.8, 0.25);
         s.set_brush_size(0.15);
-        s.stroke_begin(PointerKind::Finger,vec![sample(16.,16.,0.)]);
+        s.stroke_begin(PointerKind::Finger, vec![sample(16., 16., 0.)]);
         s.stroke_end(vec![]);
-        let _=pixel(&s,16,16);
-        let view=window_view(&s,64);
-        let draw=||{
-            for _ in 0..2{
-                s.draw(&view,menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,(64,64),
-                    if route==ScientificRoute::BuiltinSrgb{Profile::Srgb}else{Profile::DisplayP3},
-                    Instant::now());
+        let _ = pixel(&s, 16, 16);
+        let view = window_view(&s, 64);
+        let draw = || {
+            for _ in 0..2 {
+                s.draw(
+                    &view,
+                    menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                    (64, 64),
+                    if route == ScientificRoute::BuiltinSrgb { Profile::Srgb } else { Profile::DisplayP3 },
+                    Instant::now(),
+                );
                 gpu.flush();
             }
         };
         draw();
-        let art=s.copy_canvas().expect("original settled artwork");
-        let pick=s.pick(56.,56.,7).expect("actual original eyedropper");
-        let saved=root.0.join(format!("art-{i}"));
+        let art = s.copy_canvas().expect("original settled artwork");
+        let pick = s.pick(56., 56., 7).expect("actual original eyedropper");
+        let saved = root.0.join(format!("art-{i}"));
         s.save(saved.to_string_lossy().into_owned()).unwrap();
-        let metadata=std::fs::read(saved.join("artwork.json")).unwrap();
-        let before_path=root.0.join(format!("original-{i}.png"));
+        let metadata = std::fs::read(saved.join("artwork.json")).unwrap();
+        let before_path = root.0.join(format!("original-{i}.png"));
         s.export_png(before_path.to_string_lossy().into_owned()).unwrap();
-        let original_png=std::fs::read(before_path).unwrap();
+        let original_png = std::fs::read(before_path).unwrap();
         draw();
-        let old_info=s.info();let old_color=s.color();let old_layers=s.layers();
-        let old_background=s.background();let old_profile=s.profile();
-        let old_edits=s.edits();let old_saved=s.edits_saved();
-        let history=||s.shared.lock().canvas.as_ref().unwrap().history_at();
-        let old_history=history();
+        let old_info = s.info();
+        let old_color = s.color();
+        let old_layers = s.layers();
+        let old_background = s.background();
+        let old_profile = s.profile();
+        let old_edits = s.edits();
+        let old_saved = s.edits_saved();
+        let history = || s.shared.lock().canvas.as_ref().unwrap().history_at();
+        let old_history = history();
         // No synthetic cached tuple and no prewarming via reference_canvas.
         // A first read that itself causes a newly laid composite is allowed
         // only a single actual retry, as the native page does. Never accept
         // an unrelated error or return without the real snapshot.
-        let capture=||->ScientificSnapshot{
-            match s.scientific_snapshot(ScientificSource::Canvas){
-                Ok(v)=>v,
-                Err(ScientificSnapshotError::Changed)=>{
+        let capture = || -> ScientificSnapshot {
+            match s.scientific_snapshot(ScientificSource::Canvas) {
+                Ok(v) => v,
+                Err(ScientificSnapshotError::Changed) => {
                     draw();
                     s.scientific_snapshot(ScientificSource::Canvas)
                         .expect("actual laid native canvas snapshot after one genuine frame retry")
                 }
-                Err(e)=>panic!("actual Scientific Atelier snapshot failed: {e}"),
+                Err(e) => panic!("actual Scientific Atelier snapshot failed: {e}"),
             }
         };
-        let snap=capture();
-        assert_eq!(snap.stamp.route,route);assert_eq!(snap.stamp.profile,name);
-        assert_eq!(snap.encoding,Encoding::SrgbPremultipliedRgba8);
-        assert_eq!(snap.source_dimensions,[64,64]);assert_eq!((snap.pixels.width,snap.pixels.height),(64,64));
-        assert_eq!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),snap.stamp);
-        let raw=s.reference_canvas(512).expect("actual existing Reference owner comparison");
-        let mut expected=raw.clone();
-        if route!=ScientificRoute::BuiltinSrgb{
-            Profile::DisplayP3.convert_pixels(&mut expected.rgba,Profile::Srgb);
+        let snap = capture();
+        assert_eq!(snap.stamp.route, route);
+        assert_eq!(snap.stamp.profile, name);
+        assert_eq!(snap.encoding, Encoding::SrgbPremultipliedRgba8);
+        assert_eq!(snap.source_dimensions, [64, 64]);
+        assert_eq!((snap.pixels.width, snap.pixels.height), (64, 64));
+        assert_eq!(s.scientific_stamp(ScientificSource::Canvas).unwrap(), snap.stamp);
+        let raw = s.reference_canvas(512).expect("actual existing Reference owner comparison");
+        let mut expected = raw.clone();
+        if route != ScientificRoute::BuiltinSrgb {
+            Profile::DisplayP3.convert_pixels(&mut expected.rgba, Profile::Srgb);
         }
-        assert_eq!(snap.pixels,expected);
+        assert_eq!(snap.pixels, expected);
         // Actual old Reference press route owns proofed P3, not unproofed
         // document channels. Compare a far opaque sample and the existing
         // independent point-proof owner, as the old native CMYK test does.
-        let k=(56*64+56)*4;
-        let at=&raw.rgba[k..k+4];assert_eq!(at[3],255);
-        let reported=(u32::from(at[0])<<16)|(u32::from(at[1])<<8)|u32::from(at[2]);
-        if route==ScientificRoute::PressProofP3ToSrgb{
-            let proof=s.proof_color(purple);
-            assert_ne!(proof,purple);
-            assert!([16,8,0].iter().all(|shift|((reported>>shift)&255).abs_diff((proof>>shift)&255)<=6));
-        }else{
-            assert_eq!(reported,purple);
+        let k = (56 * 64 + 56) * 4;
+        let at = &raw.rgba[k..k + 4];
+        assert_eq!(at[3], 255);
+        let reported = (u32::from(at[0]) << 16) | (u32::from(at[1]) << 8) | u32::from(at[2]);
+        if route == ScientificRoute::PressProofP3ToSrgb {
+            let proof = s.proof_color(purple);
+            assert_ne!(proof, purple);
+            assert!([16, 8, 0].iter().all(|shift| ((reported >> shift) & 255).abs_diff((proof >> shift) & 255) <= 6));
+        } else {
+            assert_eq!(reported, purple);
         }
-        let report=scientific_analysis::analyze(64,64,&snap.pixels.rgba,snap.encoding,
-            &AnalysisOptions::new(Region{x:0,y:0,width:64,height:64})).unwrap();
-        assert_eq!(report.included,64*64);
-        assert_eq!(report.contrasts.weight,64*64*255);
-        assert!(report.contrasts.max_luminance>report.contrasts.min_luminance,
-            "real brush mark and background produce distinct values");
-        let cached=capture();
-        assert_eq!(cached.stamp,snap.stamp);assert_eq!(cached.pixels,snap.pixels);
-        let now=s.info();
-        assert_eq!((now.revision,now.opacity,now.can_undo,now.can_redo),
-            (old_info.revision,old_info.opacity,old_info.can_undo,old_info.can_redo));
-        assert_eq!(s.layers(),old_layers);assert_eq!(s.background(),old_background);
-        assert_eq!(s.profile(),old_profile);assert_eq!(s.color(),old_color);
-        assert_eq!(s.edits(),old_edits);assert_eq!(s.edits_saved(),old_saved);
-        assert_eq!(history(),old_history);
-        assert_eq!(std::fs::read(saved.join("artwork.json")).unwrap(),metadata);
-        let after_pick=s.pick(56.,56.,7).expect("unchanged actual eyedropper");
-        assert_eq!((after_pick.rgb,after_pick.pixels,after_pick.from_layer),(pick.rgb,pick.pixels,pick.from_layer));
-        assert_eq!(s.copy_canvas().unwrap(),art);
-        let after_path=root.0.join(format!("after-{i}.png"));
+        let report = scientific_analysis::analyze(
+            64,
+            64,
+            &snap.pixels.rgba,
+            snap.encoding,
+            &AnalysisOptions::new(Region { x: 0, y: 0, width: 64, height: 64 }),
+        )
+        .unwrap();
+        assert_eq!(report.included, 64 * 64);
+        assert_eq!(report.contrasts.weight, 64 * 64 * 255);
+        assert!(
+            report.contrasts.max_luminance > report.contrasts.min_luminance,
+            "real brush mark and background produce distinct values"
+        );
+        let cached = capture();
+        assert_eq!(cached.stamp, snap.stamp);
+        assert_eq!(cached.pixels, snap.pixels);
+        let now = s.info();
+        assert_eq!(
+            (now.revision, now.opacity, now.can_undo, now.can_redo),
+            (old_info.revision, old_info.opacity, old_info.can_undo, old_info.can_redo)
+        );
+        assert_eq!(s.layers(), old_layers);
+        assert_eq!(s.background(), old_background);
+        assert_eq!(s.profile(), old_profile);
+        assert_eq!(s.color(), old_color);
+        assert_eq!(s.edits(), old_edits);
+        assert_eq!(s.edits_saved(), old_saved);
+        assert_eq!(history(), old_history);
+        assert_eq!(std::fs::read(saved.join("artwork.json")).unwrap(), metadata);
+        let after_pick = s.pick(56., 56., 7).expect("unchanged actual eyedropper");
+        assert_eq!(
+            (after_pick.rgb, after_pick.pixels, after_pick.from_layer),
+            (pick.rgb, pick.pixels, pick.from_layer)
+        );
+        assert_eq!(s.copy_canvas().unwrap(), art);
+        let after_path = root.0.join(format!("after-{i}.png"));
         s.export_png(after_path.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(std::fs::read(after_path).unwrap(),original_png);
-        assert_eq!(history(),old_history);assert_eq!(s.edits(),old_edits);
+        assert_eq!(std::fs::read(after_path).unwrap(), original_png);
+        assert_eq!(history(), old_history);
+        assert_eq!(s.edits(), old_edits);
         // A later real ordinary artwork edit makes the previous receipt
         // stale. It cannot be silently re-attributed to the new composite.
-        assert!(s.set_background_color(0.1,0.2,0.3,true));
+        assert!(s.set_background_color(0.1, 0.2, 0.3, true));
         draw();
-        assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),snap.stamp);
-        let changed=capture();
-        assert_ne!(changed.stamp,snap.stamp);assert_ne!(changed.pixels,snap.pixels);
-        if route==ScientificRoute::BuiltinSrgb{
+        assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(), snap.stamp);
+        let changed = capture();
+        assert_ne!(changed.stamp, snap.stamp);
+        assert_ne!(changed.pixels, snap.pixels);
+        if route == ScientificRoute::BuiltinSrgb {
             // Actual ordinary profile reassignment is an undo step on an
             // admitted artwork. The old raw bytes must not retain the prior
             // colorimetric route. No assertion of physical appearance.
-            let before_profile=changed.stamp;
+            let before_profile = changed.stamp;
             assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
             draw();
-            assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(),before_profile);
-            let p=capture();assert_eq!(p.stamp.route,ScientificRoute::P3ToSrgb);
-            let mut raw=s.reference_canvas(512).unwrap();
-            Profile::DisplayP3.convert_pixels(&mut raw.rgba,Profile::Srgb);
-            assert_eq!(p.pixels,raw);
+            assert_ne!(s.scientific_stamp(ScientificSource::Canvas).unwrap(), before_profile);
+            let p = capture();
+            assert_eq!(p.stamp.route, ScientificRoute::P3ToSrgb);
+            let mut raw = s.reference_canvas(512).unwrap();
+            Profile::DisplayP3.convert_pixels(&mut raw.rgba, Profile::Srgb);
+            assert_eq!(p.pixels, raw);
         }
-        assert_eq!(gpu.errors(),0,"native GPU validation errors");
+        assert_eq!(gpu.errors(), 0, "native GPU validation errors");
     }
 }

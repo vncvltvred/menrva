@@ -647,8 +647,13 @@ impl Plugins {
                     // too), gone when another folder is chosen
                     match self.store.as_deref() {
                         Some(store) => {
-                            let Ok(Some(choice)) = crate::plugin_file::read_folder_choice(store, id, &control.key) else { continue };
-                            if choice.location != grant.location || choice.label != grant.label { continue; }
+                            let Ok(Some(choice)) = crate::plugin_file::read_folder_choice(store, id, &control.key)
+                            else {
+                                continue;
+                            };
+                            if choice.location != grant.location || choice.label != grant.label {
+                                continue;
+                            }
                             grants.insert_noted(short, grant, choice.records(store, id, &control.key));
                         }
                         None => grants.insert(short, grant),
@@ -666,7 +671,9 @@ impl Plugins {
     /// folder request gate; never call the platform while any is held.
     fn live_folder_host(&self, list: &Listed, id: &str) -> Option<Arc<HostShared>> {
         let info = list.files.iter().find(|p| p.id == id && p.api > 0 && p.on && p.problem.is_none())?;
-        if self.is_restricted() && community(list, id) { return None; }
+        if self.is_restricted() && community(list, id) {
+            return None;
+        }
         let host = self.hooks.v2_host(id)?;
         (host.version == info.version && !host.stopping()).then_some(host)
     }
@@ -674,21 +681,27 @@ impl Plugins {
     pub(crate) fn begin_folder_picker(&self, host: &Arc<HostShared>) -> Option<u64> {
         let list = self.listed();
         let current = self.live_folder_host(&list, &host.id)?;
-        if !Arc::ptr_eq(&current, host) { return None; }
+        if !Arc::ptr_eq(&current, host) {
+            return None;
+        }
         host.begin_folder_request()
     }
 
     pub(crate) fn finish_folder_picker(&self, host: &Arc<HostShared>, request: u64, shown: bool) -> bool {
         let list = self.listed();
         let Some(current) = self.live_folder_host(&list, &host.id) else { return false };
-        if !Arc::ptr_eq(&current, host) { return false; }
+        if !Arc::ptr_eq(&current, host) {
+            return false;
+        }
         let mut delivered = false;
         let accepted = host.finish_folder_request(request, shown, |answer| {
             self.keep_folder_answer(host, request, answer);
             delivered = true;
         });
         drop(list);
-        if delivered { self.hooks.bump(); }
+        if delivered {
+            self.hooks.bump();
+        }
         accepted
     }
 
@@ -1412,9 +1425,12 @@ impl Plugins {
             location: location.filter(|l| !l.trim().is_empty() && !l.contains('\0')),
             label: folder_label(&name),
         };
-        let delivered = host.folder_request_answer(request, answer, |answer| self.keep_folder_answer(&host, request, answer));
+        let delivered =
+            host.folder_request_answer(request, answer, |answer| self.keep_folder_answer(&host, request, answer));
         drop(list);
-        if delivered { self.hooks.bump(); }
+        if delivered {
+            self.hooks.bump();
+        }
     }
 
     /// Whether Restricted mode is on: plugins from outside the app don't run.

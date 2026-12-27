@@ -1163,10 +1163,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "下次启动 Menrva 时将使用此选项。自动模式优先使用独立显卡，但若独立显卡较旧或性能较低，而集成显卡较新，则会使用集成显卡。",
     ),
     ("Menrva plugins", "Menrva 插件"),
-    (
-        "Menrva starts again, with the artwork as it was last saved.",
-        "Menrva 将重新启动，并恢复作品上次保存的版本。",
-    ),
+    ("Menrva starts again, with the artwork as it was last saved.", "Menrva 将重新启动，并恢复作品上次保存的版本。"),
     ("Menrva stopped", "Menrva 已停止运行"),
     ("Menrva stopped: {0}.{1}\n\nIts log is {2}", "Menrva 已停止运行：{0}。{1}\n\n日志：{2}"),
     ("ProCraft.brushLibrary", "ProCraft.brushLibrary"),

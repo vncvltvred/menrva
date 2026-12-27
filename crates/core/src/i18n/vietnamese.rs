@@ -1247,10 +1247,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Menrva sẽ dùng hệ đồ họa này ở lần mở sau. Chế độ Tự động dùng card đồ họa rời, trừ khi card đã cũ hoặc thuộc dòng cơ bản và đồ họa tích hợp của máy mới hơn.",
     ),
     ("Menrva plugins", "Tiện ích Menrva"),
-    (
-        "Menrva starts again, with the artwork as it was last saved.",
-        "Menrva mở lại với bản lưu gần nhất của tác phẩm.",
-    ),
+    ("Menrva starts again, with the artwork as it was last saved.", "Menrva mở lại với bản lưu gần nhất của tác phẩm."),
     ("Menrva stopped", "Menrva đã dừng"),
     ("Menrva stopped: {0}.{1}\n\nIts log is {2}", "Menrva đã dừng: {0}.{1}\n\nNhật ký: {2}"),
     ("ProCraft.brushLibrary", "ProCraft.brushLibrary"),

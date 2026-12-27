@@ -65,10 +65,12 @@ pub use canvas::plugin_filter::{
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture, read_picture_given};
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
-    LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail, ProvisionalRoom, Readback,
-    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, STORE_OIL_RELIEF, STORE_OIL_MATERIAL, STORE_OIL_BOUND, OilMaterialRead, OIL_MATERIAL_PLANES, OIL_MATERIAL_MAX_PIXELS, is_oil_kind, is_material_kind, valid_oil_material_planes, SecondStroke, SelectionLook, ShareSaid, SharedStroke,
-    SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID,
-    VeilCell, VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
+    LiquifyMode, LiquifyStamp, MOST_TIPS, OIL_MATERIAL_MAX_PIXELS, OIL_MATERIAL_PLANES, OilMaterialRead,
+    OutsideTransform, PendingAlphas, PendingThumbnail, ProvisionalRoom, Readback, ReadyToPark, RemakeStats, RenderNote,
+    Resample, STORE_LIT, STORE_OIL_BOUND, STORE_OIL_MATERIAL, STORE_OIL_RELIEF, SecondStroke, SelectionLook, ShareSaid,
+    SharedStroke, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind,
+    VEIL_GRID, VeilCell, VeilCells, grey_levels, is_material_kind, is_oil_kind, most_resident, read_texture,
+    start_reading, textures_bytes, valid_oil_material_planes,
 };
 pub use canvas::{BoardMark, BoardQuad, BoardShown, BoardTexture, board_texture_bytes};
 pub use canvas::{
@@ -162,7 +164,8 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 #[track_caller]
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let waits = matches!(how, wgpu::PollType::Wait { .. });
-    let _probe = sent::flight_probe(if waits { sent::FlightProbeKind::GeneralWait } else { sent::FlightProbeKind::GeneralPoll });
+    let _probe =
+        sent::flight_probe(if waits { sent::FlightProbeKind::GeneralWait } else { sent::FlightProbeKind::GeneralPoll });
     let began = std::time::Instant::now();
     if waits {
         slow_model::wait(device, &how);
@@ -1356,9 +1359,13 @@ impl Gpu {
     /// the work sent, as another thread sends more, can find the newest not yet tracked, and wgpu
     /// then panics in its poll (on the render thread, which stopped the renderer).
     pub fn idle(&self) -> bool {
-        if self.is_lost() { return true; }
+        if self.is_lost() {
+            return true;
+        }
         let prefix = self.queue.before_completion();
-        if slow_model::busy(&self.device) { return false; }
+        if slow_model::busy(&self.device) {
+            return false;
+        }
         // PollType::Poll's actual QueueEmpty status is safe for the already
         // published prefix; it cannot justify a later concurrent submission.
         if let Ok(status @ wgpu::PollStatus::QueueEmpty) = poll(&self.device, wgpu::PollType::Poll) {
@@ -1704,13 +1711,13 @@ mod tests {
                 for _ in 0..128 {
                     rounds.recv_timeout(Duration::from_secs(10)).unwrap();
                     for _ in 0..2 {
-                    let mut encoder = other.device.create_command_encoder(&Default::default());
-                    encoder.clear_buffer(&buffer, 0, None);
-                    // Actual internal queue maintenance, without unrelated app throttle Wait.
-                    std::ops::Deref::deref(&other.queue).submit([encoder.finish()]);
-                    other.device.poll(wgpu::PollType::Poll).unwrap();
-                    saw.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    std::thread::yield_now();
+                        let mut encoder = other.device.create_command_encoder(&Default::default());
+                        encoder.clear_buffer(&buffer, 0, None);
+                        // Actual internal queue maintenance, without unrelated app throttle Wait.
+                        std::ops::Deref::deref(&other.queue).submit([encoder.finish()]);
+                        other.device.poll(wgpu::PollType::Poll).unwrap();
+                        saw.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::yield_now();
                     }
                     done_round.send(()).unwrap();
                 }
@@ -1780,16 +1787,23 @@ mod tests {
         };
         assert!(matches!(gpu.wait_paced_submission(&failed, most, look), Err(super::GpuError::Lost)));
         // Empty native queue cannot substitute for a missing callback.
-        assert!(matches!(gpu.wait_paced_submission(&absent, Duration::from_millis(10), look),
-            Err(super::GpuError::Failed(_))));
-        super::model_slow(&gpu.device, Some(super::SlowModel {
-            in_place_rate: 1.0, dry_rate: 1.0, render_ms: 0.0,
-            pass_rate: f64::INFINITY, queue_ms: None,
-        }));
+        assert!(matches!(
+            gpu.wait_paced_submission(&absent, Duration::from_millis(10), look),
+            Err(super::GpuError::Failed(_))
+        ));
+        super::model_slow(
+            &gpu.device,
+            Some(super::SlowModel {
+                in_place_rate: 1.0,
+                dry_rate: 1.0,
+                render_ms: 0.0,
+                pass_rate: f64::INFINITY,
+                queue_ms: None,
+            }),
+        );
         super::model_work(&gpu.device, 500.0);
         let modeled = gpu.paced_submission(gpu.queue.submit([]));
-        assert!(matches!(gpu.wait_paced_submission(&modeled, Duration::ZERO, look),
-            Err(super::GpuError::Failed(_))));
+        assert!(matches!(gpu.wait_paced_submission(&modeled, Duration::ZERO, look), Err(super::GpuError::Failed(_))));
         let before = super::gpu_waited_here();
         let remaining = modeled.completion.1.unwrap().saturating_duration_since(std::time::Instant::now());
         gpu.wait_paced_submission(&modeled, most, look).unwrap();

@@ -1220,10 +1220,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "अगली बार खुलने पर Menrva इसे इस्तेमाल करेगा। अपने आप चुनने पर अलग ग्राफ़िक्स कार्ड चुना जाता है। अगर वह पुराना या शुरुआती स्तर का है और कंप्यूटर के अपने ग्राफ़िक्स नए हैं, तो कंप्यूटर के ग्राफ़िक्स इस्तेमाल होंगे।",
     ),
     ("Menrva plugins", "Menrva प्लगइन"),
-    (
-        "Menrva starts again, with the artwork as it was last saved.",
-        "Menrva आखिरी बार सेव की गई कलाकृति के साथ फिर खुलेगा।",
-    ),
+    ("Menrva starts again, with the artwork as it was last saved.", "Menrva आखिरी बार सेव की गई कलाकृति के साथ फिर खुलेगा।"),
     ("Menrva stopped", "Menrva बंद हो गया"),
     ("Menrva stopped: {0}.{1}\n\nIts log is {2}", "Menrva बंद हो गया: {0}.{1}\n\nलॉग: {2}"),
     ("ProCraft.brushLibrary", "ProCraft.brushLibrary"),

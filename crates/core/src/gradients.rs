@@ -53,10 +53,10 @@ fn fresh() -> GradientInfo {
 pub fn colour_at(g: &GradientInfo, p: f32) -> u32 {
     let mut stops = g.stops.clone();
     stops.sort_by(|a, b| a.position.total_cmp(&b.position));
-    colour_at_sorted(&stops,g.interpolation,p)
+    colour_at_sorted(&stops, g.interpolation, p)
 }
 
-fn colour_at_sorted(stops:&[GradientStop], interpolation:u32, p:f32)->u32 {
+fn colour_at_sorted(stops: &[GradientStop], interpolation: u32, p: f32) -> u32 {
     let Some(first) = stops.first() else { return 0 };
     if p <= first.position {
         return first.rgb;
@@ -91,13 +91,19 @@ fn colour_at_sorted(stops:&[GradientStop], interpolation:u32, p:f32)->u32 {
 /// the matching declared color space. Legacy mode can keep its old UI strip.
 /// Unknown/invalid input has no plausible fallback row.
 #[uniffi::export]
-pub fn gradient_preview_row(gradient:GradientInfo)->Option<Vec<u32>>{
-    if !(2..=4096).contains(&gradient.stops.len())||gradient.interpolation>3
-        ||gradient.stops.iter().any(|s|!s.position.is_finite()||!(0.0..=1.0).contains(&s.position)
-            ||s.rgb>0xFF_FFFF){return None;}
-    let mut stops=gradient.stops;
-    stops.sort_by(|a,b|a.position.total_cmp(&b.position));
-    Some((0..=256).map(|i|colour_at_sorted(&stops,gradient.interpolation,i as f32/256.)).collect())
+pub fn gradient_preview_row(gradient: GradientInfo) -> Option<Vec<u32>> {
+    if !(2..=4096).contains(&gradient.stops.len())
+        || gradient.interpolation > 3
+        || gradient
+            .stops
+            .iter()
+            .any(|s| !s.position.is_finite() || !(0.0..=1.0).contains(&s.position) || s.rgb > 0xFF_FFFF)
+    {
+        return None;
+    }
+    let mut stops = gradient.stops;
+    stops.sort_by(|a, b| a.position.total_cmp(&b.position));
+    Some((0..=256).map(|i| colour_at_sorted(&stops, gradient.interpolation, i as f32 / 256.)).collect())
 }
 
 fn read(text: &str) -> Option<Vec<GradientInfo>> {
@@ -469,24 +475,29 @@ mod tests {
     }
 
     #[test]
-    fn mobile_gradient_preview_row_matches_exact_modes_stop_order_and_refuses_invalid(){
-        let g=&ours()[4]; // black to white
-        for (mode,mid) in [(0,0x7F7F7F),(1,0xBCBCBC),(2,0x636363),(3,0x636363)]{
-            let mut chosen=g.clone();
-            chosen.interpolation=mode;
+    fn mobile_gradient_preview_row_matches_exact_modes_stop_order_and_refuses_invalid() {
+        let g = &ours()[4]; // black to white
+        for (mode, mid) in [(0, 0x7F7F7F), (1, 0xBCBCBC), (2, 0x636363), (3, 0x636363)] {
+            let mut chosen = g.clone();
+            chosen.interpolation = mode;
             chosen.stops.reverse();
-            let row=gradient_preview_row(chosen.clone()).unwrap();
-            assert_eq!(row.len(),257);
-            assert_eq!((row[0],row[128],row[256]),(0,mid,0xFFFFFF));
-            for(i,&c)in row.iter().enumerate(){assert_eq!(c,colour_at(&chosen,i as f32/256.));}
+            let row = gradient_preview_row(chosen.clone()).unwrap();
+            assert_eq!(row.len(), 257);
+            assert_eq!((row[0], row[128], row[256]), (0, mid, 0xFFFFFF));
+            for (i, &c) in row.iter().enumerate() {
+                assert_eq!(c, colour_at(&chosen, i as f32 / 256.));
+            }
         }
-        let mut g=g.clone();g.interpolation=99;
+        let mut g = g.clone();
+        g.interpolation = 99;
         assert!(gradient_preview_row(g.clone()).is_none());
-        g.interpolation=1;g.stops[0].position=f32::NAN;
+        g.interpolation = 1;
+        g.stops[0].position = f32::NAN;
         assert!(gradient_preview_row(g.clone()).is_none());
-        g.stops[0].position=0.0;g.stops[0].rgb=0x0100_0000;
+        g.stops[0].position = 0.0;
+        g.stops[0].rgb = 0x0100_0000;
         assert!(gradient_preview_row(g.clone()).is_none());
-        g.stops=vec![GradientStop{position:0.5,rgb:0};4097];
+        g.stops = vec![GradientStop { position: 0.5, rgb: 0 }; 4097];
         assert!(gradient_preview_row(g).is_none());
     }
 

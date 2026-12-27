@@ -281,8 +281,7 @@ fn stock_brushes_on_the_blank_grain_or_none_draw_as_on_a_white_one() {
     let Some(s) = crate::tests::session(64, 64) else { return };
     let white_png = crate::project::rgba_png(8, 8, &[255; 8 * 8 * 4]);
     let white = || menrva_engine::brushfile::Texture::Image { bytes: white_png.clone(), inverted: false };
-    let bare =
-        |b: &mut menrva_engine::brush::Brush| (b.grain.image, b.grain.source, b.grain_file) = (None, None, None);
+    let bare = |b: &mut menrva_engine::brush::Brush| (b.grain.image, b.grain.source, b.grain_file) = (None, None, None);
     let (mut rows, mut wrong, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     for (i, set) in crate::stock_brushes::SETS.iter().enumerate() {
         for (j, kept) in set.brushes.iter().enumerate() {

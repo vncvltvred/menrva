@@ -2190,10 +2190,7 @@ fn a_heavy_shape_edited_with_the_reference_window_open_is_laid_by_the_frames_alo
 
 /// A stroke of `brush` drawn down an arc bulging right (window points, the pen pressing hardest in
 /// its middle) and held until it snaps: its stamps as drawn, and the shape's handles.
-fn drawn_arc(
-    s: &CanvasSession,
-    brush: menrva_engine::brush::Brush,
-) -> (Vec<menrva_engine::stroke::Stamp>, Vec<Vec2>) {
+fn drawn_arc(s: &CanvasSession, brush: menrva_engine::brush::Brush) -> (Vec<menrva_engine::stroke::Stamp>, Vec<Vec2>) {
     {
         let mut guard = s.shared.lock();
         let st = &mut *guard;

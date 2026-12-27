@@ -1735,7 +1735,7 @@ impl CanvasSession {
         if hooks.is_some_and(|hooks| hooks.hide_undo_notice() || hooks.hide_notice(step)) {
             return None;
         }
-        Some(crate::history_steps::notice(undo,name.as_deref()))
+        Some(crate::history_steps::notice(undo, name.as_deref()))
     }
 }
 

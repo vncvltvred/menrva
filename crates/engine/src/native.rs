@@ -244,8 +244,19 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
         document.animation = Some(a);
     }
     let document = document.repaired();
-    let About { name, generated_untitled, author, strokes, tracked_seconds, reference, reference_picture } = about(&root, &zip);
-    Ok(Imported { document, pixels, name, generated_untitled, author, strokes, tracked_seconds, reference, reference_picture })
+    let About { name, generated_untitled, author, strokes, tracked_seconds, reference, reference_picture } =
+        about(&root, &zip);
+    Ok(Imported {
+        document,
+        pixels,
+        name,
+        generated_untitled,
+        author,
+        strokes,
+        tracked_seconds,
+        reference,
+        reference_picture,
+    })
 }
 
 /// The canvas's animation settings, if Animation or Page Assist is on: older files say whether
@@ -1991,10 +2002,13 @@ mod tests {
         pixels.insert(public, painted(w, h, |_, _| [0, 0, 255, 255]));
         pixels.insert(a, painted(w, h, |x, y| [x as u8, y as u8, 50, 255]));
         pixels.insert(b, painted(w, h, |x, y| [0, x as u8, y as u8, 128]));
-        pixels.insert(mask, painted(w, h, |x, y| {
-            let g = ((x * 13 + y * 17) % 256) as u8;
-            [g, g, g, 255]
-        }));
+        pixels.insert(
+            mask,
+            painted(w, h, |x, y| {
+                let g = ((x * 13 + y * 17) % 256) as u8;
+                [g, g, g, 255]
+            }),
+        );
         let composite = [0u8, 0, 255, 255].repeat((w * h) as usize);
         let bytes = write(&Export {
             document: &doc,
@@ -2034,14 +2048,25 @@ mod tests {
         // IDs may be reallocated; compare every ordered structural row, exact parent name,
         // explicit marker, and all editable raw pixels by their actual stable names.
         let shape = |d: &Document| {
-            d.layers().iter().map(|l| (
-                l.name.clone(), l.kind, l.parent.and_then(|p| d.layer(p)).map(|p| p.name.clone()),
-                l.private, l.collapsed, l.visible,
-            )).collect::<Vec<_>>()
+            d.layers()
+                .iter()
+                .map(|l| {
+                    (
+                        l.name.clone(),
+                        l.kind,
+                        l.parent.and_then(|p| d.layer(p)).map(|p| p.name.clone()),
+                        l.private,
+                        l.collapsed,
+                        l.visible,
+                    )
+                })
+                .collect::<Vec<_>>()
         };
         assert_eq!(shape(&back.document), shape(&doc));
-        let expected: HashMap<_, _> = pixels.into_iter().map(|(id, px)| (doc.layer(id).unwrap().name.clone(), px)).collect();
-        let actual: HashMap<_, _> = back.pixels.into_iter().map(|(id, px)| (back.document.layer(id).unwrap().name.clone(), px)).collect();
+        let expected: HashMap<_, _> =
+            pixels.into_iter().map(|(id, px)| (doc.layer(id).unwrap().name.clone(), px)).collect();
+        let actual: HashMap<_, _> =
+            back.pixels.into_iter().map(|(id, px)| (back.document.layer(id).unwrap().name.clone(), px)).collect();
         assert_eq!(actual, expected);
         assert_eq!(back.document.private_layers().len(), 2);
     }

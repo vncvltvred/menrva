@@ -73,12 +73,21 @@ fn page_sizes(listing: &str, expected: u32) -> Result<Vec<(f32, f32)>, &'static 
         if let Some(size) = what.strip_prefix("size:") {
             let mut tokens = size.split_whitespace();
             let width = tokens.next().and_then(|v| v.parse::<f32>().ok()).ok_or("invalid PDF page size")?;
-            if tokens.next() != Some("x") { return Err("invalid PDF page size"); }
-            let height = tokens.next().and_then(|v| v.parse::<f32>().ok()).ok_or("invalid PDF page size")?;
-            if tokens.next() != Some("pts") || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            if tokens.next() != Some("x") {
                 return Err("invalid PDF page size");
             }
-            if page.size.replace((width, height)).is_some() { return Err("duplicate PDF page size"); }
+            let height = tokens.next().and_then(|v| v.parse::<f32>().ok()).ok_or("invalid PDF page size")?;
+            if tokens.next() != Some("pts")
+                || !width.is_finite()
+                || !height.is_finite()
+                || width <= 0.0
+                || height <= 0.0
+            {
+                return Err("invalid PDF page size");
+            }
+            if page.size.replace((width, height)).is_some() {
+                return Err("duplicate PDF page size");
+            }
         } else if let Some(turn) = what.strip_prefix("rot:") {
             let degrees = turn.trim().parse::<i32>().map_err(|_| "invalid PDF page rotation")?;
             if degrees.rem_euclid(90) != 0 || page.turn.replace(degrees).is_some() {
@@ -89,11 +98,14 @@ fn page_sizes(listing: &str, expected: u32) -> Result<Vec<(f32, f32)>, &'static 
     if pages.len() != expected as usize {
         return Err("incomplete PDF page inventory");
     }
-    pages.into_values().map(|page| {
-        let (w, h) = page.size.ok_or("missing PDF page size")?;
-        let turn = page.turn.ok_or("missing PDF page rotation")?;
-        Ok(if turn.rem_euclid(180) == 90 { (h, w) } else { (w, h) })
-    }).collect()
+    pages
+        .into_values()
+        .map(|page| {
+            let (w, h) = page.size.ok_or("missing PDF page size")?;
+            let turn = page.turn.ok_or("missing PDF page rotation")?;
+            Ok(if turn.rem_euclid(180) == 90 { (h, w) } else { (w, h) })
+        })
+        .collect()
 }
 
 /// Draws the PDF at `path` into the folder `pages` as `page-N.png` (N from 1), each on white,
@@ -253,19 +265,26 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
     // inventory that the destination canvas could never admit.
     let info = run(Command::new("pdfinfo").env("LC_ALL", "C").args(["-f", "1", "-l", "1"]).arg(path))?;
     let report = String::from_utf8_lossy(&info.stdout);
-    let mut counts=report.lines().filter_map(|l|l.strip_prefix("Pages:"));
-    let count: u32=counts.next().and_then(|n| n.trim().parse().ok()).ok_or("no pages")?;
-    if count == 0 || counts.next().is_some() { return Err("invalid PDF page count".into()); }
-    let first_size=page_sizes(&report,1)?;
-    let &first=first_size.first().ok_or("no pages")?;
-    let (w,h)=canvas_size(first);
-    if count > menrva_core::layers_for(w,h) {
-        return Ok((count,w,h));
+    let mut counts = report.lines().filter_map(|l| l.strip_prefix("Pages:"));
+    let count: u32 = counts.next().and_then(|n| n.trim().parse().ok()).ok_or("no pages")?;
+    if count == 0 || counts.next().is_some() {
+        return Err("invalid PDF page count".into());
     }
-    let sizes=if count==1 { first_size } else {
-        let listing=run(Command::new("pdfinfo").env("LC_ALL","C").args(["-f","1","-l",&count.to_string()]).arg(path))?;
-        let sizes=page_sizes(&String::from_utf8_lossy(&listing.stdout),count)?;
-        if sizes.first()!=Some(&first) {return Err("PDF first page changed during inspection".into());}
+    let first_size = page_sizes(&report, 1)?;
+    let &first = first_size.first().ok_or("no pages")?;
+    let (w, h) = canvas_size(first);
+    if count > menrva_core::layers_for(w, h) {
+        return Ok((count, w, h));
+    }
+    let sizes = if count == 1 {
+        first_size
+    } else {
+        let listing =
+            run(Command::new("pdfinfo").env("LC_ALL", "C").args(["-f", "1", "-l", &count.to_string()]).arg(path))?;
+        let sizes = page_sizes(&String::from_utf8_lossy(&listing.stdout), count)?;
+        if sizes.first() != Some(&first) {
+            return Err("PDF first page changed during inspection".into());
+        }
         sizes
     };
     for (i, &size) in sizes.iter().enumerate() {
@@ -291,16 +310,16 @@ mod sizing_tests {
         let listing = "Page    1 size: 612 x 792 pts (letter)\nPage    1 rot:  0\n\
                        Page    2 size: 595.28 x 841.89 pts (A4)\nPage    2 rot:  90\n\
                        Page    3 size: 144 x 72 pts\nPage    3 rot:  270\nPages:          3\n";
-        assert_eq!(super::page_sizes(listing,3).unwrap(), [(612.0, 792.0), (841.89, 595.28), (72.0, 144.0)]);
-        assert!(super::page_sizes("",1).is_err());
-        assert!(super::page_sizes(&listing.replace("Page    3","Page   10"),3).is_err());
-        assert!(super::page_sizes(&listing.replace("Page    2 rot:  90\n",""),3).is_err());
-        assert!(super::page_sizes(&listing.replace("595.28 x 841.89","NaN x 841.89"),3).is_err());
-        assert!(super::page_sizes(&format!("{listing}Page    1 rot: 90\n"),3).is_err());
+        assert_eq!(super::page_sizes(listing, 3).unwrap(), [(612.0, 792.0), (841.89, 595.28), (72.0, 144.0)]);
+        assert!(super::page_sizes("", 1).is_err());
+        assert!(super::page_sizes(&listing.replace("Page    3", "Page   10"), 3).is_err());
+        assert!(super::page_sizes(&listing.replace("Page    2 rot:  90\n", ""), 3).is_err());
+        assert!(super::page_sizes(&listing.replace("595.28 x 841.89", "NaN x 841.89"), 3).is_err());
+        assert!(super::page_sizes(&format!("{listing}Page    1 rot: 90\n"), 3).is_err());
         // Provider ordering of size and rotation no longer attaches a turn
         // to the previously seen page by mistake.
-        let reordered="Page 2 rot: 90\nPage 1 size: 144 x 72 pts\nPage 2 size: 72 x 144 pts\nPage 1 rot: 0\n";
-        assert_eq!(super::page_sizes(reordered,2).unwrap(),[(144.0,72.0),(144.0,72.0)]);
+        let reordered = "Page 2 rot: 90\nPage 1 size: 144 x 72 pts\nPage 2 size: 72 x 144 pts\nPage 1 rot: 0\n";
+        assert_eq!(super::page_sizes(reordered, 2).unwrap(), [(144.0, 72.0), (144.0, 72.0)]);
     }
 
     #[test]

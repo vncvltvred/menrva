@@ -227,7 +227,8 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     let before = held()?;
                     let (local, _passing) = from.local(at.scratch)?;
                     if matches!(&from, Place::Folder { .. }) {
-                        fingerprint = Some(crate::digest::file_sha256(&local).map_err(|e| ApiError::refused(e.to_string()))?);
+                        fingerprint =
+                            Some(crate::digest::file_sha256(&local).map_err(|e| ApiError::refused(e.to_string()))?);
                     }
                     if held()? != before {
                         return Err(DocumentError::Busy("it changed as the file was read".into()).to_api());

@@ -119,8 +119,11 @@ fn private_only_raster_merge_and_flatten_stay_private_in_real_frames_and_saved_p
     assert!(s.redo().is_some());
     check(flattened);
 
-    let dir = std::env::temp_dir().join(format!("menrva-private-merge-{}-{}",
-        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let dir = std::env::temp_dir().join(format!(
+        "menrva-private-merge-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     s.save(dir.to_string_lossy().into_owned()).unwrap();
     let png = std::fs::read(dir.join("thumbnail.png")).unwrap();
     let (w, h, rgba) = crate::brush_files::thumbnail_pixels(&png).unwrap();
@@ -224,8 +227,11 @@ fn legacy_private_group_move_and_ungroup_keep_actual_public_preview_and_undo_own
     assert!(marker(&s, b));
     assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
 
-    let dir = std::env::temp_dir().join(format!("menrva-private-reparent-{}-{}",
-        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let dir = std::env::temp_dir().join(format!(
+        "menrva-private-reparent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     s.save(dir.to_string_lossy().into_owned()).unwrap();
     let png = std::fs::read(dir.join("thumbnail.png")).unwrap();
     let (w, h, rgba) = crate::brush_files::thumbnail_pixels(&png).unwrap();
@@ -301,10 +307,18 @@ fn private_group_refuses_cross_domain_public_reparent_but_detached_private_copy_
 // This is not a redacted package: the user's editor gets every raw layer and mask, while
 // the Gallery/Quick Look/public time-lapse composite continues to omit the marked inputs.
 fn named_shape(doc: &Document) -> Vec<(String, LayerKind, Option<String>, bool, bool)> {
-    doc.layers().iter().map(|l| (
-        l.name.clone(), l.kind, l.parent.and_then(|id| doc.layer(id)).map(|p| p.name.clone()),
-        l.private, l.collapsed,
-    )).collect()
+    doc.layers()
+        .iter()
+        .map(|l| {
+            (
+                l.name.clone(),
+                l.kind,
+                l.parent.and_then(|id| doc.layer(id)).map(|p| p.name.clone()),
+                l.private,
+                l.collapsed,
+            )
+        })
+        .collect()
 }
 
 fn named_pixels(doc: &Document, pixels: &[(LayerId, Vec<u8>)]) -> std::collections::BTreeMap<String, Vec<u8>> {
@@ -314,8 +328,10 @@ fn named_pixels(doc: &Document, pixels: &[(LayerId, Vec<u8>)]) -> std::collectio
 fn check_public_blue_png(png: &[u8]) {
     let (w, h, rgba) = crate::brush_files::thumbnail_pixels(png).unwrap();
     assert!(w > 0 && h > 0);
-    assert!(rgba.chunks_exact(4).all(|px| px == [0, 0, 255, 255]),
-        "the real public thumbnail must contain only the public blue fallback");
+    assert!(
+        rgba.chunks_exact(4).all(|px| px == [0, 0, 255, 255]),
+        "the real public thumbnail must contain only the public blue fallback"
+    );
 }
 
 fn black_top_of_mask(s: &CanvasSession, mask: u64) {
@@ -334,7 +350,9 @@ impl PackagePrivacyFolder {
     }
 }
 impl Drop for PackagePrivacyFolder {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -344,19 +362,38 @@ fn native_private_group_package_reopen_and_history_keep_filtered_and_editable_pi
     let folder = PackagePrivacyFolder::new();
     let s = new_canvas(&gpu, 32, 32);
     let public = picture(&s, [0, 0, 255, 255], false);
-    let a = s.insert_image(ThumbnailImage { width: 32, height: 32,
-        rgba: (0..32 * 32).flat_map(|i| [160 + (i % 32) as u8, (i / 32) as u8, 0, 255]).collect(),
-    }, false).unwrap();
-    let b = s.insert_image(ThumbnailImage { width: 32, height: 32,
-        rgba: (0..32 * 32).flat_map(|i| [0, 230 + (i % 16) as u8, (i / 32) as u8, 255]).collect(),
-    }, false).unwrap();
+    let a = s
+        .insert_image(
+            ThumbnailImage {
+                width: 32,
+                height: 32,
+                rgba: (0..32 * 32).flat_map(|i| [160 + (i % 32) as u8, (i / 32) as u8, 0, 255]).collect(),
+            },
+            false,
+        )
+        .unwrap();
+    let b = s
+        .insert_image(
+            ThumbnailImage {
+                width: 32,
+                height: 32,
+                rgba: (0..32 * 32).flat_map(|i| [0, 230 + (i % 16) as u8, (i / 32) as u8, 255]).collect(),
+            },
+            false,
+        )
+        .unwrap();
     let outer = s.combine_down(b).unwrap();
     let inner = s.combine_down(b).unwrap();
     assert_ne!(outer, inner);
     let mask = s.add_mask(b).unwrap();
     black_top_of_mask(&s, mask);
-    for (id, name) in [(public, "Public fallback"), (a, "Editable first"), (b, "Editable second"),
-        (outer, "Private outer"), (inner, "Ordinary inner")] {
+    for (id, name) in [
+        (public, "Public fallback"),
+        (a, "Editable first"),
+        (b, "Editable second"),
+        (outer, "Private outer"),
+        (inner, "Ordinary inner"),
+    ] {
         assert!(s.rename_layer(id, name.into()));
     }
     assert!(s.set_group_collapsed(outer, true));

@@ -207,11 +207,7 @@ mod tests {
     /// The stamps a Pencil lays pressing with `force` all along a slow line (240 samples a second
     /// for two seconds), the pen's pressure reaching `scale` times its share of its most force:
     /// those of its middle third, past where any taper or the following of the pressure reaches.
-    fn pressed_with(
-        brush: &menrva_engine::brush::Brush,
-        force: f64,
-        scale: f32,
-    ) -> Vec<menrva_engine::stroke::Stamp> {
+    fn pressed_with(brush: &menrva_engine::brush::Brush, force: f64, scale: f32) -> Vec<menrva_engine::stroke::Stamp> {
         use menrva_engine::geom::Vec2;
         use menrva_engine::input::{Pointer, Sample};
         use menrva_engine::stroke::InputSettings;

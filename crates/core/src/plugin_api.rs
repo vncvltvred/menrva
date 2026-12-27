@@ -641,14 +641,17 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
             let platform = plugins.platform().map(crate::plugins::HostPlatform);
             let platform = platform.as_ref().map(|p| p as &dyn craft_plugin_host::app::PluginPlatform);
-            let request = plugins.begin_folder_picker(&state.shared)
+            let request = plugins
+                .begin_folder_picker(&state.shared)
                 .ok_or_else(|| ApiError::refused("the plugin is no longer active or has too many folder requests"))?;
             // No host/list lock is held during the system picker call. A native callback can
             // arrive reentrantly; it is buffered until the platform confirms it showed a picker.
             let asked = craft_plugin_host::folders::pick_folder(platform, &state.shared.id, request);
             let live = plugins.finish_folder_picker(&state.shared, request, asked.is_ok());
             let answer = asked.map_err(|e| ApiError::new(e.code, e.message))?;
-            if !live { return Err(ApiError::refused("the folder request is no longer active")); }
+            if !live {
+                return Err(ApiError::refused("the folder request is no longer active"));
+            }
             Ok(answer)
         }
         "timers.after" | "timers.every" => {
@@ -660,11 +663,21 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let wait = wait.max(LEAST_TIMER);
             let every = (method == "timers.every").then_some(wait);
             let generation = if state.shared.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
-                let current = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?.folders().generation();
+                let current = state
+                    .shared
+                    .plugins
+                    .upgrade()
+                    .ok_or_else(|| ApiError::refused("the app is closing"))?
+                    .folders()
+                    .generation();
                 let captured = state.folder_generation.unwrap_or(current);
-                if captured != current { return Err(ApiError::refused("the folder selection changed")); }
+                if captured != current {
+                    return Err(ApiError::refused("the folder selection changed"));
+                }
                 Some(captured)
-            } else { None };
+            } else {
+                None
+            };
             Ok(json!({ "timer": state.shared.set_timer_for(wait, every, generation) }))
         }
         "timers.cancel" => Ok(json!({ "cancelled": state.shared.cancel_timer(whole(&args, "timer")?) })),
@@ -1425,16 +1438,24 @@ fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::F
     let store = state.shared.store.as_deref().ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
     let folders = plugins.folders();
     let generation = state.folder_generation.unwrap_or_else(|| folders.generation());
-    if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
+    if folders.generation() != generation {
+        return Err(ApiError::refused("the folder selection changed"));
+    }
     let grants = plugins.folder_grants(&state.shared.id);
-    if folders.generation() != generation { return Err(ApiError::refused("the folder selection changed")); }
+    if folders.generation() != generation {
+        return Err(ApiError::refused("the folder selection changed"));
+    }
     // Actual messages establish their generic grant receipt on first access. Do not adopt a
     // different incarnation during subsequent calls in the same plugin message.
     if state.folder_generation.is_some() {
         let mut seen = state.generic_grants.borrow_mut();
         if let Some(previous) = &*seen {
-            if !previous.same_grant_generations(&grants) { return Err(ApiError::refused("a granted folder changed")); }
-        } else { *seen = Some(grants.clone()); }
+            if !previous.same_grant_generations(&grants) {
+                return Err(ApiError::refused("a granted folder changed"));
+            }
+        } else {
+            *seen = Some(grants.clone());
+        }
     }
     let access = plugins.folder_access().map(|access| crate::folders::HostAccess(access, folders, generation));
     let scratch = store.join(&state.shared.id).join(crate::plugin_file::PASSING);

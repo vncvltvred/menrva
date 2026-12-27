@@ -311,8 +311,7 @@ fn an_autosave_with_transform_open_reports_full_storage_once_and_rearms_after_re
     wait_until("active-tool autosave did not recover", &mut || {
         let _saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let recorded = std::fs::read(&file).ok().and_then(|f| crate::project::layer_png(&f, 64, 64).ok());
-        recorded.as_ref() == Some(&before)
-            && !s.shared.save_failure.lock().unwrap_or_else(PoisonError::into_inner).1
+        recorded.as_ref() == Some(&before) && !s.shared.save_failure.lock().unwrap_or_else(PoisonError::into_inner).1
     });
     assert!(!crate::storage::full());
     assert!(!s.shared.lock().settled());

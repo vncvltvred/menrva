@@ -28,18 +28,17 @@ const SMUDGE_SAID: &str = crate::message!("There isn't enough graphics memory to
 /// owner may only be reachable through history, and another crop replaces
 /// the single across-crop carrier or drops redo. Do not imply that exiting
 /// material mode or clearing its visible pixels makes the native stock safe.
-const MATERIAL_CROP_SAID:&str=crate::message!(
+const MATERIAL_CROP_SAID: &str = crate::message!(
     "Crop and Resize cannot yet preserve private oil material or its retained history. Keep the native artwork and crop a separate ordinary raster copy. No material was changed."
 );
-const PENDING_MATERIAL_CROP_SAID:&str=crate::message!(
-    "Lift the pen before Crop and Resize. The uncommitted Wet Material stroke was not changed."
-);
+const PENDING_MATERIAL_CROP_SAID: &str =
+    crate::message!("Lift the pen before Crop and Resize. The uncommitted Wet Material stroke was not changed.");
 
 /// What the apps tell when a crop couldn't be made.
 fn crop_failure_said(e: &menrva_gpu::GpuError) -> String {
     match e {
         menrva_gpu::GpuError::Lost => crate::tr(LOST_SAID),
-        menrva_gpu::GpuError::Failed(reason) if reason==MATERIAL_CROP_SAID => crate::tr(MATERIAL_CROP_SAID),
+        menrva_gpu::GpuError::Failed(reason) if reason == MATERIAL_CROP_SAID => crate::tr(MATERIAL_CROP_SAID),
         _ => crate::tr("The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed."),
     }
     .to_owned()
@@ -72,7 +71,7 @@ fn cropped(
     // This raster constructor is never a material-preserving remap. A
     // later caller must not fallback to CPU RGBA resampling of private
     // oil when a native transform is refused.
-    if old.has_oil_state(){
+    if old.has_oil_state() {
         return Err(menrva_gpu::GpuError::Failed(MATERIAL_CROP_SAID.to_owned()));
     }
     let mut canvas = Box::new(Canvas::unfilled(gpu, doc)?);
@@ -102,13 +101,17 @@ fn cropped(
 }
 
 impl State {
-    fn crop_material_blocked(&self)->Option<&'static str>{
-        if self.wet_pending.is_some(){return Some(PENDING_MATERIAL_CROP_SAID);}
+    fn crop_material_blocked(&self) -> Option<&'static str> {
+        if self.wet_pending.is_some() {
+            return Some(PENDING_MATERIAL_CROP_SAID);
+        }
         self.retains_oil_material().then_some(MATERIAL_CROP_SAID)
     }
-    fn refuse_crop_material(&mut self)->bool{
-        let Some(reason)=self.crop_material_blocked()else{return false;};
-        self.crop_edit.failure=Some(crate::tr(reason).to_owned());
+    fn refuse_crop_material(&mut self) -> bool {
+        let Some(reason) = self.crop_material_blocked() else {
+            return false;
+        };
+        self.crop_edit.failure = Some(crate::tr(reason).to_owned());
         true
     }
 
@@ -129,8 +132,8 @@ impl CanvasSession {
     /// Read-only preflight for the Crop and Resize UI. The editor may
     /// still change DPI alone. Every actual geometric crop independently
     /// rechecks at its native mutation owner.
-    pub fn crop_material_refusal(&self)->Option<String>{
-        self.shared.lock().crop_material_blocked().map(|reason|crate::tr(reason).to_owned())
+    pub fn crop_material_refusal(&self) -> Option<String> {
+        self.shared.lock().crop_material_blocked().map(|reason| crate::tr(reason).to_owned())
     }
 
     /// Crops and resizes the canvas, as one undo step: keeps the rectangle `x, y, width, height`
@@ -156,16 +159,22 @@ impl CanvasSession {
         // construction, previous-version marker or allocation. A pending
         // Wet Material pen can still continue after this refusal.
         {
-            let mut st=self.shared.lock();
-            if st.refuse_crop_material(){return false;}
+            let mut st = self.shared.lock();
+            if st.refuse_crop_material() {
+                return false;
+            }
         }
         self.text_end(true);
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if st.refuse_crop_material(){return false;}
+        if st.refuse_crop_material() {
+            return false;
+        }
         st.finish_stroke();
         st.settle();
-        if st.refuse_crop_material(){return false;}
+        if st.refuse_crop_material() {
+            return false;
+        }
         if st.canvas.is_none() || st.gpu.is_none() {
             return false;
         }
@@ -190,8 +199,8 @@ impl CanvasSession {
         old.render(gpu, &mut st.doc, None);
         // A queued owner that became real while the picture was settled
         // must not enter the visible-only GPU/CPU crop paths either.
-        if old.has_oil_state(){
-            st.crop_edit.failure=Some(crate::tr(MATERIAL_CROP_SAID).to_owned());
+        if old.has_oil_state() {
+            st.crop_edit.failure = Some(crate::tr(MATERIAL_CROP_SAID).to_owned());
             return false;
         }
         #[cfg(test)]
@@ -314,9 +323,9 @@ impl CanvasSession {
     pub fn set_new_profile(&self, name: String) -> bool {
         let Some((profile, icc)) = crate::colour::resolve(&name) else { return false };
         let mut st = self.shared.lock();
-        if (st.doc.profile != profile || st.doc.icc != icc)
-            && st.retains_oil_material()
-        { return false; }
+        if (st.doc.profile != profile || st.doc.icc != icc) && st.retains_oil_material() {
+            return false;
+        }
         st.doc.profile = profile;
         st.doc.icc = icc;
         self.shared.frame(&mut st);

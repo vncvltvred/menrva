@@ -185,132 +185,188 @@ pub fn convert_color(rgb: u32, from: String, to: String) -> u32 {
     }
 }
 
-
 /// Read-only single-color diagnostic. All RGB integers are encoded bytes in
 /// the field's explicitly documented color space, never interchangeable HEX.
-#[derive(Clone,Debug,PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProfileProof {
-    pub source_profile:String,
-    pub source_encoding:String,
-    pub target_profile:String,
-    pub input_rgb:u32,
+    pub source_profile: String,
+    pub source_encoding: String,
+    pub target_profile: String,
+    pub input_rgb: u32,
     /// Target's actual encoded RGB sample after conversion; absent for CMYK.
-    pub converted_rgb:Option<u32>,
+    pub converted_rgb: Option<u32>,
     /// Actual native press pipeline's four device values (0..1), not a recipe.
-    pub inks:Option<[f64;4]>,
+    pub inks: Option<[f64; 4]>,
     /// CMYK target's round-trip encoded original canvas RGB sample.
-    pub returned_rgb:Option<u32>,
+    pub returned_rgb: Option<u32>,
     /// Both common sRGB display references (may be clipped).
-    pub before_srgb:u32,
-    pub after_srgb:u32,
-    pub display_delta_e00:f64,
+    pub before_srgb: u32,
+    pub after_srgb: u32,
+    pub display_delta_e00: f64,
     /// RGB-only sample if assigning target encoding without changing numbers.
-    pub assigned_srgb:Option<u32>,
+    pub assigned_srgb: Option<u32>,
 }
-fn proof_pack(rgb:&[f64])->Option<u32>{
-    if rgb.len()!=3||!rgb.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)){return None;}
+fn proof_pack(rgb: &[f64]) -> Option<u32> {
+    if rgb.len() != 3 || !rgb.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+        return None;
+    }
     Some(pack(rgb))
 }
-fn proof_convert(rgb:u32,from:&IccProfile,to:&IccProfile,from_builtin:Option<Profile>,to_builtin:Option<Profile>)->Option<u32>{
-    if let (Some(a),Some(b))=(from_builtin,to_builtin){return Some(a.convert_rgb(rgb,b));}
-    if from==to{return Some(rgb&0xFF_FFFF);}
-    proof_pack(&from.convert(&unpack(rgb),to))
+fn proof_convert(
+    rgb: u32,
+    from: &IccProfile,
+    to: &IccProfile,
+    from_builtin: Option<Profile>,
+    to_builtin: Option<Profile>,
+) -> Option<u32> {
+    if let (Some(a), Some(b)) = (from_builtin, to_builtin) {
+        return Some(a.convert_rgb(rgb, b));
+    }
+    if from == to {
+        return Some(rgb & 0xFF_FFFF);
+    }
+    proof_pack(&from.convert(&unpack(rgb), to))
 }
-fn proof_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileProof>{
-    let rgb=rgb&0xFF_FFFF;
-    let source_name=doc.profile_name();
-    let source=doc.rgb_profile();
-    let source_builtin=if doc.press().is_some(){Some(Profile::DisplayP3)}else if doc.icc.is_none(){Some(doc.profile)}else{None};
+fn proof_sample(doc: &Document, rgb: u32, target: &str) -> Option<ProfileProof> {
+    let rgb = rgb & 0xFF_FFFF;
+    let source_name = doc.profile_name();
+    let source = doc.rgb_profile();
+    let source_builtin = if doc.press().is_some() {
+        Some(Profile::DisplayP3)
+    } else if doc.icc.is_none() {
+        Some(doc.profile)
+    } else {
+        None
+    };
     // Exact currently owned profile beats a newly imported same-name profile.
-    let (to,to_builtin,target_press)=if source_name==target{
-        (source.clone(),source_builtin,doc.press())
-    }else{
-        let (p,icc)=resolve(target)?;
+    let (to, to_builtin, target_press) = if source_name == target {
+        (source.clone(), source_builtin, doc.press())
+    } else {
+        let (p, icc) = resolve(target)?;
         match icc {
-            Some(i) if i.0.space==Space::Cmyk=>(menrva_engine::cms::builtin(Profile::DisplayP3),Some(Profile::DisplayP3),Some(i.0)),
-            Some(i) if i.0.space==Space::Rgb=>(i.0,None,None),
-            None=>(menrva_engine::cms::builtin(p),Some(p),None),
-            _=>return None,
+            Some(i) if i.0.space == Space::Cmyk => {
+                (menrva_engine::cms::builtin(Profile::DisplayP3), Some(Profile::DisplayP3), Some(i.0))
+            }
+            Some(i) if i.0.space == Space::Rgb => (i.0, None, None),
+            None => (menrva_engine::cms::builtin(p), Some(p), None),
+            _ => return None,
         }
     };
-    let srgb=menrva_engine::cms::builtin(Profile::Srgb);
-    let common=|v:u32,profile:&IccProfile,builtin|proof_convert(v,profile,&srgb,builtin,Some(Profile::Srgb));
-    let before=common(rgb,&source,source_builtin)?;
-    let (converted,inks,returned,after,assigned)=if let Some(press)=target_press {
-        if !press.can_receive(){return None;}
+    let srgb = menrva_engine::cms::builtin(Profile::Srgb);
+    let common = |v: u32, profile: &IccProfile, builtin| proof_convert(v, profile, &srgb, builtin, Some(Profile::Srgb));
+    let before = common(rgb, &source, source_builtin)?;
+    let (converted, inks, returned, after, assigned) = if let Some(press) = target_press {
+        if !press.can_receive() {
+            return None;
+        }
         // Exact existing proof_color chain: source RGB -> press -> source RGB.
         // Report native values, not a separate white/ink recipe.
-        let device=source.convert(&unpack(rgb),&press);
-        let [c,m,y,k]=device.as_slice() else{return None;};
-        if !device.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)){return None;}
-        let returned=proof_pack(&press.convert(&device,&source))?;
-        (None,Some([*c,*m,*y,*k]),Some(returned),common(returned,&source,source_builtin)?,None)
-    }else{
-        if !to.can_receive(){return None;}
-        let converted=proof_convert(rgb,&source,&to,source_builtin,to_builtin)?;
-        (Some(converted),None,None,common(converted,&to,to_builtin)?,Some(common(rgb,&to,to_builtin)?))
+        let device = source.convert(&unpack(rgb), &press);
+        let [c, m, y, k] = device.as_slice() else {
+            return None;
+        };
+        if !device.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+            return None;
+        }
+        let returned = proof_pack(&press.convert(&device, &source))?;
+        (None, Some([*c, *m, *y, *k]), Some(returned), common(returned, &source, source_builtin)?, None)
+    } else {
+        if !to.can_receive() {
+            return None;
+        }
+        let converted = proof_convert(rgb, &source, &to, source_builtin, to_builtin)?;
+        (Some(converted), None, None, common(converted, &to, to_builtin)?, Some(common(rgb, &to, to_builtin)?))
     };
-    Some(ProfileProof{source_profile:source_name,source_encoding:source_builtin.map_or_else(||source.name.clone(),|p|p.name().to_owned()),
-        target_profile:target.to_owned(),input_rgb:rgb,converted_rgb:converted,inks,returned_rgb:returned,before_srgb:before,after_srgb:after,
-        display_delta_e00:crate::munsell::display_difference(before,after),assigned_srgb:assigned})
+    Some(ProfileProof {
+        source_profile: source_name,
+        source_encoding: source_builtin.map_or_else(|| source.name.clone(), |p| p.name().to_owned()),
+        target_profile: target.to_owned(),
+        input_rgb: rgb,
+        converted_rgb: converted,
+        inks,
+        returned_rgb: returned,
+        before_srgb: before,
+        after_srgb: after,
+        display_delta_e00: crate::munsell::display_difference(before, after),
+        assigned_srgb: assigned,
+    })
 }
 /// Separate read-only diagnostic of the actual source encoding and
 /// selected target. Matrix proof is admitted only for known built-in
 /// RGB encodings. A custom ICC, press LUT or display round-trip is not
 /// silently treated as an exact gamut.
-#[derive(Clone,Debug,PartialEq)]
-pub struct ProfileCapabilityProof{
-    pub source_profile:String,
-    pub source_encoding:String,
-    pub target_profile:String,
-    pub target_encoding:String,
-    pub route:&'static str,
-    pub matrix:Option<menrva_engine::profile::MatrixGamutProof>,
-    pub source_rgb:menrva_engine::cms::IccCapability,
-    pub source_press:Option<menrva_engine::cms::IccCapability>,
-    pub target:menrva_engine::cms::IccCapability,
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileCapabilityProof {
+    pub source_profile: String,
+    pub source_encoding: String,
+    pub target_profile: String,
+    pub target_encoding: String,
+    pub route: &'static str,
+    pub matrix: Option<menrva_engine::profile::MatrixGamutProof>,
+    pub source_rgb: menrva_engine::cms::IccCapability,
+    pub source_press: Option<menrva_engine::cms::IccCapability>,
+    pub target: menrva_engine::cms::IccCapability,
 }
-fn capability_sample(doc:&Document,rgb:u32,target:&str)->Option<ProfileCapabilityProof>{
-    let source_name=doc.profile_name();
-    let source=doc.rgb_profile();
-    let source_press=doc.press();
-    let source_builtin=if source_press.is_some(){Some(Profile::DisplayP3)}else if doc.icc.is_none(){Some(doc.profile)}else{None};
+fn capability_sample(doc: &Document, rgb: u32, target: &str) -> Option<ProfileCapabilityProof> {
+    let source_name = doc.profile_name();
+    let source = doc.rgb_profile();
+    let source_press = doc.press();
+    let source_builtin = if source_press.is_some() {
+        Some(Profile::DisplayP3)
+    } else if doc.icc.is_none() {
+        Some(doc.profile)
+    } else {
+        None
+    };
     // Same ownership as the existing single-color proof; no temporary
     // document conversion, assignment, brush or history mutation.
-    let (to,to_builtin,target_press)=if source_name==target{
-        if let Some(p)=&source_press{(p.clone(),None,true)}else{(source.clone(),source_builtin,false)}
-    }else{
-        let (p,icc)=resolve(target)?;
-        match icc{
-            Some(i) if i.0.space==Space::Cmyk=>(i.0,None,true),
-            Some(i) if i.0.space==Space::Rgb=>(i.0,None,false),
-            None=>(menrva_engine::cms::builtin(p),Some(p),false),
-            _=>return None,
+    let (to, to_builtin, target_press) = if source_name == target {
+        if let Some(p) = &source_press { (p.clone(), None, true) } else { (source.clone(), source_builtin, false) }
+    } else {
+        let (p, icc) = resolve(target)?;
+        match icc {
+            Some(i) if i.0.space == Space::Cmyk => (i.0, None, true),
+            Some(i) if i.0.space == Space::Rgb => (i.0, None, false),
+            None => (menrva_engine::cms::builtin(p), Some(p), false),
+            _ => return None,
         }
     };
-    let encoded=[16,8,0].map(|shift|((rgb>>shift)&255)as f32/255.);
-    let matrix=source_builtin.zip(to_builtin).and_then(|(a,b)|a.preclip_gamut(encoded,b));
-    let target_encoding=if target_press{"CMYK device channels".to_owned()}else{
-        to_builtin.map_or_else(||to.name.clone(),|p|p.name().to_owned())
+    let encoded = [16, 8, 0].map(|shift| ((rgb >> shift) & 255) as f32 / 255.);
+    let matrix = source_builtin.zip(to_builtin).and_then(|(a, b)| a.preclip_gamut(encoded, b));
+    let target_encoding = if target_press {
+        "CMYK device channels".to_owned()
+    } else {
+        to_builtin.map_or_else(|| to.name.clone(), |p| p.name().to_owned())
     };
-    let route=if target_press{"Native ICC PCS D50 press round-trip; no device gamut proof"}
-        else if matrix.is_some(){"Built-in D65 matrix path; embedded ICC tables not used"}
-        else{"Native ICC PCS D50 transform; no exact gamut proof"};
-    Some(ProfileCapabilityProof{source_profile:source_name,
-        source_encoding:source_builtin.map_or_else(||source.name.clone(),|p|p.name().to_owned()),
-        target_profile:target.to_owned(),target_encoding,route,matrix,source_rgb:source.capability(),
-        source_press:source_press.as_ref().map(|p|p.capability()),target:to.capability()})
+    let route = if target_press {
+        "Native ICC PCS D50 press round-trip; no device gamut proof"
+    } else if matrix.is_some() {
+        "Built-in D65 matrix path; embedded ICC tables not used"
+    } else {
+        "Native ICC PCS D50 transform; no exact gamut proof"
+    };
+    Some(ProfileCapabilityProof {
+        source_profile: source_name,
+        source_encoding: source_builtin.map_or_else(|| source.name.clone(), |p| p.name().to_owned()),
+        target_profile: target.to_owned(),
+        target_encoding,
+        route,
+        matrix,
+        source_rgb: source.capability(),
+        source_press: source_press.as_ref().map(|p| p.capability()),
+        target: to.capability(),
+    })
 }
 impl CanvasSession {
     /// Native Rust inspector only, independent of the existing proof
     /// conversion and UniFFI binding surface.
-    pub fn profile_capability_proof(&self,rgb:u32,target:&str)->Option<ProfileCapabilityProof>{
-        capability_sample(&self.shared.lock().doc,rgb,target)
+    pub fn profile_capability_proof(&self, rgb: u32, target: &str) -> Option<ProfileCapabilityProof> {
+        capability_sample(&self.shared.lock().doc, rgb, target)
     }
 
     /// Does not change the canvas, brush, history or pending profile choice.
-    pub fn profile_proof(&self,rgb:u32,target:&str)->Option<ProfileProof>{
-        proof_sample(&self.shared.lock().doc,rgb,target)
+    pub fn profile_proof(&self, rgb: u32, target: &str) -> Option<ProfileProof> {
+        proof_sample(&self.shared.lock().doc, rgb, target)
     }
 }
 
@@ -357,70 +413,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn actual_profile_capability_proof_uses_owned_encoding_and_never_changes_document(){
-        let session=CanvasSession::new(8,8);
+    fn actual_profile_capability_proof_uses_owned_encoding_and_never_changes_document() {
+        let session = CanvasSession::new(8, 8);
         assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
-        session.set_color(1.,0.,0.);
-        let (profile,color)=(session.profile(),session.color());
-        let r=session.profile_capability_proof(0xff0000,Profile::Srgb.name()).unwrap();
-        assert_eq!(r.source_encoding,Profile::DisplayP3.name());
-        let matrix=r.matrix.unwrap();
-        assert!(matrix.outside()&&matrix.target_linear[0]>1.&&matrix.target_linear[1]<0.);
-        assert_eq!(r.target.pcs_white,menrva_engine::cms::D50);
+        session.set_color(1., 0., 0.);
+        let (profile, color) = (session.profile(), session.color());
+        let r = session.profile_capability_proof(0xff0000, Profile::Srgb.name()).unwrap();
+        assert_eq!(r.source_encoding, Profile::DisplayP3.name());
+        let matrix = r.matrix.unwrap();
+        assert!(matrix.outside() && matrix.target_linear[0] > 1. && matrix.target_linear[1] < 0.);
+        assert_eq!(r.target.pcs_white, menrva_engine::cms::D50);
         assert!(r.source_press.is_none());
-        assert!(session.profile_capability_proof(0,"no actual profile").is_none());
-        let print=session.profile_capability_proof(0xff0000,menrva_engine::cmyk::NAME).unwrap();
-        assert!(print.matrix.is_none());assert_eq!(print.target.device,Space::Cmyk);
-        assert_eq!(session.profile(),profile);assert_eq!(session.color(),color);
+        assert!(session.profile_capability_proof(0, "no actual profile").is_none());
+        let print = session.profile_capability_proof(0xff0000, menrva_engine::cmyk::NAME).unwrap();
+        assert!(print.matrix.is_none());
+        assert_eq!(print.target.device, Space::Cmyk);
+        assert_eq!(session.profile(), profile);
+        assert_eq!(session.color(), color);
         // An imported RGB ICC uses its exact allocated profile bytes, even
         // if it has a similar matrix or label to a known encoding.
-        let mut doc=Document::new(2,2);
-        let custom=Arc::new(IccProfile::parse(&named("Imported 3")).unwrap());
-        doc.assign_profile(Profile::DisplayP3,Some(CanvasIcc(custom)));
-        let raw=capability_sample(&doc,0xff0000,Profile::Srgb.name()).unwrap();
-        assert!(raw.matrix.is_none());assert_eq!(raw.source_encoding,"Imported 3");
-        assert_eq!(raw.source_rgb.to_pcs,menrva_engine::cms::IccPath::MatrixTrc);
+        let mut doc = Document::new(2, 2);
+        let custom = Arc::new(IccProfile::parse(&named("Imported 3")).unwrap());
+        doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(custom)));
+        let raw = capability_sample(&doc, 0xff0000, Profile::Srgb.name()).unwrap();
+        assert!(raw.matrix.is_none());
+        assert_eq!(raw.source_encoding, "Imported 3");
+        assert_eq!(raw.source_rgb.to_pcs, menrva_engine::cms::IccPath::MatrixTrc);
         // Actual press canvas stores RGB numbers in Display P3; target
         // RGB preclip is explicitly only that encoding, not the press gamut.
         assert!(session.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
-        let p=session.profile_capability_proof(0xff0000,Profile::Srgb.name()).unwrap();
-        assert_eq!(p.source_encoding,Profile::DisplayP3.name());
-        assert!(p.source_press.is_some()&&p.matrix.is_some());
-        let same=session.profile_capability_proof(0xff0000,menrva_engine::cmyk::NAME).unwrap();
-        assert!(same.matrix.is_none()&&same.source_press.is_some());
+        let p = session.profile_capability_proof(0xff0000, Profile::Srgb.name()).unwrap();
+        assert_eq!(p.source_encoding, Profile::DisplayP3.name());
+        assert!(p.source_press.is_some() && p.matrix.is_some());
+        let same = session.profile_capability_proof(0xff0000, menrva_engine::cmyk::NAME).unwrap();
+        assert!(same.matrix.is_none() && same.source_press.is_some());
     }
     #[test]
-    fn profile_proof_distinguishes_assignment_conversion_and_press_without_mutation(){
-        let session=CanvasSession::new(8,8);
+    fn profile_proof_distinguishes_assignment_conversion_and_press_without_mutation() {
+        let session = CanvasSession::new(8, 8);
         assert!(session.set_new_profile(Profile::Srgb.name().to_owned()));
-        session.set_color(1.0,0.0,0.0);
-        let before_profile=session.profile();
-        let before_color=session.color();
-        let report=session.profile_proof(0xFF0000,Profile::DisplayP3.name()).unwrap();
-        assert_eq!(report.source_profile,before_profile);
-        assert_eq!(report.source_encoding,Profile::Srgb.name());
-        assert_eq!(report.converted_rgb,Some(Profile::Srgb.convert_rgb(0xFF0000,Profile::DisplayP3)));
-        assert_eq!(report.assigned_srgb,Some(Profile::DisplayP3.convert_rgb(0xFF0000,Profile::Srgb)));
+        session.set_color(1.0, 0.0, 0.0);
+        let before_profile = session.profile();
+        let before_color = session.color();
+        let report = session.profile_proof(0xFF0000, Profile::DisplayP3.name()).unwrap();
+        assert_eq!(report.source_profile, before_profile);
+        assert_eq!(report.source_encoding, Profile::Srgb.name());
+        assert_eq!(report.converted_rgb, Some(Profile::Srgb.convert_rgb(0xFF0000, Profile::DisplayP3)));
+        assert_eq!(report.assigned_srgb, Some(Profile::DisplayP3.convert_rgb(0xFF0000, Profile::Srgb)));
         // A less extreme color demonstrates assignment and conversion differ in common display.
-        let color=0xB54A25;
-        let distinct=session.profile_proof(color,Profile::DisplayP3.name()).unwrap();
-        assert_ne!(distinct.assigned_srgb,Some(distinct.after_srgb));
-        assert_eq!(distinct.before_srgb,color);
+        let color = 0xB54A25;
+        let distinct = session.profile_proof(color, Profile::DisplayP3.name()).unwrap();
+        assert_ne!(distinct.assigned_srgb, Some(distinct.after_srgb));
+        assert_eq!(distinct.before_srgb, color);
         assert!(distinct.display_delta_e00.is_finite());
-        let identity=session.profile_proof(color,Profile::Srgb.name()).unwrap();
-        assert_eq!(identity.converted_rgb,Some(color));assert_eq!(identity.display_delta_e00,0.0);
-        assert!(session.profile_proof(color,"no actual profile").is_none());
-        let press=session.profile_proof(color,menrva_engine::cmyk::NAME).unwrap();
-        assert!(press.converted_rgb.is_none()&&press.assigned_srgb.is_none());
-        assert!(press.inks.unwrap().iter().all(|v|(0.0..=1.0).contains(v)));
+        let identity = session.profile_proof(color, Profile::Srgb.name()).unwrap();
+        assert_eq!(identity.converted_rgb, Some(color));
+        assert_eq!(identity.display_delta_e00, 0.0);
+        assert!(session.profile_proof(color, "no actual profile").is_none());
+        let press = session.profile_proof(color, menrva_engine::cmyk::NAME).unwrap();
+        assert!(press.converted_rgb.is_none() && press.assigned_srgb.is_none());
+        assert!(press.inks.unwrap().iter().all(|v| (0.0..=1.0).contains(v)));
         assert!(press.returned_rgb.is_some());
-        assert_eq!(session.profile(),before_profile);assert_eq!(session.color(),before_color);
+        assert_eq!(session.profile(), before_profile);
+        assert_eq!(session.color(), before_color);
         // Actual CMYK canvas uses the same native press proof_color route.
         assert!(session.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
-        let current=session.profile_proof(0x00FF00,menrva_engine::cmyk::NAME).unwrap();
-        assert_eq!(current.source_encoding,Profile::DisplayP3.name());
-        assert_eq!(current.returned_rgb,Some(session.proof_color(0x00FF00)));
-        assert_eq!(current.display_delta_e00,crate::munsell::display_difference(current.before_srgb,current.after_srgb));
+        let current = session.profile_proof(0x00FF00, menrva_engine::cmyk::NAME).unwrap();
+        assert_eq!(current.source_encoding, Profile::DisplayP3.name());
+        assert_eq!(current.returned_rgb, Some(session.proof_color(0x00FF00)));
+        assert_eq!(
+            current.display_delta_e00,
+            crate::munsell::display_difference(current.before_srgb, current.after_srgb)
+        );
     }
     #[test]
     fn our_cmyk_profile_is_offered_and_resolves() {

@@ -14,7 +14,8 @@ pub const SLOTS: usize = 30;
 pub const NOTE_CHARS_MAX: usize = 1024;
 pub const NOTE_BYTES_MAX: usize = NOTE_CHARS_MAX * 4;
 pub fn valid_note(note: &str) -> bool {
-    note.len() <= NOTE_BYTES_MAX && note.chars().count() <= NOTE_CHARS_MAX
+    note.len() <= NOTE_BYTES_MAX
+        && note.chars().count() <= NOTE_CHARS_MAX
         && note.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
 }
 /// A swatches file's extension, and the entry it keeps the palette in.
@@ -37,11 +38,11 @@ pub struct MunsellStudySample {
 
 fn munsell_coordinate(hue: Option<u8>, value_tenths: u8, chroma: u8) -> bool {
     let value = value_tenths <= 100 && value_tenths % 10 == 0;
-    value && match hue {
-        None => chroma == 0,
-        Some(h) => h < 40 && (10..=90).contains(&value_tenths)
-            && (2..=38).contains(&chroma) && chroma % 2 == 0,
-    }
+    value
+        && match hue {
+            None => chroma == 0,
+            Some(h) => h < 40 && (10..=90).contains(&value_tenths) && (2..=38).contains(&chroma) && chroma % 2 == 0,
+        }
 }
 
 impl MunsellStudySample {
@@ -64,20 +65,47 @@ pub enum MunsellStudyPath {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MunsellStudySource {
-    Chroma { hue: u8, value_tenths: u8 },
-    Value { hue: Option<u8>, chroma: u8 },
-    Hue { value_tenths: u8, chroma: u8 },
-    PreviousHue { anchor: MunsellStudySample },
-    NextHue { anchor: MunsellStudySample },
-    OppositeHue { anchor: MunsellStudySample },
-    NeutralAtValue { anchor: MunsellStudySample },
+    Chroma {
+        hue: u8,
+        value_tenths: u8,
+    },
+    Value {
+        hue: Option<u8>,
+        chroma: u8,
+    },
+    Hue {
+        value_tenths: u8,
+        chroma: u8,
+    },
+    PreviousHue {
+        anchor: MunsellStudySample,
+    },
+    NextHue {
+        anchor: MunsellStudySample,
+    },
+    OppositeHue {
+        anchor: MunsellStudySample,
+    },
+    NeutralAtValue {
+        anchor: MunsellStudySample,
+    },
     Path {
-        path: MunsellStudyPath, anchor: MunsellStudySample, steps: u8,
-        hue_travel: i8, value: i8, chroma: i8, displayable: bool,
+        path: MunsellStudyPath,
+        anchor: MunsellStudySample,
+        steps: u8,
+        hue_travel: i8,
+        value: i8,
+        chroma: i8,
+        displayable: bool,
     },
     WorkingKey {
-        min_value: u8, max_value: u8, min_chroma: u8, max_chroma: u8,
-        hue_center: Option<u8>, hue_radius: u8, include_neutral: bool,
+        min_value: u8,
+        max_value: u8,
+        min_chroma: u8,
+        max_chroma: u8,
+        hue_center: Option<u8>,
+        hue_radius: u8,
+        include_neutral: bool,
     },
 }
 
@@ -102,8 +130,11 @@ impl MunsellStudyIdentity {
     /// Structural store admission only. Exact current atlas identity is
     /// recomputed by core before deduplication; this is not an atlas parser.
     pub fn valid(&self) -> bool {
-        if self.version != Self::VERSION || self.samples.is_empty() || self.samples.len() > 40
-            || !self.samples.iter().all(|sample| sample.valid()) {
+        if self.version != Self::VERSION
+            || self.samples.is_empty()
+            || self.samples.len() > 40
+            || !self.samples.iter().all(|sample| sample.valid())
+        {
             return false;
         }
         let count = self.samples.iter().filter(|sample| sample.in_gamut).count();
@@ -112,39 +143,62 @@ impl MunsellStudyIdentity {
         }
         use MunsellStudySource::*;
         match &self.source {
-            Chroma { hue, value_tenths } => self.samples.iter()
-                .all(|s| s.hue == Some(*hue) && s.value_tenths == *value_tenths),
+            Chroma { hue, value_tenths } => {
+                self.samples.iter().all(|s| s.hue == Some(*hue) && s.value_tenths == *value_tenths)
+            }
             Value { hue, chroma } => self.samples.iter().all(|s| s.hue == *hue && s.chroma == *chroma),
-            Hue { value_tenths, chroma } => self.samples.iter()
-                .all(|s| s.hue.is_some() && s.value_tenths == *value_tenths && s.chroma == *chroma),
+            Hue { value_tenths, chroma } => {
+                self.samples.iter().all(|s| s.hue.is_some() && s.value_tenths == *value_tenths && s.chroma == *chroma)
+            }
             PreviousHue { anchor } | NextHue { anchor } | OppositeHue { anchor } => {
                 let offset = match &self.source {
-                    PreviousHue { .. } => 39, NextHue { .. } => 1, _ => 20,
+                    PreviousHue { .. } => 39,
+                    NextHue { .. } => 1,
+                    _ => 20,
                 };
-                anchor.valid() && self.samples.len() == 2 && self.samples.first() == Some(anchor)
-                    && anchor.hue.is_some_and(|h| self.samples[1].hue == Some((h+offset)%40))
+                anchor.valid()
+                    && self.samples.len() == 2
+                    && self.samples.first() == Some(anchor)
+                    && anchor.hue.is_some_and(|h| self.samples[1].hue == Some((h + offset) % 40))
                     && self.samples[1].value_tenths == anchor.value_tenths
                     && self.samples[1].chroma == anchor.chroma
             }
             NeutralAtValue { anchor } => {
-                anchor.valid() && self.samples.first() == Some(anchor)
-                    && if anchor.hue.is_none() { self.samples.len()==1 }
-                    else { self.samples.len()==2 && self.samples[1].hue.is_none()
-                        && self.samples[1].value_tenths==anchor.value_tenths }
+                anchor.valid()
+                    && self.samples.first() == Some(anchor)
+                    && if anchor.hue.is_none() {
+                        self.samples.len() == 1
+                    } else {
+                        self.samples.len() == 2
+                            && self.samples[1].hue.is_none()
+                            && self.samples[1].value_tenths == anchor.value_tenths
+                    }
             }
             Path { path, anchor, steps, hue_travel, value, chroma, .. } => {
-                anchor.valid() && anchor.hue.is_some() && (3..=24).contains(steps)
-                    && self.samples.len() == usize::from(*steps) && count == self.samples.len()
-                    && (-40..=40).contains(hue_travel) && *hue_travel != 0
-                    && (-10..=10).contains(value) && (-38..=38).contains(chroma)
+                anchor.valid()
+                    && anchor.hue.is_some()
+                    && (3..=24).contains(steps)
+                    && self.samples.len() == usize::from(*steps)
+                    && count == self.samples.len()
+                    && (-40..=40).contains(hue_travel)
+                    && *hue_travel != 0
+                    && (-10..=10).contains(value)
+                    && (-38..=38).contains(chroma)
                     && (*path != MunsellStudyPath::Circuit || hue_travel.unsigned_abs() == 40)
             }
-            WorkingKey { min_value, max_value, min_chroma, max_chroma,
-                hue_center, hue_radius, include_neutral } =>
-                min_value <= max_value && *max_value <= 100 && min_value % 10 == 0 && max_value % 10 == 0
-                    && min_chroma <= max_chroma && *max_chroma <= 38 && min_chroma % 2 == 0 && max_chroma % 2 == 0
-                    && *hue_radius <= 20 && hue_center.map_or(*hue_radius == 20, |h| h < 40)
-                    && self.samples.len() <= 12 && count == self.samples.len()
+            WorkingKey { min_value, max_value, min_chroma, max_chroma, hue_center, hue_radius, include_neutral } => {
+                min_value <= max_value
+                    && *max_value <= 100
+                    && min_value % 10 == 0
+                    && max_value % 10 == 0
+                    && min_chroma <= max_chroma
+                    && *max_chroma <= 38
+                    && min_chroma % 2 == 0
+                    && max_chroma % 2 == 0
+                    && *hue_radius <= 20
+                    && hue_center.map_or(*hue_radius == 20, |h| h < 40)
+                    && self.samples.len() <= 12
+                    && count == self.samples.len()
                     && self.samples.iter().enumerate().all(|(i, sample)| {
                         (*min_value..=*max_value).contains(&sample.value_tenths)
                             && (*min_chroma..=*max_chroma).contains(&sample.chroma)
@@ -152,11 +206,12 @@ impl MunsellStudyIdentity {
                                 None => *include_neutral,
                                 Some(h) => hue_center.is_none_or(|center| {
                                     let d = h.abs_diff(center);
-                                    d.min(40-d) <= *hue_radius
+                                    d.min(40 - d) <= *hue_radius
                                 }),
                             })
                             && !self.samples[..i].contains(sample)
-                    }),
+                    })
+            }
         }
     }
 }
@@ -223,9 +278,10 @@ pub fn read_store(text: &str) -> Option<(Vec<Palette>, usize)> {
             let colors = p.get("colors").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
             // a colour kept with its alpha, as a signed 32-bit number, keeps its red, green and blue
             let mut q = Palette::new(name, colors.iter().map(|c| c.as_i64().map(|v| (v as u32) & 0xFF_FFFF)));
-            q.note = p.get("notes").and_then(Value::as_str)
-                .filter(|v| !v.is_empty() && valid_note(v)).map(str::to_owned);
-            q.munsell_study = p.get("munsellStudy")
+            q.note =
+                p.get("notes").and_then(Value::as_str).filter(|v| !v.is_empty() && valid_note(v)).map(str::to_owned);
+            q.munsell_study = p
+                .get("munsellStudy")
                 .and_then(|value| MunsellStudy::deserialize(value).ok())
                 .filter(|s| s.identity.valid());
             Some(q)
@@ -240,19 +296,24 @@ pub fn read_store(text: &str) -> Option<(Vec<Palette>, usize)> {
 
 /// The store's JSON for `palettes`, `default` the default one.
 pub fn write_store(palettes: &[Palette], default: usize) -> String {
-    let list: Vec<Value> = palettes.iter().map(|p| {
-        let mut row = json!({ "name": p.name, "colors": p.colors });
-        if let Some(note) = p.note.as_ref().filter(|v| !v.is_empty() && valid_note(v))
-            && let Some(object) = row.as_object_mut() {
-            object.insert("notes".into(), Value::String(note.clone()));
-        }
-        if let Some(study) = p.munsell_study.as_ref().filter(|s| s.identity.valid())
-            && let Ok(value) = serde_json::to_value(study)
-            && let Some(object) = row.as_object_mut() {
-            object.insert("munsellStudy".into(), value);
-        }
-        row
-    }).collect();
+    let list: Vec<Value> = palettes
+        .iter()
+        .map(|p| {
+            let mut row = json!({ "name": p.name, "colors": p.colors });
+            if let Some(note) = p.note.as_ref().filter(|v| !v.is_empty() && valid_note(v))
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert("notes".into(), Value::String(note.clone()));
+            }
+            if let Some(study) = p.munsell_study.as_ref().filter(|s| s.identity.valid())
+                && let Ok(value) = serde_json::to_value(study)
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert("munsellStudy".into(), value);
+            }
+            row
+        })
+        .collect();
     json!({ "default": default, "palettes": list }).to_string()
 }
 
@@ -831,7 +892,7 @@ mod tests {
         assert_eq!(shared.name, q.name);
         assert_eq!(shared.colors, q.colors);
         assert!(shared.note.is_none(), "private native notes never enter shared swatches");
-        for bad in [json!(9), json!("\u{0000}"), json!("x".repeat(NOTE_CHARS_MAX+1))] {
+        for bad in [json!(9), json!("\u{0000}"), json!("x".repeat(NOTE_CHARS_MAX + 1))] {
             let malformed = json!({ "default": 0, "palettes": [{ "name": q.name, "colors": q.colors, "notes": bad }] });
             let recovered = read_store(&malformed.to_string()).unwrap().0.remove(0);
             assert_eq!(recovered.colors, q.colors);
@@ -842,42 +903,51 @@ mod tests {
     #[test]
     fn native_munsell_provenance_store_optional_bounded_and_not_shared() {
         // Engine-only structural test. Core owns the actual atlas truth.
-        let mut palette=Palette::new("Literal artist title",[Some(0x123456)]);
-        palette.note=Some("Artist note".into());
-        let identity=MunsellStudyIdentity{
-            version:MunsellStudyIdentity::VERSION,
-            source:MunsellStudySource::Value{hue:None,chroma:0},
-            samples:vec![MunsellStudySample{hue:None,value_tenths:50,chroma:0,rgb:0x123456,in_gamut:true}],
-            page:1,pages:1,
+        let mut palette = Palette::new("Literal artist title", [Some(0x123456)]);
+        palette.note = Some("Artist note".into());
+        let identity = MunsellStudyIdentity {
+            version: MunsellStudyIdentity::VERSION,
+            source: MunsellStudySource::Value { hue: None, chroma: 0 },
+            samples: vec![MunsellStudySample { hue: None, value_tenths: 50, chroma: 0, rgb: 0x123456, in_gamut: true }],
+            page: 1,
+            pages: 1,
         };
         assert!(identity.valid());
-        palette.munsell_study=Some(MunsellStudy{identity,generated_title:false});
-        let stored=write_store(&[palette.clone()],0);
-        assert_eq!(read_store(&stored),Some((vec![palette.clone()],0)));
-        let shared=read_swatches(&write_swatches(&palette,b"icc")).unwrap();
-        assert_eq!(shared.name,palette.name);
-        assert_eq!(shared.colors,palette.colors);
-        assert!(shared.munsell_study.is_none()&&shared.note.is_none());
+        palette.munsell_study = Some(MunsellStudy { identity, generated_title: false });
+        let stored = write_store(&[palette.clone()], 0);
+        assert_eq!(read_store(&stored), Some((vec![palette.clone()], 0)));
+        let shared = read_swatches(&write_swatches(&palette, b"icc")).unwrap();
+        assert_eq!(shared.name, palette.name);
+        assert_eq!(shared.colors, palette.colors);
+        assert!(shared.munsell_study.is_none() && shared.note.is_none());
 
-        let source:Value=serde_json::from_str(&stored).unwrap();
-        for (field,invalid) in [("version",json!(9)),("page",json!(0)),
-            ("pages",json!(2)),("samples",json!([])),("samples",json!([{"hue":0,"value_tenths":50,
-                "chroma":0,"rgb":0x123456,"in_gamut":true}]))] {
-            let mut corrupted=source.clone();
-            corrupted["palettes"][0]["munsellStudy"]["identity"][field]=invalid;
-            let kept=read_store(&corrupted.to_string()).unwrap().0.remove(0);
+        let source: Value = serde_json::from_str(&stored).unwrap();
+        for (field, invalid) in [
+            ("version", json!(9)),
+            ("page", json!(0)),
+            ("pages", json!(2)),
+            ("samples", json!([])),
+            (
+                "samples",
+                json!([{"hue":0,"value_tenths":50,
+                "chroma":0,"rgb":0x123456,"in_gamut":true}]),
+            ),
+        ] {
+            let mut corrupted = source.clone();
+            corrupted["palettes"][0]["munsellStudy"]["identity"][field] = invalid;
+            let kept = read_store(&corrupted.to_string()).unwrap().0.remove(0);
             assert!(kept.munsell_study.is_none());
-            assert_eq!(kept.name,palette.name);
-            assert_eq!(kept.colors,palette.colors);
-            assert_eq!(kept.note,palette.note);
+            assert_eq!(kept.name, palette.name);
+            assert_eq!(kept.colors, palette.colors);
+            assert_eq!(kept.note, palette.note);
         }
-        let mut legacy=source;
+        let mut legacy = source;
         legacy["palettes"][0].as_object_mut().unwrap().remove("munsellStudy");
-        let kept=read_store(&legacy.to_string()).unwrap().0.remove(0);
+        let kept = read_store(&legacy.to_string()).unwrap().0.remove(0);
         assert!(kept.munsell_study.is_none());
-        assert_eq!(kept.name,palette.name);
-        assert_eq!(kept.colors,palette.colors);
-        assert_eq!(kept.note,palette.note);
+        assert_eq!(kept.name, palette.name);
+        assert_eq!(kept.colors, palette.colors);
+        assert_eq!(kept.note, palette.note);
     }
 
     #[test]

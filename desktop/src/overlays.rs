@@ -7,9 +7,7 @@ use menrva_core::tr;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use menrva_core::{
-    CanvasSession, GesturePurpose, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind,
-};
+use menrva_core::{CanvasSession, GesturePurpose, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
 
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, modes_ink, pc, text};

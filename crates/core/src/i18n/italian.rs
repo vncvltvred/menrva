@@ -23,10 +23,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "\n\nIt was the tablet's driver. Menrva now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
         "\n\nMenrva ora si avvia senza il WinTab del driver fino a quando non viene aggiornato: la pressione della penna viene attraverso Windows Ink, se le impostazioni del tablet lo hanno attivato.",
     ),
-    (
-        "\n\nStart it again to try another graphics backend.",
-        "\n\nRiapri Menrva per provare un altro backend grafico.",
-    ),
+    ("\n\nStart it again to try another graphics backend.", "\n\nRiapri Menrva per provare un altro backend grafico."),
     (
         "1 brush imported, {0} drawn by the built-in reader.",
         "1 pennello importato. Il motore integrato ne renderizza {0}.",

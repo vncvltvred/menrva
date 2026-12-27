@@ -4,7 +4,7 @@
 
 use menrva_core::tr;
 
-use std::sync::{Arc,Weak};
+use std::sync::{Arc, Weak};
 
 use menrva_core::{CanvasSession, configure, screen_profile};
 use menrva_gpu::{Gpu, wgpu};
@@ -32,16 +32,18 @@ enum ProjectionStamp {
 impl ProjectionStamp {
     fn of(session: Option<&Arc<CanvasSession>>) -> Self {
         match session {
-            Some(s)=>Self::Canvas{owner:Arc::downgrade(s),frames:s.frames_drawn()},
-            None=>Self::Black,
+            Some(s) => Self::Canvas { owner: Arc::downgrade(s), frames: s.frames_drawn() },
+            None => Self::Black,
         }
     }
 
-    fn same(&self, other:&Self)->bool{
-        match (self,other){
-            (Self::Black,Self::Black)=>true,
-            (Self::Canvas{owner:a,frames:x},Self::Canvas{owner:b,frames:y})=>x==y&&Weak::ptr_eq(a,b),
-            _=>false,
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Black, Self::Black) => true,
+            (Self::Canvas { owner: a, frames: x }, Self::Canvas { owner: b, frames: y }) => {
+                x == y && Weak::ptr_eq(a, b)
+            }
+            _ => false,
         }
     }
 }
@@ -93,13 +95,13 @@ impl Projection {
 
     /// Shows the canvas of `session` (black with none) if that changed since it was last shown.
     pub fn invalidate(&mut self) {
-        self.drawn=None;
+        self.drawn = None;
     }
 
     pub fn draw(&mut self, gpu: &Gpu, session: Option<&Arc<CanvasSession>>) {
         let Some(config) = self.config.as_ref() else { return };
-        let showing=ProjectionStamp::of(session);
-        if self.drawn.as_ref().is_some_and(|before|before.same(&showing)) {
+        let showing = ProjectionStamp::of(session);
+        if self.drawn.as_ref().is_some_and(|before| before.same(&showing)) {
             return;
         }
         let frame = match self.surface.get_current_texture() {
@@ -212,19 +214,19 @@ mod tests {
 mod projection_stamp_tests {
     use super::*;
     #[test]
-    fn actual_projection_stamp_distinguishes_two_canvas_sessions_with_equal_frames(){
-        let first=CanvasSession::new(4,4);
-        let second=CanvasSession::new(4,4);
-        assert_eq!(first.frames_drawn(),second.frames_drawn());
-        let a=ProjectionStamp::of(Some(&first));
-        let same=ProjectionStamp::of(Some(&first));
-        let b=ProjectionStamp::of(Some(&second));
+    fn actual_projection_stamp_distinguishes_two_canvas_sessions_with_equal_frames() {
+        let first = CanvasSession::new(4, 4);
+        let second = CanvasSession::new(4, 4);
+        assert_eq!(first.frames_drawn(), second.frames_drawn());
+        let a = ProjectionStamp::of(Some(&first));
+        let same = ProjectionStamp::of(Some(&first));
+        let b = ProjectionStamp::of(Some(&second));
         assert!(a.same(&same));
         assert!(!a.same(&b));
         assert!(!a.same(&ProjectionStamp::Black));
         assert!(ProjectionStamp::Black.same(&ProjectionStamp::of(None)));
         drop(first);
-        let ProjectionStamp::Canvas{owner,..}=a else{panic!("canvas stamp")};
-        assert!(owner.upgrade().is_none(),"stamp does not keep the artwork alive");
+        let ProjectionStamp::Canvas { owner, .. } = a else { panic!("canvas stamp") };
+        assert!(owner.upgrade().is_none(), "stamp does not keep the artwork alive");
     }
 }

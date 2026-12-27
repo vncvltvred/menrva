@@ -4071,9 +4071,7 @@ impl CanvasSession {
                     let view = st.view;
                     (
                         st.window_to_canvas(at.0, at.1).map(|p| (p.x, p.y)),
-                        last.and_then(|(x, y)| {
-                            view.map(|v| v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y)))
-                        }),
+                        last.and_then(|(x, y)| view.map(|v| v.to_screen().apply(menrva_engine::geom::Vec2::new(x, y)))),
                     )
                 };
                 let first_canvas = self.shared.lock().window_to_canvas(start.0, start.1).map(|p| (p.x, p.y));
@@ -5994,8 +5992,10 @@ mod tests {
         let predicted = s.pen_predicted(forecast.clone());
         assert_eq!(predicted.iter().map(|p| p.pressure).collect::<Vec<_>>(), vec![1.0, 1.0]);
         for (before, after) in forecast.iter().zip(predicted) {
-            assert_eq!((before.x, before.y, before.time_ms, before.tilt, before.orientation, before.roll),
-                (after.x, after.y, after.time_ms, after.tilt, after.orientation, after.roll));
+            assert_eq!(
+                (before.x, before.y, before.time_ms, before.tilt, before.orientation, before.roll),
+                (after.x, after.y, after.time_ms, after.tilt, after.orientation, after.roll)
+            );
         }
         if check_process {
             assert!(!PEN_PRESSURE.load(Ordering::Relaxed));
@@ -6015,8 +6015,7 @@ mod tests {
             assert!(session().touches().pen_pressure, "another artwork did not inherit real pressure");
         }
         let forecast = vec![pressed(150.0, 100.0, 0.4, 200.0), pressed(155.0, 100.0, 0.0, 205.0)];
-        assert_eq!(s.pen_predicted(forecast.clone()).iter().map(|p| p.pressure).collect::<Vec<_>>(),
-            vec![0.4, 0.0]);
+        assert_eq!(s.pen_predicted(forecast.clone()).iter().map(|p| p.pressure).collect::<Vec<_>>(), vec![0.4, 0.0]);
         s.stroke_predict(forecast);
         assert_eq!(stroke_pressures(&s), vec![1.0, 1.0, 0.25]);
         s.touch_move(1, vec![pressed(160.0, 100.0, 0.0, 210.0)]);
@@ -6043,14 +6042,21 @@ mod tests {
             return;
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "touch::tests::predicted_pressure_cannot_teach_later_artworks",
-                "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "touch::tests::predicted_pressure_cannot_teach_later_artworks",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(CHILD, "1")
-            .output().unwrap();
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
         let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success() && stdout.contains("1 passed") && stdout.contains(MARKER),
-            "isolated capability test: {stdout}\n{stderr}");
+        assert!(
+            result.status.success() && stdout.contains("1 passed") && stdout.contains(MARKER),
+            "isolated capability test: {stdout}\n{stderr}"
+        );
     }
 
     #[test]

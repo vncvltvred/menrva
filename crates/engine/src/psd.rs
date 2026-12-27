@@ -257,24 +257,41 @@ pub struct BlendApproximation {
 /// These are import diagnostics, not new native blend modes or round-trip metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompositionApproximation {
-    UnknownGroupBlend { layer: LayerId, source_key: [u8; 4] },
+    UnknownGroupBlend {
+        layer: LayerId,
+        source_key: [u8; 4],
+    },
     /// Menrva's Normal full-opacity groups pass through their backdrop.
-    FullOpacityNormalIsolation { layer: LayerId },
+    FullOpacityNormalIsolation {
+        layer: LayerId,
+    },
     /// Menrva composites a partial-opacity group in isolation, even if its source passes through.
-    PartialOpacityPassThrough { layer: LayerId, opacity: u8 },
-    GroupClippingDropped { layer: LayerId },
+    PartialOpacityPassThrough {
+        layer: LayerId,
+        opacity: u8,
+    },
+    GroupClippingDropped {
+        layer: LayerId,
+    },
     /// A clipped paint layer had no representable paint base (e.g. a group).
-    PaintClippingDropped { layer: LayerId },
+    PaintClippingDropped {
+        layer: LayerId,
+    },
     /// The embedded divider blend signature/key couldn't be read; the header key was used.
-    MalformedDividerBlend { layer: LayerId },
+    MalformedDividerBlend {
+        layer: LayerId,
+    },
 }
 
 impl CompositionApproximation {
     pub fn layer(self) -> LayerId {
         match self {
-            Self::UnknownGroupBlend { layer, .. } | Self::FullOpacityNormalIsolation { layer }
-            | Self::PartialOpacityPassThrough { layer, .. } | Self::GroupClippingDropped { layer }
-            | Self::PaintClippingDropped { layer } | Self::MalformedDividerBlend { layer } => layer,
+            Self::UnknownGroupBlend { layer, .. }
+            | Self::FullOpacityNormalIsolation { layer }
+            | Self::PartialOpacityPassThrough { layer, .. }
+            | Self::GroupClippingDropped { layer }
+            | Self::PaintClippingDropped { layer }
+            | Self::MalformedDividerBlend { layer } => layer,
         }
     }
 }
@@ -374,8 +391,8 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
         flat = Some(premultiplied(&picture));
     }
     let Plan { layers, pixels, top, blend_approximations, mut composition_approximations } = made;
-    let clipped_paint: Vec<_> = layers.iter()
-        .filter(|l| l.kind == LayerKind::Paint && l.clipped).map(|l| l.id).collect();
+    let clipped_paint: Vec<_> =
+        layers.iter().filter(|l| l.kind == LayerKind::Paint && l.clipped).map(|l| l.id).collect();
     let mut document = Document::from_layers(w, h, layers, top.unwrap_or(LayerId(1)));
     // white and hidden unless the bottom layer was all one colour
     document.background = background.map_or([1.0; 3], |c| c.map(|v| f32::from(v) / 255.0));
@@ -398,9 +415,13 @@ fn open_within<S: Source + ?Sized>(psd: Parsed<'_, S>, cap: usize) -> Result<Psd
     // The renderer allocates two full-sized textures at every depth down to the deepest
     // isolated group. Keep this newly admitted resource bounded by the same layer budget.
     // Previously all imported groups passed through, so they incurred no isolation scratch.
-    let isolated_levels = document.layers().iter()
+    let isolated_levels = document
+        .layers()
+        .iter()
         .filter(|l| l.kind == LayerKind::Group && !l.passes_through())
-        .map(|l| document.depth(l.id) + 1).max().unwrap_or(0);
+        .map(|l| document.depth(l.id) + 1)
+        .max()
+        .unwrap_or(0);
     if isolated_levels != 0 {
         let paint_cap = cap.saturating_sub(isolated_levels.saturating_mul(2));
         if document.pixel_layer_ids().count() > paint_cap {
@@ -928,8 +949,11 @@ impl<S: Source + ?Sized> Parsed<'_, S> {
     /// the editable layer and the import approximation diagnostic must both survive.
     fn uniform(&self, r: &Record) -> Option<[u8; 3]> {
         let f = &self.format;
-        let shown_as_is = r.blend == *b"norm" && !r.hidden && r.opacity == 255
-            && r.text.is_none() && r.section.is_none_or(|s| s == 0);
+        let shown_as_is = r.blend == *b"norm"
+            && !r.hidden
+            && r.opacity == 255
+            && r.text.is_none()
+            && r.section.is_none_or(|s| s == 0);
         let unmasked = r.mask().is_none_or(|m| m.hidden);
         let win = r.window(f).filter(|w| w.whole(f) && shown_as_is && unmasked)?;
         let alpha = r.channel(-1).map(|ch| channel_window(self.src, ch, r.rect, win, f, false, 0));
@@ -1457,17 +1481,20 @@ fn plan(records: &[Record], f: &Format, background: bool) -> Plan {
                 let blend = if key == *b"pass" {
                     if r.opacity != 255 {
                         composition_approximations.push(CompositionApproximation::PartialOpacityPassThrough {
-                            layer: id, opacity: r.opacity,
+                            layer: id,
+                            opacity: r.opacity,
                         });
                     }
                     BlendMode::Normal
                 } else if let Some(mode) = blend_mode(&key) {
                     if mode == BlendMode::Normal && r.opacity == 255 {
-                        composition_approximations.push(CompositionApproximation::FullOpacityNormalIsolation { layer: id });
+                        composition_approximations
+                            .push(CompositionApproximation::FullOpacityNormalIsolation { layer: id });
                     }
                     mode
                 } else {
-                    composition_approximations.push(CompositionApproximation::UnknownGroupBlend { layer: id, source_key: key });
+                    composition_approximations
+                        .push(CompositionApproximation::UnknownGroupBlend { layer: id, source_key: key });
                     BlendMode::Normal
                 };
                 // The native clipping model admits only paint onto paint. A clipped group

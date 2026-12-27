@@ -42,12 +42,22 @@ pub struct PreparedFinderRaster {
 }
 
 impl PreparedFinderRaster {
-    pub fn document(&self) -> &Document { &self.document }
-    pub fn name(&self) -> &str { &self.name }
-    pub fn info(&self) -> &ArtworkInfo { &self.info }
-    pub fn turns(&self) -> u8 { self.turns }
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn info(&self) -> &ArtworkInfo {
+        &self.info
+    }
+    pub fn turns(&self) -> u8 {
+        self.turns
+    }
     /// Native premultiplied RGBA8, in document bottom-to-top order.
-    pub fn layers(&self) -> &[PreparedFinderLayer] { &self.layers }
+    pub fn layers(&self) -> &[PreparedFinderLayer] {
+        &self.layers
+    }
 }
 
 pub struct PreparedFinderLayer {
@@ -56,8 +66,12 @@ pub struct PreparedFinderLayer {
 }
 
 impl PreparedFinderLayer {
-    pub fn id(&self) -> LayerId { self.id }
-    pub fn rgba(&self) -> &[u8] { &self.rgba }
+    pub fn id(&self) -> LayerId {
+        self.id
+    }
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
 }
 
 /// Read-only preparation token. All input descriptors have already been pinned.
@@ -78,40 +92,64 @@ impl FinderIndex {
     /// Known omissions (thumbnail, about, previous and time-lapse folders) are
     /// not project inputs to this detached raster result. Unhandled current
     /// dependencies, missing pixel PNGs and unsupported source entries refuse.
-    pub fn begin_raster_preparation(&self, selected: &FinderSelection) -> Result<FinderRasterPreparation<'_>, FinderPrepareError> {
+    pub fn begin_raster_preparation(
+        &self,
+        selected: &FinderSelection,
+    ) -> Result<FinderRasterPreparation<'_>, FinderPrepareError> {
         let lease = self.acquire_read_lease(selected).map_err(FinderPrepareError::Selection)?;
-        if lease.manifest().len() > MAX_TYPED_MANIFEST { return Err(FinderPrepareError::Limit); }
+        if lease.manifest().len() > MAX_TYPED_MANIFEST {
+            return Err(FinderPrepareError::Limit);
+        }
 
         // The manifest bytes are the verified Finder receipt. Do NOT re-open
         // artwork.json by path. Canonical equality rejects lenient decoder
         // repairs, unknown metadata and silently dropped dependency settings.
-        let raw: serde_json::Value = serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
-        let file: ArtworkFile = serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
-        if file.format != FORMAT || file.version != VERSION ||
-            !native_backup::ordinary_document(&file.document) ||
-            file.model.is_some() || file.plugin.is_some() || file.plugin_layer.is_some() ||
-            !file.plugin_values.is_empty() || !file.outside.is_empty() || !file.rough.is_empty() ||
-            file.reference.is_some() || !file.references.is_empty() ||
-            file.undo_history.is_some() || file.history.is_some() || file.view.is_some() ||
-            file.document.animation.is_some() || file.document.icc.is_some() ||
-            file.document.layers().iter().any(|layer| layer.filter.is_some())
+        let raw: serde_json::Value =
+            serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
+        let file: ArtworkFile =
+            serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
+        if file.format != FORMAT
+            || file.version != VERSION
+            || !native_backup::ordinary_document(&file.document)
+            || file.model.is_some()
+            || file.plugin.is_some()
+            || file.plugin_layer.is_some()
+            || !file.plugin_values.is_empty()
+            || !file.outside.is_empty()
+            || !file.rough.is_empty()
+            || file.reference.is_some()
+            || !file.references.is_empty()
+            || file.undo_history.is_some()
+            || file.history.is_some()
+            || file.view.is_some()
+            || file.document.animation.is_some()
+            || file.document.icc.is_some()
+            || file.document.layers().iter().any(|layer| layer.filter.is_some())
         {
             return Err(FinderPrepareError::Unsupported);
         }
         // Use the same JSON writer representation as the native save; direct
         // to_value on f32 can widen to f64 and falsely differ.
         let encoded = serde_json::to_vec(&file).map_err(|_| FinderPrepareError::InvalidManifest)?;
-        let canonical: serde_json::Value = serde_json::from_slice(&encoded).map_err(|_| FinderPrepareError::InvalidManifest)?;
-        if raw != canonical { return Err(FinderPrepareError::InvalidManifest); }
+        let canonical: serde_json::Value =
+            serde_json::from_slice(&encoded).map_err(|_| FinderPrepareError::InvalidManifest)?;
+        if raw != canonical {
+            return Err(FinderPrepareError::InvalidManifest);
+        }
 
         let turns = file.kept_turns();
         let document = file.document;
-        let layer_ids: Vec<_> = document.layers().iter().map(|layer| (layer.id.0, layer.kind != LayerKind::Group)).collect();
+        let layer_ids: Vec<_> =
+            document.layers().iter().map(|layer| (layer.id.0, layer.kind != LayerKind::Group)).collect();
         let pixels = layer_ids.iter().filter(|(_, pixel)| *pixel).count();
-        let whole = (document.width() as usize).checked_mul(document.height() as usize)
-            .and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_mul(pixels))
+        let whole = (document.width() as usize)
+            .checked_mul(document.height() as usize)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(pixels))
             .ok_or(FinderPrepareError::Limit)?;
-        if pixels == 0 || whole > MAX_DETACHED_RGBA { return Err(FinderPrepareError::Limit); }
+        if pixels == 0 || whole > MAX_DETACHED_RGBA {
+            return Err(FinderPrepareError::Limit);
+        }
 
         let source = lease.raster_source(&layer_ids)?;
         Ok(FinderRasterPreparation { source, document, name: file.name, info: file.info, turns })

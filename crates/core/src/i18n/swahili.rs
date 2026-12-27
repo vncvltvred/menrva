@@ -2093,10 +2093,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin isn't one the app comes with.", "Programu jalizi hii si miongoni mwa zinazokuja na programu."),
     ("This plugin needs a newer Menrva.", "Programu jalizi hii inahitaji Menrva mpya zaidi."),
     ("This plugin's brushes can't be read.", "Brashi za programu jalizi hii hazisomeki."),
-    (
-        "This plugin's code can't run in Menrva.",
-        "Msimbo wa programu jalizi hii hauwezi kufanya kazi katika Menrva.",
-    ),
+    ("This plugin's code can't run in Menrva.", "Msimbo wa programu jalizi hii hauwezi kufanya kazi katika Menrva."),
     ("This plugin's files don't match its list.", "Faili za programu jalizi hii hazilingani na orodha yake."),
     ("This release has no plugin file.", "Toleo hili halina faili ya programu jalizi."),
     ("This sound couldn't be used.", "Sauti hii haikuweza kutumika."),

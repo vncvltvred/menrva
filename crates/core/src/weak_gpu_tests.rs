@@ -201,8 +201,7 @@ fn measure(name: &str, model: SlowModel, own: &[f64]) {
         crate::tests::settled(&s);
         menrva_gpu::model_slow_by_piece(&gpu.device, model);
         menrva_gpu::model_own_whiles(&gpu.device, own);
-        let _ =
-            (crate::frame_loop::holds::take(), menrva_gpu::take_most_behind(&gpu.device), gpu.take_flight_notes());
+        let _ = (crate::frame_loop::holds::take(), menrva_gpu::take_most_behind(&gpu.device), gpu.take_flight_notes());
         let before = s.activity();
         let (w, h) = (CANVAS.0 as f32, CANVAS.1 as f32);
         let sample = |k: usize| {

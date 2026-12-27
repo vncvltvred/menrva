@@ -82,7 +82,9 @@ pub fn appearance(rgb: u32, conditions: ViewingConditions) -> Option<Appearance>
 /// Never reinterpret RGB under a different white. The public spectral API
 /// accepts typed admitted inputs instead of arbitrary tristimulus triples.
 pub(crate) fn appearance_sampled_cie1931(
-    sample: [f64; 3], white: [f64; 3], conditions: ViewingConditions,
+    sample: [f64; 3],
+    white: [f64; 3],
+    conditions: ViewingConditions,
 ) -> Option<Appearance> {
     forward(sample, white, conditions)
 }

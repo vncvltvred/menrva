@@ -98,13 +98,8 @@ impl Wrong {
 /// Every layer's pixels, by id, the open stroke kept first.
 fn layers(s: &CanvasSession) -> Vec<(menrva_engine::document::LayerId, Vec<u8>)> {
     let mut st = s.shared.lock();
-    let ids: Vec<_> = st
-        .doc
-        .layers()
-        .iter()
-        .filter(|l| l.kind != menrva_engine::document::LayerKind::Group)
-        .map(|l| l.id)
-        .collect();
+    let ids: Vec<_> =
+        st.doc.layers().iter().filter(|l| l.kind != menrva_engine::document::LayerKind::Group).map(|l| l.id).collect();
     ids.into_iter().filter_map(|id| Some((id, st.layer_pixels(id)?))).collect()
 }
 

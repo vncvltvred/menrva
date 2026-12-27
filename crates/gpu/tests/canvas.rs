@@ -4194,58 +4194,77 @@ fn issue_64_pressure_safe_bleed_native_dry_wet_and_old_backend() {
     // Real native Canvas commands and raw layer pixels, independently of the
     // shared expression probe. The old backend must use the same rule, not a
     // different formula in its fragment-based wet/rendering passes.
-    for (name,opened) in [("default",Gpu::headless()),("fragment",Gpu::headless_old())] {
-        let Ok(gpu)=opened else{eprintln!("skipped pressure bleed {name} backend");continue;};
-        let _check=NoErrors(&gpu);
-        for wet in [false,true]{
-            let draw=|protected:bool,bleed:f32,p:f32,lean:f32,grained:bool|{
-                let mut b=Brush::round_pen();
-                b.hardness=0.35;
-                if grained{
-                    b.grain.image=Some(menrva_engine::textures::grain::SAND);
-                    b.grain.mode=menrva_engine::brush::GrainMode::Moving;
-                    b.grain.depth=1.0;
+    for (name, opened) in [("default", Gpu::headless()), ("fragment", Gpu::headless_old())] {
+        let Ok(gpu) = opened else {
+            eprintln!("skipped pressure bleed {name} backend");
+            continue;
+        };
+        let _check = NoErrors(&gpu);
+        for wet in [false, true] {
+            let draw = |protected: bool, bleed: f32, p: f32, lean: f32, grained: bool| {
+                let mut b = Brush::round_pen();
+                b.hardness = 0.35;
+                if grained {
+                    b.grain.image = Some(menrva_engine::textures::grain::SAND);
+                    b.grain.mode = menrva_engine::brush::GrainMode::Moving;
+                    b.grain.depth = 1.0;
                 }
-                b.set_setting("pressure_bleed",bleed);
-                b.set_setting("pressure_bleed_preserve",if protected{1.0}else{0.0});
-                let mut style=StrokeStyle::for_brush(&b,StrokeTool::Paint,[0.0;3],1.0,false);
-                if grained{style.grain_scale=32.0;}
-                assert_eq!(style.grain.is_some(),grained);
-                assert_eq!(style.preserve_pressure_bleed,protected);
-                let style=if wet{
-                    StrokeStyle {wet_pull:Some(0.5),dilution:0.0,load:1.0,..style}
-                }else{style};
-                let base=bleed.powf(2.2);
-                let total=base+lean;
-                let press=if total>0.0{(base*p+lean)/total}else{1.0};
-                let mut doc=Document::new(64,64);
-                let mut canvas=Canvas::new(&gpu,&doc).unwrap();
-                canvas.begin_stroke(doc.current(),style);
-                canvas.add_stamps(&[Stamp{grain_bleed:total,grain_press:press,
-                    ..dot(Vec2::new(32.5,32.5),24.0)}]);
-                canvas.end_stroke();canvas.render(&gpu,&mut doc,None);
-                assert!(!canvas.take_smudge_refused(),"actual wet pass must not refuse");
-                canvas.read_layer(&gpu,doc.current()).unwrap()
+                b.set_setting("pressure_bleed", bleed);
+                b.set_setting("pressure_bleed_preserve", if protected { 1.0 } else { 0.0 });
+                let mut style = StrokeStyle::for_brush(&b, StrokeTool::Paint, [0.0; 3], 1.0, false);
+                if grained {
+                    style.grain_scale = 32.0;
+                }
+                assert_eq!(style.grain.is_some(), grained);
+                assert_eq!(style.preserve_pressure_bleed, protected);
+                let style =
+                    if wet { StrokeStyle { wet_pull: Some(0.5), dilution: 0.0, load: 1.0, ..style } } else { style };
+                let base = bleed.powf(2.2);
+                let total = base + lean;
+                let press = if total > 0.0 { (base * p + lean) / total } else { 1.0 };
+                let mut doc = Document::new(64, 64);
+                let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                canvas.begin_stroke(doc.current(), style);
+                canvas.add_stamps(&[Stamp {
+                    grain_bleed: total,
+                    grain_press: press,
+                    ..dot(Vec2::new(32.5, 32.5), 24.0)
+                }]);
+                canvas.end_stroke();
+                canvas.render(&gpu, &mut doc, None);
+                assert!(!canvas.take_smudge_refused(), "actual wet pass must not refuse");
+                canvas.read_layer(&gpu, doc.current()).unwrap()
             };
-            let plain=draw(false,0.0,1.0,0.0,false);
-            let full=draw(true,1.0,1.0,0.0,false);
-            assert!(pixel(&plain,64,32,32)[3]>240);
-            assert_eq!(full,plain,"{name} wet={wet}: full pressure exact native paint");
-            let low=draw(true,1.0,0.25,0.0,false);
-            assert_eq!(pixel(&low,64,32,32),pixel(&plain,64,32,32),"opaque core not eaten");
-            let sum=|v:&[u8]|v.chunks_exact(4).map(|p|u64::from(p[3])).sum::<u64>();
-            assert!(sum(&low)>0&&sum(&low)<sum(&plain),"{name} wet={wet}: real soft rim remains pressure responsive");
-            assert_ne!(draw(false,0.1,1.0,0.0,false),plain,"old reference remains the measured nonidentity");
-            let tilt=draw(false,0.0,1.0,0.45,false);
-            assert_eq!(draw(true,0.0,1.0,0.45,false),tilt,"pure tilt preserves reference");
-            assert_ne!(draw(true,0.5,0.2,0.45,false),tilt,"new actual pressure contribution with tilt");
-            let grain=draw(false,0.0,1.0,0.0,true);
-            assert_ne!(grain,plain,"actual stock moving grain must have visible effect");
-            assert_eq!(draw(true,1.0,1.0,0.0,true),grain,"full-pressure native grain unchanged");
-            let light_grain=draw(true,1.0,0.25,0.0,true);
-            assert!(sum(&light_grain)>0&&sum(&light_grain)<sum(&grain),"light native grain remains and responds");
-            eprintln!("ISSUE64 actual {name} wet={wet}: full={} low={} grain={} light-grain={}",
-                sum(&plain),sum(&low),sum(&grain),sum(&light_grain));
+            let plain = draw(false, 0.0, 1.0, 0.0, false);
+            let full = draw(true, 1.0, 1.0, 0.0, false);
+            assert!(pixel(&plain, 64, 32, 32)[3] > 240);
+            assert_eq!(full, plain, "{name} wet={wet}: full pressure exact native paint");
+            let low = draw(true, 1.0, 0.25, 0.0, false);
+            assert_eq!(pixel(&low, 64, 32, 32), pixel(&plain, 64, 32, 32), "opaque core not eaten");
+            let sum = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+            assert!(
+                sum(&low) > 0 && sum(&low) < sum(&plain),
+                "{name} wet={wet}: real soft rim remains pressure responsive"
+            );
+            assert_ne!(draw(false, 0.1, 1.0, 0.0, false), plain, "old reference remains the measured nonidentity");
+            let tilt = draw(false, 0.0, 1.0, 0.45, false);
+            assert_eq!(draw(true, 0.0, 1.0, 0.45, false), tilt, "pure tilt preserves reference");
+            assert_ne!(draw(true, 0.5, 0.2, 0.45, false), tilt, "new actual pressure contribution with tilt");
+            let grain = draw(false, 0.0, 1.0, 0.0, true);
+            assert_ne!(grain, plain, "actual stock moving grain must have visible effect");
+            assert_eq!(draw(true, 1.0, 1.0, 0.0, true), grain, "full-pressure native grain unchanged");
+            let light_grain = draw(true, 1.0, 0.25, 0.0, true);
+            assert!(
+                sum(&light_grain) > 0 && sum(&light_grain) < sum(&grain),
+                "light native grain remains and responds"
+            );
+            eprintln!(
+                "ISSUE64 actual {name} wet={wet}: full={} low={} grain={} light-grain={}",
+                sum(&plain),
+                sum(&low),
+                sum(&grain),
+                sum(&light_grain)
+            );
         }
     }
 }

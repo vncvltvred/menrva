@@ -23,10 +23,10 @@ use menrva_engine::formats::{self, PsdKind, PsdLayer};
 
 use crate::{CanvasSession, MobileError};
 
-pub(crate) mod history_file;
-pub(crate) mod native_backup;
 #[cfg(target_os = "linux")]
 pub(crate) mod finder_prepare;
+pub(crate) mod history_file;
+pub(crate) mod native_backup;
 pub mod openraster;
 use history_file::{Captured, HistoryAhead, HistoryFiles};
 
@@ -274,11 +274,7 @@ struct ArtworkFile {
     /// The layers with paint kept off the canvas, and the hash its file is named by (see
     /// [`outside_path`]): none unless the setting kept some, so the file is as it was without it.
     /// Earlier versions open it as ever, without that paint.
-    #[serde(
-        default,
-        deserialize_with = "menrva_engine::document::or_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing_if = "Vec::is_empty")]
     outside: Vec<(LayerId, u64)>,
     /// Read as kept, or its default if it can't be (as are the document's own settings).
     #[serde(default, deserialize_with = "menrva_engine::document::or_default")]
@@ -298,11 +294,7 @@ struct ArtworkFile {
     /// The plugins' layers whose pixels are as a transform turned them, their items not laid again yet
     /// (see `laid_beside.rs`): laid once it is opened. Earlier versions open it as ever, those layers a
     /// little soft.
-    #[serde(
-        default,
-        deserialize_with = "menrva_engine::document::or_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing_if = "Vec::is_empty")]
     rough: Vec<LayerId>,
     /// The model painted on, if it is one (its current texture set is `document`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,11 +308,7 @@ struct ArtworkFile {
     reference: Option<menrva_engine::reference_window::ReferenceWindow>,
     /// The Reference windows opened besides its own, as they were left (each picture beside the
     /// layers, `reference-2.png` and on).
-    #[serde(
-        default,
-        deserialize_with = "menrva_engine::document::or_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing_if = "Vec::is_empty")]
     references: Vec<menrva_engine::reference_window::ReferenceWindow>,
     /// The kind of artwork it is, if a plugin makes it (`<id>.<key>`): the plugin's data is beside
     /// it in `plugin-data.bin`, and the layers are what it drew.
@@ -475,7 +463,7 @@ pub(crate) struct SaveSnapshot {
     layer_data: Vec<(LayerId, Arc<Vec<u8>>)>,
     /// The layers' stores (see `layer_store.rs`): those changed, their kind and their planes on
     /// their way back from the GPU; and those whose files there stay as they are.
-    stores: Vec<(LayerId, u32, Option<menrva_engine::material_binding::MaterialBinding>,Vec<menrva_gpu::Readback>)>,
+    stores: Vec<(LayerId, u32, Option<menrva_engine::material_binding::MaterialBinding>, Vec<menrva_gpu::Readback>)>,
     stores_kept: Vec<LayerId>,
     /// Stores still the files they were opened from (not shown yet), written as they are.
     store_files: Vec<(LayerId, Vec<u8>)>,
@@ -696,8 +684,8 @@ impl Saved {
     }
 }
 
-const PIXELS_HASH_PRIME:u64=0x0000_0100_0000_01B3;
-const PIXELS_HASH_START:u64=0xCBF2_9CE4_8422_2325;
+const PIXELS_HASH_PRIME: u64 = 0x0000_0100_0000_01B3;
+const PIXELS_HASH_START: u64 = 0xCBF2_9CE4_8422_2325;
 
 /// A quick hash of pixels, to tell a changed layer from one saved already.
 /// This is an existing saved/history/material identity; the word and tail
@@ -719,51 +707,60 @@ pub(crate) fn pixels_hash(rgba: &[u8]) -> u64 {
 /// widths leave four bytes for the next row. Only the final partial word
 /// uses the legacy byte-by-byte tail rule (no rotation).
 struct PixelsHashStream {
-    h:u64,
-    tail:[u8;8],
-    used:usize,
+    h: u64,
+    tail: [u8; 8],
+    used: usize,
 }
 impl PixelsHashStream {
-    fn new()->Self{Self{h:PIXELS_HASH_START,tail:[0;8],used:0}}
+    fn new() -> Self {
+        Self { h: PIXELS_HASH_START, tail: [0; 8], used: 0 }
+    }
     #[inline]
-    fn word(&mut self,w:u64){
-        self.h=(self.h^w).wrapping_mul(PIXELS_HASH_PRIME).rotate_left(29);
+    fn word(&mut self, w: u64) {
+        self.h = (self.h ^ w).wrapping_mul(PIXELS_HASH_PRIME).rotate_left(29);
     }
-    fn add(&mut self,mut bytes:&[u8]){
-        if self.used!=0{
-            let take=(8-self.used).min(bytes.len());
-            self.tail[self.used..self.used+take].copy_from_slice(&bytes[..take]);
-            self.used+=take;
-            bytes=&bytes[take..];
-            if self.used<8{return;}
+    fn add(&mut self, mut bytes: &[u8]) {
+        if self.used != 0 {
+            let take = (8 - self.used).min(bytes.len());
+            self.tail[self.used..self.used + take].copy_from_slice(&bytes[..take]);
+            self.used += take;
+            bytes = &bytes[take..];
+            if self.used < 8 {
+                return;
+            }
             self.word(u64::from_le_bytes(self.tail));
-            self.used=0;
+            self.used = 0;
         }
-        let(words,rest)=bytes.as_chunks::<8>();
+        let (words, rest) = bytes.as_chunks::<8>();
         // Same unrolled-by-compiler fast word loop as pixels_hash.
-        for w in words{self.word(u64::from_le_bytes(*w));}
+        for w in words {
+            self.word(u64::from_le_bytes(*w));
+        }
         self.tail[..rest.len()].copy_from_slice(rest);
-        self.used=rest.len();
+        self.used = rest.len();
     }
-    fn zeros(&mut self,mut bytes:usize){
-        if self.used!=0{
-            let take=(8-self.used).min(bytes);
-            self.tail[self.used..self.used+take].fill(0);
-            self.used+=take;
-            bytes-=take;
-            if self.used<8{return;}
+    fn zeros(&mut self, mut bytes: usize) {
+        if self.used != 0 {
+            let take = (8 - self.used).min(bytes);
+            self.tail[self.used..self.used + take].fill(0);
+            self.used += take;
+            bytes -= take;
+            if self.used < 8 {
+                return;
+            }
             self.word(u64::from_le_bytes(self.tail));
-            self.used=0;
+            self.used = 0;
         }
         // Omitted transparent pixels still participate in the existing
         // checksum. No expanded padded RGBA buffer is allocated or read.
-        for _ in 0..bytes/8{self.word(0);}
-        self.used=bytes%8;
+        for _ in 0..bytes / 8 {
+            self.word(0);
+        }
+        self.used = bytes % 8;
         self.tail[..self.used].fill(0);
     }
-    fn finish(self)->u64{
-        self.tail[..self.used].iter().fold(self.h,|h,&b|
-            (h^u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
+    fn finish(self) -> u64 {
+        self.tail[..self.used].iter().fold(self.h, |h, &b| (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
     }
 }
 
@@ -870,9 +867,10 @@ impl crate::State {
         // explicit save otherwise has an empty aside set and can read the
         // transformed visible bytes ahead, but keep the untransformed store.
         // Do not flatten, release, consume changed IDs or write anything.
-        let held_material_error = || file_error(crate::message!("saving a layer's store"),
-            "Finish the held material-layer edit before saving.");
-        if self.canvas.as_ref().is_some_and(|canvas|canvas.has_held_material_projection()) {
+        let held_material_error = || {
+            file_error(crate::message!("saving a layer's store"), "Finish the held material-layer edit before saving.")
+        };
+        if self.canvas.as_ref().is_some_and(|canvas| canvas.has_held_material_projection()) {
             return Err(held_material_error());
         }
         // the layers a tool still open changes: read as it set them aside, and still changed after
@@ -943,7 +941,7 @@ impl crate::State {
         // followed by a transform). Recheck the actual current holder before
         // any disk custody or taking the changed layers, not merely the earlier
         // planned owner state.
-        if self.canvas.as_ref().is_some_and(|canvas|canvas.has_held_material_projection()) {
+        if self.canvas.as_ref().is_some_and(|canvas| canvas.has_held_material_projection()) {
             return Err(held_material_error());
         }
         // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
@@ -1044,10 +1042,10 @@ impl crate::State {
                 let reads: Result<Vec<_>, _> =
                     store.planes.iter().map(|p| canvas.start_reading_layer(gpu, *p)).collect();
                 match reads {
-                    Ok(reads) => stores.push((id, store.kind,store.material.clone(),reads)),
+                    Ok(reads) => stores.push((id, store.kind, store.material.clone(), reads)),
                     Err(e) if menrva_gpu::is_material_kind(store.kind) => {
                         canvas.mark_changed(changed_ids);
-                        return Err(file_error(crate::message!("reading a layer's store"),e));
+                        return Err(file_error(crate::message!("reading a layer's store"), e));
                     }
                     Err(e) => log::error!("layer {id:?}'s store: {e}"),
                 }
@@ -1288,7 +1286,9 @@ impl CanvasSession {
         }
         log::trace!(
             "document.save committed storage revision {} / edit receipt {} ({:?}, generated title: {})",
-            notice.changes, notice.edits, notice.scope,
+            notice.changes,
+            notice.edits,
+            notice.scope,
             crate::artwork_title::generated(&notice.name, notice.generated_untitled_name.as_deref()),
         );
         #[cfg(test)]
@@ -1746,7 +1746,7 @@ impl CanvasSession {
             // A live preview is not a physical raw-material receipt. Drop any
             // cached owner read and skip current visible readback for it; the
             // snapshot's independent admission guard also refuses that owner.
-            ahead.layers.retain(|&id,_| !canvas.material_projection_held(id));
+            ahead.layers.retain(|&id, _| !canvas.material_projection_held(id));
             let ids: Vec<LayerId> = st
                 .doc
                 .pixel_layer_ids()
@@ -2170,24 +2170,29 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         // the layers' stores, each whole with the hash of its layer's pixels as saved now (one whose
         // layer's isn't known can't be told from a stale one when opened, so it isn't saved)
-        for (id, kind,binding, reads) in stores {
+        for (id, kind, binding, reads) in stores {
             let layer_hash =
                 layers.iter().find(|(l, ..)| *l == id).map(|(_, h, _)| *h).or(saved.layers.get(&id).copied());
             let Some(layer_hash) = layer_hash else {
                 if menrva_gpu::is_material_kind(kind) {
-                    return Err(file_error(crate::message!("saving a layer's store"),"missing material owner pixel receipt"));
+                    return Err(file_error(
+                        crate::message!("saving a layer's store"),
+                        "missing material owner pixel receipt",
+                    ));
                 }
-                continue
+                continue;
             };
             let planes = reads
                 .into_iter()
                 .map(|r| r.pixels().map_err(|e| file_error(crate::message!("reading a layer's store"), e)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let bytes=if let Some(binding)=binding.as_ref(){
-                if kind!=menrva_gpu::STORE_OIL_BOUND{return Err(file_error(crate::message!("saving a layer's store"),"unexpected material binding"))}
-                crate::layer_store::encode_bound(id,(w,h),layer_hash,&planes,binding)?
-            }else{
-                crate::layer_store::encode(kind,(w,h),layer_hash,&planes)?
+            let bytes = if let Some(binding) = binding.as_ref() {
+                if kind != menrva_gpu::STORE_OIL_BOUND {
+                    return Err(file_error(crate::message!("saving a layer's store"), "unexpected material binding"));
+                }
+                crate::layer_store::encode_bound(id, (w, h), layer_hash, &planes, binding)?
+            } else {
+                crate::layer_store::encode(kind, (w, h), layer_hash, &planes)?
             };
             if matches!(history, Captured::Kept(_)) {
                 planes_read.insert(id, planes);
@@ -2285,9 +2290,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // on the disk before any takes its place: the machine stopping just after (the battery, a power
     // cut) could otherwise leave the new names on files never written, the last save gone with them
     let written = written.and_then(|()| {
-        staged
-            .iter()
-            .try_for_each(|(tmp, _)| crate::storage::flush(tmp).map_err(|e| file_error(crate::message!("saving"), e)))?;
+        staged.iter().try_for_each(|(tmp, _)| {
+            crate::storage::flush(tmp).map_err(|e| file_error(crate::message!("saving"), e))
+        })?;
         // The document cannot publish names whose new files were substituted
         // after the history was written. Fail before ANY artwork renames.
         if let Some(history) = &kept {
@@ -2407,8 +2412,13 @@ impl CanvasSession {
         background_visible: bool,
     ) -> Arc<CanvasSession> {
         custom_canvas_with_title(
-            width, height, dpi, background, background_visible,
-            crate::tr(crate::DEFAULT_NAME).to_owned(), true,
+            width,
+            height,
+            dpi,
+            background,
+            background_visible,
+            crate::tr(crate::DEFAULT_NAME).to_owned(),
+            true,
         )
     }
 
@@ -2482,12 +2492,8 @@ fn picture_with_title(image: crate::layers::ThumbnailImage, name: String, genera
             d: sh as f32 / h as f32,
             ..menrva_engine::geom::Affine::IDENTITY
         };
-        pixels = menrva_engine::crop::resample(
-            &pixels,
-            sw,
-            sh,
-            &menrva_engine::crop::Crop { width: w, height: h, to_old },
-        );
+        pixels =
+            menrva_engine::crop::resample(&pixels, sw, sh, &menrva_engine::crop::Crop { width: w, height: h, to_old });
         (w, h)
     } else {
         (sw, sh)
@@ -2763,8 +2769,8 @@ impl CanvasSession {
         // Every successful attempt may have written a stale snapshot. Until
         // the revision receipt matches, leaving would lose newer work. The
         // exhaustion path is a refusal too, not a successful document close.
-        let saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner())
-            .kept_at(Path::new(&dir)).unwrap_or(NOT_SAVED);
+        let saved =
+            self.shared.saving.lock().unwrap_or_else(|e| e.into_inner()).kept_at(Path::new(&dir)).unwrap_or(NOT_SAVED);
         let ever_saved = Path::new(&dir).join("artwork.json").is_file();
         let (title, message) = if let Some(reason) = failed {
             crate::storage::leave_unsaved_said(&reason, ever_saved)
@@ -2883,7 +2889,10 @@ impl CanvasSession {
             read => read.map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?,
         };
         let session = CanvasSession::with_document_title(
-            imported.document, imported.name, imported.generated_untitled, imported.pixels,
+            imported.document,
+            imported.name,
+            imported.generated_untitled,
+            imported.pixels,
         );
         session.keep_about(
             (imported.strokes, imported.tracked_seconds, imported.author),
@@ -3366,11 +3375,21 @@ impl PdfDirectory {
         return Err(std::io::Error::other("PDF directory identity unavailable"));
         #[cfg(any(unix, windows))]
         {
-            if !file.metadata()?.is_dir() { return Err(std::io::Error::other("PDF parent is not a directory")); }
+            if !file.metadata()?.is_dir() {
+                return Err(std::io::Error::other("PDF parent is not a directory"));
+            }
             #[cfg(windows)]
             let identity = same_file::Handle::from_file(file.try_clone()?)?;
-            let admitted = Self { requested, path, #[cfg(unix)] file,
-                #[cfg(windows)] _file: file, #[cfg(windows)] identity };
+            let admitted = Self {
+                requested,
+                path,
+                #[cfg(unix)]
+                file,
+                #[cfg(windows)]
+                _file: file,
+                #[cfg(windows)]
+                identity,
+            };
             admitted.verify()?;
             Ok(admitted)
         }
@@ -3378,14 +3397,20 @@ impl PdfDirectory {
 
     fn verify(&self) -> std::io::Result<()> {
         let changed = || std::io::Error::other("PDF publication directory changed");
-        if fs::canonicalize(&self.requested)? != self.path { return Err(changed()); }
+        if fs::canonicalize(&self.requested)? != self.path {
+            return Err(changed());
+        }
         let real = fs::symlink_metadata(&self.path)?;
-        if !real.is_dir() { return Err(changed()); }
+        if !real.is_dir() {
+            return Err(changed());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
             let pinned = self.file.metadata()?;
-            if pinned.ino() == 0 || (real.dev(), real.ino()) != (pinned.dev(), pinned.ino()) { return Err(changed()); }
+            if pinned.ino() == 0 || (real.dev(), real.ino()) != (pinned.dev(), pinned.ino()) {
+                return Err(changed());
+            }
         }
         #[cfg(windows)]
         {
@@ -3401,21 +3426,33 @@ impl PdfDirectory {
         self.verify()?;
         #[cfg(unix)]
         {
-            use rustix::fs::{openat, Mode, OFlags};
-            let opened = fs::File::from(openat(&self.file, leaf,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_bits_truncate(0o666)).map_err(|e| crate::storage::noted(e.into()))?);
+            use rustix::fs::{Mode, OFlags, openat};
+            let opened = fs::File::from(
+                openat(
+                    &self.file,
+                    leaf,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o666),
+                )
+                .map_err(|e| crate::storage::noted(e.into()))?,
+            );
             Ok(crate::storage::File::from_exclusive_open(opened, &self.path.join(leaf)))
         }
         #[cfg(windows)]
-        { crate::storage::create_new(&self.path.join(leaf)) }
+        {
+            crate::storage::create_new(&self.path.join(leaf))
+        }
         #[cfg(not(any(unix, windows)))]
-        { Err(std::io::Error::other("exclusive PDF reservation unavailable")) }
+        {
+            Err(std::io::Error::other("exclusive PDF reservation unavailable"))
+        }
     }
 
     fn verify_temp(&self, tmp: &Path, file: &crate::storage::File) -> std::io::Result<()> {
         self.verify()?;
-        if tmp.parent() != Some(self.path.as_path()) { return Err(std::io::Error::other("PDF temporary lost its parent")); }
+        if tmp.parent() != Some(self.path.as_path()) {
+            return Err(std::io::Error::other("PDF temporary lost its parent"));
+        }
         file.owned_path(tmp)?.verify()?;
         self.verify()
     }
@@ -3429,11 +3466,17 @@ impl PdfDirectory {
                 file.owned_path(tmp)?.remove_relative(&self.file, leaf)
             }
             #[cfg(windows)]
-            { file.owned_path(tmp)?.remove() }
+            {
+                file.owned_path(tmp)?.remove()
+            }
             #[cfg(not(any(unix, windows)))]
-            { Err(std::io::Error::other("PDF cleanup identity unavailable")) }
+            {
+                Err(std::io::Error::other("PDF cleanup identity unavailable"))
+            }
         })();
-        if let Err(e) = cleanup { log::warn!("leaving unverified PDF temporary alone: {e}"); }
+        if let Err(e) = cleanup {
+            log::warn!("leaving unverified PDF temporary alone: {e}");
+        }
     }
 
     /// A complete group PDF is create-only, as its caller's unique export
@@ -3442,7 +3485,9 @@ impl PdfDirectory {
     /// existing book or alias just because its filename matches this run.
     fn publish(&self, tmp: &Path, target: &Path, file: &crate::storage::File) -> std::io::Result<()> {
         self.verify_temp(tmp, file)?;
-        if target.parent() != Some(self.path.as_path()) { return Err(std::io::Error::other("PDF destination lost its parent")); }
+        if target.parent() != Some(self.path.as_path()) {
+            return Err(std::io::Error::other("PDF destination lost its parent"));
+        }
         let from = tmp.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF temporary"))?;
         let to = target.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF destination"))?;
         let renamed = self.rename_exclusive(from, to)?;
@@ -3461,17 +3506,28 @@ impl PdfDirectory {
         // Linking changes the inode's ctime; establish fresh exact identity
         // from the retained handle. A failed cleanup after valid publication
         // must not delete the final book or pretend it was never published.
-        if !renamed { self.cleanup(tmp, file); }
+        if !renamed {
+            self.cleanup(tmp, file);
+        }
         Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
     fn rename_exclusive(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> std::io::Result<bool> {
-        use rustix::{fs::{renameat_with, RenameFlags}, io::Errno};
+        use rustix::{
+            fs::{RenameFlags, renameat_with},
+            io::Errno,
+        };
         match renameat_with(&self.file, from, &self.file, to, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(true),
-            Err(e) if e == Errno::NOSYS || e == Errno::NOTSUP || e == Errno::OPNOTSUPP
-                || (cfg!(any(target_os = "linux", target_os = "android")) && e == Errno::INVAL) => Ok(false),
+            Err(e)
+                if e == Errno::NOSYS
+                    || e == Errno::NOTSUP
+                    || e == Errno::OPNOTSUPP
+                    || (cfg!(any(target_os = "linux", target_os = "android")) && e == Errno::INVAL) =>
+            {
+                Ok(false)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -3486,7 +3542,9 @@ impl PdfDirectory {
         }
         let wide = |leaf: &std::ffi::OsStr| -> std::io::Result<Vec<u16>> {
             let mut path: Vec<u16> = self.path.join(leaf).as_os_str().encode_wide().collect();
-            if path.contains(&0) { return Err(std::io::Error::other("invalid PDF path")); }
+            if path.contains(&0) {
+                return Err(std::io::Error::other("invalid PDF path"));
+            }
             path.push(0);
             Ok(path)
         };
@@ -3495,7 +3553,9 @@ impl PdfDirectory {
         self.verify()?;
         // SAFETY: live valid, terminated UTF16 buffers; zero flags exclude
         // replacement, cross-volume copy and delayed publication.
-        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 { return Ok(true); }
+        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 {
+            return Ok(true);
+        }
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
             Some(50 | 120) => Ok(false), // not supported / not implemented
@@ -3504,7 +3564,9 @@ impl PdfDirectory {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
-    fn rename_exclusive(&self, _: &std::ffi::OsStr, _: &std::ffi::OsStr) -> std::io::Result<bool> { Ok(false) }
+    fn rename_exclusive(&self, _: &std::ffi::OsStr, _: &std::ffi::OsStr) -> std::io::Result<bool> {
+        Ok(false)
+    }
 }
 
 struct PdfWriting {
@@ -3587,20 +3649,27 @@ impl PdfBook {
 }
 
 impl PdfBook {
-    fn create_with_names(path: &Path, quality: u8, mut next_name: impl FnMut() -> String)
-        -> std::io::Result<Arc<Self>>
-    {
+    fn create_with_names(
+        path: &Path,
+        quality: u8,
+        mut next_name: impl FnMut() -> String,
+    ) -> std::io::Result<Arc<Self>> {
         let leaf = path.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF destination"))?;
-        let parent = PdfDirectory::capture(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        let parent =
+            PdfDirectory::capture(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         let path = parent.path.join(leaf);
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "PDF destination already exists")),
+            Ok(_) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "PDF destination already exists"));
+            }
             Err(e) => return Err(e),
         }
         for _ in 0..128 {
             let name = next_name();
-            if !crate::gallery::is_fresh_name(&name) { return Err(std::io::Error::other("invalid PDF temporary name")); }
+            if !crate::gallery::is_fresh_name(&name) {
+                return Err(std::io::Error::other("invalid PDF temporary name"));
+            }
             // Independent of the chosen filename length (or extension).
             let tmp = parent.path.join(format!(".menrva-pdf-{name}.tmp"));
             let leaf = tmp.file_name().ok_or_else(|| std::io::Error::other("unnamed PDF temporary"))?;
@@ -3609,12 +3678,24 @@ impl PdfBook {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
-            let writer = parent.verify_temp(&tmp, &reservation)
+            let writer = parent
+                .verify_temp(&tmp, &reservation)
                 .and_then(|()| reservation.clone_writer())
                 .and_then(|file| formats::PdfWriter::new(std::io::BufWriter::new(file)));
             match writer {
-                Ok(writer) => return Ok(Arc::new(Self { path, parent, quality: quality.min(100),
-                    writing: parking_lot::Mutex::new(Some(PdfWriting { tmp, reservation, writer, poisoned:false })) })),
+                Ok(writer) => {
+                    return Ok(Arc::new(Self {
+                        path,
+                        parent,
+                        quality: quality.min(100),
+                        writing: parking_lot::Mutex::new(Some(PdfWriting {
+                            tmp,
+                            reservation,
+                            writer,
+                            poisoned: false,
+                        })),
+                    }));
+                }
                 Err(e) => {
                     parent.cleanup(&tmp, &reservation);
                     return Err(e);
@@ -3626,8 +3707,12 @@ impl PdfBook {
 
     fn append_page(&self, picture: &formats::PdfPicture, dpi: f32, icc: &[u8]) -> std::io::Result<()> {
         let mut writing = self.writing.lock();
-        let Some(writing) = writing.as_mut() else { return Err(std::io::Error::other(crate::tr("the PDF is finished"))); };
-        if writing.poisoned { return Err(std::io::Error::other("the PDF had an incomplete page write")); }
+        let Some(writing) = writing.as_mut() else {
+            return Err(std::io::Error::other(crate::tr("the PDF is finished")));
+        };
+        if writing.poisoned {
+            return Err(std::io::Error::other("the PDF had an incomplete page write"));
+        }
         // Rendering errors before this function may leave a page out as before.
         // Once an IO error interrupts the stream, its offsets cannot be trusted.
         // Never publish a partially written book just because later pages succeed.
@@ -3653,149 +3738,165 @@ mod pdf_book_custody_tests {
     use super::*;
 
     fn root() -> PathBuf {
-        let root=std::env::temp_dir().join(format!("menrva-pdf-book-{}",crate::gallery::fresh_name()));
+        let root = std::env::temp_dir().join(format!("menrva-pdf-book-{}", crate::gallery::fresh_name()));
         fs::create_dir(&root).unwrap();
         root
     }
 
-    fn page(book: &PdfBook, w:u32,h:u32){
-        let p=formats::PdfPicture::new(w,h,&[13,92,175,255].repeat((w*h) as usize),100,None);
-        book.append_page(&p,72.0,&[]).unwrap();
+    fn page(book: &PdfBook, w: u32, h: u32) {
+        let p = formats::PdfPicture::new(w, h, &[13, 92, 175, 255].repeat((w * h) as usize), 100, None);
+        book.append_page(&p, 72.0, &[]).unwrap();
     }
 
-    fn tmp(book:&PdfBook)->PathBuf{
+    fn tmp(book: &PdfBook) -> PathBuf {
         book.writing.lock().as_ref().unwrap().tmp.clone()
     }
 
     #[test]
-    fn group_pdf_exclusive_sibling_collisions_and_two_books_keep_exact_bytes_and_page_order(){
-        let root=root();
-        let path=root.join("Study.pdf");
-        let first=crate::gallery::fresh_name();let second=crate::gallery::fresh_name();let third=crate::gallery::fresh_name();
-        let regular=root.join(format!(".menrva-pdf-{first}.tmp"));
-        fs::write(&regular,b"unrelated regular sentinel").unwrap();
-        let link=root.join(format!(".menrva-pdf-{second}.tmp"));
+    fn group_pdf_exclusive_sibling_collisions_and_two_books_keep_exact_bytes_and_page_order() {
+        let root = root();
+        let path = root.join("Study.pdf");
+        let first = crate::gallery::fresh_name();
+        let second = crate::gallery::fresh_name();
+        let third = crate::gallery::fresh_name();
+        let regular = root.join(format!(".menrva-pdf-{first}.tmp"));
+        fs::write(&regular, b"unrelated regular sentinel").unwrap();
+        let link = root.join(format!(".menrva-pdf-{second}.tmp"));
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&regular,&link).unwrap();
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
         #[cfg(not(unix))]
-        fs::write(&link,b"unrelated second sentinel").unwrap();
-        let mut names=[first,second,third.clone()].into_iter();
-        let a=PdfBook::create_with_names(&path,100,||names.next().unwrap()).unwrap();
-        assert_eq!(tmp(&a),root.join(format!(".menrva-pdf-{third}.tmp")));
-        let b=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-        assert_ne!(tmp(&a),tmp(&b));
-        page(&a,2,4);page(&a,5,3);page(&b,9,2);
+        fs::write(&link, b"unrelated second sentinel").unwrap();
+        let mut names = [first, second, third.clone()].into_iter();
+        let a = PdfBook::create_with_names(&path, 100, || names.next().unwrap()).unwrap();
+        assert_eq!(tmp(&a), root.join(format!(".menrva-pdf-{third}.tmp")));
+        let b = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+        assert_ne!(tmp(&a), tmp(&b));
+        page(&a, 2, 4);
+        page(&a, 5, 3);
+        page(&b, 9, 2);
         assert!(!path.exists());
         a.finish().unwrap();
-        let bytes=fs::read(&path).unwrap();
-        let pdf=String::from_utf8_lossy(&bytes);
+        let bytes = fs::read(&path).unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
         assert!(pdf.contains("/Count 2"));
-        assert!(pdf.find("/MediaBox [0 0 2.00 4.00]").unwrap()<pdf.find("/MediaBox [0 0 5.00 3.00]").unwrap());
+        assert!(pdf.find("/MediaBox [0 0 2.00 4.00]").unwrap() < pdf.find("/MediaBox [0 0 5.00 3.00]").unwrap());
         // A subsequent book may not overwrite the already published page tree.
         assert!(b.finish().is_err());
-        assert_eq!(fs::read(&path).unwrap(),bytes);
-        assert!(PdfBook::create(path.to_string_lossy().into_owned(),100).is_err());
-        assert_eq!(fs::read(&regular).unwrap(),b"unrelated regular sentinel");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(PdfBook::create(path.to_string_lossy().into_owned(), 100).is_err());
+        assert_eq!(fs::read(&regular).unwrap(), b"unrelated regular sentinel");
         #[cfg(unix)]
-        { assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());assert_eq!(fs::read(&link).unwrap(),b"unrelated regular sentinel"); }
+        {
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&link).unwrap(), b"unrelated regular sentinel");
+        }
         #[cfg(not(unix))]
-        assert_eq!(fs::read(&link).unwrap(),b"unrelated second sentinel");
-        let names=fs::read_dir(&root).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
-        assert_eq!(names.len(),3,"only the two sentinels and committed PDF remain");
-        drop(a);drop(b);
+        assert_eq!(fs::read(&link).unwrap(), b"unrelated second sentinel");
+        let names = fs::read_dir(&root).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(names.len(), 3, "only the two sentinels and committed PDF remain");
+        drop(a);
+        drop(b);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn group_pdf_replaced_temporary_refuses_finish_and_drop_without_touching_substitute(){
-        let root=root();
-        for finish in [false,true]{
-            let path=root.join(if finish{"finish.pdf"}else{"cancel.pdf"});
-            let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-            page(&book,3,2);
-            let proposed=tmp(&book);
-            let moved=proposed.with_extension("moved");
-            fs::rename(&proposed,&moved).unwrap();
-            fs::write(&proposed,b"unrelated replacement").unwrap();
-            if finish { assert!(book.finish().is_err()); }
+    fn group_pdf_replaced_temporary_refuses_finish_and_drop_without_touching_substitute() {
+        let root = root();
+        for finish in [false, true] {
+            let path = root.join(if finish { "finish.pdf" } else { "cancel.pdf" });
+            let book = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+            page(&book, 3, 2);
+            let proposed = tmp(&book);
+            let moved = proposed.with_extension("moved");
+            fs::rename(&proposed, &moved).unwrap();
+            fs::write(&proposed, b"unrelated replacement").unwrap();
+            if finish {
+                assert!(book.finish().is_err());
+            }
             drop(book);
             assert!(moved.is_file());
-            assert_eq!(fs::read(&proposed).unwrap(),b"unrelated replacement");
+            assert_eq!(fs::read(&proposed).unwrap(), b"unrelated replacement");
             assert!(!path.exists());
         }
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn group_pdf_failed_writer_and_changed_destination_preserve_previous_file(){
-        let _guard=crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn group_pdf_failed_writer_and_changed_destination_preserve_previous_file() {
+        let _guard = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::storage::simulated::fresh();
-        let root=root();
-        let path=root.join("full.pdf");
-        let disk=crate::storage::FullDisk::at(&root,0);
-        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-        let owned=tmp(&book);
+        let root = root();
+        let path = root.join("full.pdf");
+        let disk = crate::storage::FullDisk::at(&root, 0);
+        let book = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+        let owned = tmp(&book);
         // The buffered header may succeed; the actual core simulated write
         // fails on finish, never publishing a truncated PDF.
         assert!(book.finish().is_err());
-        assert!(!owned.exists()&&!path.exists());
-        drop(book);drop(disk);
-        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-        page(&book,2,2);
-        let owned=tmp(&book);
-        fs::write(&path,b"late occupant").unwrap();
+        assert!(!owned.exists() && !path.exists());
+        drop(book);
+        drop(disk);
+        let book = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+        page(&book, 2, 2);
+        let owned = tmp(&book);
+        fs::write(&path, b"late occupant").unwrap();
         assert!(book.finish().is_err());
-        assert_eq!(fs::read(&path).unwrap(),b"late occupant");
+        assert_eq!(fs::read(&path).unwrap(), b"late occupant");
         assert!(!owned.exists());
         drop(book);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn group_pdf_partial_page_write_poison_cannot_publish_even_when_disk_recovers(){
-        let _guard=crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn group_pdf_partial_page_write_poison_cannot_publish_even_when_disk_recovers() {
+        let _guard = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::storage::simulated::fresh();
-        let root=root();
-        let path=root.join("partial.pdf");
-        let disk=crate::storage::FullDisk::at(&root,64);
-        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-        let owned=tmp(&book);
-        let mut x=0x1234_5678u32;
-        let bytes:Vec<_>=(0..128*128*4).map(|i|{
-            x^=x<<13;x^=x>>17;x^=x<<5;
-            if i%4==3{255}else{x as u8}
-        }).collect();
-        let large=formats::PdfPicture::new(128,128,&bytes,100,None);
+        let root = root();
+        let path = root.join("partial.pdf");
+        let disk = crate::storage::FullDisk::at(&root, 64);
+        let book = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+        let owned = tmp(&book);
+        let mut x = 0x1234_5678u32;
+        let bytes: Vec<_> = (0..128 * 128 * 4)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if i % 4 == 3 { 255 } else { x as u8 }
+            })
+            .collect();
+        let large = formats::PdfPicture::new(128, 128, &bytes, 100, None);
         // Actual compressed page exceeds buffer and the simulated disk's
         // write budget, proving the stream was interrupted mid-page.
-        assert!(book.append_page(&large,72.0,&[]).is_err());
+        assert!(book.append_page(&large, 72.0, &[]).is_err());
         assert!(book.writing.lock().as_ref().unwrap().poisoned);
         drop(disk);
-        let next=formats::PdfPicture::new(1,1,&[1,2,3,255],100,None);
-        assert!(book.append_page(&next,72.0,&[]).is_err());
+        let next = formats::PdfPicture::new(1, 1, &[1, 2, 3, 255], 100, None);
+        assert!(book.append_page(&next, 72.0, &[]).is_err());
         assert!(book.finish().is_err());
-        assert!(!path.exists()&&!owned.exists());
+        assert!(!path.exists() && !owned.exists());
         drop(book);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn group_pdf_replaced_parent_never_redirects_publication_or_cleanup(){
-        let root=root();
-        let parent=root.join("share");fs::create_dir(&parent).unwrap();
-        let path=parent.join("book.pdf");
-        let book=PdfBook::create(path.to_string_lossy().into_owned(),100).unwrap();
-        page(&book,3,2);
-        let old_tmp=tmp(&book);
-        let moved=root.join("moved");
-        fs::rename(&parent,&moved).unwrap();
+    fn group_pdf_replaced_parent_never_redirects_publication_or_cleanup() {
+        let root = root();
+        let parent = root.join("share");
         fs::create_dir(&parent).unwrap();
-        fs::write(&old_tmp,b"foreign in new directory").unwrap();
+        let path = parent.join("book.pdf");
+        let book = PdfBook::create(path.to_string_lossy().into_owned(), 100).unwrap();
+        page(&book, 3, 2);
+        let old_tmp = tmp(&book);
+        let moved = root.join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(&old_tmp, b"foreign in new directory").unwrap();
         assert!(book.finish().is_err());
-        assert!(!path.exists()&&!moved.join("book.pdf").exists());
+        assert!(!path.exists() && !moved.join("book.pdf").exists());
         assert!(moved.join(old_tmp.file_name().unwrap()).exists());
-        assert_eq!(fs::read(old_tmp).unwrap(),b"foreign in new directory");
+        assert_eq!(fs::read(old_tmp).unwrap(), b"foreign in new directory");
         drop(book);
         fs::remove_dir_all(root).unwrap();
     }
@@ -4444,7 +4545,7 @@ pub(crate) fn write_layer_checked(
     write_layer_file(path, width, height, rgba)?;
     #[cfg(test)]
     damaged_writes::after_writing(path);
-    verify_written_layer(path,width,height,hash)
+    verify_written_layer(path, width, height, hash)
 }
 
 /// Verify the actual new staged PNG, not merely that the encoder returned
@@ -4455,80 +4556,107 @@ pub(crate) fn write_layer_checked(
 /// they would be expanded. At most the decoder's row/stream buffers and
 /// an eight-byte hash tail are additional, never four bytes per canvas
 /// pixel. Old PNG pixels, byte encoding, and saved hashes are unchanged.
-fn written_layer_hash(path:&Path,width:u32,height:u32)->Result<u64,MobileError>{
-    use std::io::{BufRead,Read,Seek,SeekFrom};
-    let io_error=|e:std::io::Error|file_error(crate::message!("checking a layer"), e);
-    let malformed=||file_error(crate::message!("saving a layer"),crate::tr("its file didn't read back as written"));
-    let stride=usize::try_from(width).ok().and_then(|w|w.checked_mul(4)).filter(|&n|n>0).ok_or_else(malformed)?;
-    let rows=usize::try_from(height).ok().filter(|&n|n>0).ok_or_else(malformed)?;
-    let _canvas_len=stride.checked_mul(rows).ok_or_else(malformed)?;
-    let mut file=BufReader::new(fs::File::open(path).map_err(io_error)?);
+fn written_layer_hash(path: &Path, width: u32, height: u32) -> Result<u64, MobileError> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let io_error = |e: std::io::Error| file_error(crate::message!("checking a layer"), e);
+    let malformed = || file_error(crate::message!("saving a layer"), crate::tr("its file didn't read back as written"));
+    let stride = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)).filter(|&n| n > 0).ok_or_else(malformed)?;
+    let rows = usize::try_from(height).ok().filter(|&n| n > 0).ok_or_else(malformed)?;
+    let _canvas_len = stride.checked_mul(rows).ok_or_else(malformed)?;
+    let mut file = BufReader::new(fs::File::open(path).map_err(io_error)?);
     // Exact complete terminal marker, also checked by the strict native
     // backup decoder. A missing/corrupt end is a failed *new* write,
     // even when every visible decoded row happened to match.
-    const IEND:[u8;12]=[0,0,0,0,b'I',b'E',b'N',b'D',0xae,0x42,0x60,0x82];
+    const IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
     file.seek(SeekFrom::End(-12)).map_err(io_error)?;
-    let mut tail=[0;12];file.read_exact(&mut tail).map_err(io_error)?;
-    if tail!=IEND{return Err(malformed());}
-    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let png_error=|e:png::DecodingError|file_error(crate::message!("checking a layer"),e);
-    let mut reader=png::Decoder::new(&mut file).read_info().map_err(png_error)?;
-    let info=reader.info();
-    let(w,h)=(info.width,info.height);
-    if w==0||h==0||w>width||h>height||info.interlaced||info.animation_control.is_some()
-        ||reader.output_color_type()!=(png::ColorType::Rgba,png::BitDepth::Eight){
+    let mut tail = [0; 12];
+    file.read_exact(&mut tail).map_err(io_error)?;
+    if tail != IEND {
         return Err(malformed());
     }
-    let stored_stride=usize::try_from(w).ok().and_then(|w|w.checked_mul(4)).ok_or_else(malformed)?;
-    let stored_rows=usize::try_from(h).map_err(|_|malformed())?;
-    let stored_len=stored_stride.checked_mul(stored_rows).ok_or_else(malformed)?;
-    if reader.output_buffer_size()!=Some(stored_len){return Err(malformed());}
-    let mut hash=PixelsHashStream::new();
-    for _ in 0..stored_rows{
-        let row=reader.next_row().map_err(png_error)?.ok_or_else(malformed)?;
-        let data=row.data();
-        if data.len()!=stored_stride{return Err(malformed());}
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let png_error = |e: png::DecodingError| file_error(crate::message!("checking a layer"), e);
+    let mut reader = png::Decoder::new(&mut file).read_info().map_err(png_error)?;
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
+    if w == 0
+        || h == 0
+        || w > width
+        || h > height
+        || info.interlaced
+        || info.animation_control.is_some()
+        || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+    {
+        return Err(malformed());
+    }
+    let stored_stride = usize::try_from(w).ok().and_then(|w| w.checked_mul(4)).ok_or_else(malformed)?;
+    let stored_rows = usize::try_from(h).map_err(|_| malformed())?;
+    let stored_len = stored_stride.checked_mul(stored_rows).ok_or_else(malformed)?;
+    if reader.output_buffer_size() != Some(stored_len) {
+        return Err(malformed());
+    }
+    let mut hash = PixelsHashStream::new();
+    for _ in 0..stored_rows {
+        let row = reader.next_row().map_err(png_error)?.ok_or_else(malformed)?;
+        let data = row.data();
+        if data.len() != stored_stride {
+            return Err(malformed());
+        }
         hash.add(data);
-        hash.zeros(stride-stored_stride);
+        hash.zeros(stride - stored_stride);
     }
     // Complete stream validation, not lenient row recovery.
     reader.finish().map_err(png_error)?;
     // png finishes at its first completed IEND. The physical input must
     // end at that same marker, not merely have a second IEND as a suffix.
     drop(reader);
-    if !file.fill_buf().map_err(io_error)?.is_empty(){return Err(malformed());}
-    hash.zeros((rows-stored_rows)*stride);
+    if !file.fill_buf().map_err(io_error)?.is_empty() {
+        return Err(malformed());
+    }
+    hash.zeros((rows - stored_rows) * stride);
     Ok(hash.finish())
 }
 
-fn verify_written_layer(path:&Path,width:u32,height:u32,expected:u64)->Result<(),MobileError>{
-    if written_layer_hash(path,width,height)?!=expected{
-        return Err(file_error(crate::message!("saving a layer"),crate::tr("its file didn't read back as written")));
+fn verify_written_layer(path: &Path, width: u32, height: u32, expected: u64) -> Result<(), MobileError> {
+    if written_layer_hash(path, width, height)? != expected {
+        return Err(file_error(crate::message!("saving a layer"), crate::tr("its file didn't read back as written")));
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod written_layer_stream_tests{
+mod written_layer_stream_tests {
     use super::*;
 
     #[test]
-    fn streamed_saved_layer_hash_preserves_every_old_word_boundary_and_zero_tail(){
+    fn streamed_saved_layer_hash_preserves_every_old_word_boundary_and_zero_tail() {
         // Include non-zero partial words, zero runs over resuming partial
         // words, empty slices, and an odd final tail. Check all divisions,
         // not just the even-width layer rows.
-        for left in 0..21{
-            for clear in 0..33{
-                for right in 0..25{
-                    let a:Vec<u8>=(0..left).map(|i|(i*37+13)as u8).collect();
-                    let b:Vec<u8>=(0..right).map(|i|(i*83+17)as u8).collect();
-                    let mut all=a.clone();all.resize(left+clear,0);all.extend_from_slice(&b);
-                    for chunk in 1..=9{
-                        let mut h=PixelsHashStream::new();
-                        for bytes in a.chunks(chunk){h.add(bytes);}
-                        h.add(&[]);h.zeros(clear);h.zeros(0);
-                        for bytes in b.chunks(chunk){h.add(bytes);}
-                        assert_eq!(h.finish(),pixels_hash(&all),"left {left}, clear {clear}, right {right}, chunk {chunk}");
+        for left in 0..21 {
+            for clear in 0..33 {
+                for right in 0..25 {
+                    let a: Vec<u8> = (0..left).map(|i| (i * 37 + 13) as u8).collect();
+                    let b: Vec<u8> = (0..right).map(|i| (i * 83 + 17) as u8).collect();
+                    let mut all = a.clone();
+                    all.resize(left + clear, 0);
+                    all.extend_from_slice(&b);
+                    for chunk in 1..=9 {
+                        let mut h = PixelsHashStream::new();
+                        for bytes in a.chunks(chunk) {
+                            h.add(bytes);
+                        }
+                        h.add(&[]);
+                        h.zeros(clear);
+                        h.zeros(0);
+                        for bytes in b.chunks(chunk) {
+                            h.add(bytes);
+                        }
+                        assert_eq!(
+                            h.finish(),
+                            pixels_hash(&all),
+                            "left {left}, clear {clear}, right {right}, chunk {chunk}"
+                        );
                     }
                 }
             }
@@ -4536,60 +4664,68 @@ mod written_layer_stream_tests{
     }
 
     #[test]
-    fn streamed_new_save_readback_matches_full_expanded_legacy_pixels_on_real_png(){
-        let dir=std::env::temp_dir().join(format!("procraft-stream-layer-{}",std::process::id()));
-        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
-        let path=dir.join("layer.png");
-        for(w,h)in [(1u32,1u32),(2,9),(3,11),(17,6),(31,13),(2049,257)]{
-            for kind in 0..3{
-                let mut rgba=vec![0u8;w as usize*h as usize*4];
-                if kind==1{
-                    let i=((h/2)as usize*w as usize+(w/2)as usize)*4;
+    fn streamed_new_save_readback_matches_full_expanded_legacy_pixels_on_real_png() {
+        let dir = std::env::temp_dir().join(format!("procraft-stream-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layer.png");
+        for (w, h) in [(1u32, 1u32), (2, 9), (3, 11), (17, 6), (31, 13), (2049, 257)] {
+            for kind in 0..3 {
+                let mut rgba = vec![0u8; w as usize * h as usize * 4];
+                if kind == 1 {
+                    let i = ((h / 2) as usize * w as usize + (w / 2) as usize) * 4;
                     // Transparent pixels with stored non-zero channels are
                     // real bytes too, not implicitly discarded.
-                    rgba[i..i+4].copy_from_slice(&[17,31,9,0]);
-                    rgba[..4].copy_from_slice(&[21,7,3,255]);
-                }else if kind==2{
-                    for(i,b)in rgba.iter_mut().enumerate(){*b=(i.wrapping_mul(31)^i.rotate_left(5))as u8;}
+                    rgba[i..i + 4].copy_from_slice(&[17, 31, 9, 0]);
+                    rgba[..4].copy_from_slice(&[21, 7, 3, 255]);
+                } else if kind == 2 {
+                    for (i, b) in rgba.iter_mut().enumerate() {
+                        *b = (i.wrapping_mul(31) ^ i.rotate_left(5)) as u8;
+                    }
                 }
-                write_layer_file(&path,w,h,&rgba).unwrap();
-                let old=decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap();
-                assert_eq!(old,rgba,"{w}x{h} kind {kind}");
-                assert_eq!(written_layer_hash(&path,w,h).unwrap(),pixels_hash(&old),"{w}x{h} kind {kind}");
-                assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_ok());
-                assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)^1).is_err());
+                write_layer_file(&path, w, h, &rgba).unwrap();
+                let old = decode_png_into(BufReader::new(fs::File::open(&path).unwrap()), w, h, true).unwrap();
+                assert_eq!(old, rgba, "{w}x{h} kind {kind}");
+                assert_eq!(written_layer_hash(&path, w, h).unwrap(), pixels_hash(&old), "{w}x{h} kind {kind}");
+                assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba)).is_ok());
+                assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba) ^ 1).is_err());
             }
         }
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn streamed_new_save_refuses_missing_end_and_valid_wrong_layer_without_changing_old_recovery(){
-        let dir=std::env::temp_dir().join(format!("procraft-stream-layer-bad-{}",std::process::id()));
-        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
-        let path=dir.join("layer.png");
-        let(w,h)=(9u32,17u32);let rgba=vec![0u8;(w*h*4)as usize];
-        write_layer_checked(&path,w,h,&rgba,pixels_hash(&rgba)).unwrap();
-        let good=fs::read(&path).unwrap();
+    fn streamed_new_save_refuses_missing_end_and_valid_wrong_layer_without_changing_old_recovery() {
+        let dir = std::env::temp_dir().join(format!("procraft-stream-layer-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layer.png");
+        let (w, h) = (9u32, 17u32);
+        let rgba = vec![0u8; (w * h * 4) as usize];
+        write_layer_checked(&path, w, h, &rgba, pixels_hash(&rgba)).unwrap();
+        let good = fs::read(&path).unwrap();
         // Actual writer elides all but 1x1; even with complete clear pixels
         // the physical PNG terminal integrity must not be silently omitted.
-        let mut broken=good.clone();broken.truncate(broken.len()-12);
-        fs::write(&path,broken).unwrap();
-        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
-        let mut duplicate=good.clone();duplicate.extend_from_slice(&good[good.len()-12..]);
-        fs::write(&path,&duplicate).unwrap();
-        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
-        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap(),rgba);
-        fs::write(&path,&good).unwrap();
-        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_ok());
-        let mut wrong=rgba.clone();wrong[0]=1;
-        write_layer_file(&path,w,h,&wrong).unwrap();
-        assert!(verify_written_layer(&path,w,h,pixels_hash(&rgba)).is_err());
+        let mut broken = good.clone();
+        broken.truncate(broken.len() - 12);
+        fs::write(&path, broken).unwrap();
+        assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba)).is_err());
+        let mut duplicate = good.clone();
+        duplicate.extend_from_slice(&good[good.len() - 12..]);
+        fs::write(&path, &duplicate).unwrap();
+        assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba)).is_err());
+        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()), w, h, true).unwrap(), rgba);
+        fs::write(&path, &good).unwrap();
+        assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba)).is_ok());
+        let mut wrong = rgba.clone();
+        wrong[0] = 1;
+        write_layer_file(&path, w, h, &wrong).unwrap();
+        assert!(verify_written_layer(&path, w, h, pixels_hash(&rgba)).is_err());
         // A perfectly valid larger PNG is not a valid newly written
         // layer of the expected extent. Old-document recovery still crops.
-        write_png(&path,w+1,h,&vec![0;(w as usize+1)*h as usize*4],&[]).unwrap();
-        assert!(written_layer_hash(&path,w,h).is_err());
-        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()),w,h,true).unwrap(),rgba);
+        write_png(&path, w + 1, h, &vec![0; (w as usize + 1) * h as usize * 4], &[]).unwrap();
+        assert!(written_layer_hash(&path, w, h).is_err());
+        assert_eq!(decode_png_into(BufReader::new(fs::File::open(&path).unwrap()), w, h, true).unwrap(), rgba);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -5221,14 +5357,24 @@ pub fn keep_package_thumbnail(path: String, dir: String) -> bool {
     // Bound the *optional* preview before ZIP extraction, not the artwork package. The
     // retained bytes remain opaque: thumbnail display has its own format/extent admission.
     const MAX_PREVIEW_ENTRY: usize = 8 << 20;
-    let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&path)) else { return false; };
+    let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&path)) else {
+        return false;
+    };
     let mut matches = zip.facts().filter(|f| f.name == PACKAGE_PREVIEW);
-    let Some(fact) = matches.next() else { return false; };
-    if matches.next().is_some() || !fact.plain || fact.encrypted
-        || fact.size > MAX_PREVIEW_ENTRY || fact.compressed > MAX_PREVIEW_ENTRY {
+    let Some(fact) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some()
+        || !fact.plain
+        || fact.encrypted
+        || fact.size > MAX_PREVIEW_ENTRY
+        || fact.compressed > MAX_PREVIEW_ENTRY
+    {
         return false;
     }
-    let Some(png) = zip.read(PACKAGE_PREVIEW) else { return false; };
+    let Some(png) = zip.read(PACKAGE_PREVIEW) else {
+        return false;
+    };
     let kept = write_atomically(&Path::new(&dir).join("thumbnail.png"), |p| {
         crate::storage::write(p, &png).map_err(|e| file_error(crate::message!("keeping the package's preview"), e))
     });
@@ -5296,7 +5442,10 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
             }
             let approximations = art.composition_approximations();
             if !approximations.is_empty() {
-                log::warn!("PSD import: {} group composition or clipping approximation(s); layers remain editable", approximations.len());
+                log::warn!(
+                    "PSD import: {} group composition or clipping approximation(s); layers remain editable",
+                    approximations.len()
+                );
                 for a in approximations.iter().take(8) {
                     log::warn!("PSD import composition approximation: {a:?}");
                 }
@@ -5463,100 +5612,109 @@ fn thumbnail_row_as(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: 
 #[cfg(test)]
 mod material_projection_save_tests {
     use super::*;
-    use crate::history_size_tests::{new_canvas,opened,text};
-    use menrva_engine::{geom::IRect,material_binding::{BlobKind,BlobRef,MaterialBinding}};
-    use menrva_gpu::{Gpu,STORE_OIL_MATERIAL,STORE_OIL_BOUND};
+    use crate::history_size_tests::{new_canvas, opened, text};
+    use menrva_engine::{
+        geom::IRect,
+        material_binding::{BlobKind, BlobRef, MaterialBinding},
+    };
+    use menrva_gpu::{Gpu, STORE_OIL_BOUND, STORE_OIL_MATERIAL};
     use std::collections::BTreeMap;
     use std::sync::PoisonError;
 
-    #[derive(Debug,PartialEq,Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     struct NativeState {
-        visible:Vec<u8>,
-        store:Option<(u32,Vec<Vec<u8>>,Option<MaterialBinding>)>,
+        visible: Vec<u8>,
+        store: Option<(u32, Vec<Vec<u8>>, Option<MaterialBinding>)>,
     }
-    fn actual(s:&CanvasSession,id:LayerId)->NativeState{
-        let mut guard=s.shared.lock();
-        let st=&mut *guard;
-        let (c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
-        c.render(g,&mut st.doc,None);
-        let visible=c.read_layer(g,id).unwrap();
-        let store=c.store(id).map(|store|(store.kind,
-            store.planes.iter().map(|p|c.read_layer(g,*p).unwrap()).collect(),
-            store.material.clone()));
-        NativeState{visible,store}
+    fn actual(s: &CanvasSession, id: LayerId) -> NativeState {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        c.render(g, &mut st.doc, None);
+        let visible = c.read_layer(g, id).unwrap();
+        let store = c.store(id).map(|store| {
+            (store.kind, store.planes.iter().map(|p| c.read_layer(g, *p).unwrap()).collect(), store.material.clone())
+        });
+        NativeState { visible, store }
     }
-    fn inventory(dir:&Path)->BTreeMap<PathBuf,Vec<u8>>{
-        fn walk(root:&Path,at:&Path,out:&mut BTreeMap<PathBuf,Vec<u8>>){
-            for entry in fs::read_dir(at).unwrap(){
-                let p=entry.unwrap().path();
-                if p.is_dir(){walk(root,&p,out);}
-                else{out.insert(p.strip_prefix(root).unwrap().to_path_buf(),fs::read(&p).unwrap());}
+    fn inventory(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, at: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(at).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.insert(p.strip_prefix(root).unwrap().to_path_buf(), fs::read(&p).unwrap());
+                }
             }
         }
-        let mut out=BTreeMap::new();
-        walk(dir,dir,&mut out);
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
         out
     }
-    fn native_projection_guard(palette:Option<BlobRef>){
-        let gpu=Gpu::headless().expect("actual native GPU required for material snapshot witness");
-        let dir=std::env::temp_dir().join(format!("menrva-held-material-save-{}",crate::gallery::fresh_name()));
-        let s=new_canvas(&gpu,16,16);
-        let id=s.shared.lock().doc.current();
-        let kind=if palette.is_some(){STORE_OIL_BOUND}else{STORE_OIL_MATERIAL};
-        let commit=|s:&CanvasSession,n:u8,revision:u64|{
-            let mut guard=s.shared.lock();
-            let st=&mut *guard;
-            let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
-            c.render(g,&mut st.doc,None);
+    fn native_projection_guard(palette: Option<BlobRef>) {
+        let gpu = Gpu::headless().expect("actual native GPU required for material snapshot witness");
+        let dir = std::env::temp_dir().join(format!("menrva-held-material-save-{}", crate::gallery::fresh_name()));
+        let s = new_canvas(&gpu, 16, 16);
+        let id = s.shared.lock().doc.current();
+        let kind = if palette.is_some() { STORE_OIL_BOUND } else { STORE_OIL_MATERIAL };
+        let commit = |s: &CanvasSession, n: u8, revision: u64| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            c.render(g, &mut st.doc, None);
             // Carrier fixture, not a claimed spectral or measured optical
             // result. Physical stock and opaque/visible bytes are actual GPU
             // transactions. Kind4 uses the canonical local-standard palette.
-            let mut raw=vec![[0,0,0,255].repeat(16);7];
-            for q in raw[0].chunks_exact_mut(4){q[0]=n;}
-            let shown=[n*10,20,10,255].repeat(16);
-            let rect=IRect::new(2,2,6,6);
-            let cv=c.id();let version=c.layer_version(id);
-            let result=if let Some(palette)=&palette{
-                let binding=MaterialBinding::new(revision,palette.clone(),None).unwrap();
-                c.commit_bound_oil_material_region(g,&st.doc,id,cv,version,rect,&shown,&raw,binding)
-            }else{
-                c.commit_oil_material_region(g,&st.doc,id,cv,version,rect,&shown,&raw)
+            let mut raw = vec![[0, 0, 0, 255].repeat(16); 7];
+            for q in raw[0].chunks_exact_mut(4) {
+                q[0] = n;
+            }
+            let shown = [n * 10, 20, 10, 255].repeat(16);
+            let rect = IRect::new(2, 2, 6, 6);
+            let cv = c.id();
+            let version = c.layer_version(id);
+            let result = if let Some(palette) = &palette {
+                let binding = MaterialBinding::new(revision, palette.clone(), None).unwrap();
+                c.commit_bound_oil_material_region(g, &st.doc, id, cv, version, rect, &shown, &raw, binding)
+            } else {
+                c.commit_oil_material_region(g, &st.doc, id, cv, version, rect, &shown, &raw)
             };
             assert!(result.unwrap());
         };
-        let store_path=crate::layer_store::store_path(&dir,id);
-        let check_disk=|wanted:&NativeState|{
-            let bytes=fs::read(&store_path).unwrap();
-            let stored=crate::layer_store::decode(&bytes,(16,16)).unwrap();
-            let(kind,raw,binding)=wanted.store.as_ref().unwrap();
-            assert_eq!(stored.kind,*kind);
-            assert_eq!(&stored.planes,raw);
-            assert_eq!(&stored.material,binding);
-            assert_eq!(stored.layer_hash,pixels_hash(&wanted.visible));
-            let pixels=layer_png(&fs::read(layer_path(&dir,id)).unwrap(),16,16).unwrap();
-            assert_eq!(pixels,wanted.visible);
+        let store_path = crate::layer_store::store_path(&dir, id);
+        let check_disk = |wanted: &NativeState| {
+            let bytes = fs::read(&store_path).unwrap();
+            let stored = crate::layer_store::decode(&bytes, (16, 16)).unwrap();
+            let (kind, raw, binding) = wanted.store.as_ref().unwrap();
+            assert_eq!(stored.kind, *kind);
+            assert_eq!(&stored.planes, raw);
+            assert_eq!(&stored.material, binding);
+            assert_eq!(stored.layer_hash, pixels_hash(&wanted.visible));
+            let pixels = layer_png(&fs::read(layer_path(&dir, id)).unwrap(), 16, 16).unwrap();
+            assert_eq!(pixels, wanted.visible);
         };
 
-        commit(&s,5,1);
-        let first=actual(&s,id);
-        assert_eq!(first.store.as_ref().unwrap().0,kind);
+        commit(&s, 5, 1);
+        let first = actual(&s, id);
+        assert_eq!(first.store.as_ref().unwrap().0, kind);
         s.save(text(&dir)).unwrap();
         check_disk(&first);
-        let last_disk=inventory(&dir);
+        let last_disk = inventory(&dir);
 
         // A real newer material edit before Transform makes pre-tool autosave
         // have work to keep; the old disk state remains intact on refusal.
-        commit(&s,8,2);
-        let before=actual(&s,id);
-        assert_ne!(before,first);
+        commit(&s, 8, 2);
+        let before = actual(&s, id);
+        assert_ne!(before, first);
         assert!(s.transform_begin().is_some());
-        assert!(s.transform_set_size(8.0,8.0).is_some());
-        let preview=actual(&s,id);
-        assert_ne!(preview.visible,before.visible,"actual moved/scaled GPU preview");
-        assert_eq!(preview.store,before.store,"raw material did not follow the preview");
-        let changed={
-            let st=s.shared.lock();
-            let c=st.canvas.as_ref().unwrap();
+        assert!(s.transform_set_size(8.0, 8.0).is_some());
+        let preview = actual(&s, id);
+        assert_ne!(preview.visible, before.visible, "actual moved/scaled GPU preview");
+        assert_eq!(preview.store, before.store, "raw material did not follow the preview");
+        let changed = {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
             assert!(c.material_projection_held(id));
             assert!(c.has_held_material_projection());
             c.changed().clone()
@@ -5566,41 +5724,54 @@ mod material_projection_save_tests {
         // Read-ahead refuses the actual visible held owner, and removes a
         // previously cached preview receipt. Also drive snapshot admission
         // against that exact current cached preview and the fallback path.
-        let (mut ahead,known)={
-            let mut saved=s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
-            (LayersAhead::new(&dir,&mut saved),saved.known(&dir))
+        let (mut ahead, known) = {
+            let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            (LayersAhead::new(&dir, &mut saved), saved.known(&dir))
         };
         {
-            let st=s.shared.lock();
-            let(c,g)=(st.canvas.as_ref().unwrap(),st.gpu.as_ref().unwrap());
-            let bytes=c.start_reading_layer(g,id).unwrap().pixels().unwrap();
-            assert_eq!(bytes,preview.visible);
-            ahead.layers.insert(id,ReadLayer{canvas:c.id(),version:c.layer_version(id),
-                hash:pixels_hash(&bytes),rgba:Some(bytes)});
+            let st = s.shared.lock();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            let bytes = c.start_reading_layer(g, id).unwrap().pixels().unwrap();
+            assert_eq!(bytes, preview.visible);
+            ahead.layers.insert(
+                id,
+                ReadLayer {
+                    canvas: c.id(),
+                    version: c.layer_version(id),
+                    hash: pixels_hash(&bytes),
+                    rgba: Some(bytes),
+                },
+            );
         }
         {
-            let mut st=s.shared.lock();
-            assert!(st.save_snapshot(&dir,&known,Some(&mut ahead),false,None).is_err(),
-                "current-preview read ahead cannot publish retained raw material");
-            assert!(st.save_snapshot(&dir,&known,None,false,None).is_err(),
-                "fallback cannot pair pre-transform pixels with the live preview");
-            let prior_doc=st.before_tool().expect("ordinary transform pre-tool doc");
-            assert!(st.save_snapshot(&dir,&known,Some(&mut ahead),true,Some(prior_doc)).is_err(),
-                "pre-tool snapshot still refuses held material");
+            let mut st = s.shared.lock();
+            assert!(
+                st.save_snapshot(&dir, &known, Some(&mut ahead), false, None).is_err(),
+                "current-preview read ahead cannot publish retained raw material"
+            );
+            assert!(
+                st.save_snapshot(&dir, &known, None, false, None).is_err(),
+                "fallback cannot pair pre-transform pixels with the live preview"
+            );
+            let prior_doc = st.before_tool().expect("ordinary transform pre-tool doc");
+            assert!(
+                st.save_snapshot(&dir, &known, Some(&mut ahead), true, Some(prior_doc)).is_err(),
+                "pre-tool snapshot still refuses held material"
+            );
         }
-        s.read_layers_ahead(&mut ahead,&dir,&known).unwrap();
-        assert!(!ahead.layers.contains_key(&id),"held owner's preview cache purged");
+        s.read_layers_ahead(&mut ahead, &dir, &known).unwrap();
+        assert!(!ahead.layers.contains_key(&id), "held owner's preview cache purged");
         {
-            let mut saved=s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(s.save_before_tool(&mut saved,&text(&dir)).is_err(),"actual pre-tool autosave owner refusal");
+            let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.save_before_tool(&mut saved, &text(&dir)).is_err(), "actual pre-tool autosave owner refusal");
         }
-        assert!(s.save(text(&dir)).is_err(),"actual explicit save must refuse");
-        assert_eq!(inventory(&dir),last_disk,"previous complete artwork and history are untouched");
-        assert_eq!(actual(&s,id),preview,"refusal did not commit, flatten, cancel or repaint preview");
-        assert!(s.shared.lock().canvas.as_ref().unwrap().changed().contains(&id),"dirty receipt survived refusal");
+        assert!(s.save(text(&dir)).is_err(), "actual explicit save must refuse");
+        assert_eq!(inventory(&dir), last_disk, "previous complete artwork and history are untouched");
+        assert_eq!(actual(&s, id), preview, "refusal did not commit, flatten, cancel or repaint preview");
+        assert!(s.shared.lock().canvas.as_ref().unwrap().changed().contains(&id), "dirty receipt survived refusal");
 
         s.transform_end(false);
-        assert_eq!(actual(&s,id),before,"cancel restores exactly the original visible and raw owner");
+        assert_eq!(actual(&s, id), before, "cancel restores exactly the original visible and raw owner");
         assert!(!s.shared.lock().canvas.as_ref().unwrap().has_held_material_projection());
         s.save(text(&dir)).unwrap();
         check_disk(&before);
@@ -5609,36 +5780,41 @@ mod material_projection_save_tests {
         // flatten is not changed by this fix, and undo restores exact kind3/4
         // raw and visible bytes, including via durable history reopen.
         assert!(s.transform_begin().is_some());
-        assert!(s.transform_set_size(8.0,8.0).is_some());
+        assert!(s.transform_set_size(8.0, 8.0).is_some());
         s.transform_end(true);
-        let committed=actual(&s,id);
-        assert_ne!(committed.visible,before.visible);
-        assert!(committed.store.is_none(),"ordinary transform commit flattens the material owner");
+        let committed = actual(&s, id);
+        assert_ne!(committed.visible, before.visible);
+        assert!(committed.store.is_none(), "ordinary transform commit flattens the material owner");
         s.save(text(&dir)).unwrap();
         assert!(!store_path.exists());
         drop(s);
-        let reopened=opened(&dir,&gpu);
-        assert_eq!(actual(&reopened,id),committed);
+        let reopened = opened(&dir, &gpu);
+        assert_eq!(actual(&reopened, id), committed);
         assert!(reopened.undo().is_some());
-        assert_eq!(actual(&reopened,id),before,"durable inverse restores both material and visible pixels");
+        assert_eq!(actual(&reopened, id), before, "durable inverse restores both material and visible pixels");
         reopened.save(text(&dir)).unwrap();
         check_disk(&before);
-        assert_eq!(gpu.errors(),0);
+        assert_eq!(gpu.errors(), 0);
         drop(reopened);
         fs::remove_dir_all(dir).unwrap();
-        eprintln!("MATERIAL HELD SNAPSHOT NATIVE EXECUTED kind={kind}: cache/fallback/pre-tool/explicit refusal, cancel, commit, durable inverse");
+        eprintln!(
+            "MATERIAL HELD SNAPSHOT NATIVE EXECUTED kind={kind}: cache/fallback/pre-tool/explicit refusal, cancel, commit, durable inverse"
+        );
     }
     #[test]
-    fn actual_kind3_transform_preview_never_saves_a_split_material_owner(){
+    fn actual_kind3_transform_preview_never_saves_a_split_material_owner() {
         native_projection_guard(None);
     }
     #[test]
     #[ignore = "requires exact original local CIE D65 and 1931 CMF files and native GPU"]
-    fn actual_kind4_transform_preview_never_saves_a_split_material_owner(){
-        let bytes=|key:&str|fs::read(std::env::var_os(key).expect("authorized local CIE source path")).unwrap();
-        let palette=crate::spectral_palette::Palette::authored_four(
-            &bytes("PROCRAFT_PIGMENT_D65_CSV"),&bytes("PROCRAFT_PIGMENT_CMF_CSV")).unwrap();
-        let blob=BlobRef::from_body(BlobKind::Palette,palette.wire_arc()).unwrap();
+    fn actual_kind4_transform_preview_never_saves_a_split_material_owner() {
+        let bytes = |key: &str| fs::read(std::env::var_os(key).expect("authorized local CIE source path")).unwrap();
+        let palette = crate::spectral_palette::Palette::authored_four(
+            &bytes("PROCRAFT_PIGMENT_D65_CSV"),
+            &bytes("PROCRAFT_PIGMENT_CMF_CSV"),
+        )
+        .unwrap();
+        let blob = BlobRef::from_body(BlobKind::Palette, palette.wire_arc()).unwrap();
         native_projection_guard(Some(blob));
     }
 }
@@ -5789,8 +5965,8 @@ mod signature_tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("artwork.json");
         fs::write(&path, b"old artwork").unwrap();
-        let write = |at: &Path| crate::storage::write(at, b"replacement")
-            .map_err(|e| file_error(crate::message!("saving"), e));
+        let write =
+            |at: &Path| crate::storage::write(at, b"replacement").map_err(|e| file_error(crate::message!("saving"), e));
         let disk = crate::storage::FullDisk::at(&dir, 3);
         assert!(write_atomically(&path, write).is_err());
         assert!(disk.refused() > 0);
@@ -5871,12 +6047,16 @@ mod committed_notice_tests {
     }
     pub(super) fn before_notification(dir: &Path, notice: &DocumentSaveReceipt) {
         AT_NOTIFICATION.with_borrow_mut(|hook| {
-            if let Some(hook) = hook.as_mut() { hook(dir, notice); }
+            if let Some(hook) = hook.as_mut() {
+                hook(dir, notice);
+            }
         });
     }
     struct Hook;
     impl Drop for Hook {
-        fn drop(&mut self) { AT_NOTIFICATION.with_borrow_mut(|hook| *hook = None); }
+        fn drop(&mut self) {
+            AT_NOTIFICATION.with_borrow_mut(|hook| *hook = None);
+        }
     }
     fn at_notification(f: impl FnMut(&Path, &DocumentSaveReceipt) + 'static) -> Hook {
         AT_NOTIFICATION.with_borrow_mut(|hook| {
@@ -5905,8 +6085,10 @@ mod committed_notice_tests {
             let actual = header(dir);
             assert_eq!(actual["name"], notice.name);
             assert_eq!(actual["changes"], notice.changes);
-            assert_eq!(actual.get("generated_untitled_name").and_then(serde_json::Value::as_str),
-                notice.generated_untitled_name.as_deref());
+            assert_eq!(
+                actual.get("generated_untitled_name").and_then(serde_json::Value::as_str),
+                notice.generated_untitled_name.as_deref()
+            );
             if events.borrow().is_empty() {
                 // Actual post-publication Gallery rename before dispatch: the path now contains
                 // a later authored title, not the title of the save about to be reported.
@@ -5914,7 +6096,12 @@ mod committed_notice_tests {
                 assert_eq!(header(dir)["name"], "later: {0} / 模型");
                 assert_ne!(crate::folders::artwork_name(dir), notice.name);
             }
-            events.borrow_mut().push((notice.fields(), notice.generated_untitled_name.clone(), notice.changes, notice.scope));
+            events.borrow_mut().push((
+                notice.fields(),
+                notice.generated_untitled_name.clone(),
+                notice.changes,
+                notice.scope,
+            ));
         });
 
         s.save(path.clone()).expect("first actual publication");
@@ -5967,14 +6154,21 @@ mod committed_notice_tests {
         let gpu = s.shared.lock().gpu.clone().expect("native GPU");
         let view = crate::tests::window_view(&s, 128);
         let frame = || {
-            s.draw(&view, menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, (128, 128),
-                menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+            s.draw(
+                &view,
+                menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                (128, 128),
+                menrva_engine::profile::Profile::Srgb,
+                std::time::Instant::now(),
+            );
             gpu.flush();
         };
         s.stroke_begin(crate::PointerKind::Stylus, vec![crate::tests::sample(32., 40., 0.)]);
         s.stroke_add(vec![crate::tests::sample(80., 40., 8.)]);
         s.stroke_end(vec![]);
-        for _ in 0..5 { frame(); }
+        for _ in 0..5 {
+            frame();
+        }
         let layer = s.shared.lock().doc.current();
         let original = |s: &CanvasSession| {
             let mut st = s.shared.lock();
@@ -5990,8 +6184,12 @@ mod committed_notice_tests {
         let layer_file = crate::project::layer_path(&dir, layer);
         let before = fs::read(&layer_file).unwrap();
         assert!(s.transform_begin().is_some());
-        for _ in 0..10 { s.transform_arrow(1., 0.); }
-        for _ in 0..3 { frame(); }
+        for _ in 0..10 {
+            s.transform_arrow(1., 0.);
+        }
+        for _ in 0..3 {
+            frame();
+        }
         assert_ne!(original(&s), pixels);
         assert!(!s.shared.lock().settled());
         assert!(s.set_name("before tool".into()));
@@ -6041,19 +6239,30 @@ mod first_save_retry_tests {
             let root = std::env::temp_dir().join(format!("menrva-first-save-{}", crate::gallery::fresh_name()));
             let store = ArtworkStore::open(root.to_string_lossy().into_owned());
             let dir = PathBuf::from(store.new_folder(None));
-            let session = CanvasSession::from_image(crate::layers::ThumbnailImage {
-                width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64),
-            }, "Unchanged initial picture".into());
+            let session = CanvasSession::from_image(
+                crate::layers::ThumbnailImage { width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64) },
+                "Unchanged initial picture".into(),
+            );
             Self { root, dir, store, session }
         }
-        fn path(&self) -> String { self.dir.to_string_lossy().into_owned() }
-        fn start(&self) { Arc::clone(&self.session).start_autosave(self.path()); }
-        fn document(&self) -> PathBuf { self.dir.join("artwork.json") }
+        fn path(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
+        fn start(&self) {
+            Arc::clone(&self.session).start_autosave(self.path());
+        }
+        fn document(&self) -> PathBuf {
+            self.dir.join("artwork.json")
+        }
         fn shown(&self) -> Vec<String> {
-            ArtworkStore::for_reading(self.store.root()).list(None).into_iter().filter_map(|entry| match entry {
-                GalleryEntry::Artwork { artwork } => Some(artwork.dir),
-                GalleryEntry::Stack { .. } => None,
-            }).collect()
+            ArtworkStore::for_reading(self.store.root())
+                .list(None)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    GalleryEntry::Artwork { artwork } => Some(artwork.dir),
+                    GalleryEntry::Stack { .. } => None,
+                })
+                .collect()
         }
         fn wait_saved(&self) {
             wait("initial artwork publication", || {
@@ -6071,7 +6280,9 @@ mod first_save_retry_tests {
     fn wait(what: &str, mut ready: impl FnMut() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
-            if ready() { return; }
+            if ready() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(ready(), "timed out waiting for {what}");
@@ -6228,8 +6439,8 @@ mod first_save_retry_tests {
         let Leaving::Stays { title, message } = left else {
             panic!("an unsaved first artwork must stay on failed close");
         };
-        let (expected_title, expected_message) = crate::storage::leave_unsaved_said(
-            "No space left on device (os error 28)", false);
+        let (expected_title, expected_message) =
+            crate::storage::leave_unsaved_said("No space left on device (os error 28)", false);
         assert_eq!((title, message), (expected_title, expected_message));
         assert_eq!(f.session.edits_saved(), None);
         assert!(f.shown().is_empty());
@@ -6265,17 +6476,28 @@ mod first_save_retry_tests {
         let gpu = s.shared.lock().gpu.clone().expect("native GPU");
         let view = crate::tests::window_view(&s, 128);
         let frame = || {
-            s.draw(&view, menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, (128, 128),
-                menrva_engine::profile::Profile::Srgb, Instant::now());
+            s.draw(
+                &view,
+                menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                (128, 128),
+                menrva_engine::profile::Profile::Srgb,
+                Instant::now(),
+            );
             gpu.flush();
         };
         s.stroke_begin(crate::PointerKind::Stylus, vec![crate::tests::sample(32., 40., 0.)]);
         s.stroke_add(vec![crate::tests::sample(80., 40., 8.)]);
         s.stroke_end(vec![]);
-        for _ in 0..5 { frame(); }
+        for _ in 0..5 {
+            frame();
+        }
         assert!(s.transform_begin().is_some());
-        for _ in 0..10 { s.transform_arrow(1., 0.); }
-        for _ in 0..3 { frame(); }
+        for _ in 0..10 {
+            s.transform_arrow(1., 0.);
+        }
+        for _ in 0..3 {
+            frame();
+        }
         {
             let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(s.save_before_tool(&mut saved, &path).expect("first partial save"));
@@ -6314,12 +6536,16 @@ mod leave_save_tests {
     }
     pub(super) fn after_snapshot(session: &CanvasSession, dir: &Path, edits: u64) {
         SNAPSHOT_HOOK.with_borrow_mut(|hook| {
-            if let Some(hook) = hook.as_mut() { hook(session, dir, edits); }
+            if let Some(hook) = hook.as_mut() {
+                hook(session, dir, edits);
+            }
         });
     }
     struct Hook;
     impl Drop for Hook {
-        fn drop(&mut self) { SNAPSHOT_HOOK.with_borrow_mut(|hook| *hook = None); }
+        fn drop(&mut self) {
+            SNAPSHOT_HOOK.with_borrow_mut(|hook| *hook = None);
+        }
     }
     fn change_during(saves: usize) -> (Hook, Rc<Cell<usize>>) {
         let calls = Rc::new(Cell::new(0usize));
@@ -6352,16 +6578,19 @@ mod leave_save_tests {
             let dir = root.join("artwork");
             // An actual unshown image artwork, with layer bytes and a real
             // disk document. No headless-GPU availability or timing skip.
-            let session = CanvasSession::from_image(crate::layers::ThumbnailImage {
-                width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64),
-            }, "before".into());
+            let session = CanvasSession::from_image(
+                crate::layers::ThumbnailImage { width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64) },
+                "before".into(),
+            );
             // Keep resumed autosave from racing the intermediate assertions.
             // Explicit saves still run while the app is not shown.
             session.set_shown(false);
             session.save(dir.to_string_lossy().into_owned()).unwrap();
             Self { root, dir, session }
         }
-        fn text(&self) -> String { self.dir.to_string_lossy().into_owned() }
+        fn text(&self) -> String {
+            self.dir.to_string_lossy().into_owned()
+        }
         fn disk_name(&self) -> String {
             let bytes = fs::read(self.dir.join("artwork.json")).unwrap();
             let file: ArtworkFile = serde_json::from_slice(&bytes).unwrap();
@@ -6419,7 +6648,7 @@ mod leave_save_tests {
         assert_eq!(title, crate::tr("The artwork changed while saving."));
         assert_eq!(message, crate::tr("Leaving without saving loses the changes made since it was last saved."));
         assert_ne!(f.session.edits_saved(), Some(f.session.edits()));
-        assert_eq!(f.disk_name(), format!("during-save-{}", LEAVE_SAVES-1));
+        assert_eq!(f.disk_name(), format!("during-save-{}", LEAVE_SAVES - 1));
         assert_eq!(f.session.name(), format!("during-save-{LEAVE_SAVES}"));
         assert_eq!(f.layer(), layer);
         // Stop-on-leave then restart-on-refusal. The latest name is still
@@ -6448,15 +6677,23 @@ mod leave_save_tests {
         let f = Fixture::new();
         let before = fs::read(f.dir.join("artwork.json")).unwrap();
         let layer = f.layer();
-        let disk = crate::storage::FullDisk::at(&f.root,0);
+        let disk = crate::storage::FullDisk::at(&f.root, 0);
         assert!(f.session.set_name("still in memory".into()));
         let result = Arc::clone(&f.session).save_to_leave(f.text());
         f.session.stop_autosave();
-        let Leaving::Stays { title, message } = result else { panic!("disk full must keep the artwork open"); };
+        let Leaving::Stays { title, message } = result else {
+            panic!("disk full must keep the artwork open");
+        };
         assert_eq!(title, crate::tr("Not enough storage"));
-        assert_eq!(message, format!("{} {}", crate::tr("Free some space to keep saving."),
-            crate::tr("Leaving without saving loses the changes made since it was last saved.")));
-        assert!(disk.refused()>0);
+        assert_eq!(
+            message,
+            format!(
+                "{} {}",
+                crate::tr("Free some space to keep saving."),
+                crate::tr("Leaving without saving loses the changes made since it was last saved.")
+            )
+        );
+        assert!(disk.refused() > 0);
         assert_eq!(f.session.name(), "still in memory");
         assert_ne!(f.session.edits_saved(), Some(f.session.edits()));
         assert_eq!(fs::read(f.dir.join("artwork.json")).unwrap(), before);
