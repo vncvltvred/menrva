@@ -54,7 +54,8 @@ menu_entry() {
       printf '%s\n' "$line"
     fi
   done <"$HERE/procraft.desktop"
-  [[ "$count" == 1 ]]
+  [[ "$count" == 1 ]] || return 1
+  printf 'X-Menrva-Portable-Registration=true\n'
 }
 integrate() {
   local DATA escaped icon size mime menu
@@ -65,7 +66,14 @@ integrate() {
   # Only register the application's own native artwork format. Do not call
   # xdg-mime default, edit mimeapps.list, or claim other apps' type names.
   mime="$DATA/mime/packages/procraft.xml"
-  menu="$DATA/applications/procraft.desktop"
+  menu="$DATA/applications/hex.vncvltvred.menrva-appimage.desktop"
+  # The portable registration has a distinct ID from native DEB/RPM/Arch.
+  # Never modify legacy entries or mimeapps.list: they may be explicit choices.
+  # A pre-existing unknown registration is not ours to replace.
+  if [[ -e "$menu" || -L "$menu" ]]; then
+    [[ -f "$menu" && ! -L "$menu" ]] || return 0
+    grep -Fxq -- "X-Menrva-Portable-Registration=true" "$menu" || return 0
+  fi
   atomic_entry "$menu" menu_entry "$escaped"
   atomic_entry "$mime" cat -- "$HERE/usr/share/mime/packages/procraft.xml"
   for icon in "$HERE"/usr/share/icons/hicolor/*/apps/menrva.png; do

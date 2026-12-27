@@ -63,10 +63,10 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
         direct.unlink()
         subprocess.run([str(command), str(artwork), str(artwork2)], env=env, check=True, timeout=10)
         assert direct.read_bytes() == b"\0".join(map(os.fsencode, [artwork, artwork2]))
-    menu = data / "applications/procraft.desktop"
+    menu = data / "applications/hex.vncvltvred.menrva-appimage.desktop"
     mime = data / "mime/packages/procraft.xml"
     assert mime.read_bytes() == (HERE / "procraft.xml").read_bytes()
-    assert "Name=Menrva" in menu.read_text().splitlines(), "brand display, unchanged desktop/MIME identity"
+    assert "Name=Menrva" in menu.read_text().splitlines(), "brand display, separate portable desktop identity"
     for installed_icon in ("menrva.png", "procraft.png"):
         assert (data / "icons/hicolor/32x32/apps" / installed_icon).read_bytes() == icon.read_bytes()
     assert existing.read_bytes() == chosen
@@ -95,21 +95,30 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
         run_app(outsider, str(artwork))
         assert direct.read_bytes() == os.fsencode(artwork)
         assert menu.read_bytes() == before[2]
-    # An actual new valid path atomically replaces the menu file instead of
-    # writing through a stale symlink. The target file is never modified.
-    target = t / "old-menu-target"; target.write_text("leave untouched")
-    menu.unlink(); menu.symlink_to(target)
+    # A legacy desktop file and a user's default association remain untouched.
+    # A new native launcher no longer shares the portable registration ID.
+    old = data / "applications/procraft.desktop"
+    old.write_text("[Desktop Entry]\nType=Application\nName=Native or legacy Menrva\nExec=/bin/true %F\nMimeType=application/x-procraft;\n")
+    foreign = old.read_bytes()
     plain = t / "Valid New.AppImage"
     shutil.copyfile(appimage, plain); plain.chmod(0o755)
     launched.unlink(); run_app(plain, str(artwork))
-    assert not menu.is_symlink()
-    assert target.read_text() == "leave untouched"
+    assert old.read_bytes() == foreign
     subprocess.run(["gio", "launch", str(menu), str(artwork)], env=env, check=True, timeout=10)
     for _ in range(100):
         if launched.is_file(): break
         time.sleep(.05)
     assert launched.read_bytes() == os.fsencode(artwork)
     assert existing.read_bytes() == chosen
+    # Foreign content at the modern path, including symlinks, is not ours.
+    target = t / "foreign-menu-target"; target.write_text("leave untouched")
+    menu.unlink(); menu.symlink_to(target)
+    run_app(appimage, str(artwork))
+    assert menu.is_symlink() and target.read_text() == "leave untouched"
+    menu.unlink();menu.write_text("[Desktop Entry]\nType=Application\nName=Foreign owner\nExec=/bin/true\n")
+    foreign_modern=menu.read_bytes()
+    run_app(appimage,str(artwork))
+    assert menu.read_bytes()==foreign_modern and old.read_bytes()==foreign
     assert not list(data.rglob("*.tmp.*")), "no temporary registration debris"
 
 print("Native GLib Exec quoting, actual file arguments, MIME lookup, atomic XDG update, default untouched")
