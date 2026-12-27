@@ -551,6 +551,9 @@ impl Interface {
             self.model_warnings(session);
         }
         self.layers.forget();
+        if self.model {
+            self.layers.follow_picked_mesh(session, &mut self.colours);
+        }
         self.background_pick = None;
         self.background_munsell.reset();
         self.background_reference_lab = Default::default();
@@ -2234,7 +2237,7 @@ impl Interface {
         // on a model, the mesh there is picked
         if self.model && !session.model_flat() {
             if let Some(said) = session.pick_submesh_at(x, y) {
-                self.layers.follow_picked_mesh(session);
+                self.layers.follow_picked_mesh(session, &mut self.colours);
                 self.overlays.done(said, false);
             }
             return;
@@ -5368,6 +5371,107 @@ mod tests {
     use winit::event::{DeviceId, ElementState, Force, MouseButton, Touch, TouchPhase, WindowEvent};
 
     use super::*;
+
+    #[test]
+    fn native_model_viewport_selection_restores_color_and_saved_exact_mesh_focus() {
+        use menrva_gpu::wgpu;
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL VIEWPORT FOCUS GPU");
+        };
+        // Two genuine visible quads, distinct texture sets but identical human names.
+        let obj = b"v -2 -1 0\nv -0.15 -1 0\nv -0.15 1 0\nv -2 1 0\n\
+                    v 0.15 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.15 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                    o Twin\nusemtl First\nf 1/1 2/2 3/3 4/4\n\
+                    o Twin\nusemtl Second\nf 5/1 6/2 7/3 8/4\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "twins.obj".into(), Vec::new(), "Twin owners".into(), 64).unwrap();
+        assert_eq!(session.model_info().unwrap().texture_sets, ["First", "Second"]);
+        assert_eq!(
+            session.model_info().unwrap().submeshes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["Twin", "Twin"]
+        );
+        let size = 128;
+        session.use_gpu(gpu.clone());
+        session.show_in(size, size);
+        let mut interface = Interface::with_prefs(crate::prefs::Prefs::default());
+        interface.opened(&session, 1.0);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native viewport focus"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let draw = || {
+            session.draw(&view, format, (size, size), menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+            gpu.flush();
+        };
+        draw();
+        let hit = |want| {
+            for y in 4..size - 4 {
+                for x in 4..size - 4 {
+                    if session.submesh_at(x as f32, y as f32) == Some(want) {
+                        return (x as f32, y as f32);
+                    }
+                }
+            }
+            panic!("no actual ray hit for mesh {want}");
+        };
+        let (a, b) = (hit(0), hit(1));
+        // Exercise the actual top-level viewport action, not a simulated owner.
+        interface.layer_select(&ctx, &session, a.0, a.1);
+        assert_eq!(interface.layers.model_focus(), Some(0));
+        let base = session.layers().iter().find(|l| l.current).unwrap().id;
+        let colour = [0.66, 0.82, 0.79];
+        interface.colours.hsv = colour;
+        interface.colours.send(&session);
+        let wanted_rgb = session.color();
+        session.set_model_channel(1);
+        interface.layers.follow_channel(&session, &mut interface.colours);
+        let rough = [0.0, 0.0, 0.29];
+        interface.colours.hsv = rough;
+        interface.colours.send(&session);
+        assert_ne!(session.color(), wanted_rgb);
+        interface.layer_select(&ctx, &session, b.0, b.1);
+        assert_eq!(session.active_submeshes(), [1]);
+        assert_eq!((session.texture_set(), session.model_channel()), (1, 0));
+        assert_eq!(session.layers().iter().find(|l| l.current).unwrap().id, base);
+        assert_eq!(interface.layers.model_focus(), Some(1));
+        assert_eq!(interface.colours.hsv, colour);
+        assert_eq!(session.color(), wanted_rgb, "the real core brush color returns from Roughness to Color");
+        draw();
+        assert_eq!(gpu.errors(), 0);
+
+        // Save/reopen the exact selected mesh, not whichever one has the same name.
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-focus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        session.save(path.clone()).unwrap();
+        let again = CanvasSession::open(path).unwrap();
+        assert_eq!((again.texture_set(), again.model_channel()), (1, 0));
+        assert_eq!(again.active_submeshes(), [1]);
+        let mut reopened = Interface::with_prefs(crate::prefs::Prefs::default());
+        reopened.opened(&again, 1.0);
+        assert_eq!(reopened.layers.model_focus(), Some(1), "the actual saved selected mesh opens in Layers");
+    }
 
     #[test]
     fn native_video_partial_insert_preserves_real_private_layers_and_reports_failure() {

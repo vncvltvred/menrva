@@ -359,7 +359,8 @@ pub struct Layers {
     mesh_slid: HashMap<usize, f32>,
     mesh_swiped: Option<usize>,
     mesh_press: Option<(usize, f32, f32)>,
-    tray_for: Option<u64>,
+    /// A material tray belongs to an exact texture set and its layer, not the bare layer ID.
+    tray_for: Option<(u32, u64)>,
     channel: u32,
     channel_colours: [Option<[f32; 3]>; 3],
     mesh_pictures: HashMap<usize, TextureHandle>,
@@ -650,8 +651,9 @@ impl Layers {
             .collect();
         let editors: f32 = blend_shown.values().map(|k| k * BLEND_EDITOR_HEIGHT).sum();
         self.settle_slides(ctx, &shown);
-        let items = items(&shown, model.as_ref(), self.open_mesh, session.texture_set());
-        let tray_for = self.tray_for.filter(|_| model.is_some());
+        let part = session.texture_set();
+        let items = items(&shown, model.as_ref(), self.open_mesh, part);
+        let tray_for = self.tray_for.and_then(|(owner, id)| (model.is_some() && owner == part).then_some(id));
         let item_height = |item: &Item| match item {
             Item::Set { first, .. } => SET_HEADER + if *first { 0.0 } else { SET_GAP },
             Item::Mesh { .. } => ROW_HEIGHT + ROW_GAP,
@@ -1274,7 +1276,7 @@ impl Layers {
     }
 
     /// Layer `id`'s content in `channel` replaced by a picture chosen now.
-    fn replace_map(&mut self, session: &CanvasSession, colours: &mut Colours, id: u64, channel: u32) {
+    fn replace_map(&mut self, session: &CanvasSession, colours: &mut Colours, part: u32, id: u64, channel: u32) {
         let Some(path) = crate::files::dialog().set_title(tr("Replace Material Map Content")).pick_file() else {
             return;
         };
@@ -1284,16 +1286,30 @@ impl Layers {
         };
         let rgba = picture.to_rgba8();
         let image = ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
-        if session.replace_material_map(id, channel, image) {
+        if session.texture_set() == part && session.replace_material_map(id, channel, image) {
             self.notice = Some((tr("Replace Material Map Content").to_owned(), false, NoticeKind::Done));
             self.channel_pictures.retain(|(_, l), _| *l != id);
             self.follow_channel(session, colours);
         }
     }
 
-    /// The mesh picked on the model is the one open here.
-    pub fn follow_picked_mesh(&mut self, session: &CanvasSession) {
+    /// The exact mesh picked on the model is the one open here. The core can have
+    /// switched texture set *and* material channel through viewport selection, or
+    /// restored a saved mesh on opening, without the panel's choose-channel route.
+    pub fn follow_picked_mesh(&mut self, session: &CanvasSession, colours: &mut Colours) {
         self.open_mesh = session.active_submeshes().first().map(|&i| i as usize);
+        let part = session.texture_set();
+        if self.tray_for.is_some_and(|(owner, _)| owner != part) {
+            self.tray_for = None;
+            self.channel_pictures.clear();
+            self.channel_pictured = None;
+        }
+        self.follow_channel(session, colours);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_focus(&self) -> Option<usize> {
+        self.open_mesh
     }
 
     /// Opens mesh `index` (its texture set's layers under it, that set painted on), or closes it.
@@ -1343,14 +1359,21 @@ impl Layers {
     }
 
     /// Shows layer `id`'s channels under it (or hides them), pictured afresh.
-    fn toggle_tray(&mut self, id: u64) {
-        self.tray_for = if self.tray_for == Some(id) { None } else { Some(id) };
+    fn toggle_tray(&mut self, part: u32, id: u64) {
+        let owner = (part, id);
+        self.tray_for = if self.tray_for == Some(owner) { None } else { Some(owner) };
         self.channel_pictures.retain(|(_, l), _| *l != id);
     }
 
     /// A model's layer's channels in `tray`: Color, Roughness and Metallic, each its picture of
     /// the layer; the one painted on (of the current layer) blue. A click paints on it.
     fn channel_tray(&mut self, ui: &Ui, session: &CanvasSession, colours: &mut Colours, l: &LayerInfo, tray: Rect) {
+        // A mesh row earlier in the same pass may already have switched the actual
+        // texture owner; a tray from the old row inventory must not act on that part.
+        let part = session.texture_set();
+        if self.tray_for != Some((part, l.id)) {
+            return;
+        }
         let skin = crate::studio_skin::current(ui.ctx()).filter(|s| s.quiet_layers);
         ui.painter().rect_filled(tray, 0, skin.map_or_else(|| argb(TRAY_FILL), |s| s.group));
         let inner = tray.shrink(4.0);
@@ -1412,8 +1435,8 @@ impl Layers {
                 Weight::Regular,
                 ink,
             );
-            let pressed = ui.interact(tile, ui.scope_id().with(("channel tile", c, l.id)), Sense::click());
-            if pressed.clicked() {
+            let pressed = ui.interact(tile, ui.scope_id().with(("channel tile", part, c, l.id)), Sense::click());
+            if pressed.clicked() && session.texture_set() == part {
                 if !l.current {
                     session.select_layer(l.id);
                 }
@@ -1421,8 +1444,8 @@ impl Layers {
                 self.follow_channel(session, colours);
             }
             // the other button: a picture replaces what the channel holds
-            if pressed.secondary_clicked() {
-                self.replace_map(session, colours, l.id, c);
+            if pressed.secondary_clicked() && session.texture_set() == part {
+                self.replace_map(session, colours, part, l.id, c);
             }
         }
     }
@@ -2208,8 +2231,11 @@ impl Layers {
                 ink
             };
             look.icon(ui, &icons::TAB3_D, c.center(), 48.0, icon_ink);
-            if ui.interact(c, ui.scope_id().with(("channels", l.id)), Sense::click()).clicked() {
-                self.toggle_tray(l.id);
+            let part = self.thumb_frame.scope.0;
+            if session.texture_set() == part
+                && ui.interact(c, ui.scope_id().with(("channels", part, l.id)), Sense::click()).clicked()
+            {
+                self.toggle_tray(part, l.id);
             }
         }
         if !mask {
@@ -3602,6 +3628,82 @@ mod tests {
     }
 
     #[test]
+    fn native_model_material_tray_follows_exact_part_not_duplicate_name_or_layer_id() {
+        // Distinct texture-set identities with the same human-readable mesh name
+        // and a second mesh in the first texture set sharing its actual layers.
+        let obj = b"v -3 -1 0\nv -1 -1 0\nv -2 1 0\n\
+                    v -1 -1 0\nv 1 -1 0\nv 0 1 0\n\
+                    v 1 -1 0\nv 3 -1 0\nv 2 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 0 1\n\
+                    o Twin\nusemtl First\nf 1/1 2/2 3/3\n\
+                    o Companion\nf 4/1 5/2 6/3\n\
+                    o Twin\nusemtl Second\nf 7/1 8/2 9/3\n";
+        let s = CanvasSession::open_model(obj.to_vec(), "twins.obj".into(), Vec::new(), "Twins".into(), 64).unwrap();
+        let info = s.model_info().unwrap();
+        assert_eq!(info.texture_sets, ["First", "Second"]);
+        assert_eq!(
+            info.submeshes.iter().map(|m| (m.name.as_str(), m.texture_set)).collect::<Vec<_>>(),
+            [("Twin", 0), ("Companion", 0), ("Twin", 1)]
+        );
+        s.pick_submesh(0);
+        let base = s.layers().iter().find(|l| l.current).unwrap().id;
+        let mut run = PanelRun::new(s);
+        run.layers.follow_picked_mesh(&run.session, &mut run.colours);
+        assert_eq!(run.layers.open_mesh, Some(0));
+        let colour = [0.71, 0.84, 0.63];
+        run.colours.hsv = colour;
+        run.colours.send(&run.session);
+        let rgb = run.session.color();
+        run.layers.choose_channel(&run.session, &mut run.colours, 1);
+        assert_eq!(run.session.model_channel(), 1);
+        let gray = [0.0, 0.0, 0.38];
+        run.colours.hsv = gray;
+        run.colours.send(&run.session);
+        let gray_rgb = run.session.color();
+        run.layers.toggle_tray(0, base);
+        run.frame(Vec::new());
+        assert_eq!(run.layers.tray_for, Some((0, base)));
+        assert!(run.row(base).is_positive());
+
+        // A different mesh sharing the same texture owner is not a different layer.
+        run.session.pick_submesh(1);
+        run.layers.follow_picked_mesh(&run.session, &mut run.colours);
+        assert_eq!(run.layers.open_mesh, Some(1));
+        assert_eq!(run.layers.tray_for, Some((0, base)));
+        assert_eq!(run.session.model_channel(), 1);
+        assert_eq!(run.session.color(), gray_rgb);
+        assert_eq!(run.colours.hsv, gray);
+        run.frame(Vec::new());
+        assert!(run.row(base).is_positive());
+
+        // The other "Twin" really has the SAME numeric layer ID in a distinct part.
+        // Native viewport selection goes through this core mesh transition before
+        // the panel follows it; no old tray or gray brush may be carried across.
+        run.session.pick_submesh(2);
+        assert_eq!(run.session.active_submeshes(), [2]);
+        assert_eq!(run.session.texture_set(), 1);
+        assert_eq!(run.session.model_channel(), 0);
+        assert_eq!(run.session.layers().iter().find(|l| l.current).unwrap().id, base);
+        run.layers.follow_picked_mesh(&run.session, &mut run.colours);
+        assert_eq!(run.layers.open_mesh, Some(2));
+        assert_eq!(run.layers.tray_for, None);
+        assert_eq!(run.colours.hsv, colour);
+        assert_eq!(run.session.color(), rgb);
+        run.frame(Vec::new());
+        assert!(run.row(base).is_positive());
+        run.layers.toggle_tray(1, base);
+        run.layers.choose_channel(&run.session, &mut run.colours, 1);
+        assert_eq!(run.colours.hsv, gray, "ordinary per-channel color memory is retained");
+        assert_eq!(run.session.color(), gray_rgb);
+        run.session.pick_submesh(0);
+        run.layers.follow_picked_mesh(&run.session, &mut run.colours);
+        assert_eq!(run.layers.open_mesh, Some(0));
+        assert!(run.layers.tray_for.is_none(), "returning does not revive another part's tray");
+        assert_eq!(run.colours.hsv, colour);
+        assert_eq!(run.session.color(), rgb);
+    }
+
+    #[test]
     fn native_quiet_model_row_preserves_channel_owner_marker_and_light_tray() {
         use crate::studio_skin::{self, AppearancePrefs};
         // An actual imported texture-set owner with UVs. The panel needs no
@@ -3614,9 +3716,9 @@ mod tests {
         session.pick_submesh(0);
         assert_eq!(session.active_submeshes(), vec![0]);
         let mut run = PanelRun::new(session);
-        run.layers.follow_picked_mesh(&run.session);
+        run.layers.follow_picked_mesh(&run.session, &mut run.colours);
         assert!(run.layers.open_mesh.is_some());
-        run.layers.toggle_tray(id);
+        run.layers.toggle_tray(run.session.texture_set(), id);
         fn capture(run: &mut PanelRun) -> Vec<egui::epaint::ClippedShape> {
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
