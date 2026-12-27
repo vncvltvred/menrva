@@ -545,8 +545,60 @@ pub fn distinct_part_names(bases: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// A retained submesh name can be written as one object directive and read back unchanged.
+/// The OBJ reader joins name words with single spaces and treats # as a comment. A line
+/// continuation, control character or ambiguous spacing must not become an OBJ directive.
+fn obj_object_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.contains("  ")
+        && !name.contains('#')
+        && !name.ends_with('\\')
+        && !name.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+}
+
+/// OBJ's named runs can express the canonical flat submeshes only when they partition each
+/// part and have distinct names within it. The importer has already grouped object/group
+/// names together and supplied names for unnamed meshes; it does not retain that provenance.
+/// An unnamed mesh and an authored object can have the same displayed name, which cannot
+/// be separated by repeating that name in OBJ. Retain the prior material-only geometry
+/// export in such ambiguous/unrepresentable cases, rather than inventing names or dropping faces.
+fn obj_submesh_runs(mesh: &Mesh) -> bool {
+    if mesh.submeshes.is_empty() {
+        return false;
+    }
+    let mut objects = mesh.submeshes.iter().peekable();
+    let mut names = HashSet::new();
+    for (i, part) in mesh.parts.iter().enumerate() {
+        let Some(end) = part.first.checked_add(part.count).filter(|&end| end <= mesh.triangles.len()) else {
+            return false;
+        };
+        let mut first = part.first;
+        names.clear();
+        while let Some(object) = objects.next_if(|m| m.part == i) {
+            if object.first != first
+                || object.count == 0
+                || !obj_object_name(&object.name)
+                || !names.insert(object.name.as_str())
+            {
+                return false;
+            }
+            let Some(next) = first.checked_add(object.count).filter(|&next| next <= end) else {
+                return false;
+            };
+            first = next;
+        }
+        if first != end || names.is_empty() {
+            return false;
+        }
+    }
+    objects.next().is_none()
+}
+
 /// The model as an OBJ file: each corner's position, texture coordinate and normal, then each
 /// part's triangles under its material (`names`, by part), naming `mtl` as its material file.
+/// Retained representable submesh runs get object names without changing triangle or texture-set
+/// ownership; this is not a reconstruction of the source's object/group hierarchy.
 pub fn write_obj(mesh: &Mesh, mtl: &str, names: &[String]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -563,11 +615,24 @@ pub fn write_obj(mesh: &Mesh, mtl: &str, names: &[String]) -> String {
         let [x, y, z] = v.normal;
         let _ = writeln!(out, "vn {x} {y} {z}");
     }
-    for (i, part) in mesh.parts.iter().enumerate() {
-        let _ = writeln!(out, "usemtl {}", names.get(i).map_or("default", String::as_str));
-        for t in mesh.triangles.get(part.first..part.first + part.count).unwrap_or(&[]) {
+    let write_faces = |out: &mut String, first: usize, count: usize| {
+        let Some(end) = first.checked_add(count) else { return };
+        for t in mesh.triangles.get(first..end).unwrap_or(&[]) {
             let [a, b, c] = t.map(|k| u64::from(k) + 1);
             let _ = writeln!(out, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}");
+        }
+    };
+    let named = obj_submesh_runs(mesh);
+    let mut objects = mesh.submeshes.iter().peekable();
+    for (i, part) in mesh.parts.iter().enumerate() {
+        let _ = writeln!(out, "usemtl {}", names.get(i).map_or("default", String::as_str));
+        if named {
+            while let Some(object) = objects.next_if(|m| m.part == i) {
+                let _ = writeln!(out, "o {}", object.name);
+                write_faces(&mut out, object.first, object.count);
+            }
+        } else {
+            write_faces(&mut out, part.first, part.count);
         }
     }
     out
@@ -711,6 +776,115 @@ f 2/1 3/2 7/3 6/4
 f -8/1 -4/2 -1/3 -5/4
 ";
 
+    const SHARED_OBJECTS: &str = "v -1 -1 0
+v 0 -1 0
+v -1 0 0
+v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 1 0
+vt 0 0
+vt 0.25 0
+vt 0 0.25
+vt 0.5 0.5
+vt 0.75 0.5
+vt 0.75 1
+vt 0.5 0.75
+vn 0 0 1
+vn 0 1 0
+usemtl Shared
+o Lower Panel
+f 1/1/1 2/2/1 3/3/1
+o Tall Fin
+f 4/4/2 5/5/2 6/6/2 7/7/2
+";
+
+    fn same_obj_corners(a: &Mesh, b: &Mesh) {
+        assert_eq!(a.triangles.len(), b.triangles.len());
+        assert_eq!(a.parts, b.parts);
+        for (ta, tb) in a.triangles.iter().zip(&b.triangles) {
+            let corners = |m: &Mesh, t: &[u32; 3]| t.map(|i| m.vertices[i as usize]);
+            assert_eq!(corners(a, ta), corners(b, tb));
+        }
+    }
+
+    #[test]
+    fn obj_writer_preserves_exact_named_shared_material_objects_and_corner_attributes() {
+        let mesh = read_obj(SHARED_OBJECTS, None).unwrap();
+        assert_eq!(mesh.parts, [Part { material: "Shared".into(), first: 0, count: 3 }]);
+        assert_eq!(
+            mesh.submeshes,
+            [
+                Submesh { name: "Lower Panel".into(), part: 0, first: 0, count: 1 },
+                Submesh { name: "Tall Fin".into(), part: 0, first: 1, count: 2 },
+            ]
+        );
+        let text = write_obj(&mesh, "shared.mtl", &["Shared".into()]);
+        let runs: Vec<_> = text.lines().filter(|l| l.starts_with("usemtl ") || l.starts_with("o ")).collect();
+        assert_eq!(runs, ["usemtl Shared", "o Lower Panel", "o Tall Fin"]);
+        let again = read_obj(&text, None).unwrap();
+        assert_eq!(again.submeshes, mesh.submeshes);
+        same_obj_corners(&again, &mesh);
+
+        // The same retained object may belong to two material parts; no extra
+        // texture set, renamed object or reordering of either part is required.
+        let two = SHARED_OBJECTS.replace("o Tall Fin", "usemtl Other\no Lower Panel");
+        let mesh = read_obj(&two, None).unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        assert_eq!(mesh.submeshes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Lower Panel"; 2]);
+        let text = write_obj(&mesh, "two.mtl", &["Shared".into(), "Other".into()]);
+        let again = read_obj(&text, None).unwrap();
+        assert_eq!(again.submeshes, mesh.submeshes);
+        same_obj_corners(&again, &mesh);
+    }
+
+    #[test]
+    fn obj_writer_never_invents_or_writes_ambiguous_object_labels_or_drops_faces() {
+        // The reader supplies "Shared" to the unnamed run, which is distinct
+        // from but displays the same name as the authored run.
+        let ambiguous = SHARED_OBJECTS.replace("o Lower Panel\n", "").replace("o Tall Fin", "o Shared");
+        let ambiguous = read_obj(&ambiguous, None).unwrap();
+        assert_eq!(ambiguous.submeshes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Shared"; 2]);
+        assert!(!obj_submesh_runs(&ambiguous));
+        let check_legacy = |m: &Mesh| {
+            let text = write_obj(m, "shared.mtl", &["Shared".into()]);
+            assert!(!text.lines().any(|l| l.starts_with("o ")));
+            assert_eq!(text.lines().filter(|l| l.starts_with("usemtl ")).count(), 1);
+            let again = read_obj(&text, None).unwrap();
+            same_obj_corners(&again, m);
+        };
+        check_legacy(&ambiguous);
+        let mesh = read_obj(SHARED_OBJECTS, None).unwrap();
+        for name in [
+            "",
+            " leading",
+            "trailing ",
+            "double  space",
+            "a#comment",
+            "line\nbreak",
+            "carriage\rreturn",
+            "tab\tname",
+            "backslash\\",
+        ] {
+            let mut m = mesh.clone();
+            m.submeshes[1].name = name.into();
+            assert!(!obj_submesh_runs(&m));
+            check_legacy(&m);
+        }
+        let mut missing = mesh.clone();
+        missing.submeshes.pop();
+        assert!(!obj_submesh_runs(&missing));
+        check_legacy(&missing);
+        let mut wrong_part = mesh.clone();
+        wrong_part.submeshes[1].part = 1;
+        assert!(!obj_submesh_runs(&wrong_part));
+        check_legacy(&wrong_part);
+        let mut overlapping = mesh.clone();
+        overlapping.submeshes[1].first = 0;
+        assert!(!obj_submesh_runs(&overlapping));
+        check_legacy(&overlapping);
+    }
+
     #[test]
     fn a_written_model_reads_back_the_same() {
         let mesh = read_obj(CUBE, None).unwrap();
@@ -727,6 +901,7 @@ f -8/1 -4/2 -1/3 -5/4
         let again = read_obj(&text, Some(&mtl)).unwrap();
         assert_eq!(again.triangles.len(), mesh.triangles.len());
         assert_eq!(again.parts, mesh.parts);
+        assert_eq!(again.submeshes, mesh.submeshes);
         assert_eq!(again.vertices.len(), mesh.vertices.len());
         // the same corners, triangle by triangle (numbered afresh as they are met)
         for (ta, tb) in again.triangles.iter().zip(&mesh.triangles) {

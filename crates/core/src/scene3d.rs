@@ -6285,6 +6285,84 @@ map_Kd blue.png
     }
 
     #[test]
+    fn actual_obj_zip_keeps_two_asymmetric_named_objects_in_one_texture_set() {
+        let source = "v -1 -1 0
+v 0 -1 0
+v -1 0 0
+v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 1 0
+vt 0 0
+vt 0.25 0
+vt 0 0.25
+vt 0.5 0.5
+vt 0.75 0.5
+vt 0.75 1
+vt 0.5 0.75
+vn 0 0 1
+vn 0 1 0
+usemtl Shared
+o Lower Panel
+f 1/1/1 2/2/1 3/3/1
+o Tall Fin
+f 4/4/2 5/5/2 6/6/2 7/7/2
+";
+        let reference = menrva_engine::mesh::read_obj(source, None).unwrap();
+        let s = CanvasSession::open_model(
+            source.as_bytes().to_vec(),
+            "shared.obj".into(),
+            Vec::new(),
+            "Shared objects".into(),
+            64,
+        )
+        .unwrap();
+        let before = s.model_info().unwrap();
+        assert_eq!(before.texture_sets, ["Shared"]);
+        assert_eq!(
+            before.submeshes.iter().map(|m| (m.name.as_str(), m.texture_set)).collect::<Vec<_>>(),
+            [("Lower Panel", 0), ("Tall Fin", 0)]
+        );
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE OBJ SHARED OBJECTS GPU");
+        }
+        frame(&s, 200);
+        let path = std::env::temp_dir().join(format!("menrva-obj-shared-objects-{}.zip", std::process::id()));
+        s.export_model_obj(path.to_string_lossy().into_owned()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+        let mut names: Vec<&str> = zip.names().collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "Shared-color.png",
+                "Shared-metallic.png",
+                "Shared-roughness.png",
+                "Shared_objects.mtl",
+                "Shared_objects.obj",
+            ]
+        );
+        let obj = String::from_utf8(zip.read("Shared_objects.obj").unwrap()).unwrap();
+        let mtl = String::from_utf8(zip.read("Shared_objects.mtl").unwrap()).unwrap();
+        assert_eq!(obj.lines().filter(|l| l.starts_with("o ")).collect::<Vec<_>>(), ["o Lower Panel", "o Tall Fin"]);
+        let again = menrva_engine::mesh::read_obj(&obj, Some(&mtl)).unwrap();
+        assert_eq!(again.parts, reference.parts);
+        assert_eq!(again.submeshes, reference.submeshes);
+        assert_eq!(again.triangles.len(), reference.triangles.len());
+        for (a, b) in again.triangles.iter().zip(&reference.triangles) {
+            let corners = |mesh: &menrva_engine::mesh::Mesh, t: &[u32; 3]| t.map(|i| mesh.vertices[i as usize]);
+            assert_eq!(corners(&again, a), corners(&reference, b));
+        }
+        assert_eq!(again.materials[0].color_map.as_deref(), Some("Shared-color.png"));
+        assert_eq!(again.materials[0].roughness_map.as_deref(), Some("Shared-roughness.png"));
+        assert_eq!(again.materials[0].metallic_map.as_deref(), Some("Shared-metallic.png"));
+        assert_eq!(s.model_info().unwrap(), before);
+        eprintln!("NATIVE OBJ SHARED OBJECTS EXECUTED: actual ZIP, exact names, runs, corners and one texture set");
+    }
+
+    #[test]
     fn a_model_exports_as_obj_with_its_textures() {
         let two = CUBE
             .replacen(
