@@ -118,11 +118,11 @@ impl Port {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Flux {
-    reflected: f64,
-    loss: [f64; 2],
-    ground: f64,
-    residual: f64,
+pub(crate) struct Flux {
+    pub(crate) reflected: f64,
+    pub(crate) loss: [f64; 2],
+    pub(crate) ground: f64,
+    pub(crate) residual: f64,
 }
 
 /// Unit incident diffuse flux, one or two layers top to bottom, a declared
@@ -164,6 +164,16 @@ fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
     let residual = (returned[0] + loss[0] + loss[1] + ground - 1.).abs();
     if residual > EPS { return Err(Error::Balance); }
     Ok(Flux { reflected: returned[0], loss, ground, residual })
+}
+
+/// Reuse the actual passive trace for detached homogeneous K/S films.
+/// There is no dependency on a captured wet-material store or CIE reference.
+pub(crate) fn trace_symmetric(upper: mix::Band, lower: Option<mix::Band>, rho: f64) -> Result<Flux, Error> {
+    let upper = Port::from_band(upper)?;
+    match lower {
+        Some(lower) => trace(&[upper, Port::from_band(lower)?], rho),
+        None => trace(&[upper], rho),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

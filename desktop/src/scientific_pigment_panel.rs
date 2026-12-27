@@ -19,6 +19,7 @@ use menrva_core::{
 };
 
 mod conditioning;
+mod backing_layers;
 
 const SLOTS:usize=4;
 const MODEL_MEDIUM:&str="Authored virtual common medium (fixed state)";
@@ -84,6 +85,8 @@ impl Report{
 pub(crate) struct PigmentPanel{
     origin:Origin,medium:String,method:String,confirmed:bool,protocol:Option<Protocol>,
     pigments:[Option<Slot>;SLOTS],weights:[f64;SLOTS],thickness:f64,
+    finite_backing_panel:backing_layers::LayerPanel,
+    #[cfg(test)] finite_backing_rect:Option<Rect>,
     light_bytes:Option<Arc<[u8]>>,observer_bytes:Option<Arc<[u8]>>,
     palette_depth:String,prepared:Option<Arc<Palette>>,palette_status:Option<String>,
     ground_mode:GroundMode,ideal_ground:f64,ground:Option<Reflectance>,
@@ -104,6 +107,7 @@ impl Default for PigmentPanel{
     fn default()->Self{
         let mut p=Self{origin:Origin::Model,medium:MODEL_MEDIUM.into(),method:MODEL_METHOD.into(),
             confirmed:true,protocol:None,pigments:Default::default(),weights:[1.,1.,0.,0.],thickness:0.6,
+            finite_backing_panel:Default::default(),#[cfg(test)] finite_backing_rect:None,
             ground_mode:GroundMode::Ideal,ideal_ground:0.90,ground:None,ground_geometry:Geometry::Unknown,
             ground_uv:Uv::Unknown,ground_setup:String::new(),ground_origin:MeasureOrigin::Synthetic,ground_confirm:false,
             light:None,observer:None,report:None,status:None,
@@ -441,6 +445,13 @@ impl PigmentPanel{
             }
         });
 
+        let _backing_layers=ui.collapsing(tr("Finite spectral backing layers"),|ui|{
+            let current=self.protocol_current();
+            let support=backing_layers::Ground::current(self.ground_mode,self.ideal_ground,self.ground.as_ref());
+            self.finite_backing_panel.show(ui,current,&self.pigments,support);
+        });
+        #[cfg(test)]{self.finite_backing_rect=Some(_backing_layers.header_response.rect);}
+
         ui.separator();ui.strong(tr("Explicit standard display reference"));
         ui.small(tr("The model curve is available without colorimetric tables. For an sRGB swatch/paint color, import the two original CIE files below. Hash-verified original source tables only; no invented RGB-to-spectrum coefficients or assumed illuminant. Data not fetched by the application."));
         ui.horizontal_wrapped(|ui|{
@@ -578,6 +589,31 @@ mod tests{
         assert_eq!(p.pigments,contents);assert_eq!(p.weights,weights);assert_eq!(p.protocol,protocol);
         assert_eq!(p.report.as_ref().unwrap().film,before);
         assert!(p.prepared_palette().is_none());
+    }
+
+    #[test]
+    fn native_finite_backing_layer_route_preserves_independent_mixture_owner(){
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut p=PigmentPanel::default();
+        for _ in 0..3{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        let r=p.calculate_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        let slots=p.pigments.clone();let weights=p.weights;let protocol=p.protocol.clone();
+        let thickness=p.thickness;let film=p.report.as_ref().unwrap().film.clone();
+        assert!(p.finite_backing_panel.fixture_study().is_none());
+        let r=p.finite_backing_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        for _ in 0..12{assert_eq!(frame(&ctx,&mut p,true,vec![]).0,None);}
+        let r=p.finite_backing_panel.evaluate_rect.unwrap();assert_eq!(click(&ctx,&mut p,true,r).0,None);
+        assert_eq!(p.finite_backing_panel.fixture_study().unwrap().bands.len(),mix::N);
+        let ground=backing_layers::Ground::current(p.ground_mode,p.ideal_ground,p.ground.as_ref());
+        assert!(p.finite_backing_panel.fixture_current(p.protocol_current(),&p.pigments,ground.as_ref()));
+        assert_eq!(p.pigments,slots);assert_eq!(p.weights,weights);assert_eq!(p.protocol,protocol);assert_eq!(p.thickness,thickness);
+        assert_eq!(p.report.as_ref().unwrap().film,film);
+        assert!(p.prepared_palette().is_none());
+        p.ideal_ground=0.23;p.changed();
+        let _=frame(&ctx,&mut p,true,vec![]);
+        let ground=backing_layers::Ground::current(p.ground_mode,p.ideal_ground,p.ground.as_ref());
+        assert!(!p.finite_backing_panel.fixture_current(p.protocol_current(),&p.pigments,ground.as_ref()));
+        assert_eq!(p.finite_backing_panel.fixture_study().unwrap().bands.len(),mix::N);
     }
 
     fn fake_light()->Vec<u8>{

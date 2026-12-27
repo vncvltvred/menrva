@@ -16,7 +16,11 @@ from two contrasting known drawdowns; that inverse method is not exposed as
 a shortcut for identifying unknown pigments from RGB. The independent
 [Two-backing inverse conditioning study](pigment-inverse-conditioning.md)
 compares strict point fits and finite-resolution componentwise enclosures
-without altering the admitted coefficient sources or preparing material.
+without altering the admitted coefficient sources or preparing material. The
+[Finite spectral backing comparison](finite-spectral-backing.md) stacks two
+independently selected K/S sources over the actual chosen opaque support,
+compares ideal white and the analytical infinite lower-layer limit, and
+keeps distinct per-layer power shares without preparing or applying paint.
 
 For an sRGB preview import original CIE standard illuminant D65 and 1931 2°
 matching-function CSVs from their source pages. Exact original byte digests and

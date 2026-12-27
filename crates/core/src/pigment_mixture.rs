@@ -16,6 +16,7 @@
 use std::fmt;
 
 pub mod conditioning;
+pub mod backing_layers;
 
 pub const N: usize = 81;
 pub const FIRST_NM: u16 = 380;
