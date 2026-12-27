@@ -1092,6 +1092,35 @@ mod ffmpeg {
         Ok(())
     }
 
+    // A probe can emit plausible metadata before reporting a broken input.
+    fn probe_dimensions(probe: &std::process::Output) -> Result<(u32, u32, f64), String> {
+        if !probe.status.success() {
+            let diagnostic = String::from_utf8_lossy(&probe.stderr);
+            let diagnostic = diagnostic.trim();
+            return Err(if diagnostic.is_empty() {
+                format!("ffprobe: {}", probe.status)
+            } else {
+                format!("ffprobe: {diagnostic}")
+            });
+        }
+        let text = String::from_utf8_lossy(&probe.stdout);
+        let mut fields = text.trim().split(',');
+        let mut number = || fields.next().map(str::trim).unwrap_or("");
+        let (width, height): (u32, u32) =
+            (number().parse().map_err(|_| "no video size")?, number().parse().map_err(|_| "no video size")?);
+        // Zero would make read_exact succeed forever without consuming bytes.
+        // Preserve the application's existing maximum canvas edge, not a
+        // secret reduced-quality proxy or an unbounded allocation.
+        const MAX_EDGE: u32 = menrva_engine::document::MAX_CANVAS_EDGE;
+        if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
+            return Err(menrva_core::tr("video size out of range").to_owned());
+        }
+        let rate = number();
+        let (n, d) = rate.split_once('/').unwrap_or((rate, "1"));
+        let rate = super::rate_or_usual(n.parse::<f64>().unwrap_or(0.0) / d.parse::<f64>().unwrap_or(1.0));
+        Ok((width, height, rate))
+    }
+
     /// A video's frames read in order, from any of them on.
     pub struct Reader {
         path: PathBuf,
@@ -1111,14 +1140,7 @@ mod ffmpeg {
                 .arg(path)
                 .output()
                 .map_err(|e| missing(&e))?;
-            let text = String::from_utf8_lossy(&probe.stdout);
-            let mut fields = text.trim().split(',');
-            let mut number = || fields.next().map(str::trim).unwrap_or("");
-            let (width, height): (u32, u32) =
-                (number().parse().map_err(|_| "no video size")?, number().parse().map_err(|_| "no video size")?);
-            let rate = number();
-            let (n, d) = rate.split_once('/').unwrap_or((rate, "1"));
-            let rate = super::rate_or_usual(n.parse::<f64>().unwrap_or(0.0) / d.parse::<f64>().unwrap_or(1.0));
+            let (width, height, rate) = probe_dimensions(&probe)?;
             Ok(Reader { path: path.to_owned(), width, height, rate, reading: None, next: 0 })
         }
 
@@ -1140,7 +1162,8 @@ mod ffmpeg {
             let mut child = c
                 .arg("-i")
                 .arg(&self.path)
-                .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+                // Match the identical stream admitted by ffprobe -select_streams v:0.
+                .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -1162,7 +1185,13 @@ mod ffmpeg {
                 self.seek(0)?;
             }
             let Some((_, output)) = &mut self.reading else { return Ok(None) };
-            let mut rgba = vec![0u8; self.width as usize * self.height as usize * 4];
+            let len = (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| menrva_core::tr("video frame size overflow").to_owned())?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(len).map_err(|_| menrva_core::tr("not enough memory for video frame").to_owned())?;
+            rgba.resize(len, 0u8);
             match output.read_exact(&mut rgba) {
                 Ok(()) => {
                     let at = f64::from(self.next) / self.rate;
@@ -1205,6 +1234,53 @@ mod ffmpeg {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(unix)]
+        #[test]
+        fn native_ffprobe_refuses_failed_plausible_output_and_invalid_dimensions() {
+            let command = |script: &str| std::process::Command::new("sh").arg("-c").arg(script).output().unwrap();
+            let failed = command("printf '640,480,30/1\n'; printf 'input failed' >&2; exit 9");
+            assert_eq!(super::probe_dimensions(&failed).unwrap_err(), "ffprobe: input failed");
+            let empty_error = command("printf '640,480,30/1\n'; exit 7");
+            assert!(super::probe_dimensions(&empty_error).unwrap_err().contains("7"));
+            let good = command("printf '640,480,30000/1001\n'");
+            assert_eq!(super::probe_dimensions(&good).unwrap(), (640, 480, 30000.0 / 1001.0));
+            for script in ["printf '0,480,30/1'", "printf '640,0,30/1'", "printf '16385,480,30/1'"] {
+                assert!(super::probe_dimensions(&command(script)).is_err());
+            }
+            let maximum = command("printf '16384,16384,30/1'");
+            assert_eq!(super::probe_dimensions(&maximum).unwrap(), (16384, 16384, 30.0));
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        #[test]
+        fn native_ffmpeg_reader_decodes_the_same_first_video_stream_as_probe() {
+            let dir = std::env::temp_dir().join(format!(
+                "menrva-video-stream-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let out = dir.join("two-streams.mkv");
+            let result = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=2x2:r=1:d=1",
+                       "-f", "lavfi", "-i", "color=c=blue:s=4x4:r=1:d=1",
+                       "-map", "0:v:0", "-map", "1:v:0", "-disposition:v:0", "0", "-disposition:v:1", "0",
+                       "-c:v", "ffv1", "-pix_fmt", "bgra"])
+                .arg(&out).status().unwrap();
+            assert!(result.success());
+            let mut reader = super::Reader::open(&out).unwrap();
+            let (_, Some((rgba, w, h))) = reader.frame(|_| true).unwrap().unwrap() else {
+                panic!("no first video frame");
+            };
+            assert_eq!((w, h, rgba.len()), (2, 2, 16));
+            for pixel in rgba.chunks_exact(4) {
+                assert!(pixel[0] > 245 && pixel[1] < 10 && pixel[2] < 10 && pixel[3] == 255, "{pixel:?}");
+            }
+            assert!(reader.frame(|_| true).unwrap().is_none());
+            drop(reader);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         /// The encoder picked for a time-lapse video here (the GPU's where there is one).
         #[test]
         #[ignore = "says which encoder this machine has"]
