@@ -7492,8 +7492,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     said?.let { showDone(it) }
                 }
                 Blocked.EMPTY_GROUP, Blocked.GROUP, Blocked.SEVERAL -> Unit
-                Blocked.MESH_HIDDEN, Blocked.MESH_LOCKED -> {
-                    session?.freeMeantMeshes()
+                Blocked.MESH_HIDDEN -> {
+                    session?.showMeantMeshes()
+                    readMeshes()
+                }
+                Blocked.MESH_LOCKED -> {
+                    session?.unlockMeantMeshes()
                     readMeshes()
                 }
             }

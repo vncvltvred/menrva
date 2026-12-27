@@ -3444,7 +3444,8 @@ impl Interface {
                     self.overlays.done(said, false);
                 }
             }
-            Answer::Extra if matches!(why, Blocked::MeshHidden | Blocked::MeshLocked) => session.free_meant_meshes(),
+            Answer::Extra if why == Blocked::MeshHidden => session.show_meant_meshes(),
+            Answer::Extra if why == Blocked::MeshLocked => session.unlock_meant_meshes(),
             Answer::Action => self.open = Some(Popover::Layers),
             _ => {}
         }
@@ -5476,6 +5477,94 @@ mod tests {
         let mut reopened = Interface::with_prefs(crate::prefs::Prefs::default());
         reopened.opened(&again, 1.0);
         assert_eq!(reopened.layers.model_focus(), Some(1), "the actual saved selected mesh opens in Layers");
+    }
+
+    #[test]
+    fn native_blocked_model_alert_routes_show_and_unlock_separately() {
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL BLOCKED ALERT GPU");
+        };
+        let obj = b"v -2 -1 0\nv -0.2 -1 0\nv -0.2 1 0\nv -2 1 0\n\
+                    v 0.2 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.2 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                    o Left\nf 1/1 2/2 3/3 4/4\no Right\nf 5/1 6/2 7/3 8/4\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "both.obj".into(), Vec::new(), "Both".into(), 64).unwrap();
+        session.use_gpu(gpu.clone());
+        session.show_in(800, 600);
+        let mut ui = Interface::with_prefs(crate::prefs::Prefs::default());
+        ui.opened(&session, 1.0);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut time = 0.0;
+        let mut frame = |ui: &mut Interface, events| {
+            time += 0.016;
+            let mut out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ui.blocked_alert(ctx, &session),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, words)),
+                _ => None,
+            }
+        }
+        let mut choose = |ui: &mut Interface, why, words: &str| {
+            assert_eq!(session.why_blocked(), Some(why));
+            assert!(!ui.say_blocked(&session, Some(why)));
+            assert_eq!(ui.blocked_alert.asking().unwrap().extra.as_deref(), Some(words));
+            ui.blocked_alert.reopen();
+            frame(ui, Vec::new());
+            let shapes = frame(ui, Vec::new());
+            let at = shapes
+                .iter()
+                .find_map(|s| find(&s.shape, words).filter(|at| s.clip_rect.contains(*at)))
+                .expect("the actual visible extra dialog button");
+            frame(ui, vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame(
+                    ui,
+                    vec![Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert!(ui.blocked.is_none(), "the production alert consumed the actual click");
+        };
+
+        for i in 0..2 {
+            session.set_submesh_hidden(i, true);
+            session.set_submesh_locked(i, true);
+        }
+        session.set_texture_set_hidden(0, true);
+        session.set_texture_set_locked(0, true);
+        choose(&mut ui, Blocked::MeshHidden, tr("Show"));
+        assert_eq!(session.submeshes_hidden(), [false, false]);
+        assert_eq!(session.texture_sets_hidden(), [false]);
+        assert_eq!(session.submeshes_locked(), [true, true]);
+        assert_eq!(session.texture_sets_locked(), [true]);
+        // A visible locked mesh and a hidden locked mesh: the actual dialog says Unlock.
+        session.set_submesh_hidden(1, true);
+        choose(&mut ui, Blocked::MeshLocked, tr("Unlock"));
+        assert_eq!(session.submeshes_hidden(), [false, true]);
+        assert_eq!(session.texture_sets_hidden(), [false]);
+        assert_eq!(session.submeshes_locked(), [false, false]);
+        assert_eq!(session.texture_sets_locked(), [false]);
+        assert_eq!(session.why_blocked(), None);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE MODEL BLOCKED ALERT EXECUTED: actual Show and Unlock clicks preserve independent flags");
     }
 
     #[test]

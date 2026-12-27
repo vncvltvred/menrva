@@ -2907,8 +2907,11 @@ final class CanvasModel {
                 refresh()
             case .emptyGroup, .group, .several:
                 break
-            case .meshHidden, .meshLocked:
-                session.freeMeantMeshes()
+            case .meshHidden:
+                session.showMeantMeshes()
+                scene.readMeshes()
+            case .meshLocked:
+                session.unlockMeantMeshes()
                 scene.readMeshes()
             case .alphaLocked:
                 if b.layer.alphaLock {

@@ -177,6 +177,11 @@ impl CanvasSession {
 
     /// Changes the model's look as an undo step named `name` in the canvas painted on.
     fn change_look(&self, name: &str, change: impl FnOnce(&mut MeshLook, &Mesh)) {
+        self.change_scene_look(name, |scene| change(&mut scene.look, &scene.mesh));
+    }
+
+    /// As change_look, also resolving the meant meshes under the same session lock.
+    fn change_scene_look(&self, name: &str, change: impl FnOnce(&mut Scene)) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let Some(scene) = st.scene.as_mut() else { return };
@@ -185,7 +190,7 @@ impl CanvasSession {
             return;
         }
         let before = scene.look.clone();
-        change(&mut scene.look, &scene.mesh);
+        change(scene);
         if scene.look == before {
             return;
         }
@@ -210,6 +215,29 @@ impl CanvasSession {
         }
         st.revision += 1;
         self.shared.frame(st);
+    }
+
+    /// Clears only the requested kind of flag on the meshes strokes are meant for and their
+    /// texture sets. Missing flags already mean false; a redundant action adds no history.
+    fn change_meant_meshes(&self, name: &str, show: bool, unlock: bool) {
+        self.change_scene_look(name, |scene| {
+            let clear = |flags: &mut [bool], index: usize| {
+                if let Some(flag) = flags.get_mut(index) {
+                    *flag = false;
+                }
+            };
+            for index in scene.meant_meshes() {
+                let Some(part) = scene.set_of(index) else { continue };
+                if show {
+                    clear(&mut scene.look.hidden, index);
+                    clear(&mut scene.look.sets_hidden, part);
+                }
+                if unlock {
+                    clear(&mut scene.look.locked, index);
+                    clear(&mut scene.look.sets_locked, part);
+                }
+            }
+        });
     }
 }
 
@@ -1887,33 +1915,20 @@ impl CanvasSession {
         Some(format!("{layer} on {mesh}"))
     }
 
-    /// Shows and unlocks the meshes strokes are meant for, and their texture set: what the
-    /// dialog over a stroke that couldn't land offers.
+    /// Shows the meshes strokes are meant for, and their texture set; their locks stay as they are.
+    pub fn show_meant_meshes(&self) {
+        self.change_meant_meshes("Show Submesh", true, false);
+    }
+
+    /// Unlocks the meshes strokes are meant for, and their texture set; hidden meshes stay hidden.
+    pub fn unlock_meant_meshes(&self) {
+        self.change_meant_meshes("Unlock mesh", false, true);
+    }
+
+    /// Explicitly shows and unlocks the meshes strokes are meant for, and their texture set.
+    /// Kept for callers that want the combined operation, not for the separate dialog choices.
     pub fn free_meant_meshes(&self) {
-        let meant = {
-            let st = self.shared.lock();
-            let Some(scene) = st.scene.as_ref() else { return };
-            scene.meant_meshes()
-        };
-        self.change_look("Show Submesh", |look, mesh| {
-            look.hidden.resize(mesh.submeshes.len(), false);
-            look.locked.resize(mesh.submeshes.len(), false);
-            for i in meant {
-                if let Some(h) = look.hidden.get_mut(i) {
-                    *h = false;
-                }
-                if let Some(l) = look.locked.get_mut(i) {
-                    *l = false;
-                }
-                let set = mesh.submeshes.get(i).map(|m| m.part).unwrap_or(0);
-                if let Some(h) = look.sets_hidden.get_mut(set) {
-                    *h = false;
-                }
-                if let Some(l) = look.sets_locked.get_mut(set) {
-                    *l = false;
-                }
-            }
-        });
+        self.change_meant_meshes("Show Submesh", true, true);
     }
 
     /// The name of the first of the meshes strokes are meant for, for a dialog about them.
@@ -5092,6 +5107,112 @@ mod tests {
         s.set_texture_set_hidden(0, true);
         assert_eq!(s.why_blocked(), Some(crate::Blocked::MeshHidden));
         assert_eq!(s.submesh_at(60.0, 100.0), None);
+    }
+
+    #[test]
+    fn actual_meant_mesh_show_and_unlock_have_independent_history_and_keep_texture_bytes() {
+        use crate::Blocked::{MeshHidden, MeshLocked};
+        let obj = format!(
+            "{}v -1 2 0\nv 1 2 0\nv 0 3 0\no Spare\nusemtl Spare material\nf 9/1 10/2 11/3\n",
+            TWO_MESHES.replacen("o Left", "usemtl Shared\no Left", 1)
+        );
+        let s =
+            CanvasSession::open_model(obj.into_bytes(), "three.obj".into(), Vec::new(), "Meant".into(), 64).unwrap();
+        let info = s.model_info().unwrap();
+        assert_eq!(info.texture_sets, ["Shared", "Spare material"]);
+        assert_eq!(
+            info.submeshes.iter().map(|m| (m.name.as_str(), m.texture_set)).collect::<Vec<_>>(),
+            [("Left", 0), ("Right", 0), ("Spare", 1)]
+        );
+        let pixels = [
+            [[22, 77, 118, 255], [43, 43, 43, 255], [151, 151, 151, 255]],
+            [[190, 70, 33, 255], [125, 125, 125, 255], [15, 15, 15, 255]],
+        ]
+        .map(|part| part.map(|p| p.repeat(64 * 64)));
+        for (part, channels) in pixels.iter().enumerate() {
+            for (channel, rgba) in channels.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, channel as u32, rgba.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MEANT MESH SHOW UNLOCK GPU");
+        }
+        frame(&s, 200);
+        s.pick_submesh(0);
+        for i in 0..3 {
+            s.set_submesh_hidden(i, true);
+            s.set_submesh_locked(i, true);
+        }
+        for i in 0..2 {
+            s.set_texture_set_hidden(i, true);
+            s.set_texture_set_locked(i, true);
+        }
+        let check = |hidden, locked, sets_hidden, sets_locked, why| {
+            assert_eq!(s.submeshes_hidden(), hidden);
+            assert_eq!(s.submeshes_locked(), locked);
+            assert_eq!(s.texture_sets_hidden(), sets_hidden);
+            assert_eq!(s.texture_sets_locked(), sets_locked);
+            assert_eq!(s.why_blocked(), why);
+            assert_eq!((s.texture_set(), s.model_channel()), (0, 0));
+            assert_eq!(s.active_submeshes(), [0]);
+            // Read the actual full-resolution current and parked maps through the export owner.
+            assert_eq!(s.model_pixels().unwrap().pixels.as_slice(), pixels.as_slice());
+        };
+        let all = [true; 3];
+        let except = [false, true, true];
+        let sets = [true; 2];
+        let other = [false, true];
+        check(all, all, sets, sets, Some(MeshHidden));
+        s.show_meant_meshes();
+        check(except, all, other, sets, Some(MeshLocked));
+        let before = (s.steps_ahead(), s.info().revision);
+        s.show_meant_meshes();
+        assert_eq!((s.steps_ahead(), s.info().revision), before, "already shown is not a step");
+        s.unlock_meant_meshes();
+        check(except, except, other, other, None);
+        let before = (s.steps_ahead(), s.info().revision);
+        s.unlock_meant_meshes();
+        assert_eq!((s.steps_ahead(), s.info().revision), before, "already unlocked is not a step");
+
+        assert_eq!(s.undo().as_deref(), Some("Unlock mesh"));
+        check(except, all, other, sets, Some(MeshLocked));
+        assert_eq!(s.undo().as_deref(), Some("Show Submesh"));
+        check(all, all, sets, sets, Some(MeshHidden));
+        assert_eq!(s.redo().as_deref(), Some("Show Submesh"));
+        check(except, all, other, sets, Some(MeshLocked));
+        assert_eq!(s.redo().as_deref(), Some("Unlock mesh"));
+        check(except, except, other, other, None);
+
+        // Unlock is also enough on its own even if a mesh remains hidden. The old explicit
+        // combined entry point still clears both kinds and still takes just one step.
+        s.undo();
+        s.undo();
+        s.unlock_meant_meshes();
+        check(all, except, sets, other, Some(MeshHidden));
+        assert_eq!(s.undo().as_deref(), Some("Unlock mesh"));
+        check(all, all, sets, sets, Some(MeshHidden));
+        s.free_meant_meshes();
+        check(except, except, other, other, None);
+        assert_eq!(s.undo().as_deref(), Some("Show Submesh"));
+        check(all, all, sets, sets, Some(MeshHidden));
+
+        // The real dialog can offer Unlock with a visible, locked mesh amongst hidden picks.
+        s.show_meant_meshes();
+        assert!(s.pick_more_submeshes(1));
+        assert_eq!(s.active_submeshes(), [0, 1]);
+        assert_eq!(s.why_blocked(), Some(MeshLocked));
+        s.unlock_meant_meshes();
+        assert_eq!(s.submeshes_hidden(), except);
+        assert_eq!(s.submeshes_locked(), [false, false, true]);
+        assert_eq!(s.texture_sets_hidden(), other);
+        assert_eq!(s.texture_sets_locked(), other);
+        assert_eq!(s.why_blocked(), None);
+        assert_eq!(s.model_pixels().unwrap().pixels.as_slice(), pixels.as_slice());
+        assert_eq!(s.model_info().unwrap(), info);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        eprintln!(
+            "NATIVE MEANT MESH SHOW UNLOCK EXECUTED: separate flags, undo, preserved maps and mixed picked meshes"
+        );
     }
 
     /// A pen stroke on the model with `tool`, from (`x0`, `y`) to (`x1`, `y`).
