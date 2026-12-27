@@ -189,6 +189,20 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if let Some(preset) = preset {
+            // Wet Material owns settled input until its actual lift or
+            // explicit cancellation. finish_stroke() cancels that pending
+            // owner, so activation must refuse BEFORE ordinary settlement,
+            // including while a frame still holds its queued real samples.
+            // Shared::lock has already ordered any queued completed lift.
+            if st.wet_pending.is_some()
+                || (st.wet_settings.is_some() && self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire))
+            {
+                st.live_oil_refuse(crate::tr(
+                    "Lift the pen or cancel the active Wet Material stroke before enabling Live Oil Relief.",
+                ));
+                self.shared.frame(st);
+                return false;
+            }
             if let Some(why) = st.live_oil_why() {
                 st.live_oil_refuse(why);
                 self.shared.frame(st);

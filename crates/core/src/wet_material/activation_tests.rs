@@ -188,3 +188,222 @@ fn actual_bound_and_aged_wet_activation_refuse_ordinary_occupied_and_off_canvas_
     fixture(Some(palette.clone()), None);
     fixture(Some(palette), Some(CureSettings::default()));
 }
+
+// Same real native pen path with and without an attempted cross-mode
+// activation. No simulated hardware capabilities or injected material.
+fn cross_mode_pending_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native pending mode protection requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let ordinary_brush = s.current_brush();
+    let ordinary_color = s.color();
+    let wet = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        deposit: t::ONE / 3,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let activate = || {
+        if palette.is_some() {
+            assert!(s.set_bound_wet_material_settings(wet, palette.clone(), curing));
+        } else {
+            assert!(s.set_wet_material_settings(Some(wet)));
+        }
+    };
+    let pen =
+        |x, pressure, time_ms| PenSample { x, y: 43., pressure, tilt: 0.47, orientation: 0.6, roll: 0.1, time_ms };
+    let points = [pen(26., 0.22, 100.), pen(32., 0.9, 110.), pen(39., 0.55, 120.), pen(47., 0.83, 130.)];
+    let press = || {
+        s.stroke_begin(PointerKind::Stylus, vec![points[0]]);
+        s.shared.set_frames_take_pen(true);
+        s.stroke_add(points[1..3].to_vec());
+        s.stroke_predict(vec![PenSample { x: 90., y: 90., pressure: 1., time_ms: 125., ..points[0] }]);
+        assert!(s.shared.input_waiting());
+    };
+    let lift = || {
+        s.stroke_end(vec![points[3]]);
+        s.shared.set_frames_take_pen(false);
+        assert!(!s.shared.input_waiting());
+        assert!(s.shared.lock().wet_pending.is_none());
+    };
+    activate();
+    press();
+    lift();
+    let reference = actual(&s);
+    let reference_receipt = s.wet_material_receipt().unwrap();
+    let reference_age = s.wet_cohort_receipt();
+    assert!(reference_receipt.deposited > 0 && reference_receipt.continuous_dabs > 1);
+    assert_eq!(reference_receipt.full_spectral, palette.is_some());
+    assert_eq!(reference_age.is_some(), curing.is_some());
+    assert!(s.undo().is_some());
+    activate();
+    let blank = actual(&s);
+    assert!(blank.rows[0].3.is_none());
+    assert!(blank.rows[0].2.iter().all(|&v| v == 0));
+    let before_edits = s.edits();
+    let last = s.wet_material_receipt();
+    let last_age = s.wet_cohort_receipt();
+    press();
+
+    // The exact already admitted owner and its first measured pressure
+    // sample are distinct from the real later samples waiting for a frame.
+    let pending = {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        assert_eq!(p.settings, wet);
+        assert_eq!(p.samples.len(), 1);
+        assert!(!p.refused && p.paper.is_none());
+        (
+            (p.layer, p.canvas, p.version, p.pointer, p.diameter.to_bits(), p.opacity.to_bits()),
+            (p.scale.to_bits(), p.rotation.to_bits(), p.turns, p.travel.to_bits(), p.view, p.refused),
+            p.input.clone(),
+            p.samples.clone(),
+            p.preparation.clone(),
+            p.binding.clone(),
+            st.wet_notice.clone(),
+        )
+    };
+    let pen_bits = |p: &PenSample| {
+        [
+            u64::from(p.x.to_bits()),
+            u64::from(p.y.to_bits()),
+            u64::from(p.pressure.to_bits()),
+            u64::from(p.tilt.to_bits()),
+            u64::from(p.orientation.to_bits()),
+            u64::from(p.roll.to_bits()),
+            p.time_ms.to_bits(),
+        ]
+    };
+    let queued = || {
+        let q = s.shared.queued.lock();
+        (
+            q.samples.iter().map(pen_bits).collect::<Vec<_>>(),
+            q.predicted.as_ref().map(|p| p.iter().map(pen_bits).collect::<Vec<_>>()),
+            q.steps.len(),
+        )
+    };
+    let waiting = queued();
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let relief = OilReliefPreset::Body;
+    assert!(!s.set_live_oil_preset(Some(relief)));
+    let (why, error) = s.take_live_oil_notice().unwrap();
+    assert!(error);
+    assert_eq!(
+        why,
+        crate::tr("Lift the pen or cancel the active Wet Material stroke before enabling Live Oil Relief.")
+    );
+    // "Off" on an already inactive Live Oil control is a no-op as before.
+    assert!(s.set_live_oil_preset(None));
+    assert!(s.shared.input_waiting());
+    assert_eq!(queued(), waiting);
+    {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        assert_eq!(p.settings, wet);
+        assert_eq!((p.layer, p.canvas, p.version, p.pointer, p.diameter.to_bits(), p.opacity.to_bits()), pending.0);
+        assert_eq!(
+            (p.scale.to_bits(), p.rotation.to_bits(), p.turns, p.travel.to_bits(), p.view, p.refused),
+            pending.1
+        );
+        assert_eq!(p.input, pending.2);
+        assert_eq!(p.samples, pending.3);
+        assert!(p.preparation == pending.4);
+        assert_eq!(p.binding, pending.5);
+        assert_eq!(st.wet_notice, pending.6);
+        assert!(p.paper.is_none());
+        assert!(st.live_oil.is_none());
+    }
+    assert_eq!(s.wet_material_settings(), Some(wet));
+    assert_eq!(s.wet_cure_settings(), curing);
+    assert_eq!(s.wet_prepared_palette().as_ref().map(|p| p.id()), palette.as_ref().map(|p| p.id()));
+    assert_eq!(s.wet_material_receipt(), last);
+    assert_eq!(s.wet_cohort_receipt(), last_age);
+    assert_eq!(actual(&s), blank);
+    assert_eq!(s.edits(), before_edits);
+    assert!(s.shared.input_waiting());
+
+    // Same low/high pressure history, prediction excluded, and final lift:
+    // exact native visible/raw bytes and both committed receipts match the
+    // independently drawn no-interruption reference on the same layer.
+    lift();
+    let replay = actual(&s);
+    assert_eq!(replay.rows[0].2, reference.rows[0].2);
+    assert_eq!(replay.rows[0].4, reference.rows[0].4);
+    let store = replay.rows[0].3.as_ref().unwrap();
+    let old = reference.rows[0].3.as_ref().unwrap();
+    assert_eq!((store.kind, &store.material), (old.kind, &old.material));
+    assert_eq!(s.wet_material_receipt(), Some(reference_receipt));
+    assert_eq!(s.wet_cohort_receipt(), reference_age);
+    // The pen guard has lifted. Existing material compatibility still
+    // forbids silently replacing this now-retained Wet Material owner.
+    assert!(!s.set_live_oil_preset(Some(relief)));
+    let (why, error) = s.take_live_oil_notice().unwrap();
+    assert!(error && why.contains("another material store"));
+    assert_eq!(actual(&s), replay);
+
+    assert!(s.undo().is_some());
+    activate();
+    let cancel_blank = actual(&s);
+    press();
+    assert!(!s.set_live_oil_preset(Some(relief)));
+    s.stroke_cancel();
+    s.shared.set_frames_take_pen(false);
+    assert!(s.shared.lock().wet_pending.is_none() && !s.shared.input_waiting());
+    assert!(s.set_live_oil_preset(Some(relief)));
+    assert_eq!(s.live_oil_preset(), Some(relief));
+    assert!(s.wet_material_settings().is_none() && s.wet_prepared_palette().is_none());
+    assert_eq!(actual(&s), cancel_blank);
+
+    // A genuinely completed no-contact lift on a compatible blank owner
+    // also releases the pen guard without manufacturing Wet Material.
+    assert!(s.set_live_oil_preset(None));
+    activate();
+    let zero_blank = actual(&s);
+    s.stroke_begin(PointerKind::Stylus, vec![pen(26., 0., 500.)]);
+    assert!(!s.set_live_oil_preset(Some(relief)));
+    s.shared.set_frames_take_pen(true);
+    assert!(!s.stroke_lift(Vec::new()));
+    assert!(s.shared.lift_waits());
+    // Do not acquire an intervening state lock: this activation itself
+    // orders the completed queued native lift before testing admission.
+    assert!(s.set_live_oil_preset(Some(relief)));
+    s.shared.set_frames_take_pen(false);
+    assert!(!s.shared.lift_waits());
+    assert!(s.shared.take_lift_ended().is_some());
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert_eq!(actual(&s), zero_blank);
+    assert_eq!(s.live_oil_preset(), Some(relief));
+
+    // Even a refused Wet Material eraser begin owns a real open pointer
+    // until cancellation; it must not turn that pointer into another mode.
+    assert!(s.set_live_oil_preset(None));
+    activate();
+    s.stroke_begin(PointerKind::StylusEraser, vec![pen(26., 0.8, 700.)]);
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!s.set_live_oil_preset(Some(relief)));
+    s.stroke_cancel();
+    assert!(s.set_live_oil_preset(Some(relief)));
+    assert_eq!(actual(&s), zero_blank);
+    assert_eq!(s.current_brush(), ordinary_brush);
+    assert_eq!(s.color(), ordinary_color);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_live_oil_activation_cannot_cancel_wet_pen_or_queued_pressure() {
+    cross_mode_pending_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_live_oil_activation_cannot_cancel_bound_or_aged_wet_pen() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    cross_mode_pending_fixture(Some(palette.clone()), None);
+    cross_mode_pending_fixture(Some(palette), Some(CureSettings::default()));
+}
