@@ -2,7 +2,8 @@
 //! This does not create, open, adopt or save a CanvasSession.
 use super::{ArtworkFile, ArtworkInfo, FORMAT, VERSION, native_backup};
 use crate::gallery::finder::{FinderError, FinderIndex, FinderRasterSource, FinderSelection, FinderSourceError};
-use menrva_engine::document::{Document, LayerId, LayerKind};
+use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind};
+use menrva_engine::profile::Profile;
 
 const MAX_TYPED_MANIFEST: usize = 1024 * 1024;
 const MAX_DETACHED_RGBA: usize = 128 * 1024 * 1024;
@@ -57,6 +58,111 @@ impl PreparedFinderRaster {
     /// Native premultiplied RGBA8, in document bottom-to-top order.
     pub fn layers(&self) -> &[PreparedFinderLayer] {
         &self.layers
+    }
+}
+
+/// Full-resolution, straight sRGB RGBA8 snapshot of the supported public
+/// raster subset, turned as it was saved. No private pixels or openable path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FinderPublicPreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+// This deliberately does not approximate the native renderer's group, mask,
+// clipping, opacity, profile, solo or non-normal blending semantics.
+fn public_preview_supported(doc: &Document) -> bool {
+    doc.profile == Profile::Srgb
+        && doc.icc.is_none()
+        && doc.solo.is_none()
+        && doc.layers().iter().all(|layer| {
+            layer.kind == LayerKind::Paint
+                && layer.parent.is_none()
+                && !layer.clipped
+                && (layer.private
+                    || !layer.visible
+                    || layer.opacity == 0.0
+                    || (layer.opacity == 1.0 && layer.blend == BlendMode::Normal))
+        })
+}
+
+impl PreparedFinderRaster {
+    fn public_preview(self, cancelled: &impl Fn() -> bool) -> Result<FinderPublicPreview, FinderPrepareError> {
+        let doc = &self.document;
+        if !public_preview_supported(doc) {
+            return Err(FinderPrepareError::Unsupported);
+        }
+        let (width, height) = (doc.width(), doc.height());
+        let whole = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(FinderPrepareError::Limit)?;
+        if width == 0 || height == 0 || width > 1024 || height > 1024 || self.layers.len() != doc.layers().len() {
+            return Err(FinderPrepareError::Unsupported);
+        }
+        let mut public = vec![0u8; whole];
+        // Native Normal uses premultiplied source + backdrop * (1 - source alpha).
+        // Work top-down: a fully opaque upper pixel hides the lower stack; a
+        // transparent one has no contribution. With exactly one remaining
+        // fractional contributor, its encoded value can be copied exactly.
+        // Do NOT approximate overlapping fractional contributions or rely on
+        // hardware-dependent rounding/above-cache partitioning.
+        for (layer, pixels) in doc.layers().iter().rev().zip(self.layers.iter().rev()) {
+            if layer.id != pixels.id || pixels.rgba.len() != whole {
+                return Err(FinderPrepareError::InvalidPixels);
+            }
+            if layer.private || !layer.visible || layer.opacity == 0.0 {
+                continue;
+            }
+            for (to, from) in public.chunks_mut(64 * 1024).zip(pixels.rgba.chunks(64 * 1024)) {
+                if cancelled() {
+                    return Err(FinderPrepareError::Cancelled);
+                }
+                for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+                    if to[3] == 255 || from[3] == 0 {
+                        continue;
+                    }
+                    if to[3] != 0 {
+                        return Err(FinderPrepareError::Unsupported);
+                    }
+                    to.copy_from_slice(from);
+                }
+            }
+        }
+        if doc.background_visible {
+            // A binary encoded background (including ordinary white or
+            // black) is exact: channel 0 contributes zero and channel 255
+            // contributes precisely 255-alpha. Arbitrary colours beneath
+            // any translucent/unpainted pixel need the actual compositor.
+            let binary = doc.background.iter().all(|c| *c == 0.0 || *c == 1.0);
+            for part in public.chunks_mut(64 * 1024) {
+                if cancelled() {
+                    return Err(FinderPrepareError::Cancelled);
+                }
+                for pixel in part.chunks_exact_mut(4) {
+                    let alpha = pixel[3];
+                    if alpha == 255 {
+                        continue;
+                    }
+                    if !binary {
+                        return Err(FinderPrepareError::Unsupported);
+                    }
+                    for (channel, background) in pixel[..3].iter_mut().zip(doc.background) {
+                        if background == 1.0 {
+                            // Premultiplied input guarantees this is <= 255.
+                            *channel = channel.checked_add(255 - alpha).ok_or(FinderPrepareError::InvalidPixels)?;
+                        }
+                    }
+                    pixel[3] = 255;
+                }
+            }
+        }
+        if cancelled() {
+            return Err(FinderPrepareError::Cancelled);
+        }
+        let (width, height, rgba) = super::turned(width, height, super::straight_alpha(&public), self.turns);
+        Ok(FinderPublicPreview { width, height, rgba })
     }
 }
 
@@ -162,6 +268,27 @@ impl FinderRasterPreparation<'_> {
     /// No output is published on a stale generation, cancellation or failure.
     /// A filesystem syscall/one bounded decode cannot be forcibly preempted.
     pub fn finish(self, cancelled: impl Fn() -> bool) -> Result<PreparedFinderRaster, FinderPrepareError> {
+        self.finish_with(cancelled, |ready, _| Ok(ready))
+    }
+
+    /// A read-only, exact supported public-raster preview. Unsupported
+    /// composition is a refusal, not an approximate image or a fallback path.
+    /// All pinned source receipts are checked AFTER deriving the output.
+    pub fn finish_public_preview(
+        self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<FinderPublicPreview, FinderPrepareError> {
+        if !public_preview_supported(&self.document) {
+            return Err(FinderPrepareError::Unsupported);
+        }
+        self.finish_with(cancelled, |ready, cancelled| ready.public_preview(cancelled))
+    }
+
+    fn finish_with<T, F: Fn() -> bool>(
+        self,
+        cancelled: F,
+        make: impl FnOnce(PreparedFinderRaster, &F) -> Result<T, FinderPrepareError>,
+    ) -> Result<T, FinderPrepareError> {
         let Self { mut source, document, name, info, turns } = self;
         let mut layers = Vec::new();
         while let Some((id, bytes)) = source.read_next(&cancelled)? {
@@ -178,7 +305,141 @@ impl FinderRasterPreparation<'_> {
         // Construct the detached value before the final receipt check; no
         // material decoding or processing occurs after that boundary.
         let ready = PreparedFinderRaster { document, name, info, turns, layers };
+        let output = make(ready, &cancelled)?;
         source.confirm(&cancelled)?;
-        Ok(ready)
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod public_preview_tests {
+    use super::*;
+
+    fn prepared(background: bool) -> PreparedFinderRaster {
+        let mut document = Document::new(3, 2);
+        document.background_visible = background;
+        let bottom = document.current();
+        let top = document.add_layer();
+        let private = document.add_layer();
+        assert!(document.set_private(private, true));
+        let bottom = PreparedFinderLayer {
+            id: bottom,
+            rgba: vec![9, 10, 11, 255, 30, 60, 90, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let top = PreparedFinderLayer {
+            id: top,
+            rgba: vec![33, 44, 55, 255, 0, 0, 0, 0, 10, 20, 30, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let private = PreparedFinderLayer { id: private, rgba: [255, 0, 255, 255].repeat(6) };
+        PreparedFinderRaster {
+            document,
+            name: String::new(),
+            info: ArtworkInfo::default(),
+            turns: 1,
+            layers: vec![bottom, top, private],
+        }
+    }
+
+    #[test]
+    fn finder_public_preview_native_compositor_exact_and_private_layer_excluded() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU compositor");
+        for background in [false, true] {
+            let ready = prepared(background);
+            let mut doc = ready.document.clone();
+            let mut canvas = menrva_gpu::Canvas::new(&gpu, &doc).unwrap();
+            for layer in &ready.layers {
+                canvas.upload_layer(&gpu, layer.id, &layer.rgba).unwrap();
+                assert_eq!(canvas.read_layer(&gpu, layer.id).unwrap(), layer.rgba);
+            }
+            let private = doc.private_layers();
+            assert_eq!(private.len(), 1);
+            let native = canvas.composite_thumbnail_without(&gpu, &mut doc, 3, &private).unwrap();
+            let (width, height, rgba) = super::super::turned(
+                native.width,
+                native.height,
+                super::super::straight_alpha(&native.rgba),
+                ready.turns,
+            );
+            let actual = ready.public_preview(&|| false).unwrap();
+            assert_eq!((actual.width, actual.height), (2, 3));
+            assert_eq!(actual, FinderPublicPreview { width, height, rgba });
+            assert!(!actual.rgba.chunks_exact(4).any(|p| p == [255, 0, 255, 255]));
+        }
+        println!("FINDER_PUBLIC_PREVIEW_NATIVE_EXACT_EXECUTED");
+    }
+
+    #[test]
+    fn finder_public_preview_refuses_uncertain_blending_background_and_structure() {
+        let mut ready = prepared(false);
+        ready.layers[1].rgba[4..8].copy_from_slice(&[20, 30, 40, 128]);
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut ready = prepared(true);
+        ready.document.background = [0.3, 0.5, 1.0];
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut covered = prepared(true);
+        covered.document.background = [0.3, 0.5, 1.0];
+        covered.layers[1].rgba = [26, 42, 80, 255].repeat(6);
+        assert!(covered.public_preview(&|| false).is_ok(), "opaque public cover needs no background blend");
+        let mut ready = prepared(false);
+        ready.document.profile = Profile::DisplayP3;
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut ready = prepared(false);
+        ready.document.solo = Some(ready.layers[0].id);
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut ready = prepared(false);
+        ready.document.set_blend(ready.layers[1].id, BlendMode::Multiply);
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut ready = prepared(false);
+        ready.document.set_opacity(ready.layers[1].id, 0.5);
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        let mut ready = prepared(false);
+        ready.document.add_mask(ready.layers[0].id).unwrap();
+        assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
+        assert_eq!(prepared(false).public_preview(&|| true).err(), Some(FinderPrepareError::Cancelled));
+    }
+
+    #[test]
+    fn finder_public_preview_source_confirm_is_after_pixels_derived() {
+        let root = std::env::temp_dir().join(format!("menrva-preview-receipt-{}", crate::gallery::fresh_name()));
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(root);
+        std::fs::create_dir(&root.0).unwrap();
+        let artwork = root.0.join("art");
+        let session = crate::CanvasSession::from_image(
+            crate::ThumbnailImage { width: 1, height: 1, rgba: vec![7, 15, 28, 255] },
+            "Preview receipt".into(),
+        );
+        session.save(artwork.to_str().unwrap().into()).unwrap();
+        drop(session);
+        let index = FinderIndex::capture(root.0.clone(), || false).unwrap();
+        let selection = index.select(0).unwrap();
+        let preparation = index.begin_raster_preparation(&selection).unwrap();
+        let layer_path = artwork.join("layers").join(format!("{}.png", preparation.document.current().0));
+        let before = std::fs::read(&layer_path).unwrap();
+        let old = std::fs::metadata(&layer_path).unwrap().modified().unwrap();
+        let result = preparation.finish_with(
+            || false,
+            |ready, cancelled| {
+                let image = ready.public_preview(cancelled)?;
+                assert_eq!(image.rgba, [7, 15, 28, 255]);
+                let mut changed = before.clone();
+                *changed.last_mut().unwrap() ^= 1;
+                std::fs::write(&layer_path, changed).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&layer_path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+                Ok(image)
+            },
+        );
+        assert_eq!(result.err(), Some(FinderPrepareError::Stale));
+        println!("FINDER_PUBLIC_PREVIEW_POST_DERIVATION_RECEIPT_EXECUTED");
     }
 }

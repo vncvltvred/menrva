@@ -514,7 +514,7 @@ pub use presets::{
 pub use pressure::{pen_pressure, pen_pressure_scale};
 #[cfg(target_os = "linux")]
 pub use project::finder_prepare::{
-    FinderPrepareError, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster,
+    FinderPrepareError, FinderPublicPreview, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster,
 };
 pub use project::native_backup::{
     EarlierCopyOffer, NativeBackupError, NativeBackupReceipt, export_saved_native_backup,

@@ -124,6 +124,43 @@ fn restore_mtime(path: &Path, old: SystemTime) {
 }
 
 #[test]
+fn finder_public_preview_native_written_exact_white_background_no_files_changed() {
+    let f = Fixture::native();
+    let before = tree(&f.0);
+    let index = f.capture();
+    let selected = index.select(0).unwrap();
+    let image = index.begin_raster_preparation(&selected).unwrap().finish_public_preview(|| false).unwrap();
+    assert_eq!((image.width, image.height), (3, 2));
+    assert_eq!(
+        image.rgba,
+        [
+            227, 177, 152, 255, 21, 44, 57, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255
+        ]
+    );
+    assert_eq!(tree(&f.0), before);
+    let probes = AtomicUsize::new(0);
+    let _ = index
+        .begin_raster_preparation(&selected)
+        .unwrap()
+        .finish_public_preview(|| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            false
+        })
+        .unwrap();
+    let final_probe = probes.load(Ordering::Relaxed);
+    let calls = AtomicUsize::new(0);
+    let result = index
+        .begin_raster_preparation(&selected)
+        .unwrap()
+        .finish_public_preview(|| calls.fetch_add(1, Ordering::Relaxed) + 1 == final_probe);
+    assert_eq!(result.err(), Some(FinderPrepareError::Cancelled));
+    assert_eq!(calls.load(Ordering::Relaxed), final_probe);
+    assert_eq!(tree(&f.0), before);
+    println!("FINDER_PUBLIC_PREVIEW_NATIVE_SAVED_READ_ONLY_EXECUTED");
+}
+
+#[test]
 fn finder_raster_native_writer_detached_exact_pixels_and_no_storage_mutation() {
     let f = Fixture::native();
     let expected_doc = f.document();

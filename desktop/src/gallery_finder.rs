@@ -5,7 +5,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use egui::{Context, Id, Key, Modifiers, Ui};
-use menrva_core::{FinderError, FinderIndex, FinderSelection, FinderSort, FinderWorker, tr, trf};
+use menrva_core::{
+    FinderError, FinderIndex, FinderPrepareError, FinderPublicPreview, FinderSelection, FinderSort, FinderWorker, tr,
+    trf,
+};
 
 const ROW_HEIGHT: f32 = 44.0;
 
@@ -19,11 +22,13 @@ struct Owner {
 enum Request {
     Query(String, Option<(u32, u32)>, FinderSort),
     Verify(FinderSelection),
+    Preview(FinderSelection),
 }
 
 enum Answer {
     Rows(Result<Vec<usize>, FinderError>),
     Verified(Result<(), FinderError>),
+    Preview(Result<FinderPublicPreview, FinderPrepareError>),
 }
 
 struct Job {
@@ -69,6 +74,22 @@ impl SearchWorker {
                 let answer = match job.request {
                     Request::Query(text, size, sort) => Answer::Rows(job.index.query(&text, size, sort)),
                     Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
+                    Request::Preview(selection) => {
+                        let cancelled = || {
+                            !job.index.is_current() || {
+                                let slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                                slots.stopped || slots.current != Some(job.owner)
+                            }
+                        };
+                        let result = if cancelled() {
+                            Err(FinderPrepareError::Cancelled)
+                        } else {
+                            job.index
+                                .begin_raster_preparation(&selection)
+                                .and_then(|preparation| preparation.finish_public_preview(cancelled))
+                        };
+                        Answer::Preview(result)
+                    }
                 };
                 let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
                 if !slots.stopped && slots.current == Some(job.owner) && job.index.is_current() {
@@ -138,6 +159,10 @@ pub(super) struct FinderSearch {
     rows: Vec<usize>,
     selected: Option<usize>,
     verification: Option<Result<(), FinderError>>,
+    preview_in_flight: bool,
+    preview_pixels: Option<FinderPublicPreview>,
+    preview_texture: Option<egui::TextureHandle>,
+    preview_error: Option<FinderPrepareError>,
     status: Status,
     focus: bool,
     scroll: Option<f32>,
@@ -166,6 +191,10 @@ impl Default for FinderSearch {
             rows: Vec::new(),
             selected: None,
             verification: None,
+            preview_in_flight: false,
+            preview_pixels: None,
+            preview_texture: None,
+            preview_error: None,
             status: Status::Unavailable,
             focus: false,
             scroll: None,
@@ -214,6 +243,21 @@ fn error_text(error: FinderError) -> &'static str {
     }
 }
 
+fn preview_error_text(error: FinderPrepareError) -> &'static str {
+    match error {
+        FinderPrepareError::Selection(error) => error_text(error),
+        FinderPrepareError::Stale => error_text(FinderError::StaleSelection),
+        FinderPrepareError::Unsupported => tr(
+            "Exact preview is unavailable for this artwork's saved dependencies, blending, layers, profile or background.",
+        ),
+        FinderPrepareError::Limit => tr("This artwork exceeds Finder's preview resource limit."),
+        FinderPrepareError::InvalidManifest | FinderPrepareError::InvalidPixels | FinderPrepareError::Refused => {
+            tr("Finder could not verify all preview inputs.")
+        }
+        FinderPrepareError::Cancelled => tr("Preview cancelled."),
+    }
+}
+
 impl FinderSearch {
     pub(super) fn is_open(&self) -> bool {
         self.open
@@ -250,6 +294,23 @@ impl FinderSearch {
         ctx.request_repaint();
     }
 
+    fn clear_preview(&mut self) {
+        self.preview_in_flight = false;
+        self.preview_pixels = None;
+        self.preview_texture = None;
+        self.preview_error = None;
+    }
+
+    fn cancel_preview(&mut self) {
+        if self.preview_in_flight {
+            if let Some(worker) = &self.worker {
+                worker.cancel();
+            }
+            self.pending = None;
+            self.clear_preview();
+        }
+    }
+
     fn clear_query(&mut self) {
         if let Some(worker) = &self.worker {
             worker.cancel();
@@ -258,6 +319,7 @@ impl FinderSearch {
         self.rows.clear();
         self.selected = None;
         self.verification = None;
+        self.clear_preview();
         self.scroll = Some(0.0);
         self.visible_rows = 0..0;
     }
@@ -297,6 +359,7 @@ impl FinderSearch {
         }
         self.ticket = ticket;
         let owner = Owner { generation, revision: self.revision, ticket };
+        self.preview_in_flight = matches!(&request, Request::Preview(_));
         worker.request(Job { owner, index: index.clone(), request });
         self.pending = Some(owner);
         true
@@ -356,6 +419,7 @@ impl FinderSearch {
             return;
         }
         self.pending = None;
+        self.preview_in_flight = false;
         match answer {
             Answer::Rows(Ok(rows)) => {
                 self.rows = rows;
@@ -363,6 +427,8 @@ impl FinderSearch {
             }
             Answer::Rows(Err(error)) => self.status = Status::Failed(error),
             Answer::Verified(receipt) => self.verification = Some(receipt),
+            Answer::Preview(Ok(pixels)) => self.preview_pixels = Some(pixels),
+            Answer::Preview(Err(error)) => self.preview_error = Some(error),
         }
     }
 
@@ -376,6 +442,7 @@ impl FinderSearch {
             }
             self.pending = None;
             self.verification = None;
+            self.clear_preview();
             self.selected = Some(at);
         }
         if reveal && !self.visible_rows.contains(&at) {
@@ -385,6 +452,8 @@ impl FinderSearch {
 
     fn verify(&mut self) {
         let Some(row) = self.selected.and_then(|i| self.rows.get(i)).copied() else { return };
+        self.cancel_preview();
+        self.clear_preview();
         let Some(selection) = self.index.as_ref().and_then(|index| index.select(row)) else {
             self.verification = Some(Err(FinderError::StaleSelection));
             return;
@@ -392,6 +461,49 @@ impl FinderSearch {
         self.verification = None;
         if !self.queue(Request::Verify(selection)) {
             self.verification = Some(Err(FinderError::StaleSelection));
+        }
+    }
+
+    fn request_preview(&mut self) {
+        let Some(row) = self.selected.and_then(|i| self.rows.get(i)).copied() else { return };
+        self.cancel_preview();
+        self.clear_preview();
+        self.verification = None;
+        let Some(selection) = self.index.as_ref().and_then(|index| index.select(row)) else {
+            self.preview_error = Some(FinderPrepareError::Stale);
+            return;
+        };
+        if !self.queue(Request::Preview(selection)) {
+            self.preview_error = Some(FinderPrepareError::Stale);
+        }
+    }
+
+    fn show_preview(&mut self, ui: &mut Ui) {
+        // Only the matching admitted completion reaches this upload; the
+        // immutable worker result is full-resolution and contains public
+        // pixels ONLY. Drop the CPU image after the single texture upload.
+        if let Some(pixels) = self.preview_pixels.take() {
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([pixels.width as usize, pixels.height as usize], &pixels.rgba);
+            self.preview_texture =
+                Some(ui.ctx().load_texture("finder saved raster", image, egui::TextureOptions::LINEAR)); // i18n: literal
+        }
+        if let Some(error) = self.preview_error {
+            ui.label(preview_error_text(error));
+        }
+        if let Some(texture) = &self.preview_texture {
+            ui.label(tr("Verified saved raster snapshot; private layers omitted. Read-only."));
+            let [width, height] = texture.size();
+            let size = egui::vec2(width as f32, height as f32);
+            let scale = (ui.available_width().max(1.0) / size.x).min(160.0 / size.y).min(4.0);
+            let (rect, _) = ui.allocate_exact_size(size * scale, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
         }
     }
 
@@ -438,6 +550,8 @@ impl FinderSearch {
         let mut refresh_pressed = false;
         let mut close_pressed = escape;
         let mut verify_pressed = false;
+        let mut preview_pressed = false;
+        let mut preview_cancel_pressed = false;
         egui::Area::new(Id::unique("gallery finder")) // i18n: literal
             .fixed_pos(screen.min)
             .order(egui::Order::Background)
@@ -512,9 +626,14 @@ impl FinderSearch {
                             }
                         }
                         if self.status == Status::Ready {
-                            ui.horizontal(|ui| {
-                                verify_pressed = ui.add_enabled(self.selected.is_some() && self.pending.is_none(), egui::Button::new(tr("Verify metadata"))).clicked();
-                                if self.pending.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                let can_read = self.selected.is_some() && self.pending.is_none();
+                                verify_pressed = ui.add_enabled(can_read, egui::Button::new(tr("Verify metadata"))).clicked();
+                                preview_pressed = ui.add_enabled(can_read, egui::Button::new(tr("Preview saved raster"))).clicked();
+                                if self.preview_in_flight {
+                                    ui.label(tr("Preparing exact preview…"));
+                                    preview_cancel_pressed = ui.button(tr("Cancel")).clicked();
+                                } else if self.pending.is_some() {
                                     ui.label(tr("Verifying…"));
                                 } else if let Some(receipt) = self.verification {
                                     ui.label(match receipt {
@@ -523,6 +642,9 @@ impl FinderSearch {
                                     });
                                 }
                             });
+                            if !close_pressed && !refresh_pressed && !preview_cancel_pressed {
+                                self.show_preview(ui);
+                            }
                             ui.separator();
                             let mut scroll = egui::ScrollArea::vertical().id_salt("gallery finder rows") // i18n: literal
                                 .auto_shrink([false, false]);
@@ -577,6 +699,10 @@ impl FinderSearch {
             self.reindex(self.root.clone(), self.refresh);
         } else if let Some(at) = chosen {
             self.choose(at, false);
+        } else if preview_cancel_pressed {
+            self.cancel_preview();
+        } else if preview_pressed {
+            self.request_preview();
         } else if verify_pressed {
             self.verify();
         }
@@ -725,6 +851,65 @@ mod tests {
         assert!(search.rows.is_empty());
         assert!(search.selected.is_none());
         assert!(search.index.is_none());
+    }
+
+    #[test]
+    fn native_finder_ui_preview_exact_owner_controls_texture_and_cancellation() {
+        let root = Scratch::new("public-preview");
+        let dir = root.0.join("art");
+        let session = menrva_core::CanvasSession::from_image(
+            menrva_core::ThumbnailImage { width: 2, height: 1, rgba: vec![7, 15, 28, 255, 50, 100, 200, 255] },
+            "Preview target".into(),
+        );
+        session.save(dir.to_str().unwrap().into()).unwrap();
+        drop(session);
+        root.artwork("other", "Other", 64);
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        search.query = "Preview target".into();
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 1);
+        search.choose(0, false);
+        search.request_preview();
+        let stale = search.pending.unwrap();
+        wait(&mut search, |s| s.preview_pixels.is_some());
+        assert_eq!(search.preview_pixels.as_ref().unwrap().rgba, [7, 15, 28, 255, 50, 100, 200, 255]);
+        let ctx = Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+        assert!(search.preview_pixels.is_none());
+        assert_eq!(search.preview_texture.as_ref().unwrap().size(), [2, 1]);
+        output.textures_delta.clear();
+        search.request_preview();
+        let cancelled = search.pending.unwrap();
+        assert!(search.preview_texture.is_none());
+        search.cancel_preview();
+        search.accept(
+            cancelled,
+            Answer::Preview(Ok(FinderPublicPreview { width: 1, height: 1, rgba: vec![255, 0, 255, 255] })),
+        );
+        assert!(search.preview_pixels.is_none());
+        search.query = "Other".into();
+        search.query_changed();
+        search.accept(
+            stale,
+            Answer::Preview(Ok(FinderPublicPreview { width: 1, height: 1, rgba: vec![255, 0, 255, 255] })),
+        );
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        search.choose(0, false);
+        search.request_preview();
+        wait(&mut search, |s| s.preview_error.is_some());
+        assert!(search.preview_texture.is_none());
+        assert_eq!(search.status, Status::Ready, "unsupported preview cannot hide useful search metadata");
+        search.close();
+        assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        assert_eq!(contents(&root.0), before);
     }
 
     #[test]
