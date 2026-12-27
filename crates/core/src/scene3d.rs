@@ -3121,10 +3121,16 @@ impl State {
             distance: o.distance,
             fov_y: o.fov,
         });
-        // the model as last seen, square as the gallery shows a texture set, on the surround
+        // The model at its last camera, square as the gallery shows a texture set, on the
+        // surround. The scene's visibility may have changed since the last window frame
+        // (including undo/redo). Capture the same visibility as the metadata below, without
+        // requiring another window frame, recompositing material maps, or changing the document.
         let side = THUMBNAIL_SIDE;
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
+        if gpu.is_some() && scene.view.is_some() {
+            scene.tell_view_what_shows();
+        }
         let picture = match (scene.view.as_mut(), gpu) {
             (Some(view), Some(gpu)) => view.picture(gpu, side, side, clear).ok().map(|px| (side, side, px)),
             _ => None,
@@ -5588,6 +5594,121 @@ mod tests {
     const TWO_SETS: &str = "v -2 -1 0\nv -0.2 -1 0\nv -0.2 1 0\nv -2 1 0\nv 0.2 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.2 1 0\n\
                             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
                             usemtl a\no A\nf 1/1 2/2 3/3 4/4\nusemtl b\no B\nf 5/1 6/2 7/3 8/4\n";
+
+    #[test]
+    fn actual_model_save_visibility_thumbnail_matches_the_saved_look_before_window_frame() {
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Visible".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [170u8, 43, 62, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(1, 0, [24u8, 126, 195, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL SAVE VISIBILITY GPU");
+        }
+        frame(&s, 200);
+        let maps = s.model_pixels().unwrap().pixels;
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-save-visibility-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        // No test helper calls scene_frame during this save. The headless fixture has no
+        // running window; only the explicit rendered control below updates the view that way.
+        let capture = || {
+            let (look, doc, owner, steps, heads) = {
+                let st = s.shared.lock();
+                assert!(
+                    st.frame_thread.is_none() && st.lapse_wanted.is_none(),
+                    "no alternate scene frame before saving"
+                );
+                let scene = st.scene.as_ref().unwrap();
+                let c = st.canvas.as_ref().unwrap();
+                (
+                    scene.look.clone(),
+                    st.doc.clone(),
+                    (scene.current, scene.channel),
+                    scene.look_steps.len(),
+                    (c.steps_ahead(), c.undo_step(), c.redo_step()),
+                )
+            };
+            s.save(path.clone()).unwrap();
+            {
+                let st = s.shared.lock();
+                let scene = st.scene.as_ref().unwrap();
+                let c = st.canvas.as_ref().unwrap();
+                assert_eq!(scene.look, look);
+                assert_eq!(st.doc, doc);
+                assert_eq!((scene.current, scene.channel), owner);
+                assert_eq!(scene.look_steps.len(), steps);
+                assert_eq!((c.steps_ahead(), c.undo_step(), c.redo_step()), heads);
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+            let saved: super::SavedModel = serde_json::from_value(value["model"].clone()).unwrap();
+            assert_eq!(saved.hidden, super::places(&look.hidden));
+            assert_eq!(saved.sets_hidden, super::places(&look.sets_hidden));
+            assert_eq!(saved.locked, super::places(&look.locked));
+            assert_eq!(saved.sets_locked, super::places(&look.sets_locked));
+            assert_eq!(saved.active, look.active);
+            assert_eq!(saved.current, owner.0);
+            crate::project::read_png(&dir.join("thumbnail.png"), super::THUMBNAIL_SIDE, super::THUMBNAIL_SIDE).unwrap()
+        };
+        // Independent of model_snapshot: the actual view after scene_frame, drawn at exactly
+        // the saved thumbnail's size and in the same texture colour basis, not an image mock.
+        let drawn = || {
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let view = st.scene.as_mut().unwrap().view.as_mut().unwrap();
+            let side = super::THUMBNAIL_SIDE;
+            let [r, g, b] = crate::SURROUND;
+            let pixels = view.picture(gpu, side, side, [f64::from(r), f64::from(g), f64::from(b), 1.0]).unwrap();
+            let (_, _, picture) = crate::project::thumbnail(&pixels, side, side, side);
+            picture
+        };
+        let different = |a: &[u8], b: &[u8]| {
+            assert_eq!(a.len(), b.len());
+            a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()
+        };
+        let same = |actual: &[u8], want: &[u8]| assert_eq!(different(actual, want), 0, "saved thumbnail differs");
+        let full = capture();
+        same(&full, &drawn());
+
+        s.set_submesh_hidden(0, true);
+        let local = capture(); // immediately, before a model window frame
+        assert!(different(&full, &local) > 200, "the left mesh must disappear on disk immediately");
+        same(&local, &drawn());
+
+        s.set_texture_set_hidden(1, true);
+        let neither = capture();
+        assert!(different(&local, &neither) > 200, "the remaining mesh must respect its parent texture set");
+        same(&neither, &drawn());
+
+        assert_eq!(s.undo().as_deref(), Some("Hide Texture Set"));
+        same(&capture(), &local);
+        same(&drawn(), &local);
+        assert_eq!(s.undo().as_deref(), Some("Hide Submesh"));
+        same(&capture(), &full);
+        same(&drawn(), &full);
+        assert_eq!(s.redo().as_deref(), Some("Hide Submesh"));
+        same(&capture(), &local);
+        same(&drawn(), &local);
+        assert_eq!(s.redo().as_deref(), Some("Hide Texture Set"));
+        same(&capture(), &neither);
+        same(&drawn(), &neither);
+
+        // Hidden is a look, not an edit to either material's underlying texture.
+        assert_eq!(s.model_pixels().unwrap().pixels, maps);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        eprintln!("NATIVE MODEL SAVE VISIBILITY EXECUTED: exact saved thumbnail after local/set hide and undo/redo");
+    }
 
     #[test]
     fn canvas_information_counts_a_models_layers_by_texture_set() {
