@@ -11,6 +11,9 @@ use menrva_core::{
 };
 
 const ROW_HEIGHT: f32 = 44.0;
+/// Retain complete ordinary dimension edits (including whitespace and
+/// leading zeros), but never keep an unbounded pasted/IME/accessibility value.
+const MAX_DIMENSION_BYTES: usize = 128;
 const SORT_SALT: &str = "gallery finder sort"; // i18n: literal
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,6 +187,7 @@ pub(super) struct FinderSearch {
     query: String,
     width: String,
     height: String,
+    dimension_refused: [bool; 2],
     sort: FinderSort,
     rows: Vec<usize>,
     selected: Option<usize>,
@@ -219,6 +223,7 @@ impl Default for FinderSearch {
             query: String::new(),
             width: String::new(),
             height: String::new(),
+            dimension_refused: [false; 2],
             sort: FinderSort::GalleryOrder,
             rows: Vec::new(),
             selected: None,
@@ -263,15 +268,102 @@ fn sort_label(sort: FinderSort) -> &'static str {
 }
 
 fn dimensions(width: &str, height: &str) -> Result<Option<(u32, u32)>, ()> {
-    if width.trim().is_empty() && height.trim().is_empty() {
-        return Ok(None);
-    }
-    let width = width.trim().parse::<u32>().map_err(|_| ())?;
-    let height = height.trim().parse::<u32>().map_err(|_| ())?;
-    if width == 0 || height == 0 {
+    if width.len() > MAX_DIMENSION_BYTES || height.len() > MAX_DIMENSION_BYTES {
         return Err(());
     }
-    Ok(Some((width, height)))
+    let (width, height) = (width.trim(), height.trim());
+    if width.is_empty() && height.is_empty() {
+        return Ok(None);
+    }
+    // Preserve the native u32 parser's entire existing positive grammar,
+    // including one optional leading plus sign. Never parse a prefix.
+    let positive = |text: &str| text.parse::<u32>().ok().filter(|&n| n != 0).ok_or(());
+    Ok(Some((positive(width)?, positive(height)?)))
+}
+
+fn dimension_id(width: bool) -> Id {
+    Id::unique(("gallery finder dimension", width)) // i18n: literal
+}
+
+/// TextEdit's char_limit silently inserts a prefix of an oversized paste.
+/// Instead, move the field's unchanged String through this bounded buffer;
+/// reject the entire edit pass on overflow, restoring before any selection
+/// was deleted. Save the old text only when there is an actual mutation.
+struct DimensionBuffer {
+    text: String,
+    before: Option<String>,
+    refused: bool,
+}
+
+impl DimensionBuffer {
+    fn remember(&mut self) {
+        if self.before.is_none() {
+            self.before = Some(self.text.clone());
+        }
+    }
+}
+
+impl egui::TextBuffer for DimensionBuffer {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        if self.refused {
+            return 0;
+        }
+        if self.text.len().checked_add(text.len()).is_none_or(|n| n > MAX_DIMENSION_BYTES) {
+            self.refused = true;
+            if let Some(before) = self.before.take() {
+                self.text = before;
+            }
+            return 0;
+        }
+        if text.is_empty() {
+            return 0;
+        }
+        self.remember();
+        egui::TextBuffer::insert_text(&mut self.text, text, at)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        if !self.refused && range.start != range.end {
+            self.remember();
+            egui::TextBuffer::delete_char_range(&mut self.text, range);
+        }
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+fn dimension_edit(ui: &mut Ui, id: Id, text: &mut String, refused: &mut bool) -> bool {
+    let was_refused = *refused;
+    let mut draft = DimensionBuffer { text: std::mem::take(text), before: None, refused: false };
+    // The custom buffer must receive the complete insertion, not the
+    // widget's char_limit-truncated prefix. Native single-line paste
+    // normalization is unchanged.
+    let response = ui.add(egui::TextEdit::singleline(&mut draft).id(id).desired_width(64.0));
+    *text = draft.text;
+    if draft.refused {
+        *refused = true;
+        // A rejected replacement may have moved the widget's selection
+        // before rollback; restore a valid cursor on the original text.
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+                egui::text::CharIndex(text.chars().count()),
+            ))));
+            state.store(ui.ctx(), id);
+        }
+    } else if response.changed() {
+        *refused = false;
+    }
+    response.changed() || was_refused != *refused
 }
 
 fn error_text(error: FinderError) -> &'static str {
@@ -314,6 +406,7 @@ impl FinderSearch {
         self.query.clear();
         self.width.clear();
         self.height.clear();
+        self.dimension_refused = [false; 2];
         self.sort = FinderSort::GalleryOrder;
         self.reindex(root.into(), refresh);
     }
@@ -366,6 +459,13 @@ impl FinderSearch {
         self.visible_rows = 0..0;
     }
 
+    fn filter_dimensions(&self) -> Result<Option<(u32, u32)>, ()> {
+        if self.dimension_refused.iter().any(|refused| *refused) {
+            return Err(());
+        }
+        dimensions(&self.width, &self.height)
+    }
+
     fn reindex(&mut self, root: PathBuf, refresh: u64) {
         self.clear_query();
         self.index = None;
@@ -387,11 +487,8 @@ impl FinderSearch {
             {
                 self.generation = Some(generation);
                 self.capture = Capture::Pending;
-                self.status = if dimensions(&self.width, &self.height).is_ok() {
-                    Status::Indexing
-                } else {
-                    Status::InvalidDimensions
-                };
+                self.status =
+                    if self.filter_dimensions().is_ok() { Status::Indexing } else { Status::InvalidDimensions };
             }
         }
     }
@@ -433,7 +530,7 @@ impl FinderSearch {
             }
             Capture::Pending | Capture::Ready => {}
         }
-        let Ok(size) = dimensions(&self.width, &self.height) else {
+        let Ok(size) = self.filter_dimensions() else {
             self.status = Status::InvalidDimensions;
             return;
         };
@@ -664,9 +761,9 @@ impl FinderSearch {
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label(tr("Width"));
-                            changed |= ui.add(egui::TextEdit::singleline(&mut self.width).char_limit(10).desired_width(64.0)).changed();
+                            changed |= dimension_edit(ui, dimension_id(true), &mut self.width, &mut self.dimension_refused[0]);
                             ui.label(tr("Height"));
-                            changed |= ui.add(egui::TextEdit::singleline(&mut self.height).char_limit(10).desired_width(64.0)).changed();
+                            changed |= dimension_edit(ui, dimension_id(false), &mut self.height, &mut self.dimension_refused[1]);
                             if escape {
                                 let own = sort_control_id(ui);
                                 if egui::ComboBox::is_open(ui.ctx(), own) {
@@ -706,7 +803,13 @@ impl FinderSearch {
                         match self.status {
                             Status::Indexing => { ui.label(tr("Reading gallery…")); }
                             Status::Searching => { ui.label(tr("Searching…")); }
-                            Status::InvalidDimensions => { ui.label(tr("Enter both positive dimensions, or leave both blank.")); }
+                            Status::InvalidDimensions => {
+                                if self.dimension_refused.iter().any(|refused| *refused) {
+                                    ui.label(tr("Dimension input is too long. Edit the field to try again."));
+                                } else {
+                                    ui.label(tr("Enter both positive dimensions, or leave both blank."));
+                                }
+                            }
                             Status::Failed(error) => { ui.label(error_text(error)); }
                             Status::Unavailable => { ui.label(tr("Search is unavailable. Try Refresh.")); }
                             Status::Ready => {
@@ -1022,6 +1125,143 @@ mod tests {
         frame(&mut search, escape(), true);
         assert!(!search.is_open());
         assert!(egui::Popup::is_id_open(&ctx, unrelated));
+    }
+
+    #[test]
+    fn native_finder_dimension_parser_uses_positive_unsigned_full_input() {
+        assert_eq!(dimensions("", "  "), Ok(None));
+        assert_eq!(dimensions(" 00000000321 ", "32"), Ok(Some((321, 32))));
+        assert_eq!(dimensions("4294967295", "1"), Ok(Some((u32::MAX, 1))));
+        assert_eq!(dimensions("+64", "+32"), Ok(Some((64, 32))));
+        assert_eq!(dimensions("+4294967295", "1"), Ok(Some((u32::MAX, 1))));
+        assert_eq!(dimensions(&format!("{}321", "0".repeat(MAX_DIMENSION_BYTES - 3)), "32"), Ok(Some((321, 32))));
+        for (width, height) in [
+            ("1", ""),
+            ("", "1"),
+            ("0", "1"),
+            ("1", "0"),
+            ("4294967296", "1"),
+            ("1", "4294967296"),
+            ("+4294967296", "1"),
+            ("-1", "1"),
+            ("1", "-1"),
+            ("+0", "1"),
+            ("++1", "1"),
+            ("+", "1"),
+            ("10 0", "1"),
+            ("1.0", "1"),
+            ("１２", "1"),
+            ("00000000321extra", "32"),
+            ("18446744073709551615", "1"),
+        ] {
+            assert_eq!(dimensions(width, height), Err(()), "{width:?} × {height:?}");
+        }
+        assert_eq!(dimensions(&" ".repeat(MAX_DIMENSION_BYTES + 1), ""), Err(()));
+    }
+
+    #[test]
+    fn native_finder_dimension_paste_never_searches_truncated_or_rejected_value() {
+        let root = Scratch::new("dimension-full-paste");
+        root.artwork("prefix", "Prefix", 32);
+        root.artwork("whole", "Whole", 321);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+            output.textures_delta.clear();
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        // Select the current field via its actual TextEdit state, then
+        // deliver the native Paste/Text event through Finder's real frame.
+        let replace = |search: &mut FinderSearch, width: bool, event| {
+            let id = dimension_id(width);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            frame(search, vec![]);
+            let text = if width { &search.width } else { &search.height };
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+            state.store(&ctx, id);
+            frame(search, vec![event]);
+        };
+        let paste = |search: &mut FinderSearch, width, value: &str| {
+            replace(search, width, egui::Event::Paste(value.to_owned()));
+        };
+        let invalid = |search: &FinderSearch| {
+            assert_eq!(search.status, Status::InvalidDimensions);
+            assert!(search.rows.is_empty() && search.pending.is_none() && !search.waiting());
+        };
+        let matched = |search: &mut FinderSearch, title: &str| {
+            wait(search, |s| s.status == Status::Ready);
+            assert_eq!(search.rows.len(), 1);
+            assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, title);
+        };
+
+        paste(&mut search, false, "32");
+        invalid(&search); // one blank is never an unfiltered search.
+        paste(&mut search, true, "00000000321");
+        assert_eq!(search.width, "00000000321");
+        matched(&mut search, "Whole"); // old ten-character prefix matched Prefix instead.
+        paste(&mut search, true, "+32");
+        assert_eq!(search.width, "+32");
+        matched(&mut search, "Prefix");
+        for value in ["4294967296", "+4294967296", "-1", "+0", "0", "00000000321extra"] {
+            replace(&mut search, true, egui::Event::Text(value.to_owned()));
+            assert_eq!(search.width, value);
+            invalid(&search);
+        }
+        paste(&mut search, true, "4294967295");
+        assert_eq!(search.filter_dimensions(), Ok(Some((u32::MAX, 32))));
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(search.rows.is_empty());
+
+        paste(&mut search, true, "32");
+        matched(&mut search, "Prefix");
+        // A 128-byte truncation would have been the valid dimension 32.
+        // Reject all 129 bytes rather than silently searching that prefix.
+        let oversized = format!("{}329", "0".repeat(MAX_DIMENSION_BYTES - 2));
+        paste(&mut search, true, &oversized);
+        // Reject the whole replacement and retain explicit invalid state,
+        // even though the previous valid raw field was restored.
+        assert_eq!(search.width, "32");
+        assert_eq!(search.dimension_refused, [true, false]);
+        invalid(&search);
+        frame(&mut search, vec![]);
+        invalid(&search);
+        paste(&mut search, true, &format!("{}321", "0".repeat(MAX_DIMENSION_BYTES - 3)));
+        assert_eq!(search.width.len(), MAX_DIMENSION_BYTES);
+        assert_eq!(search.dimension_refused, [false, false]);
+        matched(&mut search, "Whole");
+        paste(&mut search, false, &oversized);
+        assert_eq!(search.height, "32");
+        assert_eq!(search.dimension_refused, [false, true]);
+        invalid(&search);
+        paste(&mut search, false, "32");
+        assert_eq!(search.dimension_refused, [false, false]);
+        matched(&mut search, "Whole");
+
+        let erase = || egui::Event::Key {
+            key: Key::Backspace,
+            physical_key: Some(Key::Backspace),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        replace(&mut search, true, erase());
+        assert!(search.width.is_empty());
+        invalid(&search);
+        replace(&mut search, false, erase());
+        assert!(search.height.is_empty());
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 2);
+        assert_eq!(search.dimension_refused, [false, false]);
     }
 
     #[test]
