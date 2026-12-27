@@ -2865,11 +2865,73 @@ impl OrderSnapshot {
 // not permission to write whatever directory later occupies a pathname.
 const MAX_STACK_NAME_FILE: u64 = 64 * 1024;
 
+// Locate the one top-level title in an already validated JSON object.
+// Keep the other fields literally: reserializing a Value can lose numeric
+// precision, field order or unknown extension syntax on a future stack.
+fn stack_title_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
+    fn quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut at = start + 1;
+        while let Some(&byte) = bytes.get(at) {
+            match byte {
+                b'"' => return Some(at + 1),
+                b'\\' => at += 2,
+                _ => at += 1,
+            }
+        }
+        None
+    }
+    fn after_space(bytes: &[u8], mut at: usize) -> usize {
+        while bytes.get(at).is_some_and(|b| matches!(*b, b' ' | b'\t' | b'\r' | b'\n')) {
+            at += 1;
+        }
+        at
+    }
+
+    let mut at = 0;
+    let mut depth = 0usize;
+    let mut title = None;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'{' | b'[' => {
+                depth += 1;
+                at += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                at += 1;
+            }
+            b'"' => {
+                let end = quoted_end(bytes, at)?;
+                let colon = after_space(bytes, end);
+                if depth == 1
+                    && bytes.get(colon) == Some(&b':')
+                    && serde_json::from_slice::<String>(&bytes[at..end]).ok()?.as_str() == "name"
+                {
+                    let start = after_space(bytes, colon + 1);
+                    let finish = quoted_end(bytes, start)?;
+                    if title.replace(start..finish).is_some() {
+                        return None; // duplicate (including escaped) top-level name is ambiguous
+                    }
+                    at = finish;
+                } else {
+                    at = end;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    title
+}
+
 struct StackNameVersion {
     owner: crate::storage::OwnedPath,
     _file: fs::File,
     bytes: Vec<u8>,
     name: String,
+    title: std::ops::Range<usize>,
 }
 
 impl StackNameVersion {
@@ -2888,13 +2950,18 @@ impl StackNameVersion {
             return Err(duplicate_error("stack name changed while being read"));
         }
         owner.verify()?;
-        // Match the visible Gallery's existing fallback for a malformed
-        // name file, while keeping its literal bytes as the preimage.
-        let name = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|json| json.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| STACK.to_owned());
-        Ok(Self { owner, _file: file, bytes, name })
+        // A fallback label is only a projection, never a descriptor edit.
+        // Reject malformed/missing/ambiguous titles rather than recreating
+        // their file and erasing data that this version does not understand.
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| duplicate_error("stack descriptor is malformed"))?;
+        let name = json
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| duplicate_error("stack descriptor has no string title"))?
+            .to_owned();
+        let title = stack_title_range(&bytes).ok_or_else(|| duplicate_error("stack descriptor has no unique title"))?;
+        Ok(Self { owner, _file: file, bytes, name, title })
     }
 
     fn still_current(&self, stack: &OrderDirectory) -> std::io::Result<()> {
@@ -2998,7 +3065,9 @@ impl ArtworkStore {
         if name == offer.version.name {
             return Ok(());
         }
-        let bytes = serde_json::json!({ "name": name }).to_string();
+        let title = serde_json::to_vec(name).map_err(|_| duplicate_error("stack title cannot be encoded"))?;
+        let mut bytes = offer.version.bytes.clone();
+        drop(bytes.splice(offer.version.title.clone(), title));
         if bytes.len() as u64 > MAX_STACK_NAME_FILE {
             return Err(duplicate_error("stack name exceeds its admission limit"));
         }
@@ -3022,7 +3091,7 @@ impl ArtworkStore {
                 Mode::RUSR | Mode::WUSR,
             )?;
             let file = fs::File::from(fd);
-            let write = crate::storage::write_opened(&stack.pin.path.join(&temp), &file, bytes.as_bytes());
+            let write = crate::storage::write_opened(&stack.pin.path.join(&temp), &file, &bytes);
             #[cfg(test)]
             stack_rename_staged();
             let owned = || -> std::io::Result<bool> {
@@ -3044,7 +3113,7 @@ impl ArtworkStore {
             use std::io::Write as _;
             let temp = stack.pin.path.join(format!(".stack-rename-{}.tmp", fresh_name()));
             let mut file = crate::storage::create_new(&temp)?;
-            let written = file.write_all(bytes.as_bytes()).and_then(|()| file.sync_new(&temp));
+            let written = file.write_all(&bytes).and_then(|()| file.sync_new(&temp));
             let owned = file.owned_path(&temp)?;
             #[cfg(test)]
             stack_rename_staged();
@@ -6204,6 +6273,82 @@ mod tests {
         assert_eq!(fs::read(retained_stack.join(STACK_FILE)).unwrap(), title_bytes);
         drop((offer, newer, retry, before_swap));
         let _ = fs::remove_dir_all(retained_stack);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_stack_title_preserves_unknown_descriptor_fields_and_their_literal_bytes() {
+        let (root, store, dirs) = mixed_gallery();
+        let dir = &dirs["One"];
+        let at = Path::new(dir);
+        let marker = at.join(STACK_FILE);
+        let order = fs::read(at.join(ORDER_FILE)).unwrap();
+        // Exact escape spelling, fields, order, nested name, and a decimal
+        // which cannot round-trip through f64 must all survive the title edit.
+        let original = br#"{
+  "extension" : { "name":"nested", "precise":0.123456789012345678901, "strings":["}:", "\\\""] },
+  "\u006eame" : "One",
+  "future" : [false, {"brace":"{"}, null]
+}"#;
+        fs::write(&marker, original).unwrap();
+        let offer = store.capture_stack_rename(dir, "One").unwrap();
+        assert!(store.rename_stack_reviewed(&offer, " One "));
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        let replacement = "Gallery \"study\" \\ revised";
+        assert!(store.rename_stack_reviewed(&offer, replacement));
+        let expected =
+            std::str::from_utf8(original).unwrap().replace("\"One\"", &serde_json::to_string(replacement).unwrap());
+        assert_eq!(fs::read(&marker).unwrap(), expected.as_bytes());
+        let current = store.list(None).into_iter().find(|e| e.dir() == dir).unwrap();
+        assert!(
+            matches!(&current, GalleryEntry::Stack { name, artworks, .. } if name == replacement && artworks.len() == 2)
+        );
+        assert_eq!(fs::read(at.join(ORDER_FILE)).unwrap(), order);
+        drop(offer);
+
+        // Full's existing empty-stack policy treats any additional fields
+        // as unknown retained data, even after a reviewed title edit.
+        let empty = store.stack(vec![]);
+        let at = Path::new(&empty);
+        let marker = at.join(STACK_FILE);
+        fs::write(&marker, br#"{"name":"Stack","future":{"keep":true}}"#).unwrap();
+        let offer = store.capture_stack_rename(&empty, "Stack").unwrap();
+        assert!(store.rename_stack_reviewed(&offer, "Retained"));
+        let saved = fs::read(&marker).unwrap();
+        drop(offer);
+        assert!(!store.prune_empty_stack(at));
+        assert_eq!(fs::read(&marker).unwrap(), saved);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_stack_title_refuses_malformed_missing_and_ambiguous_descriptors() {
+        let (root, store, dirs) = mixed_gallery();
+        let dir = &dirs["One"];
+        let marker = Path::new(dir).join(STACK_FILE);
+        let original = fs::read(&marker).unwrap();
+        let order = fs::read(Path::new(dir).join(ORDER_FILE)).unwrap();
+        let offer = store.capture_stack_rename(dir, "One").unwrap();
+        for (damaged, visible) in [
+            (br#"{"name":"One","future":"#.as_slice(), "Stack"),
+            (br#"{"future":{"keep":true}}"#.as_slice(), "Stack"),
+            (br#"{"name":null,"future":3}"#.as_slice(), "Stack"),
+            (br#"["One", {"future":3}]"#.as_slice(), "Stack"),
+            (br#"{"name":"One","\u006eame":"Second","future":4}"#.as_slice(), "Second"),
+        ] {
+            fs::write(&marker, damaged).unwrap();
+            assert!(store.capture_stack_rename(dir, visible).is_none());
+            assert!(!store.rename_stack_reviewed(&offer, "Do not repair"));
+            store.rename_stack(dir.clone(), "Do not repair".into());
+            assert_eq!(fs::read(&marker).unwrap(), damaged);
+            assert_eq!(fs::read(Path::new(dir).join(ORDER_FILE)).unwrap(), order);
+        }
+        drop(offer);
+        // An actual restored valid marker can be intentionally edited.
+        fs::write(&marker, original).unwrap();
+        let offer = store.capture_stack_rename(dir, "One").unwrap();
+        assert!(store.rename_stack_reviewed(&offer, "Restored"));
+        drop(offer);
         let _ = fs::remove_dir_all(root);
     }
 
