@@ -142,7 +142,8 @@ fun CanvasInfo(vm: CanvasViewModel) {
     val about = remember(dir) { dir?.let { File(it, "about") } }
     val info = remember { vm.artworkInfo() }
     var page by remember { mutableIntStateOf(0) }
-    var name by remember { mutableStateOf(session.name()) }
+    val initialDisplayName = remember(session) { session.displayName() }
+    var name by remember(session) { mutableStateOf(initialDisplayName) }
     var author by remember { mutableStateOf(info?.author ?: "") }
     var photo by remember { mutableStateOf<ImageBitmap?>(about?.let { File(it, "photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
     var newPhoto by remember { mutableStateOf<android.net.Uri?>(null) }
@@ -177,7 +178,7 @@ fun CanvasInfo(vm: CanvasViewModel) {
             askProfile = true
             return
         }
-        vm.changeArtworkInfo(name, author)
+        vm.changeArtworkInfo(name.takeUnless { it == initialDisplayName }.orEmpty(), author)
         vm.keepAbout(newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } })
         if (profile != session.profile()) vm.changeProfile(profile)
         close()

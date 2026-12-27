@@ -485,7 +485,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         val rgb = listOf(((bg shr 16) and 255) / 255f, ((bg shr 8) and 255) / 255f, (bg and 255) / 255f)
         start(then = { timeLapse.setSettings(hex.vncvltvred.menrva.core.TimeLapseSettings(p.timeLapseResolution, p.timeLapseQuality, p.timeLapseHevc)) }) {
             val dir = newFolder()
-            val s = CanvasSession.newCustom(presetWidth(p).coerceAtLeast(1u), presetHeight(p).coerceAtLeast(1u), p.dpi, rgb, !p.backgroundHidden, tr("Untitled Artwork"))
+            val s = CanvasSession.newCustomUntitled(presetWidth(p).coerceAtLeast(1u), presetHeight(p).coerceAtLeast(1u), p.dpi, rgb, !p.backgroundHidden)
             s.setNewProfile(p.profile)
             s to dir
         }
@@ -1441,7 +1441,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun keepCanvasInfo(name: String, author: String, photo: ByteArray?, signature: List<List<Float>>, profile: String?) {
         val s = session ?: return
-        if (name.isNotBlank() && name.trim() != s.name()) s.setName(name.trim())
+        if (name.isNotBlank()) s.setName(name.trim())
         s.setAuthor(author)
         if (profile != null) {
             val from = s.profile()
@@ -2036,7 +2036,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /** Photo: a picture from the phone's photos made a new artwork, and opened. */
     fun importPhoto(uri: android.net.Uri) = start(failed = { tell(tr("This picture can't be opened.")) }) {
         val image = readPicture(getApplication<Application>(), uri) ?: error(tr("the picture can't be read"))
-        CanvasSession.fromImage(image, tr("Untitled Artwork")) to newFolder()
+        CanvasSession.fromImageUntitled(image) to newFolder()
     }
 
     /**
@@ -2083,13 +2083,13 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 else -> {}
             }
             val dir = newFolder()
-            val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null } ?: tr("Untitled Artwork")
+            val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null }
             val model = zip != null && hex.vncvltvred.menrva.core.unpackModelArtwork(zip.path, dir)
             val ok = model || when (importKind(name, context.contentResolver.getType(uri), head)) {
-                ImportKind.Psd -> copyIn(context, uri)?.let { f -> try { importPsdFile(f, dir, title) } finally { f.delete() } } ?: false
+                ImportKind.Psd -> copyIn(context, uri)?.let { f -> try { importPsdFile(f, dir, title.orEmpty()) } finally { f.delete() } } ?: false
                 ImportKind.Picture -> readPicture(context, uri)?.let { image ->
                     runCatching {
-                        CanvasSession.fromImage(image, title).use {
+                        (if (title == null) CanvasSession.fromImageUntitled(image) else CanvasSession.fromImage(image, title)).use {
                             it.prepareOffscreen()
                             it.save(dir)
                         }
@@ -2224,7 +2224,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun deleteArtworks(dirs: Collection<String>) {
         if (dirs.isEmpty()) return
-        val names = items.associate { it.dir to it.name }
+        val names = items.associate { it.dir to it.displayName }
         val all = dirs.toList()
         viewModelScope.launch {
             val started = System.currentTimeMillis()
@@ -2265,7 +2265,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
             alert = AlertShown(
-                tr("Restore the earlier version of “{0}”?", item.name),
+                tr("Restore the earlier version of “{0}”?", item.displayName),
                 tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
                 tr("Create copy"), danger = false,
                 onAct = { copyEarlierVersion(item, offer) },

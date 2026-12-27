@@ -719,7 +719,7 @@ fn ui_escape(ctx: &egui::Context) -> bool {
 
 /// The artwork's name, or "Untitled Artwork".
 fn title_of(session: &CanvasSession) -> String {
-    let name = session.name();
+    let name = session.display_name();
     if name.trim().is_empty() { tr("Untitled Artwork").to_owned() } else { name.trim().to_owned() }
 }
 

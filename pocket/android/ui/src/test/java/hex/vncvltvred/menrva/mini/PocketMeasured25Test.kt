@@ -240,7 +240,7 @@ class PocketMeasured25Test {
         assertTrue(worst601 >= 10)
     }
 
-    private fun artwork(dir: String) = GalleryArtwork(dir, dir, 2048u, 2048u, 1L, 0u)
+    private fun artwork(dir: String) = GalleryArtwork(dir, dir, false, 2048u, 2048u, 1L, 0u)
 
     /** erf, to 1.5e-7 (Abramowitz and Stegun 7.1.26). */
     private fun erf(x: Double): Double {

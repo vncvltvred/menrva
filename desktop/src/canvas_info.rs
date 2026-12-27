@@ -80,6 +80,7 @@ pub enum Ended {
 pub struct CanvasInfo {
     page: usize,
     name: String,
+    initial_display_name: String,
     author: String,
     /// The artwork's folder in the gallery, where About keeps its photo and signature.
     dir: Option<String>,
@@ -113,9 +114,11 @@ impl CanvasInfo {
         video: menrva_core::TimeLapseSettings,
     ) -> CanvasInfo {
         let info = session.artwork_info();
+        let initial_display_name = session.display_name();
         CanvasInfo {
             page: 0,
-            name: session.name(),
+            name: initial_display_name.clone(),
+            initial_display_name,
             author: info.author.clone(),
             signature: dir.clone().map(read_signature).unwrap_or_default(),
             dir,
@@ -141,7 +144,7 @@ impl CanvasInfo {
     /// Keeps what was changed: the name and author, and in the artwork's folder the photo and
     /// signature (each in the old one's place only once written whole).
     fn keep(&mut self, session: &CanvasSession) {
-        if !self.name.trim().is_empty() && self.name.trim() != session.name() {
+        if !self.name.trim().is_empty() && self.name != self.initial_display_name {
             session.set_name(self.name.clone());
         }
         session.set_author(self.author.clone());
@@ -792,6 +795,25 @@ mod native_profile_proof_tests {
             Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, needle)),
             _ => false,
         }
+    }
+
+    #[test]
+    fn unchanged_generated_title_draft_does_not_rename_on_author_only_done() {
+        let session = CanvasSession::new(8, 8);
+        let raw = session.name();
+        let mut info = CanvasInfo::new(&session, None, (0, 0), menrva_core::TimeLapseSettings::default());
+        // An already-open editor may retain its original localized display snapshot across a
+        // language switch. Merely saving the author does not turn that display into a raw name.
+        info.initial_display_name = "未命名作品".to_owned();
+        info.name = info.initial_display_name.clone();
+        info.author = "Someone".to_owned();
+        info.keep(&session);
+        assert_eq!(session.name(), raw);
+        assert_eq!(session.artwork_info().author, "Someone");
+        info.name = "模型: {0}".to_owned();
+        info.keep(&session);
+        assert_eq!(session.name(), "模型: {0}");
+        assert_eq!(session.display_name(), "模型: {0}");
     }
 
     #[test]

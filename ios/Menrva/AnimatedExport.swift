@@ -192,7 +192,7 @@ struct AnimatedExport: View {
     @State private var shown = 0
 
     private var title: String {
-        let name = model.session.name().trimmingCharacters(in: .whitespaces)
+        let name = model.session.displayName().trimmingCharacters(in: .whitespaces)
         return name.isEmpty ? tr("Untitled Artwork") : name
     }
 
@@ -477,7 +477,7 @@ struct ModelAnimatedExport: View {
     private var scene: ModelScene { model.scene }
 
     private var title: String {
-        let name = model.session.name().trimmingCharacters(in: .whitespaces)
+        let name = model.session.displayName().trimmingCharacters(in: .whitespaces)
         return name.isEmpty ? tr("Untitled Artwork") : name
     }
 

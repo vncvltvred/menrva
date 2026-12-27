@@ -3081,7 +3081,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val rgb = listOf(((p.background shr 16) and 255) / 255f, ((p.background shr 8) and 255) / 255f, (p.background and 255) / 255f)
         viewModelScope.launch {
             val s = withContext(Dispatchers.IO) {
-                CanvasSession.newCustom(p.width.toUInt(), p.height.toUInt(), p.dpi, rgb, !p.backgroundHidden, tr("Untitled Artwork")).also {
+                CanvasSession.newCustomUntitled(p.width.toUInt(), p.height.toUInt(), p.dpi, rgb, !p.backgroundHidden).also {
                     it.madeWithScreenTurned(screenTurns().toUInt())
                     it.setNewProfile(p.profile)
                     loadBrushes(it)
@@ -3282,7 +3282,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [newFromPicture], the artwork called [title] (an imported file's name). */
-    private suspend fun pictureArtwork(uri: android.net.Uri, title: String = tr("Untitled Artwork"), from: String = GALLERY_PICKER) {
+    private suspend fun pictureArtwork(uri: android.net.Uri, title: String? = null, from: String = GALLERY_PICKER) {
         // in Display P3 if the picture is, else in sRGB
         val p3 = withContext(Dispatchers.IO) { pictureIsP3(uri) }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, p3) }
@@ -3292,7 +3292,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val s = withContext(Dispatchers.IO) {
-            CanvasSession.fromImage(image, title).also {
+            (if (title == null) CanvasSession.fromImageUntitled(image) else CanvasSession.fromImage(image, title)).also {
                 if (p3) it.setNewProfile(hex.vncvltvred.menrva.gallery.CanvasPreset.P3)
                 loadBrushes(it)
             }
@@ -3687,7 +3687,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val files = picked.mapNotNull { (u, n) ->
                     runCatching { resolver.openInputStream(u)?.use { ModelFile(n, it.readBytes()) } }.getOrNull()
                 }
-                val artwork = (title ?: name.substringBeforeLast('.')).ifBlank { tr("Untitled Artwork") }
+                val artwork = (title ?: name.substringBeforeLast('.'))
                 CanvasSession.openModel(file, name, files, artwork, 0u)
                     .also(::loadModelTextures).also { loadBrushes(it) }
             }.onFailure {
@@ -3948,7 +3948,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
         } else {
             // named after its file, as a picture opened on the computer is
-            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null } ?: tr("Untitled Artwork"), from)
+            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null }, from)
         }
     }
 
@@ -4978,7 +4978,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Renames the artwork and sets its author, from Canvas information. */
     fun changeArtworkInfo(name: String, author: String) {
         val s = session ?: return
-        if (name.isNotBlank() && name.trim() != s.name()) s.setName(name.trim())
+        if (name.isNotBlank()) s.setName(name.trim())
         s.setAuthor(author)
     }
 
@@ -9230,7 +9230,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The artwork's name, or the name an unnamed one shows. */
-    fun artworkTitle(): String = session?.name()?.trim()?.takeIf { it.isNotEmpty() } ?: tr("Untitled Artwork")
+    fun artworkTitle(): String = session?.displayName()?.trim()?.takeIf { it.isNotEmpty() } ?: tr("Untitled Artwork")
 
     /** One animation export at a time: they write the same file. */
     private val animationExports = Mutex()

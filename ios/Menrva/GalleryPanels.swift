@@ -512,7 +512,7 @@ struct RenameArtwork: View {
         guard !finished else { return }
         finished = true
         let name = text.trimmingCharacters(in: .whitespaces)
-        onDone(name.isEmpty ? renaming.name : name)
+        onDone(text == renaming.name || name.isEmpty ? renaming.name : name)
     }
 
     /// The art fitted in its frame, centred across the screen.

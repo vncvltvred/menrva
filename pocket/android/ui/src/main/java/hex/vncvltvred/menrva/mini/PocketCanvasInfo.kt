@@ -276,7 +276,8 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
     val dir = (vm.screen as? PocketScreen.Canvas)?.dir
     val info = remember { session.artworkInfo() }
     var page by remember { mutableStateOf(InfoPage.About) }
-    var name by remember { mutableStateOf(session.name()) }
+    val initialDisplayName = remember(session) { session.displayName() }
+    var name by remember(session) { mutableStateOf(initialDisplayName) }
     var author by remember { mutableStateOf(info.author) }
     var profile by remember { mutableStateOf(session.profile()) }
     var photo by remember { mutableStateOf(dir?.let { File(it, "about/photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
@@ -352,7 +353,7 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
         }
         Box(Modifier.offset(doneX, safeTop)) {
             RoundButton(PcIcons.Tick, tr("Done"), size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
-                vm.keepCanvasInfo(name, author, newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } }, profile.takeIf { it != session.profile() })
+                vm.keepCanvasInfo(name.takeUnless { it == initialDisplayName }.orEmpty(), author, newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } }, profile.takeIf { it != session.profile() })
                 close()
             }
         }

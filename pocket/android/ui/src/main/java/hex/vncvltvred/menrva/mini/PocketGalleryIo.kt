@@ -266,7 +266,7 @@ fun GalleryPreview(items: List<GalleryItem>, close: () -> Unit) {
                 value = withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(item.thumbnail.path)?.asImageBitmap() }.getOrNull() }
             }
             Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                picture?.let { Image(it, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                picture?.let { Image(it, item.displayName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
             }
         }
     }

@@ -30,7 +30,10 @@ data class GalleryItem(
     val modifiedMs: Long,
     val artworks: List<GalleryItem> = emptyList(),
     val stack: Boolean = false,
+    val generatedUntitled: Boolean = false,
 ) {
+    val displayName: String get() = if (!isStack && generatedUntitled) tr("Untitled Artwork") else name
+
     val thumbnail: File get() = File(dir, "thumbnail.png")
 
     val isStack: Boolean get() = stack || artworks.isNotEmpty()
@@ -47,7 +50,7 @@ fun galleryItems(entries: List<GalleryEntry>): List<GalleryItem> = entries.map {
     }
 }
 
-private fun item(a: GalleryArtwork) = GalleryItem(a.dir, a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs)
+private fun item(a: GalleryArtwork) = GalleryItem(a.dir, a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, generatedUntitled = a.generatedUntitled)
 
 /** A stack's line under its name, as the phone writes it: "2 artworks". */
 fun stackCount(n: Int): String = if (n == 1) "1 artwork" else tr("{0} artworks", n)

@@ -561,7 +561,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                         }
                                     }
                                     Text(
-                                        a.name,
+                                        a.displayName,
                                         color = if (selecting && chosen) Color.White else Pc.GalleryText,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -773,7 +773,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         }
         FadingValue(renaming, Motion.renameFade()) { a, shown ->
             RenameArtwork(a, vm.galleryVersion, vm.thumbAt[a.dir.name], closing = renaming == null, shown = shown) { name ->
-                if (name != a.name) vm.renameArtwork(a, name)
+                if (name != null) vm.renameArtwork(a, name)
                 renaming = null
             }
         }
@@ -784,8 +784,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 renamingStack = null
                 return@FadingValue
             }
-            RenameArtwork(top.copy(name = st.name), vm.galleryVersion, vm.thumbAt[top.dir.name], closing = renamingStack == null, shown = shown) { name ->
-                if (name != st.name) vm.renameStack(st, name)
+            RenameArtwork(top.copy(name = st.name, generatedUntitled = false), vm.galleryVersion, vm.thumbAt[top.dir.name], closing = renamingStack == null, shown = shown) { name ->
+                if (name != null) vm.renameStack(st, name)
                 renamingStack = null
             }
         }
@@ -827,7 +827,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
 
     Alert(
         earlierCopy,
-        title = { (a, _) -> tr("Restore the earlier version of “{0}”?", a.name) },
+        title = { (a, _) -> tr("Restore the earlier version of “{0}”?", a.displayName) },
         message = { (_, offer) ->
             val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
             tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date)
@@ -868,7 +868,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
     )
     Alert(
         deleting,
-        title = { a -> tr("Delete “{0}”?", a.name) },
+        title = { a -> tr("Delete “{0}”?", a.displayName) },
         message = { tr("This can't be undone.") },
         action = tr("Delete"),
         icon = PcIcons.Trash,
@@ -1093,7 +1093,7 @@ private val RenameFieldFill = Color(0x14FFFFFF)
  * with the name and fades away ([closing], [shown]).
  */
 @Composable
-private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.geometry.Rect?, closing: Boolean, shown: Float, onDone: (String) -> Unit) {
+private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.geometry.Rect?, closing: Boolean, shown: Float, onDone: (String?) -> Unit) {
     // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
     // so a canvas of another colour never flashes white
     val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
@@ -1101,7 +1101,8 @@ private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.ge
         if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
         value = decoded ?: value
     }
-    var text by remember(a) { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(a.name, androidx.compose.ui.text.TextRange(0, a.name.length))) }
+    val initialDisplayName = remember(a) { a.displayName }
+    var text by remember(a) { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(initialDisplayName, androidx.compose.ui.text.TextRange(0, initialDisplayName.length))) }
     val rise = remember(a) { androidx.compose.animation.core.Animatable(if (from == null) 1f else 0f) }
     LaunchedEffect(a) { rise.animateTo(1f, Motion.renameRise()) }
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -1112,7 +1113,7 @@ private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.ge
     fun finish() {
         if (done) return
         done = true
-        onDone(text.text.trim().ifEmpty { a.name })
+        onDone(text.text.trim().takeIf { it.isNotEmpty() && text.text != initialDisplayName })
     }
     BackHandler(enabled = !closing) { finish() }
     val ratio = a.ratio
@@ -1658,7 +1659,7 @@ private fun PinchOpeningOverlay(o: PinchOpening, version: Int, done: (Boolean) -
                 .size(with(density) { rect.width.toDp() }, with(density) { rect.height.toDp() })
                 .clip(RoundedCornerShape(8.dp * (1f - near))),
         ) {
-            image?.let { ThumbnailImage(it, o.artwork.name, ContentScale.FillBounds) }
+            image?.let { ThumbnailImage(it, o.artwork.displayName, ContentScale.FillBounds) }
         }
     }
 }
@@ -1725,7 +1726,7 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
             }
         }
         // (the thumbnail enlarged smoothly while the artwork is drawn, not in squares)
-        (frame ?: sharp ?: image)?.let { ThumbnailImage(it, a.name, ContentScale.Fit, smooth = it === image && previewLoads(a, box)) }
+        (frame ?: sharp ?: image)?.let { ThumbnailImage(it, a.displayName, ContentScale.Fit, smooth = it === image && previewLoads(a, box)) }
         androidx.compose.animation.AnimatedVisibility(controls, Modifier.fillMaxSize(), enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
             Box(Modifier.fillMaxSize()) {
                 // a light disc with a black cross, 41 in from the top right
@@ -1917,7 +1918,7 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
             .background(if (image == null) Color.White else Pc.GalleryBackground)
             .border(1.dp, ThumbRim, RoundedCornerShape(8.dp)),
     ) {
-        image?.let { ThumbnailImage(it, a.name, ContentScale.FillBounds) }
+        image?.let { ThumbnailImage(it, a.displayName, ContentScale.FillBounds) }
         // blue while an artwork dragged over it would be stacked with it
         if (wash) Box(Modifier.matchParentSize().background(DropWash))
         // the marks fade in as Select starts, and out as it ends

@@ -9,8 +9,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PocketScreensTest {
-    private fun artwork(dir: String, name: String = dir, width: UInt = 1080u, height: UInt = 2340u, modified: Long = 1L) =
-        GalleryArtwork(dir, name, width, height, modified, 0u)
+    private fun artwork(dir: String, name: String = dir, width: UInt = 1080u, height: UInt = 2340u, modified: Long = 1L, generatedUntitled: Boolean = false) =
+        GalleryArtwork(dir, name, generatedUntitled, width, height, modified, 0u)
+
+    @Test
+    fun generatedGalleryTitleIsDisplayOnlyAndAuthoredTwinKeepsItsWords() {
+        val raw = "未命名作品"
+        val entries = listOf(
+            GalleryEntry.Artwork(artwork("/generated", raw, generatedUntitled = true)),
+            GalleryEntry.Artwork(artwork("/authored", raw)),
+            GalleryEntry.Stack("/stack", raw, listOf(artwork("/stack/child", raw, generatedUntitled = true)))
+        )
+        val (a, b, stack) = galleryItems(entries)
+        assertEquals(raw, a.name)
+        assertEquals(raw, b.name)
+        assertEquals(hex.vncvltvred.menrva.tr("Untitled Artwork"), a.displayName)
+        assertEquals(raw, b.displayName)
+        assertEquals(raw, stack.displayName)
+        assertEquals(sharedArtworkName(a.name), sharedArtworkName(b.name))
+    }
 
     @Test
     fun backGoesFromTheCanvasToTheGalleryAndFromTheGalleryOut() {

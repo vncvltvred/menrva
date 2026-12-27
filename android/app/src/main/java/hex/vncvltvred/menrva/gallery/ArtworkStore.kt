@@ -1,6 +1,7 @@
 package hex.vncvltvred.menrva.gallery
 
 import hex.vncvltvred.menrva.canvas.TimeLapseSettings
+import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
 import java.io.File
 import hex.vncvltvred.menrva.core.ArtworkStore as CoreArtworkStore
@@ -10,6 +11,7 @@ import hex.vncvltvred.menrva.core.GalleryEntry as CoreGalleryEntry
 sealed interface GalleryEntry {
     val dir: File
     val name: String
+    val displayName: String get() = name
     val modified: Long
 }
 
@@ -17,7 +19,10 @@ sealed interface GalleryEntry {
  * A saved artwork: its folder (see the native library's `project.rs` for what is inside), and how
  * many quarter turns clockwise it shows turned by, as its canvas was left.
  */
-data class Artwork(override val dir: File, override val name: String, val width: Int, val height: Int, override val modified: Long, val turns: Int = 0) : GalleryEntry {
+data class Artwork(override val dir: File, override val name: String, val width: Int, val height: Int, override val modified: Long, val turns: Int = 0, val generatedUntitled: Boolean = false) : GalleryEntry {
+    /** The interface's title; the raw name still owns export and plugin filenames. */
+    override val displayName: String get() = if (generatedUntitled) tr("Untitled Artwork") else name
+
     /** Its thumbnail, turned as it shows. */
     val thumbnail: File get() = File(dir, "thumbnail.png")
 
@@ -133,7 +138,7 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
         is Stack -> CoreGalleryEntry.Stack(e.dir.path, e.name, e.artworks.map(::core))
     }
 
-    private fun core(a: Artwork) = GalleryArtwork(a.dir.path, a.name, a.width.toUInt(), a.height.toUInt(), a.modified, a.turns.toUInt())
+    private fun core(a: Artwork) = GalleryArtwork(a.dir.path, a.name, a.generatedUntitled, a.width.toUInt(), a.height.toUInt(), a.modified, a.turns.toUInt())
 
     /** Puts artworks the gallery can't show in a new stack, Recovered Artworks; how many it found. */
     fun recoverLost(): Int = core.recoverLostArtworks().toInt()
@@ -143,7 +148,7 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
 
     fun renameStack(s: Stack, name: String) = core.renameStack(s.dir.path, name)
 
-    private fun artwork(a: GalleryArtwork) = Artwork(File(a.dir), a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, a.turns.toInt())
+    private fun artwork(a: GalleryArtwork) = Artwork(File(a.dir), a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, a.turns.toInt(), a.generatedUntitled)
 
     private fun entry(e: CoreGalleryEntry): GalleryEntry = when (e) {
         is CoreGalleryEntry.Artwork -> artwork(e.artwork)

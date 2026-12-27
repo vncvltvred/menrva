@@ -1531,7 +1531,7 @@ impl App {
         };
         let edits = session.edits();
         let saved = edits == self.ui.saved_edits || session.edits_saved() == Some(edits);
-        if let Some(title) = self.title.follow(&session.name(), saved, Instant::now()) {
+        if let Some(title) = self.title.follow(&session.display_name(), saved, Instant::now()) {
             screen.window.set_title(&title);
         }
     }
@@ -1679,10 +1679,7 @@ impl App {
             // the picture on the system's clipboard as an artwork its size, as a picture file makes one
             Some(gallery::Asked::Clipboard(picture, folder)) => {
                 if !busy {
-                    let session = CanvasSession::from_image(
-                        Arc::unwrap_or_clone(picture),
-                        menrva_core::tr("Untitled Artwork").into(),
-                    );
+                    let session = CanvasSession::from_image_untitled(Arc::unwrap_or_clone(picture));
                     let dir = self.gallery.store.new_folder(folder);
                     self.open_artwork(session, dir);
                     self.ui.started_new();

@@ -107,16 +107,17 @@ const GROUP: &str = "Artworks";
 struct Swiped {
     dir: String,
     name: String,
+    display_name: String,
     artworks: Vec<GalleryArtwork>,
 }
 
 impl Swiped {
     fn artwork(a: &GalleryArtwork) -> Swiped {
-        Swiped { dir: a.dir.clone(), name: a.name.clone(), artworks: vec![a.clone()] }
+        Swiped { dir: a.dir.clone(), name: a.name.clone(), display_name: a.display_name(), artworks: vec![a.clone()] }
     }
 
     fn stack(dir: &str, name: &str, artworks: &[GalleryArtwork]) -> Swiped {
-        Swiped { dir: dir.to_owned(), name: name.to_owned(), artworks: artworks.to_vec() }
+        Swiped { dir: dir.to_owned(), name: name.to_owned(), display_name: name.to_owned(), artworks: artworks.to_vec() }
     }
 }
 
@@ -307,7 +308,7 @@ pub struct Gallery {
     /// An artwork lifted and dragged out past the window's edge.
     dragged_out: Option<GalleryArtwork>,
     /// The artwork being renamed, its name as typed, and whether its field has had the focus.
-    renaming: Option<(GalleryArtwork, String, bool)>,
+    renaming: Option<(GalleryArtwork, String, bool, String)>,
     /// The stack being renamed instead (its folder), shown as its top artwork under its name.
     renaming_stack: Option<String>,
     /// When the renaming began (its picture rising from its cell), and one just done, fading
@@ -1126,7 +1127,7 @@ impl Gallery {
     }
 
     fn rename(&mut self, ctx: &egui::Context, screen: Rect) {
-        let Some((a, mut name, mut focused)) = self.renaming.take() else { return };
+        let Some((a, mut name, mut focused, initial)) = self.renaming.take() else { return };
         let mut done = false;
         // the picture rises from its cell to the top (0.3 s), the field showing as it comes
         let since = *self.rename_since.get_or_insert_with(Instant::now);
@@ -1173,16 +1174,18 @@ impl Gallery {
             }
         });
         if done {
-            let kept = if name.trim().is_empty() { a.name.clone() } else { name.trim().to_owned() };
+            let edited = name != initial && !name.trim().is_empty();
+            let kept = if edited { name.trim().to_owned() } else { initial.clone() };
             self.rename_since = None;
             self.rename_fading = Some((a.clone(), kept.clone(), Instant::now()));
             match self.renaming_stack.take() {
                 Some(stack) => self.store.rename_stack(stack, kept),
-                None => self.store.rename(a.dir, kept),
+                None if edited => self.store.rename(a.dir, kept),
+                None => {},
             }
             self.refresh();
         } else {
-            self.renaming = Some((a, name, focused));
+            self.renaming = Some((a, name, focused, initial));
         }
     }
 
@@ -1676,7 +1679,8 @@ impl Gallery {
                             if tapped && self.swiped.is_some() {
                                 self.swiped = None;
                             } else if tapped && on_name && !self.selecting {
-                                self.renaming = Some((artwork.clone(), artwork.name.clone(), false));
+                                let initial = artwork.display_name();
+                                self.renaming = Some((artwork.clone(), initial.clone(), false, initial));
                                 self.renaming_stack = None;
                             } else if tapped && self.selecting {
                                 self.toggle_pick(&artwork.dir);
@@ -1721,7 +1725,7 @@ impl Gallery {
                                 && let Some(top) = artworks.first()
                             {
                                 let shown = GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
-                                self.renaming = Some((shown, name.clone(), false));
+                                self.renaming = Some((shown, name.clone(), false, name.clone()));
                                 self.renaming_stack = Some(dir.clone());
                             } else if tapped && self.selecting {
                                 // selecting, a tap picks it (or lets it go), as an artwork's
@@ -1978,7 +1982,7 @@ impl Gallery {
         { return; }
         let Some(at) = self.store.previous_version_at(artwork.dir.clone()) else { return };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let (title, message) = restore_said(&artwork.name, u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
+        let (title, message) = restore_said(&artwork.display_name(), u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
         self.swiped = None;
         self.restoring = Some(artwork.dir.clone());
         self.restore_alert.ask(crate::alert::Asking {
@@ -2209,7 +2213,7 @@ impl Gallery {
                         self.swiped = None;
                         self.deleting = Some(on.dir.clone());
                         self.delete_offer = self.capture_delete(vec![on.dir.clone()]);
-                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.name)]);
+                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.display_name)]);
                         // what goes with it, and where (the system's trash), as Select's Delete says
                         let message = self.pick_of(vec![on.dir.clone()]).delete_message;
                         self.alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
@@ -2439,7 +2443,7 @@ impl Gallery {
         let root = self.store.root();
         dirs.into_iter().map(|dir| match self.entries.iter().find(|e| entry_dir(e) == dir) {
             Some(GalleryEntry::Artwork { artwork }) =>
-                crate::trash::Doomed::capture(std::path::Path::new(&root), dir, artwork.name.clone(), false),
+                crate::trash::Doomed::capture(std::path::Path::new(&root), dir, artwork.display_name(), false),
             Some(GalleryEntry::Stack { name, .. }) =>
                 crate::trash::Doomed::capture(std::path::Path::new(&root), dir, name.clone(), true),
             None => crate::trash::Doomed::unavailable(dir),
@@ -2666,7 +2670,7 @@ impl Gallery {
         let chosen = self.picked.contains(&a.dir);
         self.select_mark(ui, picture, chosen);
         let ink = if self.selecting && chosen { Color32::WHITE } else { argb(TEXT) };
-        let name = one_line(ui, &a.name, 13.0, Weight::SemiBold, ink, frame.width());
+        let name = one_line(ui, &a.display_name(), 13.0, Weight::SemiBold, ink, frame.width());
         let at = pos2(cell.center().x - name.size().x / 2.0, frame.bottom() + 12.0);
         crate::look::draw_layout(ui.painter(), at, name.clone(), Color32::WHITE);
         let size = format!("{} \u{d7} {}px", a.width, a.height);

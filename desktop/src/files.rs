@@ -919,8 +919,7 @@ fn open_model(path: &Path, picked: &[PathBuf]) -> Result<Arc<CanvasSession>, Str
         Ok(ModelFile{name,bytes})
     }).collect::<Result<Vec<_>,String>>()?;
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|n| !n.trim().is_empty());
-    let name = name.unwrap_or_else(|| tr("Untitled Artwork").to_owned());
-    let session = CanvasSession::open_model(bytes, file_name(path), files, name, 0).map_err(|e| e.to_string())?;
+    let session = CanvasSession::open_model(bytes, file_name(path), files, name.unwrap_or_default(), 0).map_err(|e| e.to_string())?;
     session.load_model_textures();
     Ok(session)
 }

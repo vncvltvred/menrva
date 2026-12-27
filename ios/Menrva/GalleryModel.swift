@@ -24,6 +24,9 @@ private let srgbName = "sRGB IEC61966-2.1"
 private let p3Name = "Display P3"
 
 extension GalleryArtwork {
+    /// Only generated title provenance follows the locale; raw name still owns filenames.
+    var displayName: String { generatedUntitled ? tr("Untitled Artwork") : name }
+
     /// Its width over its height as the gallery shows it: turned as its canvas was left (its
     /// thumbnail is kept so), on its side the other way.
     var shownRatio: CGFloat {
@@ -457,9 +460,9 @@ final class GalleryModel {
     /// A new artwork made as preset `p` says.
     func newCanvas(_ p: CanvasPreset) {
         let rgb = [(p.background >> 16) & 255, (p.background >> 8) & 255, p.background & 255].map { Float($0) / 255 }
-        let session = CanvasSession.newCustom(
+        let session = CanvasSession.newCustomUntitled(
             width: presetWidth(preset: p), height: presetHeight(preset: p), dpi: p.dpi, background: rgb,
-            backgroundVisible: !p.backgroundHidden, name: tr("Untitled Artwork")
+            backgroundVisible: !p.backgroundHidden
         )
         session.madeWithScreenTurned(turns: Self.screenTurns())
         _ = session.setNewProfile(name: p.profile)
@@ -567,9 +570,10 @@ final class GalleryModel {
         return (ThumbnailImage(width: UInt32(width), height: UInt32(height), rgba: Data(pixels)), p3)
     }
 
-    private static func session(of data: Data, title: String) -> CanvasSession? {
+    private static func session(of data: Data, title: String?) -> CanvasSession? {
         guard let decoded = decode(data) else { return nil }
-        let session = CanvasSession.fromImage(image: decoded.image, name: title)
+        let session = title.map { CanvasSession.fromImage(image: decoded.image, name: $0) }
+            ?? CanvasSession.fromImageUntitled(image: decoded.image)
         if decoded.p3 {
             _ = session.setNewProfile(name: p3Name)
         }
@@ -615,7 +619,7 @@ final class GalleryModel {
         }
         let dir = Gallery.store.newFolder(folder: destination)
         work.async { [weak self] in
-            let session = onBigStack { Self.session(of: data, title: tr("Untitled Artwork")) }
+            let session = onBigStack { Self.session(of: data, title: nil) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let session {
@@ -865,7 +869,7 @@ final class GalleryModel {
         } catch {
             return .failed(tr("This file couldn't be read."), reason: ImportProblem.reason(error))
         }
-        guard let session = Self.session(of: data, title: title.isEmpty ? tr("Untitled Artwork") : title) else {
+        guard let session = Self.session(of: data, title: title.isEmpty ? nil : title) else {
             // its first bytes, when they are letters, say what it may be
             let plain = !tag.isEmpty && tag.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value < 0x7F }
             let begins = plain ? " (it begins \"\(tag)\")" : ""
@@ -887,7 +891,7 @@ final class GalleryModel {
         let artwork = (title ?? (name as NSString).deletingPathExtension).trimmingCharacters(in: .whitespaces)
         do {
             let session = try CanvasSession.openModel(
-                file: bytes, fileName: name, files: files, name: artwork.isEmpty ? tr("Untitled Artwork") : artwork, textureSize: 0
+                file: bytes, fileName: name, files: files, name: artwork, textureSize: 0
             )
             _ = session.loadModelTextures()
             return .picture(session)

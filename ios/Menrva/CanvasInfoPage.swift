@@ -152,6 +152,7 @@ struct CanvasInfoPage: View {
 
     @State private var page = 0
     @State private var name: String
+    @State private var initialDisplayName: String
     @State private var author: String
     @State private var photo: UIImage?
     /// A photo picked, kept on Done.
@@ -172,7 +173,9 @@ struct CanvasInfoPage: View {
         let session = model.session
         let about = session.artworkInfo()
         info = about
-        _name = State(initialValue: session.name())
+        let initial = session.displayName()
+        _initialDisplayName = State(initialValue: initial)
+        _name = State(initialValue: initial)
         _author = State(initialValue: about.author)
         _profile = State(initialValue: session.profile())
         let folder = model.dir as NSString
@@ -199,7 +202,7 @@ struct CanvasInfoPage: View {
             return
         }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty, trimmed != session.name() {
+        if !trimmed.isEmpty, name != initialDisplayName {
             _ = session.setName(name: trimmed)
         }
         session.setAuthor(name: author)

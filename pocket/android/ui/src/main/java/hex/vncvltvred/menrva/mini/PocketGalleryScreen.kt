@@ -727,7 +727,7 @@ private fun GalleryCell(
         }
         if (look.menu) SwipeMenu(swipeActions, shareAt, onEarlier)
         Column(Modifier.fillMaxWidth().offset(y = grid.nameTop - 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(item.name, color = labels, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(item.displayName, color = labels, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(if (item.isStack) stackCount(item.artworks.size) else "${item.width} × ${item.height}px", color = if (look.ghost || look.menu) labels else c.gallerySize, fontSize = 10.5.sp, maxLines = 1)
         }
     }
@@ -789,7 +789,7 @@ private fun Thumbnail(item: GalleryItem) {
         value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(item.thumbnail.path)?.asImageBitmap() }
     }
     Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.White)) {
-        picture?.let { Image(it, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+        picture?.let { Image(it, item.displayName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     }
 }
 

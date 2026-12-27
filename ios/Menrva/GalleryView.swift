@@ -276,7 +276,7 @@ struct GalleryView: View {
         } else if selecting {
             toggle(a.dir)
         } else if y > cell.nameTop {
-            renaming = Renaming(id: a.dir, name: a.name, shown: a, stack: false)
+            renaming = Renaming(id: a.dir, name: a.displayName, shown: a, stack: false)
         } else {
             model.open(a)
         }
@@ -370,7 +370,7 @@ struct GalleryView: View {
         .contentShape(Rectangle())
         .onTapGesture { location in tapped(a, at: location.y, cell: cell) }
         .simultaneousGesture(swipe(a.dir))
-        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: a.name,
+        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: a.displayName,
             id: "pocket.gallery.artwork", isSelected: selecting && chosen, activate: { tapped(a, at: 0, cell: cell) }))
     }
 
@@ -679,7 +679,7 @@ struct GalleryView: View {
             content: earlierCopy.map { p in
                 let date = Date(timeIntervalSince1970: Double(p.offer.keptMs) / 1000).formatted(date: .abbreviated, time: .shortened)
                 return AlertContent(
-                    title: tr("Restore the earlier version of “{0}”?", p.artwork.name),
+                    title: tr("Restore the earlier version of “{0}”?", p.artwork.displayName),
                     message: tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
                     action: tr("Create copy"), destructive: false
                 )
@@ -692,7 +692,7 @@ struct GalleryView: View {
         )
         galleryAlert(
             content: deleting.map {
-                AlertContent(title: tr("Delete “{0}”?", $0.name), message: tr("This can't be undone."), action: tr("Delete"), icon: PcIcons.trash)
+                AlertContent(title: tr("Delete “{0}”?", $0.displayName), message: tr("This can't be undone."), action: tr("Delete"), icon: PcIcons.trash)
             },
             onCancel: { deleting = nil },
             onAction: {
@@ -1091,7 +1091,7 @@ struct GalleryView: View {
                 selecting = true
                 sharing = GalleryShare(artworks: model.artworks, from: nil)
             case "gallery-rename":
-                renaming = first.map { Renaming(id: $0.dir, name: $0.name, shown: $0, stack: false) }
+                renaming = first.map { Renaming(id: $0.dir, name: $0.displayName, shown: $0, stack: false) }
             case "gallery-custom", "gallery-custom-colour":
                 model.openCustom()
             case "gallery-more":
@@ -1485,7 +1485,7 @@ private struct ArtworkCell: View {
                 .scaleEffect(lift)
                 .padding(.top, cell.top)
             // as measured: bold 12 (13 semibold reads wider and lighter than the iPad's)
-            Text(verbatim: artwork.name)
+            Text(verbatim: artwork.displayName)
                 .font(.system(size: cell.nameFont, weight: .bold))
                 .foregroundStyle(chosen == true ? Color.white : Pc.galleryText)
                 .lineLimit(1)
