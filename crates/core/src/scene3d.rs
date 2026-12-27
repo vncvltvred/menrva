@@ -272,6 +272,27 @@ impl TextureSet {
     }
 }
 
+/// An actual rendered layer's identity, not a revision of the channel selected in the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelChannelThumbnailVersion {
+    pub canvas: u64,
+    pub pixels: u64,
+}
+
+/// A material tile's current owner. Pending is never a rendered picture receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelChannelThumbnailSource {
+    Missing,
+    Pending(Option<ModelChannelThumbnailVersion>),
+    Rendered(ModelChannelThumbnailVersion),
+}
+
+impl ModelChannelThumbnailVersion {
+    fn of(canvas: &Canvas, id: LayerId) -> Self {
+        Self { canvas: canvas.id(), pixels: canvas.layer_version(id) }
+    }
+}
+
 /// Whether a stroke laying down `amount` (0..1) leaves a texel of `value` as it is: the same
 /// value, and one a byte holds exactly (so the texel, the material's own value, is the same).
 fn same_texel(amount: f32, value: f32) -> bool {
@@ -2479,6 +2500,158 @@ impl State {
     }
 }
 
+impl State {
+    fn model_thumbnail_idle(&self) -> bool {
+        self.thumbnail_state_idle()
+            && self.scene.as_ref().is_some_and(|scene| !scene.stroking && !scene.ending && scene.placing.is_none())
+    }
+
+    fn model_channel_thumbnail_source(&self, part: usize, channel: usize, id: LayerId) -> ModelChannelThumbnailSource {
+        use ModelChannelThumbnailSource as Source;
+        let Some(scene) = self.scene.as_ref().filter(|scene| scene.current == part) else { return Source::Missing };
+        if channel > 2 || self.doc.layer(id).is_none_or(|l| l.kind == LayerKind::Group) {
+            return Source::Missing;
+        }
+        let (doc, canvas) = if channel == scene.channel {
+            (&self.doc, self.canvas.as_deref())
+        } else {
+            let set = if channel == 0 {
+                scene.sets.get(part).and_then(Option::as_ref)
+            } else {
+                scene.channels.get(part).and_then(|pair| pair[channel - 1].as_ref())
+            };
+            let Some(set) = set else { return Source::Missing };
+            (&set.doc, set.canvas.as_deref())
+        };
+        if doc.layer(id).is_none_or(|l| l.kind == LayerKind::Group) {
+            return Source::Missing;
+        }
+        let Some(canvas) = canvas else { return Source::Pending(None) };
+        let version = ModelChannelThumbnailVersion::of(canvas, id);
+        if canvas.layer_put_pending(Some(id)) || canvas.relaying() || canvas.catching_up() || canvas.lays_over_frames()
+        {
+            Source::Pending(Some(version))
+        } else {
+            Source::Rendered(version)
+        }
+    }
+
+    /// Take no new channel slot if absent. Only an admitted read may make a waiting canvas.
+    fn model_channel_thumbnail_canvas(
+        &mut self,
+        part: usize,
+        channel: usize,
+        id: LayerId,
+        make: bool,
+    ) -> Option<(&Gpu, &mut Canvas, &mut Document)> {
+        let gpu = self.gpu.as_ref()?;
+        let scene = self.scene.as_mut().filter(|scene| scene.current == part)?;
+        if channel > 2 || self.doc.layer(id).is_none_or(|l| l.kind == LayerKind::Group) {
+            return None;
+        }
+        if channel == scene.channel {
+            return Some((gpu, self.canvas.as_deref_mut()?, &mut self.doc));
+        }
+        let stroke = make.then(|| scene.stroke(gpu, channel != 0));
+        let set = if channel == 0 {
+            scene.sets.get_mut(part)?.as_mut()?
+        } else {
+            scene.channels.get_mut(part)?[channel - 1].as_mut()?
+        };
+        if set.doc.layer(id).is_none_or(|l| l.kind == LayerKind::Group) {
+            return None;
+        }
+        if let Some(stroke) = stroke {
+            set_canvas(gpu, set, &stroke).ok()?;
+        }
+        Some((gpu, set.canvas.as_deref_mut()?, &mut set.doc))
+    }
+}
+
+impl CanvasSession {
+    /// The desktop material tray's three exact owners. This is a cheap, non-blocking
+    /// snapshot, not a render or a readback. A queued upload is Pending until rendered.
+    pub fn desktop_channel_thumbnail_sources(&self, part: u32, id: u64) -> Option<[ModelChannelThumbnailSource; 3]> {
+        if self.laying_stroke() {
+            return None;
+        }
+        let st = self.shared.try_lock()?;
+        if !st.model_thumbnail_idle() || st.scene.as_ref()?.current != part as usize {
+            return None;
+        }
+        Some(std::array::from_fn(|channel| st.model_channel_thumbnail_source(part as usize, channel, LayerId(id))))
+    }
+
+    /// Read one admitted material tile, returning the exact Canvas/layer version of its
+    /// bytes. Like the ordinary layer thumbnail, both GPU read waits leave the state
+    /// unlocked; a changed owner/version between its coarse and fine copy is refused.
+    pub fn desktop_channel_layer_thumbnail(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        max_side: u32,
+        source: ModelChannelThumbnailSource,
+    ) -> Option<(ModelChannelThumbnailVersion, crate::layers::ThumbnailImage)> {
+        use ModelChannelThumbnailSource as Source;
+        if source == Source::Missing || self.laying_stroke() {
+            return None;
+        }
+        let (part, channel, id) = (part as usize, channel as usize, LayerId(id));
+        let queue = {
+            let st = self.shared.try_lock()?;
+            if !st.model_thumbnail_idle() || st.model_channel_thumbnail_source(part, channel, id) != source {
+                return None;
+            }
+            st.gpu.as_ref()?.queue.clone()
+        };
+        queue.catch_up();
+        if self.laying_stroke() {
+            return None;
+        }
+        let (version, first) = {
+            let mut st = self.shared.try_lock()?;
+            if !st.model_thumbnail_idle() || st.model_channel_thumbnail_source(part, channel, id) != source {
+                return None;
+            }
+            let (gpu, canvas, doc) = st.model_channel_thumbnail_canvas(part, channel, id, true)?;
+            let first = canvas.start_layer_thumbnail(gpu, doc, id, max_side).ok()?;
+            if canvas.layer_put_pending(Some(id))
+                || canvas.relaying()
+                || canvas.catching_up()
+                || canvas.lays_over_frames()
+            {
+                return None;
+            }
+            (ModelChannelThumbnailVersion::of(canvas, id), first)
+        };
+        let thumbnail = match first {
+            menrva_gpu::LayerThumbnailStep::Ready(thumbnail) => thumbnail,
+            menrva_gpu::LayerThumbnailStep::Coarse { pending, mask } => {
+                let coarse = pending.pixels().ok()?;
+                if self.laying_stroke() {
+                    return None;
+                }
+                let fine = {
+                    let mut st = self.shared.try_lock()?;
+                    if !st.model_thumbnail_idle()
+                        || st.model_channel_thumbnail_source(part, channel, id) != Source::Rendered(version)
+                    {
+                        return None;
+                    }
+                    let (gpu, canvas, _) = st.model_channel_thumbnail_canvas(part, channel, id, false)?;
+                    canvas.start_layer_thumbnail_fine(gpu, id, &coarse, mask, max_side).ok()?
+                };
+                fine.pixels().ok()?
+            }
+        };
+        Some((
+            version,
+            crate::layers::ThumbnailImage { width: thumbnail.width, height: thumbnail.height, rgba: thumbnail.rgba },
+        ))
+    }
+}
+
 /// A waiting texture set's picture, drawn now (its canvas made first, drawing in `stroke`, if
 /// the model hasn't been drawn since it was opened). An exact matching topology can use the
 /// shared visual layer settings without switching to it, altering its document or taking steps.
@@ -4033,6 +4206,12 @@ impl State {
                     if let TextureSet { canvas: Some(c), doc, .. } = set {
                         c.render(gpu, doc, None);
                     }
+                } else if let TextureSet { canvas: Some(c), doc, .. } = set
+                    && c.layer_put_pending(None)
+                {
+                    // An explicit texture replacement on a waiting owner must reach its
+                    // real composite and layer version even if no channel tile is chosen.
+                    c.render(gpu, doc, None);
                 }
             }
         }
@@ -6664,6 +6843,63 @@ f 1/1 2/2",
         }
         assert_eq!((again.texture_set(), again.model_channel(), again.active_submeshes(), again.edits()), before);
         assert_eq!(again.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_waiting_channel_thumbnail_receipts_identify_pending_upload_and_rendered_owner() {
+        use super::ModelChannelThumbnailSource as Source;
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+        let raw: [Vec<u8>; 3] =
+            [[22, 77, 118, 255], [43, 43, 43, 255], [151, 151, 151, 255]].map(|p| p.repeat(64 * 64));
+        for (k, rgba) in raw.iter().enumerate() {
+            assert!(s.set_model_texture(0, k as u32, rgba.clone()));
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL THUMBNAIL OWNER GPU");
+        }
+        frame(&s, 200);
+        let base = s.shared.lock().doc.current().0;
+        let sources = || s.desktop_channel_thumbnail_sources(0, base).unwrap();
+        let initial = sources();
+        let version = |source| match source {
+            Source::Rendered(version) => version,
+            _ => panic!("expected actual rendered channel"),
+        };
+        let stamps = initial.map(version);
+        assert_ne!(stamps[0].canvas, stamps[1].canvas);
+        assert_ne!(stamps[1].canvas, stamps[2].canvas);
+        assert_ne!(stamps[0].canvas, stamps[2].canvas);
+        for k in 0..3 {
+            let (receipt, t) = s.desktop_channel_layer_thumbnail(0, k as u32, base, 64, initial[k]).unwrap();
+            assert_eq!(receipt, stamps[k]);
+            assert_eq!(t.rgba, raw[k]);
+        }
+        let replaced = [217, 217, 217, 255].repeat(64 * 64);
+        assert!(s.set_model_texture(0, 1, replaced.clone()));
+        let pending = sources();
+        assert_eq!(pending, [initial[0], Source::Pending(Some(stamps[1])), initial[2]]);
+        assert!(s.desktop_channel_layer_thumbnail(0, 1, base, 64, initial[1]).is_none());
+        assert_eq!(sources(), pending, "a stale request doesn't consume the exact pending owner");
+        let (stamp, t) = s.desktop_channel_layer_thumbnail(0, 1, base, 64, pending[1]).unwrap();
+        assert_eq!(stamp.canvas, stamps[1].canvas);
+        assert_ne!(stamp.pixels, stamps[1].pixels);
+        assert_eq!(t.rgba, replaced);
+        let updated = sources();
+        assert_eq!(updated, [initial[0], Source::Rendered(stamp), initial[2]]);
+        let again = [95, 95, 95, 255].repeat(64 * 64);
+        assert!(s.set_model_texture(0, 1, again.clone()));
+        assert_eq!(sources()[1], Source::Pending(Some(stamp)));
+        // The live viewport also consumes the actual queued map, even with no tile read
+        // or channel change. Only its own exact rendered receipt advances.
+        frame(&s, 200);
+        let after = sources();
+        let stamp2 = version(after[1]);
+        assert_eq!(stamp2.canvas, stamp.canvas);
+        assert_ne!(stamp2.pixels, stamp.pixels);
+        assert_eq!([after[0], after[2]], [initial[0], initial[2]]);
+        assert_eq!(s.desktop_channel_layer_thumbnail(0, 1, base, 64, after[1]).unwrap().1.rgba, again);
+        assert_eq!((s.texture_set(), s.model_channel()), (0, 0));
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
     #[test]

@@ -1575,6 +1575,18 @@ fn changed(d: &Document, id: u64, differs: impl FnOnce(&menrva_engine::document:
     d.layer(LayerId(id)).is_some_and(differs)
 }
 
+impl crate::State {
+    /// Desktop thumbnail admission, checked again under the actual read's state lock.
+    pub(crate) fn thumbnail_state_idle(&self) -> bool {
+        !self.closed
+            && self.stroke.is_none()
+            && self.second.is_none()
+            && !self.stamps_for_frames()
+            && !self.paced_work_waiting()
+            && self.canvas.as_deref().is_none_or(|c| !c.relaying() && !c.catching_up() && !c.lays_over_frames())
+    }
+}
+
 impl CanvasSession {
     /// Optional desktop thumbnails may wait until the real stroke owner is idle.
     /// This is an admission hint, not a fence: the thumbnail's own synchronization
@@ -1583,14 +1595,7 @@ impl CanvasSession {
         if self.laying_stroke() {
             return false;
         }
-        self.shared.try_lock().is_some_and(|st| {
-            !st.closed
-                && st.stroke.is_none()
-                && st.second.is_none()
-                && !st.stamps_for_frames()
-                && !st.paced_work_waiting()
-                && st.canvas.as_deref().is_none_or(|c| !c.relaying() && !c.catching_up() && !c.lays_over_frames())
-        })
+        self.shared.try_lock().is_some_and(|st| st.thumbnail_state_idle())
     }
 
     /// A copy of layer `id` above it, and made current: an undo step called `name`, `then` seeing

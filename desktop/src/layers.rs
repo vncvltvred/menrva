@@ -18,9 +18,10 @@ use std::time::Instant;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
-    BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelInfo, NoticeKind, RowDragNow,
-    RowDragging, RowDrop, ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at,
-    blend_pull_for, blend_pulled, blend_tap, blend_tap_at, scroll_drag_velocity,
+    BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelChannelThumbnailSource,
+    ModelChannelThumbnailVersion, ModelInfo, NoticeKind, RowDragNow, RowDragging, RowDrop, ScrollMotion, ShownRow,
+    ThumbnailImage, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled, blend_tap, blend_tap_at,
+    scroll_drag_velocity,
 };
 use resvg::tiny_skia;
 
@@ -93,6 +94,7 @@ struct ThumbnailFrame {
     frame: Option<u64>,
     scope: (u32, u32),
     versions: HashMap<u64, u64>,
+    channel_sources: Option<(u32, u64, [ModelChannelThumbnailSource; 3])>,
     ready: bool,
     attempted: usize,
     missing: HashMap<ThumbKey, Instant>,
@@ -121,7 +123,7 @@ struct VersionMapWork {
 enum ThumbKey {
     Layer(u64, u64),
     Mesh(usize),
-    Channel(u32, u64, Option<u64>),
+    Channel(u32, u64, ModelChannelThumbnailSource),
 }
 const THUMB_MISSING_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -364,9 +366,8 @@ pub struct Layers {
     channel: u32,
     channel_colours: [Option<[f32; 3]>; 3],
     mesh_pictures: HashMap<usize, TextureHandle>,
-    channel_pictures: HashMap<(u32, u64), TextureHandle>,
-    /// The layer whose tray is pictured, as it was then: an undo or a stroke pictures it afresh.
-    channel_pictured: Option<(u64, u64)>,
+    /// Each tile is labelled by its own actual rendered canvas and layer version.
+    channel_pictures: HashMap<(u32, u64), (ModelChannelThumbnailVersion, TextureHandle)>,
     last_frame: u64,
 }
 
@@ -453,7 +454,6 @@ impl Layers {
     pub fn forget(&mut self) {
         self.thumbnails.clear();
         self.thumb_frame = ThumbnailFrame::default();
-        self.channel_pictured = None;
         self.options = None;
         self.options_menu.close();
         self.title_menu.close();
@@ -485,7 +485,6 @@ impl Layers {
         if self.thumb_frame.scope != scope {
             self.thumbnails.clear();
             self.channel_pictures.clear();
-            self.channel_pictured = None;
             self.thumb_frame.missing.clear();
         }
         if new_frame {
@@ -496,6 +495,7 @@ impl Layers {
         self.thumb_frame.scope = scope;
         self.thumb_frame.ready = new_frame && session.desktop_thumbnail_work_allowed();
         self.thumb_frame.versions.clear();
+        self.thumb_frame.channel_sources = None;
         if self.thumb_frame.ready {
             let versions = session.layer_versions().into_iter().map(|v| (v.id, v.version));
             // clear() already kept the map's allocation. Refill that owner instead of
@@ -521,6 +521,10 @@ impl Layers {
                 self.version_work.growths += usize::from(after > before);
             }
             self.thumbnails.retain(|id, _| self.thumb_frame.versions.contains_key(id));
+            if let Some((part, id)) = self.tray_for.filter(|(part, _)| *part == scope.0) {
+                self.thumb_frame.channel_sources =
+                    session.desktop_channel_thumbnail_sources(part, id).map(|sources| (part, id, sources));
+            }
         } else {
             ctx.request_repaint_after(THUMB_RETRY);
         }
@@ -1302,7 +1306,6 @@ impl Layers {
         if self.tray_for.is_some_and(|(owner, _)| owner != part) {
             self.tray_for = None;
             self.channel_pictures.clear();
-            self.channel_pictured = None;
         }
         self.follow_channel(session, colours);
     }
@@ -1380,12 +1383,15 @@ impl Layers {
         let w = (inner.width() - 12.0) / 3.0;
         let painted = session.model_channel();
         let tile_chosen = session.channel_tile_chosen();
-        let now = self.thumb_frame.versions.get(&l.id).map(|v| (l.id, *v));
-        // If admission was deferred, keep the existing approximate-age picture until
-        // its true owner can be checked. Never label a deferred snapshot as new.
-        if self.thumb_frame.ready && now != self.channel_pictured {
-            self.channel_pictured = now;
-            self.channel_pictures.retain(|(_, id), _| *id != l.id);
+        let sources = self
+            .thumb_frame
+            .channel_sources
+            .filter(|(owner, id, _)| (*owner, *id) == (part, l.id))
+            .map(|(_, _, sources)| sources);
+        if sources.is_none() {
+            // The tray may have opened after this frame's snapshot, or the actual
+            // owner was busy. Keep an old picture as such, without asking for new work.
+            ui.ctx().request_repaint_after(THUMB_RETRY);
         }
         for (c, label) in CHANNELS.iter().enumerate() {
             let c = c as u32;
@@ -1406,20 +1412,49 @@ impl Layers {
             }
             let picture = Rect::from_min_size(tile.min + vec2(6.0, 6.0), vec2(w - 12.0, 102.0));
             ui.painter().rect_filled(picture, 3, argb(THUMB_BACKGROUND));
-            if !self.channel_pictures.contains_key(&(c, l.id))
-                && ui.is_rect_visible(picture)
-                && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Channel(c, l.id, now.map(|(_, v)| v)))
-            {
-                if let Some(t) = session.channel_layer_thumbnail(c, l.id, THUMB_SIDE) {
-                    let image =
-                        egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-                    let texture = ui.ctx().load_texture(format!("channel {c} {}", l.id), image, TextureOptions::LINEAR);
-                    self.channel_pictures.insert((c, l.id), texture);
-                } else {
-                    self.thumbnail_missing(ThumbKey::Channel(c, l.id, now.map(|(_, v)| v)));
+            if let Some(source) = sources.map(|sources| sources[c as usize]) {
+                use ModelChannelThumbnailSource as Source;
+                let stale = match source {
+                    Source::Missing => {
+                        self.channel_pictures.remove(&(c, l.id));
+                        false
+                    }
+                    Source::Pending(_) => true,
+                    Source::Rendered(version) => {
+                        self.channel_pictures.get(&(c, l.id)).is_none_or(|(at, _)| *at != version)
+                    }
+                };
+                let key = ThumbKey::Channel(c, l.id, source);
+                if stale && ui.is_rect_visible(picture) && self.admit_thumbnail(ui.ctx(), session, key) {
+                    if let Some((version, t)) =
+                        session.desktop_channel_layer_thumbnail(part, c, l.id, THUMB_SIDE, source)
+                    {
+                        // The core returned the actual rendered owner, never the pending
+                        // observation or an assumed version of another channel.
+                        if session.texture_set() != part {
+                            return;
+                        }
+                        let image =
+                            egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                        let texture =
+                            ui.ctx().load_texture(format!("channel {c} {}", l.id), image, TextureOptions::LINEAR);
+                        self.channel_pictures.insert((c, l.id), (version, texture));
+                        // A later layout pass in this same presented frame sees
+                        // the actual receipt, not the now-resolved Pending observation.
+                        if let Some((owner, row, sources)) = self.thumb_frame.channel_sources.as_mut()
+                            && (*owner, *row) == (part, l.id)
+                        {
+                            sources[c as usize] = Source::Rendered(version);
+                        }
+                    } else {
+                        self.thumbnail_missing(key);
+                        // Unlike a genuinely absent channel, a failed/deferred read still
+                        // has an owner to retry; do not mark its old image as new.
+                        ui.ctx().request_repaint_after(THUMB_MISSING_COOLDOWN);
+                    }
                 }
             }
-            if let Some(texture) = self.channel_pictures.get(&(c, l.id)) {
+            if let Some((_, texture)) = self.channel_pictures.get(&(c, l.id)) {
                 fit_picture(ui, texture, picture);
             }
             let ink = quiet.map_or_else(
@@ -4308,6 +4343,139 @@ mod tests {
         assert_ne!(other_images[&first], new_images[&first]);
         assert_eq!(gpu.errors(), 0);
         println!("NATIVE LAYER THUMBNAIL VERSION CAPACITY 256 WARM ROWS AND OWNER EXECUTED");
+    }
+
+    #[test]
+    fn native_inactive_material_tile_refreshes_only_its_exact_rendered_owner_and_defers_pen() {
+        use menrva_gpu::wgpu;
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MATERIAL TILE OWNER GPU");
+        };
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "sheet.obj".into(), Vec::new(), "Sheet".into(), 64).unwrap();
+        let before = [[24u8, 114, 176, 255], [57, 57, 57, 255], [197, 197, 197, 255]];
+        for (k, p) in before.iter().enumerate() {
+            assert!(session.set_model_texture(0, k as u32, p.repeat(64 * 64)));
+        }
+        let id = session.layers().iter().find(|l| l.current).unwrap().id;
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        session.pick_submesh(0);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native material thumbnail owner"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let draw = || {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        draw();
+        let mut run = PanelRun::new(std::sync::Arc::clone(&session));
+        run.layers.follow_picked_mesh(&session, &mut run.colours);
+        run.layers.toggle_tray(0, id);
+        let mut original_images = HashMap::new();
+        let collect = |run: &PanelRun, out: &egui::FullOutput, images: &mut HashMap<u32, ThumbnailTexels>| {
+            for k in 0..3 {
+                let Some((_, texture)) = run.layers.channel_pictures.get(&(k, id)) else { continue };
+                let Some(deltas) = out.textures_delta.set.get(&texture.id()) else { continue };
+                assert_eq!(deltas.len(), 1);
+                assert!(deltas[0].is_whole());
+                assert_eq!(deltas[0].options, TextureOptions::LINEAR);
+                let egui::ImageData::Color(image) = &deltas[0].image;
+                images.insert(k, (image.size, image.pixels.clone()));
+            }
+        };
+        for _ in 0..12 {
+            let mut out = run.frame_output(Vec::new());
+            collect(&run, &out, &mut original_images);
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            out.textures_delta.clear();
+        }
+        assert_eq!(original_images.len(), 3, "actual three visible material tiles warmed");
+        let owner = |run: &PanelRun| {
+            std::array::from_fn::<_, 3, _>(|k| {
+                let (version, picture) = &run.layers.channel_pictures[&(k as u32, id)];
+                (*version, picture.id())
+            })
+        };
+        let check_pixels = |image: &ThumbnailTexels, p: [u8; 4]| {
+            let want = Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]);
+            assert!(!image.1.is_empty());
+            assert!(image.1.iter().all(|v| *v == want));
+        };
+        for k in 0..3 {
+            check_pixels(&original_images[&(k as u32)], before[k]);
+        }
+        run.frame(Vec::new());
+        assert_eq!(run.layers.thumb_frame.attempted, 0);
+        let original = owner(&run);
+        assert_ne!(original[0].0.canvas, original[1].0.canvas);
+        assert_ne!(original[1].0.canvas, original[2].0.canvas);
+        let original_layer_version = run.layers.thumb_frame.versions[&id];
+
+        for (frame_first, grey) in [(false, 215u8), (true, 84u8)] {
+            let kept = owner(&run);
+            let p = [grey, grey, grey, 255];
+            assert!(session.set_model_texture(0, 1, p.repeat(64 * 64)));
+            let pending = session.desktop_channel_thumbnail_sources(0, id).unwrap();
+            assert_eq!(pending[1], ModelChannelThumbnailSource::Pending(Some(kept[1].0)));
+            if frame_first {
+                draw();
+            }
+            let mut out = run.frame_output(Vec::new());
+            let after = owner(&run);
+            assert_eq!(run.layers.thumb_frame.attempted, 1, "only inactive Roughness spends the read budget");
+            assert_eq!([after[0], after[2]], [kept[0], kept[2]]);
+            assert_eq!(after[1].0.canvas, kept[1].0.canvas);
+            assert_ne!(after[1].0.pixels, kept[1].0.pixels);
+            assert_ne!(after[1].1, kept[1].1);
+            assert_eq!(
+                run.layers.thumb_frame.versions[&id], original_layer_version,
+                "active Color's rendered version never changed"
+            );
+            let mut images = HashMap::new();
+            collect(&run, &out, &mut images);
+            assert_eq!(images.len(), 1);
+            check_pixels(&images[&1], p);
+            assert!(!out.textures_delta.set.contains_key(&kept[0].1));
+            assert!(!out.textures_delta.set.contains_key(&kept[2].1));
+            out.textures_delta.clear();
+            run.frame(Vec::new());
+            assert_eq!(owner(&run), after);
+            assert_eq!(run.layers.thumb_frame.attempted, 0);
+        }
+        let kept = owner(&run);
+        assert!(session.set_model_texture(0, 1, [33u8, 33, 33, 255].repeat(64 * 64)));
+        let sample = |x, t| menrva_core::PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            roll: 0.0,
+            time_ms: t,
+        };
+        session.stroke_begin(menrva_core::PointerKind::Stylus, vec![sample(80.0, 0.0)]);
+        session.stroke_add(vec![sample(100.0, 8.0)]);
+        assert!(!session.desktop_thumbnail_work_allowed());
+        assert!(session.desktop_channel_thumbnail_sources(0, id).is_none());
+        run.frame(Vec::new());
+        assert!(!run.layers.thumb_frame.ready);
+        assert_eq!(run.layers.thumb_frame.attempted, 0);
+        assert_eq!(owner(&run), kept, "the three last exact pictures survive a deferred stroke");
+        assert_eq!((session.texture_set(), session.model_channel()), (0, 0));
+        session.stroke_cancel();
+        draw();
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]

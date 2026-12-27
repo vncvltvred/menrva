@@ -10348,6 +10348,12 @@ impl Canvas {
         self.versions.get(&id).copied().unwrap_or(0)
     }
 
+    /// A queued untracked layer upload (`put_layer`), not yet reflected in the layer's
+    /// rendered version or the composite. None asks whether any such upload is waiting.
+    pub fn layer_put_pending(&self, id: Option<LayerId>) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Put(layer, _) if id.is_none_or(|id| *layer == id)))
+    }
+
     /// Layers to count as changed again (a save of them that failed).
     pub fn mark_changed(&mut self, ids: impl IntoIterator<Item = LayerId>) {
         self.changed.extend(ids);
