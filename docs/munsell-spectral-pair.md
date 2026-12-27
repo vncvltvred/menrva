@@ -11,7 +11,11 @@ For generic user files, use one exact header and 81 ascending rows (380,385,…,
 - relative illuminant power: `wavelength_nm,relative_spd` (finite nonnegative, positive values present, bounded up to 1e12).
 - three nonnegative matching functions: `wavelength_nm,x_bar,y_bar,z_bar` (each channel finite in 0..1e6 and positive somewhere on the common grid). These user-declared functions are not automatically CIE data even if the file label claims it.
 
-Both reflectance files require explicit passive opaque/nonfluorescent/non-emissive scope. They need the same declared specific instrument/setup/geometry, backing and UV, all reported, and same origin type. “Declared measured values” are not independently verified instrument readings. “Authored synthetic exercise” is explicitly not measured. The other two table types carry a declared source label and independently hashed original numeric bytes. No default standard or custom data inserted.
+Both reflectance files require explicit passive opaque/nonfluorescent/non-emissive scope. They need the same declared specific instrument/setup/geometry, backing and UV, all reported, and same origin type. “Declared measured values” are not independently verified instrument readings. “Authored synthetic exercise” is explicitly not measured. The other two table types carry a declared source label and independently hashed original numeric bytes. No default standard or custom data inserted. The separate
+[Spectral grid sensitivity](spectral-grid-sensitivity.md) experiment retains
+real wavelengths from this complete record, then estimates omitted rows
+inside the same endpoints without importing, replacing or authenticating
+a reconstructed spectrum. Import requirements are unchanged.
 
 ## Official datasets, optional and not bundled
 

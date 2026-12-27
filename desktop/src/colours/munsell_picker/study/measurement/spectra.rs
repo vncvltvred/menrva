@@ -12,6 +12,7 @@ use menrva_core::munsell::{
         SpectralAppearancePair,N,compare_pair,compare_appearance,read_file},
 };
 use menrva_core::viewing_conditions::{Surround,ViewingConditions};
+mod resolution;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Slot {
     #[default] A,B,ReferenceLight,AlternateLight,ReferenceObserver,AlternateObserver,
@@ -64,12 +65,13 @@ pub(super) struct SpectralState{
     lights:[Option<Illuminant>;2],observers:[Option<Observer>;2],
     notice:[Option<String>;6],report:Option<Results>,
     appearance_conditions:ViewingConditions,appearance_report:Option<AppearanceResults>,
+    resolution:resolution::ResolutionPanel,
     #[cfg(test)] hits:Hits,
 }
 #[cfg(test)]
 #[derive(Default)]
 struct Hits{slots:[Option<Rect>;6],import:Option<Rect>,calculate:Option<Rect>,clear:Option<Rect>,
-    appearance_calculate:Option<Rect>,appearance_surround:[Option<Rect>;3]}
+    appearance_calculate:Option<Rect>,appearance_surround:[Option<Rect>;3],resolution_header:Option<Rect>}
 
 fn field(ui:&mut Ui,label:&str,text:&mut String,bound:usize)->egui::Response{
     ui.label(label);
@@ -104,6 +106,7 @@ impl SpectralState{
         }
         self.report=None;
         self.appearance_report=None;
+        self.resolution.source_changed(slot);
         Ok(())
     }
     fn clear(&mut self,slot:Slot){
@@ -114,6 +117,7 @@ impl SpectralState{
             Slot::ReferenceObserver|Slot::AlternateObserver=>self.observers[i-4]=None,
         }
         self.notice[i]=None;self.drafts[i]=Draft::default();self.report=None;self.appearance_report=None;
+        self.resolution.source_changed(slot);
     }
     fn source(&self,slot:Slot)->Option<String>{
         let i=slot.index();
@@ -204,7 +208,7 @@ impl SpectralState{
         #[cfg(test)]{self.hits=Hits::default();}
         ui.strong("Spectral Pair Lab");
         ui.label("User-supplied local numerical spectra only. Compare a passive surface pair beneath the same reference illuminant/functions, then change one spectral condition at a time. No built-in physical samples, no RGB-to-spectrum or pigment mixing, no current atlas relighting.");
-        ui.label("Strict common 380–780 nm grid, every 5 nm (81 rows, one header). No gaps or resampling. Official CIE original table imports require exact separately published SHA256 and full source grid; generic matching functions remain user-declared even when named CIE.");
+        ui.label("Strict common 380–780 nm grid, every 5 nm (81 rows, one header). No gaps or resampling during import. Official CIE original table imports require exact separately published SHA256 and full source grid; generic matching functions remain user-declared even when named CIE.");
         ui.collapsing("Optional original CIE sources (local import only)",|ui|{
             ui.label("Official datasets are separately licensed CC BY-SA 4.0. These DOI links open source pages only on your explicit click; the app does not fetch tables or embed their data. Import the original file if its exact version matches the documented metadata digest.");
             for o in Official::ALL{ui.hyperlink_to(o.label(),format!("https://doi.org/{}",o.doi()));}
@@ -259,6 +263,11 @@ impl SpectralState{
         ui.strong("Current admitted source (not the draft)");
         if let Some(r)=self.source(slot){ui.label(r);}else{ui.label("No admitted source in this slot.");}
         self.plots(ui);
+        let _resolution=ui.collapsing("Spectral grid sensitivity",|ui|{
+            self.resolution.show(ui,&self.samples,self.lights.first().and_then(Option::as_ref),
+                self.observers.first().and_then(Option::as_ref));
+        });
+        #[cfg(test)]{self.hits.resolution_header=Some(_resolution.header_response.rect);}
         ui.separator();
         ui.strong("Compare admitted spectral pair");
         ui.label("Reference calculation requires A, B, reference SPD and reference observer. Optional alternate SPD and observer are computed separately, changing only one factor. Normalizing the perfect diffuser to second channel 100 is sampled numerical colorimetry, not instrument calibration; generic functions cannot yield standardized CIE Lab/ΔE.");
@@ -353,6 +362,130 @@ mod tests{
         let mut t="wavelength_nm,x_bar,y_bar,z_bar\n".to_string();
         for (nm,[x,y,z]) in wavelengths().into_iter().zip(v){t.push_str(&format!("{nm},{x},{y},{z}\n"))}t
     }
+    fn resolution_frame(ctx:&Context,s:&mut SpectralState,events:Vec<Event>)->Vec<egui::OutputCommand>{
+        let mut o=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(540.0,3600.0))),events,..Default::default()},|ui|s.show(ui));
+        let drew=!o.shapes.is_empty();o.textures_delta.clear();assert!(drew);o.platform_output.commands
+    }
+    fn resolution_click(ctx:&Context,s:&mut SpectralState,p:Pos2)->Vec<egui::OutputCommand>{
+        resolution_frame(ctx,s,pointer(p,true));
+        let o=resolution_frame(ctx,s,pointer(p,false));resolution_frame(ctx,s,vec![]);o
+    }
+    #[test]
+    fn munsell_native_spectral_grid_one_sample_import_phase_copy_and_source_custody(){
+        struct Scratch(PathBuf);
+        impl Drop for Scratch{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=Scratch(std::env::temp_dir().join(format!("menrva-spectral-grid-{}-{tick}",std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let mut a=[0.25;N];a[21]=1.;
+        let mut f=[[0.;3];N];f[21]=[1.;3];
+        let inputs=[(Slot::A,csv_scalar("wavelength_nm,reflectance_fraction",a)),
+            (Slot::ReferenceLight,csv_scalar("wavelength_nm,relative_spd",[1.;N])),
+            (Slot::ReferenceObserver,csv_obs(f))];
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut s=SpectralState::default();
+        for _ in 0..3{resolution_frame(&ctx,&mut s,vec![]);}
+        for (slot,contents) in inputs{
+            let i=slot.index();let path=dir.0.join(format!("source{i}.csv"));
+            std::fs::write(&path,&contents).unwrap();
+            let at=s.hits.slots[i].unwrap().center();resolution_click(&ctx,&mut s,at);assert_eq!(s.active,slot);
+            s.drafts[i]=Draft{path:path.to_string_lossy().into_owned(),name:format!("Original numerical fixture {i}"),
+                geometry:Geometry::FortyFive0,backing:Backing::Opaque,uv:Uv::Controlled,
+                setup:"Shared synthetic test rig".into(),confirmed:true,origin:Origin::Synthetic,..Default::default()};
+            resolution_frame(&ctx,&mut s,vec![]);
+            let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+            assert!(s.present(slot));
+        }
+        assert!(!s.present(Slot::B)&&s.calculate().is_none());
+        let at=s.hits.resolution_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let p=s.resolution.fixture_study().unwrap();
+        assert_eq!(p.reconstruction.retained_count(),21);assert_eq!(p.comparison.b,[25.;3]);assert!(p.comparison.cie.is_none());
+        let expected=s.resolution.fixture_text().unwrap();
+        let at=s.resolution.copy_rect.unwrap().center();
+        assert!(resolution_click(&ctx,&mut s,at).iter().any(|c|matches!(c,egui::OutputCommand::CopyText(t) if t==&expected)));
+        let at=s.resolution.next_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.resolution.fixture_study().is_none());
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let shifted=s.resolution.fixture_study().unwrap().clone();
+        assert_eq!(shifted.grid.phase_nm(),5);assert_eq!(shifted.comparison.response_l2,0.);
+        assert!(shifted.comparison.rms_reflectance_delta>0.);
+        let source=s.samples[0].clone();
+        // Unrelated B admission preserves this one-source study and enables
+        // the separate ordinary pair. Direct grid evaluation does not touch it.
+        let bpath=dir.0.join("source-b.csv");std::fs::write(&bpath,csv_scalar("wavelength_nm,reflectance_fraction",[0.25;N])).unwrap();
+        let at=s.hits.slots[1].unwrap().center();resolution_click(&ctx,&mut s,at);
+        s.drafts[1]=Draft{path:bpath.to_string_lossy().into_owned(),name:"Independent B fixture".into(),
+            geometry:Geometry::FortyFive0,backing:Backing::Opaque,uv:Uv::Controlled,
+            setup:"Shared synthetic test rig".into(),confirmed:true,origin:Origin::Synthetic,..Default::default()};
+        resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.present(Slot::B));
+        assert_eq!(s.resolution.fixture_study(),Some(&shifted));
+        let at=s.hits.calculate.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let pair=s.report.unwrap();
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert_eq!(s.report,Some(pair));assert_eq!(s.samples[0],source);
+        // Refused selected-source replacement retains both exact reports.
+        let at=s.hits.slots[0].unwrap().center();resolution_click(&ctx,&mut s,at);
+        let bad=dir.0.join("bad.csv");std::fs::write(&bad,"wavelength_nm,reflectance_fraction\n380,NaN\n").unwrap();
+        s.drafts[0].path=bad.to_string_lossy().into_owned();resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert_eq!(s.samples[0],source);assert_eq!(s.report,Some(pair));
+        assert_eq!(s.resolution.fixture_study(),Some(&shifted));
+        // Successful selected-source re-admission expires that report,
+        // even if byte contents are identical.
+        s.drafts[0].path=dir.0.join("source0.csv").to_string_lossy().into_owned();
+        resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.present(Slot::A)&&s.resolution.fixture_study().is_none()&&s.report.is_none());
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.resolution.fixture_study().is_some());
+        let at=s.hits.slots[2].unwrap().center();resolution_click(&ctx,&mut s,at);
+        let at=s.hits.clear.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(!s.present(Slot::ReferenceLight)&&s.resolution.fixture_study().is_none());
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.resolution.fixture_study().is_none(),"missing real reference cannot be synthesized");
+    }
+
+    #[test]
+    #[ignore="Requires exact local original CIE D65 and 1931 CSV files; see spectral-pair documentation"]
+    fn munsell_native_spectral_grid_verified_cie_source_xyz_lab_and_copy(){
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut s=SpectralState::default();
+        let local=|var:&str|{
+            let path=PathBuf::from(std::env::var_os(var).unwrap_or_else(||panic!("Set {var} to exact original CIE CSV")));
+            read_file(&path).unwrap()
+        };
+        let mut a=[0.25;N];a[37]=1.;
+        let method=Method::new(Geometry::FortyFive0,Backing::Opaque,Uv::Controlled,"Original synthetic spectral-grid fixture").unwrap();
+        s.samples[0]=Some(Reflectance::from_csv("Authored numerical spike",csv_scalar("wavelength_nm,reflectance_fraction",a).as_bytes(),method,Origin::Synthetic,true).unwrap());
+        s.lights[0]=Some(Illuminant::from_csv("Original D65",&local("MENRVA_TEST_D65_CSV")).unwrap());
+        s.observers[0]=Some(Observer::from_csv("Original CIE 1931",&local("MENRVA_TEST_CIE1931_CSV")).unwrap());
+        assert_eq!(s.lights[0].as_ref().unwrap().receipt().official(),Some(Official::D65));
+        assert_eq!(s.observers[0].as_ref().unwrap().verified_cie(),Some(Official::Cie1931));
+        let original=(s.samples.clone(),s.lights.clone(),s.observers.clone());
+        for _ in 0..3{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.hits.resolution_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let result=s.resolution.fixture_study().unwrap();
+        assert!((result.comparison.cie.unwrap().de00-7.143939903550651).abs()<1e-8);
+        assert!((result.comparison.b[1]-25.).abs()<1e-10);
+        assert_eq!(result.worst_cie().unwrap().grid.phase_nm(),5);
+        let at=s.resolution.next_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let result=s.resolution.fixture_study().unwrap();
+        assert!((result.comparison.cie.unwrap().de00-12.39727131341312).abs()<1e-8);
+        assert!((result.comparison.b[1]-38.52642855455531).abs()<1e-8);
+        let expected=s.resolution.fixture_text().unwrap();
+        let at=s.resolution.copy_rect.unwrap().center();
+        assert!(resolution_click(&ctx,&mut s,at).iter().any(|c|matches!(c,egui::OutputCommand::CopyText(t) if t==&expected)));
+        assert_eq!((s.samples.clone(),s.lights.clone(),s.observers.clone()),original);
+        assert!(s.report.is_none()&&s.appearance_report.is_none()&&s.calculate().is_none());
+    }
+
     #[test]
     fn munsell_native_spectral_pair_actual_files_failed_replace_and_independent_conditions(){
         let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

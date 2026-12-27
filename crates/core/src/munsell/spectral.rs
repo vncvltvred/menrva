@@ -12,6 +12,8 @@ use super::measurement::{Method,Origin,Triple,xyz_lab};
 use super::delta_e00;
 use crate::viewing_conditions::{Appearance, ViewingConditions, appearance_sampled_cie1931};
 
+pub mod grid_resolution;
+
 pub const FIRST_NM:u16=380;
 pub const LAST_NM:u16=780;
 pub const STEP_NM:u16=5;
@@ -261,6 +263,12 @@ pub fn compare_pair(a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Ob
     if a.origin!=b.origin{return Err(Error::Origin)}
     if !a.method.complete()||!b.method.complete(){return Err(Error::IncompleteMethod)}
     if a.method!=b.method{return Err(Error::Method)}
+    compare_values(a.values(),b.values(),light,observer)
+}
+
+/// Private identical integration path for admitted reflectance pairs and
+/// the bounded holdout reconstruction of one admitted reflectance record.
+fn compare_values(a:&[f64;N],b:&[f64;N],light:&Illuminant,observer:&Observer)->Result<PairResult,Error>{
     // Renormalize positive relative SPD and all observer channels by common
     // maxima only to keep arithmetic bounded. Both global scales cancel in k.
     // Equal 5 nm grid spacing also cancels in the perfect-diffuser normalization.
@@ -273,9 +281,9 @@ pub fn compare_pair(a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Ob
         let s=light.values[i]/lmax;
         for j in 0..3{
             let weight=s*(observer.values[i][j]/cmax);
-            w[j]+=weight;ra[j]+=weight*a.values[i];rb[j]+=weight*b.values[i];
+            w[j]+=weight;ra[j]+=weight*a[i];rb[j]+=weight*b[i];
         }
-        let d=a.values[i]-b.values[i];max_delta=max_delta.max(d.abs());sum_sq+=d*d;
+        let d=a[i]-b[i];max_delta=max_delta.max(d.abs());sum_sq+=d*d;
     }
     if !w[1].is_finite()||w[1]<1e-12{return Err(Error::Normalization)}
     let k=100.0/w[1];
