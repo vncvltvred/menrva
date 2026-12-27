@@ -128,7 +128,7 @@ impl SubstituteState {
             Rect::from_min_max(pos2(swatch.right() + 3., heading.top()), pos2(set.left() - 2., heading.bottom()));
         label(ui, title, &name, Weight::Medium, 10.4);
         ui.interact(title, base.with("substitute target detail"), Sense::hover()).on_hover_text(format!(
-            "{}\n{}",
+            "{}\n{}", // i18n: literal (joins canonical source notation and localized explanation)
             describe(anchor, &notation(anchor)),
             tr("Ranking uses the unquantized source target, not this clipped or quantized preview.")
         ));
@@ -322,7 +322,7 @@ impl SubstituteState {
                 |v| format!("{} {v:.5}", tr("Display preview ΔE₀₀")),
             );
             response.on_hover_text(format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}", // i18n: literal (joins canonical source metrics and localized explanations)
                 identity,
                 axis,
                 display,

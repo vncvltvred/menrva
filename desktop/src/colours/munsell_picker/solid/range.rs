@@ -290,12 +290,14 @@ impl RangeState {
             return Action::None;
         };
         let copy = Rect::from_min_size(pos2(body.right() - 43., chart.bottom() + 2.), vec2(43., 16.));
-        let title = format!(
-            "{} V{} · C max {}/{}",
-            hue_label(self.hue),
-            self.value / 10,
-            ray.source.source_max.map_or("—".into(), |x| x.to_string()),
-            ray.key.max_chroma.map_or("—".into(), |x| x.to_string())
+        let title = menrva_core::trf(
+            "{0} V{1} · C max {2}/{3}",
+            &[
+                ("0", &hue_label(self.hue)),
+                ("1", &(self.value / 10)),
+                ("2", &ray.source.source_max.map_or("—".into(), |x| x.to_string())),
+                ("3", &ray.key.max_chroma.map_or("—".into(), |x| x.to_string())),
+            ],
         );
         label(
             ui,

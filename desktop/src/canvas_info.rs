@@ -213,7 +213,7 @@ impl CanvasInfo {
         self.asking.ask(crate::alert::Asking {
             title: tr("Assign color profile?").into(),
             message: format!(
-                "{}: {}\n{}: {}\n\n{}\n{}: {}",
+                "{}: {}\n{}: {}\n\n{}\n{}: {}", // i18n: literal (joins localized labels and profile names)
                 tr("Current color profile"),
                 current,
                 tr("Proposed artwork profile"),

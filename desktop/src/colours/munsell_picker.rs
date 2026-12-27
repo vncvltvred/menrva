@@ -349,7 +349,7 @@ impl MunsellPicker {
         let current_details =
             Rect::from_min_size(pos2(rect.left() + 34., rect.top() + 54.), vec2((rect.width() - 146.).max(1.), 27.));
         ui.interact(current_details, base.with("solid current detail"), Sense::hover())
-            .on_hover_text(format!("{current}\n{closest}"));
+            .on_hover_text(format!("{current}\n{closest}")); // i18n: literal (joins localized current and closest details)
         text(
             ui.painter(),
             pos2(rect.left() + 2.0, rect.top() + 88.0),
