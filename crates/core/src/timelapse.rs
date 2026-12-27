@@ -557,6 +557,28 @@ impl TimeLapse {
         }
     }
 }
+
+/// Convert the owned readback into the JPEG's RGB samples without allocating a second pixel
+/// buffer. Read each complete pixel before writing its shorter prefix: 3*i never reaches the
+/// next unread 4-byte pixel. The complete-chunks rule also preserves the old treatment of tails.
+fn compact_owned_rgba<const WHITE: bool>(mut rgba: Vec<u8>) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    for i in 0..pixels {
+        let from = i * 4;
+        let [r, g, b, a] = [rgba[from], rgba[from + 1], rgba[from + 2], rgba[from + 3]];
+        let rgb = if WHITE {
+            let under = 255 - u16::from(a);
+            [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
+        } else {
+            [r, g, b]
+        };
+        let to = i * 3;
+        rgba[to..to + 3].copy_from_slice(&rgb);
+    }
+    rgba.truncate(pixels * 3);
+    rgba
+}
+
 #[uniffi::export]
 impl TimeLapse {
     /// Frames recorded so far, only after the recovery state is reconciled.
@@ -623,16 +645,8 @@ impl TimeLapse {
             return false;
         }
         st.last = Some(hash);
-        // premultiplied over white
-        let rgb: Vec<u8> = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, a]| {
-                let under = 255 - u16::from(a);
-                [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
-            })
-            .collect();
+        // Hash the unmodified readback above, then reuse its allocation for premultiplied over white.
+        let rgb = compact_owned_rgba::<true>(rgba);
         let Some(picture) = image::RgbImage::from_raw(width, height, rgb) else { return false };
         self.keep(&mut st, picture)
     }
@@ -666,7 +680,8 @@ impl TimeLapse {
     /// A frame of a package's video (straight RGBA, opaque) kept as the next frame. True when
     /// kept.
     pub fn keep_frame(&self, rgba: Vec<u8>, width: u32, height: u32) -> bool {
-        let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        // Package video frames are straight RGB; the previous path ignored alpha entirely.
+        let rgb = compact_owned_rgba::<false>(rgba);
         let Some(picture) = image::RgbImage::from_raw(width, height, rgb) else { return false };
         let _noting = self.noting.lock();
         if !self.can_mutate_locked() {
@@ -1775,6 +1790,185 @@ fn frame_files(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // Exact predecessor conversions, with the owned RGBA still alive while RGB is allocated.
+    fn former_record_rgb(rgba: &[u8], white: bool) -> Vec<u8> {
+        if white {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, a]| {
+                    let under = 255 - u16::from(a);
+                    [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
+                })
+                .collect()
+        } else {
+            rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect()
+        }
+    }
+
+    fn record_pattern(len: usize) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(len + 13);
+        rgba.extend((0..len).map(|i| ((i * 107 + i / 11 + 31) & 255) as u8));
+        rgba
+    }
+
+    fn original_rgba_hash(rgba: &[u8]) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        rgba.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn former_record_jpeg(rgba: &[u8], width: u32, height: u32, white: bool) -> Vec<u8> {
+        let picture = image::RgbImage::from_raw(width, height, former_record_rgb(rgba, white)).unwrap();
+        let k = (FRAME_SIDE as f32 / width.max(height) as f32).min(1.0);
+        let picture = if k < 1.0 {
+            let (w, h) = (((width as f32 * k).round() as u32).max(1), ((height as f32 * k).round() as u32).max(1));
+            image::imageops::resize(&picture, w, h, image::imageops::FilterType::Triangle)
+        } else {
+            picture
+        };
+        let mut out = Vec::new();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+        picture.write_with_encoder(encoder).unwrap();
+        out
+    }
+
+    #[test]
+    fn native_time_lapse_owned_rgba_compaction_preserves_all_complete_samples_and_allocation() {
+        for white in [false, true] {
+            for len in (0..=1024).chain([1280 * 960 * 4, 1280 * 960 * 4 + 3]) {
+                let raw = record_pattern(len);
+                let expected = former_record_rgb(&raw, white);
+                let (pointer, capacity) = (raw.as_ptr(), raw.capacity());
+                if !expected.is_empty() {
+                    assert_ne!(expected.as_ptr(), pointer, "the former RGB buffer is independently owned");
+                }
+                let rgb = if white { compact_owned_rgba::<true>(raw) } else { compact_owned_rgba::<false>(raw) };
+                assert_eq!(rgb.len(), len / 4 * 3);
+                assert_eq!(rgb.as_ptr(), pointer, "the existing readback buffer remains the sole new RGB owner");
+                assert_eq!(rgb.capacity(), capacity);
+                assert_eq!(rgb, expected, "all complete pixels and chunk tail handling: {len}, {white}");
+                if len == 1280 * 960 * 4 {
+                    println!(
+                        "NATIVE TIME LAPSE RGB OWNER: former second allocation {} RGB bytes, reused {} input capacity bytes, same exact RGB (white={white})",
+                        expected.capacity(),
+                        rgb.capacity()
+                    );
+                }
+            }
+            // ImageBuffer's actual admission uses the same complete-sample length, including
+            // short, excess and trailing-partial inputs; no preimage policy is changed.
+            for (w, h) in [(0, 3), (1, 1), (2, 3), (7, 5), (u32::MAX, u32::MAX)] {
+                for len in [0, 1, 3, 4, 5, 7, 11, 24, 25, 127, 140, 141, 147] {
+                    let raw = record_pattern(len);
+                    let old = image::RgbImage::from_raw(w, h, former_record_rgb(&raw, white));
+                    let rgb = if white { compact_owned_rgba::<true>(raw) } else { compact_owned_rgba::<false>(raw) };
+                    let new = image::RgbImage::from_raw(w, h, rgb);
+                    assert_eq!(old.is_some(), new.is_some(), "same dimensions/length admission");
+                    if let (Some(old), Some(new)) = (old, new) {
+                        assert_eq!(old.dimensions(), new.dimensions());
+                        assert_eq!(old.as_raw(), new.as_raw());
+                    }
+                }
+            }
+        }
+        let raw = vec![250, 254, 255, 0, 0, 0, 0, 0, 7, 9, 11, 255, 253, 254, 255, 254, 123];
+        assert_eq!(compact_owned_rgba::<true>(raw.clone()), [255, 255, 255, 255, 255, 255, 7, 9, 11, 254, 255, 255]);
+        assert_eq!(compact_owned_rgba::<false>(raw), [250, 254, 255, 0, 0, 0, 7, 9, 11, 253, 254, 255]);
+    }
+
+    #[test]
+    fn native_time_lapse_owned_rgba_compaction_keeps_jpeg_bytes_hashes_and_package_frames() {
+        let dir = std::env::temp_dir().join(format!("menrva-time-lapse-owned-rgb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lapse = TimeLapse::new(dir.join("record").to_string_lossy().into_owned());
+        let imported = TimeLapse::new(dir.join("import").to_string_lossy().into_owned());
+        // Keeping a package frame does not use the recording switch or the duplicate hash.
+        imported.set_recording(false);
+        assert!(!lapse.record(vec![0; 3], 1, 1));
+        assert!(!lapse.record(vec![0; 4], 0, 1));
+        assert!(!lapse.record(vec![0; 4], u32::MAX, u32::MAX));
+        assert!(!imported.keep_frame(vec![0; 3], 1, 1));
+        assert_eq!(lapse.state.lock().last, None);
+        assert_eq!((lapse.count(), imported.count()), (0, 0));
+
+        let cases = [
+            (7, 5, 0),
+            (7, 5, 1),
+            (7, 5, 2),
+            (7, 5, 3),
+            (7, 5, 4),
+            (7, 5, 7),
+            (1, 9, 0),
+            (FRAME_SIDE + 3, 3, 1),
+            (3, FRAME_SIDE + 1, 0),
+        ];
+        let mut first = None;
+        for (i, (w, h, tail)) in cases.into_iter().enumerate() {
+            let raw = record_pattern(w as usize * h as usize * 4 + tail);
+            let hash = original_rgba_hash(&raw);
+            let white = former_record_jpeg(&raw, w, h, true);
+            let straight = former_record_jpeg(&raw, w, h, false);
+            assert_ne!(white, straight, "partial-alpha compositing is not silently replaced by straight RGB");
+            assert!(lapse.record(raw.clone(), w, h));
+            assert_eq!(lapse.state.lock().last, Some(hash), "hash is of the original complete RGBA including the tail");
+            assert!(!lapse.record(raw.clone(), w, h), "same full original is still a duplicate");
+            assert_eq!(lapse.count(), i as u32 + 1);
+            let kept = fs::read(lapse.frame_file(i as u32).unwrap()).unwrap();
+            assert_eq!(kept, white, "exact former JPEG bytes {w}x{h}+{tail}");
+            if i < 6 {
+                // Extra incomplete or complete pixels were removed by the same image dimension
+                // rule. The visual frame is unchanged but the different original hash counts.
+                assert_eq!(kept, *first.get_or_insert_with(|| kept.clone()));
+            }
+            let decoded = image::load_from_memory(&white).unwrap().to_rgba8();
+            let actual = lapse.frame(i as u32).unwrap();
+            assert_eq!((actual.width, actual.height), decoded.dimensions());
+            assert_eq!(&actual.rgba, decoded.as_raw());
+            assert!(imported.keep_frame(raw, w, h));
+            assert_eq!(imported.count(), i as u32 + 1);
+            assert_eq!(imported.state.lock().last, None);
+            assert_eq!(fs::read(imported.frame_file(i as u32).unwrap()).unwrap(), straight);
+        }
+        assert_eq!(TimeLapse::new(dir.join("record").to_string_lossy().into_owned()).count(), cases.len() as u32);
+        assert_eq!(TimeLapse::new(dir.join("import").to_string_lossy().into_owned()).count(), cases.len() as u32);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_time_lapse_owned_rgba_compaction_matches_actual_kept_gpu_readback() {
+        let s = crate::tests::session(48, 96).expect("native time-lapse recording GPU required");
+        let dir = std::env::temp_dir().join(format!("menrva-time-lapse-owned-rgb-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lapse = TimeLapse::new(dir.to_string_lossy().into_owned());
+        assert!(s.set_background_visible(false));
+        let public = s.layers()[0].id;
+        s.set_color(0.0, 0.3, 1.0);
+        assert!(s.fill_layer(public));
+        assert!(s.set_layer_opacity(public, 0.42, true));
+        let public_only = s.time_lapse_frame(FRAME_SIDE).expect("actual premultiplied public readback");
+        let private = s
+            .insert_image(ThumbnailImage { width: 48, height: 48, rgba: [255, 0, 0, 255].repeat(48 * 48) }, true)
+            .unwrap();
+        assert!(s.layers().iter().any(|l| l.id == private && l.private));
+        let shot = s.time_lapse_frame(FRAME_SIDE).expect("actual readback with private source in the document");
+        assert_eq!(shot, public_only, "the private insert never participates in the recording source");
+        assert_eq!(shot.rgba.len(), (shot.width * shot.height * 4) as usize);
+        let expected = former_record_jpeg(&shot.rgba, shot.width, shot.height, true);
+        let hash = original_rgba_hash(&shot.rgba);
+        // The real CanvasSession -> PendingThumbnail -> FrameKeeper -> TimeLapse::record path.
+        assert!(s.record_time_lapse(Arc::clone(&lapse)));
+        s.keep_time_lapse();
+        assert_eq!(lapse.count(), 1);
+        assert_eq!(lapse.state.lock().last, Some(hash));
+        assert_eq!(fs::read(lapse.frame_file(0).unwrap()).unwrap(), expected);
+        assert!(!s.record_time_lapse(Arc::clone(&lapse)), "same source is not recorded again");
+        assert_eq!(lapse.count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// A painting-like picture `w` × `h` (premultiplied RGBA): a soft wash, round strokes with
     /// anti-aliased edges, and a fine paper grain, so a JPEG of it is as large as one of a canvas.
