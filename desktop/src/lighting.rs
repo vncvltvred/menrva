@@ -94,8 +94,61 @@ struct Kept {
 /// far it has gone.
 struct Press {
     grabbed: Option<u32>,
+    start: Pos2,
     last: Pos2,
     travelled: f32,
+}
+
+impl Press {
+    fn new(grabbed: Option<u32>, start: Pos2) -> Self {
+        Self { grabbed, start, last: start, travelled: 0.0 }
+    }
+
+    /// Nothing moves while this is still a click. Crossing the threshold owes
+    /// the complete displacement since the press, not only this input event.
+    /// Later events carry only their increment. Travel remains path length:
+    /// moving away and back can still turn a click into a drag.
+    fn advance(&mut self, at: Pos2) -> Option<egui::Vec2> {
+        let d = at - self.last;
+        self.last = at;
+        let before = self.travelled;
+        self.travelled += d.x.abs() + d.y.abs();
+        if self.travelled <= SLOP {
+            return None;
+        }
+        let moved = if before <= SLOP { at - self.start } else { d };
+        (moved != egui::Vec2::ZERO).then_some(moved)
+    }
+
+    fn move_to(&mut self, session: &CanvasSession, at: Pos2, ppp: f32) {
+        let Some(d) = self.advance(at) else { return };
+        match self.grabbed {
+            Some(i) => session.move_model_light(i, d.x * ppp, d.y * ppp),
+            None => session.studio_turn(d.x * ppp, d.y * ppp),
+        }
+    }
+}
+
+/// Ordered positions, including a release's own endpoint. Do not collapse
+/// several input events into the final position of a repaint.
+enum StudioPointer {
+    Start(Pos2),
+    Move(Pos2),
+    End(Pos2),
+    Cancel,
+}
+
+impl StudioPointer {
+    fn event(event: &egui::Event) -> Option<Self> {
+        match *event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                Some(if pressed { Self::Start(pos) } else { Self::End(pos) })
+            }
+            egui::Event::PointerMoved(pos) => Some(Self::Move(pos)),
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => Some(Self::Cancel),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,38 +238,58 @@ impl LightingStudio {
             .show(ctx, |ui| {
                 let response = ui.allocate_rect(screen, Sense::click_and_drag());
                 let ours = |p: Pos2| ui.ctx().layer_id_at(p) == Some(ui.layer_id());
-                let (pressed, down, at) =
-                    ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
-                if pressed && let Some(p) = at.filter(|p| ours(*p)) {
-                    if self.environment_open || self.light_open.is_some() {
-                        self.environment_open = false;
-                        self.light_open = None;
-                    } else {
-                        let grabbed = session.model_light_at(p.x * ppp, p.y * ppp);
-                        self.press = Some(Press { grabbed, last: p, travelled: 0.0 });
-                    }
-                }
-                if let (Some(press), Some(p)) = (self.press.as_mut(), at)
-                    && down
-                {
-                    let d = p - press.last;
-                    press.last = p;
-                    let before = press.travelled;
-                    press.travelled += d.x.abs() + d.y.abs();
-                    // still for a click until it goes past the slop
-                    if press.travelled > SLOP && before <= SLOP || before > SLOP {
-                        match press.grabbed {
-                            Some(i) => session.move_model_light(i, d.x * ppp, d.y * ppp),
-                            None => session.studio_turn(d.x * ppp, d.y * ppp),
+                if ctx.current_pass_index() == 0 {
+                    let held = self.press.is_some();
+                    let (events, down, focused) = ui.input(|i| {
+                        let starts = i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }
+                            )
+                        });
+                        let events = if held || starts {
+                            i.events.iter().filter_map(StudioPointer::event).collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
+                        (events, i.pointer.primary_down(), i.focused)
+                    });
+                    if focused {
+                        for event in events {
+                            match event {
+                                StudioPointer::Start(p) => {
+                                    self.press = None;
+                                    if ours(p) {
+                                        if self.environment_open || self.light_open.is_some() {
+                                            self.environment_open = false;
+                                            self.light_open = None;
+                                        } else {
+                                            let grabbed = session.model_light_at(p.x * ppp, p.y * ppp);
+                                            self.press = Some(Press::new(grabbed, p));
+                                        }
+                                    }
+                                }
+                                StudioPointer::Move(p) => {
+                                    if let Some(press) = self.press.as_mut() {
+                                        press.move_to(session, p, ppp);
+                                    }
+                                }
+                                StudioPointer::End(p) => {
+                                    if let Some(mut press) = self.press.take() {
+                                        // The last coordinate may have arrived only on release.
+                                        press.move_to(session, p, ppp);
+                                        if press.travelled <= SLOP {
+                                            self.light_open = press.grabbed;
+                                        }
+                                    }
+                                }
+                                StudioPointer::Cancel => self.press = None,
+                            }
                         }
                     }
-                }
-                // let go: a press that stayed still opens its light's settings
-                if !down
-                    && let Some(press) = self.press.take()
-                    && press.travelled <= SLOP
-                {
-                    self.light_open = press.grabbed;
+                    if !down || !focused {
+                        self.press = None;
+                    }
                 }
                 // the wheel takes the camera nearer or farther
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -655,5 +728,183 @@ fn exposure_slider(ui: &Ui, session: &CanvasSession, rect: Rect, held: &mut Opti
     if by != 0.0 {
         let moved = by / (slider.width() - 2.0 * ends) * MOST_EXPOSURE;
         session.set_model_exposure((value + moved).clamp(0.0, MOST_EXPOSURE));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use menrva_gpu::wgpu;
+
+    #[test]
+    fn studio_drag_counts_the_whole_first_displacement_without_changing_click_path_slop() {
+        let from = pos2(20.0, 30.0);
+        let mut press = Press::new(Some(2), from);
+        assert_eq!(press.advance(from + vec2(3.0, 1.0)), None);
+        assert_eq!(press.advance(from + vec2(6.0, 2.0)), None);
+        assert_eq!(press.travelled, SLOP);
+        assert_eq!(press.advance(from + vec2(9.0, 3.0)), Some(vec2(9.0, 3.0)));
+        assert_eq!(press.advance(from + vec2(12.0, 4.0)), Some(vec2(3.0, 1.0)));
+        assert_eq!(press.advance(from + vec2(12.0, 4.0)), None);
+        assert_eq!(Press::new(Some(2), from).advance(from + vec2(12.0, 4.0)), Some(vec2(12.0, 4.0)));
+
+        // A bent path can exceed the click slop even if it comes back to
+        // the press point. Crossing with zero net movement sends no motion.
+        let mut looped = Press::new(None, from);
+        assert_eq!(looped.advance(from + vec2(5.0, 0.0)), None);
+        assert_eq!(looped.advance(from), None);
+        assert_eq!(looped.travelled, 10.0);
+        assert_eq!(looped.advance(from + vec2(1.0, 0.0)), Some(vec2(1.0, 0.0)));
+    }
+
+    #[test]
+    fn native_lighting_studio_drag_geometry_is_independent_of_event_batching_and_release_position() {
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LIGHTING STUDIO GESTURE GPU");
+        };
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "plane.obj".into(), Vec::new(), "Plane".into(), 64).unwrap();
+        session.use_gpu(gpu.clone());
+        let size = (480, 360);
+        session.show_in(size.0, size.1);
+        let original = ModelLight { x: 1.5, y: 0.8, z: 0.5, hue: 0.2, saturation: 0.4, intensity: 0.7 };
+        session.set_model_lights(vec![original]);
+        let mut first_studio = LightingStudio::default();
+        first_studio.begin(&session);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("actual lighting drag fixture"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        session.draw(&view, format, size, menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+        gpu.flush();
+        first_studio.close(&session, true);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let light_at = || session.model_light_on_screen(0).unwrap();
+        let reset = || {
+            session.put_back_light_turn();
+            session.set_model_lights(vec![original]);
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32));
+        let compare = |given: &[f32], expected: &[f32]| {
+            for (a, b) in given.iter().zip(expected) {
+                assert!((a - b).abs() < 0.03, "{given:?} != {expected:?}");
+            }
+        };
+        let offsets = [vec2(3.0, 1.0), vec2(6.0, 2.0), vec2(9.0, 3.0), vec2(12.0, 4.0)];
+        for (grabbed, scale) in [(true, 1.0), (true, 1.5), (false, 1.0), (false, 1.5)] {
+            reset();
+            let before = light_at();
+            let mut direct = LightingStudio::default();
+            direct.begin(&session);
+            if grabbed {
+                session.move_model_light(0, 12.0 * scale, 4.0 * scale);
+            } else {
+                session.studio_turn(12.0 * scale, 4.0 * scale);
+            }
+            let expected = light_at();
+            assert_ne!(before, expected, "the actual geometry must discriminate both actions");
+            if grabbed {
+                assert!((expected[0] - before[0] - 12.0 * scale).abs() < 0.03);
+                assert!((expected[1] - before[1] - 4.0 * scale).abs() < 0.03);
+            }
+            direct.close(&session, true);
+            for schedule in 0..3 {
+                reset();
+                let (ctx, mut look) = (egui::Context::default(), Look::default());
+                crate::look::install_fonts(&ctx);
+                ctx.set_pixels_per_point(scale);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32 / scale, size.1 as f32 / scale));
+                let mut studio = LightingStudio::default();
+                studio.begin(&session);
+                let before = light_at();
+                let start = if grabbed { pos2(before[0] / scale, before[1] / scale) } else { pos2(40.0, 190.0) };
+                assert!(screen.contains(start) && start.y > BAR_HEIGHT);
+                assert_eq!(session.model_light_at(start.x * scale, start.y * scale), grabbed.then_some(0));
+                let mut frame = |events| {
+                    let mut out =
+                        ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                            studio.show(ctx, &mut look, &session);
+                        });
+                    out.textures_delta.clear();
+                };
+                frame(Vec::new());
+                frame(Vec::new());
+                assert!((ctx.pixels_per_point() - scale).abs() < 0.001);
+                let end = start + offsets[3];
+                if schedule == 2 {
+                    // Press, a complete path, and release delivered in one repaint.
+                    frame(vec![
+                        Event::PointerMoved(start),
+                        button(start, true),
+                        Event::PointerMoved(start + offsets[0]),
+                        Event::PointerMoved(start + offsets[1]),
+                        Event::PointerMoved(start + offsets[2]),
+                        button(end, false),
+                    ]);
+                } else {
+                    frame(vec![Event::PointerMoved(start), button(start, true)]);
+                    if schedule == 1 {
+                        for offset in &offsets[..3] {
+                            frame(vec![Event::PointerMoved(start + *offset)]);
+                        }
+                    }
+                    // For both cases the last movement arrives only on release.
+                    frame(vec![button(end, false)]);
+                }
+                drop(frame);
+                assert!(studio.press.is_none() && studio.light_open.is_none());
+                compare(&light_at(), &expected);
+                if !grabbed {
+                    assert_eq!(
+                        session.model_lights(),
+                        [original],
+                        "camera turning does not move the light in world space"
+                    );
+                }
+                studio.close(&session, true);
+            }
+        }
+        reset();
+        let (ctx, mut look) = (egui::Context::default(), Look::default());
+        crate::look::install_fonts(&ctx);
+        let mut studio = LightingStudio::default();
+        studio.begin(&session);
+        let before = light_at();
+        let start = pos2(before[0], before[1]);
+        let mut frame = |studio: &mut LightingStudio, events| {
+            let mut out = ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                studio.show(ctx, &mut look, &session);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, vec![Event::PointerMoved(start), button(start, true)]);
+        frame(&mut studio, vec![button(start + vec2(6.0, 2.0), false)]);
+        assert_eq!(studio.light_open, Some(0), "exact Manhattan threshold still clicks");
+        compare(&light_at(), &before);
+        studio.light_open = None;
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, vec![Event::PointerMoved(start), button(start, true)]);
+        frame(&mut studio, vec![Event::PointerMoved(start + vec2(3.0, 0.0)), Event::PointerGone]);
+        assert!(studio.press.is_none() && studio.light_open.is_none(), "cancel does not click");
+        compare(&light_at(), &before);
+        assert_eq!(gpu.errors(), 0);
     }
 }
