@@ -790,6 +790,14 @@ fn shown_value(v: f32, shown: Shown, most: f32) -> String {
     }
 }
 
+fn preview_status(pending: bool) -> &'static str {
+    tr(if pending { "Updating…" } else { "Preview unavailable" })
+}
+
+fn previous_preview_status(pending: bool) -> String {
+    format!("{} · {}", tr("Previous preview"), preview_status(pending))
+}
+
 /// A combined Preview card's image slot in this frame only. Reserve its place
 /// below the border/name while laying out controls, then paint after all input has
 /// potentially advanced the brush revision. Never retain a Painter between frames.
@@ -815,7 +823,7 @@ impl PreviewCardPaint {
                 &self.painter,
                 pos2(self.card.center().x, self.card.bottom() - 14.0),
                 Align2::CENTER_CENTER,
-                tr(if pending { "Updating…" } else { "Preview unavailable" }),
+                preview_status(pending),
                 13.0,
                 Weight::Regular,
                 argb(PREVIEW_NAME),
@@ -831,7 +839,76 @@ pub enum Asked {
     Closed,
 }
 
-type PartImages = [Option<egui::ColorImage>; 2];
+type PartImages = [egui::ColorImage; 2];
+
+const PART_PREVIEW_ATTEMPTS: u8 = 3;
+const PART_PREVIEW_RETRY: Duration = Duration::from_millis(250);
+
+/// The two compact rows and two expanded cards can coexist. Reserve their picture
+/// slots on the correct layers, but finish only after all this frame's brush edits
+/// and worker receipts. No stale picture can look current for an intervening frame.
+type PartPaints = [Option<PartPaint>; 4];
+
+struct PartPaint {
+    painter: egui::Painter,
+    image: egui::layers::ShapeIdx,
+    rect: Rect,
+    part: usize,
+    ink: Color32,
+}
+
+impl PartPaint {
+    fn reserve(ui: &Ui, part: usize, rect: Rect, ink: Color32) -> Self {
+        let painter = ui.painter().clone();
+        let image = painter.add(egui::Shape::Noop);
+        Self { painter, image, rect, part, ink }
+    }
+
+    fn finish(self, studio: &Studio) {
+        let current = studio.parts_presented == Some(studio.preview_generation);
+        let texture = studio.part_previews[self.part].as_ref();
+        let pending = studio.parts_stale
+            || studio.parts_drawing.as_ref().is_some_and(|job| {
+                job.generation == studio.preview_generation && !job.cancelled.load(Ordering::SeqCst)
+            });
+        let mut picture = self.rect;
+        if !current {
+            // Both cards describe the same last complete revision. The footer is
+            // explicit even when a retry is exhausted, not an unlabeled old image.
+            picture.max.y -= 18.0;
+            let words =
+                if texture.is_some() { previous_preview_status(pending) } else { preview_status(pending).to_owned() };
+            text_in(
+                &self.painter,
+                pos2(self.rect.center().x, self.rect.bottom() - 2.0),
+                Align2::CENTER_BOTTOM,
+                &words,
+                11.5,
+                Weight::Regular,
+                self.ink,
+                self.rect.width() - 8.0,
+            );
+        }
+        if let Some(texture) = texture {
+            let size = texture.size_vec2();
+            let scale = (picture.width() / size.x).min(picture.height() / size.y);
+            let at = Rect::from_center_size(picture.center(), size * scale);
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            self.painter.set(self.image, egui::Shape::image(texture.id(), at, uv, Color32::WHITE));
+        } else {
+            // The part is still identifiable and its navigation remains available.
+            text(
+                &self.painter,
+                picture.center(),
+                Align2::CENTER_CENTER,
+                if self.part == 0 { tr("Primary") } else { tr("Secondary") },
+                13.0,
+                Weight::Regular,
+                self.ink,
+            );
+        }
+    }
+}
 
 /// One dual preview job. Keep its receiver until the worker actually finishes, even
 /// after cancelling it, so a new owner cannot stack more preview work behind it.
@@ -843,6 +920,12 @@ struct PartPreviewJob {
 
 #[cfg(test)]
 type PartPreviewProbe = Box<dyn FnMut(bool, Option<&menrva_core::ThumbnailImage>) + Send>;
+
+#[cfg(test)]
+enum PartPreviewFault {
+    SpawnRejected,
+    Disconnected,
+}
 
 #[derive(Default)]
 pub struct Studio {
@@ -888,8 +971,12 @@ pub struct Studio {
     parts_drawing: Option<PartPreviewJob>,
     #[cfg(test)]
     part_preview_probe: Option<PartPreviewProbe>,
-    #[cfg(test)]
+    /// Generation of the last *complete* installed pair, never one component alone.
     parts_presented: Option<u64>,
+    parts_attempts: u8,
+    parts_retry_at: Option<Instant>,
+    #[cfg(test)]
+    part_preview_fault: Option<PartPreviewFault>,
     stroke_lab: stroke_lab::Panel,
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
@@ -937,12 +1024,12 @@ impl Studio {
         self.cancel_part_previews();
         self.preview = None;
         self.part_previews = [None, None];
+        self.parts_presented = None;
         self.spacing_display = None;
         self.size_display = None;
         #[cfg(test)]
         {
             self.preview_presented = None;
-            self.parts_presented = None;
         }
         self.name = session.studio_begin();
         self.stroke_lab.close();
@@ -1056,6 +1143,19 @@ impl Studio {
         }
         self.preview_due = Some(due);
         self.parts_stale = self.dual;
+        self.parts_attempts = 0;
+        self.parts_retry_at = None;
+    }
+
+    fn part_preview_failed(&mut self, ctx: &egui::Context) {
+        // A current generation alone may retry, twice after its initial attempt.
+        // A new accepted brush edit gets its own budget; an obsolete worker never
+        // spends it. There is no perpetual repaint or native loop on failure.
+        self.parts_stale = self.parts_attempts < PART_PREVIEW_ATTEMPTS;
+        self.parts_retry_at = self.parts_stale.then(|| Instant::now() + PART_PREVIEW_RETRY);
+        if self.parts_stale {
+            ctx.request_repaint_after(PART_PREVIEW_RETRY);
+        }
     }
 
     fn read_previews(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
@@ -1079,30 +1179,29 @@ impl Studio {
             }
         }
         if let Some(job) = &self.parts_drawing {
-            match job.result.try_recv() {
-                Ok(images) => {
-                    if job.generation == self.preview_generation
-                        && !job.cancelled.load(Ordering::SeqCst)
-                        && let Some(images) = images
-                    {
-                        #[cfg(test)]
-                        if images.iter().all(Option::is_some) {
-                            self.parts_presented = Some(job.generation);
-                        }
-                        for (i, image) in images.into_iter().enumerate() {
-                            if let Some(image) = image {
-                                self.part_previews[i] = Some(ctx.load_texture(
-                                    format!("studio part {i}"),
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            }
-                        }
+            let receipt = job.result.try_recv();
+            if receipt.is_ok() || matches!(&receipt, Err(TryRecvError::Disconnected)) {
+                let generation = job.generation;
+                let current = generation == self.preview_generation && !job.cancelled.load(Ordering::SeqCst);
+                self.parts_drawing = None;
+                if current {
+                    if let Ok(Some(images)) = receipt {
+                        // The worker can return only a complete pair. Make both
+                        // handles before replacing the previous coherent revision.
+                        let [primary, secondary] = images;
+                        let load = |i, image| {
+                            ctx.load_texture(format!("studio part {i}"), image, egui::TextureOptions::LINEAR)
+                        };
+                        let textures = [load(0, primary), load(1, secondary)];
+                        self.part_previews = textures.map(Some);
+                        self.parts_presented = Some(generation);
+                        self.parts_retry_at = None;
+                    } else {
+                        self.part_preview_failed(ctx);
                     }
-                    self.parts_drawing = None;
                 }
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
-                Err(TryRecvError::Disconnected) => self.parts_drawing = None,
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
         // The combined card exists only on Preview; dual part thumbnails only on the
@@ -1138,49 +1237,50 @@ impl Studio {
         } else if parts {
             // Cards use the same revision, same full sample resolutions and actual native
             // brush renderer, not a synthetic thumbnail. Both are drawn on one worker.
+            if let Some(retry_at) = self.parts_retry_at
+                && let Some(delay) = retry_at.checked_duration_since(Instant::now())
+            {
+                ctx.request_repaint_after(delay);
+                return;
+            }
+            self.parts_retry_at = None;
             self.parts_stale = false;
+            self.parts_attempts += 1;
             #[cfg(not(test))]
             let job = part_previews(session, self.preview_generation);
             #[cfg(test)]
-            let job = match self.part_preview_probe.take() {
-                Some(probe) => part_previews_observed(session, self.preview_generation, probe),
-                None => part_previews(session, self.preview_generation),
+            let job = match self.part_preview_fault.take() {
+                Some(PartPreviewFault::SpawnRejected) => None,
+                Some(PartPreviewFault::Disconnected) => {
+                    let (sender, result) = std::sync::mpsc::channel();
+                    drop(sender);
+                    Some(PartPreviewJob {
+                        generation: self.preview_generation,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        result,
+                    })
+                }
+                None => match self.part_preview_probe.take() {
+                    Some(probe) => part_previews_observed(session, self.preview_generation, probe),
+                    None => part_previews(session, self.preview_generation),
+                },
             };
             self.parts_drawing = job;
+            if self.parts_drawing.is_none() {
+                self.part_preview_failed(ctx);
+            }
         }
         if self.preview_drawing.is_some() || self.parts_drawing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
-    /// Part `i`'s sample stroke, in `rect`.
-    fn part_preview(&self, ui: &Ui, i: usize, rect: Rect) {
-        if let Some(Some(texture)) = self.part_previews.get(i) {
-            let size = texture.size_vec2();
-            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            let at = Rect::from_center_size(rect.center(), size * scale);
-            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), at, uv, Color32::WHITE);
-        } else {
-            // The real sample is still drawing; keep part navigation identifiable.
-            text(
-                ui.painter(),
-                rect.center(),
-                Align2::CENTER_CENTER,
-                if i == 0 { tr("Primary") } else { tr("Secondary") },
-                13.0,
-                Weight::Regular,
-                argb(PAGE_INK),
-            );
-        }
-    }
-
     /// The two parts, at `top`, the shown one barred: tapped it opens their cards, the other shows.
-    fn parts(&mut self, ui: &mut Ui, session: &CanvasSession, card: Rect, top: f32) {
+    fn parts(&mut self, ui: &mut Ui, session: &CanvasSession, card: Rect, top: f32, paint: &mut PartPaints) {
         for (i, second) in [false, true].into_iter().enumerate() {
             let at = pos2(card.left() + 8.0, top + i as f32 * PART_PITCH);
             let row = Rect::from_min_size(at, vec2(card.width() - 16.0, PART_HEIGHT));
-            self.part_preview(ui, i, row);
+            paint[i] = Some(PartPaint::reserve(ui, i, row, argb(LABEL)));
             if second == self.second {
                 let bar = Rect::from_min_size(row.min, vec2(PART_BAR, PART_HEIGHT - 1.0));
                 ui.painter().rect_filled(bar, 2, argb(pc::ACCENT));
@@ -1198,7 +1298,13 @@ impl Studio {
     /// The parts as cards over the column, Combine Mode between them: a card tapped shows that
     /// part and they stay; the Secondary card held offers Uncombine in a callout under the press;
     /// a tap anywhere else closes them.
-    fn part_cards_view(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) {
+    fn part_cards_view(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        paint: &mut PartPaints,
+    ) {
         let Some(at) = self.part_cards else { return };
         let row_top = at.y + PART_CARD.y + PART_CARD_GAP;
         let row = Rect::from_min_size(pos2(at.x, row_top), vec2(PART_CARD.x, COMBINE_ROW));
@@ -1219,7 +1325,7 @@ impl Studio {
                 let label = pos2(card.left() + 11.0, card.top() + 7.0);
                 let ink = if on { Color32::WHITE } else { argb(PAGE_INK) };
                 text(ui.painter(), label, Align2::LEFT_TOP, name, 12.5, Weight::SemiBold, ink);
-                self.part_preview(ui, i, card.shrink2(vec2(30.0, 20.0)));
+                paint[2 + i] = Some(PartPaint::reserve(ui, i, card.shrink2(vec2(30.0, 20.0)), Color32::WHITE));
                 let response = ui.interact(card, ui.scope_id().with(("part card", i)), Sense::click_and_drag());
                 if second {
                     // held still: the Uncombine callout under the press, the press itself taken
@@ -1364,10 +1470,9 @@ impl Studio {
         self.about = None;
         self.preview = None;
         self.part_previews = [None, None];
-        #[cfg(test)]
-        {
-            self.parts_presented = None;
-        }
+        self.parts_presented = None;
+        self.parts_attempts = 0;
+        self.parts_retry_at = None;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_due = None;
         self.parts_stale = false;
@@ -1433,6 +1538,7 @@ impl Studio {
         }
         let mut asked = None;
         let mut preview_paint = None;
+        let mut parts_paint: PartPaints = std::array::from_fn(|_| None);
         egui::Area::new(Id::unique("brush studio")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             ui.allocate_rect(screen, Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0, argb(BACK));
@@ -1472,7 +1578,7 @@ impl Studio {
                 (rail, Rect::from_min_max(pos2(rail.right(), line.bottom()), screen.max), pad)
             };
             if named {
-                self.pages_card(ui, look, session, pages);
+                self.pages_card(ui, look, session, pages, &mut parts_paint);
             } else {
                 self.rail(ui, look, pages);
             }
@@ -1495,7 +1601,7 @@ impl Studio {
         {
             self.keypad = Some(keypad);
         }
-        self.part_cards_view(ctx, look, session);
+        self.part_cards_view(ctx, look, session, &mut parts_paint);
         // uncombined: the studio closes keeping its edits, then the pair parts in the library
         if self.uncombine_alert.show(ctx, look) == Some(crate::alert::Answer::Action) {
             let brush = session.current_brush();
@@ -1535,19 +1641,29 @@ impl Studio {
             if let Some(card) = preview_paint {
                 card.finish(self.preview.as_ref(), self.preview_due.is_some() || self.preview_drawing.is_some());
             }
+            for card in parts_paint.into_iter().flatten() {
+                card.finish(self);
+            }
         }
         asked
     }
 
     /// Wide: the pages by icon and name on a card headed "Brush Studio".
-    fn pages_card(&mut self, ui: &mut Ui, look: &mut Look, session: &CanvasSession, card: Rect) {
+    fn pages_card(
+        &mut self,
+        ui: &mut Ui,
+        look: &mut Look,
+        session: &CanvasSession,
+        card: Rect,
+        paint: &mut PartPaints,
+    ) {
         ui.painter().rect_filled(card, 20, argb(TABS_FILL));
         ui.painter().rect_stroke(card, 20, Stroke::new(1.0, argb(CARD_EDGE)), egui::StrokeKind::Inside);
         let at = pos2(card.left() + 24.0, card.top() + 19.0);
         text(ui.painter(), at, Align2::LEFT_TOP, tr("Brush Studio"), 23.0, Weight::Bold, argb(CARD_TITLE));
         let mut y = card.top() + 19.0 + 29.0 + 17.0;
         if self.dual {
-            self.parts(ui, session, card, y);
+            self.parts(ui, session, card, y, paint);
             y += PARTS_HEIGHT;
         }
         for (i, page) in PAGES.iter().enumerate() {
@@ -2568,24 +2684,26 @@ fn part_previews_observed(
         .name("studio parts preview".into())
         .spawn(move || {
             let retired = || worker_cancelled.load(Ordering::SeqCst);
-            let mut images = [None, None];
-            for (i, second) in [false, true].into_iter().enumerate() {
+            let mut render = |second| {
                 if retired() {
-                    let _ = done.send(None);
-                    return;
+                    return None;
                 }
                 let native = session.studio_part_preview_cancellable(second, 680, 222, &worker_cancelled);
                 after_part(second, native.as_ref());
                 if retired() {
-                    // Never expose a partly completed obsolete pair, nor spend the
-                    // next independent native render or this image conversion on it.
-                    let _ = done.send(None);
-                    return;
+                    return None;
                 }
-                images[i] = native
-                    .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba));
-            }
-            let _ = done.send((!retired()).then_some(images));
+                native
+            };
+            // A failed component makes its partner unusable as the current revision.
+            // Do not start a second sample after a failed primary, or convert either
+            // successful image until there is a complete, still-current pair.
+            let complete = (|| Some([render(false)?, render(true)?]))();
+            let images = complete.filter(|_| !retired()).map(|native| {
+                native
+                    .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba))
+            });
+            let _ = done.send(images.filter(|_| !retired()));
         })
         .ok()
         .map(|_| PartPreviewJob { generation, cancelled, result })
@@ -4357,6 +4475,249 @@ mod tests {
         let mut output = open.ctx.clone().run_ui(raw, |_| {});
         output.textures_delta.clear();
         assert!(!open.ctx.input(|i| i.pointer.any_down()));
+    }
+
+    /// Deliver an already scheduled worker receipt without racing on a future
+    /// generation. A current failure installs the backoff in this very frame.
+    fn wait_part_receipt(open: &mut Open) -> egui::FullOutput {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = open.frame_output(Vec::new());
+            if open.studio.parts_drawing.is_none() {
+                return output;
+            }
+            assert!(Instant::now() < until, "actual part receiver never settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Advance only the retry deadline, not the generation or ownership. The
+    /// scheduler must refuse a not-yet-due retry and later accept the same owner.
+    fn allow_part_retry(open: &mut Open, attempts: u8) {
+        assert_eq!(open.studio.parts_attempts, attempts);
+        assert!(open.studio.parts_stale && open.studio.parts_drawing.is_none());
+        assert!(open.studio.parts_retry_at.is_some());
+        open.studio.parts_retry_at = Some(Instant::now() + Duration::from_secs(30));
+        open.frame(Vec::new());
+        assert_eq!(open.studio.parts_attempts, attempts);
+        assert!(open.studio.parts_drawing.is_none());
+        open.studio.parts_retry_at = Some(Instant::now() - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn native_studio_dual_preview_complete_publication_retries_and_never_mixes_generations() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual native Studio pair GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        let at = |x: f32, t: f64| PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            roll: 0.0,
+            time_ms: t,
+        };
+        session.stroke_begin(PointerKind::Stylus, vec![at(60.0, 0.0)]);
+        session.stroke_add(vec![at(100.0, 8.0)]);
+        session.stroke_end(vec![at(140.0, 16.0)]);
+        let set = session.brush_library().last().unwrap().id;
+        let [secondary, primary] = [(); 2].map(|()| session.new_brush_by_id(set).unwrap());
+        assert!(session.select_brush_by_id(primary) && session.combine_brushes_by_id(primary, secondary));
+        session.studio_begin();
+        for second in [false, true] {
+            session.studio_show_second(second);
+            session.set_studio_setting("preview_stamp".into(), 1.0);
+            session.set_studio_setting("max_size".into(), 0.30);
+            session.set_studio_setting("min_size".into(), 0.02);
+            session.set_studio_setting("preview_size".into(), if second { 0.45 } else { 0.16 });
+        }
+        session.studio_end(true);
+
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        crate::look::install_fonts(&open.ctx);
+        open.studio.begin(&open.ctx, &open.session, None);
+        open.studio.tab = 0;
+        let layer = open.session.layers()[0].id;
+        let canvas = open.session.copy_layer_contents(layer).expect("actual artwork pixels");
+        assert!(canvas.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        let edits = open.session.edits();
+        let undo = open.session.info().can_undo;
+        let saved = open.session.saved_brush_library();
+
+        let original_generation = open.studio.preview_generation;
+        let original = wait_installed_parts(&mut open, original_generation);
+        let original_ids = installed_part_ids(&open.studio);
+        assert_eq!(open.studio.parts_attempts, 1);
+        assert!(drawn(&open.frame(Vec::new()), &previous_preview_status(true)).is_none());
+
+        // Hold after the real changed primary renders. Make the core's current
+        // secondary request refuse because its actual native Studio has ended.
+        // The UI owner intentionally remains current to exercise a genuine partial
+        // failure rather than the obsolete-generation path.
+        let (reported, reports) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        open.studio.part_preview_probe = Some(Box::new(move |second, image| {
+            reported.send((second, image.map(|t| native_part_receipt(second, Some(t))))).unwrap();
+            if !second {
+                resume.recv_timeout(Duration::from_secs(60)).expect("resume current primary");
+            }
+        }));
+        open.studio.set(&open.session, "preview_size", 0.33);
+        let generation = open.studio.preview_generation;
+        assert_ne!(generation, original_generation);
+        let pending = open.frame(Vec::new());
+        assert!(drawn(&pending, &previous_preview_status(true)).is_some());
+        let (second, primary_receipt) = reports.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(!second);
+        let primary_receipt = primary_receipt.expect("actual rendered current primary");
+        assert_eq!((primary_receipt.1, primary_receipt.2), (680, 222));
+        let primary_image = egui::ColorImage::from_rgba_premultiplied([680, 222], &primary_receipt.3);
+        assert_ne!(primary_image.pixels, original[0].1);
+
+        open.session.studio_end(false);
+        release.send(()).unwrap();
+        let (second, failed) = reports.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(second && failed.is_none(), "actual missing secondary owner must refuse");
+        let refused = wait_part_receipt(&mut open);
+        assert_eq!(open.studio.preview_generation, generation);
+        assert_eq!(open.studio.parts_presented, Some(original_generation));
+        assert_eq!(installed_part_ids(&open.studio), original_ids);
+        assert!(original_ids.iter().all(|id| !refused.textures_delta.set.contains_key(id)));
+        assert!(original_ids.iter().all(|id| !refused.textures_delta.free.contains(id)));
+        assert!(drawn(&refused.shapes, &previous_preview_status(true)).is_some());
+
+        // Re-admit exactly the requested native setup, still the same UI owner.
+        // A retry must return both actual pixels, not only the missing secondary.
+        open.session.studio_begin();
+        open.session.set_studio_setting("preview_size".into(), 0.33);
+        allow_part_retry(&mut open, 1);
+        let retried = wait_installed_parts(&mut open, generation);
+        assert_eq!(open.studio.parts_attempts, 2);
+        assert!(!open.studio.parts_stale && open.studio.parts_retry_at.is_none());
+        assert_eq!(retried[0], (primary_image.size, primary_image.pixels));
+        assert_eq!(retried[1], original[1]);
+        let retried_ids = installed_part_ids(&open.studio);
+        assert_ne!(retried_ids[0], original_ids[0]);
+        assert_ne!(retried_ids[1], original_ids[1]);
+
+        // Current worker launch refusal, then an actual disconnected receiver,
+        // then a successful third attempt. Neither failure may change either
+        // installed handle or retry the preceding generation.
+        open.studio.set(&open.session, "preview_size", 0.51);
+        let generation = open.studio.preview_generation;
+        open.studio.part_preview_fault = Some(PartPreviewFault::SpawnRejected);
+        assert!(drawn(&open.frame(Vec::new()), &previous_preview_status(true)).is_some());
+        assert_eq!(installed_part_ids(&open.studio), retried_ids);
+        allow_part_retry(&mut open, 1);
+        open.studio.part_preview_fault = Some(PartPreviewFault::Disconnected);
+        open.frame(Vec::new());
+        if let Some(worker) = &open.studio.parts_drawing {
+            assert_eq!(worker.generation, generation);
+            wait_part_receipt(&mut open);
+        }
+        assert_eq!(open.studio.preview_generation, generation);
+        assert_eq!(installed_part_ids(&open.studio), retried_ids);
+        allow_part_retry(&mut open, 2);
+        let actual = wait_installed_parts(&mut open, generation);
+        assert_eq!(open.studio.parts_attempts, PART_PREVIEW_ATTEMPTS);
+        for (i, (size, pixels)) in actual.into_iter().enumerate() {
+            let native = open.session.studio_part_preview(i == 1, 680, 222).expect("actual ordinary native renderer");
+            let direct = egui::ColorImage::from_rgba_premultiplied([680, 222], &native.rgba);
+            assert_eq!((size, pixels), (direct.size, direct.pixels));
+        }
+
+        // A stale held worker does not consume the latest generation's allowance.
+        let coherent = installed_part_ids(&open.studio);
+        let (release, reports) = hold_first_part(&mut open);
+        open.studio.set(&open.session, "preview_size", 0.62);
+        open.frame(Vec::new());
+        assert!(!reports.recv_timeout(Duration::from_secs(60)).unwrap().0);
+        open.studio.set(&open.session, "preview_size", 0.73);
+        let latest = open.studio.preview_generation;
+        assert_eq!(open.studio.parts_attempts, 0);
+        assert!(drawn(&open.frame(Vec::new()), &previous_preview_status(true)).is_some());
+        release.send(()).unwrap();
+        drain_cancelled_parts(&mut open);
+        assert_eq!(open.studio.parts_attempts, 0);
+        assert!(open.studio.parts_retry_at.is_none());
+        assert_eq!(installed_part_ids(&open.studio), coherent);
+        release_parts_gate(&mut open);
+
+        // All three synthetic launch refusals exhaust this generation. The real
+        // native pair is kept, labeled unavailable as current, and no fourth job
+        // is admitted. A real new edit gets a fresh budget and succeeds.
+        for attempt in 1..=PART_PREVIEW_ATTEMPTS {
+            open.studio.part_preview_fault = Some(PartPreviewFault::SpawnRejected);
+            let output = open.frame(Vec::new());
+            assert_eq!(open.studio.parts_attempts, attempt);
+            assert_eq!(open.studio.preview_generation, latest);
+            assert_eq!(installed_part_ids(&open.studio), coherent);
+            assert!(drawn(&output, &previous_preview_status(attempt < PART_PREVIEW_ATTEMPTS)).is_some());
+            if attempt < PART_PREVIEW_ATTEMPTS {
+                allow_part_retry(&mut open, attempt);
+            }
+        }
+        assert!(!open.studio.parts_stale && open.studio.parts_retry_at.is_none());
+        assert!(drawn(&open.frame(Vec::new()), &previous_preview_status(false)).is_some());
+        assert!(open.studio.parts_drawing.is_none());
+        assert_eq!(open.studio.parts_attempts, PART_PREVIEW_ATTEMPTS);
+
+        open.studio.set(&open.session, "preview_size", 0.84);
+        assert_eq!(open.studio.parts_attempts, 0);
+        let latest = open.studio.preview_generation;
+        wait_installed_parts(&mut open, latest);
+        assert_eq!(open.studio.parts_attempts, 1);
+        assert!(drawn(&open.frame(Vec::new()), &previous_preview_status(false)).is_none());
+
+        // Both the compact strip and expanded part cards reserve their slots in
+        // the same actual frame. Clicking the other part advances the revision
+        // during that frame, after the compact slots were reserved. All four
+        // pictures must therefore be identified as previous on this very frame.
+        let at = pos2(8.0, 46.0);
+        open.studio.part_cards = Some(at);
+        open.frame(Vec::new());
+        open.frame(Vec::new());
+        let (release, reports) = hold_first_part(&mut open);
+        let second = pos2(at.x + 170.0, at.y + PART_CARD.y + PART_CARD_GAP + COMBINE_ROW + PART_CARD_GAP + 55.0);
+        let button = |pressed| Event::PointerButton {
+            pos: second,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        open.frame(vec![Event::PointerMoved(second), button(true)]);
+        let actual = open.frame_output(vec![button(false)]);
+        assert!(open.studio.second);
+        assert_ne!(open.studio.preview_generation, latest);
+        fn words_in(shape: &egui::Shape, words: &str) -> usize {
+            match shape {
+                egui::Shape::Text(t) => usize::from(t.galley.text() == words),
+                egui::Shape::Vec(all) => all.iter().map(|s| words_in(s, words)).sum(),
+                _ => 0,
+            }
+        }
+        let words = previous_preview_status(true);
+        assert_eq!(actual.shapes.iter().map(|s| words_in(&s.shape, &words)).sum::<usize>(), 4);
+        assert!(!reports.recv_timeout(Duration::from_secs(60)).unwrap().0);
+        release.send(()).unwrap();
+        let generation = open.studio.preview_generation;
+        wait_installed_parts(&mut open, generation);
+        open.studio.close(&open.session, false);
+        assert_eq!(open.session.saved_brush_library(), saved);
+        assert_eq!(open.session.edits(), edits);
+        assert_eq!(open.session.info().can_undo, undo);
+        assert_eq!(open.session.copy_layer_contents(layer).unwrap().rgba, canvas.rgba);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE STUDIO COMPLETE PAIR FAILURE RETRY AND STALE OWNER EXECUTED");
     }
 
     #[test]
