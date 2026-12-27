@@ -1043,9 +1043,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The open artwork was opened again from its folder after the graphics stopped ([count] times): its layers, thumbnails and undo state read again. */
     private fun reopenedAgain(count: ULong) {
         reopenedSeen = count
-        thumbnails.clear()
-        thumbnailVersions.clear()
+        resetLayerThumbnails()
         session?.let(::followTextureSet)
+        if (modelOpen) followModelChannel()
         revokeChannelThumbnails()
         refresh()
         refreshView()
@@ -2493,6 +2493,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     val thumbnails = mutableStateMapOf<ULong, ImageBitmap>()
     /** The pixels' version each thumbnail was read at: it is read again only once its layer's is new. */
     private val thumbnailVersions = HashMap<ULong, ULong>()
+    private val activeModelThumbnailVersions = HashMap<ULong, hex.vncvltvred.menrva.core.ModelChannelThumbnailVersion>()
+    private val activeModelThumbnailOwner = ActiveModelThumbnailOwner()
+
+    private fun resetLayerThumbnails() {
+        activeModelThumbnailOwner.revoke()
+        activeModelThumbnailVersions.clear()
+        thumbnails.clear()
+        thumbnailVersions.clear()
+    }
 
     var brushSets by mutableStateOf<List<BrushSetInfo>>(emptyList())
         private set
@@ -3621,6 +3630,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val actual = s.textureSet().toInt()
         if (actual == textureSet) return
         closeChannelTray()
+        resetLayerThumbnails()
         textureSet = actual
     }
 
@@ -3636,17 +3646,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The channel and tile as the core has them now (a tile chosen, or its choice undone or redone), the channel's own colour shown. */
-    private fun followModelChannel() {
-        val s = session ?: return
+    private fun followModelChannel(): Boolean {
+        val s = session ?: return false
         channelTileChosen = s.channelTileChosen()
         val now = s.modelChannel().toInt()
-        if (now == modelChannel) return
+        if (now == modelChannel) return false
         channelColors[modelChannel] = floatArrayOf(hue, saturation, brightness)
+        resetLayerThumbnails()
         modelChannel = now
         val c = channelColors[now] ?: if (now == 0) null else floatArrayOf(0f, 0f, 0f)
         c?.let { setColor(it[0], it[1], it[2]) }
         refresh()
         refreshThumbnails()
+        return true
     }
 
     /** Shows layer [id]'s channels under it (or hides them), drawn afresh. */
@@ -4725,6 +4737,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val lapse = timeLapse
         canvasInfoOpen = false
         closeChannelTray()
+        activeModelThumbnailOwner.revoke()
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -5168,8 +5181,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         applyFitInsets()
         attachProjection()
         activeSince = android.os.SystemClock.elapsedRealtime()
-        thumbnails.clear()
-        thumbnailVersions.clear()
+        resetLayerThumbnails()
         keepPreviewsStillLooking(s)
         panel = Panel.NONE
         barsHidden = false
@@ -5211,6 +5223,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val made = { runCatching { s.canvasMade() }.getOrDefault(false) }
             if (awaitMade(CANVAS_POLL_MS, CANVAS_DRAWN_LIMIT_MS, { session === s }, made) && session === s) {
                 refreshFlags()
+                if (modelOpen && layersShown) refreshThumbnails()
                 // Recoveries arrive when the actual canvas is made, even if
                 // the saved document is idle and the failure watch rests.
                 s.takeMaterialRecoveryNotice()?.let { materialRecoveryMessage = materialRecoveryWords(it) }
@@ -5479,7 +5492,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             readMeshes()
             openSubmesh = activeSubmeshes.firstOrNull()
             followTextureSet(s)
-            refresh()
+            if (!followModelChannel()) {
+                refresh()
+                if (layersShown) refreshThumbnails()
+            }
             showDone(said)
             return
         }
@@ -6604,10 +6620,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             followView()
             return
         }
-        if (changed) {
-            thumbnails.clear()
-            thumbnailVersions.clear()
-        }
+        if (changed) resetLayerThumbnails()
         refresh()
         refreshView()
         if (changed && layersShown) refreshThumbnails()
@@ -11928,6 +11941,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshThumbnails() {
         val s = session ?: return
+        if (modelOpen) {
+            refreshActiveModelLayerThumbnails(s)
+            return
+        }
         viewModelScope.launch {
             val versions = withContext(Dispatchers.Default) { runCatching { s.layerVersions() }.getOrNull() } ?: return@launch
             if (session !== s) return@launch
@@ -11943,10 +11960,64 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** In a model, an ordinary layer row belongs to the active part and channel, not just an id. */
+    private fun refreshActiveModelLayerThumbnails(s: CanvasSession) {
+        val batch = activeModelThumbnailOwner.batch(s, textureSet, modelChannel)
+        viewModelScope.launch {
+            val visit = batch.visit
+            val sources = withContext(Dispatchers.Default) {
+                runCatching { s.mobileActiveModelLayerSources(visit.part.toUInt(), visit.channel.toUInt()) }.getOrNull()
+            } ?: return@launch
+            if (!activeModelThumbnailOwner.accepts(batch, session, textureSet, modelChannel)) return@launch
+            val current = layers.firstOrNull { it.current }?.id
+            val live = layers.mapTo(HashSet()) { it.id }
+            activeModelThumbnailOwner.retain(live)
+            activeModelThumbnailVersions.keys.retainAll(live)
+            thumbnails.keys.filter { it !in live }.forEach { thumbnails.remove(it) }
+            val stale = sources.filter {
+                it.id in live && (it.pending || it.id !in thumbnails || activeModelThumbnailVersions[it.id] != it.version)
+            }.sortedBy { if (it.id == current) 0 else 1 }
+            for (v in stale) {
+                if (!activeModelThumbnailOwner.accepts(batch, session, textureSet, modelChannel)) return@launch
+                if (!v.pending && thumbnails.containsKey(v.id) && activeModelThumbnailVersions[v.id] == v.version) continue
+                val request = activeModelThumbnailOwner.read(batch, v.id) ?: continue
+                readActiveModelLayerThumbnail(s, request)
+            }
+        }
+    }
+
+    private suspend fun readActiveModelLayerThumbnail(s: CanvasSession, request: ActiveModelThumbnailOwner.Request) {
+        if (!activeModelThumbnailOwner.accepts(request, session, textureSet, modelChannel)) return
+        val visit = request.visit
+        val id = request.layer
+        val read = withContext(Dispatchers.Default) {
+            val result = try {
+                s.mobileActiveModelLayerThumbnail(visit.part.toUInt(), visit.channel.toUInt(), id, THUMB_SIDE.toUInt())
+            } catch (fault: hex.vncvltvred.menrva.core.InternalException) {
+                AppLog.e("layers", "a model layer's thumbnail failed in the core", fault)
+                null
+            } ?: return@withContext null
+            val t = result.image
+            if (t.width == 0u || t.height == 0u || t.rgba.size < t.width.toInt() * t.height.toInt() * 4) return@withContext null
+            val bitmap = hex.vncvltvred.menrva.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+            result.version to bitmap.asImageBitmap()
+        } ?: return
+        if (activeModelThumbnailOwner.accepts(request, session, textureSet, modelChannel) && layers.any { it.id == id }) {
+            thumbnails[id] = read.second
+            activeModelThumbnailVersions[id] = read.first
+        }
+    }
+
     /** Reads layer [id]'s thumbnail; [version], its pixels' version when asked (none: not known). */
     private fun loadThumbnail(id: ULong, version: ULong? = null) {
         val s = session ?: return
-        viewModelScope.launch { readThumbnail(s, id, version) }
+        if (modelOpen) {
+            val request = activeModelThumbnailOwner.read(s, textureSet, modelChannel, id)
+            viewModelScope.launch { readActiveModelLayerThumbnail(s, request) }
+        } else {
+            viewModelScope.launch { readThumbnail(s, id, version) }
+        }
     }
 
     /** Reads layer [id]'s thumbnail from [s] off the main thread, and shows it (see [loadThumbnail]). */
