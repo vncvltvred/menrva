@@ -210,9 +210,8 @@ struct CanvasInfoPage: View {
     let screen: CGSize
 
     @State private var page = 0
-    @State private var name: String
-    @State private var initialDisplayName: String
-    @State private var author: String
+    @State private var name: CanvasInfoTextDraft
+    @State private var author: CanvasInfoTextDraft
     @State private var photo: UIImage?
     /// A photo picked, kept on Done.
     @State private var newPhoto: Data?
@@ -235,10 +234,8 @@ struct CanvasInfoPage: View {
         owner = CanvasInfoOwner(session: session, folder: model.dir, visit: model.canvasInfoVisit)
         let about = session.artworkInfo()
         info = about
-        let initial = session.displayName()
-        _initialDisplayName = State(initialValue: initial)
-        _name = State(initialValue: initial)
-        _author = State(initialValue: about.author)
+        _name = State(initialValue: CanvasInfoTextDraft(session.displayName()))
+        _author = State(initialValue: CanvasInfoTextDraft(about.author))
         _profile = State(initialValue: session.profile())
         let folder = model.dir as NSString
         _photo = State(initialValue: UIImage(contentsOfFile: folder.appendingPathComponent("about/photo.jpg")))
@@ -270,11 +267,7 @@ struct CanvasInfoPage: View {
             askProfile = true
             return
         }
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty, name != initialDisplayName {
-            _ = session.setName(name: trimmed)
-        }
-        session.setAuthor(name: author)
+        session.setCanvasInfoTextEdits(name: name.edit(), author: author.edit())
         keepAbout()
         if profile != session.profile() {
             changeProfile()
@@ -384,7 +377,7 @@ struct CanvasInfoPage: View {
 
     private var topRow: some View {
         ZStack(alignment: .topLeading) {
-            TextField("", text: $name)
+            TextField("", text: Binding(get: { name.text }, set: { name.change($0) }))
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(ink)
                 .tint(.white)
@@ -461,7 +454,7 @@ struct CanvasInfoPage: View {
         switch page {
         case 0:
             VStack(spacing: 21) {
-                AboutCard(photo: photo, author: $author, signature: $signature) { photoAsked = true }
+                AboutCard(photo: photo, author: Binding(get: { author.text }, set: { author.change($0) }), signature: $signature) { photoAsked = true }
                 Rows(rows: [
                     (tr("Date created"), created.map(dateText) ?? "—"),
                     (tr("Date modified"), (savedAt ?? created).map(dateText) ?? "—"),
@@ -687,11 +680,6 @@ private struct AboutCard: View {
                     .foregroundStyle(ink)
                     .tint(.white)
                     .frame(width: author.isEmpty ? 60 : min(CGFloat(author.count) * 12 + 16, 260))
-                    .onChange(of: author) { _, value in
-                        if value.count > 256 {
-                            author = String(value.prefix(256))
-                        }
-                    }
             }
             .font(.system(size: 21))
             .padding(.top, 19)
