@@ -7630,6 +7630,127 @@ f 1/1 2/2",
     }
 
     #[test]
+    fn actual_glb_export_keeps_two_named_asymmetric_shared_material_runs() {
+        let source = "v -1 -1 0
+v 0 -1 0
+v -1 0 0
+v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 1 0
+vt 0 0
+vt 0.25 0
+vt 0 0.25
+vt 0.5 0.5
+vt 0.75 0.5
+vt 0.75 1
+vt 0.5 0.75
+vn 0 0 1
+vn 0 1 0
+usemtl Shared
+o Lower Panel
+f 1/1/1 2/2/1 3/3/1
+o Tall Fin
+f 4/4/2 5/5/2 6/6/2 7/7/2
+";
+        let mesh = menrva_engine::mesh::read_obj(source, None).unwrap();
+        let s = CanvasSession::open_model(
+            source.as_bytes().to_vec(),
+            "shared.obj".into(),
+            Vec::new(),
+            "Shared objects".into(),
+            64,
+        )
+        .unwrap();
+        let before = s.model_info().unwrap();
+        assert_eq!(before.texture_sets, ["Shared"]);
+        assert_eq!(
+            before.submeshes.iter().map(|m| (m.name.as_str(), m.texture_set)).collect::<Vec<_>>(),
+            [("Lower Panel", 0), ("Tall Fin", 0)]
+        );
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE GLB SHARED OBJECTS GPU");
+        }
+        frame(&s, 200);
+        let path = std::env::temp_dir().join(format!("menrva-glb-shared-objects-{}.glb", std::process::id()));
+        s.export_model_glb(path.to_string_lossy().into_owned()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&bytes[0..4], b"glTF");
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(4), 2);
+        assert_eq!(word(8), bytes.len());
+        let len = word(12);
+        assert_eq!(&bytes[16..20], b"JSON");
+        let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+        assert_eq!(&bytes[24 + len..28 + len], b"BIN\0");
+        let bin = &bytes[28 + len..];
+        assert_eq!(word(20 + len), bin.len());
+        assert_eq!(doc["scenes"][0]["nodes"], serde_json::json!([0, 1]));
+        assert_eq!(doc["materials"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["materials"][0]["name"], "Shared");
+        assert_eq!(doc["images"].as_array().unwrap().len(), 2);
+
+        let view_bytes = |view: usize| {
+            let v = &doc["bufferViews"][view];
+            let offset = v["byteOffset"].as_u64().unwrap() as usize;
+            let count = v["byteLength"].as_u64().unwrap() as usize;
+            &bin[offset..offset + count]
+        };
+        let accessor_bytes = |i: usize, stride: usize| {
+            let a = &doc["accessors"][i];
+            let view = view_bytes(a["bufferView"].as_u64().unwrap() as usize);
+            let offset = a["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let count = a["count"].as_u64().unwrap() as usize;
+            &view[offset..offset + count * stride]
+        };
+        let position = accessor_bytes(0, 12);
+        let normal = accessor_bytes(1, 12);
+        let uv = accessor_bytes(2, 8);
+        let words =
+            |bytes: &[u8]| bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        let mut index_view = None;
+        for (i, m) in mesh.submeshes.iter().enumerate() {
+            assert_eq!(doc["nodes"][i], serde_json::json!({ "mesh": i, "name": m.name }));
+            assert_eq!(doc["meshes"][i]["name"].as_str(), Some(m.name.as_str()));
+            let prim = &doc["meshes"][i]["primitives"][0];
+            assert_eq!(doc["meshes"][i]["primitives"].as_array().unwrap().len(), 1);
+            assert_eq!(prim["material"], 0);
+            assert_eq!(prim["attributes"], serde_json::json!({ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }));
+            let idx = prim["indices"].as_u64().unwrap() as usize;
+            let v = doc["accessors"][idx]["bufferView"].as_u64().unwrap();
+            assert_eq!(*index_view.get_or_insert(v), v, "the parts' index bytes are shared");
+            let expected: Vec<_> = mesh.triangles[m.first..m.first + m.count].iter().flatten().copied().collect();
+            assert_eq!(words(accessor_bytes(idx, 4)), expected);
+            for k in expected.into_iter().map(|k| k as usize) {
+                let vert = mesh.vertices[k];
+                assert_eq!(words(&position[k * 12..k * 12 + 12]), vert.position.map(f32::to_bits));
+                assert_eq!(words(&normal[k * 12..k * 12 + 12]), vert.normal.map(f32::to_bits));
+                assert_eq!(words(&uv[k * 8..k * 8 + 8]), [vert.uv[0].to_bits(), (1.0 - vert.uv[1]).to_bits()]);
+            }
+        }
+        let material = &doc["materials"][0]["pbrMetallicRoughness"];
+        let png_bytes = |key: &str| {
+            let texture = material[key]["index"].as_u64().unwrap() as usize;
+            let source = doc["textures"][texture]["source"].as_u64().unwrap() as usize;
+            assert_eq!(doc["images"][source]["mimeType"], "image/png");
+            view_bytes(doc["images"][source]["bufferView"].as_u64().unwrap() as usize)
+        };
+        for key in ["baseColorTexture", "metallicRoughnessTexture"] {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes(key))).read_info().unwrap();
+            assert_eq!((reader.info().width, reader.info().height), (64, 64));
+            let mut px = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut px).unwrap();
+            assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+            if key == "metallicRoughnessTexture" {
+                assert!(px.chunks_exact(4).all(|p| p[1] == 255 && p[2] == 0));
+            }
+        }
+        assert_eq!(s.model_info().unwrap(), before);
+        eprintln!("NATIVE GLB SHARED OBJECTS EXECUTED: exact flat runs, corners, shared material and image buffers");
+    }
+
+    #[test]
     fn a_model_exports_as_a_glb_for_viewers() {
         let two = CUBE.replacen("f 1/1", "usemtl front\nf 1/1", 1).replacen("f 1/1 2/2", "usemtl sides\nf 1/1 2/2", 1);
         let s = CanvasSession::open_model(two.into_bytes(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();
