@@ -12,6 +12,8 @@ pub mod marangoni;
 pub mod sag;
 /// Detached virtual elastic shrinkage and restraint comparison.
 pub mod shrinkage;
+/// Detached user-supplied specimen bending inference from published equations.
+pub mod specimen_bending;
 /// Independent reversible structure/viscosity history study.
 pub mod thixotropy;
 /// Detached finite-source capillary uptake comparison.

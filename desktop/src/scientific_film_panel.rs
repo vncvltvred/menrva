@@ -13,6 +13,8 @@ mod sag;
 use sag::SagPanel;
 mod shrinkage;
 use shrinkage::ShrinkagePanel;
+mod specimen_bending;
+use specimen_bending::SpecimenBendingPanel;
 mod uptake;
 use uptake::UptakePanel;
 mod thixotropy;
@@ -31,9 +33,10 @@ enum Page {
     Curvature,
     Marangoni,
     Shrinkage,
+    SpecimenBending,
 }
 impl Page {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -44,6 +47,7 @@ impl Page {
         Self::Curvature,
         Self::Marangoni,
         Self::Shrinkage,
+        Self::SpecimenBending,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -57,6 +61,7 @@ impl Page {
             Self::Curvature => tr("Curvature"),
             Self::Marangoni => tr("Marangoni"),
             Self::Shrinkage => tr("Shrinkage / restraint"),
+            Self::SpecimenBending => tr("Specimen bending"),
         }
     }
 }
@@ -78,8 +83,11 @@ pub(crate) struct FilmPanel {
     curvature: CurvaturePanel,
     marangoni: MarangoniPanel,
     shrinkage: ShrinkagePanel,
+    specimen_bending: SpecimenBendingPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
+    #[cfg(test)]
+    virtual_reset_rect: Option<Rect>,
 }
 impl Default for FilmPanel {
     fn default() -> Self {
@@ -101,8 +109,11 @@ impl Default for FilmPanel {
             curvature: CurvaturePanel::default(),
             marangoni: MarangoniPanel::default(),
             shrinkage: ShrinkagePanel::default(),
+            specimen_bending: SpecimenBendingPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
+            #[cfg(test)]
+            virtual_reset_rect: None,
         }
     }
 }
@@ -127,10 +138,19 @@ impl FilmPanel {
                     self.page = page;
                 }
             }
-            if ui.button(tr("Reset virtual examples")).clicked() {
+            let reset = ui.button(tr("Reset virtual examples"));
+            #[cfg(test)]
+            {
+                self.virtual_reset_rect = Some(reset.rect);
+            }
+            if reset.clicked() {
                 let page = self.page;
+                // The explicitly entered dimensional specimen is not a
+                // virtual example. Only its own clear action removes it.
+                let specimen = std::mem::take(&mut self.specimen_bending);
                 *self = Self::default();
                 self.page = page;
+                self.specimen_bending = specimen;
             }
         });
         ui.separator();
@@ -145,6 +165,7 @@ impl FilmPanel {
             Page::Curvature => self.curvature.show(ui),
             Page::Marangoni => self.marangoni.show(ui),
             Page::Shrinkage => self.shrinkage.show(ui),
+            Page::SpecimenBending => self.specimen_bending.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -392,6 +413,7 @@ mod tests {
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
+        let specimen_before = panel.specimen_bending.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
@@ -407,6 +429,7 @@ mod tests {
             Page::Curvature,
             Page::Marangoni,
             Page::Shrinkage,
+            Page::SpecimenBending,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -447,6 +470,11 @@ mod tests {
                 shrinkage_before,
                 "navigation does not reconfigure the detached elastic film"
             );
+            assert_eq!(
+                panel.specimen_bending.evidence(),
+                specimen_before,
+                "navigation does not fill or calculate a specimen"
+            );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();
         assert_ne!(s.a_over_b, s.b_over_a);
@@ -454,5 +482,69 @@ mod tests {
         let r = lab::rewet_study(4., 8., 5., 0.55).unwrap();
         assert_eq!(r.rewettable_after.pigment(), r.locked_after.pigment());
         assert!(r.rewettable_after.suspended > r.locked_after.suspended);
+    }
+
+    #[test]
+    fn native_film_panel_specimen_receipt_survives_navigation_and_virtual_examples_reset() {
+        let mut panel = FilmPanel::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 1700.));
+        let mut time = 0.;
+        let mut frame = |p: &mut FilmPanel, events: Vec<egui::Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| p.show(ui),
+            );
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+        };
+        let click = |p: &mut FilmPanel, at: egui::Pos2, frame: &mut dyn FnMut(&mut FilmPanel, Vec<egui::Event>)| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]
+            };
+            frame(p, pointer(true));
+            frame(p, pointer(false));
+            frame(p, vec![]);
+        };
+        let page = |p: &mut FilmPanel, target: Page, frame: &mut dyn FnMut(&mut FilmPanel, Vec<egui::Event>)| {
+            frame(p, vec![]);
+            let at = p.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
+            click(p, at, frame);
+            assert_eq!(p.page, target);
+        };
+        frame(&mut panel, vec![]);
+        let blank = panel.specimen_bending.evidence();
+        page(&mut panel, Page::SpecimenBending, &mut frame);
+        assert_eq!(panel.specimen_bending.evidence(), blank);
+        let at = panel.specimen_bending.button_rect(0).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let at = panel.specimen_bending.button_rect(2).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let calculated = panel.specimen_bending.evidence();
+        assert!(calculated.1.is_some());
+        assert_ne!(calculated, blank);
+        page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.specimen_bending.evidence(), calculated);
+        panel.film.coverage = 0.31;
+        frame(&mut panel, vec![]);
+        let at = panel.virtual_reset_rect.unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert_eq!(panel.film, FilmPanel::default().film);
+        assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
+        page(&mut panel, Page::SpecimenBending, &mut frame);
+        assert_eq!(panel.specimen_bending.evidence(), calculated);
+        let at = panel.specimen_bending.button_rect(1).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert_eq!(panel.specimen_bending.evidence(), blank);
     }
 }
