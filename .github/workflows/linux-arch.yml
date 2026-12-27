@@ -23,7 +23,10 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .menrva-workflow-admission
-          sparse-checkout: packaging/linux/release_input.py
+          sparse-checkout: |
+            packaging/linux/release_input.py
+            packaging/linux/arch/native-test.sh
+            packaging/linux/arch/verify-output.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Validate release and exact archive
@@ -56,7 +59,7 @@ jobs:
           image=archlinux:base-devel
           docker pull "$image"
           docker image inspect --format '{{index .RepoDigests 0}}' "$image" > artifacts/container-image.txt
-          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$image" /bin/bash /src/packaging/linux/arch/native-test.sh "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$image" /bin/bash /src/.menrva-workflow-admission/packaging/linux/arch/native-test.sh "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out
       - uses: actions/upload-artifact@v4
         with:
           name: arch-linux-x86_64

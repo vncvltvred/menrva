@@ -5,7 +5,11 @@ directory; no SKIP hash or AUR submission. Build on a non-root Arch x86_64
 machine with appropriate tools, using a release that contains the native
 Menrva private webview path support. Stable and ordinary prerelease versions
 are admitted, nightly and ambiguous version-order labels are refused; the
-native CI additionally checks prerelease ordering through vercmp.
+native CI additionally checks prerelease ordering through vercmp. Before
+installing either package, the workflow checks the complete binary pair's
+names, versions, architecture and filenames against the selected release
+recipe captured before makepkg. The selected tag still supplies that recipe,
+including for older pre-AppStream releases.
 The main menrva-bin and optional same-version menrva-webview-bin packages
 own modern desktop/MIME integration and preserve the legacy artwork format.
 Arch Linux ARM is a separate distribution and remains unqualified.

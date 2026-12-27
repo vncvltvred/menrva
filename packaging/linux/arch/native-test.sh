@@ -1,27 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 version="$1";archive="$2";sums="$3";out="$4"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source=/src/packaging/linux/arch
+build=/tmp/menrva-build
 . /etc/os-release
 test "$ID" = arch
 test "$(uname -m)" = x86_64
 pacman -Syu --noconfirm --needed python desktop-file-utils
 mkdir -p "$out"
-python3 -B /src/packaging/linux/arch/prepare.py --version "$version" --archive "$archive" --checksums "$sums" --out /tmp/menrva-build
-useradd -m builder
-chown -R builder:builder /tmp/menrva-build
-# makepkg must never run as root.
-runuser -u builder -- bash -c 'cd /tmp/menrva-build && makepkg --nodeps --noconfirm --clean'
-pkgver="$(sed -n 's/^pkgver=//p' /tmp/menrva-build/PKGBUILD)"
+python3 -B "$source/prepare.py" --version "$version" --archive "$archive" --checksums "$sums" --out "$build"
+# The selected tag owns the recipe; capture the exact version before makepkg.
+expected="$(python3 -B "$HERE/verify-output.py" expected --version "$version" --source "$source" --recipe "$build/PKGBUILD")"
+pkgver="${expected%-*}"
 if [[ "$version" == *-* ]]; then test "$(vercmp "$pkgver" "${version%%-*}")" = -1; fi
-main=;web=
-for file in /tmp/menrva-build/*.pkg.tar.*; do
-  [[ "$file" != *.sig ]] || continue
-  case "$(pacman -Qp "$file" | cut -d' ' -f1)" in
-    menrva-bin) test -z "$main"; main="$file";;
-    menrva-webview-bin) test -z "$web"; web="$file";;
-    *) echo 'unexpected package'; exit 1;;
-  esac
-done
+useradd -m builder
+chown -R builder:builder "$build"
+# makepkg must never run as root.
+runuser -u builder -- bash -c 'cd "$1" && makepkg --nodeps --noconfirm --clean' bash "$build"
+# Query and admit both exact headers and filenames before the first install.
+packages="$(python3 -B "$HERE/verify-output.py" verify --version "$expected" --directory "$build")"
+mapfile -t pair <<<"$packages"
+test "${#pair[@]}" -eq 2
+main="${pair[0]}"
+web="${pair[1]}"
 test -f "$main" && test -f "$web"
 pacman -U --noconfirm "$main"
 if pacman -Q menrva-webview-bin; then echo 'optional webview installed without request' >&2; exit 1; fi
@@ -37,6 +39,9 @@ pacman -Qk menrva-bin menrva-webview-bin
 pacman -R --noconfirm menrva-webview-bin menrva-bin
 test ! -e /usr/bin/menrva
 test ! -e /usr/lib/menrva/libprocraft_web_view.so
-cp "$main" "$web" "$out/"
-(cd "$out" && sha256sum -- *.pkg.tar.* >SHA256SUMS.txt)
-echo 'Native x86_64 Arch package install, optional library dependency closure and remove passed. GUI/upgrade not tested.' >"$out/qualification.txt"
+cp -- "$main" "$web" "$out/"
+(cd "$out" && sha256sum -- "$(basename -- "$main")" "$(basename -- "$web")" >SHA256SUMS.txt)
+{
+  printf 'Exact Arch package pair: %s (%s).\n' "$expected" x86_64
+  echo 'Native x86_64 Arch package install, optional library dependency closure and remove passed. GUI/upgrade not tested.'
+} >"$out/qualification.txt"
