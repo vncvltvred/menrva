@@ -38,6 +38,56 @@ const BAR_HEIGHT: f32 = 85.0;
 const MOST_EXPOSURE: f32 = 5.0;
 /// Light Settings' size, its arrow included.
 const SETTINGS_SIZE: (f32, f32) = (280.0, 347.0);
+const SETTINGS_BODY_HEIGHT: f32 = SETTINGS_SIZE.1 - panel::ARROW_HEIGHT;
+
+/// The actual panel, body and arrow share a bounded position. Prefer the
+/// original whole-above placement, then whole-below, otherwise use the side
+/// with more room. On a very short view, a bounded overlap with its light is
+/// better than a scroll viewport too short for an action.
+#[derive(Clone, Copy, Debug)]
+struct LightSettingsPlace {
+    rect: Rect,
+    above: bool,
+    arrow_x: f32,
+}
+
+fn light_settings_place(screen: Rect, [x, y, reach]: [f32; 3]) -> Option<LightSettingsPlace> {
+    if !x.is_finite() || !y.is_finite() || !reach.is_finite() {
+        return None;
+    }
+    let room = Rect::from_min_max(
+        pos2(screen.left() + 12.0, screen.top() + BAR_HEIGHT + 8.0),
+        pos2(screen.right() - 12.0, screen.bottom() - 12.0),
+    );
+    // Below this width even the two slider ends and their knob would not fit.
+    if room.width() < 80.0 || room.height() <= panel::ARROW_HEIGHT {
+        return None;
+    }
+    let above_tip = (y - reach.max(0.0)).clamp(room.top(), room.bottom());
+    let below_tip = (y + reach.max(0.0)).clamp(room.top(), room.bottom());
+    let above_room = above_tip - room.top();
+    let below_room = room.bottom() - below_tip;
+    let above = above_room >= SETTINGS_SIZE.1 || (below_room < SETTINGS_SIZE.1 && above_room > below_room);
+    let available = if above { above_room } else { below_room };
+    let minimum = (120.0 + panel::ARROW_HEIGHT).min(room.height());
+    let h = available.max(minimum).min(SETTINGS_SIZE.1);
+    let w = room.width().min(SETTINGS_SIZE.0);
+    let left = (x - w / 2.0).clamp(room.left(), room.right() - w);
+    let top = (if above { above_tip - h } else { below_tip }).clamp(room.top(), room.bottom() - h);
+    let rect = Rect::from_min_size(pos2(left, top), vec2(w, h));
+    let margin = 28.0_f32.min(w / 2.0);
+    Some(LightSettingsPlace { rect, above, arrow_x: (x - left).clamp(margin, w - margin) })
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct LightSettingsGeometry {
+    rect: Rect,
+    viewport: Rect,
+    offset: f32,
+    rows: [Rect; 2],
+    hits: [Option<Rect>; 2],
+}
 /// How far a press moves before it is a drag rather than a click (points).
 const SLOP: f32 = 8.0;
 
@@ -157,6 +207,10 @@ pub struct LightingStudio {
     environment_open: bool,
     /// The light whose settings are showing.
     light_open: Option<u32>,
+    /// Only the same open light keeps a scroll position; a new visit starts at the title.
+    settings_owner: Option<u32>,
+    #[cfg(test)]
+    settings_geometry: Option<LightSettingsGeometry>,
     kept: Option<Kept>,
     press: Option<Press>,
     /// A slider held: which, and where the pointer was across it last frame (points).
@@ -198,6 +252,7 @@ impl LightingStudio {
         self.open = true;
         self.environment_open = false;
         self.light_open = None;
+        self.settings_owner = None;
         self.press = None;
     }
 
@@ -229,6 +284,10 @@ impl LightingStudio {
         }
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
+        #[cfg(test)]
+        {
+            self.settings_geometry = None;
+        }
         let mut said = None;
         // the view: a press with a popover open only closes it
         egui::Area::new(Id::unique("lighting studio view"))
@@ -292,8 +351,8 @@ impl LightingStudio {
                     }
                 }
                 // the wheel takes the camera nearer or farther
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 && response.contains_pointer() {
+                let (scroll, at) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+                if scroll != 0.0 && response.contains_pointer() && at.is_some_and(ours) {
                     session.studio_zoom((scroll * 0.003).exp());
                 }
             });
@@ -384,6 +443,9 @@ impl LightingStudio {
             } else {
                 self.close(session, false);
             }
+        }
+        if self.light_open.is_none() {
+            self.settings_owner = None;
         }
         said
     }
@@ -508,165 +570,223 @@ impl LightingStudio {
         session: &CanvasSession,
         index: u32,
         light: ModelLight,
-        [x, y, reach]: [f32; 3],
+        at: [f32; 3],
         screen: Rect,
     ) -> Option<&'static str> {
-        let (w, h) = SETTINGS_SIZE;
-        let above = y - reach - h > screen.top() + BAR_HEIGHT + 8.0;
-        let left = (x - w / 2.0).clamp(screen.left() + 12.0, (screen.right() - w - 12.0).max(screen.left() + 12.0));
-        let top = if above { y - reach - h } else { y + reach };
-        let rect = Rect::from_min_size(pos2(left, top), vec2(w, h));
+        let LightSettingsPlace { rect, above, arrow_x } = light_settings_place(screen, at)?;
+        let reset = self.settings_owner != Some(index);
+        self.settings_owner = Some(index);
         let mut said = None;
-        egui::Area::new(Id::unique("light settings")).fixed_pos(rect.min).order(Order::Foreground).fade_in(false).show(
-            ctx,
-            |ui| {
+        #[cfg(test)]
+        let (mut action_rows, mut action_hits) = ([Rect::NOTHING; 2], [None; 2]);
+        egui::Area::new(Id::unique("light settings"))
+            .fixed_pos(rect.min)
+            // Placement and clipping below are already exact. The Area must not
+            // independently move the old-sized panel on a resize or scale change.
+            .constrain(false)
+            .order(Order::Foreground)
+            .fade_in(false)
+            .show(ctx, |ui| {
                 ui.allocate_rect(rect, Sense::click());
-                let arrow = (x - left).clamp(28.0, w - 28.0);
-                let body = panel::solid_frame(
-                    ui,
-                    look,
-                    "light settings",
-                    rect,
-                    arrow,
-                    above,
-                    panel::POPOVER_CORNER,
-                    SETTINGS_FILL,
-                );
-                text(
-                    ui.painter(),
-                    body.min + vec2(16.0, 5.0 + 20.0),
-                    Align2::LEFT_CENTER,
-                    tr("Light Settings"),
-                    24.0,
-                    Weight::Bold,
-                    argb(PANEL_TITLE),
-                );
-                let (x0, x1) = (body.left() + 10.0, body.right() - 10.0);
-                let group = Rect::from_min_max(
-                    pos2(x0, body.top() + 5.0 + 40.0 + 10.0),
-                    pos2(x1, body.top() + 5.0 + 40.0 + 10.0 + 5.0 + 56.0 * 3.0 + 5.0),
-                );
-                ui.painter().rect_filled(group, 14, argb(SETTINGS_GROUP));
-                let hue = hue_colour(light.hue);
-                let degrees = if light.hue >= 1.0 { 360.0 } else { egui::ecolor::Hsva::from(hue).h * 360.0 };
-                let rows: [(&str, String, f32, [Color32; 2], Color32); 3] = [
-                    (
-                        tr("Hue"),
-                        if light.saturation <= 0.0 { tr("None").into() } else { format!("{}°", degrees.round()) },
-                        light.hue,
-                        [Color32::TRANSPARENT; 2],
-                        hue,
-                    ),
-                    (
-                        tr("Saturation"),
-                        level(light.saturation),
-                        light.saturation,
-                        [argb(SATURATION_START), hue],
-                        crate::look::mix(argb(SATURATION_START), hue, light.saturation),
-                    ),
-                    (
-                        tr("Intensity"),
-                        level(light.intensity),
-                        light.intensity,
-                        [Color32::BLACK, Color32::WHITE],
-                        Color32::from_gray((light.intensity.clamp(0.0, 1.0) * 255.0) as u8),
-                    ),
-                ];
-                for (k, (label, shown, value, ends, knob)) in rows.into_iter().enumerate() {
-                    let row = Rect::from_min_size(
-                        pos2(group.left(), group.top() + 5.0 + 56.0 * k as f32),
-                        vec2(group.width(), 56.0),
-                    );
+                let corner =
+                    panel::POPOVER_CORNER.min(rect.width() / 2.0).min((rect.height() - panel::ARROW_HEIGHT) / 2.0);
+                let body = panel::solid_frame(ui, look, "light settings", rect, arrow_x, above, corner, SETTINGS_FILL);
+                let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+                child.set_clip_rect(child.clip_rect().intersect(body));
+                let mut paint_rows = |ui: &mut Ui, body: Rect| {
                     text(
                         ui.painter(),
-                        row.min + vec2(16.0, 6.0),
-                        Align2::LEFT_TOP,
-                        label,
-                        17.0,
-                        Weight::Regular,
-                        argb(DIM_INK),
-                    );
-                    text(
-                        ui.painter(),
-                        pos2(row.right() - 16.0, row.top() + 6.0),
-                        Align2::RIGHT_TOP,
-                        &shown,
-                        17.0,
-                        Weight::Regular,
-                        Color32::WHITE,
-                    );
-                    let slider = Rect::from_min_max(pos2(row.left(), row.bottom() - 24.0), row.max);
-                    let track = Rect::from_min_max(
-                        pos2(slider.left() + 14.0, slider.center().y - 1.5),
-                        pos2(slider.right() - 14.0, slider.center().y + 1.5),
-                    );
-                    if k == 0 {
-                        // the hue bar, its colours in turn
-                        let n = HUE_STOPS.len() - 1;
-                        for s in 0..n {
-                            let a = track.left() + track.width() * s as f32 / n as f32;
-                            let b = track.left() + track.width() * (s + 1) as f32 / n as f32;
-                            let part = Rect::from_min_max(pos2(a, track.top()), pos2(b, track.bottom()));
-                            let (ca, cb) = (
-                                argb(HUE_STOPS.get(s).copied().unwrap_or(0)),
-                                argb(HUE_STOPS.get(s + 1).copied().unwrap_or(0)),
-                            );
-                            gradient(ui, part, ca, cb);
-                        }
-                    } else {
-                        gradient(ui, track, ends[0], ends[1]);
-                    }
-                    let ends_in = 18.5;
-                    let kx = slider.left() + ends_in + (slider.width() - 2.0 * ends_in) * value.clamp(0.0, 1.0);
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(pos2(kx, slider.center().y), vec2(16.0, 10.0)),
-                        5.0,
-                        knob,
-                    );
-                    let response =
-                        ui.interact(slider, ui.scope_id().with(("light slider", label)), Sense::click_and_drag());
-                    let by = dragged_by(&mut self.held, &response);
-                    if by != 0.0 {
-                        let moved = by / (slider.width() - 2.0 * ends_in);
-                        let v = (value + moved).clamp(0.0, 1.0);
-                        let changed = match k {
-                            0 => ModelLight { hue: v, ..light },
-                            1 => ModelLight { saturation: v, ..light },
-                            _ => ModelLight { intensity: v, ..light },
-                        };
-                        session.set_model_light(index, changed);
-                    }
-                }
-                let actions =
-                    Rect::from_min_max(pos2(x0, group.bottom() + 10.0), pos2(x1, group.bottom() + 10.0 + 89.0));
-                ui.painter().rect_filled(actions, 14, argb(SETTINGS_GROUP));
-                let line = Rect::from_min_size(pos2(actions.left(), actions.top() + 44.0), vec2(actions.width(), 1.0));
-                ui.painter().rect_filled(line, 0, argb(ROW_LINE));
-                for (k, label) in ["Delete", "Duplicate"].into_iter().enumerate() {
-                    let row = Rect::from_min_size(
-                        pos2(actions.left(), actions.top() + 45.0 * k as f32),
-                        vec2(actions.width(), 44.0),
-                    );
-                    text(
-                        ui.painter(),
-                        pos2(row.left() + 16.0, row.center().y),
+                        body.min + vec2(16.0, 5.0 + 20.0),
                         Align2::LEFT_CENTER,
-                        label,
-                        17.0,
-                        Weight::Regular,
-                        argb(LABEL_INK),
+                        tr("Light Settings"),
+                        24.0,
+                        Weight::Bold,
+                        argb(PANEL_TITLE),
                     );
-                    if ui.interact(row, ui.scope_id().with(("light action", label)), Sense::click()).clicked() {
+                    let (x0, x1) = (body.left() + 10.0, body.right() - 10.0);
+                    let group = Rect::from_min_max(
+                        pos2(x0, body.top() + 5.0 + 40.0 + 10.0),
+                        pos2(x1, body.top() + 5.0 + 40.0 + 10.0 + 5.0 + 56.0 * 3.0 + 5.0),
+                    );
+                    ui.painter().rect_filled(group, 14, argb(SETTINGS_GROUP));
+                    let hue = hue_colour(light.hue);
+                    let degrees = if light.hue >= 1.0 { 360.0 } else { egui::ecolor::Hsva::from(hue).h * 360.0 };
+                    let rows: [(&str, String, f32, [Color32; 2], Color32); 3] = [
+                        (
+                            tr("Hue"),
+                            if light.saturation <= 0.0 { tr("None").into() } else { format!("{}°", degrees.round()) },
+                            light.hue,
+                            [Color32::TRANSPARENT; 2],
+                            hue,
+                        ),
+                        (
+                            tr("Saturation"),
+                            level(light.saturation),
+                            light.saturation,
+                            [argb(SATURATION_START), hue],
+                            crate::look::mix(argb(SATURATION_START), hue, light.saturation),
+                        ),
+                        (
+                            tr("Intensity"),
+                            level(light.intensity),
+                            light.intensity,
+                            [Color32::BLACK, Color32::WHITE],
+                            Color32::from_gray((light.intensity.clamp(0.0, 1.0) * 255.0) as u8),
+                        ),
+                    ];
+                    for (k, (label, shown, value, ends, knob)) in rows.into_iter().enumerate() {
+                        let row = Rect::from_min_size(
+                            pos2(group.left(), group.top() + 5.0 + 56.0 * k as f32),
+                            vec2(group.width(), 56.0),
+                        );
+                        text(
+                            ui.painter(),
+                            row.min + vec2(16.0, 6.0),
+                            Align2::LEFT_TOP,
+                            label,
+                            17.0,
+                            Weight::Regular,
+                            argb(DIM_INK),
+                        );
+                        text(
+                            ui.painter(),
+                            pos2(row.right() - 16.0, row.top() + 6.0),
+                            Align2::RIGHT_TOP,
+                            &shown,
+                            17.0,
+                            Weight::Regular,
+                            Color32::WHITE,
+                        );
+                        let slider = Rect::from_min_max(pos2(row.left(), row.bottom() - 24.0), row.max);
+                        let track_end = 14.0_f32.min(slider.width() / 3.0);
+                        let track = Rect::from_min_max(
+                            pos2(slider.left() + track_end, slider.center().y - 1.5),
+                            pos2(slider.right() - track_end, slider.center().y + 1.5),
+                        );
                         if k == 0 {
-                            session.delete_model_light(index);
-                        } else if !session.duplicate_model_light(index) {
-                            said = Some(tr("A model can have four lights at most."));
+                            // the hue bar, its colours in turn
+                            let n = HUE_STOPS.len() - 1;
+                            for s in 0..n {
+                                let a = track.left() + track.width() * s as f32 / n as f32;
+                                let b = track.left() + track.width() * (s + 1) as f32 / n as f32;
+                                let part = Rect::from_min_max(pos2(a, track.top()), pos2(b, track.bottom()));
+                                let (ca, cb) = (
+                                    argb(HUE_STOPS.get(s).copied().unwrap_or(0)),
+                                    argb(HUE_STOPS.get(s + 1).copied().unwrap_or(0)),
+                                );
+                                gradient(ui, part, ca, cb);
+                            }
+                        } else {
+                            gradient(ui, track, ends[0], ends[1]);
                         }
-                        self.light_open = None;
+                        let ends_in = 18.5_f32.min(slider.width() / 3.0);
+                        let kx = slider.left() + ends_in + (slider.width() - 2.0 * ends_in) * value.clamp(0.0, 1.0);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(pos2(kx, slider.center().y), vec2(16.0, 10.0)),
+                            5.0,
+                            knob,
+                        );
+                        let hit = slider.intersect(ui.clip_rect());
+                        let slider_id = ui.scope_id().with(("light slider", label));
+                        let by = if hit.is_positive() {
+                            let response = ui.interact(hit, slider_id, Sense::click_and_drag());
+                            dragged_by(&mut self.held, &response)
+                        } else {
+                            if self.held.is_some_and(|(id, _)| id == slider_id) {
+                                self.held = None;
+                            }
+                            0.0
+                        };
+                        if by != 0.0 {
+                            let moved = by / (slider.width() - 2.0 * ends_in).max(1.0);
+                            let v = (value + moved).clamp(0.0, 1.0);
+                            let changed = match k {
+                                0 => ModelLight { hue: v, ..light },
+                                1 => ModelLight { saturation: v, ..light },
+                                _ => ModelLight { intensity: v, ..light },
+                            };
+                            session.set_model_light(index, changed);
+                        }
                     }
+                    let actions =
+                        Rect::from_min_max(pos2(x0, group.bottom() + 10.0), pos2(x1, group.bottom() + 10.0 + 89.0));
+                    ui.painter().rect_filled(actions, 14, argb(SETTINGS_GROUP));
+                    let line =
+                        Rect::from_min_size(pos2(actions.left(), actions.top() + 44.0), vec2(actions.width(), 1.0));
+                    ui.painter().rect_filled(line, 0, argb(ROW_LINE));
+                    for (k, label) in ["Delete", "Duplicate"].into_iter().enumerate() {
+                        let row = Rect::from_min_size(
+                            pos2(actions.left(), actions.top() + 45.0 * k as f32),
+                            vec2(actions.width(), 44.0),
+                        );
+                        text(
+                            ui.painter(),
+                            pos2(row.left() + 16.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            17.0,
+                            Weight::Regular,
+                            argb(LABEL_INK),
+                        );
+                        // Painting inherits the same clip; entirely offscreen rows have no
+                        // interaction rect at all, and partially scrolled rows only their visible part.
+                        let hit = row.intersect(ui.clip_rect());
+                        #[cfg(test)]
+                        {
+                            action_rows[k] = row;
+                        }
+                        if hit.is_positive() {
+                            let response =
+                                ui.interact(hit, ui.scope_id().with(("light action", label)), Sense::click());
+                            #[cfg(test)]
+                            {
+                                action_hits[k] = Some(response.interact_rect);
+                            }
+                            if response.clicked() {
+                                if k == 0 {
+                                    session.delete_model_light(index);
+                                } else if !session.duplicate_model_light(index) {
+                                    said = Some(tr("A model can have four lights at most."));
+                                }
+                                self.light_open = None;
+                            }
+                        }
+                    }
+                };
+                let (_viewport, _offset) = if body.height() < SETTINGS_BODY_HEIGHT - 0.01 {
+                    let mut scroll = ScrollArea::vertical()
+                        .id_salt(("light settings rows", index))
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(0.0)
+                        .scroll_child_drags(true);
+                    if reset {
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                    }
+                    let result = scroll.show(&mut child, |ui| {
+                        let (content, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(1.0), SETTINGS_BODY_HEIGHT),
+                            Sense::hover(),
+                        );
+                        paint_rows(ui, content);
+                    });
+                    (result.inner_rect, result.state.clamped_offset().y)
+                } else {
+                    // The ordinary whole-height panel keeps its original coordinates.
+                    paint_rows(&mut child, body);
+                    (body, 0.0)
+                };
+                drop(paint_rows);
+                #[cfg(test)]
+                {
+                    self.settings_geometry = Some(LightSettingsGeometry {
+                        rect,
+                        viewport: _viewport,
+                        offset: _offset,
+                        rows: action_rows,
+                        hits: action_hits,
+                    });
                 }
-            },
-        );
+            });
         said
     }
 }
@@ -736,6 +856,196 @@ mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
     use menrva_gpu::wgpu;
+
+    #[test]
+    fn light_settings_placement_fits_the_actual_content_below_the_bar_on_both_sides() {
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(600.0, 800.0));
+        let above = light_settings_place(screen, [300.0, 620.0, 20.0]).unwrap();
+        assert!(above.above);
+        assert_eq!(above.rect.height(), SETTINGS_SIZE.1);
+        assert_eq!(above.rect.bottom(), 600.0);
+        let below = light_settings_place(screen, [300.0, 180.0, 20.0]).unwrap();
+        assert!(!below.above);
+        assert_eq!(below.rect.height(), SETTINGS_SIZE.1);
+        assert_eq!(below.rect.top(), 200.0);
+        for size in [vec2(600.0, 600.0), vec2(400.0, 400.0), vec2(300.0, 240.0), vec2(130.0, 170.0)] {
+            let screen = Rect::from_min_size(pos2(10.0, 20.0), size);
+            for y in [
+                screen.top() - 10.0,
+                screen.top() + 95.0,
+                screen.center().y,
+                screen.bottom() - 20.0,
+                screen.bottom() + 10.0,
+            ] {
+                for x in [screen.left() - 20.0, screen.center().x, screen.right() + 20.0] {
+                    let p = light_settings_place(screen, [x, y, 18.0]).unwrap();
+                    assert!(screen.contains_rect(p.rect), "{screen:?} {p:?}");
+                    assert!(p.rect.top() >= screen.top() + BAR_HEIGHT + 8.0 - 0.01);
+                    assert!(p.rect.bottom() <= screen.bottom() - 12.0 + 0.01);
+                    assert!(p.rect.width() <= SETTINGS_SIZE.0 && p.rect.height() <= SETTINGS_SIZE.1);
+                    assert!(p.rect.height() > panel::ARROW_HEIGHT);
+                    assert!((0.0..=p.rect.width()).contains(&p.arrow_x));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_constrained_lighting_settings_scrolls_actual_painted_and_clickable_duplicate_delete_rows() {
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE CONSTRAINED LIGHT SETTINGS GPU");
+        };
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let original = ModelLight { x: 0.0, y: 0.0, z: 0.0, hue: 0.23, saturation: 0.41, intensity: 0.67 };
+        let size = (600, 600);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native constrained light settings"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        fn visible_text(output: &egui::FullOutput, label: &str, hit: Rect) -> bool {
+            fn seen(shape: &egui::Shape, label: &str, clip: Rect, hit: Rect) -> bool {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let at = t.pos + t.galley.size() / 2.0;
+                        clip.contains(at) && hit.contains(at)
+                    }
+                    egui::Shape::Vec(v) => v.iter().any(|s| seen(s, label, clip, hit)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|s| seen(&s.shape, label, s.clip_rect, hit))
+        }
+        for scale in [1.0, 1.5] {
+            let session =
+                CanvasSession::open_model(obj.to_vec(), "sheet.obj".into(), Vec::new(), "Sheet".into(), 64).unwrap();
+            session.use_gpu(gpu.clone());
+            session.show_in(size.0, size.1);
+            session.set_model_lights(vec![original]);
+            let mut studio = LightingStudio::default();
+            studio.begin(&session);
+            session.draw(&view, format, size, menrva_engine::profile::Profile::Srgb, std::time::Instant::now());
+            gpu.flush();
+            let (ctx, mut look) = (egui::Context::default(), Look::default());
+            crate::look::install_fonts(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32 / scale, size.1 as f32 / scale));
+            let mut tick = 0;
+            let mut frame = |studio: &mut LightingStudio, events| {
+                tick += 1;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(tick as f64 / 60.0),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        studio.show(ui.ctx(), &mut look, &session);
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            frame(&mut studio, Vec::new());
+            frame(&mut studio, Vec::new());
+            let light_at = session.model_light_on_screen(0).unwrap();
+            let light = pos2(light_at[0] / scale, light_at[1] / scale);
+            assert_eq!(session.model_light_at(light.x * scale, light.y * scale), Some(0));
+            assert!(light.y > BAR_HEIGHT);
+            frame(&mut studio, vec![Event::PointerMoved(light), button(light, true)]);
+            frame(&mut studio, vec![button(light, false)]);
+            frame(&mut studio, Vec::new());
+            assert_eq!(studio.light_open, Some(0));
+            let layout = studio.settings_geometry.unwrap();
+            assert!(screen.contains_rect(layout.rect));
+            assert!(layout.rect.contains_rect(layout.viewport));
+            assert!(layout.rect.height() < SETTINGS_SIZE.1);
+            assert_eq!(layout.offset, 0.0);
+            assert!(layout.hits[1].is_none(), "Duplicate initially off the actual scrolled viewport");
+
+            let scroll =
+                |studio: &mut LightingStudio,
+                 frame: &mut dyn FnMut(&mut LightingStudio, Vec<Event>) -> egui::FullOutput| {
+                    let at = studio.settings_geometry.unwrap().viewport.center();
+                    frame(studio, vec![Event::PointerMoved(at)]);
+                    frame(
+                        studio,
+                        vec![Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -600.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                    for _ in 0..20 {
+                        frame(studio, Vec::new());
+                    }
+                    let out = frame(studio, Vec::new());
+                    let layout = studio.settings_geometry.unwrap();
+                    assert!(layout.offset > 0.0);
+                    for (k, label) in ["Delete", "Duplicate"].into_iter().enumerate() {
+                        let hit = layout.hits[k].expect("actual scrolled action hit");
+                        assert!(layout.viewport.contains_rect(hit) && screen.contains_rect(hit));
+                        assert!(hit.height() > 30.0, "{label}: {hit:?}");
+                        assert_eq!(hit, layout.rows[k].intersect(layout.viewport));
+                        assert!(
+                            visible_text(&out, label, hit),
+                            "actual painted and clipped action matches its click rect"
+                        );
+                    }
+                    assert!(layout.hits[0].unwrap().center().y < layout.hits[1].unwrap().center().y);
+                    layout.hits.map(Option::unwrap)
+                };
+            let hits = scroll(&mut studio, &mut frame);
+            assert_eq!(
+                session.model_light_on_screen(0).unwrap(),
+                light_at,
+                "scrolling the settings must not zoom the camera"
+            );
+            let duplicate = hits[1].center();
+            frame(&mut studio, vec![Event::PointerMoved(duplicate), button(duplicate, true)]);
+            frame(&mut studio, vec![button(duplicate, false)]);
+            assert!(studio.light_open.is_none());
+            let lights = session.model_lights();
+            assert_eq!(lights.len(), 2);
+            assert_eq!(lights[0], original);
+            assert_eq!(
+                (lights[1].hue, lights[1].saturation, lights[1].intensity),
+                (original.hue, original.saturation, original.intensity)
+            );
+
+            // Another visit starts at the title; scroll back to the same native rows
+            // and delete the original, leaving its actual duplicate.
+            frame(&mut studio, Vec::new());
+            frame(&mut studio, vec![Event::PointerMoved(light), button(light, true)]);
+            frame(&mut studio, vec![button(light, false)]);
+            frame(&mut studio, Vec::new());
+            assert_eq!(studio.light_open, Some(0));
+            assert_eq!(studio.settings_geometry.unwrap().offset, 0.0);
+            let hits = scroll(&mut studio, &mut frame);
+            let delete = hits[0].center();
+            frame(&mut studio, vec![Event::PointerMoved(delete), button(delete, true)]);
+            frame(&mut studio, vec![button(delete, false)]);
+            assert!(studio.light_open.is_none());
+            assert_eq!(session.model_lights(), [lights[1]]);
+            assert_eq!(gpu.errors(), 0);
+        }
+    }
 
     #[test]
     fn studio_drag_counts_the_whole_first_displacement_without_changing_click_path_slop() {

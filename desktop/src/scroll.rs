@@ -117,6 +117,12 @@ impl ScrollArea {
         self
     }
 
+    /// Permits a constrained foreground panel to keep its viewport inside its frame.
+    pub fn min_scrolled_height(mut self, height: f32) -> Self {
+        self.layout = self.layout.min_scrolled_height(height);
+        self
+    }
+
     pub fn auto_shrink(mut self, shrink: impl Into<Vec2b>) -> Self {
         self.layout = self.layout.auto_shrink(shrink);
         self
