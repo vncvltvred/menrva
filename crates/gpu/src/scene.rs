@@ -459,11 +459,65 @@ impl Attachments {
     }
 }
 
+/// An exact per-draw visibility snapshot. One flat index-run table and its per-part
+/// spans replace the temporary nested vectors. Both retain only this model's needed
+/// capacity; every draw refills them from its current visibility (including any
+/// temporarily hidden meshes while a picture is being drawn).
+#[derive(Default)]
+struct DrawRanges {
+    spans: Vec<std::ops::Range<usize>>,
+    runs: Vec<std::ops::Range<u32>>,
+}
+
+impl DrawRanges {
+    fn refill(&mut self, parts: impl Iterator<Item = (u32, u32)>, submeshes: &[(usize, u32, u32)], hidden: &[bool]) {
+        self.spans.clear();
+        self.runs.clear();
+        for (part, (first, count)) in parts.enumerate() {
+            let start = self.runs.len();
+            // Exactly MeshView::shown_ranges's admission: one whole part when
+            // none of its submeshes is hidden, otherwise its shown runs in their
+            // existing order. Never merge or re-sort index runs.
+            let mine = || submeshes.iter().zip(hidden).filter(|((at, _, _), _)| *at == part);
+            if !mine().any(|(_, &h)| h) {
+                self.runs.push(first..first + count);
+            } else {
+                self.runs.extend(mine().filter(|(_, h)| !**h).map(|((_, first, count), _)| *first..*first + *count));
+            }
+            self.spans.push(start..self.runs.len());
+        }
+    }
+
+    fn part(&self, part: usize) -> &[std::ops::Range<u32>] {
+        let Some(span) = self.spans.get(part) else { return &[] };
+        &self.runs[span.clone()]
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct DrawRangeWork {
+    parts: usize,
+    runs: usize,
+    former_outer_capacity: usize,
+    former_inner_owners: usize,
+    former_inner_capacity: usize,
+    spans_before: usize,
+    spans_after: usize,
+    runs_before: usize,
+    runs_after: usize,
+}
+
 /// A model on the GPU, ready to draw.
 pub struct MeshView {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     parts: Vec<PartGpu>,
+    draw_ranges: DrawRanges,
+    #[cfg(test)]
+    former_draw_ranges: bool,
+    #[cfg(test)]
+    draw_range_work: DrawRangeWork,
     pipeline: wgpu::RenderPipeline,
     view_buffer: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
@@ -993,6 +1047,11 @@ impl MeshView {
             vertices: vertex_buffer,
             indices: index_buffer,
             parts,
+            draw_ranges: DrawRanges::default(),
+            #[cfg(test)]
+            former_draw_ranges: false,
+            #[cfg(test)]
+            draw_range_work: DrawRangeWork::default(),
             pipeline,
             view_buffer,
             view_bind,
@@ -1582,6 +1641,24 @@ impl MeshView {
         out
     }
 
+    fn refill_draw_ranges(&mut self) {
+        #[cfg(test)]
+        let (spans_before, runs_before) = (self.draw_ranges.spans.capacity(), self.draw_ranges.runs.capacity());
+        self.draw_ranges.refill(self.parts.iter().map(|p| (p.first, p.count)), &self.submeshes, &self.hidden);
+        #[cfg(test)]
+        {
+            self.draw_range_work = DrawRangeWork {
+                parts: self.draw_ranges.spans.len(),
+                runs: self.draw_ranges.runs.len(),
+                spans_before,
+                spans_after: self.draw_ranges.spans.capacity(),
+                runs_before,
+                runs_after: self.draw_ranges.runs.capacity(),
+                ..Default::default()
+            };
+        }
+    }
+
     fn draw(
         &mut self,
         gpu: &Gpu,
@@ -1594,8 +1671,27 @@ impl MeshView {
         let orbit = studio.unwrap_or(self.orbit);
         let (width, height) = (width.max(1), height.max(1));
         let light_worlds: Vec<[f32; 3]> = self.lights.iter().take(MOST_LIGHTS).map(|l| self.light_world(l)).collect();
-        let shown_by_part: Vec<Vec<std::ops::Range<u32>>> =
-            (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
+        // The actual former render-path allocation, retained only for the paired native
+        // test. Production always uses the exact current per-draw flattened snapshot.
+        #[cfg(test)]
+        let former_shown = self.former_draw_ranges.then(|| {
+            let shown: Vec<Vec<std::ops::Range<u32>>> = (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
+            self.draw_range_work = DrawRangeWork {
+                parts: shown.len(),
+                runs: shown.iter().map(Vec::len).sum(),
+                former_outer_capacity: shown.capacity(),
+                former_inner_owners: shown.iter().filter(|r| r.capacity() > 0).count(),
+                former_inner_capacity: shown.iter().map(Vec::capacity).sum(),
+                ..Default::default()
+            };
+            shown
+        });
+        #[cfg(not(test))]
+        self.refill_draw_ranges();
+        #[cfg(test)]
+        if former_shown.is_none() {
+            self.refill_draw_ranges();
+        }
         let samples = self.samples;
         let found = self.attachments.iter().position(|a| a.size == (width, height));
         let at = found.unwrap_or_else(|| {
@@ -1726,16 +1822,25 @@ impl MeshView {
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for (p, shown) in self.parts.iter().zip(&shown_by_part) {
+        let ranges = &self.draw_ranges;
+        #[cfg(not(test))]
+        let part_runs = |part| ranges.part(part);
+        #[cfg(test)]
+        let part_runs = |part| {
+            former_shown
+                .as_ref()
+                .map_or_else(|| ranges.part(part), |shown| shown.get(part).map(Vec::as_slice).unwrap_or_default())
+        };
+        for (i, p) in self.parts.iter().enumerate() {
             pass.set_bind_group(1, &p.bind, &[]);
-            for range in shown {
+            for range in part_runs(i) {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
         if let Some((draw, bind, part)) = &selection_draw {
             pass.set_pipeline(&draw.pipeline);
             pass.set_bind_group(0, bind, &[]);
-            for range in shown_by_part.get(*part).into_iter().flatten() {
+            for range in part_runs(*part) {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
@@ -3948,6 +4053,258 @@ fn mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_range_snapshot_keeps_exact_order_for_every_small_visibility_mask() {
+        // Includes a part with no submeshes, a zero-count part and the former zipped
+        // behavior when the visibility list is short. The real renderer always
+        // supplies its model's current list.
+        let parts = [(0u32, 9u32), (9, 6), (15, 0), (15, 3), (18, 3)];
+        let subs = [(0usize, 0u32, 3u32), (0, 3, 3), (0, 6, 3), (1, 9, 3), (1, 12, 3), (4, 18, 3)];
+        let mut scratch = DrawRanges::default();
+        for n in 0..=subs.len() {
+            for bits in 0..(1usize << n) {
+                let hidden: Vec<_> = (0..n).map(|k| bits & (1 << k) != 0).collect();
+                scratch.refill(parts.iter().copied(), &subs, &hidden);
+                assert_eq!(scratch.spans.len(), parts.len());
+                for (i, (first, count)) in parts.into_iter().enumerate() {
+                    // The former actual shown_ranges predicate and collection.
+                    let mine = || subs.iter().zip(&hidden).filter(|((at, _, _), _)| *at == i);
+                    let old: Vec<_> = if !mine().any(|(_, &h)| h) {
+                        std::iter::once(first..first + count).collect()
+                    } else {
+                        mine().filter(|(_, h)| !**h).map(|((_, first, count), _)| *first..*first + *count).collect()
+                    };
+                    assert_eq!(scratch.part(i), old.as_slice(), "part {i}, mask {bits}, len {n}");
+                }
+                assert!(scratch.part(parts.len()).is_empty());
+                assert!(scratch.runs.len() <= parts.len() + subs.len());
+            }
+        }
+        let retained = (scratch.spans.capacity(), scratch.runs.capacity());
+        scratch.refill(std::iter::empty(), &[], &[]);
+        assert!(scratch.spans.is_empty() && scratch.runs.is_empty());
+        assert_eq!((scratch.spans.capacity(), scratch.runs.capacity()), retained);
+    }
+
+    #[test]
+    fn native_viewport_reuses_flat_draw_ranges_with_exact_pixels_visibility_and_selection() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+
+        const PARTS: usize = 16;
+        const SUBS: usize = 4;
+        const SIDE: u32 = 16;
+        let gpu = Gpu::headless().expect("native viewport range GPU required");
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut mesh = Mesh::default();
+        // Sixteen differently painted material parts, in a world-space grid. Within each
+        // part four disjoint visible triangles own distinct submesh runs. No occluded
+        // duplicate vertices or fake image receipt: the paired views really rasterize it.
+        for p in 0..PARTS {
+            let first = mesh.triangles.len();
+            for sub in 0..SUBS {
+                let x = (p % 4) as f32 - 2.0 + (sub % 2) as f32 * 0.47;
+                let y = (p / 4) as f32 - 2.0 + (sub / 2) as f32 * 0.47;
+                let base = mesh.vertices.len() as u32;
+                for (position, uv) in
+                    [([x, y, 0.0], [0.0, 0.0]), ([x + 0.40, y, 0.0], [1.0, 0.0]), ([x, y + 0.40, 0.0], [0.0, 1.0])]
+                {
+                    mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+                }
+                mesh.submeshes.push(Submesh {
+                    name: format!("visible part {p} submesh {sub}"),
+                    part: p,
+                    first: mesh.triangles.len(),
+                    count: 1,
+                });
+                mesh.triangles.push([base, base + 1, base + 2]);
+            }
+            mesh.parts.push(Part { material: format!("range material {p}"), first, count: SUBS });
+        }
+        let mut former = MeshView::new(&gpu, &mesh, SIDE, format);
+        former.former_draw_ranges = true;
+        let mut reused = MeshView::new(&gpu, &mesh, SIDE, format);
+        for v in [&mut former, &mut reused] {
+            v.show_environment(&gpu, false);
+            for part in 0..PARTS {
+                let rgba: Vec<u8> = (0..SIDE * SIDE)
+                    .flat_map(|i| {
+                        [
+                            (39 + 11 * part + (i as usize % 17)) as u8,
+                            (180 - 7 * part) as u8,
+                            (22 + 13 * part) as u8,
+                            255,
+                        ]
+                    })
+                    .collect();
+                assert!(v.set_albedo(&gpu, part, &rgba));
+            }
+        }
+
+        struct Target {
+            texture: wgpu::Texture,
+            view: wgpu::TextureView,
+            width: u32,
+            height: u32,
+        }
+        impl Target {
+            fn new(gpu: &Gpu, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
+                let texture = gpu.texture(&wgpu::TextureDescriptor {
+                    label: Some("native flat viewport range fixture"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                Self { texture, view, width, height }
+            }
+
+            fn draw(&self, gpu: &Gpu, view: &mut MeshView, studio: Option<Orbit>) -> Vec<u8> {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("actual paired viewport render"),
+                });
+                let clear = [0.13, 0.19, 0.27, 1.0];
+                match studio {
+                    Some(orbit) => {
+                        view.render_studio(gpu, &mut encoder, &self.view, self.width, self.height, clear, orbit)
+                    }
+                    None => view.render(gpu, &mut encoder, &self.view, self.width, self.height, clear),
+                }
+                gpu.queue.submit([encoder.finish()]);
+                read_texture(gpu, &self.texture, self.width, self.height).expect("actual viewport RGBA")
+            }
+        }
+
+        fn paired(
+            gpu: &Gpu,
+            former: &mut MeshView,
+            reused: &mut MeshView,
+            target: &Target,
+            studio: Option<Orbit>,
+        ) -> Vec<u8> {
+            let old = target.draw(gpu, former, studio);
+            let new = target.draw(gpu, reused, studio);
+            assert!(old == new, "actual same-device viewport bytes differ");
+            let a = former.draw_range_work;
+            let b = reused.draw_range_work;
+            assert_eq!((a.parts, a.runs), (b.parts, b.runs));
+            assert_eq!(b.former_outer_capacity, 0);
+            assert_eq!(b.former_inner_owners, 0);
+            assert_eq!(b.former_inner_capacity, 0);
+            assert!(a.former_outer_capacity >= a.parts);
+            assert!(a.former_inner_capacity >= a.runs);
+            for part in 0..former.parts.len() {
+                // Independent complete receipt of the former production predicate,
+                // outside the instrumented draw work, including order and empty runs.
+                assert_eq!(reused.draw_ranges.part(part), former.shown_ranges(part).as_slice());
+            }
+            assert!(reused.draw_ranges.part(former.parts.len()).is_empty());
+            assert_eq!(gpu.errors(), 0);
+            new
+        }
+
+        let large = Target::new(&gpu, format, 160, 144);
+        let small = Target::new(&gpu, format, 72, 64);
+        let all = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(all.chunks_exact(4).any(|p| p != &all[..4]), "actual geometry is visible");
+        assert_eq!(former.draw_range_work.former_inner_owners, PARTS);
+        assert_eq!(former.draw_range_work.runs, PARTS);
+        assert_eq!((reused.draw_range_work.spans_before, reused.draw_range_work.runs_before), (0, 0));
+        let full_capacity = (reused.draw_range_work.spans_after, reused.draw_range_work.runs_after);
+        assert!(full_capacity.0 >= PARTS && full_capacity.1 >= PARTS);
+        for _ in 0..4 {
+            assert!(paired(&gpu, &mut former, &mut reused, &large, None) == all);
+            let w = reused.draw_range_work;
+            assert_eq!((w.spans_before, w.runs_before), full_capacity);
+            assert_eq!((w.spans_after, w.runs_after), full_capacity);
+            assert_eq!(former.draw_range_work.former_inner_owners, PARTS, "former nested allocations per frame");
+        }
+        // Frosted/small rendering calls the same view draw at another size.
+        paired(&gpu, &mut former, &mut reused, &small, None);
+        assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), full_capacity);
+
+        // Hiding a middle submesh in each part requires three separate drawn index
+        // runs rather than a merged/full range. The exact same visible triangles
+        // and draw order are used.
+        for v in [&mut former, &mut reused] {
+            for i in 0..PARTS * SUBS {
+                v.set_hidden(i, i % SUBS == 1);
+            }
+        }
+        let partial = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(partial != all);
+        assert_eq!(reused.draw_range_work.runs, PARTS * (SUBS - 1));
+        let partial_capacity = (reused.draw_range_work.spans_after, reused.draw_range_work.runs_after);
+        assert!(partial_capacity.1 >= PARTS * (SUBS - 1));
+
+        // Both model pass and selection overlay use the same per-part ranges.
+        let selected_part = 3;
+        let coverage = material_source(&gpu, SIDE, &vec![255; (SIDE * SIDE) as usize]).unwrap();
+        for v in [&mut former, &mut reused] {
+            v.selection = Some(ShownSelection {
+                mask: coverage.clone(),
+                part: selected_part,
+                look: SelectionLook::Fill([0.9, 0.1, 0.8]),
+            });
+        }
+        let selected = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(selected != partial, "real selected-part overlay draws");
+        for v in [&mut former, &mut reused] {
+            for i in selected_part * SUBS..(selected_part + 1) * SUBS {
+                v.set_hidden(i, true);
+            }
+        }
+        let hidden_selection = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(reused.draw_ranges.part(selected_part).is_empty());
+        for v in [&mut former, &mut reused] {
+            v.selection = None;
+        }
+        assert!(paired(&gpu, &mut former, &mut reused, &large, None) == hidden_selection);
+        for v in [&mut former, &mut reused] {
+            for i in 0..PARTS * SUBS {
+                v.set_hidden(i, true);
+            }
+        }
+        let nothing = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(nothing.chunks_exact(4).all(|p| p == &nothing[..4]), "all meshes truly hidden");
+        assert_eq!(reused.draw_range_work.runs, 0);
+        assert_eq!(former.draw_range_work.former_inner_owners, 0);
+        assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
+
+        // Restore the actual partial owner, draw its lighting studio and smaller
+        // viewport without regenerating any nested ranges or changing pixels.
+        for v in [&mut former, &mut reused] {
+            for i in 0..PARTS * SUBS {
+                v.set_hidden(i, i % SUBS == 1);
+            }
+        }
+        assert!(paired(&gpu, &mut former, &mut reused, &large, None) == partial);
+        let studio = former.studio_orbit();
+        let light_studio = paired(&gpu, &mut former, &mut reused, &large, Some(studio));
+        assert!(light_studio != partial);
+        paired(&gpu, &mut former, &mut reused, &small, None);
+        assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
+
+        // An actual submesh picture temporarily hides all other meshes, then restores
+        // the original hidden vector. A previously hidden index deliberately becomes
+        // visible for that picture only. Its next normal draw must not reuse stale runs.
+        let old_picture = former.submesh_picture(&gpu, 1, 64).unwrap();
+        let new_picture = reused.submesh_picture(&gpu, 1, 64).unwrap();
+        assert!(old_picture == new_picture);
+        assert!(new_picture.chunks_exact(4).any(|p| p[3] != 0));
+        assert_eq!(former.draw_range_work.runs, 1);
+        assert_eq!(reused.draw_range_work.runs, 1);
+        assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
+        assert!(paired(&gpu, &mut former, &mut reused, &large, None) == partial);
+        assert_eq!((reused.draw_range_work.spans_before, reused.draw_range_work.runs_before), partial_capacity);
+        assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE VIEWPORT FLAT RANGE RETAINED CAPACITY AND EXACT RGBA EXECUTED");
+    }
 
     #[test]
     fn mip_dirty_exact_fractional_support_matches_independent_interval_oracle() {
