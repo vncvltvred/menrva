@@ -4,7 +4,10 @@
 //! DEFLATE must consume exactly the admitted bytes. Compatible artwork/package,
 //! legacy history and painting PNG recovery retain their existing readers.
 
-use super::{Entry, EntryFacts, MAX_DIRECTORY, MAX_ENTRY, Source, TAIL, WIDE, ZipReader, crc32, u16le, u32le, u64le};
+use super::{
+    Entry, EntryFacts, MAX_DIRECTORY, MAX_ENTRY, Source, TAIL, WIDE, ZipReader, crc32, crc32_update, u16le, u32le,
+    u64le,
+};
 use std::{collections::HashMap, fs};
 
 /// A bounded, single-disk archive with mutually consistent local/central
@@ -15,6 +18,17 @@ pub struct StrictZipReader<'a> {
     zip: ZipReader<'a>,
     data: Vec<u64>,
 }
+
+/// Failure to complete a strict payload visit. The visitor may have seen
+/// unverified bytes; only an overall success authenticates the exact
+/// admitted length and ZIP CRC. Keep any visitor effects private until then.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifiedChunksError<E> {
+    Unreadable,
+    Visitor(E),
+}
+
+const VERIFY_CHUNK: usize = 64 * 1024;
 
 struct Central {
     entry: Entry,
@@ -67,6 +81,74 @@ impl<'a> StrictZipReader<'a> {
     /// central directory order is independent of physical file order.
     pub fn first_stored_entry(&self, name: &str) -> bool {
         self.zip.entry(name).is_some_and(|e| e.local == 0 && e.method == 0 && e.compressed == e.size)
+    }
+
+    /// Verification-only streaming of the admitted member. Stored file
+    /// bodies need at most one reusable 64-KiB read window (memory-backed
+    /// entries are borrowed); each slice updates the same exact ZIP CRC.
+    /// A deflated member still goes through the existing complete bounded
+    /// inflater, exact consumed-input and CRC gates before being visited.
+    ///
+    /// The visitor must treat bytes as *provisional* until this returns Ok.
+    /// On error (including a visitor cancellation) no complete receipt is
+    /// granted. The file lock is not held across the visitor call.
+    pub fn visit_verified<E>(
+        &self,
+        name: &str,
+        mut visit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), VerifiedChunksError<E>> {
+        use VerifiedChunksError::{Unreadable, Visitor};
+        let index = *self.zip.by_name.get(name).ok_or(Unreadable)?;
+        let e = self.zip.entries.get(index).ok_or(Unreadable)?;
+        let size = usize::try_from(e.size).map_err(|_| Unreadable)?;
+        let at = *self.data.get(index).ok_or(Unreadable)?;
+        match e.method {
+            0 => {
+                if e.size != e.compressed {
+                    return Err(Unreadable);
+                }
+                let mut crc = !0u32;
+                let mut consume = |chunk: &[u8]| {
+                    crc = crc32_update(crc, chunk);
+                    visit(chunk).map_err(Visitor)
+                };
+                match &self.zip.source {
+                    Source::Memory(bytes) => {
+                        let at = usize::try_from(at).map_err(|_| Unreadable)?;
+                        let end = at.checked_add(size).ok_or(Unreadable)?;
+                        let raw = bytes.get(at..end).ok_or(Unreadable)?;
+                        for chunk in raw.chunks(VERIFY_CHUNK) {
+                            consume(chunk)?;
+                        }
+                    }
+                    Source::File { .. } => {
+                        let mut out = vec![0; size.min(VERIFY_CHUNK)];
+                        let mut remaining = size;
+                        let mut from = at;
+                        while remaining > 0 {
+                            let n = out.len().min(remaining);
+                            let chunk = out.get_mut(..n).ok_or(Unreadable)?;
+                            self.zip.source.read_at_into(from, chunk).ok_or(Unreadable)?;
+                            consume(chunk)?;
+                            from = from.checked_add(n as u64).ok_or(Unreadable)?;
+                            remaining -= n;
+                        }
+                    }
+                }
+                if !crc != e.crc {
+                    return Err(Unreadable);
+                }
+                Ok(())
+            }
+            8 => {
+                let bytes = self.read(name).ok_or(Unreadable)?;
+                for chunk in bytes.chunks(VERIFY_CHUNK) {
+                    visit(chunk).map_err(Visitor)?;
+                }
+                Ok(())
+            }
+            _ => Err(Unreadable),
+        }
     }
 
     /// Reuse only the data span admitted from the actual opened source.

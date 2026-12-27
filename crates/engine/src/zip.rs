@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
 
 mod strict;
-pub use strict::StrictZipReader;
+pub use strict::{StrictZipReader, VerifiedChunksError};
 
 /// An archive: its entries by name, read from memory or from its file.
 pub struct ZipReader<'a> {
@@ -29,6 +29,28 @@ impl Source<'_> {
             Source::Memory(bytes) => bytes.len() as u64,
             Source::File { len, .. } => *len,
         }
+    }
+
+    /// Fill an already owned bounded window from the exact admitted
+    /// offset. A callback may use another archive method after this returns:
+    /// no visitor runs while the source's file lock is held.
+    fn read_at_into(&self, at: u64, out: &mut [u8]) -> Option<()> {
+        match self {
+            Source::Memory(bytes) => {
+                let at = usize::try_from(at).ok()?;
+                let end = at.checked_add(out.len())?;
+                out.copy_from_slice(bytes.get(at..end)?);
+            }
+            Source::File { file, len } => {
+                if at.checked_add(out.len() as u64)? > *len {
+                    return None;
+                }
+                let mut file = file.lock().ok()?;
+                file.seek(SeekFrom::Start(at)).ok()?;
+                file.read_exact(out).ok()?;
+            }
+        }
+        Some(())
     }
 
     /// The `len` bytes at `at`; none if they aren't all there or can't be read.
@@ -505,8 +527,13 @@ impl<W: std::io::Write> ZipWriter<W> {
 /// The CRC-32 zip uses, eight bytes at a time (an undo history's tens of megabytes, checked as an
 /// artwork opens, took a byte at a time a while).
 pub fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(!0u32, data)
+}
+
+/// Internal uncomplemented rolling state. The existing one-shot CRC and
+/// the strict STORED stream both use the identical slicing-by-eight rule.
+fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     let t = |k: usize, i: u32| CRC_TABLES.get(k).and_then(|row| row.get((i & 0xFF) as usize)).copied().unwrap_or(0);
-    let mut c = !0u32;
     let (words, rest) = data.as_chunks::<8>();
     for &[a0, a1, a2, a3, b0, b1, b2, b3] in words {
         let lo = u32::from_le_bytes([a0, a1, a2, a3]) ^ c;
@@ -523,7 +550,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in rest {
         c = t(0, c ^ u32::from(b)) ^ (c >> 8);
     }
-    !c
+    c
 }
 
 /// The CRC-32's tables: a byte's, and those of a byte followed by one to seven zero bytes.
@@ -570,6 +597,22 @@ mod tests {
 
     /// Eight bytes at a time, the CRC-32 is the one zip's readers check, at every length and
     /// starting place.
+    #[test]
+    fn strict_zip_crc_streaming_matches_original_and_byte_by_byte_at_every_split() {
+        let bytes =
+            (0..(64 * 1024 + 31usize)).map(|i| (i.wrapping_mul(59) ^ i.rotate_left(7)) as u8).collect::<Vec<_>>();
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(&bytes), crc32_byte_by_byte(&bytes));
+        for width in [1usize, 2, 3, 7, 8, 9, 63, 257, 4095, 65536, 65537] {
+            let mut state = !0u32;
+            for chunk in bytes.chunks(width) {
+                state = crc32_update(state, chunk);
+            }
+            assert_eq!(!state, crc32(&bytes), "chunk {width}");
+        }
+        assert_eq!(!crc32_update(!0u32, &[]), 0);
+    }
+
     #[test]
     fn crc32_eight_bytes_at_a_time_is_zip_s() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
@@ -743,6 +786,118 @@ mod tests {
         out.extend_from_slice(&[0xFF; 8]);
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn native_strict_zip_stored_member_visit_bounds_payload_windows_and_preserves_crc() {
+        const WINDOW: usize = 64 * 1024;
+        let payload = (0..(4 * 1024 * 1024 + 123usize))
+            .map(|i| (i.wrapping_mul(67) ^ i.rotate_left(7)) as u8)
+            .collect::<Vec<_>>();
+        let compressed = vec![0x79; WINDOW * 2 + 19];
+        let mut w = ZipWriter::new();
+        w.add_aligned("stored", &payload, 1);
+        w.add("deflated", &compressed);
+        w.add_aligned("empty", b"", 1);
+        let archive = w.finish();
+        let root = std::env::temp_dir().join(format!(
+            "menrva-streamed-zip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("stored.zip");
+        std::fs::write(&path, &archive).unwrap();
+        let file =
+            StrictZipReader::from_file(std::fs::File::open(&path).unwrap(), archive.len() as u64, 3, payload.len())
+                .unwrap();
+        let memory = StrictZipReader::new(&archive, 3, payload.len()).unwrap();
+        assert!(file.facts().any(|f| f.name == "deflated" && f.compressed < f.size));
+        for r in [&file, &memory] {
+            let mut read = 0usize;
+            let mut largest = 0usize;
+            let mut chunks = 0;
+            r.visit_verified("stored", |bytes| {
+                // Callback can read another member, proving the lock is
+                // released before callback. No full-body Vec is required.
+                if chunks == 0 {
+                    assert_eq!(r.read("empty"), Some(Vec::new()));
+                }
+                assert_eq!(bytes, &payload[read..read + bytes.len()]);
+                read += bytes.len();
+                largest = largest.max(bytes.len());
+                chunks += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            assert_eq!(read, payload.len());
+            assert_eq!(largest, WINDOW);
+            assert_eq!(chunks, payload.len().div_ceil(WINDOW));
+            assert_eq!(r.read("stored").unwrap(), payload);
+            let mut read = 0;
+            r.visit_verified("deflated", |bytes| {
+                assert_eq!(bytes, &compressed[read..read + bytes.len()]);
+                read += bytes.len();
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            assert_eq!(read, compressed.len());
+            assert_eq!(r.visit_verified("empty", |_| panic_callback()), Ok::<(), VerifiedChunksError<()>>(()));
+            assert_eq!(r.visit_verified("missing", |_| panic_callback()), Err(VerifiedChunksError::Unreadable));
+            let mut visited = 0;
+            assert_eq!(
+                r.visit_verified("stored", |_| {
+                    visited += 1;
+                    if visited == 2 { Err("cancel") } else { Ok(()) }
+                }),
+                Err(VerifiedChunksError::Visitor("cancel"))
+            );
+            assert_eq!(visited, 2);
+        }
+        drop(file);
+        // Change only actual payload bytes. Local/central structures and
+        // sizes still admit, but no successful CRC receipt is returned.
+        let start = 30 + usize::from(u16le(&archive, 26).unwrap()) + usize::from(u16le(&archive, 28).unwrap());
+        // Truncate after actual structural admission, while its original
+        // file handle remains open. Exact read, not its saved length,
+        // must refuse the newly missing payload suffix.
+        let truncated =
+            StrictZipReader::from_file(std::fs::File::open(&path).unwrap(), archive.len() as u64, 3, payload.len())
+                .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((start + WINDOW) as u64).unwrap();
+        let mut prefix = 0;
+        assert_eq!(
+            truncated.visit_verified("stored", |c| {
+                prefix += c.len();
+                Ok::<(), ()>(())
+            }),
+            Err(VerifiedChunksError::Unreadable)
+        );
+        assert_eq!(prefix, WINDOW);
+        assert!(truncated.read("stored").is_none());
+        drop(truncated);
+        let mut wrong = archive.clone();
+        wrong[start + WINDOW + 17] ^= 1;
+        std::fs::write(&path, &wrong).unwrap();
+        let file =
+            StrictZipReader::from_file(std::fs::File::open(&path).unwrap(), wrong.len() as u64, 3, payload.len())
+                .unwrap();
+        let mut seen = 0;
+        assert_eq!(
+            file.visit_verified("stored", |c| {
+                seen += c.len();
+                Ok::<(), ()>(())
+            }),
+            Err(VerifiedChunksError::Unreadable)
+        );
+        assert_eq!(seen, payload.len(), "provisional visitor is not a successful CRC receipt");
+        assert!(file.read("stored").is_none());
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), wrong);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    fn panic_callback() -> Result<(), ()> {
+        panic!("no payload callback expected")
     }
 
     #[test]
