@@ -65,23 +65,68 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          [[ "$ARCH" =~ ^(x86_64|aarch64)$ && "$(uname -m)" == "$ARCH" ]] || fail 'Unexpected native Flatpak architecture'
+          [[ ! -e local-repo && ! -L local-repo ]] || fail 'Flatpak export repository must be fresh'
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream
-          flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak --user install --noninteractive flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
-          flatpak info --user --show-commit org.freedesktop.Platform//25.08 > artifacts/runtime-commit.txt
-          flatpak info --user --show-commit org.freedesktop.Sdk//25.08 > artifacts/sdk-commit.txt
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream ostree
+
           id=hex.vncvltvred.menrva
+          app_ref="app/$id/$ARCH/master"
+          runtime_ref="runtime/org.freedesktop.Platform/$ARCH/25.08"
+          sdk_ref="runtime/org.freedesktop.Sdk/$ARCH/25.08"
+          bundle="artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak"
+          flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install --noninteractive flathub "$runtime_ref" "$sdk_ref"
+
+          # Flatpak's machine-readable info prints these fields in this order.
+          # An exact ref and origin are required, not a current/default branch.
+          runtime_commit_of() {
+            local wanted="$1" info ref origin commit
+            info="$(flatpak info --user --arch="$ARCH" --show-ref --show-origin --show-commit "$wanted")" || return
+            read -r ref origin commit <<<"$info"
+            [[ "$info" == "$wanted flathub $commit" && "$commit" =~ ^[0-9a-f]{64}$ ]] ||
+              fail "Unexpected installed Flatpak runtime identity: $wanted"
+            printf '%s' "$commit"
+          }
+          runtime_commit="$(runtime_commit_of "$runtime_ref")"
+          sdk_commit="$(runtime_commit_of "$sdk_ref")"
+          require_runtimes() {
+            [[ "$(runtime_commit_of "$runtime_ref")" == "$runtime_commit" ]] || fail 'Platform commit changed during qualification'
+            [[ "$(runtime_commit_of "$sdk_ref")" == "$sdk_commit" ]] || fail 'SDK commit changed during qualification'
+          }
+
           appstreamcli validate --no-net "recipe/$id.metainfo.xml"
-          flatpak-builder --user --force-clean --repo=local-repo build-dir "recipe/$id.json"
-          flatpak build-bundle --arch="$ARCH" local-repo "artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak" "$id" master
-          flatpak --user install --noninteractive --bundle "artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak"
-          flatpak run "$id" --verify-release "$MENRVA_FLATPAK_VERSION"
-          flatpak info --user --show-permissions "$id" > artifacts/permissions.txt
-          flatpak run --command=sh "$id" -c 'set -e; ldd /app/bin/menrva; test -f /app/share/metainfo/hex.vncvltvred.menrva.metainfo.xml; test -f /app/share/applications/hex.vncvltvred.menrva.desktop; test ! -e /app/lib/menrva/libprocraft_web_view.so' > artifacts/linked-dependencies.txt
+          flatpak-builder --user --arch="$ARCH" --default-branch=master --force-clean --repo=local-repo build-dir "recipe/$id.json"
+          require_runtimes
+          app_commit="$(ostree --repo=local-repo rev-parse "$app_ref")"
+          [[ "$app_commit" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing exact exported Flatpak commit'
+          flatpak build-bundle --arch="$ARCH" local-repo "$bundle" "$id" master
+          flatpak --user install --noninteractive --bundle "$bundle"
+
+          require_app() {
+            local info
+            info="$(flatpak info --user --arch="$ARCH" --show-ref --show-commit --show-runtime --show-sdk "$app_ref")" || return
+            [[ "$info" == "$app_ref $app_commit ${runtime_ref#runtime/} ${sdk_ref#runtime/}" ]] ||
+              fail 'Installed Flatpak ref, commit, runtime or SDK differs from the selected build'
+          }
+          require_runtimes
+          require_app
+          # Pin the actual exported app and selected runtime commit for both
+          # tests; never qualify an alternative current app or runtime.
+          run_args=(--user --arch="$ARCH" --commit="$app_commit" --runtime-commit="$runtime_commit")
+          flatpak run "${run_args[@]}" "$app_ref" --verify-release "$MENRVA_FLATPAK_VERSION"
+          flatpak info --user --arch="$ARCH" --show-permissions "$app_ref" > artifacts/permissions.txt
+          flatpak run "${run_args[@]}" --command=sh "$app_ref" -c 'set -e; ldd /app/bin/menrva; test -f /app/share/metainfo/hex.vncvltvred.menrva.metainfo.xml; test -f /app/share/applications/hex.vncvltvred.menrva.desktop; test ! -e /app/lib/menrva/libprocraft_web_view.so' > artifacts/linked-dependencies.txt
           if grep -q 'not found' artifacts/linked-dependencies.txt; then exit 1; fi
-          flatpak --user uninstall --noninteractive "$id"
-          printf 'Baseline native bundle install, version and ELF dependency test passed. GUI, portal roundtrip, WebKit and helper features unqualified.\n' > artifacts/qualification.txt
+          require_runtimes
+          require_app
+          flatpak --user uninstall --noninteractive "$app_ref"
+          printf '%s\n' "$runtime_commit" > artifacts/runtime-commit.txt
+          printf '%s\n' "$sdk_commit" > artifacts/sdk-commit.txt
+          printf '%s\n' "$app_commit" > artifacts/application-commit.txt
+          printf '%s %s\n' "$app_ref" "$app_commit" "$runtime_ref" "$runtime_commit" "$sdk_ref" "$sdk_commit" > artifacts/installed-identity.txt
+          printf 'Baseline native bundle install, exact app/runtime identity, version and ELF dependency test passed. GUI, portal roundtrip, WebKit and helper features unqualified.\n' > artifacts/qualification.txt
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak-baseline-${{ matrix.arch }}

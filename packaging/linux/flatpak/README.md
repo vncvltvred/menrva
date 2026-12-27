@@ -4,6 +4,10 @@ This first private qualification recipe uses the official Freedesktop 25.08
 runtime and SDK. It admits a checksum-verified native release archive, not a
 new download from within the build. One modern desktop entry, icon identity,
 AppStream component, legacy artwork MIME and exact release binary are installed.
+Native qualification verifies the exact exported and installed app ref/commit
+against the selected architecture and branch, and records the matching
+Freedesktop runtime and SDK refs/commits. Runtime tests explicitly launch the
+admitted app and Platform commits instead of an unqualified current app.
 
 The manifest requests GPU render nodes, Wayland/fallback X11, shared IPC for
 X11, sound and network for the existing plugin catalogue. It requests no
