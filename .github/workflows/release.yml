@@ -116,6 +116,7 @@ jobs:
           python3 packaging/android-release-verify.py --self-test
           python3 packaging/android-native-symbols.py --self-test
           python3 packaging/android-elf-alignment.py --self-test
+          python3 -B packaging/android-tools-test.py
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
@@ -251,23 +252,14 @@ jobs:
         with:
           key: release-android
 
-      - name: Install cargo-ndk and the Android NDK
+      - name: Prepare Android NDK and APK verification tools
+        run: bash packaging/android-tools.sh prepare
+
+      - name: Install cargo-ndk
         run: |
           # Keep Cargo's pinned registry-install metadata, lock and toolchain
           # checks. The rust-cache action already restores installed binaries.
           cargo install cargo-ndk --version 4.1.2 --locked
-          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
-          ndk_ready() {
-            [ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ] &&
-              [ -f "$ndk/source.properties" ] &&
-              [ "$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties" | tr -d '\r')" = "$NDK_VERSION" ]
-          }
-          if ! ndk_ready; then
-            # sdkmanager is the authoritative exit status; yes may receive SIGPIPE.
-            (set +o pipefail; yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null)
-          fi
-          ndk_ready || { echo "::error::Pinned Android NDK is missing or incomplete"; exit 1; }
-          echo "ANDROID_NDK_HOME=$ndk" >>"$GITHUB_ENV"
 
       - name: Release key
         env:
@@ -297,6 +289,8 @@ jobs:
           PROCRAFT_KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          bash ../packaging/android-tools.sh check
           mkdir -p "$GITHUB_WORKSPACE/dist"
           # Full and Mini keep their own app IDs, resources, version codes
           # and signed standalone APKs. They share exactly one native
@@ -313,10 +307,9 @@ jobs:
           done
           # Actual package identity, ABI isolation and common native core
           # bytes, before the existing apksigner verification and upload.
-          aapt2="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt2"
           env -u PROCRAFT_KEYSTORE -u PROCRAFT_KEYSTORE_PASSWORD -u PROCRAFT_KEY_ALIAS -u PROCRAFT_KEY_PASSWORD \
-            python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$aapt2" "$VERSION" "$BUILD" "$mini" "$mini_build" >>"$GITHUB_STEP_SUMMARY"
-          python3 ../packaging/android-native-symbols.py "$GITHUB_WORKSPACE/dist" >>"$GITHUB_STEP_SUMMARY"
+            python3 ../packaging/android-release-verify.py "$GITHUB_WORKSPACE/dist" "$MENRVA_ANDROID_BUILD_TOOLS/aapt2" "$VERSION" "$BUILD" "$mini" "$mini_build" >>"$GITHUB_STEP_SUMMARY"
+          python3 ../packaging/android-native-symbols.py "$GITHUB_WORKSPACE/dist" --readelf "$MENRVA_ANDROID_READELF" >>"$GITHUB_STEP_SUMMARY"
           echo "mini_version=$mini" >>"$GITHUB_OUTPUT"
 
       - name: Verify actual ELF LOAD and APK page alignment
@@ -325,8 +318,6 @@ jobs:
           MINI_VERSION: ${{ steps.assemble.outputs.mini_version }}
         run: |
           set -euo pipefail
-          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
           args=()
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
             abi="${build%:*}"
@@ -336,11 +327,11 @@ jobs:
           done
           # 16 KiB for both 64-bit ABIs; the explicitly legacy ARMv7 build
           # is verified against its 4 KiB ABI gate. All six must verify before upload.
-          python3 packaging/android-elf-alignment.py --readelf "$readelf" --zipalign "${tools}zipalign" "${args[@]}" >>"$GITHUB_STEP_SUMMARY"
+          python3 packaging/android-elf-alignment.py --readelf "$MENRVA_ANDROID_READELF" --zipalign "$MENRVA_ANDROID_BUILD_TOOLS/zipalign" "${args[@]}" >>"$GITHUB_STEP_SUMMARY"
 
       - name: APK
         run: |
-          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
+          apksigner="$MENRVA_ANDROID_BUILD_TOOLS/apksigner"
           echo >>"$GITHUB_STEP_SUMMARY"
           for apk in dist/*.apk; do
             certs="$("$apksigner" verify --print-certs "$apk")"
