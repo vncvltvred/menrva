@@ -29,12 +29,19 @@ DESKTOP_IDENTITY = {
     "Type": "Application", "Name": "Menrva", "Exec": "menrva %F",
     "Icon": "menrva", "StartupWMClass": "ProCraft",
 }
+SNAP_MAIN_KEYS = set(DESKTOP_IDENTITY) | {
+    "Version", "GenericName", "Comment", "Terminal", "Actions", "MimeType",
+    "Categories", "Keywords", "StartupNotify", "PrefersNonDefaultGPU",
+    "SingleMainWindow", "TargetEnvironment", "TryExec", "DBusActivatable",
+    "Hidden", "NoDisplay", "NotShowIn",
+}
+SNAP_LOCALIZED_KEYS = {"Name", "GenericName", "Comment", "Keywords"}
 
 
 def desktop_for_snap(data):
     # This is the portable Menrva launcher's identity adapter, not a
-    # general-purpose desktop-file normalizer. Preserve every unrelated
-    # field, action, comment and translation. Normalize CRLF to the
+    # general-purpose desktop-file normalizer. Preserve unrelated fields,
+    # action groups, comments and translation values. Normalize CRLF to the
     # specified LF format, as the previous text reader/writer did.
     text = data.decode("utf-8").replace("\r\n", "\n")
     if "\0" in text:
@@ -71,8 +78,7 @@ def desktop_for_snap(data):
         # Ignore horizontal space immediately around the delimiter, not
         # trailing value characters (which are significant for e.g. Icon).
         value = right.lstrip(" \t")
-        prefix = left + sep + right[:len(right) - len(value)]
-        groups[group][key] = (value, i, prefix)
+        groups[group][key] = (value, i)
 
     main = groups.get("Desktop Entry", {})
     for key, expected in DESKTOP_IDENTITY.items():
@@ -99,6 +105,8 @@ def desktop_for_snap(data):
         match = DESKTOP_KEY.fullmatch(key)
         base = match["base"]
         if match["locale"] is None:
+            if key in SNAP_MAIN_KEYS:
+                changes.setdefault(key, field[0])
             continue
         if (base in {"Type", "Exec", "StartupWMClass", "TryExec", "DBusActivatable",
                      "Hidden", "NoDisplay", "OnlyShowIn", "NotShowIn"}
@@ -108,9 +116,16 @@ def desktop_for_snap(data):
             if field[0] != DESKTOP_IDENTITY["Icon"]:
                 raise ValueError(f"unstaged localized desktop icon: {key}")
             changes[key] = SNAP_ICON
+        elif base in SNAP_LOCALIZED_KEYS:
+            changes[key] = field[0]
+    # snapd's desktop sanitizer admits exact key= prefixes. Its Exec
+    # wrapper selection also requires the command to begin immediately
+    # after '=', and its Icon path check requires a literal ${SNAP}/
+    # prefix. Keep all previously admitted main values, removing only
+    # the delimiter whitespace that would otherwise drop keys or %F.
     for key, value in changes.items():
-        _, index, prefix = main[key]
-        lines[index] = prefix + value
+        _, index = main[key]
+        lines[index] = f"{key}={value}"
     return "\n".join(lines).encode("utf-8")
 
 

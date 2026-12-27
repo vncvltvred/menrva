@@ -46,12 +46,31 @@ def staged_desktop(out):
     return out / "payload/usr/share/applications/menrva.desktop"
 
 
+def assert_primary_snapd_contract(data):
+    # snapd wrappers/desktop.go filters exact key= prefixes and consumes
+    # Exec/Icon without trimming the right-hand side. Check its relevant
+    # input contract here, not a mock of the whole desktop installation.
+    lines = data.split(b"\n")
+    main = lines[lines.index(b"[Desktop Entry]") + 1:]
+    stop = next((i for i, line in enumerate(main) if line.startswith(b"[")), len(main))
+    main = main[:stop]
+    for key, value in (
+        (b"Type=", b"Application"), (b"Name=", b"Menrva"),
+        (b"Exec=", b"menrva %F"), (b"Icon=", ICON),
+        (b"StartupWMClass=", b"menrva_menrva"),
+        (b"MimeType=", b"application/x-procraft;"),
+    ):
+        assert [line for line in main if line.startswith(key)] == [key + value]
+
+
 def qualified(out, expected):
     r = json.loads((out / "snap/snapcraft.yaml").read_text())
     assert r["name"] == "menrva" and r["confinement"] == "strict" and r["grade"] == "devel"
     assert set(r["apps"]["menrva"]["plugs"]) == set(m.PLUGS) and "removable-media" not in m.PLUGS
     assert (out / "payload/bin/menrva").stat().st_mode & 0o111
-    assert staged_desktop(out).read_bytes() == expected
+    desktop = staged_desktop(out).read_bytes()
+    assert desktop == expected
+    assert_primary_snapd_contract(desktop)
     assert not (out / "payload/lib/procraft/libprocraft_web_view.so").exists()
     assert "$SNAP_USER_COMMON" in r["apps"]["menrva"]["environment"]["XDG_DATA_HOME"]
 
@@ -78,25 +97,37 @@ expected = replace(SOURCE, b"\nIcon=menrva\n", b"\nIcon=" + ICON + b"\n")
 expected = replace(expected, b"\nStartupWMClass=ProCraft\n", b"\nStartupWMClass=menrva_menrva\n")
 # Real standard delimiter whitespace, localization, comments, same key
 # names in other groups, and an action whose Exec is identical to the main
-# Exec. Only the primary and same-source localized icon/class are adapted.
+# Exec. Only the primary known keys and same-source localized icon are
+# normalized for snapd; unrelated extensions, comments and groups are exact.
 decorated = (
     b"# Example Exec=menrva %F, Icon=menrva, StartupWMClass=ProCraft\n\n"
-    b"[Desktop Entry]\nType = Application\nName=Menrva\n"
-    + "Name[sr_RS.UTF-8@latin]=Slikarski atelje\nComment[ja]=絵画\u2028色\n".encode()
-    + b"Comment=Preserve Icon=menrva\n"
-    b"Exec \t= \tmenrva %F\nIcon\t=  menrva\nIcon[de]=menrva\n"
-    b"StartupWMClass = ProCraft\nTryExec=menrva\nDBusActivatable=false\n"
-    b"Terminal=false\nMimeType=application/x-procraft;\nActions=Preview;\n"
-    b"X-Menrva-Note=StartupWMClass=ProCraft; Icon=menrva\n"
-    b"[Desktop Action Preview]\nName=Preview\nExec=menrva %F\nIcon=menrva\n"
+    b"[Desktop Entry]\nType = Application\nName = \tMenrva\n"
+    + "Name[sr_RS.UTF-8@latin] = Slikarski atelje\nComment[ja] = \t絵画\u2028色\n".encode()
+    + b"Comment = Preserve Icon=menrva\n"
+    b"Exec \t= \tmenrva %F\nIcon\t=  menrva\nIcon[de] = menrva\n"
+    b"StartupWMClass = ProCraft\nTryExec = menrva\nDBusActivatable = false\n"
+    b"Terminal = false\nMimeType\t=  application/x-procraft;\nActions = Preview;\n"
+    b"Keywords[de] = Farbe;Pinsel;\nKeywords = paint;draw;\n"
+    b"X-Menrva-Note \t=  StartupWMClass=ProCraft; Icon=menrva\n"
+    b"[Desktop Action Preview]\nName=Preview\nExec \t= \tmenrva %F\nIcon=menrva\n"
     b"[X-Menrva Study]\nExec=menrva %F\nIcon=menrva\n"
 )
-decorated_expected = replace(decorated, b"\nIcon\t=  menrva\n", b"\nIcon\t=  " + ICON + b"\n")
-decorated_expected = replace(decorated_expected, b"\nIcon[de]=menrva\n", b"\nIcon[de]=" + ICON + b"\n")
-decorated_expected = replace(decorated_expected, b"\nStartupWMClass = ProCraft\n",
-                              b"\nStartupWMClass = menrva_menrva\n")
+decorated_expected = (
+    b"# Example Exec=menrva %F, Icon=menrva, StartupWMClass=ProCraft\n\n"
+    b"[Desktop Entry]\nType=Application\nName=Menrva\n"
+    + "Name[sr_RS.UTF-8@latin]=Slikarski atelje\nComment[ja]=絵画\u2028色\n".encode()
+    + b"Comment=Preserve Icon=menrva\n"
+    b"Exec=menrva %F\nIcon=" + ICON + b"\nIcon[de]=" + ICON + b"\n"
+    b"StartupWMClass=menrva_menrva\nTryExec=menrva\nDBusActivatable=false\n"
+    b"Terminal=false\nMimeType=application/x-procraft;\nActions=Preview;\n"
+    b"Keywords[de]=Farbe;Pinsel;\nKeywords=paint;draw;\n"
+    b"X-Menrva-Note \t=  StartupWMClass=ProCraft; Icon=menrva\n"
+    b"[Desktop Action Preview]\nName=Preview\nExec \t= \tmenrva %F\nIcon=menrva\n"
+    b"[X-Menrva Study]\nExec=menrva %F\nIcon=menrva\n"
+)
 
 visible_flags = b"Hidden = false\nNoDisplay\t=\tfalse\n"
+visible_flags_expected = b"Hidden=false\nNoDisplay=false\n"
 empty_exclusion = b"NotShowIn=\n"
 whitespace_exclusion = b"NotShowIn = \t  \n"
 # Restrictive text in a comment, an extension, or another group must not
@@ -112,6 +143,9 @@ visibility_groups_expected = replace(decorated_expected, b"[Desktop Action Previ
 
 invalid = {
     "exec-extra": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec=menrva %F --other\n"), "Exec"),
+    "exec-value-foreign": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec= \tother %F\n"), "Exec"),
+    "exec-value-extra": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec= \tmenrva %F --other\n"), "Exec"),
+    "exec-double-space": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec= \tmenrva  %F\n"), "Exec"),
     "exec-comment": (replace(SOURCE, b"Exec=menrva %F\n", b"# Exec=menrva %F\nExec=foreign %F\n"), "Exec"),
     "exec-extension": (replace(SOURCE, b"Exec=menrva %F\n", b"Exec=foreign %F\nX-Menrva-Note=Exec=menrva %F\n"), "Exec"),
     "exec-action": (replace(SOURCE, b"Exec=menrva %F\n", b"Actions=Preview;\n")
@@ -184,9 +218,13 @@ with tempfile.TemporaryDirectory() as td:
             ("standard-fields", decorated, decorated_expected),
             ("crlf", decorated.replace(b"\n", b"\r\n"), decorated_expected),
             ("no-final-lf", SOURCE.rstrip(b"\n"), expected.rstrip(b"\n")),
-            ("visible-flags", SOURCE + visible_flags, expected + visible_flags),
+            ("exec-key-space", replace(SOURCE, b"Exec=menrva %F\n", b"Exec \t=menrva %F\n"), expected),
+            ("exec-value-space", replace(SOURCE, b"Exec=menrva %F\n", b"Exec= \tmenrva %F\n"), expected),
+            ("icon-key-space", replace(SOURCE, b"Icon=menrva\n", b"Icon \t=menrva\n"), expected),
+            ("icon-value-space", replace(SOURCE, b"Icon=menrva\n", b"Icon= \tmenrva\n"), expected),
+            ("visible-flags", SOURCE + visible_flags, expected + visible_flags_expected),
             ("empty-exclusion", SOURCE + empty_exclusion, expected + empty_exclusion),
-            ("whitespace-exclusion", SOURCE + whitespace_exclusion, expected + whitespace_exclusion),
+            ("whitespace-exclusion", SOURCE + whitespace_exclusion, expected + empty_exclusion),
             ("other-group-visibility", visibility_groups, visibility_groups_expected),
         ):
             path, sums = archive(t / f"{arch}-{label}", arch, desktop)
