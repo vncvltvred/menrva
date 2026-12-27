@@ -1045,9 +1045,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         reopenedSeen = count
         thumbnails.clear()
         thumbnailVersions.clear()
+        session?.let(::followTextureSet)
+        revokeChannelThumbnails()
         refresh()
         refreshView()
         if (layersShown) refreshThumbnails()
+        refreshModelThumbnails()
     }
 
     /**
@@ -3599,7 +3602,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The layer whose channels show under it in the layers panel, if one's do; and their pictures. */
     var channelTrayFor by mutableStateOf<ULong?>(null)
+        private set
     val channelThumbnails = androidx.compose.runtime.mutableStateMapOf<Pair<Int, ULong>, ImageBitmap>()
+    private val materialThumbnailOwner = MaterialThumbnailOwner()
+
+    private fun revokeChannelThumbnails() {
+        materialThumbnailOwner.revoke()
+        channelThumbnails.clear()
+    }
+
+    private fun closeChannelTray() {
+        channelTrayFor = null
+        revokeChannelThumbnails()
+    }
+
+    /** A mesh pick can also turn to a different texture set, not only its explicit chooser. */
+    private fun followTextureSet(s: CanvasSession) {
+        val actual = s.textureSet().toInt()
+        if (actual == textureSet) return
+        closeChannelTray()
+        textureSet = actual
+    }
 
     /**
      * Paints on [channel] of the texture set from now on (its layers stay the layers), with that
@@ -3628,8 +3651,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Shows layer [id]'s channels under it (or hides them), drawn afresh. */
     fun toggleChannelTray(id: ULong) {
-        channelTrayFor = if (channelTrayFor == id) null else id
-        if (channelTrayFor == id) refreshChannelThumbnails(id)
+        val opening = channelTrayFor != id
+        closeChannelTray()
+        if (opening) {
+            channelTrayFor = id
+            refreshChannelThumbnails(id)
+        }
     }
 
     /** What undo or redo changed on a model, in the pictures the open Layers panel shows of it. */
@@ -3641,15 +3668,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshChannelThumbnails(id: ULong) {
         val s = session ?: return
-        for (c in 0..2) {
-            viewModelScope.launch {
+        if (!modelOpen || channelTrayFor != id || layers.none { it.id == id }) return
+        val request = materialThumbnailOwner.begin(s, textureSet, id)
+        fun current() = materialThumbnailOwner.accepts(request, session, textureSet, channelTrayFor) &&
+            layers.any { it.id == id }
+        viewModelScope.launch {
+            for (c in 0..2) {
+                if (!current()) return@launch
                 val image = withContext(Dispatchers.Default) {
-                    val t = s.channelLayerThumbnail(c.toUInt(), id, THUMB_SIDE.toUInt()) ?: return@withContext null
+                    val t = s.mobileChannelLayerThumbnail(request.part.toUInt(), c.toUInt(), id, THUMB_SIDE.toUInt())
+                        ?: return@withContext null
                     val bitmap = hex.vncvltvred.menrva.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                     bitmap.asImageBitmap()
                 }
-                if (image != null && session === s) channelThumbnails[c to id] = image
+                if (!current()) return@launch
+                if (image != null) channelThumbnails[c to id] = image
             }
         }
     }
@@ -3660,10 +3694,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (index == textureSet || index !in textureSets.indices) return
         // a texture set is opened on its colour, no tile chosen
         chooseChannel(0)
-        channelTrayFor = null
         s.chooseTextureSet(index.toUInt())
         channelTileChosen = s.channelTileChosen()
-        textureSet = index
+        followTextureSet(s)
         refresh()
         refreshThumbnails()
     }
@@ -4691,6 +4724,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closePluginPanel()
         val lapse = timeLapse
         canvasInfoOpen = false
+        closeChannelTray()
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -5120,8 +5154,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         modelChannel = s.modelChannel().toInt()
         channelTileChosen = false
         channelColors.fill(null)
-        channelTrayFor = null
-        channelThumbnails.clear()
+        closeChannelTray()
         modelExposure = s.modelExposure()
         modelEnvironmentShown = s.modelEnvironmentShown()
         modelLights = s.modelLights()
@@ -5441,10 +5474,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun layerSelectAt(at: Offset) {
         // on a model, the mesh there is picked
         if (modelOpen && !modelFlat) {
-            val said = session?.pickSubmeshAt(at.x, at.y) ?: return
+            val s = session ?: return
+            val said = s.pickSubmeshAt(at.x, at.y) ?: return
             readMeshes()
             openSubmesh = activeSubmeshes.firstOrNull()
-            textureSet = session?.textureSet()?.toInt() ?: textureSet
+            followTextureSet(s)
             refresh()
             showDone(said)
             return
@@ -11867,6 +11901,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             quickShapeEditing = false
         }
         layers = s.layers()
+        if (channelTrayFor?.let { id -> layers.none { it.id == id } } == true) closeChannelTray()
         followMaskColour()
         // drawing assist is the current layer's
         if (guide != null) guide = s.guide()
