@@ -308,7 +308,7 @@ fn label(s: &str, most: usize, required: bool) -> Result<String, Error> {
 /// genuinely nonzero numerical value would otherwise look exactly zero,
 /// switch only that value to scientific notation. Only actual signed
 /// zero is canonicalized; declared inputs and all derived f64s are kept.
-fn displayed_rounded(value: f64, precision: usize, signed: bool) -> String {
+pub(crate) fn displayed_rounded(value: f64, precision: usize, signed: bool) -> String {
     let value = if value == 0.0 { 0.0 } else { value };
     let fixed = if signed { format!("{value:+.precision$}") } else { format!("{value:.precision$}") };
     if value != 0.0 && fixed.trim_start_matches(['+', '-']).bytes().all(|b| b == b'0' || b == b'.') {

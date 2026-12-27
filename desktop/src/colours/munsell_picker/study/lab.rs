@@ -5,7 +5,7 @@ use egui::{Id, Rect, Ui, pos2, vec2};
 use menrva_core::{
     munsell::{MunsellChip, Reference, SourceMetrics, chips, notation, reference_indices},
     tr,
-    viewing_conditions::{Appearance, Surround, ViewingConditions, appearance},
+    viewing_conditions::{Appearance, Surround, ViewingConditions, appearance, compact_correlate},
 };
 
 use super::{MunsellPicker, control, label, line, row};
@@ -475,14 +475,13 @@ impl MunsellPicker {
         }
         let [a, b] = s.predictions(current, chip.rgb);
         if let (Some(a), Some(b)) = (a, b) {
-            let fmt = |n: f64| format!("{n:.2}");
             let fields = [
-                (tr("J · Lightness"), fmt(a.j), fmt(b.j)),
-                (tr("C · Chroma"), fmt(a.c), fmt(b.c)),
+                (tr("J · Lightness"), compact_correlate(a.j), compact_correlate(b.j)),
+                (tr("C · Chroma"), compact_correlate(a.c), compact_correlate(b.c)),
                 (tr("h · Hue angle (°)"), appearance_hue_label(a.h), appearance_hue_label(b.h)),
-                (tr("Q · Brightness"), fmt(a.q), fmt(b.q)),
-                (tr("M · Colorfulness"), fmt(a.m), fmt(b.m)),
-                (tr("s · Saturation"), fmt(a.s), fmt(b.s)),
+                (tr("Q · Brightness"), compact_correlate(a.q), compact_correlate(b.q)),
+                (tr("M · Colorfulness"), compact_correlate(a.m), compact_correlate(b.m)),
+                (tr("s · Saturation"), compact_correlate(a.s), compact_correlate(b.s)),
             ];
             let table_row = |ui: &mut Ui, title: &str, a: &str, b: &str| {
                 let r = row(ui, width, 19.0);
@@ -599,6 +598,13 @@ mod tests {
         assert!(nearly_neutral.c > 0.0 && nearly_neutral.h.is_some());
         let partial_gray = appearance(0x010101, p).unwrap();
         assert!(partial_gray.c > 0.0 && partial_gray.h.is_some());
+        let high = ViewingConditions { adapting_luminance: 1000., ..p };
+        let tiny = appearance(0x010101, high).unwrap();
+        assert!(tiny.c > 0.0 && tiny.m > 0.0 && tiny.h.is_some());
+        assert_eq!(format!("{:.2}", tiny.c), "0.00"); // old fixed-only display
+        assert_eq!(format!("{:.2}", tiny.m), "0.00");
+        assert_eq!(compact_correlate(tiny.c), "1.75e-5");
+        assert_eq!(compact_correlate(tiny.m), "2.00e-5");
         assert_eq!(appearance_hue_label(None), "—");
         assert_eq!(appearance_hue_label(Some(359.9949)), "359.99");
         assert_eq!(appearance_hue_label(Some(359.999288)), "0.00");
@@ -616,6 +622,7 @@ mod tests {
             (0x010101, full, neutral, "—".to_owned()),
             (0x010102, full, nearly_neutral, format!("{:.2}", nearly_neutral.h.unwrap())),
             (0x010101, p, partial_gray, format!("{:.2}", partial_gray.h.unwrap())),
+            (0x010101, high, tiny, format!("{:.2}", tiny.h.unwrap())),
         ] {
             picker.study.appearance.conditions = conditions;
             let mut out = ctx.run_ui(
@@ -623,11 +630,20 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1200.))),
                     ..Default::default()
                 },
-                |ui| picker.appearance_lab(ui, 700., Id::new("R86 native hue display"), candidate, rgb),
+                |ui| {
+                    // The new compact values must also remain legible in
+                    // a narrow color dock, not only this large test stage.
+                    let width = if conditions == high { 320. } else { 700. };
+                    picker.appearance_lab(ui, width, Id::new("R86 native hue display"), candidate, rgb)
+                },
             );
             out.textures_delta.clear();
             assert_eq!(row_values(&out.shapes, tr("h · Hue angle (°)")), [label, "—".to_owned()]);
-            assert_eq!(row_values(&out.shapes, tr("C · Chroma")), [format!("{:.2}", expected.c), "0.00".to_owned()]);
+            assert_eq!(row_values(&out.shapes, tr("C · Chroma")), [compact_correlate(expected.c), "0.00".to_owned()]);
+            assert_eq!(
+                row_values(&out.shapes, tr("M · Colorfulness")),
+                [compact_correlate(expected.m), "0.00".to_owned()]
+            );
             let cache = picker.study.appearance.cache.unwrap();
             assert_eq!((cache.0, cache.1, cache.2), (rgb, 0, conditions));
             assert_eq!(cache.3, [Some(expected), appearance(0, conditions)]);

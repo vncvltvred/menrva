@@ -7,7 +7,7 @@
 //! and then also validated as its full original table before extracting rows.
 
 use super::delta_e00;
-use super::measurement::{Method, Origin, Triple, xyz_lab};
+use super::measurement::{Method, Origin, Triple, displayed_rounded, xyz_lab};
 use crate::viewing_conditions::{Appearance, ViewingConditions, appearance_sampled_cie1931};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
@@ -622,17 +622,19 @@ pub struct SpectralAppearancePair {
 }
 impl SpectralAppearancePair {
     pub fn description(self) -> String {
-        let xyz = |v: Triple| format!("{:.9}, {:.9}, {:.9}", v[0], v[1], v[2]);
+        let xyz = |v: Triple| v.map(|n| displayed_rounded(n, 9, false)).join(", ");
+        let value = |v| displayed_rounded(v, 6, false);
+        let signed = |v| displayed_rounded(v, 6, true);
         let correlate = |v: Appearance| {
             let h = v.h.map_or_else(|| "undefined".to_owned(), |h| format!("{h:.6}°"));
-            format!("J {:.6}; C {:.6}; h {}; Q {:.6}; M {:.6}; s {:.6}", v.j, v.c, h, v.q, v.m, v.s)
+            format!("J {}; C {}; h {}; Q {}; M {}; s {}", value(v.j), value(v.c), h, value(v.q), value(v.m), value(v.s))
         };
         let h = match (self.a.h, self.b.h) {
             (Some(a), Some(b)) => format!("{:+.6}°", (b - a + 180.0).rem_euclid(360.0) - 180.0),
             _ => "undefined".to_owned(),
         };
         format!(
-            "CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {:+.6}; ΔC {:+.6}; shortest h angle {}; ΔQ {:+.6}; ΔM {:+.6}; Δs {:+.6}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference.",
+            "CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {}; ΔC {}; shortest h angle {}; ΔQ {}; ΔM {}; Δs {}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference. Rounded for display; nonzero magnitude values that would round to zero use scientific notation, not a visibility threshold.", // i18n: literal — canonical scientific receipt.
             xyz(self.white),
             self.conditions.adapting_luminance,
             self.conditions.background_luminance,
@@ -642,12 +644,12 @@ impl SpectralAppearancePair {
             correlate(self.a),
             xyz(self.b_xyz),
             correlate(self.b),
-            self.b.j - self.a.j,
-            self.b.c - self.a.c,
+            signed(self.b.j - self.a.j),
+            signed(self.b.c - self.a.c),
             h,
-            self.b.q - self.a.q,
-            self.b.m - self.a.m,
-            self.b.s - self.a.s
+            signed(self.b.q - self.a.q),
+            signed(self.b.m - self.a.m),
+            signed(self.b.s - self.a.s)
         )
     }
 }
@@ -759,6 +761,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spectral_appearance_receipt_preserves_nonzero_near_black_magnitudes_and_ordinary_display() {
+        // Direct forward-model formatting fixture, not an admitted source
+        // or a claim of verified observer bytes. The existing real typed
+        // CIE fixture separately exercises compare_appearance and its report.
+        let p = ViewingConditions::default();
+        let w = [95.05, 100., 108.88];
+        let a_xyz = [0.; 3];
+        let b_xyz = [1e-300, 2e-300, 3e-300];
+        let a = appearance_sampled_cie1931(a_xyz, w, p).unwrap();
+        let b = appearance_sampled_cie1931(b_xyz, w, p).unwrap();
+        let pair = SpectralAppearancePair { white: w, a_xyz, b_xyz, a, b, conditions: p };
+        let text = pair.description();
+        assert!(text.contains("A XYZ: 0.000000000, 0.000000000, 0.000000000"));
+        assert!(text.contains("A: J 0.000000; C 0.000000; h undefined; Q 0.000000; M 0.000000; s 0.000000"));
+        assert!(text.contains("B XYZ: 1.000000000e-300, 2.000000000e-300, 3.000000000e-300"));
+        assert!(text.contains(
+            "B: J 3.109212e-167; C 4.138115e-195; h 194.593317°; Q 1.210235e-82; M 3.763268e-195; s 5.576319e-55"
+        ));
+        assert!(text.contains("B−A: ΔJ +3.109212e-167; ΔC +4.138115e-195; shortest h angle undefined; ΔQ +1.210235e-82; ΔM +3.763268e-195; Δs +5.576319e-55"));
+        assert!(text.contains("not a visibility threshold"));
+        let reversed = SpectralAppearancePair { a_xyz: b_xyz, b_xyz: a_xyz, a: b, b: a, ..pair }.description();
+        assert!(reversed.contains("ΔJ -3.109212e-167; ΔC -4.138115e-195; shortest h angle undefined"));
+        assert!(reversed.contains("ΔQ -1.210235e-82; ΔM -3.763268e-195; Δs -5.576319e-55"));
+        let ordinary_xyz = [19.01, 20., 21.78];
+        let ordinary = appearance_sampled_cie1931(ordinary_xyz, w, p).unwrap();
+        let ordinary_pair = SpectralAppearancePair { b_xyz: ordinary_xyz, b: ordinary, ..pair };
+        let text = ordinary_pair.description();
+        assert!(text.contains("B XYZ: 19.010000000, 20.000000000, 21.780000000"));
+        assert!(text.contains(&format!(
+            "B: J {:.6}; C {:.6}; h {:.6}°; Q {:.6}; M {:.6}; s {:.6}",
+            ordinary.j,
+            ordinary.c,
+            ordinary.h.unwrap(),
+            ordinary.q,
+            ordinary.m,
+            ordinary.s
+        )));
+        assert_eq!(pair.b, appearance_sampled_cie1931(b_xyz, w, p).unwrap());
+        eprintln!("NATIVE SPECTRAL CAM16 NONZERO MAGNITUDE RECEIPT EXECUTED");
+    }
+
     fn correlates(a: Appearance) -> [f64; 6] {
         [a.j, a.c, a.h.expect("defined hue"), a.q, a.m, a.s]
     }
@@ -837,6 +881,19 @@ mod tests {
         for (i, (actual, want)) in correlates(near_black.b).into_iter().zip(want).enumerate() {
             assert!(actual > 0. && (actual / want - 1.).abs() < 1e-9, "near-black correlate {i}");
         }
+        // Real verified CIE observer and admitted dark ramp: source XYZ
+        // and all five nonzero model magnitudes must survive the actual
+        // receipt formatting, not only the underlying numeric assertion.
+        let text = near_black.description();
+        assert!(text.contains("B XYZ:"));
+        for (value, precision) in near_black.b_xyz.into_iter().map(|v| (v, 9)).chain(
+            [near_black.b.j, near_black.b.c, near_black.b.q, near_black.b.m, near_black.b.s]
+                .into_iter()
+                .map(|v| (v, 6)),
+        ) {
+            assert!(text.contains(&format!("{value:.precision$e}")));
+        }
+        assert!(text.contains("A: J 0.000000; C 0.000000; h undefined"));
         let endpoint = compare_appearance(
             &rho([0.0; N]),
             &rho([1.0; N]),

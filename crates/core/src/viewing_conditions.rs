@@ -49,6 +49,12 @@ impl Appearance {
             && self.h.is_none_or(|h| (0.0..360.0).contains(&h))
     }
 }
+/// Compact numerical display for an appearance correlate (not a hue
+/// angle). Preserve ordinary two-decimal presentation, except when a
+/// nonzero value would round to zero. This is not a visibility threshold.
+pub fn compact_correlate(value: f64) -> String {
+    crate::munsell::measurement::displayed_rounded(value, 2, false)
+}
 type Triple = [f64; 3];
 fn cat16([x, y, z]: Triple) -> Triple {
     [
@@ -252,6 +258,31 @@ mod tests {
         let partial = appearance(0x808080, p).unwrap();
         assert!(partial.c > full.c && partial.h.is_some());
     }
+    #[test]
+    fn cam16_compact_correlate_preserves_small_positive_values_without_visibility_claim() {
+        // Actual sRGB input with almost complete (but not exact) adaptation:
+        // independent 90-digit Appendix A reference predicts C=1.75261589706864e-5.
+        let p = ViewingConditions { adapting_luminance: 1000., ..Default::default() };
+        let small = appearance(0x010101, p).unwrap();
+        assert!((small.c - 1.752615897068644e-5).abs() < 1e-10);
+        assert!((small.m - 2.0041685694916936e-5).abs() < 1e-10);
+        assert_eq!(compact_correlate(small.c), "1.75e-5");
+        assert_eq!(compact_correlate(small.m), "2.00e-5");
+        assert_eq!(compact_correlate(small.j), "1.15");
+        assert_eq!(compact_correlate(small.q), "41.12");
+        assert_eq!(compact_correlate(small.s), "0.07");
+        assert!(small.h.is_some());
+        let neutral = appearance(0x010101, ViewingConditions { discount_illuminant: true, ..p }).unwrap();
+        assert_eq!((neutral.c, neutral.m, neutral.s, neutral.h), (0.0, 0.0, 0.0, None));
+        assert_eq!(compact_correlate(neutral.c), "0.00");
+        assert_eq!(compact_correlate(appearance(0, p).unwrap().j), "0.00");
+        assert_eq!(compact_correlate(0.0049), "4.90e-3");
+        assert_eq!(compact_correlate(0.0051), "0.01");
+        assert_eq!(compact_correlate(1e-300), "1.00e-300");
+        assert_eq!(compact_correlate(-0.0), "0.00");
+        eprintln!("NATIVE CAM16 COMPACT NONZERO CORRELATE EXECUTED");
+    }
+
     #[test]
     fn cam16_centered_response_near_black_and_subnormal_independent_controls() {
         let p = ViewingConditions::default();
