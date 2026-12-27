@@ -97,6 +97,26 @@ struct ThumbnailFrame {
     attempted: usize,
     missing: HashMap<ThumbKey, Instant>,
 }
+// These counters are about the version-map owner, not thumbnail decoding, GPU reads or
+// application-wide allocation. The native test can run the former two map expressions
+// against the same artwork and row painter in the same desktop artifact.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VersionMapWork {
+    snapshots: usize,
+    entries_loaded: usize,
+    capacity_before: usize,
+    capacity_after: usize,
+    growths: usize,
+    replacements: usize,
+    replacement_capacity: usize,
+    clones: usize,
+    cloned_entries: usize,
+    cloned_capacity: usize,
+    row_lookups: usize,
+    row_values: usize,
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum ThumbKey {
     Layer(u64, u64),
@@ -249,6 +269,10 @@ pub struct Layers {
     /// Each layer's thumbnail and the pixels' version it shows.
     thumbnails: HashMap<u64, (u64, TextureHandle)>,
     thumb_frame: ThumbnailFrame,
+    #[cfg(test)]
+    former_thumbnail_versions: bool,
+    #[cfg(test)]
+    version_work: VersionMapWork,
     /// The current layer's options: whose (kept while they fade), and their coming and going.
     options: Option<u64>,
     options_menu: Menu,
@@ -472,7 +496,29 @@ impl Layers {
         self.thumb_frame.ready = new_frame && session.desktop_thumbnail_work_allowed();
         self.thumb_frame.versions.clear();
         if self.thumb_frame.ready {
-            self.thumb_frame.versions = session.layer_versions().into_iter().map(|v| (v.id, v.version)).collect();
+            let versions = session.layer_versions().into_iter().map(|v| (v.id, v.version));
+            // clear() already kept the map's allocation. Refill that owner instead of
+            // discarding it for another freshly collected map every idle frame.
+            #[cfg(test)]
+            let before = self.thumb_frame.versions.capacity();
+            #[cfg(not(test))]
+            self.thumb_frame.versions.extend(versions);
+            #[cfg(test)]
+            {
+                if self.former_thumbnail_versions {
+                    self.thumb_frame.versions = versions.collect();
+                    self.version_work.replacements += 1;
+                    self.version_work.replacement_capacity += self.thumb_frame.versions.capacity();
+                } else {
+                    self.thumb_frame.versions.extend(versions);
+                }
+                let after = self.thumb_frame.versions.capacity();
+                self.version_work.snapshots += 1;
+                self.version_work.entries_loaded += self.thumb_frame.versions.len();
+                self.version_work.capacity_before = before;
+                self.version_work.capacity_after = after;
+                self.version_work.growths += usize::from(after > before);
+            }
             self.thumbnails.retain(|id, _| self.thumb_frame.versions.contains_key(id));
         } else {
             ctx.request_repaint_after(THUMB_RETRY);
@@ -548,9 +594,17 @@ impl Layers {
         let top = screen.top() + pc::BAR_HEIGHT;
         let layers = session.layers();
         self.thumbnail_frame(ctx, session);
-        // The ordinary row loop may mutate self as it draws; own this one metadata
-        // snapshot. Nested miniatures and the channel tray use the same snapshot.
-        let versions = self.thumb_frame.versions.clone();
+        // The version map itself does not change during this drawing pass. Copy a
+        // row's value before mutably drawing it, as the group and channel tray already
+        // do; the dragged/pinched rows keep that value in their owned RowLook.
+        #[cfg(test)]
+        let former_versions = self.former_thumbnail_versions.then(|| {
+            let copy = self.thumb_frame.versions.clone();
+            self.version_work.clones += 1;
+            self.version_work.cloned_entries += copy.len();
+            self.version_work.cloned_capacity += copy.capacity();
+            copy
+        });
         let modes = menrva_core::blend_modes();
         // a closed group's layers are left out
         let collapsed: Vec<u64> =
@@ -728,11 +782,21 @@ impl Layers {
                                 },
                                 |q| q.fill,
                             );
+                            #[cfg(not(test))]
+                            let version = self.thumb_frame.versions.get(&l.id).copied();
+                            #[cfg(test)]
+                            let version = {
+                                let versions = former_versions.as_ref().unwrap_or(&self.thumb_frame.versions);
+                                let version = versions.get(&l.id).copied();
+                                self.version_work.row_lookups += 1;
+                                self.version_work.row_values += usize::from(version.is_some());
+                                version
+                            };
                             let looks = RowLook {
                                 corners: (t, b),
                                 fill,
                                 quiet,
-                                version: versions.get(&l.id).copied(),
+                                version,
                                 masked: masked(l),
                                 indent,
                                 shared,
@@ -3465,18 +3529,22 @@ mod tests {
     }
 
     impl PanelRun {
-        fn new(session: std::sync::Arc<CanvasSession>) -> PanelRun {
+        fn unshown(session: std::sync::Arc<CanvasSession>) -> PanelRun {
             let (ctx, look) = (egui::Context::default(), Look::default());
             crate::look::install_fonts(&ctx);
             let (layers, colours) = (Layers::default(), Colours::default());
-            let mut run = PanelRun { ctx, look, session, layers, colours, step: 0 };
+            PanelRun { ctx, look, session, layers, colours, step: 0 }
+        }
+
+        fn new(session: std::sync::Arc<CanvasSession>) -> PanelRun {
+            let mut run = Self::unshown(session);
             for _ in 0..12 {
                 run.frame(Vec::new());
             }
             run
         }
 
-        fn frame(&mut self, events: Vec<Event>) {
+        fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
                 time: Some(f64::from(self.step) / 60.0),
@@ -3486,9 +3554,13 @@ mod tests {
             self.step += 1;
             let PanelRun { ctx, look, session, layers, colours, .. } = self;
             let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
-            let mut output = ctx.clone().run_ui(raw, |ui| {
+            ctx.clone().run_ui(raw, |ui| {
                 layers.show(ui.ctx(), look, session, colours, crate::panel::Hang::Button(button), &mut Vec::new());
-            });
+            })
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let mut output = self.frame_output(events);
             output.textures_delta.clear();
         }
 
@@ -3831,6 +3903,309 @@ mod tests {
         let stack = run.session.layers();
         let group = stack.iter().find(|l| l.id == c).and_then(|l| l.parent);
         assert!(group.is_some() && stack.iter().find(|l| l.id == d).and_then(|l| l.parent) == group);
+    }
+
+    type ThumbnailTexels = ([usize; 2], Vec<Color32>);
+
+    fn version_frame(run: &mut PanelRun) -> (egui::FullOutput, VersionMapWork) {
+        let output = run.frame_output(Vec::new());
+        let work = std::mem::take(&mut run.layers.version_work);
+        (output, work)
+    }
+
+    fn thumbnail_receipts(
+        run: &PanelRun,
+        output: &egui::FullOutput,
+        wanted: [u64; 2],
+        images: &mut HashMap<u64, ThumbnailTexels>,
+    ) {
+        for id in wanted {
+            let Some((_, texture)) = run.layers.thumbnails.get(&id) else { continue };
+            let Some(deltas) = output.textures_delta.set.get(&texture.id()) else { continue };
+            assert_eq!(deltas.len(), 1);
+            assert!(deltas[0].is_whole());
+            assert_eq!(deltas[0].options, TextureOptions::NEAREST);
+            let egui::ImageData::Color(image) = &deltas[0].image;
+            images.insert(id, (image.size, image.pixels.clone()));
+        }
+    }
+
+    fn actual_thumbnail_texels(session: &CanvasSession, id: u64) -> ThumbnailTexels {
+        let t = session.layer_thumbnail(id, THUMB_SIDE).expect("native thumbnail source");
+        let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+        (image.size, image.pixels)
+    }
+
+    type ThumbnailMesh = (Rect, Vec<([u32; 2], [u32; 2], [u8; 4])>, Vec<u32>);
+
+    fn thumbnail_meshes(output: &egui::FullOutput, id: egui::TextureId) -> Vec<ThumbnailMesh> {
+        fn collect(s: &egui::Shape, clip: Rect, id: egui::TextureId, out: &mut Vec<ThumbnailMesh>) {
+            match s {
+                egui::Shape::Vec(all) => {
+                    for s in all {
+                        collect(s, clip, id, out);
+                    }
+                }
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => {
+                    let vertices = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            (
+                                [v.pos.x.to_bits(), v.pos.y.to_bits()],
+                                [v.uv.x.to_bits(), v.uv.y.to_bits()],
+                                v.color.to_array(),
+                            )
+                        })
+                        .collect();
+                    out.push((clip, vertices, mesh.indices.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for s in &output.shapes {
+            collect(&s.shape, s.clip_rect, id, &mut found);
+        }
+        found
+    }
+
+    #[test]
+    fn native_layer_thumbnail_version_map_reuses_warm_256_layer_capacity_and_exact_rows() {
+        const COUNT: usize = 256;
+        let gpu = menrva_gpu::Gpu::headless().expect("native thumbnail GPU required");
+        let session = CanvasSession::new(32, 32);
+        let first = session.layers()[0].id;
+        for _ in 1..COUNT {
+            assert_ne!(session.add_layer(), 0, "native layer admission");
+        }
+        // Put the first ID on a visible top row, to test the same numeric ID when another
+        // artwork is opened later. No synthetic LayerVersion or thumbnail is injected.
+        assert!(session.move_layer(first, (COUNT - 1) as u32));
+        let rows = session.layers();
+        assert_eq!(rows.len(), COUNT);
+        assert_eq!(rows[0].id, first);
+        let second = rows[1].id;
+        let wanted = [first, second];
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        assert!(session.select_layer(first));
+        session.set_color(0.85, 0.13, 0.21);
+        assert!(session.fill_layer(first));
+        assert!(session.select_layer(second));
+        session.set_color(0.17, 0.26, 0.91);
+        assert!(session.fill_layer(second));
+        assert!(session.select_layer(first));
+        assert!(session.pick_layer(second));
+        session.set_color(0.06, 0.88, 0.21);
+        let originals = session.layers();
+        let edits = session.edits();
+        assert!(originals[0].current && originals[1].picked);
+        let expected: HashMap<_, _> = session.layer_versions().into_iter().map(|v| (v.id, v.version)).collect();
+        assert_eq!(expected.len(), COUNT);
+        gpu.flush();
+        assert!(session.desktop_thumbnail_work_allowed());
+
+        // Run both actual paths against the same native document in independent native panel
+        // contexts, with identical row/texture code and frame budgets. The legacy test flag
+        // changes only the two former map expressions.
+        let mut former = PanelRun::unshown(std::sync::Arc::clone(&session));
+        former.layers.former_thumbnail_versions = true;
+        let mut reused = PanelRun::unshown(std::sync::Arc::clone(&session));
+        let (mut old_images, mut new_images) = (HashMap::new(), HashMap::new());
+        let mut retained_capacity = 0;
+        for step in 0..12 {
+            let (old, old_work) = version_frame(&mut former);
+            let (new, new_work) = version_frame(&mut reused);
+            assert!(former.layers.thumb_frame.ready && reused.layers.thumb_frame.ready);
+            assert_eq!(former.layers.thumb_frame.versions, expected);
+            assert_eq!(reused.layers.thumb_frame.versions, expected);
+            assert_eq!(old_work.snapshots, 1);
+            assert_eq!(new_work.snapshots, 1);
+            assert_eq!(old_work.entries_loaded, COUNT);
+            assert_eq!(new_work.entries_loaded, COUNT);
+            assert_eq!(old_work.replacements, 1);
+            assert!(old_work.replacement_capacity >= COUNT);
+            assert!(old_work.clones >= 1);
+            assert_eq!(old_work.cloned_entries, old_work.clones * COUNT);
+            assert!(old_work.cloned_capacity >= old_work.cloned_entries);
+            assert_eq!(
+                (
+                    new_work.replacements,
+                    new_work.replacement_capacity,
+                    new_work.clones,
+                    new_work.cloned_entries,
+                    new_work.cloned_capacity
+                ),
+                (0, 0, 0, 0, 0)
+            );
+            assert!(new_work.row_lookups >= COUNT);
+            assert_eq!(new_work.row_values, new_work.row_lookups);
+            assert_eq!(old_work.row_values, old_work.row_lookups);
+            assert_eq!(former.layers.last_rows, reused.layers.last_rows);
+            if step == 0 {
+                assert_eq!(new_work.capacity_before, 0);
+                assert_eq!(new_work.growths, 1);
+                retained_capacity = new_work.capacity_after;
+                assert!(retained_capacity >= COUNT);
+            } else {
+                assert_eq!(
+                    (new_work.capacity_before, new_work.capacity_after, new_work.growths),
+                    (retained_capacity, retained_capacity, 0)
+                );
+            }
+            assert!(former.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            assert!(reused.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            thumbnail_receipts(&former, &old, wanted, &mut old_images);
+            thumbnail_receipts(&reused, &new, wanted, &mut new_images);
+        }
+        // The two actual visible textures were uploaded with the unchanged native source and
+        // sampling path; compare every premultiplied RGBA texel with an independent native read.
+        for id in wanted {
+            assert_eq!(old_images.get(&id), Some(&actual_thumbnail_texels(&session, id)));
+            assert_eq!(new_images.get(&id), old_images.get(&id));
+            assert!(former.layers.list.unwrap().contains(former.row(id).center()));
+            assert!(reused.layers.list.unwrap().contains(reused.row(id).center()));
+        }
+        let old_ids = wanted.map(|id| former.layers.thumbnails[&id].1.id());
+        let new_ids = wanted.map(|id| reused.layers.thumbnails[&id].1.id());
+        let old_versions = wanted.map(|id| former.layers.thumbnails[&id].0);
+        let new_versions = wanted.map(|id| reused.layers.thumbnails[&id].0);
+        assert_eq!(old_versions, new_versions);
+
+        for _ in 0..6 {
+            let (old, old_work) = version_frame(&mut former);
+            let (new, new_work) = version_frame(&mut reused);
+            assert_eq!(new_work.capacity_before, retained_capacity);
+            assert_eq!(new_work.capacity_after, retained_capacity);
+            assert_eq!(
+                (new_work.growths, new_work.replacements, new_work.clones, new_work.cloned_entries),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(old_work.replacements, 1);
+            assert!(old_work.clones >= 1);
+            assert_eq!(old_work.cloned_entries, old_work.clones * COUNT);
+            assert_eq!(former.layers.thumb_frame.versions, reused.layers.thumb_frame.versions);
+            assert_eq!(former.layers.last_rows, reused.layers.last_rows);
+            assert_eq!(former.layers.thumb_frame.attempted, 0);
+            assert_eq!(reused.layers.thumb_frame.attempted, 0);
+            assert_eq!(wanted.map(|id| former.layers.thumbnails[&id].1.id()), old_ids);
+            assert_eq!(wanted.map(|id| reused.layers.thumbnails[&id].1.id()), new_ids);
+            for (a, b) in old_ids.into_iter().zip(new_ids) {
+                assert!(!old.textures_delta.set.contains_key(&a));
+                assert!(!new.textures_delta.set.contains_key(&b));
+                let before = thumbnail_meshes(&old, a);
+                assert!(!before.is_empty(), "actual visible cached texture geometry");
+                assert_eq!(thumbnail_meshes(&new, b), before);
+            }
+        }
+        assert_eq!(session.layers(), originals, "no change to native current/picked layers");
+        assert_eq!(session.edits(), edits, "no change to native document edits");
+
+        // An actual held pen makes the version snapshot unavailable, but the admitted
+        // capacity is retained. Old pictures remain exactly as before, with no retry budget.
+        let at = |x: f32, t: f64| menrva_core::PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            roll: 0.0,
+            time_ms: t,
+        };
+        session.stroke_begin(menrva_core::PointerKind::Stylus, vec![at(60.0, 0.0)]);
+        session.stroke_add(vec![at(100.0, 8.0)]);
+        assert!(!session.desktop_thumbnail_work_allowed(), "actual active pen");
+        for run in [&mut former, &mut reused] {
+            let (_, work) = version_frame(run);
+            assert!(!run.layers.thumb_frame.ready);
+            assert!(run.layers.thumb_frame.versions.is_empty());
+            assert_eq!(work.snapshots, 0);
+            assert_eq!(work.row_values, 0);
+            assert_eq!(run.layers.thumb_frame.attempted, 0);
+            assert_eq!(wanted.map(|id| run.layers.thumbnails[&id].0), old_versions);
+        }
+        assert_eq!(reused.layers.thumb_frame.versions.capacity(), retained_capacity);
+        session.stroke_end(vec![at(140.0, 16.0)]);
+
+        // Drive the native canvas owner to finish exactly as the regular screen would; do not
+        // call a thumbnail read while its pen work is still pending.
+        use menrva_gpu::wgpu;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native thumbnail version owner completion"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        while Instant::now() < until {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+            let (out, _) = version_frame(&mut reused);
+            thumbnail_receipts(&reused, &out, wanted, &mut new_images);
+            assert!(reused.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            if reused.layers.thumb_frame.ready && reused.layers.thumbnails[&first].0 != new_versions[0] {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(reused.layers.thumb_frame.ready);
+        assert_ne!(reused.layers.thumbnails[&first].0, new_versions[0]);
+        assert_eq!(reused.layers.thumb_frame.versions.capacity(), retained_capacity);
+        assert_eq!(new_images[&first], actual_thumbnail_texels(&session, first));
+        assert_ne!(new_images[&first], old_images[&first], "real post-pen thumbnail differs");
+
+        // Shrinking the same live document reuses storage, not its historical entries.
+        let gone = originals.last().unwrap().id;
+        assert_ne!(gone, first);
+        assert!(session.delete_layer(gone));
+        assert_eq!(session.layer_versions().len(), COUNT - 1);
+        gpu.flush();
+        let (_, shrunk) = version_frame(&mut reused);
+        assert!(reused.layers.thumb_frame.ready);
+        assert_eq!(shrunk.entries_loaded, COUNT - 1);
+        assert_eq!(shrunk.capacity_before, retained_capacity);
+        assert_eq!(shrunk.capacity_after, retained_capacity);
+        assert!(!reused.layers.thumb_frame.versions.contains_key(&gone));
+        assert!(!reused.layers.thumbnails.contains_key(&gone));
+
+        // Gallery/new artwork changes the actual session and calls Layers::forget. It must
+        // clear the former map allocation and cached textures even if numeric layer IDs overlap.
+        let replacement = CanvasSession::new(32, 32);
+        assert_eq!(replacement.layers()[0].id, first);
+        replacement.use_gpu(gpu.clone());
+        replacement.show_in(200, 200);
+        replacement.set_color(0.9, 0.76, 0.17);
+        assert!(replacement.fill_layer(first));
+        let replacement_versions = replacement.layer_versions();
+        gpu.flush();
+        assert!(replacement.desktop_thumbnail_work_allowed());
+        let retired = reused.layers.thumbnails[&first].1.id();
+        reused.layers.forget();
+        reused.session = replacement;
+        assert!(reused.layers.thumbnails.is_empty());
+        assert_eq!(reused.layers.thumb_frame.versions.capacity(), 0);
+        let mut other_images = HashMap::new();
+        for _ in 0..12 {
+            let (out, _) = version_frame(&mut reused);
+            thumbnail_receipts(&reused, &out, wanted, &mut other_images);
+            if other_images.contains_key(&first) {
+                break;
+            }
+        }
+        assert_eq!(reused.layers.thumb_frame.versions.len(), 1);
+        assert_eq!(reused.layers.thumb_frame.versions.get(&first).copied(), Some(replacement_versions[0].version));
+        assert_ne!(reused.layers.thumbnails[&first].1.id(), retired);
+        assert_eq!(other_images[&first], actual_thumbnail_texels(&reused.session, first));
+        assert_ne!(other_images[&first], new_images[&first]);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE LAYER THUMBNAIL VERSION CAPACITY 256 WARM ROWS AND OWNER EXECUTED");
     }
 
     #[test]
