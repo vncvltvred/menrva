@@ -3912,7 +3912,7 @@ impl GalleryArtworkMarker {
         let path = dir.path.join(ARTWORK_FILE);
         let stamp = DuplicateStamp::read(&path)?;
         if stamp.directory {
-            return Err(duplicate_error("published artwork marker is not a regular file"));
+            return Err(duplicate_error("published artwork marker is not a regular file")); // i18n: literal — internal custody diagnostic
         }
         let file: fs::File = {
             #[cfg(unix)]
@@ -3931,7 +3931,7 @@ impl GalleryArtworkMarker {
                 fs::File::options().read(true).custom_flags(0x0020_0000).open(&path)?
             }
             #[cfg(not(any(unix, windows)))]
-            return Err(duplicate_error("published artwork marker identity unavailable"));
+            return Err(duplicate_error("published artwork marker identity unavailable")); // i18n: literal — internal custody diagnostic
         };
         let marker = Self {
             #[cfg(windows)]
@@ -3946,11 +3946,11 @@ impl GalleryArtworkMarker {
 
     fn verify_at(&self, path: &Path) -> std::io::Result<()> {
         if DuplicateStamp::from(self.file.metadata()?)? != self.stamp || DuplicateStamp::read(path)? != self.stamp {
-            return Err(duplicate_error("published artwork marker changed"));
+            return Err(duplicate_error("published artwork marker changed")); // i18n: literal — internal custody diagnostic
         }
         #[cfg(windows)]
         if same_file::Handle::from_path(path)? != self.identity {
-            return Err(duplicate_error("published artwork marker changed"));
+            return Err(duplicate_error("published artwork marker changed")); // i18n: literal — internal custody diagnostic
         }
         Ok(())
     }
@@ -4279,7 +4279,7 @@ impl ArtworkStore {
         })?;
         crate::project::native_backup::verify_earlier_copy(&stage, &capture)?;
         let marker = GalleryArtworkMarker::capture(&stage.member).inspect_err(|_| {
-            stage.retain_uncertain("earlier copy document marker could not be held");
+            stage.retain_uncertain("earlier copy document marker could not be held"); // i18n: literal — internal custody diagnostic
         })?;
         let publication = {
             let _keeping = keeping();
@@ -4299,7 +4299,7 @@ impl ArtworkStore {
             root.verify()?;
             source.verify()?;
             marker.verify_at(&stage.path().join(ARTWORK_FILE)).inspect_err(|_| {
-                stage.retain_uncertain("earlier copy document marker changed before publication");
+                stage.retain_uncertain("earlier copy document marker changed before publication"); // i18n: literal — internal custody diagnostic
             })?;
             let dest = stage
                 .publish(&into, std::ffi::OsStr::new(&name))
