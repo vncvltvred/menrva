@@ -25354,7 +25354,7 @@ fn paced_sample_strokes_make_the_next_piece_ready_while_the_gpu_lays_one() {
     // the previews' canvas made (and its pipelines) first
     let _ = s.brush_preview(0, 0, 530, 162);
     let draw = |each: bool| -> (Vec<Vec<u8>>, f64) {
-        if let Some((canvas, _)) = s.shared.lock().preview.as_mut() {
+        if let Some((canvas, _, _)) = s.shared.lock().preview.as_mut() {
             canvas.pace_each_piece(each);
         }
         let t = std::time::Instant::now();
@@ -25514,7 +25514,7 @@ fn brush_previews_come_out_the_same_paced_or_not() {
             let s = session_on(gpu.clone(), 64, 64);
             // the preview's canvas made, then paced or not
             let _ = s.brush_preview(0, 0, 106, 32);
-            if let Some((canvas, _)) = s.shared.lock().preview.as_mut() {
+            if let Some((canvas, _, _)) = s.shared.lock().preview.as_mut() {
                 canvas.pace(pace);
             }
             let picks: Vec<(String, u32, u32)> = {
@@ -25537,7 +25537,7 @@ fn brush_previews_come_out_the_same_paced_or_not() {
                     .collect()
             };
             assert_eq!(picks.len(), 16);
-            let sent = |s: &CanvasSession| s.shared.lock().preview.as_ref().map_or(0, |(c, _)| c.pieces_sent());
+            let sent = |s: &CanvasSession| s.shared.lock().preview.as_ref().map_or(0, |(c, _, _)| c.pieces_sent());
             picks
                 .into_iter()
                 .map(|(name, set, index)| {
@@ -25700,12 +25700,13 @@ fn previews_beside_frames(gpu: Gpu, window: (u32, u32), scale: f32) -> Option<Pa
     println!("{} ({:?}): a frame alone held the canvas up to {:.1} ms", info.name, info.backend, ms(alone));
     let mut runs = Vec::new();
     for pace in [false, true] {
-        if let Some((canvas, _)) = s.shared.lock().preview.as_mut() {
+        if let Some((canvas, _, _)) = s.shared.lock().preview.as_mut() {
             canvas.pace(pace);
         }
         let drawn = std::sync::Mutex::new(Vec::new());
         let took = std::sync::Mutex::new(Vec::new());
-        let longest_piece = || s.shared.lock().preview.as_mut().map_or(Duration::ZERO, |(c, _)| c.take_paced_longest());
+        let longest_piece =
+            || s.shared.lock().preview.as_mut().map_or(Duration::ZERO, |(c, _, _)| c.take_paced_longest());
         longest_piece();
         let (hold, wait, said, frames) = beside(&|| {
             for &(set, index, name) in &picks {

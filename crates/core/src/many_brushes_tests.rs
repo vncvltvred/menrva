@@ -160,7 +160,7 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
             drawn += 1;
         }
         longest_stroke = longest_stroke.max(one.elapsed().as_millis());
-        if let Some((canvas, _)) = s.shared.lock().preview.as_mut() {
+        if let Some((canvas, _, _)) = s.shared.lock().preview.as_mut() {
             longest_piece = longest_piece.max(canvas.take_paced_longest().as_millis());
             full_kept = full_kept.max(canvas.full_image_bytes() >> 10);
         }

@@ -247,6 +247,39 @@ impl CanvasSession {
 /// Held while a brush's sample stroke is drawn (see [`CanvasSession::brush_preview`]).
 static PREVIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The physical adapter's description identifies compatible packed previews between runs, not
+/// a live device's textures. Compare wgpu's exact device handle here, including two distinct
+/// devices made from the same adapter. A lost device never admits a new read or publication.
+fn preview_device_is_current(st: &crate::State, gpu: &menrva_gpu::Gpu) -> bool {
+    !gpu.is_lost() && st.gpu.as_ref().is_some_and(|current| current.device == gpu.device)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewOwnerPoint {
+    Waiting,
+    DiskDecoded,
+    Drawn,
+    Committing,
+}
+
+#[cfg(test)]
+type PreviewOwnerProbe = Box<dyn FnMut(PreviewOwnerPoint)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static PREVIEW_OWNER_PROBE: std::cell::RefCell<Option<PreviewOwnerProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn preview_owner_point(point: PreviewOwnerPoint) {
+    PREVIEW_OWNER_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe(point);
+        }
+    });
+}
+
 /// Held by the brush studio's ask for its sample stroke while it waits for its turn and draws it
 /// (see [`CanvasSession::studio_preview`]).
 static STUDIO_PREVIEW_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -900,7 +933,7 @@ impl CanvasSession {
         // in the log, what the library held as it closed: a report of the app closed after the
         // library was scrolled a while says whether its strokes were what the memory went to (#526)
         let mb = |bytes: u64| bytes.div_ceil(1 << 20);
-        let (textures, work) = gone.0.as_ref().map_or((0, 0), |(c, _)| (c.texture_bytes(), c.work_buffer_bytes()));
+        let (textures, work) = gone.0.as_ref().map_or((0, 0), |(c, _, _)| (c.texture_bytes(), c.work_buffer_bytes()));
         let pictures = gone.1.iter().filter(|(_, twin)| twin.is_drawn()).count();
         log::info!(
             "the brush library let go of its strokes' canvas ({} MB of textures, {} MB of work on the GPU) and \
@@ -954,7 +987,7 @@ impl CanvasSession {
     #[doc(hidden)]
     pub fn preview_canvas_bytes(&self) -> Option<[u64; 3]> {
         let st = self.shared.lock();
-        let (canvas, _) = st.preview.as_ref()?;
+        let (canvas, _, _) = st.preview.as_ref()?;
         Some([canvas.texture_bytes(), canvas.work_buffer_bytes(), canvas.rule_list_bytes()])
     }
 }
@@ -1214,8 +1247,11 @@ impl CanvasSession {
                 .hooks
                 .clone()
                 .filter(|h| scripted.is_none() && brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
-            (hooks, st.brushes_dir.clone(), st.gpu.clone())
+            (hooks, st.brushes_dir.clone(), st.gpu.clone()?)
         };
+        if gpu.is_lost() {
+            return None;
+        }
         let look = look_key(&brush);
         // Keep plugin previews for the current plugin state. That state only identifies this run.
         let key = hooks.as_ref().map_or(look, |hooks| {
@@ -1224,61 +1260,89 @@ impl CanvasSession {
             (look, Arc::as_ptr(hooks), hooks.generation()).hash(&mut hash);
             hash.finish()
         });
+        // The same renderer namespace for memory and disk. Recovery can retain packed CPU
+        // pictures from a previous adapter; only the current adapter/driver may find its own.
+        // A newly made device on that same adapter may still read valid packed bytes, as a
+        // restart does. Scripted comparison strokes have no cache key.
+        let renderer_key = scripted.is_none().then(|| disk_key(key, &gpu));
         let kept_stroke = || {
-            if scripted.is_some() {
-                return None;
-            }
-            let png = self.shared.lock().drawn_previews.find(key)?;
+            let key = renderer_key?;
+            let png = {
+                let mut st = self.shared.lock();
+                if !preview_device_is_current(&st, &gpu) {
+                    return None;
+                }
+                st.drawn_previews.find(key)?
+            };
             let rgba = unpacked(cw, ch, &png)?;
-            Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) })
+            let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+            preview_device_is_current(&self.shared.lock(), &gpu).then_some(shown)
         };
         if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
+        if !preview_device_is_current(&self.shared.lock(), &gpu) {
+            return None;
+        }
         // drawn in an earlier run (or by another session) on this GPU: kept on disk, and from now
         // on in memory too (one that can't be unpacked is drawn again)
-        let on_disk = brushes
-            .filter(|_| scripted.is_none() && hooks.is_none())
-            .zip(gpu.as_ref())
-            .map(|(dir, gpu)| (dir, disk_key(key, gpu)));
+        let on_disk = brushes.filter(|_| hooks.is_none()).zip(renderer_key);
         if let Some((dir, disk)) = &on_disk
             && let Some(png) = kept_on_disk(dir, *disk)
         {
             match unpacked(cw, ch, &png) {
                 Some(rgba) => {
+                    let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+                    #[cfg(test)]
+                    preview_owner_point(PreviewOwnerPoint::DiskDecoded);
                     let mut st = self.shared.lock();
+                    if !preview_device_is_current(&st, &gpu) {
+                        return None;
+                    }
                     st.drawn_previews.from_disk += 1;
                     if keep {
-                        st.drawn_previews.keep(key, png);
+                        st.drawn_previews.keep(*disk, png);
                     }
-                    drop(st);
-                    return Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) });
+                    return Some(shown);
                 }
-                None => forget_on_disk(dir, *disk),
+                None => {
+                    if !preview_device_is_current(&self.shared.lock(), &gpu) {
+                        return None;
+                    }
+                    forget_on_disk(dir, *disk);
+                }
             }
         }
         // one at a time, on the canvas kept for them: drawn side by side, each took a canvas of its
         // own, its shape and grain arrays made again with it (a library's card asks for a dozen
         // strokes at once); the canvas staying while it waits
         let _pending = PreviewPending::new(&self.shared);
+        #[cfg(test)]
+        preview_owner_point(PreviewOwnerPoint::Waiting);
         let _drawing = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // (drawn meanwhile, by an ask for it made before this one)
         if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
-        if scripted.is_none() {
-            self.shared.lock().drawn_previews.missed += 1;
-        }
-        if let Some(at) = at {
-            self.warm_after(at, on_disk.as_ref().map(|(dir, _)| dir.as_path()));
-        }
-        // what it needs taken under the lock; drawn without it, so painting goes on meanwhile
-        let (gpu, kept) = {
+        // The GPU used for the disk key owns the entire request. A recovery while it waited
+        // cannot substitute its new device or take that new device's preview canvas.
+        let kept = {
             let mut st = self.shared.lock();
-            (st.gpu.clone()?, st.preview.take())
-        };
-        // a device lost draws nothing (and what it draws with can't be made there)
-        if gpu.is_lost() {
+            if !preview_device_is_current(&st, &gpu) {
+                return None;
+            }
+            if scripted.is_none() {
+                st.drawn_previews.missed += 1;
+            }
+            st.preview.take()
+        }
+        .and_then(|(canvas, doc, owner)| (owner == gpu.device).then_some((canvas, doc)));
+        // A preview canvas left from an earlier device is dropped outside the state lock,
+        // never drawn with a different device's queue (including a new offscreen device).
+        if let Some(at) = at {
+            self.warm_after(at, on_disk.as_ref().map(|(dir, _)| dir.as_path()), &gpu);
+        }
+        if !preview_device_is_current(&self.shared.lock(), &gpu) {
             return None;
         }
         // a device short of memory (an old tablet's, the canvas open) lets go of what draws them
@@ -1325,6 +1389,11 @@ impl CanvasSession {
             Ok(drawn) => drawn?,
             Err(e) => return failed(&e.to_string()),
         };
+        #[cfg(test)]
+        preview_owner_point(PreviewOwnerPoint::Drawn);
+        if !preview_device_is_current(&self.shared.lock(), &gpu) {
+            return None;
+        }
         // kept for the next (one drawn meanwhile elsewhere already is), unless memory is short or
         // the artwork's canvas has gone meanwhile; with no more of what its work grew to than a
         // light stroke wants, none of this brush's own images at their size (the next is another
@@ -1334,9 +1403,9 @@ impl CanvasSession {
             canvas.let_go_of_full_images();
             let kept = {
                 let mut st = self.shared.lock();
-                let open = !st.closed;
+                let open = !st.closed && preview_device_is_current(&st, &gpu);
                 if open {
-                    st.preview.get_or_insert((canvas, doc));
+                    st.preview.get_or_insert((canvas, doc, gpu.device.clone()));
                 }
                 open
             };
@@ -1352,18 +1421,34 @@ impl CanvasSession {
         // and on disk for the next run; kept before the next is drawn, so an ask for it that waited
         // its turn finds it rather than drawing it again (the GPU can lay the same work a level
         // apart here and there when other programs work it hard: one brush, two strokes)
-        if keep && scripted.is_none() {
+        let png = if keep && renderer_key.is_some() {
             let (png, shown) = packed(cw, ch, rgba);
             rgba = shown;
-            if let Some(png) = png {
-                if let Some((dir, disk)) = &on_disk {
-                    keep_on_disk_soon(dir, *disk, Arc::clone(&png));
-                }
-                self.shared.lock().drawn_previews.keep(key, png);
+            png
+        } else {
+            None
+        };
+        let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+        #[cfg(test)]
+        preview_owner_point(PreviewOwnerPoint::Committing);
+        {
+            let mut st = self.shared.lock();
+            // A completed readback or encoding does not give the old device publication rights
+            // in a recovered session; this includes unkept and scripted previews' returned bytes.
+            if !preview_device_is_current(&st, &gpu) {
+                return None;
+            }
+            if let (Some(key), Some(png)) = (renderer_key, &png) {
+                st.drawn_previews.keep(key, Arc::clone(png));
             }
         }
+        // The exact successful publication above owns these bytes, captured directory and
+        // originating renderer key; the asynchronous disk write never re-reads the new device.
+        if let (Some((dir, disk)), Some(png)) = (&on_disk, png) {
+            keep_on_disk_soon(dir, *disk, png);
+        }
         drop(_drawing);
-        Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) })
+        Some(shown)
     }
 
     /// The pictures of the brushes after `at` in its set ([`AHEAD`] of them) whose strokes aren't
@@ -1371,34 +1456,44 @@ impl CanvasSession {
     /// on a thread of their own, as twins (see [`preview_twins`]): the library's rows ask for their
     /// strokes one after another, and each waited for its pictures (a quarter of the first
     /// strokes' time) after the one before it was drawn. One such thread at a time.
-    fn warm_after(&self, (set, index): (u32, u32), brushes: Option<&std::path::Path>) {
+    fn warm_after(&self, (set, index): (u32, u32), brushes: Option<&std::path::Path>, gpu: &menrva_gpu::Gpu) {
         use std::sync::atomic::Ordering::SeqCst;
         static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WARMING.swap(true, SeqCst) {
             return;
         }
-        let (next, gpu) = {
+        let next: Vec<menrva_engine::brush::Brush> = {
             let st = self.shared.lock();
-            let next: Vec<menrva_engine::brush::Brush> = st.library.get(set as usize).map_or_else(Vec::new, |s| {
+            if !preview_device_is_current(&st, gpu) {
+                WARMING.store(false, SeqCst);
+                return;
+            }
+            st.library.get(set as usize).map_or_else(Vec::new, |s| {
                 s.brushes.iter().skip(index as usize + 1).take(AHEAD).filter(|b| b.engine.is_none()).cloned().collect()
-            });
-            (next, st.gpu.clone())
-        };
-        // (their looks told without the lock: a few brushes take a millisecond)
-        let looks: Vec<u64> = next.iter().map(crate::drawn_previews::look_key).collect();
-        let on_disk = |look: u64| {
-            brushes.zip(gpu.as_ref()).is_some_and(|(dir, gpu)| {
-                crate::drawn_previews::is_on_disk(dir, crate::drawn_previews::disk_key(look, gpu))
             })
         };
-        let waiting: Vec<bool> = looks.iter().map(|&look| !on_disk(look)).collect();
+        // (their looks told without the lock: a few brushes take a millisecond)
+        let looks: Vec<(u64, u64)> = next
+            .iter()
+            .map(|brush| {
+                let look = crate::drawn_previews::look_key(brush);
+                (look, crate::drawn_previews::disk_key(look, gpu))
+            })
+            .collect();
+        let waiting: Vec<bool> = looks
+            .iter()
+            .map(|&(_, key)| !brushes.is_some_and(|dir| crate::drawn_previews::is_on_disk(dir, key)))
+            .collect();
         let pictures = {
             let mut st = self.shared.lock();
+            if !preview_device_is_current(&st, gpu) {
+                WARMING.store(false, SeqCst);
+                return;
+            }
             let mut pictures = Vec::new();
-            for ((mut brush, look), waiting) in next.into_iter().zip(looks).zip(waiting) {
+            for ((mut brush, (look, key)), waiting) in next.into_iter().zip(looks).zip(waiting) {
                 let shows_own = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels).is_some();
-                if !waiting || shows_own || st.drawn_previews.holds(look) || crate::drawn_previews::has_stock_png(look)
-                {
+                if !waiting || shows_own || st.drawn_previews.holds(key) || crate::drawn_previews::has_stock_png(look) {
                     continue;
                 }
                 preview_twins(&mut st, &mut brush);
@@ -1607,6 +1702,273 @@ mod tests {
     use menrva_engine::brush::Brush;
 
     use crate::CanvasSession;
+
+    /// GPU custody fixtures use two independently created devices (the same adapter is the
+    /// important negative case: a matching persistent disk key does not make their textures
+    /// interchangeable). No real device destruction is needed to exercise the actual recovery
+    /// owner: reopen_after_loss expressly accepts one about to be lost.
+    fn preview_owner_session(name: &str) -> (Arc<CanvasSession>, menrva_gpu::Gpu, menrva_gpu::Gpu, std::path::PathBuf) {
+        let a = menrva_gpu::Gpu::headless().expect("first actual GPU device required");
+        let b = menrva_gpu::Gpu::headless().expect("replacement actual GPU device required");
+        assert_eq!(a.device, a.clone().device);
+        assert_ne!(a.device, b.device);
+        let dir = std::env::temp_dir().join(format!("menrva-preview-owner-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = CanvasSession::new(64, 64);
+        {
+            let mut st = s.shared.lock();
+            st.gpu = Some(a.clone());
+            st.brushes_dir = Some(dir.clone());
+        }
+        (s, a, b, dir)
+    }
+
+    const OWNER_ROW: (u32, u32) = (106, 32);
+
+    fn draw_owner_row(s: &CanvasSession, brush: Brush) -> Option<Vec<u8>> {
+        s.drawn_preview(brush, OWNER_ROW.0, OWNER_ROW.1).map(|shown| shown.rgba)
+    }
+
+    fn hold_owner_preview(
+        s: &Arc<CanvasSession>,
+        brush: Brush,
+        point: super::PreviewOwnerPoint,
+    ) -> (std::thread::JoinHandle<Option<Vec<u8>>>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (reached, ready) = channel();
+        let (resume, go) = channel();
+        let s = Arc::clone(s);
+        let job = std::thread::spawn(move || {
+            let mut held = false;
+            super::PREVIEW_OWNER_PROBE.with(|probe| {
+                *probe.borrow_mut() = Some(Box::new(move |at| {
+                    if at == point && !held {
+                        held = true;
+                        reached.send(()).unwrap();
+                        go.recv_timeout(Duration::from_secs(60)).unwrap();
+                    }
+                }))
+            });
+            let shown = draw_owner_row(&s, brush);
+            super::PREVIEW_OWNER_PROBE.with(|probe| *probe.borrow_mut() = None);
+            shown
+        });
+        (job, ready, resume)
+    }
+
+    fn owner_preview_canvas(
+        gpu: &menrva_gpu::Gpu,
+    ) -> (Box<menrva_gpu::Canvas>, menrva_engine::document::Document, menrva_gpu::wgpu::Device) {
+        let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        let mut doc = menrva_engine::document::Document::new(cw, ch);
+        doc.background_visible = false;
+        let mut canvas = Box::new(menrva_gpu::Canvas::new(gpu, &doc).expect("actual preview canvas"));
+        canvas.pace(true);
+        (canvas, doc, gpu.device.clone())
+    }
+
+    fn owner_marker() -> (Arc<[u8]>, Vec<u8>) {
+        let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        let rgba = [19u8, 83, 41, 255].repeat((cw * ch) as usize);
+        let (png, rgba) = crate::drawn_previews::packed(cw, ch, rgba);
+        let shown = menrva_engine::preview::fit(&rgba, OWNER_ROW.0, OWNER_ROW.1);
+        (png.unwrap(), shown)
+    }
+
+    fn owner_assert_disk(dir: &std::path::Path, key: u64, rgba: &[u8]) {
+        use crate::drawn_previews::{kept_on_disk, unpacked, written};
+        written();
+        let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        let png = kept_on_disk(dir, key).expect("the accepted renderer's exact kept bytes");
+        assert_eq!(
+            menrva_engine::preview::fit(&unpacked(cw, ch, &png).unwrap(), OWNER_ROW.0, OWNER_ROW.1).as_slice(),
+            rgba
+        );
+    }
+
+    fn owner_cleanup(s: &CanvasSession, dir: &std::path::Path) {
+        s.let_go_of_previews();
+        crate::drawn_previews::written();
+        crate::drawn_previews::forget_listing(dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_brush_preview_waiter_cannot_take_replacement_device_canvas_or_publish_old_key() {
+        use crate::drawn_previews::{disk_key, keep_on_disk, kept_on_disk, look_key, written};
+        use std::time::Duration;
+        let (s, a, b, dir) = preview_owner_session("waiting");
+        let brush = Brush { hardness: 0.53, ..Brush::round_pen() };
+        let look = look_key(&brush);
+        let old_key = disk_key(look, &a);
+        let new_key = disk_key(look, &b);
+        assert_eq!(old_key, new_key, "same renderer, distinct live device handles required");
+        let sentinel_key = disk_key(look ^ 0xc47a_4b29_b8e1_7395, &a);
+        let (marker, _) = owner_marker();
+        assert_ne!(sentinel_key, old_key);
+        assert_ne!(sentinel_key, new_key);
+        keep_on_disk(&dir, sentinel_key, &marker);
+        // The global draw turn stays held while the worker captures its old disk/device owner.
+        let turn = super::PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (job, ready, resume) = hold_owner_preview(&s, brush.clone(), super::PreviewOwnerPoint::Waiting);
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(s.shared.previews_pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+        s.shared.reopen_after_loss(b.clone()).unwrap();
+        let fresh = owner_preview_canvas(&b);
+        let fresh_id = fresh.0.id();
+        s.shared.lock().preview = Some(fresh);
+        resume.send(()).unwrap();
+        drop(turn);
+        assert!(job.join().unwrap().is_none(), "an old waiter cannot draw on the replacement");
+        {
+            let st = s.shared.lock();
+            let (canvas, _, device) = st.preview.as_ref().unwrap();
+            assert_eq!(canvas.id(), fresh_id);
+            assert_eq!(device, &b.device);
+            assert_eq!(st.drawn_previews.held(), (0, 0));
+            assert_eq!(st.drawn_previews.missed, 0, "no old draw admitted");
+        }
+        written();
+        assert!(kept_on_disk(&dir, old_key).is_none());
+        assert!(kept_on_disk(&dir, new_key).is_none());
+        assert_eq!(kept_on_disk(&dir, sentinel_key).unwrap().as_ref(), marker.as_ref());
+        // A new request on B takes B's own valid canvas; same GPU adapter does not invalidate
+        // exact accepted CPU pixels merely because its live device handle changed.
+        let accepted = draw_owner_row(&s, brush.clone()).unwrap();
+        assert!(accepted.iter().skip(3).step_by(4).any(|&a| a != 0));
+        assert_eq!(s.shared.lock().preview.as_ref().unwrap().0.id(), fresh_id);
+        owner_assert_disk(&dir, new_key, &accepted);
+        assert_eq!(draw_owner_row(&s, brush).unwrap(), accepted);
+        assert_eq!(kept_on_disk(&dir, sentinel_key).unwrap().as_ref(), marker.as_ref());
+        assert_eq!((a.errors(), b.errors()), (0, 0));
+        owner_cleanup(&s, &dir);
+    }
+
+    #[test]
+    fn native_brush_preview_recovery_after_actual_draw_or_encoding_refuses_old_publication() {
+        use crate::drawn_previews::{disk_key, kept_on_disk, look_key, written};
+        use std::time::Duration;
+        for (name, point) in
+            [("drawn", super::PreviewOwnerPoint::Drawn), ("encoded", super::PreviewOwnerPoint::Committing)]
+        {
+            let (s, a, b, dir) = preview_owner_session(name);
+            let brush = Brush { hardness: 0.61, ..Brush::round_pen() };
+            let old_key = disk_key(look_key(&brush), &a);
+            let new_key = disk_key(look_key(&brush), &b);
+            // The actual renderer/readback, and then separately actual packing and fitted pixels,
+            // reach their publication boundary before recovery changes the live device.
+            let (job, ready, resume) = hold_owner_preview(&s, brush.clone(), point);
+            ready.recv_timeout(Duration::from_secs(60)).unwrap();
+            if point == super::PreviewOwnerPoint::Committing {
+                let st = s.shared.lock();
+                assert_eq!(&st.preview.as_ref().unwrap().2, &a.device);
+                assert_eq!(st.drawn_previews.held(), (0, 0));
+            }
+            s.shared.reopen_after_loss(b.clone()).unwrap();
+            resume.send(()).unwrap();
+            assert!(job.join().unwrap().is_none(), "{name}: old result refused");
+            {
+                let st = s.shared.lock();
+                assert!(st.preview.is_none(), "{name}: no old device canvas installed");
+                assert_eq!(st.drawn_previews.held(), (0, 0), "{name}: no old PNG");
+                assert_eq!(&st.gpu.as_ref().unwrap().device, &b.device);
+            }
+            written();
+            assert!(kept_on_disk(&dir, old_key).is_none());
+            assert!(kept_on_disk(&dir, new_key).is_none());
+            let accepted = draw_owner_row(&s, brush.clone()).unwrap();
+            assert!(accepted.iter().skip(3).step_by(4).any(|&a| a != 0));
+            assert_eq!(&s.shared.lock().preview.as_ref().unwrap().2, &b.device);
+            owner_assert_disk(&dir, new_key, &accepted);
+            assert_eq!(draw_owner_row(&s, brush).unwrap(), accepted);
+            assert_eq!((a.errors(), b.errors()), (0, 0));
+            owner_cleanup(&s, &dir);
+        }
+    }
+
+    #[test]
+    fn native_brush_preview_disk_read_cannot_publish_to_recovered_owner_and_preserves_existing_png() {
+        use crate::drawn_previews::{disk_key, keep_on_disk, kept_on_disk, look_key};
+        use std::time::Duration;
+        let (s, a, b, dir) = preview_owner_session("disk");
+        let brush = Brush { hardness: 0.72, ..Brush::round_pen() };
+        let old_key = disk_key(look_key(&brush), &a);
+        let new_key = disk_key(look_key(&brush), &b);
+        let (png, expected) = owner_marker();
+        keep_on_disk(&dir, old_key, &png);
+        let (job, ready, resume) = hold_owner_preview(&s, brush.clone(), super::PreviewOwnerPoint::DiskDecoded);
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        s.shared.reopen_after_loss(b.clone()).unwrap();
+        resume.send(()).unwrap();
+        assert!(job.join().unwrap().is_none(), "already decoded old-device PNG is not the new owner's answer");
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.drawn_previews.from_disk, 0);
+            assert_eq!(st.drawn_previews.held(), (0, 0));
+            assert!(st.preview.is_none());
+        }
+        assert_eq!(kept_on_disk(&dir, old_key).unwrap().as_ref(), png.as_ref());
+        // Whether the hardware test runner supplies another adapter or another device of the
+        // same adapter, its new request reads precisely that renderer's valid PNG.
+        if old_key != new_key {
+            keep_on_disk(&dir, new_key, &png);
+        }
+        assert_eq!(draw_owner_row(&s, brush.clone()).unwrap(), expected);
+        assert_eq!(draw_owner_row(&s, brush).unwrap(), expected);
+        {
+            let st = s.shared.lock();
+            assert_eq!((st.drawn_previews.found, st.drawn_previews.missed, st.drawn_previews.from_disk), (1, 0, 1));
+            assert!(st.preview.is_none());
+        }
+        assert_eq!(kept_on_disk(&dir, old_key).unwrap().as_ref(), png.as_ref());
+        assert_eq!(kept_on_disk(&dir, new_key).unwrap().as_ref(), png.as_ref());
+        owner_cleanup(&s, &dir);
+    }
+
+    #[test]
+    fn native_brush_preview_foreign_kept_canvas_is_not_reused_and_renderer_bytes_are_separated() {
+        use crate::drawn_previews::{disk_key, disk_key_on, look_key};
+        let (s, a, b, dir) = preview_owner_session("foreign");
+        // Keep the old preview physically resident until the foreign-device take is exercised.
+        let _pending = super::PreviewPending::new(&s.shared);
+        let brush = Brush { hardness: 0.82, ..Brush::round_pen() };
+        let other = Brush { hardness: 0.22, ..Brush::round_pen() };
+        let raw = look_key(&other);
+        let other_renderer = disk_key_on(raw, "independent alternate renderer namespace in the fixture");
+        let b_key = disk_key(raw, &b);
+        assert_ne!(other_renderer, b_key);
+        let (marker, wrong) = owner_marker();
+        let old_bytes = draw_owner_row(&s, brush.clone()).unwrap();
+        let old_canvas = s.shared.lock().preview.as_ref().unwrap().0.id();
+        // draw_without_window also assigns the active GPU for an offscreen read. Independently
+        // of cleanup on replacement, the actual kept canvas carries the device that created it.
+        {
+            let mut st = s.shared.lock();
+            st.gpu = Some(b.clone());
+            st.drawn_previews.keep(other_renderer, Arc::clone(&marker));
+        }
+        if disk_key(look_key(&brush), &a) == disk_key(look_key(&brush), &b) {
+            let drawn = s.shared.lock().drawn_previews.missed;
+            assert_eq!(draw_owner_row(&s, brush).unwrap(), old_bytes);
+            assert_eq!(s.shared.lock().drawn_previews.missed, drawn, "valid same-renderer CPU bytes still kept");
+        }
+        let new_bytes = draw_owner_row(&s, other.clone()).unwrap();
+        assert_ne!(new_bytes, wrong, "an unrelated renderer's PNG is not reused");
+        {
+            let mut st = s.shared.lock();
+            let (canvas, _, owner) = st.preview.as_ref().unwrap();
+            assert_ne!(canvas.id(), old_canvas);
+            assert_eq!(owner, &b.device);
+            // The exact unrelated packed bytes were not overwritten or mistaken for this brush.
+            assert_eq!(st.drawn_previews.find(other_renderer).unwrap().as_ref(), marker.as_ref());
+        }
+        owner_assert_disk(&dir, b_key, &new_bytes);
+        assert_eq!(draw_owner_row(&s, other).unwrap(), new_bytes);
+        assert_eq!((a.errors(), b.errors()), (0, 0));
+        owner_cleanup(&s, &dir);
+    }
 
     /// #558: a chosen brush's pictures drawn in the background (and the next brushes' ahead of
     /// their rows) run on all the cores but two at once, however their drawing shares itself out
