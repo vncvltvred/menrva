@@ -11,6 +11,7 @@ use menrva_core::{
 };
 
 const ROW_HEIGHT: f32 = 44.0;
+const SORT_SALT: &str = "gallery finder sort"; // i18n: literal
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Owner {
@@ -197,6 +198,8 @@ pub(super) struct FinderSearch {
     visible_rows: std::ops::Range<usize>,
     #[cfg(test)]
     drawn_rows: usize,
+    #[cfg(test)]
+    sort_control: Option<Id>,
 }
 
 impl Default for FinderSearch {
@@ -230,6 +233,8 @@ impl Default for FinderSearch {
             visible_rows: 0..0,
             #[cfg(test)]
             drawn_rows: 0,
+            #[cfg(test)]
+            sort_control: None,
         }
     }
 }
@@ -240,6 +245,13 @@ fn row_id(generation: Option<u64>, revision: u64, row: usize) -> Id {
 
 fn query_id() -> Id {
     Id::unique("gallery finder query") // i18n: literal
+}
+
+/// egui 0.37 ComboBox::show_ui_dyn uses the actual containing UI and
+/// IdSalt::new(salt), then maps that widget ID to widget_id.with("popup").
+/// Never close a popup simply because some unrelated popup is open.
+fn sort_control_id(ui: &Ui) -> Id {
+    ui.make_persistent_id(egui::IdSalt::new(SORT_SALT))
 }
 
 fn sort_label(sort: FinderSort) -> &'static str {
@@ -613,7 +625,7 @@ impl FinderSearch {
         let mut changed = false;
         let mut chosen = None;
         let mut refresh_pressed = false;
-        let mut close_pressed = escape;
+        let mut close_pressed = false;
         let mut verify_pressed = false;
         let mut preview_pressed = false;
         let mut preview_cancel_pressed = false;
@@ -655,14 +667,32 @@ impl FinderSearch {
                             changed |= ui.add(egui::TextEdit::singleline(&mut self.width).char_limit(10).desired_width(64.0)).changed();
                             ui.label(tr("Height"));
                             changed |= ui.add(egui::TextEdit::singleline(&mut self.height).char_limit(10).desired_width(64.0)).changed();
+                            if escape {
+                                let own = sort_control_id(ui);
+                                if egui::ComboBox::is_open(ui.ctx(), own) {
+                                    // Escape was consumed once at the top of this pass.
+                                    // Close exactly this combobox's memory owner now; a
+                                    // second layout pass must not close the whole Finder.
+                                    egui::Popup::close_id(ui.ctx(), own.with("popup")); // i18n: literal
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    close_pressed = true;
+                                }
+                            }
                             let before = self.sort;
-                            egui::ComboBox::from_id_salt("gallery finder sort") // i18n: literal
+                            let _combo = egui::ComboBox::from_id_salt(SORT_SALT)
                                 .selected_text(sort_label(self.sort))
                                 .show_ui(ui, |ui| {
                                     for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
                                         ui.selectable_value(&mut self.sort, sort, sort_label(sort));
                                     }
                                 });
+                            #[cfg(test)]
+                            {
+                                let actual = _combo.response.id;
+                                assert_eq!(sort_control_id(ui), actual);
+                                self.sort_control = Some(actual);
+                            }
                             changed |= before != self.sort;
                         });
                         if changed {
@@ -907,6 +937,91 @@ mod tests {
         assert_eq!(seen.as_slice(), &[old, old, latest, latest, latest, latest, latest]);
         assert_eq!(contents(&root.0), before);
         println!("FINDER_QUERY_LATEST_REPLACES_RUNNING_EXECUTED");
+    }
+
+    #[test]
+    fn native_finder_escape_closes_only_its_actual_sort_popup_before_finder() {
+        let root = Scratch::new("escape-sort-owner");
+        root.artwork("target", "Target", 32);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let unrelated = Id::unique("test unrelated popup"); // i18n: literal
+        let frame = |search: &mut FinderSearch, events, other: bool| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                search.show(ui.ctx(), root.root(), 0);
+                if other {
+                    egui::Popup::new(unrelated, ui.ctx().clone(), egui::pos2(500.0, 250.0), ui.layer_id())
+                        .open_memory(None)
+                        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                        .show(|ui| {
+                            ui.label("another owner's popup"); // i18n: literal
+                        });
+                }
+            });
+            output.textures_delta.clear();
+        };
+        let escape = || {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(&mut search, vec![], false);
+        frame(&mut search, vec![], false);
+        let sort = search.sort_control.unwrap();
+        let at = ctx.read_response(sort).unwrap().rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Real pointer opens the real egui ComboBox; no injection into its owner.
+        frame(&mut search, vec![egui::Event::PointerMoved(at)], false);
+        frame(&mut search, vec![button(true)], false);
+        frame(&mut search, vec![button(false)], false);
+        frame(&mut search, vec![], false);
+        assert!(egui::ComboBox::is_open(&ctx, sort));
+        let generation = search.generation;
+        let revision = search.revision;
+        let index = search.index.as_ref().unwrap().clone();
+        frame(&mut search, escape(), false);
+        assert!(search.is_open());
+        assert!(!egui::ComboBox::is_open(&ctx, sort));
+        assert_eq!(search.generation, generation);
+        assert_eq!(search.revision, revision);
+        assert!(Arc::ptr_eq(search.index.as_ref().unwrap(), &index));
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.sort, FinderSort::GalleryOrder);
+        frame(&mut search, vec![], false);
+        frame(&mut search, escape(), false);
+        assert!(!search.is_open());
+
+        // An actual differently owned popup must not masquerade as Finder's
+        // sort menu or be explicitly closed by Finder's Escape action.
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        frame(&mut search, vec![], false);
+        egui::Popup::open_id(&ctx, unrelated);
+        frame(&mut search, vec![], true);
+        assert!(egui::Popup::is_id_open(&ctx, unrelated));
+        assert!(!egui::ComboBox::is_open(&ctx, search.sort_control.unwrap()));
+        frame(&mut search, escape(), true);
+        assert!(!search.is_open());
+        assert!(egui::Popup::is_id_open(&ctx, unrelated));
     }
 
     #[test]
