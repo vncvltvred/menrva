@@ -164,6 +164,7 @@ fn with_other_runs(
     file: &std::path::Path,
     held: &(Vec<Palette>, usize),
     ours: &(Vec<Palette>, usize),
+    front: bool,
 ) -> std::io::Result<String> {
     let theirs = match storage::read_soon(|| read_file(file)) {
         Ok(theirs) => theirs,
@@ -175,6 +176,19 @@ fn with_other_runs(
             return Ok(palette::write_store(&ours.0, ours.1));
         }
     };
+    if front {
+        // Merge unrelated changes in the preceding list before inserting this exact new row.
+        // Matching by value after merging could select a different intentional duplicate.
+        let Some((created, tail)) = ours.0.split_first() else {
+            return Err(io::Error::other("missing newly inserted palette")); // i18n: literal — private I/O diagnosis.
+        };
+        if &theirs == held {
+            return Ok(palette::write_store(&ours.0, 0));
+        }
+        let (mut merged, _) = merge_palette_lists(held, &(tail.to_vec(), 0), &theirs);
+        merged.insert(0, created.clone());
+        return Ok(palette::write_store(&merged, 0));
+    }
     let (all, default) = merge_palette_lists(held, ours, &theirs);
     Ok(palette::write_store(&all, default))
 }
@@ -361,10 +375,19 @@ struct PaletteWriteState {
     study_pending: bool,
 }
 
+/// One exact decoded palette, belonging to the preparing store until it is
+/// committed once or dropped. Preparation does not change the palette list.
+#[derive(uniffi::Object)]
+pub struct PreparedPalette {
+    owner: Arc<()>,
+    palette: Mutex<Option<Palette>>,
+}
+
 /// The palettes and which one is the default.
 #[derive(uniffi::Object)]
 pub struct Palettes {
     file: Option<PathBuf>,
+    preparation_owner: Arc<()>,
     kept: Mutex<(Vec<Palette>, usize)>,
     /// What was kept as the file was last read or written: another run of the app (two windows on a
     /// computer) may have changed it since ([`merged_lists`]).
@@ -404,6 +427,7 @@ impl Palettes {
         let kept = read.unwrap_or_else(|_| (palette::starters(), 0));
         Arc::new(Palettes {
             file: Some(file),
+            preparation_owner: Arc::new(()),
             held: Mutex::new(kept.clone()),
             kept: Mutex::new(kept),
             failure: Mutex::default(),
@@ -440,6 +464,16 @@ impl Palettes {
     /// A new empty palette at the end.
     pub fn add(&self) {
         self.change(|p, _| p.push(Palette::empty(tr("Untitled Palette"))));
+    }
+
+    /// Mini's new named empty palette, inserted and selected in one transaction.
+    pub fn add_named_first(&self, name: String) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        self.insert_first(Palette::empty(name));
+        true
     }
 
     /// Our example palettes back, those missing added at the end.
@@ -547,14 +581,36 @@ impl Palettes {
     /// A palette file (ours, or another program's colour swatch or swatch exchange file) added at
     /// the end; false if it isn't one.
     pub fn import_file(&self, bytes: Vec<u8>, file_name: Option<String>) -> bool {
-        let read = palette::read_swatches(&bytes).or_else(|| palette::read_other(&bytes, file_name.as_deref()));
-        match read {
+        match imported_palette(&bytes, file_name.as_deref()) {
             Some(p) => {
                 self.change(|list, _| list.push(p));
                 true
             }
             None => false,
         }
+    }
+
+    /// Decode a palette off the UI thread without mutating any row or choosing a default.
+    pub fn prepare_palette_file(&self, bytes: Vec<u8>, file_name: Option<String>) -> Option<Arc<PreparedPalette>> {
+        Some(self.prepare(imported_palette(&bytes, file_name.as_deref())?))
+    }
+
+    /// Extract a picture's colours using the existing palette rule, without mutating the store.
+    pub fn prepare_palette_argb(&self, argb: Vec<u8>) -> Option<Arc<PreparedPalette>> {
+        Some(self.prepare(picture_palette(argb.as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p)))?))
+    }
+
+    /// Commit the actual prepared row at the front and choose it, without a later index lookup.
+    /// False for a token from another owner, or one already consumed, with neither list changed.
+    pub fn commit_prepared_first(&self, prepared: Arc<PreparedPalette>) -> bool {
+        if !Arc::ptr_eq(&self.preparation_owner, &prepared.owner) {
+            return false;
+        }
+        let Some(palette) = prepared.palette.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return false;
+        };
+        self.insert_first(palette);
+        true
     }
 
     /// Palette `index` as a swatches file, to share.
@@ -850,14 +906,40 @@ impl Palettes {
     }
 
     fn add_picture_colours(&self, pixels: impl Iterator<Item = u32>) -> bool {
-        let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
-        let colours = palette::main_colours(&opaque, palette::SLOTS);
-        if colours.is_empty() {
-            return false;
-        }
-        self.change(|p, _| p.push(Palette::new(tr("Palette from image"), colours.into_iter().map(Some))));
+        let Some(palette) = picture_palette(pixels) else { return false };
+        self.change(|p, _| p.push(palette));
         true
     }
+
+    fn prepare(&self, palette: Palette) -> Arc<PreparedPalette> {
+        Arc::new(PreparedPalette { owner: Arc::clone(&self.preparation_owner), palette: Mutex::new(Some(palette)) })
+    }
+
+    fn insert_first(&self, palette: Palette) {
+        let _ = self.change_if_with_mode(
+            |list, default| {
+                list.insert(0, palette);
+                *default = 0;
+                true
+            },
+            false,
+            true,
+            write_palette_file,
+        );
+    }
+}
+
+fn imported_palette(bytes: &[u8], file_name: Option<&str>) -> Option<Palette> {
+    palette::read_swatches(bytes).or_else(|| palette::read_other(bytes, file_name))
+}
+
+fn picture_palette(pixels: impl Iterator<Item = u32>) -> Option<Palette> {
+    let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
+    let colours = palette::main_colours(&opaque, palette::SLOTS);
+    if colours.is_empty() {
+        return None;
+    }
+    Some(Palette::new(tr("Palette from image"), colours.into_iter().map(Some)))
 }
 
 /// A plain name for a colour (0xRRGGBB), as a palette's cards show it: a grey by its lightness, or
@@ -930,6 +1012,7 @@ impl Palettes {
     pub(crate) fn in_memory() -> Arc<Palettes> {
         Arc::new(Palettes {
             file: None,
+            preparation_owner: Arc::new(()),
             kept: Mutex::new((palette::starters(), 0)),
             held: Mutex::default(),
             failure: Mutex::default(),
@@ -1001,7 +1084,7 @@ impl Palettes {
     /// staged pages must not suppress an outstanding write.
     fn change_study_if(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool) -> PaletteSaveStatus {
         self.read_again();
-        self.change_if_with_mode(f, true, write_palette_file)
+        self.change_if_with_mode(f, true, false, write_palette_file)
     }
 
     fn change_if_with(
@@ -1009,7 +1092,7 @@ impl Palettes {
         f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
         write: impl FnOnce(&Path, String) -> io::Result<()>,
     ) -> PaletteSaveStatus {
-        self.change_if_with_mode(f, false, write)
+        self.change_if_with_mode(f, false, false, write)
     }
 
     // The same-owner mutation/publication order plus an independent store
@@ -1019,6 +1102,7 @@ impl Palettes {
         &self,
         f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
         retry: bool,
+        front: bool,
         write: impl FnOnce(&Path, String) -> io::Result<()>,
     ) -> PaletteSaveStatus {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -1039,7 +1123,7 @@ impl Palettes {
             if self.unread.load(Relaxed) && storage::holds_something(file) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            with_other_runs(file, &held, &ours).and_then(|text| write(file, text))
+            with_other_runs(file, &held, &ours, front).and_then(|text| write(file, text))
         })();
         let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         match written {
@@ -1218,6 +1302,81 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ))
+    }
+
+    fn miniature_swatches(name: &str, rgb: u32) -> Vec<u8> {
+        palette::write_swatches(&Palette::new(name, [Some(rgb)]), &crate::layers::srgb_profile())
+    }
+
+    #[test]
+    fn native_mini_prepared_palette_commits_exact_row_once_and_keeps_intentional_duplicates() {
+        let owner = Palettes::in_memory();
+        let foreign = Palettes::in_memory();
+        let original = owner.list();
+        let a = miniature_swatches("A", 0xAABBCC);
+        let b = miniature_swatches("B", 0x003355);
+        let older = owner.prepare_palette_file(a.clone(), None).unwrap();
+        let newer = owner.prepare_palette_file(b, None).unwrap();
+        assert_eq!(owner.list(), original);
+        assert!(!foreign.commit_prepared_first(Arc::clone(&older)));
+        assert_eq!(foreign.list(), original);
+        assert!(owner.add_named_first("Manual".into()));
+        assert!(owner.commit_prepared_first(newer));
+        assert_eq!((owner.list()[0].name.as_str(), owner.default_palette()), ("B", 0));
+        // A legacy append from another accepted operation must not be mistaken for the
+        // delayed import's own row.
+        assert!(owner.import_file(miniature_swatches("Append", 0xAA0000), None));
+        assert!(owner.commit_prepared_first(Arc::clone(&older)));
+        let after = owner.list();
+        assert_eq!(after[0].name, "A");
+        assert_eq!(after[0].colors[0], Some(0xAABBCC));
+        assert_eq!(after[1].name, "B");
+        assert_eq!(after[2].name, "Manual");
+        assert_eq!(&after[3..3 + original.len()], &original);
+        assert_eq!(after.last().unwrap().name, "Append");
+        assert_eq!(owner.default_palette(), 0);
+        assert!(!owner.commit_prepared_first(older));
+        assert_eq!(owner.list(), after);
+        // Another deliberate import of identical data is its own token and its own row.
+        assert!(owner.commit_prepared_first(owner.prepare_palette_file(a, None).unwrap()));
+        assert_eq!(&owner.list()[..2], &[after[0].clone(), after[0].clone()]);
+        assert!(owner.prepare_palette_file(vec![1, 2, 3], None).is_none());
+        assert!(owner.prepare_palette_argb(vec![0, 0xAA, 0xBB, 0xCC]).is_none());
+        let visible = owner.prepare_palette_argb(vec![255, 0x11, 0x33, 0x55]).unwrap();
+        assert!(owner.commit_prepared_first(visible));
+        assert_eq!(owner.list()[0].colors[0], Some(0x113355));
+        assert_eq!(owner.default_palette(), 0);
+    }
+
+    #[test]
+    fn native_mini_first_palette_preserves_other_owner_rows_and_default_on_disk() {
+        let dir = palette_test_path("mini-prepared-first");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let first = Palettes::open(file.to_string_lossy().into_owned());
+        let original = first.list();
+        first.choose_default(0);
+        let identical = miniature_swatches("Same", 0xAA3388);
+        let held = first.prepare_palette_file(identical.clone(), None).unwrap();
+        let other = Palettes::open(file.to_string_lossy().into_owned());
+        assert!(other.import_file(identical, None));
+        assert!(other.add_named_first("Foreign front".into()));
+        assert!(first.commit_prepared_first(held));
+        assert_eq!(first.default_palette(), 0);
+        assert!(first.take_failure().is_none());
+        drop(first);
+        drop(other);
+        let reopen = Palettes::open(file.to_string_lossy().into_owned());
+        let list = reopen.list();
+        assert_eq!(list[0].name, "Same");
+        assert_eq!(reopen.default_palette(), 0);
+        assert_eq!(list.len(), original.len() + 3);
+        assert_eq!(list.iter().filter(|p| p.name == "Same").count(), 2);
+        assert_eq!(list.iter().filter(|p| p.name == "Foreign front").count(), 1);
+        for old in original {
+            assert!(list.contains(&old));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

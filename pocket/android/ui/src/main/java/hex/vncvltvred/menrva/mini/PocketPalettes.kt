@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.Palettes
+import hex.vncvltvred.menrva.core.PreparedPalette
 import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.paletteArgb
@@ -108,9 +109,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
 
     /** Create new palette: an empty one named Untitled at the top of the list, made active. */
     fun createNew() {
-        store.add()
-        store.rename((store.list().size - 1).toUInt(), NEW_PALETTE_NAME)
-        madeFirst()
+        if (store.addNamedFirst(NEW_PALETTE_NAME)) madeFirst()
     }
 
     /** Palette [i] named [name] as typed (a blank name keeps the old one); the renaming ends. */
@@ -157,43 +156,54 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
         refresh()
     }
 
+    /** Only preparation runs on IO. The exact one-shot row is inserted and selected on Main
+     * with its refresh; nothing unseen changes the palette indices under another UI action. */
+    private suspend fun addPreparedFirst(read: () -> PreparedPalette?): Boolean {
+        var draft: PreparedPalette? = null
+        try {
+            withContext(Dispatchers.IO) { draft = runCatching { read() }.getOrNull() }
+            val p = draft ?: return false
+            if (!store.commitPreparedFirst(p)) return false
+            madeFirst()
+            return true
+        } finally {
+            draft?.destroy()
+        }
+    }
+
     /** New from file: a palette file (ours, or another program's swatches) as a new palette. */
     fun importFile(uri: Uri) = scope.launch {
-        val read = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching false
-                store.importFile(bytes, fileName(app, uri))
-            }.getOrNull() == true
+        val read = addPreparedFirst {
+            val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@addPreparedFirst null
+            store.preparePaletteFile(bytes, fileName(app, uri))
         }
-        if (read) madeFirst() else say(tr("Palette"), tr("this file isn't one"))
+        if (!read) say(tr("Palette"), tr("this file isn't one"))
     }
 
     /** New from photos: a palette of the picture's main colours. */
     fun fromPicture(uri: Uri) = scope.launch {
-        val read = withContext(Dispatchers.IO) {
-            runCatching {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                val options = BitmapFactory.Options().apply {
-                    inSampleSize = paletteSampleSize(bounds.outWidth, bounds.outHeight)
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                    inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
-                }
-                val bitmap = app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@runCatching false
-                try {
-                    store.addFromArgb(paletteArgb(bitmap))
-                } finally {
-                    bitmap.recycle()
-                }
-            }.getOrNull() == true
+        val read = addPreparedFirst {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = paletteSampleSize(bounds.outWidth, bounds.outHeight)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            }
+            val bitmap = app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@addPreparedFirst null
+            try {
+                store.preparePaletteArgb(paletteArgb(bitmap))
+            } finally {
+                bitmap.recycle()
+            }
         }
-        if (read) madeFirst() else say(tr("Palette"), tr("this picture can't be read"))
+        if (!read) say(tr("Palette"), tr("this picture can't be read"))
     }
 
     /** Create palette from camera: a palette of the photo's main colours. */
     fun fromPhoto(bitmap: Bitmap) = scope.launch {
-        val read = withContext(Dispatchers.IO) { runCatching { store.addFromArgb(paletteArgb(bitmap)) }.getOrNull() == true }
-        if (read) madeFirst() else say(tr("Palette"), tr("this photo has no colours"))
+        val read = addPreparedFirst { store.preparePaletteArgb(paletteArgb(bitmap)) }
+        if (!read) say(tr("Palette"), tr("this photo has no colours"))
     }
 
     /** Palette [i] as a swatches file, handed to the app the user picks. */
@@ -208,10 +218,8 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
         if (file != null) shareFiles(context, listOf(file)) else say(tr("Palette"), tr("couldn't be shared"))
     }
 
-    /** A palette just added (at the end) moves to the top, becomes active, and the list brings it into view. */
+    /** The exact new palette is already first and active; the list brings it into view. */
     private fun madeFirst() {
-        store.movePalette((store.list().size - 1).toUInt(), NEW_PALETTE_PLACE.toUInt())
-        store.chooseDefault(NEW_PALETTE_PLACE.toUInt())
         added = NEW_PALETTE_PLACE
         // the palette whose name is being typed moved down with the others
         renaming = renaming?.plus(1)

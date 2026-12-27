@@ -483,7 +483,9 @@ pub use open_marks::{
     opening_ended_app_said, opening_ended_app_said_after, opening_ended_app_title, opening_ended_run,
     set_open_marks_file,
 };
-pub use palettes::{MunsellPaletteReceipt, PaletteInfo, PaletteNoteDraft, PaletteSaveStatus, Palettes, colour_name};
+pub use palettes::{
+    MunsellPaletteReceipt, PaletteInfo, PaletteNoteDraft, PaletteSaveStatus, Palettes, PreparedPalette, colour_name,
+};
 pub use pick::Pick;
 pub use pickers::{
     disc_picture, disc_pinch_scale, disc_pinch_settle, disc_ring_knob, disc_to_square, disc_to_square_point, disc_zoom,
