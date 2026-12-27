@@ -181,10 +181,11 @@ impl CanvasInfo {
     /// Keeps what was changed: the name and author, and in the artwork's folder the photo and
     /// signature (each in the old one's place only once written whole).
     fn keep(&mut self, session: &CanvasSession) {
-        if !self.name.trim().is_empty() && self.name != self.initial_display_name {
-            session.set_name(self.name.clone());
-        }
-        session.set_author(self.author.clone());
+        // Commit only explicit edits. In particular, an imported author may
+        // exceed today's scalar budget; an unrelated Done must preserve it.
+        let name = (self.name != self.initial_display_name).then(|| self.name.clone());
+        let author = (self.author != self.info.author).then(|| self.author.clone());
+        session.set_canvas_info_text_edits(name, author);
         let Some(dir) = &self.dir else { return };
         if let Some(photo) = &self.new_photo {
             let rgb = image::DynamicImage::ImageRgba8(photo.clone()).to_rgb8();
@@ -380,7 +381,6 @@ impl CanvasInfo {
                 .margin(vec2(0.0, 0.0))
                 .align(if wide { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER })
                 .desired_width(field.width())
-                .char_limit(256)
                 .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
             // Cancel, Import before it on the colour profile page, and Done
             let done = Rect::from_min_size(pos2(screen.right() - 20.0 - 44.0, screen.top() + 20.0), vec2(44.0, 45.0));
@@ -739,7 +739,6 @@ impl CanvasInfo {
             .frame(egui::Frame::NONE)
             .margin(vec2(0.0, 0.0))
             .desired_width(field.width())
-            .char_limit(256)
             .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
         // the signature, drawn over the dashed line
         let sign = Rect::from_min_size(pos2(card.center().x - 200.5, card.top() + 180.0), vec2(401.0, 121.0));
@@ -928,6 +927,79 @@ mod native_profile_proof_tests {
         info.keep(&session);
         assert_eq!(session.name(), "模型: {0}");
         assert_eq!(session.display_name(), "模型: {0}");
+    }
+
+    #[test]
+    fn desktop_canvas_info_preserves_imported_unicode_and_normalizes_only_explicit_edits() {
+        use std::fs;
+
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("menrva-canvas-info-unicode-{}-{tick}.procraft", std::process::id()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let imported_name = format!("  {}  ", "絵".repeat(300));
+        let imported_author = format!("\u{a0}{}  ", "🦉".repeat(300));
+        let doc = menrva_engine::document::Document::new(8, 8);
+        fs::write(
+            &path,
+            menrva_engine::native::write(&menrva_engine::native::Export {
+                document: &doc,
+                pixels: &std::collections::HashMap::new(),
+                composite: &[255; 8 * 8 * 4],
+                thumbnail_png: &[],
+                name: &imported_name,
+                author: &imported_author,
+                strokes: 0,
+                tracked_seconds: 0.,
+                seed: 51,
+                time_lapse: None,
+                reference: None,
+                reference_picture: None,
+                turns: 0,
+            }),
+        )
+        .unwrap();
+        let s = CanvasSession::open_package(path.to_string_lossy().into_owned()).expect("actual imported metadata");
+        let open = || CanvasInfo::new(&s, None, (0, 0), menrva_core::TimeLapseSettings::default());
+        let before = s.edits();
+        assert_eq!(s.name(), imported_name);
+        assert_eq!(s.artwork_info().author, imported_author);
+        open().keep(&s);
+        assert_eq!(s.edits(), before);
+        assert_eq!(s.name(), imported_name);
+        assert_eq!(s.artwork_info().author, imported_author);
+
+        // An explicit title edit delegates the exact trim-first scalar limit.
+        let name = format!("{}🦉", "a".repeat(255));
+        let mut info = open();
+        info.name = format!("  {name}x  ");
+        info.keep(&s);
+        assert_eq!(s.name(), name);
+        assert_eq!(s.artwork_info().author, imported_author);
+
+        // An author-only edit preserves the exact title and the trailing
+        // space included in the first 256 scalars after trimming.
+        let author = format!("{} ", "b".repeat(255));
+        let mut info = open();
+        info.author = format!("  {author}x  ");
+        info.keep(&s);
+        assert_eq!(s.artwork_info().author, author);
+        assert_eq!(s.name(), name);
+        let before = s.edits();
+        open().keep(&s);
+        assert_eq!(s.edits(), before);
+        assert_eq!(s.artwork_info().author, author);
+        let mut info = open();
+        info.author = String::new();
+        info.keep(&s);
+        assert_eq!(s.artwork_info().author, "");
+        assert_eq!(s.name(), name);
     }
 
     #[test]
