@@ -6,6 +6,7 @@
 use menrva_core::tr;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use egui::emath::TSTransform;
@@ -81,6 +82,16 @@ struct Playing {
     due: Option<Instant>,
 }
 
+/// A thumbnail read belongs to one artwork, edit number and exact ordered frame list. Only
+/// the pictures which were not ready are retried while that owner is unchanged.
+struct ThumbRead {
+    owner: Weak<CanvasSession>,
+    edits: u64,
+    frames: Vec<u64>,
+    pending: Vec<u64>,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct AnimationBar {
     /// Whether a plugin draws in-betweens: the frame options offer In-between.
@@ -95,9 +106,9 @@ pub struct AnimationBar {
     colours: Option<(bool, CompactColours)>,
     playing: Option<Playing>,
     track: Track,
-    /// The frames' pictures, and the edits and time they were read at.
+    /// The frames' pictures, and their read/retry owner.
     thumbs: HashMap<u64, TextureHandle>,
-    thumbs_read: Option<(u64, usize, Instant)>,
+    thumbs_read: Option<ThumbRead>,
     /// The frame and how far into its hold the timeline was last left, and its hold's slider held.
     held: (usize, usize),
     holding: bool,
@@ -147,7 +158,7 @@ impl AnimationBar {
         &mut self,
         ctx: &egui::Context,
         look: &mut Look,
-        session: &CanvasSession,
+        session: &Arc<CanvasSession>,
         palettes: &Palettes,
         harmony: HarmonyKind,
     ) -> Option<Said> {
@@ -309,36 +320,71 @@ impl AnimationBar {
     }
 
     /// The frames' pictures read again when the artwork changed (at most every so often).
-    fn read_thumbs(&mut self, ctx: &egui::Context, session: &CanvasSession, frames: &[u64]) {
+    fn read_thumbs(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, frames: &[u64]) {
+        self.read_thumbs_with(ctx, session, frames, Instant::now, |id| session.frame_picture(id, FRAME_THUMB_SIDE));
+    }
+
+    fn read_thumbs_with(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        frames: &[u64],
+        mut clock: impl FnMut() -> Instant,
+        mut picture: impl FnMut(u64) -> FramePicture,
+    ) {
         let edits = session.edits();
-        if let Some((e, n, at)) = self.thumbs_read {
-            if e == edits && n == frames.len() {
+        let now = clock();
+        if self.thumbs_read.as_ref().is_some_and(|read| !std::ptr::eq(read.owner.as_ptr(), Arc::as_ptr(session))) {
+            // Numeric layer IDs can recur in another artwork. Neither its pictures nor its
+            // pending read timer belong to that new owner.
+            self.thumbs.clear();
+            self.thumbs_read = None;
+        }
+        let unchanged =
+            self.thumbs_read.as_ref().is_some_and(|read| read.edits == edits && read.frames.as_slice() == frames);
+        if let Some(read) = &self.thumbs_read {
+            if unchanged && read.pending.is_empty() {
                 return;
             }
-            if at.elapsed() < THUMBS_AGAIN {
-                ctx.request_repaint_after(THUMBS_AGAIN - at.elapsed());
+            let wait = THUMBS_AGAIN.saturating_sub(now.saturating_duration_since(read.at));
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
                 return;
             }
         }
-        self.thumbs.retain(|id, _| frames.contains(id));
-        let mut waiting = false;
-        for &id in frames {
-            match session.frame_picture(id, FRAME_THUMB_SIDE) {
-                FramePicture::Shown { picture: t } => {
-                    let image =
-                        egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-                    self.thumbs
-                        .insert(id, ctx.load_texture(format!("frame {id}"), image, egui::TextureOptions::LINEAR));
-                }
-                FramePicture::Blank => _ = self.thumbs.remove(&id),
-                // none yet (the canvas not made, a stroke still laid): the one shown kept
-                FramePicture::NotYet => waiting = true,
-            }
+        let read = self.thumbs_read.get_or_insert_with(|| ThumbRead {
+            owner: Arc::downgrade(session),
+            edits,
+            frames: Vec::new(),
+            pending: Vec::new(),
+            at: now,
+        });
+        if !unchanged {
+            self.thumbs.retain(|id, _| frames.contains(id));
+            read.edits = edits;
+            read.frames.clear();
+            read.frames.extend_from_slice(frames);
+            read.pending.clear();
+            read.pending.extend_from_slice(frames);
         }
-        // one with none yet read again before long, as though the artwork had changed (#445)
-        let read = if waiting { u64::MAX } else { edits };
-        self.thumbs_read = Some((read, frames.len(), Instant::now()));
-        if waiting {
+        // Retain only unresolved IDs, in frame order. Shown or definitely blank pictures need no
+        // second render/readback/upload until the exact owner changes (#445).
+        let thumbs = &mut self.thumbs;
+        read.pending.retain(|&id| match picture(id) {
+            FramePicture::Shown { picture: t } => {
+                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                thumbs.insert(id, ctx.load_texture(format!("frame {id}"), image, egui::TextureOptions::LINEAR));
+                false
+            }
+            FramePicture::Blank => {
+                thumbs.remove(&id);
+                false
+            }
+            // none yet (the canvas not made, a stroke still laid): the one shown kept
+            FramePicture::NotYet => true,
+        });
+        read.at = clock();
+        if !read.pending.is_empty() {
             ctx.request_repaint_after(THUMBS_AGAIN);
         }
     }
@@ -939,4 +985,243 @@ fn rgb_unit(rgb: u32) -> Vec<f32> {
 fn unit_rgb(v: &[f32]) -> [f32; 3] {
     let at = |i: usize| v.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
     [at(0), at(1), at(2)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Texels = ([usize; 2], Vec<Color32>);
+
+    fn read_at(
+        bar: &mut AnimationBar,
+        ctx: &egui::Context,
+        session: &Arc<CanvasSession>,
+        frames: &[u64],
+        at: Instant,
+        mut source: impl FnMut(u64) -> FramePicture,
+    ) -> (Vec<u64>, egui::FullOutput) {
+        let mut calls = Vec::new();
+        let output = ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+            bar.read_thumbs_with(
+                ui.ctx(),
+                session,
+                frames,
+                || at,
+                |id| {
+                    calls.push(id);
+                    source(id)
+                },
+            );
+        });
+        (calls, output)
+    }
+
+    fn uploaded(bar: &AnimationBar, out: &egui::FullOutput, id: u64) -> Option<Texels> {
+        let texture = bar.thumbs.get(&id)?;
+        let deltas = out.textures_delta.set.get(&texture.id())?;
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas[0].is_whole());
+        assert_eq!(deltas[0].options, egui::TextureOptions::LINEAR);
+        let egui::ImageData::Color(image) = &deltas[0].image;
+        Some((image.size, image.pixels.clone()))
+    }
+
+    fn actual_texels(session: &CanvasSession, id: u64) -> Texels {
+        let FramePicture::Shown { picture } = session.frame_picture(id, FRAME_THUMB_SIDE) else {
+            panic!("native frame picture did not resolve: {id}");
+        };
+        let image =
+            egui::ColorImage::from_rgba_premultiplied([picture.width as usize, picture.height as usize], &picture.rgba);
+        (image.size, image.pixels)
+    }
+
+    #[test]
+    fn native_animation_thumbnail_retry_keeps_exact_resolved_textures_and_blank_frames() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native animation thumbnail GPU required");
+        let session = CanvasSession::new(40, 24);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        assert!(session.set_animation_assist(true));
+        let held = session.animation_frames()[0];
+        let mut plain = vec![held];
+        for (k, (r, g, b)) in [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)].into_iter().enumerate() {
+            let id = if k == 0 {
+                held
+            } else {
+                let id = session.add_frame();
+                assert_ne!(id, 0);
+                plain.push(id);
+                id
+            };
+            assert!(session.select_layer(id));
+            session.set_color(r, g, b);
+            assert!(session.fill_layer(id));
+        }
+        // An actually visible group becomes distinctly Blank when both of its children are hidden.
+        let a = session.add_frame();
+        assert_ne!(a, 0);
+        session.set_color(0.5, 0.3, 0.9);
+        assert!(session.fill_layer(a));
+        let b = session.add_frame();
+        assert_ne!(b, 0);
+        assert!(session.pick_layer(a));
+        let group = session.group_picked();
+        assert_ne!(group, 0);
+        let frames = session.animation_frames();
+        assert_eq!(frames.len(), 4);
+        assert!(frames.contains(&group));
+        gpu.flush();
+
+        let ctx = egui::Context::default();
+        let mut bar = AnimationBar::default();
+        let begin = Instant::now();
+        let native = |id| session.frame_picture(id, FRAME_THUMB_SIDE);
+        let (calls, first) = read_at(&mut bar, &ctx, &session, &frames, begin, native);
+        assert_eq!(calls, frames);
+        assert!(bar.thumbs_read.as_ref().unwrap().pending.is_empty());
+        for &id in &frames {
+            assert_eq!(uploaded(&bar, &first, id), Some(actual_texels(&session, id)));
+        }
+        let prior = bar.thumbs[&held].id();
+        let old_group = bar.thumbs[&group].id();
+        let prior_pixels = actual_texels(&session, held);
+
+        let before = session.edits();
+        assert!(session.select_layer(held));
+        session.set_color(0.1, 0.7, 0.8);
+        assert!(session.fill_layer(held));
+        assert!(session.set_layer_visible(a, false));
+        assert!(session.set_layer_visible(b, false));
+        gpu.flush();
+        assert_ne!(session.edits(), before);
+        let edits = session.edits();
+        assert_eq!(session.animation_frames(), frames);
+        assert_eq!(native(group), FramePicture::Blank);
+        assert_ne!(actual_texels(&session, held), prior_pixels);
+
+        // Deterministically hold precisely one delivery at NotYet while every other actual
+        // native picture (including Blank) runs through the production adapter.
+        let waiting = |id| if id == held { FramePicture::NotYet } else { native(id) };
+        let due = begin + THUMBS_AGAIN;
+        let (early, _) = read_at(&mut bar, &ctx, &session, &frames, due - Duration::from_millis(1), waiting);
+        assert!(early.is_empty());
+        let (fresh, refreshed) = read_at(&mut bar, &ctx, &session, &frames, due, waiting);
+        assert_eq!(fresh, frames);
+        assert_eq!(bar.thumbs_read.as_ref().unwrap().pending, [held]);
+        assert_eq!(bar.thumbs[&held].id(), prior);
+        assert!(uploaded(&bar, &refreshed, held).is_none());
+        assert!(!bar.thumbs.contains_key(&group));
+        assert!(refreshed.textures_delta.free.contains(&old_group));
+        let stable: Vec<_> =
+            plain.iter().copied().filter(|id| *id != held).map(|id| (id, bar.thumbs[&id].id())).collect();
+        for &(id, _) in &stable {
+            assert_eq!(uploaded(&bar, &refreshed, id), Some(actual_texels(&session, id)));
+        }
+
+        for n in 2..=4 {
+            let at = begin + THUMBS_AGAIN * n;
+            let (early, _) = read_at(&mut bar, &ctx, &session, &frames, at - Duration::from_millis(1), waiting);
+            assert!(early.is_empty(), "the 250 ms throttle is still enforced");
+            let (again, out) = read_at(&mut bar, &ctx, &session, &frames, at, waiting);
+            assert_eq!(again, [held], "no other frame is rendered/read back again");
+            assert_eq!(bar.thumbs_read.as_ref().unwrap().pending, [held]);
+            assert_eq!(bar.thumbs[&held].id(), prior);
+            for &(id, texture) in &stable {
+                assert_eq!(bar.thumbs[&id].id(), texture);
+                assert!(uploaded(&bar, &out, id).is_none());
+            }
+            assert!(uploaded(&bar, &out, held).is_none());
+            assert!(!bar.thumbs.contains_key(&group));
+        }
+        let (resolved, out) = read_at(&mut bar, &ctx, &session, &frames, begin + THUMBS_AGAIN * 5, native);
+        assert_eq!(resolved, [held]);
+        assert_eq!(uploaded(&bar, &out, held), Some(actual_texels(&session, held)));
+        assert_ne!(bar.thumbs[&held].id(), prior);
+        assert!(out.textures_delta.free.contains(&prior));
+        assert!(bar.thumbs_read.as_ref().unwrap().pending.is_empty());
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.animation_frames(), frames);
+        for &(id, texture) in &stable {
+            assert_eq!(bar.thumbs[&id].id(), texture);
+            assert!(uploaded(&bar, &out, id).is_none());
+        }
+        let (idle, _) = read_at(&mut bar, &ctx, &session, &frames, begin + THUMBS_AGAIN * 6, native);
+        assert!(idle.is_empty());
+
+        // Real reorder and removal both require a full fresh admission, even if a retry was
+        // pending in the preceding owner. The still-current artwork's old pictures can wait
+        // during the throttle, as before.
+        let mut reordered = frames.clone();
+        // Isolate the exact order comparison from the edit-number comparison as well.
+        reordered.swap(0, 1);
+        let (all, _) = read_at(&mut bar, &ctx, &session, &reordered, begin + THUMBS_AGAIN * 6, waiting);
+        assert_eq!(all, reordered);
+        assert_eq!(bar.thumbs_read.as_ref().unwrap().pending, [held]);
+        let before = session.edits();
+        assert!(session.move_layer(held, 1));
+        let order = session.animation_frames();
+        assert_ne!(order, frames);
+        assert_ne!(session.edits(), before);
+        gpu.flush();
+        let (all, _) = read_at(&mut bar, &ctx, &session, &order, begin + THUMBS_AGAIN * 7, native);
+        assert_eq!(all, order);
+        assert!(bar.thumbs_read.as_ref().unwrap().pending.is_empty());
+        assert!(session.delete_layer(held));
+        let remaining = session.animation_frames();
+        let (all, _) = read_at(&mut bar, &ctx, &session, &remaining, begin + THUMBS_AGAIN * 8, native);
+        assert_eq!(all, remaining);
+        assert!(!bar.thumbs.contains_key(&held));
+        // N=4, 3 held retries plus one resolution: four calls rather than sixteen at the
+        // preceding unchanged revision, and eight redundant uploads of the two ready frames avoided.
+        eprintln!("animation thumbnail stable retry native source: 4 reads vs former 16 (4 frames × 4 retries)");
+    }
+
+    #[test]
+    fn native_animation_thumbnail_retry_refuses_same_ids_from_replacement_owner() {
+        let make = || {
+            let s = CanvasSession::new(24, 24);
+            assert!(s.set_page_assist(true));
+            assert_ne!(s.add_frame(), 0);
+            s
+        };
+        let first = make();
+        let second = make();
+        let ids = first.animation_frames();
+        assert_eq!(ids, second.animation_frames());
+        assert_eq!(first.edits(), second.edits());
+        let held = ids[1];
+        let picture = |id| {
+            if id == held {
+                FramePicture::NotYet
+            } else {
+                FramePicture::Shown {
+                    picture: menrva_core::ThumbnailImage { width: 1, height: 1, rgba: vec![255, 0, 0, 255] },
+                }
+            }
+        };
+        let ctx = egui::Context::default();
+        let mut bar = AnimationBar::default();
+        let now = Instant::now();
+        let strong = Arc::strong_count(&first);
+        let (calls, _) = read_at(&mut bar, &ctx, &first, &ids, now, picture);
+        assert_eq!(calls, ids);
+        let old = bar.thumbs[&ids[0]].id();
+        let weak = Arc::downgrade(&first);
+        assert_eq!(Arc::strong_count(&first), strong, "thumbnail owner does not retain the artwork");
+        drop(first);
+        assert!(weak.upgrade().is_none());
+
+        // Same numeric IDs, same edit number, within the prior owner's throttle. The new
+        // native unopened document gives NotYet for both, never displaying the old texture.
+        let (calls, out) = read_at(&mut bar, &ctx, &second, &ids, now + Duration::from_millis(1), |id| {
+            second.frame_picture(id, FRAME_THUMB_SIDE)
+        });
+        assert_eq!(calls, ids);
+        assert!(bar.thumbs.is_empty());
+        assert!(out.textures_delta.free.contains(&old));
+        let read = bar.thumbs_read.as_ref().unwrap();
+        assert!(std::ptr::eq(read.owner.as_ptr(), Arc::as_ptr(&second)));
+        assert_eq!(read.pending, ids);
+    }
 }
