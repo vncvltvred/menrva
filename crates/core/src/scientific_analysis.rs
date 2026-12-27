@@ -11,6 +11,26 @@ pub mod structure;
 #[cfg(test)]
 mod base_lab_tests;
 
+// The test only observes the capacities of the actual Vec owners in this
+// analysis, not allocator overhead, process RSS or unrelated thread activity.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FirstLevelAllocation {
+    quantile_allocated: usize,
+    quantile_live: usize,
+    retained_report_owners: usize,
+    level_arrays: usize,
+}
+#[cfg(test)]
+std::thread_local! {
+    static FIRST_LEVEL_ALLOCATION: std::cell::Cell<Option<FirstLevelAllocation>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn capacity_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * std::mem::size_of::<T>()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegionSwatch {
     pub rgb: u32,
@@ -326,6 +346,21 @@ fn level_with_mean<const MEAN: bool>(nodes: &[Node], w: usize, h: usize) -> Resu
     }
     let mut luma_edge = vec![0.; nodes.len()];
     let mut chroma_edge = vec![0.; nodes.len()];
+    #[cfg(test)]
+    FIRST_LEVEL_ALLOCATION.with(|probe| {
+        if let Some(mut seen) = probe.get()
+            && seen.level_arrays == 0
+        {
+            // At the first level all five arrays are concurrently resident.
+            // Later pyramid levels cannot overwrite this witness.
+            seen.level_arrays = capacity_bytes(&luminance)
+                + capacity_bytes(&coverage)
+                + capacity_bytes(&chromatic)
+                + capacity_bytes(&luma_edge)
+                + capacity_bytes(&chroma_edge);
+            probe.set(Some(seen));
+        }
+    });
     // Each edge evaluated once, then updates both endpoints. No ghost
     // padding, no false contrast to missing transparent neighbours.
     for yy in 0..h {
@@ -450,6 +485,18 @@ fn analyze_using<const FUSE: bool>(
     encoding: Encoding,
     options: &AnalysisOptions,
 ) -> Result<Report, AnalysisError> {
+    analyze_with_quantile_release::<FUSE, true>(width, height, rgba, encoding, options)
+}
+
+/// RELEASE_EARLY=false is only instantiated by the native ownership comparison
+/// fixture: it keeps precisely the former sample lifetime, with identical math.
+fn analyze_with_quantile_release<const FUSE: bool, const RELEASE_EARLY: bool>(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+) -> Result<Report, AnalysisError> {
     let (sw, w, h, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
     let roi = options.roi;
     let mut nodes = Vec::with_capacity(w * h);
@@ -509,6 +556,28 @@ fn analyze_using<const FUSE: bool>(
     samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let quantiles = [0, 25, 50, 75, 100].map(|p| quantile(&samples, weight, p));
     let included = samples.len() as u32;
+    // Exact ranks and included count are now scalar results; the original
+    // sorted values have no owner in the first level's computation. Return
+    // this allocation before the five level arrays coexist on the heap.
+    #[cfg(test)]
+    let quantile_allocated = capacity_bytes(&samples);
+    let held_samples = if RELEASE_EARLY {
+        drop(samples);
+        None
+    } else {
+        Some(samples) // former lifetime, same-artifact ownership test only
+    };
+    #[cfg(test)]
+    FIRST_LEVEL_ALLOCATION.with(|probe| {
+        if probe.get().is_some() {
+            probe.set(Some(FirstLevelAllocation {
+                quantile_allocated,
+                quantile_live: held_samples.as_ref().map_or(0, capacity_bytes),
+                retained_report_owners: capacity_bytes(&nodes) + capacity_bytes(&band_indices) + capacity_bytes(&bands),
+                level_arrays: 0,
+            }));
+        }
+    });
     let first = if FUSE {
         let (first, measured) = level_with_mean::<true>(&nodes, w, h)?;
         lab_sum = measured;
@@ -534,8 +603,9 @@ fn analyze_using<const FUSE: bool>(
         mean_oklab: lab_sum.map(|v| (v / denom) as f32),
         weight,
     };
-    // Samples are no longer needed as the multiscale level list grows.
-    drop(samples);
+    // The earlier route retained the samples until precisely here; the
+    // production route has already released them before allocating level zero.
+    drop(held_samples);
     let mut levels = vec![first];
     let (mut ww, mut hh) = (w, h);
     while ww > 1 || hh > 1 {

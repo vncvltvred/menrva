@@ -137,6 +137,71 @@ fn scientific_base_lab_one_traversal_bitwise_report_and_summary() {
     );
 }
 
+fn with_first_level_allocation<R>(run: impl FnOnce() -> R) -> (R, FirstLevelAllocation) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIRST_LEVEL_ALLOCATION.with(|probe| probe.set(None));
+        }
+    }
+    FIRST_LEVEL_ALLOCATION.with(|probe| {
+        assert!(probe.get().is_none());
+        probe.set(Some(FirstLevelAllocation::default()));
+    });
+    let _reset = Reset;
+    let value = run();
+    let measured = FIRST_LEVEL_ALLOCATION.with(|probe| probe.get().unwrap());
+    (value, measured)
+}
+
+#[test]
+fn scientific_quantile_owner_released_before_full_resolution_level_arrays() {
+    fn compare(w: u32, h: u32, encoding: Encoding, opaque: bool, alpha: AlphaPolicy) {
+        let bytes = input(w, h, encoding, opaque);
+        let mut options = AnalysisOptions::new(Region { x: 0, y: 0, width: w, height: h });
+        options.alpha = alpha;
+        let saved = bytes.clone();
+        let (new, before_level) = with_first_level_allocation(|| analyze(w, h, &bytes, encoding, &options).unwrap());
+        let (old, old_overlap) = with_first_level_allocation(|| {
+            analyze_with_quantile_release::<true, false>(w, h, &bytes, encoding, &options).unwrap()
+        });
+        // Same actual fused computation in both, including every exact f32 bit,
+        // band index, rank, alpha weighting, edge and pyramid level.
+        exact_report(&new, &old);
+        assert_eq!(bytes, saved);
+        let cells = (w * h) as usize;
+        assert!(before_level.quantile_allocated >= cells * std::mem::size_of::<(f64, u64)>());
+        assert_eq!(before_level.quantile_allocated, old_overlap.quantile_allocated);
+        assert_eq!(before_level.quantile_live, 0);
+        assert_eq!(old_overlap.quantile_live, old_overlap.quantile_allocated);
+        assert_eq!(before_level.retained_report_owners, old_overlap.retained_report_owners);
+        assert_eq!(before_level.level_arrays, old_overlap.level_arrays);
+        assert!(
+            before_level.level_arrays >= cells * (4 * std::mem::size_of::<f32>() + std::mem::size_of::<[f64; 2]>())
+        );
+        let first_level_bytes = |a: FirstLevelAllocation| a.quantile_live + a.retained_report_owners + a.level_arrays;
+        assert_eq!(first_level_bytes(old_overlap) - first_level_bytes(before_level), before_level.quantile_allocated);
+        if (w, h) == (512, 512) {
+            assert_eq!(new.included, 512 * 512);
+            assert_eq!(std::mem::size_of::<(f64, u64)>(), 16);
+            assert!(before_level.quantile_allocated >= 4 * 1024 * 1024);
+        }
+        eprintln!(
+            "SCIENTIFIC FIRST LEVEL scoped Vec capacities {}×{}: actual sampled buffer released {} bytes, concurrent former {} / released {}",
+            w,
+            h,
+            before_level.quantile_allocated,
+            first_level_bytes(old_overlap),
+            first_level_bytes(before_level)
+        );
+    }
+    // Maximum full resolution and odd, partially transparent real source ROIs.
+    // No allocator replacement or timing assertion; measure these live owners only.
+    compare(512, 512, Encoding::SrgbStraightRgba8, true, AlphaPolicy::ExcludeTransparent);
+    compare(17, 13, Encoding::SrgbPremultipliedRgba8, false, AlphaPolicy::ExcludeTransparent);
+    compare(17, 13, Encoding::SrgbPremultipliedRgba8, false, AlphaPolicy::CompositeOnNeutral(127));
+}
+
 #[test]
 fn scientific_base_lab_preserves_exact_refusals_before_any_result() {
     let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: 2, height: 1 });
