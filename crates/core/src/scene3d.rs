@@ -76,9 +76,12 @@ const MOST_TEXTURE_SIZE: u32 = 4096;
 pub(crate) type Pixels = Vec<(LayerId, Opened)>;
 
 impl CanvasSession {
-    /// [`CanvasSession::model_texture_files`] for the texture sets and channels `wanted` takes.
-    fn texture_files(&self, wanted: impl Fn(usize, u32) -> bool) -> Vec<ModelTextureFile> {
+    /// Original source maps for the requested owners, and the optional OBJ tint admitted by
+    /// the material and destination encoding. Raw file callers still receive the original bytes.
+    fn texture_files(&self, wanted: impl Fn(usize, u32) -> bool) -> Vec<(ModelTextureFile, Option<[f32; 3]>)> {
         let mut st = self.shared.lock();
+        let srgb = |d: &Document| d.profile == menrva_engine::profile::Profile::Srgb && d.icc.is_none();
+        let active_srgb = srgb(&st.doc);
         let Some(scene) = st.scene.as_mut() else { return Vec::new() };
         let picked = std::mem::take(&mut scene.picked);
         let zip = (scene.source.extension == "usdz")
@@ -91,6 +94,12 @@ impl CanvasSession {
         let mut out = Vec::new();
         for (set, part) in scene.mesh.parts.iter().enumerate() {
             let Some(m) = scene.mesh.materials.iter().find(|m| m.name == part.material) else { continue };
+            let set_srgb = if set == scene.current && scene.channel == 0 {
+                active_srgb
+            } else {
+                scene.sets.get(set).and_then(Option::as_ref).is_some_and(|s| srgb(&s.doc))
+            };
+            let tint = if scene.source.extension == "obj" && set_srgb { m.obj_diffuse_tint } else { None };
             let maps = [
                 (0, m.color_map.as_deref(), None),
                 (1, m.roughness_map.as_deref(), m.roughness_component),
@@ -103,12 +112,15 @@ impl CanvasSession {
                     continue;
                 }
                 let Some(bytes) = map.and_then(found) else { continue };
-                out.push(ModelTextureFile {
-                    texture_set: u32::try_from(set).unwrap_or(0),
-                    channel,
-                    component: component.and_then(|c| i32::try_from(c).ok()).unwrap_or(-1),
-                    bytes,
-                });
+                out.push((
+                    ModelTextureFile {
+                        texture_set: u32::try_from(set).unwrap_or(0),
+                        channel,
+                        component: component.and_then(|c| i32::try_from(c).ok()).unwrap_or(-1),
+                        bytes,
+                    },
+                    if channel == 0 { tint } else { None },
+                ));
             }
         }
         out
@@ -118,32 +130,72 @@ impl CanvasSession {
     fn load_textures(&self, wanted: impl Fn(usize, u32) -> bool) -> u32 {
         let Some(side) = self.model_info().map(|m| m.texture_size) else { return 0 };
         let mut loaded = 0;
-        for f in self.texture_files(wanted) {
+        for (f, tint) in self.texture_files(wanted) {
             let Ok(decoded) = image::load_from_memory(&f.bytes) else { continue };
+            let tint = tint.filter(|&t| {
+                t != [1.0; 3]
+                    && matches!(decoded.color(), image::ColorType::Rgb8 | image::ColorType::Rgba8)
+                    && crate::tagged_png::model_colour_srgb_png(&f.bytes)
+            });
             let picture = decoded.to_rgba8();
             let mut picture = if picture.dimensions() == (side, side) {
                 picture
             } else {
                 image::imageops::resize(&picture, side, side, image::imageops::FilterType::Triangle)
             };
-            for px in picture.pixels_mut() {
-                let [r, g, b, a] = px.0;
-                px.0 = match usize::try_from(f.component).ok().and_then(|c| px.0.get(c).copied()) {
-                    // one component, as grey
-                    Some(v) => [v, v, v, 255],
-                    // premultiplied
-                    None => {
-                        let k = u16::from(a);
-                        let mul = |c: u8| ((u16::from(c) * k + 127) / 255) as u8;
-                        [mul(r), mul(g), mul(b), a]
-                    }
-                };
+            if let Some(tint) = tint {
+                // The same resized straight samples as before, tinted and then associated
+                // with their original alpha once. Everything else follows the original path.
+                tint_obj_diffuse(&mut picture, tint);
+            } else {
+                for px in picture.pixels_mut() {
+                    let [r, g, b, a] = px.0;
+                    px.0 = match usize::try_from(f.component).ok().and_then(|c| px.0.get(c).copied()) {
+                        // one component, as grey
+                        Some(v) => [v, v, v, 255],
+                        // premultiplied
+                        None => {
+                            let k = u16::from(a);
+                            let mul = |c: u8| ((u16::from(c) * k + 127) / 255) as u8;
+                            [mul(r), mul(g), mul(b), a]
+                        }
+                    };
+                }
             }
             if self.set_model_texture(f.texture_set, f.channel, picture.into_raw()) {
                 loaded += 1;
             }
         }
         loaded
+    }
+}
+
+/// Wavefront map_Kd multiplies Kd. The format does not declare an RGB transfer
+/// curve; our admitted subset uses the ordinary sRGB sample convention for
+/// both values, just as RGB material swatches do. Multiply in linear light
+/// and encode before associating alpha in the canvas's premultiplied storage.
+/// No extra image copy or per-pixel transfer-function calls; white axes use
+/// exact integer legacy premultiplication, including the half-coverage cases.
+fn tint_obj_diffuse(picture: &mut image::RgbaImage, tint: [f32; 3]) {
+    use menrva_engine::profile::{decode, encode};
+    let tables: [Option<[f32; 256]>; 3] = tint.map(|t| {
+        (t != 1.0).then(|| {
+            let factor = decode(t);
+            std::array::from_fn(|i| match i {
+                0 => 0.0,
+                255 => t,
+                _ => encode(decode(i as f32 / 255.0) * factor).clamp(0.0, 1.0),
+            })
+        })
+    });
+    for px in picture.pixels_mut() {
+        let a = px.0[3];
+        for (c, table) in px.0[..3].iter_mut().zip(&tables) {
+            *c = match table {
+                Some(table) => (table[*c as usize] * f32::from(a)).round().clamp(0.0, f32::from(a)) as u8,
+                None => ((u16::from(*c) * u16::from(a) + 127) / 255) as u8,
+            };
+        }
     }
 }
 
@@ -1727,22 +1779,25 @@ impl CanvasSession {
     /// The images the model brings for its texture sets (a USDZ's packed images, or those
     /// picked or zipped with an OBJ or USD that its materials map): to be decoded and given back
     /// with [`CanvasSession::set_model_texture`]. Its normal and occlusion maps come as channels
-    /// 3 and 4. Picked images are given once.
+    /// 3 and 4. Picked images are given once. These are original file bytes, not prepared
+    /// paint pixels: callers wanting the built-in import path should use load_model_textures.
     pub fn model_texture_files(&self) -> Vec<ModelTextureFile> {
-        self.texture_files(|_, _| true)
+        self.texture_files(|_, _| true).into_iter().map(|(file, _)| file).collect()
     }
 
-    /// The images the model brings ([`CanvasSession::model_texture_files`]) decoded (PNG or
-    /// JPEG) and scaled to the texture sets' side into them: colour as it is, roughness,
-    /// metalness and occlusion from the component they name, as grey. An image that can't be read
-    /// is left out, the rest still come in. How many came in.
+    /// The images the model brings decoded and scaled to its texture sets. For an admitted OBJ
+    /// RGB Kd and plain RGB(A)8 sRGB PNG map, the imported colour includes the diffuse factor
+    /// once. Other source encodings retain their previous handling. Roughness, metalness and
+    /// occlusion come from the component they name, as grey. An unreadable image is left out.
+    /// How many came in.
     pub fn load_model_textures(&self) -> u32 {
         self.load_textures(|_, _| true)
     }
 
     /// Puts `rgba` (premultiplied, the texture size square) into texture set `texture_set`'s
     /// Base Layer in `channel` (0 colour, 1 roughness, 2 metalness), with no undo step; or, as
-    /// channel 3 or 4, makes it the set's normal or occlusion map. False if it doesn't fit.
+    /// channel 3 or 4, makes it the set's normal or occlusion map. Already authored pixels;
+    /// no source-material tint is applied here. False if it doesn't fit.
     pub fn set_model_texture(&self, texture_set: u32, channel: u32, rgba: Vec<u8>) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -6143,6 +6198,180 @@ mod tests {
         let only = vec![file("whatever.mtl", mtl), file("rough.png", b"rough")];
         let s = CanvasSession::open_model(obj.into(), "cube.obj".into(), only, "Cube".into(), 64).unwrap();
         assert_eq!(s.model_texture_files().len(), 1);
+    }
+
+    #[test]
+    fn obj_diffuse_table_preserves_alpha_and_exact_white_axes() {
+        let mut picture =
+            image::RgbaImage::from_fn(256, 256, |v, a| image::Rgba([v as u8, (255 - v) as u8, v as u8, a as u8]));
+        super::tint_obj_diffuse(&mut picture, [1.0, 0.25, 0.0]);
+        for (v, a, p) in picture.enumerate_pixels() {
+            assert_eq!(p[0], ((v * a + 127) / 255) as u8);
+            assert!(u32::from(p[1]) <= a);
+            assert_eq!(p[2], 0);
+            assert_eq!(p[3], a as u8);
+            if v == 0 {
+                assert_eq!(p[1], (0.25 * a as f32).round() as u8, "white source projects to the exact Kd");
+            }
+        }
+        let mut sample = image::RgbaImage::from_raw(1, 1, vec![100, 150, 200, 128]).unwrap();
+        super::tint_obj_diffuse(&mut sample, [0.5, 0.25, 0.8]);
+        assert_eq!(sample.into_raw(), [23, 17, 80, 128]);
+    }
+
+    #[test]
+    fn obj_diffuse_map_native_import_save_export_and_reopen_bakes_only_admitted_source_once() {
+        use menrva_engine::profile::Profile;
+        let obj = format!(
+            "mtllib cube.mtl\nusemtl Tint\n{}",
+            CUBE.replacen("f 5/1", "usemtl White\nf 5/1", 1)
+                .replacen("f 4/1", "usemtl Solid\nf 4/1", 1)
+                .replacen("f 1/1 2/2", "usemtl Options\nf 1/1 2/2", 1)
+                .replacen("f 2/1", "usemtl OtherProfile\nf 2/1", 1)
+                .replacen("f 1/1 5/2", "usemtl Missing\nf 1/1 5/2", 1)
+        );
+        let mtl = b"newmtl Tint\nKd .5 .25 .8\nmap_Kd common.png\nmap_Pr rough.png\nmap_Pm metal.png\n\
+                    map_tangentSpaceNormal normal.png\nmap_ao ao.png\n\
+                    newmtl White\nKd 1 1 1\nmap_Kd common.png\n\
+                    newmtl Solid\nKd .5 .25 .8\n\
+                    newmtl Options\nKd .5 .25 .8\nmap_Kd -mm 0 1 common.png\n\
+                    newmtl OtherProfile\nKd .5 .25 .8\nmap_Kd p3.png\n\
+                    newmtl Missing\nKd .5 .25 .8\nmap_Kd not-found.png\n";
+        let png = |rgba: &[u8], icc: Option<&[u8]>| {
+            let mut out = Vec::new();
+            let mut info = png::Info::with_size(64, 64);
+            info.color_type = png::ColorType::Rgba;
+            info.bit_depth = png::BitDepth::Eight;
+            info.icc_profile = icc.map(std::borrow::Cow::Borrowed);
+            let mut writer = png::Encoder::with_info(&mut out, info).unwrap().write_header().unwrap();
+            writer.write_image_data(rgba).unwrap();
+            writer.finish().unwrap();
+            out
+        };
+        let repeat = |sample: [u8; 16]| sample.repeat(64 * 64 / 4);
+        let source = repeat([200, 100, 50, 255, 100, 150, 200, 128, 255, 255, 255, 255, 255, 200, 100, 0]);
+        // Independent numeric controls: IEC sRGB decode, multiply, encode, then alpha.
+        // Encoded-space multiplication would give [100,25,40] rather than [99,19,38].
+        let toned = repeat([99, 19, 38, 255, 23, 17, 80, 128, 128, 64, 204, 255, 0, 0, 0, 0]);
+        let legacy = repeat([200, 100, 50, 255, 50, 75, 100, 128, 255, 255, 255, 255, 0, 0, 0, 0]);
+        let backing = [128u8, 64, 204, 255].repeat(64 * 64);
+        let exported_tint = repeat([99, 19, 38, 255, 87, 49, 182, 255, 128, 64, 204, 255, 128, 64, 204, 255]);
+        let rough = [73u8, 73, 73, 255].repeat(64 * 64);
+        let metal = [192u8, 192, 192, 255].repeat(64 * 64);
+        let normal = [130u8, 123, 250, 255].repeat(64 * 64);
+        let ao = [161u8, 161, 161, 255].repeat(64 * 64);
+        let file = |name: &str, bytes| ModelFile { name: name.into(), bytes };
+        let plain_png = png(&source, None);
+        let p3 = menrva_engine::icc::icc(Profile::DisplayP3);
+        let files = vec![
+            file("cube.mtl", mtl.to_vec()),
+            file("common.png", plain_png.clone()),
+            file("p3.png", png(&source, Some(&p3))),
+            file("rough.png", png(&rough, None)),
+            file("metal.png", png(&metal, None)),
+            file("normal.png", png(&normal, None)),
+            file("ao.png", png(&ao, None)),
+        ];
+        let open = || {
+            CanvasSession::open_model(obj.as_bytes().to_vec(), "cube.obj".into(), files.clone(), "Tint".into(), 64)
+                .unwrap()
+        };
+        // The public raw-source API is still exactly the author's PNG data.
+        let raw_file_owner = open();
+        let original = raw_file_owner.model_texture_files();
+        assert_eq!(original.iter().find(|f| f.texture_set == 0 && f.channel == 0).unwrap().bytes, plain_png);
+        assert!(raw_file_owner.model_texture_files().is_empty());
+        // A package's custom/wider destination profile must not be interpreted as plain sRGB.
+        let ordinary = open();
+        let admitted = ordinary.texture_files(|set, channel| set == 0 && channel == 0);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].1, Some([0.5, 0.25, 0.8]));
+        let wider = open();
+        wider.shared.lock().doc.profile = Profile::DisplayP3;
+        let not_admitted = wider.texture_files(|set, channel| set == 0 && channel == 0);
+        assert_eq!(not_admitted.len(), 1);
+        assert_eq!(not_admitted[0].1, None);
+
+        let s = open();
+        assert_eq!(
+            s.model_info().unwrap().texture_sets,
+            ["Tint", "White", "Solid", "Options", "OtherProfile", "Missing"]
+        );
+        assert_eq!(s.load_model_textures(), 8);
+        assert_eq!(s.load_model_textures(), 0, "OBJ source files were consumed once");
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE OBJ DIFFUSE TINT GPU");
+        }
+        frame(&s, 200);
+        let pictures = |s: &CanvasSession| s.shared.lock().channel_pictures().unwrap();
+        let raw = pictures(&s);
+        for (part, want) in [&toned, &legacy, &backing, &legacy, &legacy, &backing].into_iter().enumerate() {
+            assert_eq!(raw[part][0].as_ref(), Some(want), "exact base pixels for part {part}");
+        }
+        assert_eq!(raw[0][1].as_ref(), Some(&rough));
+        assert_eq!(raw[0][2].as_ref(), Some(&metal));
+        let first = s.model_pixels().unwrap();
+        assert_eq!(first.pixels[0][0], exported_tint);
+        assert_eq!(first.maps[0][0].as_deref(), Some(&normal));
+        assert_eq!(first.maps[0][1].as_deref(), Some(&ao));
+
+        // A subsequent actual flat texture fill is the chosen paint, never tinted by Kd.
+        s.set_model_flat(true);
+        let layer = s.add_layer();
+        assert_ne!(layer, 0);
+        s.set_color(37.0 / 255.0, 201.0 / 255.0, 109.0 / 255.0);
+        assert!(s.fill_layer(layer));
+        let paint = [37u8, 201, 109, 255].repeat(64 * 64);
+        assert_eq!(s.model_pixels().unwrap().pixels[0][0], paint);
+        assert!(s.undo().is_some());
+        assert_eq!(s.model_pixels().unwrap().pixels, first.pixels);
+        s.set_model_flat(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-obj-map-tint-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("saved").to_string_lossy().into_owned();
+        s.save(saved.clone()).unwrap();
+        let reopened = CanvasSession::open(saved).unwrap();
+        assert_eq!(reopened.load_model_textures(), 0, "saved OBJ has its own retained paint, not new source maps");
+        assert!(shown(&reopened));
+        frame(&reopened, 200);
+        assert_eq!(pictures(&reopened)[0][0].as_ref(), Some(&toned));
+        assert_eq!(reopened.model_pixels().unwrap().pixels, first.pixels);
+
+        let path = dir.join("to-open.zip");
+        reopened.export_model_obj(path.to_string_lossy().into_owned()).unwrap();
+        let exported = CanvasSession::open_model(
+            std::fs::read(&path).unwrap(),
+            "again.zip".into(),
+            Vec::new(),
+            "Again".into(),
+            64,
+        )
+        .unwrap();
+        // Our exported MTL uses white Kd and already tinted flattened PNGs.
+        assert_eq!(exported.load_model_textures(), 20);
+        assert!(shown(&exported));
+        frame(&exported, 200);
+        let actual = exported.model_pixels().unwrap();
+        assert_eq!(actual.pixels, first.pixels);
+        assert_eq!(actual.maps, first.maps);
+        // Direct native pixel replacement has never been an original-source operation.
+        assert!(reopened.set_model_texture(0, 0, paint.clone()));
+        assert_eq!(reopened.model_pixels().unwrap().pixels[0][0], paint);
+        eprintln!(
+            "NATIVE OBJ DIFFUSE TINT EXECUTED: actual imported alpha, scalar maps, paint, save and export exact pixels"
+        );
     }
 
     /// A zip of `files` (name, contents), in order.

@@ -44,6 +44,9 @@ pub struct Material {
     pub name: String,
     /// The diffuse colour (Kd).
     pub color: Option<[f32; 3]>,
+    /// An OBJ diffuse image's explicit plain RGB Kd, without map options and within 0..1.
+    /// Kept separately from the legacy material colour, which also accepts other spellings.
+    pub obj_diffuse_tint: Option<[f32; 3]>,
     /// The images for each channel, by the names the file gives them.
     pub color_map: Option<String>,
     pub roughness_map: Option<String>,
@@ -666,12 +669,21 @@ pub fn write_mtl(materials: &[(&str, &PartImages)]) -> String {
 /// maps to its colour, roughness, metallic, normal and occlusion channels.
 pub fn read_mtl(mtl: &str) -> Vec<Material> {
     let mut out: Vec<Material> = Vec::new();
+    let mut plain_map = false;
+    let mut diffuse_decal = false;
     for line in mtl.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let mut words = line.split_whitespace();
         let Some(key) = words.next() else { continue };
         let rest: Vec<&str> = words.collect();
         if key == "newmtl" {
+            if let Some(previous) = out.last_mut()
+                && (!plain_map || diffuse_decal)
+            {
+                previous.obj_diffuse_tint = None;
+            }
+            plain_map = false;
+            diffuse_decal = false;
             out.push(Material { name: rest.join(" "), ..Material::default() });
             continue;
         }
@@ -684,16 +696,31 @@ pub fn read_mtl(mtl: &str) -> Vec<Material> {
                 if let (Some(&r), Some(&g), Some(&b)) = (f.first(), f.get(1), f.get(2)) {
                     m.color = Some([r, g, b]);
                 }
+                // Do not reinterpret XYZ, spectral, malformed or out-of-range
+                // Kd as an RGB multiplier merely because the old reader found numbers.
+                m.obj_diffuse_tint =
+                    (rest.len() == 3 && f.len() == 3 && f.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)))
+                        .then(|| [f[0], f[1], f[2]]);
             }
             "Pr" | "roughness" => m.roughness = number(),
             "Pm" | "metallic" => m.metallic = number(),
-            "map_Kd" => m.color_map = file(),
+            "map_Kd" => {
+                m.color_map = file();
+                plain_map = m.color_map.is_some() && rest.first().is_some_and(|w| !w.starts_with('-'));
+            }
+            // A decal blends rather than using the simple whole-map product.
+            "decal" => diffuse_decal = true,
             "map_Pr" | "map_roughness" => m.roughness_map = file(),
             "map_Pm" | "map_metallic" => m.metallic_map = file(),
             "map_Bump" | "map_bump" | "bump" | "norm" | "map_Kn" | "map_tangentSpaceNormal" => m.normal_map = file(),
             "map_Ka" | "map_ao" | "map_AO" => m.occlusion_map = file(),
             _ => {}
         }
+    }
+    if let Some(previous) = out.last_mut()
+        && (!plain_map || diffuse_decal)
+    {
+        previous.obj_diffuse_tint = None;
     }
     out
 }
@@ -936,6 +963,39 @@ newmtl b
             both.iter().map(|m| (m.roughness, m.metallic)).collect::<Vec<_>>(),
             [(Some(0.25), Some(0.75)), (Some(0.5), Some(1.0))]
         );
+    }
+
+    #[test]
+    fn obj_diffuse_tint_admits_only_literal_rgb_and_plain_map_without_changing_legacy_material() {
+        let rgb = Some([0.5, 0.25, 0.8]);
+        let cases = [
+            ("Kd .5 .25 .8\nmap_Kd color with spaces.png", rgb),
+            ("map_Kd color.png\nKd .5 .25 .8", rgb),
+            ("Kd 1 1 1\nmap_Kd color.png", Some([1.0; 3])),
+            ("Kd 0 1 0\nmap_Kd color.png", Some([0.0, 1.0, 0.0])),
+            ("Kd xyz .5 .25 .8\nmap_Kd color.png", None),
+            ("Kd spectral curve.rfl .5\nmap_Kd color.png", None),
+            ("Kd .5 bogus .25 .8\nmap_Kd color.png", None),
+            ("Kd .5 .25 2\nmap_Kd color.png", None),
+            ("Kd .5 NaN .8\nmap_Kd color.png", None),
+            ("Kd .5 .25 .8", None),
+            ("map_Kd color.png", None),
+            ("Kd .5 .25 .8\nmap_Kd -mm 0 1 color.png", None),
+            ("Kd .5 .25 .8\nmap_Kd -s 1 1 1 color.png", None),
+            ("Kd .5 .25 .8\nmap_Kd color.png\ndecal mask.png", None),
+            ("Kd .5 .25 .8\nmap_Kd color.png\nKd xyz .5 .25 .8", None),
+            ("Kd .5 .25 .8\nmap_Kd color.png\nmap_Kd -clamp on next.png", None),
+            ("Kd .5 .25 .8\nmap_Kd -clamp on first.png\nmap_Kd next.png", rgb),
+        ];
+        for (body, want) in cases {
+            let m = read_mtl(&format!("newmtl first\n{body}\nnewmtl second\nmap_Kd second.png\n"));
+            assert_eq!(m[0].obj_diffuse_tint, want, "{body}");
+            assert_eq!(m[1].obj_diffuse_tint, None, "no previous material's factor");
+        }
+        let old = read_mtl("newmtl A\nKd xyz .5 .25 .8\nmap_Kd -s 1 2 A.png");
+        assert_eq!(old[0].color, rgb);
+        assert_eq!(old[0].color_map.as_deref(), Some("A.png"));
+        assert_eq!(old[0].obj_diffuse_tint, None);
     }
 
     #[test]

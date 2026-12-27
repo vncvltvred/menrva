@@ -36,6 +36,8 @@ struct Source {
     bits: u8,
     kind: u8,
     icc: Option<Vec<u8>>,
+    /// Other stored metadata that the model colour admission does not interpret.
+    texture_auxiliary: bool,
 }
 pub(crate) fn iccp(chunk: &[u8]) -> Result<Vec<u8>, String> {
     use miniz_oxide::{
@@ -72,6 +74,7 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
     let (mut seen_idat, mut seen_plte) = (false, false);
     let mut tags = std::collections::HashSet::new();
     let mut profile = None;
+    let mut texture_auxiliary = false;
     for _ in 0..MAX_CHUNKS {
         let mut head = [0u8; 8];
         r.read_exact(&mut head).map_err(io)?;
@@ -81,6 +84,9 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
         if ihdr.is_none() && &kind != b"IHDR" {
             return Err(corrupt());
         }
+        // Only a model's conservative tint admission uses this flag; ordinary PNG
+        // artwork import retains its own existing EXIF/animation policy.
+        texture_auxiliary |= matches!(&kind, b"eXIf" | b"acTL" | b"fcTL" | b"fdAT");
         let colour = matches!(&kind, b"iCCP" | b"sRGB" | b"cICP" | b"gAMA" | b"cHRM" | b"mDCV" | b"cLLI");
         if colour || matches!(&kind, b"IHDR" | b"IEND") {
             if colour && (seen_idat || seen_plte) {
@@ -143,7 +149,7 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
                     if profile.is_none() && !srgb && (tags.contains(b"gAMA") || tags.contains(b"cHRM")) {
                         return Err(unsupported());
                     }
-                    return Ok(Source { size, bits, kind, icc: profile });
+                    return Ok(Source { size, bits, kind, icc: profile, texture_auxiliary });
                 }
                 _ => {}
             }
@@ -160,6 +166,21 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
     }
     Err(too_large())
 }
+/// The exact original PNG bytes admit the model importer's ordinary sRGB sample convention.
+/// Untagged RGB(A)8 adopts the same default as ordinary artwork; explicit sRGB or the exact
+/// built-in sRGB ICC also qualifies. Other encodings/metadata stay on the old model import path.
+pub(crate) fn model_colour_srgb_png(bytes: &[u8]) -> bool {
+    if bytes.len() as u64 > MAX_FILE || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let Ok(tag) = source(&mut Cursor::new(bytes), bytes.len() as u64) else { return false };
+    tag.bits == 8
+        && matches!(tag.kind, 2 | 6)
+        && u64::from(tag.size.0) * u64::from(tag.size.1) <= MAX_PIXELS
+        && !tag.texture_auxiliary
+        && tag.icc.as_deref().is_none_or(|icc| icc == menrva_engine::icc::icc(Profile::Srgb).as_slice())
+}
+
 fn decoded(r: impl BufRead + Seek, strict: bool) -> Result<ThumbnailImage, String> {
     let mut decoder = png::Decoder::new(r);
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
@@ -376,6 +397,27 @@ mod tests {
         damaged[p + 5] ^= 1;
         assert!(inspect(&damaged).is_err());
     }
+    #[test]
+    fn obj_model_colour_admission_uses_exact_existing_png_colour_source_gate() {
+        let bare = png(None, png::BitDepth::Eight);
+        assert!(model_colour_srgb_png(&bare));
+        assert!(model_colour_srgb_png(&inserted(&bare, b"sRGB", &[0])));
+        let srgb = menrva_engine::icc::icc(Profile::Srgb);
+        assert!(model_colour_srgb_png(&png(Some(&srgb), png::BitDepth::Eight)));
+        let p3 = menrva_engine::icc::icc(Profile::DisplayP3);
+        assert!(!model_colour_srgb_png(&png(Some(&p3), png::BitDepth::Eight)));
+        assert!(!model_colour_srgb_png(&png(None, png::BitDepth::Sixteen)));
+        assert!(!model_colour_srgb_png(&inserted(&bare, b"cICP", &[12, 13, 0, 1])));
+        assert!(!model_colour_srgb_png(&inserted(&bare, b"gAMA", &45455u32.to_be_bytes())));
+        assert!(!model_colour_srgb_png(&inserted(&bare, b"eXIf", b"ambiguous")));
+        assert!(!model_colour_srgb_png(&inserted(&bare, b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])));
+        assert!(!model_colour_srgb_png(&inserted(&bare, b"iCCP", b"invalid profile")));
+        let mut damaged = inserted(&bare, b"sRGB", &[0]);
+        damaged[41] ^= 1;
+        assert!(!model_colour_srgb_png(&damaged));
+        assert!(!model_colour_srgb_png(b"not a PNG"));
+    }
+
     #[test]
     fn tagged_png_actual_native_import_saved_profile_pixels_and_export() {
         use menrva_engine::view::View;
