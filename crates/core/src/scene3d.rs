@@ -137,36 +137,57 @@ impl CanvasSession {
                     && matches!(decoded.color(), image::ColorType::Rgb8 | image::ColorType::Rgba8)
                     && crate::tagged_png::model_colour_srgb_png(&f.bytes)
             });
-            let picture = decoded.to_rgba8();
-            let mut picture = if picture.dimensions() == (side, side) {
-                picture
-            } else {
-                image::imageops::resize(&picture, side, side, image::imageops::FilterType::Triangle)
-            };
-            if let Some(tint) = tint {
-                // The same resized straight samples as before, tinted and then associated
-                // with their original alpha once. Everything else follows the original path.
-                tint_obj_diffuse(&mut picture, tint);
-            } else {
-                for px in picture.pixels_mut() {
-                    let [r, g, b, a] = px.0;
-                    px.0 = match usize::try_from(f.component).ok().and_then(|c| px.0.get(c).copied()) {
-                        // one component, as grey
-                        Some(v) => [v, v, v, 255],
-                        // premultiplied
-                        None => {
-                            let k = u16::from(a);
-                            let mul = |c: u8| ((u16::from(c) * k + 127) / 255) as u8;
-                            [mul(r), mul(g), mul(b), a]
-                        }
-                    };
-                }
-            }
+            let picture = prepare_model_texture(decoded.to_rgba8(), side, f.channel, f.component, tint);
             if self.set_model_texture(f.texture_set, f.channel, picture.into_raw()) {
                 loaded += 1;
             }
         }
         loaded
+    }
+}
+
+/// Texture import already stores premultiplied RGBA8. For a resized colour map
+/// with transparency, associate (and apply any admitted OBJ tint to) the source
+/// samples first: Triangle filtering must not spread an invisible texel's RGB.
+/// Keep the existing encoded-space resize, not a new scene-linear conversion;
+/// opaque colour, unscaled images and the data maps retain their old order.
+fn prepare_model_texture(
+    mut picture: image::RgbaImage,
+    side: u32,
+    channel: u32,
+    component: i32,
+    tint: Option<[f32; 3]>,
+) -> image::RgbaImage {
+    let resize = picture.dimensions() != (side, side);
+    let associated = resize && channel == 0 && picture.pixels().any(|px| px[3] != 255);
+    if associated {
+        associate_model_texture(&mut picture, component, tint);
+    }
+    if resize {
+        picture = image::imageops::resize(&picture, side, side, image::imageops::FilterType::Triangle);
+    }
+    if !associated {
+        associate_model_texture(&mut picture, component, tint);
+    }
+    picture
+}
+
+/// One component as grey, or colours associated with their alpha exactly once.
+fn associate_model_texture(picture: &mut image::RgbaImage, component: i32, tint: Option<[f32; 3]>) {
+    if let Some(tint) = tint {
+        tint_obj_diffuse(picture, tint);
+    } else {
+        for px in picture.pixels_mut() {
+            let [r, g, b, a] = px.0;
+            px.0 = match usize::try_from(component).ok().and_then(|c| px.0.get(c).copied()) {
+                Some(v) => [v, v, v, 255],
+                None => {
+                    let k = u16::from(a);
+                    let mul = |c: u8| ((u16::from(c) * k + 127) / 255) as u8;
+                    [mul(r), mul(g), mul(b), a]
+                }
+            };
+        }
     }
 }
 
@@ -1787,8 +1808,10 @@ impl CanvasSession {
 
     /// The images the model brings decoded and scaled to its texture sets. For an admitted OBJ
     /// RGB Kd and plain RGB(A)8 sRGB PNG map, the imported colour includes the diffuse factor
-    /// once. Other source encodings retain their previous handling. Roughness, metalness and
-    /// occlusion come from the component they name, as grey. An unreadable image is left out.
+    /// once. Resized colour maps with transparency are filtered as associated RGBA8 rather
+    /// than straight samples. Other source encodings retain their previous tint handling.
+    /// Roughness, metalness and occlusion come from the component they name, as grey.
+    /// An unreadable image is left out.
     /// How many came in.
     pub fn load_model_textures(&self) -> u32 {
         self.load_textures(|_, _| true)
@@ -6634,6 +6657,220 @@ mod tests {
         assert_eq!(reopened.model_pixels().unwrap().pixels[0][0], paint);
         eprintln!(
             "NATIVE OBJ DIFFUSE TINT EXECUTED: actual imported alpha, scalar maps, paint, save and export exact pixels"
+        );
+    }
+
+    /// Pre-fix preparation path, kept here only to compare the routes whose exact
+    /// bytes should not change (including the formerly contaminated controls).
+    fn legacy_model_texture(
+        source: &image::RgbaImage,
+        side: u32,
+        component: i32,
+        tint: Option<[f32; 3]>,
+    ) -> image::RgbaImage {
+        let mut image = if source.dimensions() == (side, side) {
+            source.clone()
+        } else {
+            image::imageops::resize(source, side, side, image::imageops::FilterType::Triangle)
+        };
+        if let Some(tint) = tint {
+            super::tint_obj_diffuse(&mut image, tint);
+        } else {
+            for px in image.pixels_mut() {
+                let a = u16::from(px[3]);
+                if let Some(value) = usize::try_from(component).ok().and_then(|c| px.0.get(c).copied()) {
+                    px.0 = [value, value, value, 255];
+                } else {
+                    for c in &mut px.0[..3] {
+                        *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn resized_model_colour_associates_before_triangle_without_changing_other_routes() {
+        let blue = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 0]).unwrap();
+        let green = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 0]).unwrap();
+        let plain = [255, 0, 0, 255, 191, 0, 0, 191, 64, 0, 0, 64, 0, 0, 0, 0].repeat(4);
+        let tinted = [128, 0, 0, 255, 96, 0, 0, 191, 32, 0, 0, 64, 0, 0, 0, 0].repeat(4);
+        let tint = Some([0.5, 0.25, 0.8]);
+        for source in [&blue, &green] {
+            let resized = super::prepare_model_texture(source.clone(), 4, 0, -1, None);
+            assert_eq!(resized.as_raw(), &plain);
+            let resized_tint = super::prepare_model_texture(source.clone(), 4, 0, -1, tint);
+            assert_eq!(resized_tint.as_raw(), &tinted);
+            assert_ne!(legacy_model_texture(source, 4, -1, None).as_raw(), &plain);
+            assert_ne!(legacy_model_texture(source, 4, -1, tint).as_raw(), &tinted);
+            // Neither colour alpha handling nor the OBJ tint route belongs to data maps.
+            for channel in 1..=4 {
+                for component in [-1, 0, 1, 2, 3] {
+                    assert_eq!(
+                        super::prepare_model_texture(source.clone(), 4, channel, component, None),
+                        legacy_model_texture(source, 4, component, None)
+                    );
+                }
+            }
+        }
+
+        let opaque = image::RgbaImage::from_raw(2, 1, vec![15, 180, 211, 255, 231, 44, 76, 255]).unwrap();
+        let sized = image::RgbaImage::from_raw(
+            2,
+            2,
+            vec![201, 21, 131, 73, 71, 82, 93, 0, 90, 120, 200, 255, 13, 177, 64, 128],
+        )
+        .unwrap();
+        for (source, side) in [(&opaque, 4), (&sized, 2)] {
+            for tint in [None, tint] {
+                assert_eq!(
+                    super::prepare_model_texture(source.clone(), side, 0, -1, tint),
+                    legacy_model_texture(source, side, -1, tint)
+                );
+            }
+        }
+
+        // The hidden colour must contribute nothing when the two pixels are
+        // downsampled into one. Coverage still incorporates both source pixels.
+        assert_eq!(super::prepare_model_texture(blue, 1, 0, -1, None).into_raw(), [128, 0, 0, 128]);
+        let half = image::RgbaImage::from_raw(2, 1, vec![200, 40, 100, 128, 0, 200, 200, 64]).unwrap();
+        let expected = [100, 20, 50, 128, 75, 28, 50, 112, 25, 43, 50, 80, 0, 50, 50, 64].repeat(4);
+        assert_eq!(super::prepare_model_texture(half, 4, 0, -1, None).into_raw(), expected);
+        let clear = image::RgbaImage::from_raw(2, 1, vec![255, 5, 31, 0, 16, 255, 99, 0]).unwrap();
+        for tint in [None, tint] {
+            assert_eq!(super::prepare_model_texture(clear.clone(), 4, 0, -1, tint).into_raw(), [0; 64]);
+        }
+        let low = image::RgbaImage::from_raw(2, 1, vec![10, 150, 250, 1, 243, 19, 166, 254]).unwrap();
+        for tint in [None, tint] {
+            let actual = super::prepare_model_texture(low.clone(), 7, 0, -1, tint);
+            assert!(actual.pixels().all(|p| p.0[..3].iter().all(|&c| c <= p[3])));
+            assert!(actual.pixels().any(|p| p[3] == 1));
+            assert!(actual.pixels().any(|p| p[3] == 254));
+        }
+    }
+
+    #[test]
+    fn actual_model_alpha_resize_source_import_and_saved_planes_never_spread_clear_colour() {
+        let obj = format!(
+            "mtllib cube.mtl\nusemtl Blue\n{}",
+            CUBE.replacen("f 5/1", "usemtl Green\nf 5/1", 1)
+                .replacen("f 4/1", "usemtl Tint\nf 4/1", 1)
+                .replacen("f 1/1 2/2", "usemtl Opaque\nf 1/1 2/2", 1)
+                .replacen("f 2/1", "usemtl Unsupported\nf 2/1", 1)
+        );
+        let mtl = b"newmtl Blue\nKd 1 1 1\nmap_Kd blue.png\nmap_Pr scalar.png\nmap_Pm scalar.png\n\
+                    map_tangentSpaceNormal scalar.png\nmap_ao scalar.png\n\
+                    newmtl Green\nKd 1 1 1\nmap_Kd green.png\n\
+                    newmtl Tint\nKd .5 .25 .8\nmap_Kd blue.png\n\
+                    newmtl Opaque\nKd .5 .25 .8\nmap_Kd opaque.png\n\
+                    newmtl Unsupported\nKd .5 .25 .8\nmap_Kd -mm 0 1 blue.png\n";
+        let png = |rgba: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(rgba).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        let file = |name: &str, bytes| ModelFile { name: name.into(), bytes };
+        let scalar = [40, 40, 40, 255, 220, 220, 220, 0];
+        let opaque = [15, 180, 211, 255, 231, 44, 76, 255];
+        let files = vec![
+            file("cube.mtl", mtl.to_vec()),
+            file("blue.png", png(&[255, 0, 0, 255, 0, 0, 255, 0])),
+            file("green.png", png(&[255, 0, 0, 255, 0, 255, 0, 0])),
+            file("scalar.png", png(&scalar)),
+            file("opaque.png", png(&opaque)),
+        ];
+        let s = CanvasSession::open_model(obj.into_bytes(), "cube.obj".into(), files, "Alpha".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["Blue", "Green", "Tint", "Opaque", "Unsupported"]);
+        assert_eq!(s.load_model_textures(), 9);
+        assert_eq!(s.load_model_textures(), 0);
+
+        // An independent integer reference: 2 source columns expanded to 64.
+        // Their centre-to-centre coverage is (95-2*x)/64, clamped to [0,1].
+        let colour = |r: u16| {
+            (0..64i32)
+                .flat_map(|x| {
+                    let w = (95 - 2 * x).clamp(0, 64) as u16;
+                    [((r * w + 32) / 64) as u8, 0, 0, ((255 * w + 32) / 64) as u8]
+                })
+                .collect::<Vec<u8>>()
+                .repeat(64)
+        };
+        let plain = colour(255);
+        let tinted = colour(128);
+        let opaque = legacy_model_texture(
+            &image::RgbaImage::from_raw(2, 1, opaque.to_vec()).unwrap(),
+            64,
+            -1,
+            Some([0.5, 0.25, 0.8]),
+        )
+        .into_raw();
+        let scalar =
+            legacy_model_texture(&image::RgbaImage::from_raw(2, 1, scalar.to_vec()).unwrap(), 64, -1, None).into_raw();
+        // Check exact imported data before any GPU or save can transform it.
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let base = super::base_layer();
+            let pending = |list: &super::Pixels, expected: &[u8]| {
+                let (_, pixels) = list.iter().find(|(id, _)| *id == base).unwrap();
+                let super::Opened::Pixels(raw) = pixels else { panic!("new source pixels must be unpacked") };
+                assert_eq!(raw.as_slice(), expected);
+            };
+            pending(&st.pending_pixels, &plain);
+            for (part, expected) in [(1, &plain), (2, &tinted), (3, &opaque), (4, &plain)] {
+                pending(&scene.sets[part].as_ref().unwrap().pending, expected);
+            }
+            for channel in 0..2 {
+                pending(&scene.channels[0][channel].as_ref().unwrap().pending, &scalar);
+                assert_eq!(scene.surface_maps[0][channel].as_deref(), Some(&scalar));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL ALPHA RESIZE GPU (actual imported pending planes passed)");
+        }
+        frame(&s, 200);
+        let pictures = |s: &CanvasSession| s.shared.lock().channel_pictures().unwrap();
+        let first = pictures(&s);
+        for (part, expected) in [&plain, &plain, &tinted, &opaque, &plain].into_iter().enumerate() {
+            assert_eq!(first[part][0].as_ref(), Some(expected));
+        }
+        assert_eq!(first[0][1].as_ref(), Some(&scalar));
+        assert_eq!(first[0][2].as_ref(), Some(&scalar));
+        let maps = s.model_pixels().unwrap();
+        assert_eq!(maps.maps[0][0].as_deref(), Some(&scalar));
+        assert_eq!(maps.maps[0][1].as_deref(), Some(&scalar));
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-alpha-resize-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("saved").to_string_lossy().into_owned();
+        s.save(saved.clone()).unwrap();
+        let reopened = CanvasSession::open(saved).unwrap();
+        assert_eq!(reopened.load_model_textures(), 0);
+        assert!(shown(&reopened));
+        frame(&reopened, 200);
+        assert_eq!(pictures(&reopened), first);
+        let after = reopened.model_pixels().unwrap();
+        assert_eq!(after.pixels, maps.pixels);
+        assert_eq!(after.maps, maps.maps);
+        eprintln!(
+            "ACTUAL MODEL ALPHA RESIZE NATIVE: transparent source colours, tint once, data maps, save and reopen"
         );
     }
 
