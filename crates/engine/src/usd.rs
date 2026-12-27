@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use crate::applz4::raw_block;
-use crate::mesh::{Gathered, MAX_TRIANGLES, Material, Mesh, MeshError, Part, PartImages};
+use crate::mesh::{Gathered, MAX_TRIANGLES, Material, Mesh, MeshError, Part, PartImages, distinct_part_names};
 use crate::zip::{ZipReader, ZipWriter};
 
 /// Reads a model from a `.usdz` package: its first layer (binary or text).
@@ -65,14 +65,7 @@ fn identifier(name: &str, otherwise: &str) -> String {
 /// The text layer of [`write_usdz`]: the mesh's corners as its points (each with its normal and
 /// texture coordinate), its triangles, and per part a subset and a material reading its images.
 fn write_usda(mesh: &Mesh, textures: &[PartImages]) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for (i, part) in mesh.parts.iter().enumerate() {
-        let mut n = identifier(&part.material, "Material");
-        if names.contains(&n) {
-            n = format!("{n}_{}", i + 1);
-        }
-        names.push(n);
-    }
+    let names = distinct_part_names(mesh.parts.iter().map(|part| identifier(&part.material, "Material")).collect());
     let list = |items: Vec<String>| items.join(", ");
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut line = |depth: usize, text: String| lines.push((depth, text));
@@ -1814,6 +1807,48 @@ mod tests {
         assert!(layer.contains("float inputs:roughness.connect = </Model/Materials/_1_coat/Roughness.outputs:r>"));
         assert!(layer.contains("asset inputs:file = @textures/metal.png@"));
         assert!(layer.contains("int[] faceVertexIndices = [0, 1, 2]"));
+    }
+
+    #[test]
+    fn a_written_package_keeps_all_materials_after_identifier_suffix_collision() {
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n\
+                   usemtl Paint A\nf 1/1 2/2 3/3\n\
+                   usemtl Paint_A_3\nf 1/1 2/2 3/3\n\
+                   usemtl Paint/A\nf 1/1 2/2 3/3\n";
+        let mesh = crate::mesh::read_obj(obj, None).unwrap();
+        assert_eq!(
+            mesh.parts.iter().map(|p| p.material.as_str()).collect::<Vec<_>>(),
+            ["Paint A", "Paint_A_3", "Paint/A"]
+        );
+        // Supply independently unique image names to isolate the USD *identifier* collision
+        // from the model's own PNG filename allocator.
+        let textures: Vec<PartImages> = (0..3)
+            .map(|i| PartImages {
+                maps: std::array::from_fn(|k| (format!("part{i}-{k}.png"), vec![(1 + i * 3 + k) as u8; 5])),
+                ..PartImages::default()
+            })
+            .collect();
+        let written = write_usdz(&mesh, &textures);
+        let zip = ZipReader::new(&written).unwrap();
+        let parsed = read_usdz(&written).unwrap();
+        assert_eq!(parsed.triangles.len(), 3);
+        let expected = ["Paint_A", "Paint_A_3", "Paint_A_4"];
+        assert_eq!(parsed.parts.iter().map(|p| p.material.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(parsed.parts.iter().map(|p| p.count).collect::<Vec<_>>(), [1, 1, 1]);
+        let layer = String::from_utf8(zip.read("model.usda").unwrap()).unwrap();
+        for (i, name) in expected.into_iter().enumerate() {
+            assert_eq!(layer.matches(&format!("def Material \"{name}\"")).count(), 1);
+            assert_eq!(layer.matches(&format!("def GeomSubset \"{name}\"")).count(), 1);
+            let m = parsed.materials.iter().find(|m| m.name == name).unwrap();
+            for (k, actual) in
+                [m.color_map.as_ref(), m.roughness_map.as_ref(), m.metallic_map.as_ref()].into_iter().enumerate()
+            {
+                let (file, bytes) = &textures[i].maps[k];
+                let path = format!("textures/{file}");
+                assert_eq!(actual, Some(&path));
+                assert_eq!(&zip.read(&path).unwrap(), bytes);
+            }
+        }
     }
 
     #[test]

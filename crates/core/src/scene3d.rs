@@ -2331,14 +2331,9 @@ impl CanvasSession {
             let maps = scene.surface_maps.clone();
             (scene.mesh.clone(), scene.set_names(), pictures, maps, scene.texture_size, file_stem(&st.name, "Model"))
         };
-        let mut names: Vec<String> = Vec::new();
-        for name in set_names {
-            let mut n = file_stem(&name, "Material");
-            if names.contains(&n) {
-                n = format!("{n}_{}", names.len() + 1);
-            }
-            names.push(n);
-        }
+        let names = menrva_engine::mesh::distinct_part_names(
+            set_names.iter().map(|name| file_stem(name, "Material")).collect(),
+        );
         let pixels = pictures
             .into_iter()
             .enumerate()
@@ -6227,6 +6222,158 @@ f 1/1 2/2",
         let channels: Vec<u32> = back.model_texture_files().iter().map(|f| f.channel).collect();
         assert_eq!(channels, [0, 1, 2, 3, 4]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each native texture owner must survive first save/reopen and every subsequent
+    /// exported map. Human-readable names sanitize to colliding stems, including an
+    /// authored stem identical to the old allocator's one-shot generated suffix.
+    #[test]
+    fn actual_model_distinct_material_names_keep_all_channel_bytes_through_save_and_exports() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        const THREE: &str = "v -3 -1 0\nv -1 -1 0\nv -2 1 0\n\
+                             v -1 -1 0\nv 1 -1 0\nv 0 1 0\n\
+                             v 1 -1 0\nv 3 -1 0\nv 2 1 0\n\
+                             vt 0 0\nvt 1 0\nvt 0 1\n\
+                             o Twin\nusemtl Paint A\nf 1/1 2/2 3/3\n\
+                             o Twin\nusemtl Paint_A_3\nf 4/1 5/2 6/3\n\
+                             o Twin\nusemtl Paint/A\nf 7/1 8/2 9/3\n";
+        let original = ["Paint A", "Paint_A_3", "Paint/A"];
+        let expected_names = ["Paint_A", "Paint_A_3", "Paint_A_4"];
+        let s = CanvasSession::open_model(
+            THREE.as_bytes().to_vec(),
+            "three.obj".into(),
+            Vec::new(),
+            "Collisions".into(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, original);
+        assert_eq!(
+            s.model_info().unwrap().submeshes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["Twin", "Twin", "Twin"]
+        );
+        // Different coordinate-dependent opaque texels for every part and every channel.
+        // Roughness/metallic are already grey so their intended export flattening is exact.
+        let expected: Vec<[Vec<u8>; 3]> = (0..3)
+            .map(|part| {
+                std::array::from_fn(|channel| {
+                    (0..64 * 64)
+                        .flat_map(|i| {
+                            let (x, y) = (i % 64, i / 64);
+                            let byte = |v| (v % 256) as u8;
+                            if channel == 0 {
+                                [byte(x + 59 * part), byte(y * 3 + 41 * part), byte(x * 5 + y + 17 * part), 255]
+                            } else {
+                                let v = byte(x + 3 * y + 71 * part + 29 * channel);
+                                [v, v, v, 255]
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        let fingerprints: HashSet<_> = expected.iter().flatten().map(|p| crate::project::pixels_hash(p)).collect();
+        assert_eq!(fingerprints.len(), 9, "all actual owner/channel patterns are distinct");
+        for (part, channels) in expected.iter().enumerate() {
+            for (channel, rgba) in channels.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, channel as u32, rgba.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL DISTINCT EXPORT OWNER GPU");
+        }
+        frame(&s, 200);
+        s.pick_submesh(2);
+        s.set_model_channel(2);
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-colliding-stems-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("art").to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!((s.texture_set(), s.model_channel()), (2, 2));
+        assert_eq!(s.active_submeshes(), [2]);
+        drop(s);
+        let again = CanvasSession::open(path).unwrap();
+        assert_eq!((again.texture_set(), again.model_channel()), (2, 0));
+        assert_eq!(again.active_submeshes(), [2]);
+        assert_eq!(again.model_info().unwrap().texture_sets, original);
+        assert!(shown(&again));
+        let base = again.shared.lock().doc.current();
+        for (part, channels) in expected.iter().enumerate() {
+            again.choose_texture_set(part as u32);
+            for (channel, want) in channels.iter().enumerate() {
+                again.set_model_channel(channel as u32);
+                let mut guard = again.shared.lock();
+                let st = &mut *guard;
+                assert_eq!(st.doc.current(), base, "equal numeric LayerId, different exact texture owner");
+                let gpu = st.gpu.as_ref().unwrap().clone();
+                let c = st.canvas.as_mut().unwrap();
+                c.render_finished(&gpu, &mut st.doc);
+                assert_eq!(&c.read_layer(&gpu, base).unwrap(), want, "native raw part {part}, channel {channel}");
+            }
+        }
+        let before = (again.texture_set(), again.model_channel(), again.active_submeshes(), again.edits());
+        let read = |bytes: &[u8]| crate::project::layer_png(bytes, 64, 64).unwrap();
+        let output = dir.join("textures");
+        let paths = again.export_model_textures(output.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(paths.len(), 9);
+        assert_eq!(paths.iter().collect::<HashSet<_>>().len(), 9);
+        for (part, name) in expected_names.iter().enumerate() {
+            for (channel, label) in ["Color", "Roughness", "Metallic"].into_iter().enumerate() {
+                let p = output.join(format!("{name}-{label}.png"));
+                assert!(paths.iter().any(|path| std::path::Path::new(path) == p.as_path()));
+                assert_eq!(read(&std::fs::read(p).unwrap()), expected[part][channel]);
+            }
+        }
+        let obj = dir.join("model.zip");
+        again.export_model_obj(obj.to_string_lossy().into_owned()).unwrap();
+        let bytes = std::fs::read(&obj).unwrap();
+        let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+        assert_eq!(zip.names().count(), 11);
+        assert_eq!(zip.names().collect::<HashSet<_>>().len(), 11);
+        let obj = String::from_utf8(zip.read("Collisions.obj").unwrap()).unwrap();
+        let mtl = String::from_utf8(zip.read("Collisions.mtl").unwrap()).unwrap();
+        let mesh = menrva_engine::mesh::read_obj(&obj, Some(&mtl)).unwrap();
+        assert_eq!(mesh.parts.iter().map(|p| p.material.as_str()).collect::<Vec<_>>(), expected_names);
+        for (part, name) in expected_names.iter().enumerate() {
+            let m = mesh.materials.iter().find(|m| m.name == *name).unwrap();
+            for (channel, label) in ["color", "roughness", "metallic"].into_iter().enumerate() {
+                let file = format!("{name}-{label}.png");
+                let binding = [m.color_map.as_ref(), m.roughness_map.as_ref(), m.metallic_map.as_ref()][channel];
+                assert_eq!(binding, Some(&file));
+                assert_eq!(read(&zip.read(&file).unwrap()), expected[part][channel]);
+            }
+        }
+        let usd = dir.join("model.usdz");
+        again.export_model_usdz(usd.to_string_lossy().into_owned()).unwrap();
+        let bytes = std::fs::read(usd).unwrap();
+        let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+        assert_eq!(zip.names().count(), 10);
+        assert_eq!(zip.names().collect::<HashSet<_>>().len(), 10);
+        let mesh = menrva_engine::usd::read_usdz(&bytes).unwrap();
+        assert_eq!(mesh.parts.iter().map(|p| p.material.as_str()).collect::<Vec<_>>(), expected_names);
+        for (part, name) in expected_names.iter().enumerate() {
+            let m = mesh.materials.iter().find(|m| m.name == *name).unwrap();
+            for (channel, label) in ["color", "roughness", "metallic"].into_iter().enumerate() {
+                let file = format!("textures/{name}-{label}.png");
+                let binding = [m.color_map.as_ref(), m.roughness_map.as_ref(), m.metallic_map.as_ref()][channel];
+                assert_eq!(binding, Some(&file));
+                assert_eq!(read(&zip.read(&file).unwrap()), expected[part][channel]);
+            }
+        }
+        assert_eq!((again.texture_set(), again.model_channel(), again.active_submeshes(), again.edits()), before);
+        assert_eq!(again.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
     #[test]

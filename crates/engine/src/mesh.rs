@@ -3,7 +3,7 @@
 //! the renderer draws them: corners with a position, a normal and a texture coordinate, triangles,
 //! and the parts each material covers (a texture set each).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 pub mod uv_diagnostic;
 
 /// The most triangles a model may have.
@@ -513,6 +513,38 @@ impl Gathered {
     }
 }
 
+/// Distinct names for already sanitized export stems/identifiers, in exact part order.
+/// Reserve authored stems first so a generated suffix cannot steal a later authored name.
+/// The uppercase key also avoids ordinary case-only filename collisions. Preserve the
+/// first authored spelling and the old index-based suffix when it actually is available.
+pub fn distinct_part_names(bases: Vec<String>) -> Vec<String> {
+    let key = |s: &str| s.to_uppercase();
+    let authored: HashSet<String> = bases.iter().map(|s| key(s)).collect();
+    let mut used = HashSet::with_capacity(bases.len());
+    let mut next: HashMap<String, usize> = HashMap::new();
+    bases
+        .into_iter()
+        .enumerate()
+        .map(|(i, base)| {
+            let folded = key(&base);
+            if used.insert(folded.clone()) {
+                return base;
+            }
+            // Subsequent collisions of this same stem never retry a blocked suffix.
+            let suffix = next.entry(folded).or_insert(i + 1);
+            *suffix = (*suffix).max(i + 1);
+            loop {
+                let name = format!("{base}_{suffix}");
+                *suffix += 1;
+                let folded = key(&name);
+                if !authored.contains(&folded) && used.insert(folded) {
+                    return name;
+                }
+            }
+        })
+        .collect()
+}
+
 /// The model as an OBJ file: each corner's position, texture coordinate and normal, then each
 /// part's triangles under its material (`names`, by part), naming `mtl` as its material file.
 pub fn write_obj(mesh: &Mesh, mtl: &str, names: &[String]) -> String {
@@ -632,6 +664,26 @@ fn normalized(v: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_export_names_reserve_authored_suffixes_and_case_collisions() {
+        let names = |parts: &[&str]| distinct_part_names(parts.iter().map(|n| (*n).to_owned()).collect());
+        assert_eq!(names(&["A", "B", "C"]), ["A", "B", "C"]);
+        assert_eq!(names(&["A", "A", "B"]), ["A", "A_2", "B"]);
+        assert_eq!(names(&["Paint_A", "Paint_A_3", "Paint_A"]), ["Paint_A", "Paint_A_3", "Paint_A_4"]);
+        assert_eq!(
+            names(&["Paint_A", "Paint_A_3", "Paint_A", "paint_a", "Paint_A_5", "Paint_A_4", "Other"]),
+            ["Paint_A", "Paint_A_3", "Paint_A_6", "paint_a_7", "Paint_A_5", "Paint_A_4", "Other"]
+        );
+        assert_eq!(names(&["A", "A", "a_2"]), ["A", "A_3", "a_2"]);
+        // Dense adversarial authored suffixes and repeated stems must all stay distinct.
+        let mut dense = vec!["Ink".to_owned(); 512];
+        dense.extend((2..=513).map(|n| format!("ink_{n}")));
+        let kept = distinct_part_names(dense.clone());
+        assert_eq!(kept.len(), dense.len());
+        assert_eq!(kept.iter().map(|s| s.to_uppercase()).collect::<HashSet<_>>().len(), kept.len());
+        assert_eq!(&kept[512..], &dense[512..], "generated stems cannot displace authored ones");
+    }
 
     /// A unit cube, each face wound outwards, all using one quarter of the texture.
     const CUBE: &str = "mtllib cube.mtl
