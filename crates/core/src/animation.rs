@@ -33,6 +33,11 @@ pub(crate) fn gif_alpha_cut(threshold: f32) -> u8 {
 
 /// The frames: the visible top-level layers and groups, bottom first.
 fn frames(doc: &Document) -> Vec<LayerId> {
+    #[cfg(test)]
+    SEQUENCE_WORK.with(|work| {
+        let (enumerations, indices, memberships) = work.get();
+        work.set((enumerations + 1, indices, memberships));
+    });
     animation::frames(doc)
 }
 
@@ -50,16 +55,63 @@ fn shown_with_each(doc: &Document) -> Vec<LayerId> {
     all.into_iter().enumerate().filter(|(i, _)| !range.contains(i)).map(|(_, id)| id).collect()
 }
 
-/// `units`, each as often as Animation Assist holds it.
-fn held(doc: &Document, units: Vec<LayerId>) -> Vec<LayerId> {
-    let holds = |id: LayerId| doc.animation.as_ref().map_or(0, |a| a.hold(id)) as usize;
-    units.into_iter().flat_map(|id| std::iter::repeat_n(id, 1 + holds(id))).collect()
+/// How many places this exact frame holds (including its first place).
+fn held_length(doc: &Document, id: LayerId) -> usize {
+    1 + doc.animation.as_ref().map_or(0, |a| a.hold(id)) as usize
 }
 
-/// The timeline's places: every frame (a background and a foreground too), each as often as it
-/// is held.
-fn timeline(doc: &Document) -> Vec<LayerId> {
-    held(doc, frames(doc))
+/// `units`, each as often as Animation Assist holds it.
+fn held(doc: &Document, units: Vec<LayerId>) -> Vec<LayerId> {
+    units.into_iter().flat_map(|id| std::iter::repeat_n(id, held_length(doc, id))).collect()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // Actual enumeration, index-resolution and membership work, respectively.
+    static SEQUENCE_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Map each original unit to its first matching index BEFORE expanding
+/// its held places. Never resolve the repeated IDs one by one, and never
+/// materialize that intermediate timeline. Even duplicate IDs keep the
+/// first-match behaviour of the previous position() lookup.
+fn held_indices(doc: &Document, units: &[LayerId]) -> Vec<u32> {
+    let mut first = std::collections::HashMap::with_capacity(units.len());
+    let mut result = Vec::new();
+    for (index, &id) in units.iter().enumerate() {
+        #[cfg(test)]
+        SEQUENCE_WORK.with(|work| {
+            let (enumerations, indices, memberships) = work.get();
+            work.set((enumerations, indices + 1, memberships));
+        });
+        let first = *first.entry(id).or_insert(index);
+        if let Ok(first) = u32::try_from(first) {
+            result.extend(std::iter::repeat_n(first, held_length(doc, id)));
+        }
+    }
+    result
+}
+
+/// Timeline positions belonging to IDs in the played range. Membership is
+/// by identity (not position), as before: if an unrepaired document lists
+/// the same ID both outside and inside the range, both occurrences play.
+fn held_played_places(doc: &Document, all: &[LayerId], plays: &[LayerId]) -> Vec<u32> {
+    let playing: std::collections::HashSet<_> = plays.iter().copied().collect();
+    let mut place = 0usize;
+    let mut result = Vec::new();
+    for &id in all {
+        #[cfg(test)]
+        SEQUENCE_WORK.with(|work| {
+            let (enumerations, indices, memberships) = work.get();
+            work.set((enumerations, indices, memberships + 1));
+        });
+        let end = place.checked_add(held_length(doc, id)).expect("held timeline length overflow"); // i18n: literal
+        if playing.contains(&id) {
+            result.extend((place..end).filter_map(|at| u32::try_from(at).ok()));
+        }
+        place = end;
+    }
+    result
 }
 
 /// The frames as they play: each frame that plays, as often as it is held.
@@ -74,36 +126,26 @@ impl CanvasSession {
     pub fn animation_sequence(&self) -> Vec<u32> {
         let doc = &self.shared.lock().doc;
         let all = frames(doc);
-        timeline(doc)
-            .iter()
-            .filter_map(|id| all.iter().position(|f| f == id))
-            .filter_map(|i| u32::try_from(i).ok())
-            .collect()
+        held_indices(doc, &all)
     }
 
     /// The places of `animation_sequence` that play, in order: all but a background frame's and a
     /// foreground frame's, which show with each of them instead.
     pub fn animation_played_places(&self) -> Vec<u32> {
         let doc = &self.shared.lock().doc;
-        let plays: std::collections::HashSet<LayerId> = played(doc).into_iter().collect();
-        timeline(doc)
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| plays.contains(id))
-            .filter_map(|(k, _)| u32::try_from(k).ok())
-            .collect()
+        let all = frames(doc);
+        let range = animation::played(doc.animation.as_ref(), all.len());
+        let plays = all.get(range).unwrap_or_default();
+        held_played_places(doc, &all, plays)
     }
 
     /// The frames in playing order, as `animation_frame` numbers them, each as often as it is
     /// held.
     pub fn animation_play_order(&self) -> Vec<u32> {
         let doc = &self.shared.lock().doc;
-        let plays = played(doc);
-        sequence(doc)
-            .iter()
-            .filter_map(|id| plays.iter().position(|f| f == id))
-            .filter_map(|i| u32::try_from(i).ok())
-            .collect()
+        let all = frames(doc);
+        let range = animation::played(doc.animation.as_ref(), all.len());
+        held_indices(doc, all.get(range).unwrap_or_default())
     }
 
     /// Gives an artwork opened to be looked at, with no window, the app's device and its canvas,
@@ -835,6 +877,160 @@ pub fn frame_rate(fps: f32) -> FrameRate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Same-artifact prior computation with every repeated slot searched.
+    fn old_sequences(doc: &Document) -> (Vec<u32>, Vec<u32>, Vec<u32>, usize, usize) {
+        let all = animation::frames(doc);
+        let played = all.get(animation::played(doc.animation.as_ref(), all.len())).unwrap_or_default();
+        let timeline = held(doc, all.clone());
+        let play = held(doc, played.to_vec());
+        let mut timeline_comparisons = 0;
+        let sequence = timeline
+            .iter()
+            .filter_map(|id| {
+                all.iter().position(|f| {
+                    timeline_comparisons += 1;
+                    f == id
+                })
+            })
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        let mut play_comparisons = 0;
+        let order = play
+            .iter()
+            .filter_map(|id| {
+                played.iter().position(|f| {
+                    play_comparisons += 1;
+                    f == id
+                })
+            })
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        let membership: std::collections::HashSet<_> = played.iter().copied().collect();
+        let places = timeline
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| membership.contains(id))
+            .filter_map(|(at, _)| u32::try_from(at).ok())
+            .collect();
+        (sequence, order, places, timeline_comparisons, play_comparisons)
+    }
+
+    #[test]
+    fn native_animation_sequence_resolves_each_of_256_held_frames_once() {
+        let mut doc = Document::new(2, 2);
+        for _ in 1..256 {
+            doc.add_layer();
+        }
+        let all = animation::frames(&doc);
+        assert_eq!(all.len(), 256);
+        let mut a = Animation { background: true, foreground: true, ..Default::default() };
+        for &id in &all {
+            a.set_hold(id, 60);
+        }
+        doc.animation = Some(a);
+        let expected = old_sequences(&doc);
+        assert_eq!(expected.0.len(), 256 * 61);
+        assert_eq!(expected.1.len(), 254 * 61);
+        assert_eq!(expected.2.len(), 254 * 61);
+        assert_eq!(expected.3, 61 * (256 * 257 / 2));
+        assert_eq!(expected.4, 61 * (254 * 255 / 2));
+        let s = CanvasSession::with_document(doc.clone(), String::new(), Vec::new());
+        SEQUENCE_WORK.with(|w| w.set((0, 0, 0)));
+        assert_eq!(s.animation_sequence(), expected.0);
+        assert_eq!(SEQUENCE_WORK.with(std::cell::Cell::get), (1, 256, 0));
+        SEQUENCE_WORK.with(|w| w.set((0, 0, 0)));
+        assert_eq!(s.animation_play_order(), expected.1);
+        assert_eq!(SEQUENCE_WORK.with(std::cell::Cell::get), (1, 254, 0));
+        SEQUENCE_WORK.with(|w| w.set((0, 0, 0)));
+        assert_eq!(s.animation_played_places(), expected.2);
+        assert_eq!(SEQUENCE_WORK.with(std::cell::Cell::get), (1, 0, 256));
+        assert_eq!(s.shared.lock().doc, doc, "timeline queries must not change the document or holds");
+        println!("ANIMATION_HELD_FRAME_INDEX_WORK_EXECUTED");
+    }
+
+    #[test]
+    fn native_animation_sequence_first_duplicate_identity_and_group_membership_are_preserved() {
+        let mut doc = Document::new(2, 2);
+        let background = doc.current();
+        let child = doc.add_layer();
+        let other_child = doc.add_layer();
+        assert!(doc.toggle_pick(child));
+        let group = doc.group_chosen().unwrap();
+        assert!(doc.set_current(group));
+        let hidden = doc.add_layer();
+        assert!(doc.set_visible(hidden, false));
+        let duplicate = doc.add_layer();
+        let foreground = doc.add_layer();
+        // Native animation methods read the document under the same lock;
+        // admit an unrepaired duplicate in this fixture only. The ordinary
+        // document loader repairs duplicate IDs. Preserve its old first-match
+        // and ID-membership semantics without relying on that repair.
+        let mut raw = serde_json::to_value(&doc).unwrap();
+        let layer = raw["layers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|l| l["id"] == serde_json::json!(duplicate.0))
+            .unwrap();
+        layer["id"] = serde_json::json!(background.0);
+        let mut doc: Document = serde_json::from_value(raw).unwrap();
+        assert_eq!(animation::frames(&doc), [background, group, background, foreground]);
+        assert!(!animation::frames(&doc).contains(&child));
+        assert!(!animation::frames(&doc).contains(&other_child));
+        assert!(!animation::frames(&doc).contains(&hidden));
+        doc.animation = Some(Animation {
+            background: true,
+            foreground: true,
+            holds: vec![(background, 2), (background, 59), (group, 1), (foreground, 61)],
+            ..Default::default()
+        });
+        let s = CanvasSession::with_document(doc.clone(), String::new(), Vec::new());
+        for background_on in [false, true] {
+            for foreground_on in [false, true] {
+                for pages in [false, true] {
+                    {
+                        let mut st = s.shared.lock();
+                        let a = st.doc.animation.as_mut().unwrap();
+                        a.background = background_on;
+                        a.foreground = foreground_on;
+                        a.pages = pages;
+                    }
+                    let exact = s.shared.lock().doc.clone();
+                    let (sequence, order, places, _, _) = old_sequences(&exact);
+                    assert_eq!(s.animation_sequence(), sequence);
+                    assert_eq!(s.animation_play_order(), order);
+                    assert_eq!(s.animation_played_places(), places);
+                    // The duplicate in the middle maps to the first global
+                    // index, and the first hold entry, not the later duplicate.
+                    assert_eq!(&sequence[0..8], [0, 0, 0, 1, 1, 0, 0, 0]);
+                    if background_on && foreground_on && !pages {
+                        assert_eq!(order, [0, 0, 1, 1, 1]);
+                        assert_eq!(places, (0..8).collect::<Vec<u32>>());
+                    }
+                    assert_eq!(s.shared.lock().doc, exact);
+                }
+            }
+        }
+        // No animation, a background-only frame and an empty/all-hidden
+        // timeline all retain the exact old slot rules.
+        let single = CanvasSession::with_document(Document::new(1, 1), String::new(), Vec::new());
+        assert_eq!(single.animation_sequence(), [0]);
+        assert_eq!(single.animation_play_order(), [0]);
+        assert_eq!(single.animation_played_places(), [0]);
+        single.shared.lock().doc.animation =
+            Some(Animation { background: true, foreground: true, ..Default::default() });
+        assert_eq!(single.animation_sequence(), [0]);
+        assert!(single.animation_play_order().is_empty());
+        assert!(single.animation_played_places().is_empty());
+        let mut empty = Document::new(1, 1);
+        assert!(empty.set_visible(empty.current(), false));
+        let s = CanvasSession::with_document(empty, String::new(), Vec::new());
+        assert!(s.animation_sequence().is_empty());
+        assert!(s.animation_play_order().is_empty());
+        assert!(s.animation_played_places().is_empty());
+        println!("ANIMATION_SEQUENCE_DUPLICATE_FIRST_MATCH_EXECUTED");
+    }
 
     #[test]
     fn a_layer_laid_over_keeps_what_shows_through_it() {
