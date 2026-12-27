@@ -14,8 +14,135 @@ spec = importlib.util.spec_from_file_location("nfpm_config", P/"nfpm-config.py")
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
 
+# The nFPM stub builds a genuine small DEB via dpkg-deb, without installing
+# it or executing any of its files. Its expected versions are test-owned
+# constants, not computed by the producer admission helper.
+DEB_FIXTURE = r'''
+import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile
+args = sys.argv[1:]
+assert args[:2] == ["package", "-f"] and len(args) == 7
+assert args[3:6] == ["-p", "deb", "-t"]
+config = pathlib.Path(args[2]).read_text()
+sources = [json.loads(line.split("src: ", 1)[1]) for line in config.splitlines()
+           if "- src: " in line]
+stage = pathlib.Path(sources[0]).parents[2]
+output = pathlib.Path(args[6])
+mutation = os.environ.get("MOCK_DEB_MUTATION", "")
+receipt = os.environ.get("MOCK_DEB_PRODUCER")
+if receipt:
+    pathlib.Path(receipt).write_text(str(output))
+if mutation == "no-output":
+    raise SystemExit(0)
+if mutation == "bad-output":
+    output.write_bytes(b"not a Debian package")
+    raise SystemExit(0)
+if mutation == "directory-output":
+    output.mkdir()
+    raise SystemExit(0)
+if mutation == "symlink-output":
+    output.symlink_to(pathlib.Path(os.environ["MOCK_DEB_PREVIOUS"]))
+    raise SystemExit(0)
+if mutation == "producer-fail":
+    raise SystemExit(7)
+expected_version = os.environ.get("MOCK_DEB_VERSION", "1.2.3~beta.2-1")
+arch = os.environ["NFPM_ARCH"]
+control_fields = {
+    "Package": "procraft", "Version": expected_version, "Architecture": arch,
+    "Homepage": "https://github.com/vncvltvred/menrva",
+    "Maintainer": "Fixture <fixture@example.invalid>", "Description": "Fixture package",
+}
+if mutation == "wrong-package":
+    control_fields["Package"] = "other"
+elif mutation == "wrong-version":
+    control_fields["Version"] = "1.2.2-1"
+elif mutation == "wrong-release":
+    control_fields["Version"] = expected_version.rsplit("-", 1)[0] + "-2"
+elif mutation == "wrong-epoch":
+    control_fields["Version"] = "1:" + expected_version
+elif mutation == "wrong-arch":
+    control_fields["Architecture"] = "arm64" if arch == "amd64" else "amd64"
+elif mutation == "all-arch":
+    control_fields["Architecture"] = "all"
+elif mutation == "wrong-homepage":
+    control_fields["Homepage"] = "https://example.invalid/"
+elif mutation == "missing-homepage":
+    del control_fields["Homepage"]
+with tempfile.TemporaryDirectory(prefix="fixture-deb-tree-", dir=output.parent) as td:
+    tree = pathlib.Path(td) / "tree"
+    shutil.copytree(stage, tree, symlinks=True)
+    scripts = {"postinst": pathlib.Path("packaging/linux/postinst.sh").read_bytes(),
+               "postrm": pathlib.Path("packaging/linux/postinst.sh").read_bytes()}
+    # Independent fixture representation of the pinned recipe's explicit
+    # modes and its default tree umask.
+    for path in (tree / "usr").rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            path.chmod(path.stat().st_mode & 0o7777 & ~0o002)
+    for name, mode in (("usr/bin/menrva", 0o755), ("usr/bin/procraft", 0o755),
+                       ("usr/lib/procraft/libprocraft_web_view.so", 0o644)):
+        (tree / name).chmod(mode)
+
+    def alter(path):
+        data = path.read_bytes()
+        assert data
+        path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+
+    if mutation in ("wrong-app", "wrong-compat", "wrong-library", "wrong-desktop"):
+        names = {"wrong-app": "usr/bin/menrva", "wrong-compat": "usr/bin/procraft",
+                 "wrong-library": "usr/lib/procraft/libprocraft_web_view.so",
+                 "wrong-desktop": "usr/share/applications/procraft.desktop"}
+        alter(tree / names[mutation])
+    elif mutation == "missing-mime":
+        (tree / "usr/share/mime/packages/procraft.xml").unlink()
+    elif mutation == "extra-file":
+        (tree / "usr/share/other").write_bytes(b"foreign")
+    elif mutation == "extra-directory":
+        (tree / "usr/share/extra-dir").mkdir()
+    elif mutation == "linked-compat":
+        (tree / "usr/bin/procraft").unlink()
+        (tree / "usr/bin/procraft").symlink_to("menrva")
+    elif mutation == "wrong-app-mode":
+        (tree / "usr/bin/menrva").chmod(0o644)
+    elif mutation == "wrong-share-mode":
+        (tree / "usr/share/applications/procraft.desktop").chmod(0o755)
+    elif mutation == "stage-changed":
+        alter(stage / "usr/bin/procraft")
+        alter(tree / "usr/bin/procraft")
+    control = tree / "DEBIAN"
+    control.mkdir()
+    text = "".join(f"{key}: {value}\n" for key, value in control_fields.items())
+    if mutation == "duplicate-version":
+        text += f"Version: {expected_version}\n"
+    (control / "control").write_text(text)
+    for name, data in scripts.items():
+        if mutation == "missing-postrm" and name == "postrm":
+            continue
+        p = control / name
+        p.write_bytes(data + b"# extra\n" if mutation == "wrong-postinst" and name == "postinst" else data)
+        p.chmod(0o644 if mutation == "wrong-postmode" and name == "postrm" else 0o755)
+    if mutation == "extra-postscript":
+        p = control / "preinst"
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
+    lines = []
+    for path in sorted((tree / "usr").rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            digest = hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()
+            lines.append(f"{digest}  {path.relative_to(tree).as_posix()}\n")
+    if mutation != "missing-md5":
+        if mutation == "wrong-md5":
+            lines[0] = "0" * 32 + lines[0][32:]
+        (control / "md5sums").write_text("".join(lines))
+    command = ["dpkg-deb", "-Zgzip", "--root-owner-group"]
+    if mutation in ("duplicate-version", "wrong-postmode"):
+        command.append("--nocheck")
+    subprocess.run([*command, "--build", str(tree), str(output)], check=True)
+if mutation == "producer-invalid-status":
+    raise SystemExit(7)
+'''
+
+
 def deb_invocation_fixtures(base):
-    """Actual --skip-build deb shell route; no native executable or packager."""
+    """Actual --skip-build Debian route with a real synthetic package, no install."""
     version = "1.2.3-beta.2"
     suffixes = ("/usr/bin/menrva", "/usr/bin/procraft",
                 "/usr/lib/procraft/libprocraft_web_view.so", "/usr/share/")
@@ -30,7 +157,7 @@ def deb_invocation_fixtures(base):
         checkout = case / ("source " + component if valid else "source")
         linux = checkout / "packaging/linux"
         linux.mkdir(parents=True)
-        for file in ("package.sh", "nfpm-config.py", "nfpm.yaml", "procraft-launch",
+        for file in ("package.sh", "deb-package.py", "nfpm-config.py", "nfpm.yaml", "procraft-launch",
                      "procraft.desktop", "procraft.xml", "appstream.py",
                      "menrva.metainfo.xml", "postinst.sh"):
             shutil.copyfile(P / file, linux / file)
@@ -69,7 +196,7 @@ exit 78
         marker = case/"nfpm-receipt.json"
         verify = case/"version-receipt"
         unexpected = case/"unexpected-tool"
-        # Stop after recording the exact packager inputs; no DEB is produced.
+        # Record actual packager inputs, then produce a tiny real fixture DEB.
         executable(bin_dir/"nfpm", """#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -80,7 +207,7 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
     "app_version": os.environ["PROCRAFT_APP_VERSION"],
     "target": os.environ["CARGO_TARGET_DIR"],
 }))
-""")
+""" + DEB_FIXTURE)
         executable(bin_dir/"strip", "#!/bin/sh\nexit 0\n")
         executable(bin_dir/"desktop-file-validate", '#!/bin/sh\ntest -f "$1"\n')
         executable(bin_dir/"uname", '#!/bin/sh\n[ "$1" = -m ] || exit 92\nprintf "%s\\n" "$MOCK_ARCH"\n')
@@ -98,16 +225,23 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
         assert not unexpected.exists(), (label, result.stdout, result.stderr)
         assert verify.read_text().splitlines()==[version,version,version+"-mismatch"]
         assert original_app.read_bytes()==binary_before and native.read_bytes()==b"synthetic webview"
-        assert {p.name:p.read_bytes() for p in dist.iterdir()}=={"existing":b"unchanged output"}
+        assert (dist / "existing").read_bytes() == b"unchanged output"
         if not valid:
+            assert {p.name for p in dist.iterdir()} == {"existing"}
             assert result.returncode != 0 and not marker.exists(), (label,result.stdout,result.stderr)
             assert not (target/"linux-package/nfpm.yaml").exists()
             return
         assert result.returncode == 0 and marker.is_file(), (label,result.stdout,result.stderr)
         record = json.loads(marker.read_text())
         arch = "x86_64" if host_arch == "x86_64" else "aarch64"
-        assert record["args"] == ["package","-f",str(target/"linux-package/nfpm.yaml"),
-                                  "-p","deb","-t",str(dist/f"menrva-{version}-linux-{arch}.deb")]
+        output = dist / f"menrva-{version}-linux-{arch}.deb"
+        assert record["args"][:6] == ["package","-f",str(target/"linux-package/nfpm.yaml"),
+                                      "-p","deb","-t"]
+        private = Path(record["args"][6])
+        assert private.name == output.name and private.parent.parent == dist
+        assert private.parent.name.startswith(".deb-") and not private.parent.exists()
+        assert {p.name for p in dist.iterdir()} == {"existing", output.name}
+        assert output.is_file()
         assert record["cwd"] == str(checkout)
         assert record["version"] == record["app_version"] == version
         assert record["target"] == str(target)
@@ -139,7 +273,7 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
     attempt("newline", "bad\nname", True, "x86_64", valid=False)
     attempt("carriage", "bad\rname", False, "x86_64", valid=False)
     attempt("malformed-template", "ordinary", True, "x86_64", valid=False, malformed_template=True)
-    print("Actual DEB shell invocation: six literal-path and three pre-nFPM refusal fixtures passed (stub packager only).")
+    print("Actual DEB shell invocation: six literal-path and three pre-nFPM refusal fixtures passed (real fixture DEBs).")
 
 
 def cargo_artifact_fixtures(base):
@@ -172,7 +306,7 @@ def cargo_artifact_fixtures(base):
         checkout = case / ('source & 彩墨' if relative else "source")
         linux = checkout / "packaging/linux"
         linux.mkdir(parents=True)
-        for name in ("package.sh", "cargo-artifacts.py", "nfpm-config.py", "nfpm.yaml",
+        for name in ("package.sh", "cargo-artifacts.py", "deb-package.py", "nfpm-config.py", "nfpm.yaml",
                      "procraft-launch", "procraft.desktop", "procraft.xml", "appstream.py",
                      "menrva.metainfo.xml", "postinst.sh"):
             shutil.copyfile(P / name, linux / name)
@@ -367,7 +501,7 @@ else:
 import os, pathlib, sys
 assert sys.argv[1:3] == ["package", "-f"]
 pathlib.Path(os.environ["MOCK_PACKAGED"]).write_text("package inputs admitted")
-""")
+""" + DEB_FIXTURE)
         executable(bin_dir / "strip", "#!/bin/sh\nexit 0\n")
         executable(bin_dir / "desktop-file-validate", '#!/bin/sh\ntest -f "$1"\n')
         executable(bin_dir / "uname", '#!/bin/sh\n[ "$1" = -m ] || exit 90\nprintf "%s\\n" "$MOCK_ARCH"\n')
@@ -396,6 +530,8 @@ pathlib.Path(os.environ["MOCK_PACKAGED"]).write_text("package inputs admitted")
             assert verify.read_text().splitlines() == [version, version, version + "-mismatch"]
             assert (work / "root/usr/lib/procraft" / web_name).read_bytes() == web_bytes
             assert packaged.read_text() == "package inputs admitted"
+            assert (dist / f"menrva-{version}-linux-{arch}.deb").is_file()
+            assert not list(dist.glob(".deb-*"))
             assert app.read_bytes() == app_bytes and web.read_bytes() == web_bytes
         else:
             assert keep.read_bytes() == b"previous work" and not log.exists()
@@ -429,6 +565,127 @@ pathlib.Path(os.environ["MOCK_PACKAGED"]).write_text("package inputs admitted")
           "current output pair selected, stale files and refused stages preserved.")
 
 
+def deb_output_fixtures(base):
+    """Real dpkg-deb archive controls; no package installation or launch."""
+    base.mkdir()
+    producer = base / "nfpm"
+    producer.write_text("#!/usr/bin/env python3\n" + DEB_FIXTURE)
+    producer.chmod(0o755)
+    previous = b"previous deliberately preserved Debian output"
+    prior = {}
+    template = (P / "nfpm.yaml").read_text()
+    script = (P / "postinst.sh").read_bytes()
+
+    def attempt(label, arch, version="1.2.3-beta.2", deb_version="1.2.3~beta.2-1",
+                allowed=False, mutation="", existing="regular"):
+        case = base / f"{arch}-{label}"
+        checkout = case / "source"
+        source = checkout / "packaging/linux/postinst.sh"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(script)
+        stage = case / "stage"
+        paths = {
+            "usr/bin/menrva": 0o755, "usr/bin/procraft": 0o755,
+            "usr/lib/procraft/libprocraft_web_view.so": 0o644,
+            "usr/share/applications/procraft.desktop": 0o644,
+            "usr/share/mime/packages/procraft.xml": 0o644,
+            "usr/share/doc/procraft/LICENSE-MIT": 0o644,
+            "usr/share/doc/procraft/LICENSE-APACHE": 0o644,
+            "usr/share/doc/procraft/NOTICE": 0o644,
+            "usr/share/doc/procraft/ATTRIBUTION.md": 0o644,
+            "usr/share/icons/hicolor/32x32/apps/menrva.png": 0o664,
+            "usr/share/extra words/fixture": 0o640,
+        }
+        for name, mode in paths.items():
+            p = stage / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(("synthetic staged file: " + name).encode())
+            p.chmod(mode)
+        (stage / "usr/share/empty").mkdir()
+        config_path = case / "nfpm.yaml"
+        config_path.write_text(config.render(template, str(stage)))
+        dist = case / "dist"
+        dist.mkdir()
+        output = dist / f"menrva-{version}-linux-{arch}.deb"
+        foreign = case / "foreign"
+        foreign.write_bytes(previous)
+        previous_bytes = prior.get(arch, previous)
+        if existing == "regular":
+            output.write_bytes(previous_bytes)
+        elif existing == "symlink":
+            output.symlink_to(foreign)
+        elif existing == "directory":
+            output.mkdir()
+        marker = case / "producer-receipt"
+        env = {
+            "PATH": str(base) + os.pathsep + os.defpath, "LANG": "C.UTF-8",
+            "VERSION": version, "NFPM_ARCH": "amd64" if arch == "x86_64" else "arm64",
+            "MOCK_DEB_VERSION": deb_version, "MOCK_DEB_MUTATION": mutation,
+            "MOCK_DEB_PRODUCER": str(marker), "MOCK_DEB_PREVIOUS": str(foreign),
+        }
+        result = subprocess.run(
+            ["python3", "-B", str(P / "deb-package.py"), "--root", str(checkout),
+             "--stage", str(stage), "--config", str(config_path), "--output", str(output),
+             "--version", version, "--arch", arch],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        assert (result.returncode == 0) == allowed, (label, result.stdout, result.stderr)
+        assert not list(dist.glob(".deb-*")), label
+        assert foreign.read_bytes() == previous
+        if existing in ("symlink", "directory"):
+            assert not marker.exists()
+            assert output.is_symlink() if existing == "symlink" else output.is_dir()
+        else:
+            produced = Path(marker.read_text())
+            assert produced.name == output.name and produced.parent.parent == dist
+            assert produced.parent.name.startswith(".deb-") and not produced.parent.exists()
+        if allowed:
+            assert output.is_file() and output.read_bytes() != previous_bytes
+            assert subprocess.check_output(["dpkg-deb", "--field", str(output),
+                                            "Version"], text=True).strip() == deb_version
+            assert subprocess.check_output(["dpkg-deb", "--field", str(output),
+                                            "Package"], text=True).strip() == "procraft"
+            assert output.stat().st_mode & 0o777 == 0o644
+            assert "Verified Debian package" in result.stdout
+            if label == "stable":
+                # Subsequent refusal cases preserve an actual valid prior DEB.
+                prior[arch] = output.read_bytes()
+        elif existing == "regular":
+            assert output.read_bytes() == previous_bytes
+            assert "Verified Debian package" not in result.stdout
+
+    cases = 0
+    for arch in ("x86_64", "aarch64"):
+        for label, version, deb_version in (
+            ("stable", "1.2.3", "1.2.3-1"),
+            ("beta", "1.2.3-beta.2", "1.2.3~beta.2-1"),
+            ("rc", "1.2.3-rc.98", "1.2.3~rc.98-1"),
+            ("nightly", "1.2.3-nightly.20261225.1", "1.2.3~nightly.20261225.1-1"),
+            ("nightly-beta", "1.2.3-beta.2-nightly.20261225.1", "1.2.3~beta.2-nightly.20261225.1-1"),
+            ("nightly-fallback", "1.2.3-nightly.00010101.1", "1.2.3-nightly.00010101.1-1"),
+            ("manual-coerced", "v1.02+dev", "1.2.0+dev-1"),
+            ("manual-raw", "1.2~local", "1.2~local-1"),
+        ):
+            attempt(label, arch, version, deb_version, allowed=True)
+            cases += 1
+        for mutation in (
+            "wrong-package", "wrong-version", "wrong-release", "wrong-epoch", "wrong-arch",
+            "all-arch", "wrong-homepage", "missing-homepage", "duplicate-version",
+            "wrong-app", "wrong-compat", "wrong-library", "wrong-desktop", "missing-mime",
+            "extra-file", "extra-directory", "linked-compat", "wrong-app-mode", "wrong-share-mode",
+            "wrong-md5", "missing-md5", "wrong-postinst", "missing-postrm", "wrong-postmode",
+            "extra-postscript", "stage-changed", "no-output", "bad-output", "directory-output",
+            "symlink-output", "producer-fail", "producer-invalid-status",
+        ):
+            attempt(mutation, arch, mutation=mutation)
+            cases += 1
+        attempt("foreign-destination", arch, existing="symlink")
+        attempt("directory-destination", arch, existing="directory")
+        cases += 2
+    print(f"Debian publication: {cases} actual dpkg-deb archive/producer controls; "
+          "verified selected payload and previous output custody.")
+
+
 def main():
     template = (P/"nfpm.yaml").read_text()
     # nFPM writes homepage to the binary DEB control record; WiX writes these
@@ -454,6 +711,7 @@ def main():
         t=Path(temp)
         deb_invocation_fixtures(t/"deb-fixtures")
         cargo_artifact_fixtures(t/"cargo-fixtures")
+        deb_output_fixtures(t/"deb-output-fixtures")
         env=dict(os.environ, DIST=str(t/"dist"), CARGO_TARGET_DIR=str(t/"target"))
         for formats in ("", "   ", "rpm", "deb rpm", "deb deb", "tar\nappimage", "a*"):
             r=subprocess.run(["bash",str(P/"package.sh"),"--skip-build","--formats",formats], env=env, capture_output=True)

@@ -10,7 +10,7 @@
 #
 # VERSION is the release's (default: procraft.version in android/gradle.properties). Needs cargo,
 # WebKitGTK's headers for the web view library (libwebkit2gtk-4.1-dev; the app loads it only where
-# WebKitGTK is installed), nfpm for the .deb (https://nfpm.goreleaser.com) and appimagetool for the
+# WebKitGTK is installed), nfpm and dpkg-deb for the .deb and appimagetool for the
 # AppImage (downloaded into the target folder if missing). AppImage metadata is checked with
 # Python 3; eligible public release builds also need zsyncmake (Ubuntu's zsync package).
 # Build on an old distro (CI: Ubuntu 22.04) so the binary
@@ -148,10 +148,12 @@ fi
 # ---- .deb ----------------------------------------------------------------------------------------
 if has deb; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
+  command -v dpkg-deb >/dev/null || { echo "error: Debian package verification needs dpkg-deb" >&2; exit 1; }
   export VERSION NFPM_ARCH="$DEB_ARCH"
   # Source paths are literal YAML scalars, not shell substitutions or globs.
   python3 "$HERE/nfpm-config.py" "$HERE/nfpm.yaml" "$STAGE" "$WORK/nfpm.yaml"
-  (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p deb -t "$DIST/$BASENAME.deb")
+  python3 -B "$HERE/deb-package.py" --root "$ROOT" --stage "$STAGE" --config "$WORK/nfpm.yaml" \
+    --output "$DIST/$BASENAME.deb" --version "$VERSION" --arch "$ARCH"
 fi
 
 # ---- AppImage ------------------------------------------------------------------------------------
