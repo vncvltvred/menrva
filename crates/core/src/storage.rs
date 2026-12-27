@@ -354,6 +354,26 @@ pub(crate) struct OwnedPath {
 }
 
 impl OwnedPath {
+    /// Record the actual open file's identity, whether it is our write reservation or an
+    /// existing cache file we have read. The pathname alone is not a receipt.
+    pub(crate) fn from_open_file(path: &Path, file: &std::fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("temporary file is not a regular file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            windows: same_file::Handle::from_file(file.try_clone()?)?,
+        })
+    }
+
     pub(crate) fn verify(&self) -> io::Result<()> {
         let changed = || io::Error::other("temporary file ownership changed");
         let meta = std::fs::symlink_metadata(&self.path)?;
@@ -429,21 +449,7 @@ impl File {
     /// unsuccessful partial writes). The Windows identity retains the handle;
     /// Unix keeps only metadata to avoid retaining every history piece's fd.
     pub(crate) fn owned_path(&self, path: &Path) -> io::Result<OwnedPath> {
-        let meta = self.file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::other("temporary file is not a regular file"));
-        }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(OwnedPath {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            #[cfg(windows)]
-            windows: same_file::Handle::from_file(self.file.try_clone()?)?,
-        })
+        OwnedPath::from_open_file(path, &self.file)
     }
 
     /// History is optional, but if named by a new artwork it must have actually

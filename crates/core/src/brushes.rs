@@ -1226,9 +1226,7 @@ impl CanvasSession {
         at: Option<(u32, u32)>,
         scripted: Option<&[Stamp]>,
     ) -> Option<ThumbnailImage> {
-        use crate::drawn_previews::{
-            disk_key, forget_on_disk, keep_on_disk_soon, kept_on_disk, look_key, packed, unpacked,
-        };
+        use crate::drawn_previews::{disk_key, keep_on_disk_soon, look_key, packed, read_on_disk, unpacked};
         use std::sync::Arc;
 
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
@@ -1288,9 +1286,9 @@ impl CanvasSession {
         // on in memory too (one that can't be unpacked is drawn again)
         let on_disk = brushes.filter(|_| hooks.is_none()).zip(renderer_key);
         if let Some((dir, disk)) = &on_disk
-            && let Some(png) = kept_on_disk(dir, *disk)
+            && let Some(read) = read_on_disk(dir, *disk)
         {
-            match unpacked(cw, ch, &png) {
+            match unpacked(cw, ch, read.bytes()) {
                 Some(rgba) => {
                     let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
                     #[cfg(test)]
@@ -1301,7 +1299,7 @@ impl CanvasSession {
                     }
                     st.drawn_previews.from_disk += 1;
                     if keep {
-                        st.drawn_previews.keep(*disk, png);
+                        st.drawn_previews.keep(*disk, read.into_png());
                     }
                     return Some(shown);
                 }
@@ -1309,7 +1307,7 @@ impl CanvasSession {
                     if !preview_device_is_current(&self.shared.lock(), &gpu) {
                         return None;
                     }
-                    forget_on_disk(dir, *disk);
+                    read.forget();
                 }
             }
         }

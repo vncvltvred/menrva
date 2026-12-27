@@ -270,8 +270,119 @@ static ON_DISK: Mutex<BTreeMap<PathBuf, Listed>> = Mutex::new(BTreeMap::new());
 /// first (as a run starts, by when they were written).
 struct Listed {
     folder: PathBuf,
-    files: VecDeque<(u64, u64)>,
+    files: VecDeque<ListedFile>,
     bytes: u64,
+}
+
+/// Owner of one successful publication (or one file admitted by the initial directory list).
+/// Identical keys and file lengths can have different owners. No history of old owners is kept.
+struct ListedFile {
+    key: u64,
+    bytes: u64,
+    generation: u64,
+}
+
+static DISK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn advance_disk_generation(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Zero means an unqualified read: still readable, never enough authority to unlink.
+    counter.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).map_or(0, |n| n + 1)
+}
+
+impl ListedFile {
+    fn new(key: u64, bytes: u64) -> Self {
+        Self { key, bytes, generation: advance_disk_generation(&DISK_GENERATION) }
+    }
+}
+
+/// A read of the specific listed owner. The folder is captured, not looked up again through
+/// the caller's current settings or the current build's directory.
+struct DiskReadOwner {
+    folder: PathBuf,
+    key: u64,
+    generation: u64,
+}
+
+impl DiskReadOwner {
+    fn matches(&self, listed: &Listed) -> bool {
+        self.generation != 0 && listed.files.iter().any(|f| f.key == self.key && f.generation == self.generation)
+    }
+
+    /// A missing-file read authorizes no unlink. Forget only a matching still-missing listing.
+    fn forget_missing(&self) {
+        let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(listed) = disk.get_mut(&self.folder) else { return };
+        if self.matches(listed)
+            && std::fs::symlink_metadata(file_in(&self.folder, self.key))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            listed.drop_key(self.key);
+        }
+    }
+
+    /// A damaged read may reclaim only its own still-current opened file. The same mutex spans
+    /// this admission, the native receipt's identity verification/unlink, and our writer's final
+    /// rename/registration. A new successful publication cannot slip between check and unlink.
+    fn forget(self, owned: Option<crate::storage::OwnedPath>) -> bool {
+        let Some(owned) = owned else { return false };
+        let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(listed) = disk.get_mut(&self.folder) else { return false };
+        if !self.matches(listed) {
+            return false;
+        }
+        #[cfg(test)]
+        disk_owner_point(DiskOwnerPoint::BeforeUnlink);
+        if owned.remove().is_err() {
+            return false;
+        }
+        listed.drop_key(self.key);
+        true
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskOwnerPoint {
+    BeforeRename,
+    BeforeUnlink,
+}
+
+#[cfg(test)]
+type DiskOwnerProbe = Box<dyn FnMut(DiskOwnerPoint)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static DISK_OWNER_PROBE: std::cell::RefCell<Option<DiskOwnerProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn disk_owner_point(point: DiskOwnerPoint) {
+    DISK_OWNER_PROBE.with(|p| {
+        if let Some(probe) = p.borrow_mut().as_mut() {
+            probe(point);
+        }
+    });
+}
+
+/// Keep the bytes and their exact stale-read invalidation receipt together until decode decides
+/// whether this particular read needs to be forgotten. A successful read yields only its PNG.
+pub(crate) struct KeptPreviewRead {
+    png: Arc<[u8]>,
+    owner: DiskReadOwner,
+    owned: Option<crate::storage::OwnedPath>,
+}
+
+impl KeptPreviewRead {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.png
+    }
+    pub(crate) fn into_png(self) -> Arc<[u8]> {
+        self.png
+    }
+    pub(crate) fn forget(self) -> bool {
+        self.owner.forget(self.owned)
+    }
 }
 
 /// This build's folder of kept strokes in the brushes' folder `brushes`.
@@ -346,8 +457,9 @@ fn list(brushes: &Path, folder: PathBuf) -> Listed {
         }
     }
     found.sort_unstable();
-    let mut listed = Listed { folder, files: found.into_iter().map(|(_, k, b)| (k, b)).collect(), bytes: 0 };
-    listed.bytes = listed.files.iter().map(|f| f.1).sum();
+    let mut listed =
+        Listed { folder, files: found.into_iter().map(|(_, k, b)| ListedFile::new(k, b)).collect(), bytes: 0 };
+    listed.bytes = listed.files.iter().map(|f| f.bytes).sum();
     listed.trim(0);
     listed
 }
@@ -356,48 +468,81 @@ impl Listed {
     /// The least recently used taken away until `more` bytes fit within [`DISK_BYTES`].
     fn trim(&mut self, more: u64) {
         while self.bytes + more > DISK_BYTES {
-            let Some((key, bytes)) = self.files.pop_front() else { break };
-            self.bytes -= bytes;
-            let _ = std::fs::remove_file(file_in(&self.folder, key));
+            let Some(entry) = self.files.pop_front() else { break };
+            self.bytes -= entry.bytes;
+            let _ = std::fs::remove_file(file_in(&self.folder, entry.key));
         }
     }
 
     /// The file kept under `key` dropped from the listing.
     fn drop_key(&mut self, key: u64) {
-        if let Some(at) = self.files.iter().position(|f| f.0 == key)
-            && let Some((_, bytes)) = self.files.remove(at)
+        if let Some(at) = self.files.iter().position(|f| f.key == key)
+            && let Some(entry) = self.files.remove(at)
         {
-            self.bytes -= bytes;
+            self.bytes -= entry.bytes;
         }
     }
 }
 
-/// The stroke kept on disk in the brushes' folder `brushes` under `key` (see [`disk_key`]), as
-/// [`packed`] packed it; none if none is (or it can't be read).
-pub(crate) fn kept_on_disk(brushes: &Path, key: u64) -> Option<Arc<[u8]>> {
-    let file = {
+/// The stroke kept on disk under `key` as it was actually read, with its own invalidation receipt.
+/// Opening, reading and PNG decoding stay outside the listing lock.
+pub(crate) fn read_on_disk(brushes: &Path, key: u64) -> Option<KeptPreviewRead> {
+    use std::io::{ErrorKind, Read};
+    let owner = {
         let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = listing(&mut disk, brushes);
-        let at = listed.files.iter().position(|f| f.0 == key)?;
+        let at = listed.files.iter().position(|f| f.key == key)?;
         // the most recently used last
         let entry = listed.files.remove(at)?;
+        let owner = DiskReadOwner { folder: listed.folder.clone(), key, generation: entry.generation };
         listed.files.push_back(entry);
-        file_in(&listed.folder, key)
+        owner
     };
-    match std::fs::read(&file) {
-        Ok(png) if !png.is_empty() && png.len() as u64 <= DISK_BYTES => Some(png.into()),
+    let path = file_in(&owner.folder, key);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() == ErrorKind::NotFound {
+                owner.forget_missing();
+            }
+            // Without an opened file's receipt there is no authority to delete a path.
+            return None;
+        }
+    };
+    let owned = crate::storage::OwnedPath::from_open_file(&path, &file).ok();
+    let len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    if len > DISK_BYTES {
+        drop(file);
+        owner.forget(owned);
+        return None;
+    }
+    let mut png = Vec::new();
+    // Same accepted byte limit; do not allocate or read through an unbounded size change.
+    png.try_reserve_exact(len as usize).ok()?;
+    let result = file.take(DISK_BYTES + 1).read_to_end(&mut png);
+    match result {
+        Ok(_) if !png.is_empty() && png.len() as u64 <= DISK_BYTES => {
+            Some(KeptPreviewRead { png: png.into(), owner, owned })
+        }
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => None,
         _ => {
-            forget_on_disk(brushes, key);
+            owner.forget(owned);
             None
         }
     }
+}
+
+/// Tests that need only the persistent PNG use the same actual reading and invalidation route.
+#[cfg(test)]
+pub(crate) fn kept_on_disk(brushes: &Path, key: u64) -> Option<Arc<[u8]>> {
+    read_on_disk(brushes, key).map(KeptPreviewRead::into_png)
 }
 
 /// Whether a stroke is kept on disk in the brushes' folder `brushes` under `key` (as listed: its
 /// file isn't read).
 pub(crate) fn is_on_disk(brushes: &Path, key: u64) -> bool {
     let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
-    listing(&mut disk, brushes).files.iter().any(|f| f.0 == key)
+    listing(&mut disk, brushes).files.iter().any(|f| f.key == key)
 }
 
 /// Keeps `png`, the stroke drawn under `key`, on disk in the brushes' folder `brushes` now, as
@@ -422,25 +567,37 @@ fn keep_in(brushes: &Path, folder: PathBuf, key: u64, png: &[u8]) {
         listed.trim(size);
         listed.folder.clone()
     };
+    // The helper reserves and writes the unique temporary as before. Acquire the listing lock
+    // only AFTER writing its bytes, but BEFORE returning from the write callback: the helper's
+    // ownership check/atomic rename and our registration therefore share the stale-unlink lock.
+    // No preview decoding or staging write holds this lock.
+    let mut publishing = None;
     let written = std::fs::create_dir_all(&folder)
         .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))
         .and_then(|()| {
             crate::project::write_atomically(&file_in(&folder, key), |p| {
                 crate::storage::write(p, png)
-                    .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))
+                    .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))?;
+                publishing = Some(ON_DISK.lock().unwrap_or_else(PoisonError::into_inner));
+                #[cfg(test)]
+                disk_owner_point(DiskOwnerPoint::BeforeRename);
+                Ok(())
             })
         });
     match written {
         Ok(()) => {
-            let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+            // A successful helper must have called our write callback. Do not register an
+            // unqualified owner via a second lock acquisition if that contract ever changes.
+            let Some(mut disk) = publishing else { return };
             let listed = listing_of(&mut disk, brushes, folder);
             // (kept meanwhile by another ask for it: counted once)
             listed.drop_key(key);
             listed.trim(size);
-            listed.files.push_back((key, size));
+            listed.files.push_back(ListedFile::new(key, size));
             listed.bytes += size;
         }
         Err(e) => {
+            drop(publishing);
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 log::warn!("brush previews aren't kept between runs: {e}");
@@ -501,18 +658,6 @@ pub(crate) fn written() {
     }
 }
 
-/// The stroke kept on disk under `key` in the brushes' folder `brushes` taken away (it couldn't be
-/// read or unpacked): it is drawn again.
-pub(crate) fn forget_on_disk(brushes: &Path, key: u64) {
-    let file = {
-        let mut disk = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
-        let listed = listing(&mut disk, brushes);
-        listed.drop_key(key);
-        file_in(&listed.folder, key)
-    };
-    let _ = std::fs::remove_file(file);
-}
-
 /// How many strokes are kept on disk in the brushes' folder `brushes`, and their bytes (as listed).
 #[cfg(test)]
 pub(crate) fn held_on_disk(brushes: &Path) -> (usize, u64) {
@@ -547,6 +692,194 @@ impl std::fmt::Write for HashWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_owner_folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("menrva-preview-disk-owner-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn disk_owner_png() -> (Arc<[u8]>, Vec<u8>) {
+        let (w, h) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        let rgba = [17u8, 79, 33, 255].repeat((w * h) as usize);
+        let (png, shown) = packed(w, h, rgba);
+        (png.unwrap(), shown)
+    }
+
+    fn damaged_copy(good: &[u8]) -> Vec<u8> {
+        let mut damaged = good.to_vec();
+        // An unmistakably invalid PNG, with EXACTLY the valid replacement's byte length.
+        damaged[0] ^= 0xff;
+        damaged
+    }
+
+    fn paused_disk_owner_probe(
+        stop: DiskOwnerPoint,
+        reached: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        let mut paused = false;
+        DISK_OWNER_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move |point| {
+                if !paused && point == stop {
+                    paused = true;
+                    reached.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                }
+            }))
+        });
+    }
+
+    #[test]
+    fn native_preview_stale_decode_cannot_delete_same_length_replacement_and_restart_hits_disk() {
+        use std::sync::{TryLockError, mpsc::channel};
+        use std::time::Duration;
+        let dir = disk_owner_folder("stale-read");
+        let gpu = menrva_gpu::Gpu::headless().expect("actual renderer identity required for restart");
+        let brush = Brush::round_pen();
+        let key = disk_key(look_key(&brush), &gpu);
+        let other = key ^ 0x7b29d49a7254e001;
+        let (good, pixels) = disk_owner_png();
+        let bad = damaged_copy(&good);
+        assert_eq!(bad.len(), good.len());
+        keep_on_disk(&dir, key, &bad);
+        keep_on_disk(&dir, other, &good);
+        let stale = read_on_disk(&dir, key).expect("old actual bytes");
+        assert_eq!(stale.bytes(), bad.as_slice());
+        let (w, h) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        assert!(unpacked(w, h, stale.bytes()).is_none());
+
+        // Pause the real successful write at its atomic helper's rename boundary. The stale
+        // decoder may attempt invalidation only after the replacement's actual owner publishes.
+        let (reached, ready) = channel();
+        let (resume, release) = channel();
+        let replacement = {
+            let dir = dir.clone();
+            let good = Arc::clone(&good);
+            std::thread::spawn(move || {
+                paused_disk_owner_probe(DiskOwnerPoint::BeforeRename, reached, release);
+                keep_on_disk(&dir, key, &good);
+            })
+        };
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(ON_DISK.try_lock(), Err(TryLockError::WouldBlock)), "rename shares the invalidation lock");
+        let (trying, about_to_forget) = channel();
+        let stale_reader = std::thread::spawn(move || {
+            trying.send(()).unwrap();
+            stale.forget()
+        });
+        about_to_forget.recv_timeout(Duration::from_secs(30)).unwrap();
+        resume.send(()).unwrap();
+        replacement.join().unwrap();
+        assert!(!stale_reader.join().unwrap(), "the newer same-key/same-length PNG must survive");
+        assert_eq!(held_on_disk(&dir), (2, 2 * good.len() as u64));
+        assert_eq!(std::fs::read(file_in(&folder_for_test(&dir), key)).unwrap().as_slice(), good.as_ref());
+        assert_eq!(kept_on_disk(&dir, other).unwrap().as_ref(), good.as_ref());
+
+        // A restart rebuilds the actual on-disk listing; then a genuine library preview request
+        // reads these exact retained pixels, rather than drawing a substitute or repairing a miss.
+        forget_listing(&dir);
+        let restarted = crate::CanvasSession::new(64, 64);
+        {
+            let mut st = restarted.shared.lock();
+            st.gpu = Some(gpu.clone());
+            st.brushes_dir = Some(dir.clone());
+        }
+        let row = restarted.drawn_preview(brush, 106, 32).unwrap();
+        assert_eq!(row.rgba, menrva_engine::preview::fit(&pixels, 106, 32));
+        let st = restarted.shared.lock();
+        assert_eq!((st.drawn_previews.found, st.drawn_previews.missed, st.drawn_previews.from_disk), (0, 0, 1));
+        assert!(st.preview.is_none());
+        drop(st);
+        assert_eq!(held_on_disk(&dir), (2, 2 * good.len() as u64));
+        forget_listing(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_preview_current_bad_read_unlinks_before_waiting_replacement_without_losing_it() {
+        use std::sync::{TryLockError, mpsc::channel};
+        use std::time::Duration;
+        let dir = disk_owner_folder("delete-first");
+        let key = 71;
+        let other = 72;
+        let (good, _) = disk_owner_png();
+        let bad = damaged_copy(&good);
+        keep_on_disk(&dir, key, &bad);
+        keep_on_disk(&dir, other, &good);
+        let read = read_on_disk(&dir, key).unwrap();
+        assert_eq!(read.bytes(), bad.as_slice());
+        let (reached, ready) = channel();
+        let (resume, release) = channel();
+        let invalidation = std::thread::spawn(move || {
+            paused_disk_owner_probe(DiskOwnerPoint::BeforeUnlink, reached, release);
+            read.forget()
+        });
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(ON_DISK.try_lock(), Err(TryLockError::WouldBlock)), "unlink shares the registration lock");
+        let (trying, started) = channel();
+        let replacement = {
+            let dir = dir.clone();
+            let good = Arc::clone(&good);
+            std::thread::spawn(move || {
+                trying.send(()).unwrap();
+                keep_on_disk(&dir, key, &good);
+            })
+        };
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        resume.send(()).unwrap();
+        assert!(invalidation.join().unwrap(), "the still-current damaged owner is reclaimed");
+        replacement.join().unwrap();
+        assert_eq!(held_on_disk(&dir), (2, 2 * good.len() as u64));
+        assert_eq!(kept_on_disk(&dir, key).unwrap().as_ref(), good.as_ref());
+        assert_eq!(kept_on_disk(&dir, other).unwrap().as_ref(), good.as_ref());
+        // A current damaged owner may be removed normally, but not its sibling or successor.
+        keep_on_disk(&dir, key, &bad);
+        assert!(read_on_disk(&dir, key).unwrap().forget());
+        assert!(!is_on_disk(&dir, key));
+        assert!(!file_in(&folder_for_test(&dir), key).exists());
+        assert_eq!(held_on_disk(&dir), (1, good.len() as u64));
+        forget_listing(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_preview_read_receipt_rejects_relist_external_replacement_and_unowned_missing_file() {
+        let dir = disk_owner_folder("receipt");
+        let key = 81;
+        let other = 82;
+        let (good, _) = disk_owner_png();
+        let bad = damaged_copy(&good);
+        keep_on_disk(&dir, key, &bad);
+        keep_on_disk(&dir, other, &good);
+        let stale_list = read_on_disk(&dir, key).unwrap();
+        forget_listing(&dir);
+        assert_eq!(held_on_disk(&dir).0, 2);
+        assert!(!stale_list.forget(), "an old listing generation cannot delete a re-listed owner");
+        let old_file = read_on_disk(&dir, key).unwrap();
+        // An out-of-band completed atomic rename has not changed this run's listing entry.
+        // Native opened-file identity must still protect it, even with the same byte length.
+        let path = file_in(&folder_for_test(&dir), key);
+        crate::project::write_atomically(&path, |p| {
+            crate::storage::write(p, &good)
+                .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))
+        })
+        .unwrap();
+        assert!(!old_file.forget(), "a substituted file is not the opened damaged file");
+        assert_eq!(kept_on_disk(&dir, key).unwrap().as_ref(), good.as_ref());
+
+        // A missing open permits only the matching missing listing to disappear, not a link.
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_on_disk(&dir, key).is_none());
+        assert!(!is_on_disk(&dir, key));
+        assert_eq!(kept_on_disk(&dir, other).unwrap().as_ref(), good.as_ref());
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+        assert_eq!(advance_disk_generation(&counter), u64::MAX);
+        assert_eq!(advance_disk_generation(&counter), 0);
+        forget_listing(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn past_the_most_bytes_the_least_recently_used_strokes_go() {
