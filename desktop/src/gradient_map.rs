@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{AdjustShown, CanvasSession, GradientInfo, Gradients};
+use menrva_engine::profile::Profile;
 
 use crate::compact_colours::{CompactColours, Picked};
 use crate::icons;
@@ -56,10 +57,17 @@ pub struct GradientMap {
     colouring: Option<(u32, u32, CompactColours, Pos2)>,
 }
 
-/// A gradient's colour at `t` (0..1).
+/// Encoded stop/sample coordinates as display sRGB for the desktop's egui surface.
+/// Only OKLab Display P3 declares P3 stop coordinates; other modes keep their
+/// original display semantics. Clipping here does not change any stored colour.
+fn display_colour(rgb: u32, interpolation: u32) -> Color32 {
+    let rgb = if interpolation == 3 { Profile::DisplayP3.convert_rgb(rgb, Profile::Srgb) } else { rgb };
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// A gradient's displayed colour at `t` (0..1).
 fn colour_at(g: &GradientInfo, t: f32) -> Color32 {
-    let c = menrva_core::gradient_colour_at(g, t);
-    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    display_colour(menrva_core::gradient_colour_at(g, t), g.interpolation)
 }
 fn interpolation_label(mode: u32) -> &'static str {
     match mode {
@@ -324,7 +332,7 @@ impl GradientMap {
         strip(ui, bar, g, r / bar.width(), 1.0 - r / bar.width(), 12.0);
         for s in &g.stops {
             let centre = pos2(x_of(s.position), bar.center().y);
-            let fill = Color32::from_rgb((s.rgb >> 16) as u8, (s.rgb >> 8) as u8, s.rgb as u8);
+            let fill = display_colour(s.rgb, g.interpolation);
             // the ring stands out from what it rings: white round a dark colour, black round a light one
             let light =
                 0.299 * f32::from(fill.r()) + 0.587 * f32::from(fill.g()) + 0.114 * f32::from(fill.b()) > 0.45 * 255.0;
@@ -368,6 +376,7 @@ impl GradientMap {
             match stop_at(p.x) {
                 Some(i) => {
                     let s = g.stops.get(i as usize);
+                    // The editor owns the raw stop coordinates, not the clipped display pixel.
                     let rgb = s.map_or(0, |s| s.rgb & 0xFF_FFFF);
                     let tip = pos2(x_of(s.map_or(0.0, |s| s.position)), bar.center().y - r);
                     self.colouring = Some((index, i, CompactColours::new(rgb, 0.5), tip));
@@ -476,5 +485,176 @@ mod interpolation_tests {
             assert_eq!(g.interpolation, (i as u32 + 1) % 4);
             assert_eq!(colour_at(&g, 0.5), Color32::from_gray(expected));
         }
+    }
+
+    #[test]
+    fn gradient_display_p3_native_cards_stops_and_raw_edit_custody() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // Observe the actual native draw commands, including nested shapes and
+        // clipping, rather than counting calls to the color conversion helper.
+        fn has_shape(out: &egui::FullOutput, matches: impl Fn(&egui::Shape, Rect) -> bool) -> bool {
+            fn visit(shape: &egui::Shape, clip: Rect, matches: &impl Fn(&egui::Shape, Rect) -> bool) -> bool {
+                matches(shape, clip)
+                    || match shape {
+                        egui::Shape::Vec(children) => children.iter().any(|s| visit(s, clip, matches)),
+                        _ => false,
+                    }
+            }
+            out.shapes.iter().any(|s| visit(&s.shape, s.clip_rect, &matches))
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-gradient-p3-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("gradients.json").to_string_lossy().into_owned();
+        let grades = Gradients::open(path.clone());
+        let index = grades.add_first();
+        let raw_a = 0x80A050;
+        let raw_b = 0xFF8000;
+        let raw_middle = 0xC49539;
+        // Independent D65-primary matrix + transfer-curve oracle. B is outside
+        // sRGB; its clipped presentation must never replace the stored P3 number.
+        let display_a = Color32::from_rgb(0x77, 0xA1, 0x43);
+        let display_b = Color32::from_rgb(0xFF, 0x77, 0x00);
+        let display_middle = Color32::from_rgb(0xCD, 0x93, 0x1A);
+        grades.set_stop_colour(index, 0, raw_a);
+        grades.set_stop_colour(index, 1, raw_b);
+        grades.set_interpolation(index, 3);
+        let session = CanvasSession::new(8, 8);
+        let brush_before = session.color();
+        session.use_gradients(grades.clone());
+        let original = grades.list()[index as usize].clone();
+        let row = menrva_core::gradient_preview_row(original.clone()).unwrap();
+        assert_eq!([row[0], row[128], row[256]], [raw_a, raw_middle, raw_b]);
+
+        // The real library card's strip uses the same display conversion.
+        // A constant gradient makes every visible strip column an exact oracle.
+        let card_index = grades.add_after(index);
+        grades.set_stop_colour(card_index, 0, raw_a);
+        grades.set_stop_colour(card_index, 1, raw_a);
+        let body = Rect::from_min_size(pos2(30., 40.), vec2(401., 81.));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(500., 210.));
+        let cards_ctx = egui::Context::default();
+        crate::look::install_fonts(&cards_ctx);
+        let mut cards = GradientMap::default();
+        for mode in 0..4 {
+            grades.set_interpolation(card_index, mode);
+            let list = grades.list();
+            let mut output = cards_ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(mode) + 1.), ..Default::default() },
+                |ui| cards.cards(ui, &session, &grades, body, &list, card_index),
+            );
+            output.textures_delta.clear();
+            let expected = if mode == 3 { display_a } else { Color32::from_rgb(0x80, 0xA0, 0x50) };
+            let contrary = if mode == 3 { Color32::from_rgb(0x80, 0xA0, 0x50) } else { display_a };
+            let selected_card = std::cell::Cell::new(Rect::NOTHING);
+            assert!(
+                has_shape(&output, |s, clip| {
+                    if let egui::Shape::Rect(r) = s
+                        && r.rect.width() == 108.
+                        && r.rect.height() == 69.
+                        && r.fill == argb(CARD)
+                        && clip.contains(r.rect.center())
+                    {
+                        selected_card.set(r.rect);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                "actual selected library card"
+            );
+            let visible_line = |s: &egui::Shape, clip: Rect, colour: Color32| match s {
+                egui::Shape::LineSegment { points, stroke } => {
+                    points[0].x == points[1].x
+                        && points[1].y - points[0].y > 5.
+                        && clip.contains(points[0])
+                        && selected_card.get().contains(points[0])
+                        && stroke.color == colour
+                }
+                _ => false,
+            };
+            assert!(has_shape(&output, |s, clip| visible_line(s, clip, expected)), "library mode {mode}");
+            assert!(
+                !has_shape(&output, |s, clip| visible_line(s, clip, contrary)),
+                "wrong library encoding mode {mode}"
+            );
+        }
+        assert_eq!(grades.list()[index as usize], original);
+
+        // Actual editor, actual painted discs and actual interpolated middle
+        // column. The width is odd so the middle sample is exactly t=0.5.
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut editor = GradientMap::default();
+        editor.edit(index, &grades);
+        let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - 44.), body.max);
+        let a = pos2(bar.left() + STOP / 2., bar.center().y);
+        let b = pos2(bar.right() - STOP / 2., bar.center().y);
+        let middle = bar.center();
+        let mut time = 0.;
+        let mut frame = |editor: &mut GradientMap, events| {
+            time += 1. / 60.;
+            let current = grades.list()[index as usize].clone();
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| editor.editor(ui, &session, &grades, body, index, &current),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let pointer = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let output = frame(&mut editor, vec![]);
+        for (at, expected) in [(a, display_a), (b, display_b)] {
+            assert!(
+                has_shape(&output, |s, clip| {
+                    matches!(s, egui::Shape::Circle(c) if clip.contains(c.center) && c.center == at && c.radius == STOP / 2. - 2. && c.fill == expected)
+                }),
+                "actual stop {at:?}"
+            );
+        }
+        assert!(
+            has_shape(&output, |s, clip| {
+                matches!(s, egui::Shape::LineSegment {points,stroke} if clip.contains(points[0]) && points[0] == pos2(middle.x,bar.top()) && stroke.color == display_middle)
+            }),
+            "actual interpolated P3 strip middle"
+        );
+        assert_eq!(grades.list()[index as usize], original);
+        assert_eq!(menrva_core::gradient_preview_row(original.clone()).unwrap(), row);
+
+        // A real stop tap opens the picker with its original encoded P3
+        // coordinate even though the displayed disc is clipped to sRGB.
+        frame(&mut editor, pointer(b, true));
+        frame(&mut editor, pointer(b, false));
+        let (owner, stop, picker, _) = editor.colouring.as_ref().expect("actual stop tap opens picker");
+        assert_eq!((*owner, *stop, picker.rgb()), (index, 1, raw_b));
+        assert_eq!(grades.list()[index as usize], original);
+        editor.shut();
+
+        // A real bar tap adds an exact native interpolation coordinate, not
+        // the converted display pixel or an sRGB roundtrip of that pixel.
+        frame(&mut editor, pointer(middle, true));
+        frame(&mut editor, pointer(middle, false));
+        let edited = grades.list()[index as usize].clone();
+        assert_eq!(edited.interpolation, 3);
+        assert_eq!(edited.stops.len(), 3);
+        assert_eq!(&edited.stops[..2], &original.stops);
+        assert_eq!(edited.stops[2], menrva_core::GradientStop { position: 0.5, rgb: raw_middle });
+        assert_eq!(Gradients::open(path).list()[index as usize], edited);
+        assert_eq!(session.color(), brush_before);
     }
 }
