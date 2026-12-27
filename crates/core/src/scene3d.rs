@@ -7009,8 +7009,8 @@ f 1/1 2/2",
                 let (part, channel) = (i / 3, i % 3);
                 let (visible, opacity) = if part == 0 { (false, 1.0) } else { (second_visible, second_opacity) };
                 let mut expected_doc = original[i].doc.clone();
-                assert!(expected_doc.set_visible(base.0, visible));
-                assert!(expected_doc.set_opacity(base.0, opacity));
+                assert!(expected_doc.set_visible(base, visible));
+                assert!(expected_doc.set_opacity(base, opacity));
                 assert_eq!(item.doc, expected_doc, "channel's exact non-picture state and shared metadata: {i}");
                 assert_eq!(item.id, original[i].id);
                 assert_eq!(&item.raw, &raw[part][channel]);
