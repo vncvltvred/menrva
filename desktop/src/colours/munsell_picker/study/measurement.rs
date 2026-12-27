@@ -99,7 +99,7 @@ impl DraftError {
     fn message(self) -> &'static str {
         match self {
             Self::Invalid(error) => error.message(),
-            Self::Underflow => menrva_core::i18n::tr(
+            Self::Underflow => menrva_core::tr(
                 "A nonzero decimal entry rounds to zero at numerical precision. Enter a representable value or explicit zero; no numeric result admitted.",
             ),
         }

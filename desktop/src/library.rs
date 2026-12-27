@@ -2753,8 +2753,8 @@ mod tests {
             } else {
                 None
             };
-            for id in output.textures_delta.free {
-                renderer.free_texture(&id);
+            for id in &output.textures_delta.free {
+                renderer.free_texture(id);
             }
             screenshot
         }
