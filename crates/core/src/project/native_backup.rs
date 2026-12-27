@@ -30,6 +30,7 @@ pub(super) const MAX_HISTORY: u64 = 128 * 1024 * 1024;
 pub(super) const MAX_FILES: usize = 2048;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
+const MAX_ARCHIVE: u64 = MAX_TOTAL + MAX_MANIFEST + (4 << 20);
 const MANIFEST: &str = "ProCraftNativeBackup.json";
 const FORMAT_TAG: &str = "procraft-native-saved-backup";
 const BACKUP_VERSION: u32 = 1;
@@ -163,21 +164,157 @@ fn named_file(root: &Path, name: &str) -> Result<Option<PathBuf>> {
 fn required(root: &Path, name: &str) -> Result<PathBuf> {
     named_file(root, name)?.ok_or_else(|| invalid(format!("missing {name}")))
 }
-pub(super) fn read_exact_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
+fn admit_source_metadata(meta: &fs::Metadata, limit: u64) -> Result<()> {
     if !meta.file_type().is_file() {
         return Err(invalid("not a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid("not a regular file"));
+        }
     }
     if meta.len() > limit {
         return Err(NativeBackupError::Limit);
     }
-    let mut file = fs::File::open(path)?;
-    let mut data = Vec::with_capacity(usize::try_from(meta.len()).map_err(|_| NativeBackupError::Limit)?);
-    std::io::Read::by_ref(&mut file).take(limit + 1).read_to_end(&mut data)?;
-    if data.len() as u64 != meta.len() {
+    Ok(())
+}
+
+fn same_source_stamp(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    if !a.file_type().is_file()
+        || !b.file_type().is_file()
+        || a.len() != b.len()
+        || a.modified().ok() != b.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino(), a.ctime(), a.ctime_nsec()) == (b.dev(), b.ino(), b.ctime(), b.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        // The initial Windows path stat alone isn't an exact file identity.
+        // The actual opened handle and a newly admitted named handle are
+        // compared as well below; do not infer identity from times alone.
+        a.created().ok() == b.created().ok()
+    }
+}
+
+fn open_source_leaf(path: &Path) -> Result<fs::File> {
+    // A metadata preflight doesn't make a subsequent blocking open safe.
+    // Backup's saved-file owner has always refused symlinks. Inspect the
+    // actual descriptor before reading, including a substituted FIFO.
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(fs::File::from(
+            open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+                .map_err(std::io::Error::from)?,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: never follow the terminal link.
+        Ok(fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(path)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(fs::File::open(path)?)
+    }
+}
+
+/// One exact named-file read under the saved project's existing lease.
+/// Keep independent byte/hash checks in their original owners. The
+/// current-name witness detects substitutions made across the read; this
+/// is not an atomic lock against unrestricted external ancestor renames.
+struct OpenedSavedFile<'a> {
+    path: &'a Path,
+    file: fs::File,
+    opened: fs::Metadata,
+    #[cfg(windows)]
+    identity: same_file::Handle,
+}
+impl<'a> OpenedSavedFile<'a> {
+    fn open(path: &'a Path, before: &fs::Metadata, limit: u64) -> Result<Self> {
+        admit_source_metadata(before, limit)?;
+        let file = open_source_leaf(path)?;
+        let opened = file.metadata()?;
+        admit_source_metadata(&opened, limit)?;
+        if !same_source_stamp(before, &opened) {
+            return Err(NativeBackupError::Changed);
+        }
+        #[cfg(windows)]
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        Ok(Self {
+            path,
+            file,
+            opened,
+            #[cfg(windows)]
+            identity,
+        })
+    }
+    fn finish_exact(&mut self, limit: u64) -> Result<()> {
+        // The admitted length is a read budget, not an instruction to
+        // silently ignore an appended suffix. Ask for one actual byte.
+        let mut extra = [0u8; 1];
+        loop {
+            match self.file.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => return Err(NativeBackupError::Changed),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let after = self.file.metadata()?;
+        admit_source_metadata(&after, limit)?;
+        if !same_source_stamp(&self.opened, &after) {
+            return Err(NativeBackupError::Changed);
+        }
+        let named = fs::symlink_metadata(self.path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { NativeBackupError::Changed } else { e.into() }
+        })?;
+        admit_source_metadata(&named, limit)?;
+        if !same_source_stamp(&after, &named) {
+            return Err(NativeBackupError::Changed);
+        }
+        #[cfg(windows)]
+        {
+            let check = open_source_leaf(self.path)?;
+            let actual = check.metadata()?;
+            admit_source_metadata(&actual, limit)?;
+            if !same_source_stamp(&named, &actual) || same_file::Handle::from_file(check)? != self.identity {
+                return Err(NativeBackupError::Changed);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_opened_exact_file(mut source: OpenedSavedFile<'_>, limit: u64) -> Result<Vec<u8>> {
+    let expected = source.opened.len();
+    let mut bytes = Vec::with_capacity(usize::try_from(expected).map_err(|_| NativeBackupError::Limit)?);
+    // Reserve only the admitted length, not the maximum entry limit.
+    // A growing source cannot expand this full-file allocation by reading
+    // until the larger cap; the separate EOF sentinel catches growth.
+    std::io::Read::by_ref(&mut source.file).take(expected).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != expected {
         return Err(NativeBackupError::Changed);
     }
-    Ok(data)
+    source.finish_exact(limit)?;
+    Ok(bytes)
+}
+
+fn read_admitted_exact_file(path: &Path, before: &fs::Metadata, limit: u64) -> Result<Vec<u8>> {
+    read_opened_exact_file(OpenedSavedFile::open(path, before, limit)?, limit)
+}
+
+pub(super) fn read_exact_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let before = fs::symlink_metadata(path)?;
+    read_admitted_exact_file(path, &before, limit)
 }
 pub(super) fn ordinary_document(doc: &Document) -> bool {
     let (w, h) = (doc.width(), doc.height());
@@ -207,9 +344,35 @@ fn exact_layer_zlib(bytes: &[u8], w: u32, h: u32) -> Result<()> {
 /// ORA alone can request up to 2048² and three or four channels.
 /// Never use this for unknown/interlaced/other bit depth data.
 pub(super) fn exact_png_zlib(bytes: &[u8], w: u32, h: u32, channels: usize, max_side: u32) -> Result<()> {
+    exact_png_zlib_with_window(bytes, w, h, channels, max_side, PNG_PROOF_WINDOW, |_, _, _, _| {})
+}
+
+// miniz_oxide 0.8.9's InflateState owns its LZ dictionary and the zlib
+// checksum; none of its output bytes are needed by this separate proof.
+// Keep only one reusable 64 KiB heap drain, not a second full image.
+// The actual caller still independently decodes every pixel and checks
+// physical chunks, format, CRC and exact output using its native decoder.
+const PNG_PROOF_WINDOW: usize = 64 * 1024;
+
+// The full-size window is a test-only baseline of the original policy:
+// the extra capacity-refill branch below cannot accept a full-size
+// sentinel write, because that already exceeds the exact row bound.
+// The observer is a zero-sized no-op in the production instance.
+fn exact_png_zlib_with_window(
+    bytes: &[u8],
+    w: u32,
+    h: u32,
+    channels: usize,
+    max_side: u32,
+    window: usize,
+    mut observed: impl FnMut(usize, usize, usize, bool),
+) -> Result<()> {
     use miniz_oxide::{
-        DataFormat, MZFlush, MZStatus,
-        inflate::stream::{InflateState, inflate},
+        DataFormat, MZError, MZFlush, MZStatus,
+        inflate::{
+            TINFLStatus,
+            stream::{InflateState, inflate},
+        },
     };
     if max_side == 0
         || max_side > 2048
@@ -218,14 +381,16 @@ pub(super) fn exact_png_zlib(bytes: &[u8], w: u32, h: u32, channels: usize, max_
         || h == 0
         || w > max_side
         || h > max_side
+        || window == 0
         || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
     {
         return Err(invalid("saved layer zlib bounds or signature"));
     }
     let expected = (w as usize * channels + 1) * h as usize;
-    // One extra byte discriminates excess decoded rows/output. The
-    // temporary output is dropped before the caller's ordinary decode.
-    let mut output = vec![0; expected + 1];
+    // Keep the exact original excess-output sentinel across every refill:
+    // even after all expected rows drain, offer one byte to prove whether
+    // there is more output, or only the terminal Adler/trailer to consume.
+    let mut output = vec![0; window.min(expected + 1)];
     let mut state = InflateState::new_boxed(DataFormat::Zlib);
     let (mut at, mut written, mut ended, mut seen) = (8usize, 0usize, false, false);
     let bad = || invalid("saved layer zlib stream length or checksum");
@@ -246,9 +411,11 @@ pub(super) fn exact_png_zlib(bytes: &[u8], w: u32, h: u32, channels: usize, max_
                 if ended {
                     return Err(bad());
                 }
-                let result = inflate(&mut state, input, &mut output[written..], MZFlush::None);
+                let room = output.len().min(expected + 1 - written);
+                let result = inflate(&mut state, input, &mut output[..room], MZFlush::None);
+                observed(output.len(), result.bytes_consumed, result.bytes_written, false);
                 written = written.checked_add(result.bytes_written).ok_or_else(bad)?;
-                if written > expected || result.bytes_consumed > input.len() {
+                if written > expected || result.bytes_consumed > input.len() || result.bytes_written > room {
                     return Err(bad());
                 }
                 input = &input[result.bytes_consumed..];
@@ -270,14 +437,26 @@ pub(super) fn exact_png_zlib(bytes: &[u8], w: u32, h: u32, channels: usize, max_
             // If the last IDAT was consumed with dictionary output pending,
             // finish must actually reach the complete Adler-checked end.
             while !ended {
-                let result = inflate(&mut state, &[], &mut output[written..], MZFlush::Finish);
+                let room = output.len().min(expected + 1 - written);
+                let result = inflate(&mut state, &[], &mut output[..room], MZFlush::Finish);
+                observed(output.len(), result.bytes_consumed, result.bytes_written, true);
                 written = written.checked_add(result.bytes_written).ok_or_else(bad)?;
-                if written > expected || result.bytes_consumed != 0 {
+                if written > expected || result.bytes_consumed != 0 || result.bytes_written > room {
                     return Err(bad());
                 }
                 match result.status {
                     Ok(MZStatus::StreamEnd) => ended = true,
                     Ok(MZStatus::Ok) if result.bytes_written != 0 => {}
+                    // In the pinned stream API, Finish may report Buf
+                    // for exhausted caller output while its internal
+                    // decoder still has output/known end to drain. Only
+                    // that precise positive, capacity-limited case may
+                    // retry Finish; no malformed input, checksum failure,
+                    // NeedsMoreInput or progress-free Buf is accepted.
+                    // Final success still requires StreamEnd below.
+                    Err(MZError::Buf)
+                        if result.bytes_written == room
+                            && matches!(state.last_status(), TINFLStatus::HasMoreOutput | TINFLStatus::Done) => {}
                     _ => return Err(bad()),
                 }
             }
@@ -385,6 +564,212 @@ mod strict_png_tests {
         let big: Vec<u8> = (0..257 * 269 * 4usize).map(|i| (i.wrapping_mul(31) ^ i.rotate_left(5)) as u8).collect();
         let bytes = crate::project::png_of(257, 269, &big).unwrap();
         assert_eq!(strict_layer_png(&bytes, 257, 269).unwrap(), big);
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct ProofCounts {
+        scratch: usize,
+        consumed: usize,
+        written: usize,
+        calls: usize,
+        finish_calls: usize,
+    }
+    fn proof_counts(bytes: &[u8], w: u32, h: u32, c: usize, window: usize) -> (Result<()>, ProofCounts) {
+        let mut stats = ProofCounts::default();
+        let result = exact_png_zlib_with_window(bytes, w, h, c, 2048, window, |scratch, used, made, finish| {
+            stats.scratch = stats.scratch.max(scratch);
+            stats.consumed += used;
+            stats.written += made;
+            stats.calls += 1;
+            stats.finish_calls += usize::from(finish);
+        });
+        (result, stats)
+    }
+    fn proof_png(w: u32, h: u32, c: usize, parts: &[&[u8]]) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let at = png.len();
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            let crc = menrva_engine::zip::crc32(&png[at..]);
+            png.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, if c == 4 { 6 } else { 2 }, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        for p in parts {
+            chunk(&mut png, b"IDAT", p);
+        }
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+    /// One real zlib stream of non-interlaced filter-zero scanlines, with
+    /// both compressible and irregular pixels and arbitrary alpha. The
+    /// expected native decoded pixels are specified independently of the
+    /// proof validator and are compared byte-for-byte.
+    fn proof_rows(w: u32, h: u32, c: usize, repetitive: bool) -> (Vec<u8>, Vec<u8>) {
+        let row = w as usize * c;
+        let mut raw = Vec::with_capacity((row + 1) * h as usize);
+        let mut pixels = Vec::with_capacity(row * h as usize);
+        let mut rng = 1u32;
+        for y in 0..h {
+            raw.push(0);
+            for x in 0..w {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let p = if repetitive {
+                    [x as u8, (x % 5) as u8, (y % 7) as u8, ((x + y) % 7 * 31) as u8]
+                } else {
+                    rng.to_le_bytes()
+                };
+                raw.extend_from_slice(&p[..c]);
+                pixels.extend_from_slice(&p[..c]);
+            }
+        }
+        (raw, pixels)
+    }
+
+    #[test]
+    fn native_png_proof_window_matches_full_baseline_and_exact_pixel_decode() {
+        // Actual maximum backup surface, a large less-compressible
+        // smaller RGBA layer, and original-depth 8-bit RGB ORA input.
+        for (w, h, c, repetitive) in [(1024, 1024, 4, true), (257, 269, 4, false), (511, 97, 3, false)] {
+            let (raw, pixels) = proof_rows(w, h, c, repetitive);
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+            let n = compressed.len();
+            assert!(n > 6);
+            // Split the zlib header and the final Adler bytes across
+            // physical IDAT boundaries, with legal empty IDATs too.
+            let parts = [
+                &compressed[..1],
+                &[][..],
+                &compressed[1..n - 3],
+                &compressed[n - 3..n - 1],
+                &[][..],
+                &compressed[n - 1..],
+            ];
+            for bytes in [proof_png(w, h, c, &[&compressed]), proof_png(w, h, c, &parts)] {
+                let (old, baseline) = proof_counts(&bytes, w, h, c, usize::MAX);
+                let (new, bounded) = proof_counts(&bytes, w, h, c, PNG_PROOF_WINDOW);
+                old.unwrap();
+                new.unwrap();
+                exact_png_zlib(&bytes, w, h, c, 2048).unwrap();
+                assert_eq!(baseline.scratch, raw.len() + 1);
+                assert_eq!(bounded.scratch, (raw.len() + 1).min(PNG_PROOF_WINDOW));
+                assert_eq!((baseline.consumed, baseline.written), (compressed.len(), raw.len()));
+                assert_eq!((bounded.consumed, bounded.written), (compressed.len(), raw.len()));
+                assert!(bounded.calls > 1);
+                if c == 4 {
+                    assert_eq!(strict_layer_png(&bytes, w, h).unwrap(), pixels);
+                } else {
+                    let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().unwrap();
+                    let mut actual = vec![0; reader.output_buffer_size().unwrap()];
+                    let frame = reader.next_frame(&mut actual).unwrap();
+                    assert_eq!(frame.buffer_size(), pixels.len());
+                    reader.finish().unwrap();
+                    assert_eq!(actual, pixels);
+                }
+                eprintln!("{w}x{h} c{c} proof baseline {baseline:?}; bounded {bounded:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_png_proof_window_refuses_corrupt_member_and_extent_like_original() {
+        let (w, h, c) = (389, 87, 4);
+        let (raw, pixels) = proof_rows(w, h, c, true);
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let n = compressed.len();
+        assert!(n > 8);
+        // Rebuild real chunks/CRCs. No fixture is admitted merely because
+        // a PNG's physical IEND or outer CRC remains good.
+        let mut tail = compressed.clone();
+        tail.push(0);
+        let mut concat = compressed.clone();
+        concat.extend_from_slice(&compressed);
+        let mut bad_adler = compressed.clone();
+        *bad_adler.last_mut().unwrap() ^= 1;
+        let shorter = miniz_oxide::deflate::compress_to_vec_zlib(&raw[..raw.len() - 1], 6);
+        let mut raw_long = raw.clone();
+        raw_long.push(0);
+        let longer = miniz_oxide::deflate::compress_to_vec_zlib(&raw_long, 6);
+        let valid = proof_png(w, h, c, &[&compressed[..n - 1], &compressed[n - 1..]]);
+        // Smaller experimental windows force both dictionary-pending and
+        // caller-buffer refill states, without allowing any one incorrect
+        // extra row, truncated trailer or second member to count as EOF.
+        for window in [257, 32 * 1024, PNG_PROOF_WINDOW, usize::MAX] {
+            let (good, counts) = proof_counts(&valid, w, h, c, window);
+            good.unwrap();
+            assert_eq!((counts.consumed, counts.written), (n, raw.len()));
+            for wrong in [
+                proof_png(w, h, c, &[&tail]),
+                proof_png(w, h, c, &[&compressed, &[0]]),
+                proof_png(w, h, c, &[&concat]),
+                proof_png(w, h, c, &[&compressed, &compressed]),
+                proof_png(w, h, c, &[&bad_adler]),
+                proof_png(w, h, c, &[&compressed[..n - 1]]),
+                proof_png(w, h, c, &[&compressed[..n - 4]]),
+                proof_png(w, h, c, &[&shorter]),
+                proof_png(w, h, c, &[&longer]),
+            ] {
+                assert!(proof_counts(&wrong, w, h, c, window).0.is_err(), "window {window} admitted corrupt stream");
+                assert!(exact_png_zlib(&wrong, w, h, c, 1024).is_err());
+            }
+        }
+        assert_eq!(strict_layer_png(&valid, w, h).unwrap(), pixels);
+        // Native trimming semantics are not changed by the proof: the
+        // exact decoded rows are still placed in an ordinary zero canvas.
+        let trimmed = strict_layer_png(&valid, w + 1, h + 1).unwrap();
+        let stride = (w + 1) as usize * 4;
+        let row = w as usize * 4;
+        for (actual, expected) in trimmed.chunks_exact(stride).take(h as usize).zip(pixels.chunks_exact(row)) {
+            assert_eq!(&actual[..row], expected);
+            assert_eq!(&actual[row..], &[0u8; 4]);
+        }
+        assert!(trimmed[stride * h as usize..].iter().all(|&v| v == 0));
+    }
+
+    /// Run separately in optimized, isolated processes with
+    /// MENRVA_PNG_PROOF_WINDOW=full or bounded. Tests actual proof calls
+    /// and requested heap slice; external /usr/bin/time -v can also
+    /// compare peak process RSS on the same fixed corpus (fixture setup
+    /// is common, so proof slice counters are the isolated memory result).
+    /// Do not treat the deterministic scratch reduction as a measured wall speedup.
+    #[test]
+    #[ignore = "explicit native bounded PNG proof performance comparison"]
+    fn native_png_proof_window_benchmark() {
+        let window = if std::env::var("MENRVA_PNG_PROOF_WINDOW").is_ok_and(|v| v == "full") {
+            usize::MAX
+        } else {
+            PNG_PROOF_WINDOW
+        };
+        for (w, h, c, repetitive) in [(1024, 1024, 4, true), (2048, 2048, 4, true), (1024, 1024, 3, false)] {
+            let (raw, _) = proof_rows(w, h, c, repetitive);
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+            let bytes = proof_png(w, h, c, &[&compressed]);
+            let encoded = compressed.len();
+            drop(raw);
+            drop(compressed);
+            let (warm, expected) = proof_counts(&bytes, w, h, c, window);
+            warm.unwrap();
+            let mut elapsed = Vec::new();
+            for _ in 0..9 {
+                let started = std::time::Instant::now();
+                let (result, stats) = proof_counts(std::hint::black_box(&bytes), w, h, c, window);
+                result.unwrap();
+                assert_eq!(expected, stats);
+                elapsed.push(started.elapsed());
+            }
+            elapsed.sort_unstable();
+            eprintln!(
+                "window {window} {w}x{h} c{c} compressed={} median {:?} counts {expected:?}",
+                encoded, elapsed[4]
+            );
+        }
     }
 
     #[test]
@@ -531,6 +916,107 @@ fn plan_from(root: &Path, history_root: &Path, cancelled: &dyn Fn() -> bool) -> 
     }
     Ok(Plan { names, missing, hashes, stores, size, history })
 }
+// A second, independent verification read is required after copying:
+// the source may have changed since the manifest was made. Here only its
+// exact byte count and SHA are needed, so never allocate a complete layer,
+// store or retained history entry merely to discard the buffer.
+const VERIFY_FILE_WINDOW: usize = 64 * 1024;
+fn verify_source_entry(
+    path: &Path,
+    entry: &Entry,
+    cancelled: &dyn Fn() -> bool,
+    observed: impl FnMut(usize, usize),
+) -> Result<()> {
+    check_cancel(cancelled)?;
+    let before = fs::symlink_metadata(path)?;
+    admit_source_metadata(&before, MAX_ENTRY)?;
+    if entry.size > MAX_ENTRY {
+        return Err(NativeBackupError::Limit);
+    }
+    if before.len() != entry.size {
+        return Err(NativeBackupError::Changed);
+    }
+    let mut source = OpenedSavedFile::open(path, &before, MAX_ENTRY)?;
+    verify_opened_source_entry(&mut source, entry, cancelled, observed)
+}
+/// Fingerprint an already admitted saved file without retaining its bytes.
+/// The same length/EOF/current-name checks serve both the initial manifest
+/// capture and its later independent verification. A caller walking many
+/// members may keep just one scratch allocation, never a complete entry.
+fn fingerprint_opened_source(
+    source: &mut OpenedSavedFile<'_>,
+    cancelled: &dyn Fn() -> bool,
+    output: &mut Vec<u8>,
+    mut observed: impl FnMut(usize, usize),
+) -> Result<(u64, [u8; 32])> {
+    check_cancel(cancelled)?;
+    let size = source.opened.len();
+    if size > MAX_ENTRY {
+        return Err(NativeBackupError::Limit);
+    }
+    let count = usize::try_from(size).map_err(|_| NativeBackupError::Limit)?;
+    let window = count.min(VERIFY_FILE_WINDOW);
+    // Avoid geometric capacity growth above our chosen window. Earlier
+    // small files don't force the whole 64 KiB allocation; later files
+    // can reuse an existing allocation even after a smaller logical span.
+    if output.capacity() < window {
+        *output = vec![0; window];
+    } else {
+        output.resize(window, 0);
+    }
+    let mut remaining = count;
+    let mut hash = Sha256::new();
+    while remaining > 0 {
+        check_cancel(cancelled)?;
+        let n = output.len().min(remaining);
+        let chunk = output.get_mut(..n).ok_or(NativeBackupError::Limit)?;
+        if let Err(e) = source.file.read_exact(chunk) {
+            return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                NativeBackupError::Changed
+            } else {
+                e.into()
+            });
+        }
+        hash.update(chunk);
+        remaining -= n;
+        observed(output.len(), n);
+    }
+    check_cancel(cancelled)?;
+    source.finish_exact(MAX_ENTRY)?;
+    Ok((size, hash.finalize().into()))
+}
+
+fn verify_opened_source_entry(
+    source: &mut OpenedSavedFile<'_>,
+    entry: &Entry,
+    cancelled: &dyn Fn() -> bool,
+    observed: impl FnMut(usize, usize),
+) -> Result<()> {
+    if source.opened.len() != entry.size {
+        return Err(NativeBackupError::Changed);
+    }
+    let mut output = Vec::new();
+    let (size, actual) = fingerprint_opened_source(source, cancelled, &mut output, observed)?;
+    if size != entry.size || actual != entry.sha256 {
+        return Err(NativeBackupError::Changed);
+    }
+    Ok(())
+}
+
+fn capture_entry_fingerprint(
+    path: &Path,
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+    output: &mut Vec<u8>,
+    observed: impl FnMut(usize, usize),
+) -> Result<Entry> {
+    check_cancel(cancelled)?;
+    let before = fs::symlink_metadata(path)?;
+    let mut source = OpenedSavedFile::open(path, &before, MAX_ENTRY)?;
+    let (size, sha256) = fingerprint_opened_source(&mut source, cancelled, output, observed)?;
+    Ok(Entry { name: name.to_owned(), size, sha256 })
+}
+
 fn verify_files(root: &Path, plan: &Plan, m: &Manifest, cancelled: &dyn Fn() -> bool) -> Result<()> {
     verify_files_from(root, root, plan, m, cancelled)
 }
@@ -551,32 +1037,333 @@ fn verify_files_from(
     }
     for entry in &m.files {
         check_cancel(cancelled)?;
-        let data =
-            read_exact_file(&required(version_file_root(root, history_root, &entry.name), &entry.name)?, MAX_ENTRY)?;
-        if data.len() as u64 != entry.size || digest(&data) != entry.sha256 {
-            return Err(NativeBackupError::Changed);
-        }
+        verify_source_entry(
+            &required(version_file_root(root, history_root, &entry.name), &entry.name)?,
+            entry,
+            cancelled,
+            |_, _| {},
+        )?;
     }
     Ok(())
 }
-struct Part(PathBuf);
-impl Drop for Part {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+// These files are never identified by their .part suffix alone. Keep the
+// exclusive opened handle, pin its directory where the platform permits,
+// and refuse publication/cleanup of a different named inode/handle.
+struct PartParent {
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: fs::File,
+    #[cfg(windows)]
+    identity: same_file::Handle,
+}
+
+#[cfg(windows)]
+fn open_part_windows_directory(path: &Path) -> Result<same_file::Handle> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    // Access mode 0 obtains directory identity without asking to list it.
+    let file = fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000 | 0x0020_0000).open(path)?;
+    let m = file.metadata()?;
+    if !m.file_type().is_dir() || m.file_attributes() & 0x400 != 0 {
+        return Err(invalid("native backup staging parent is not a regular directory"));
+    }
+    Ok(same_file::Handle::from_file(file)?)
+}
+
+impl PartParent {
+    fn open(path: &Path) -> Result<Self> {
+        if !fs::symlink_metadata(path)?.file_type().is_dir() {
+            return Err(invalid("native backup staging parent is not a regular directory"));
+        }
+        #[cfg(unix)]
+        let directory = {
+            use rustix::fs::{Mode, OFlags, open};
+            // Linux O_PATH pins a directory even without listing permission.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let access = OFlags::PATH;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let access = OFlags::RDONLY;
+            fs::File::from(
+                open(path, access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+                    .map_err(std::io::Error::from)?,
+            )
+        };
+        #[cfg(windows)]
+        let identity = open_part_windows_directory(path)?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(NativeBackupError::Unsupported(
+            "Native backup staging file identity is unavailable on this platform.",
+        ));
+        #[cfg(any(unix, windows))]
+        {
+            let parent = Self {
+                path: path.to_owned(),
+                #[cfg(unix)]
+                directory,
+                #[cfg(windows)]
+                identity,
+            };
+            parent.verify()?;
+            Ok(parent)
+        }
+    }
+    fn verify(&self) -> Result<()> {
+        let named = fs::symlink_metadata(&self.path)?;
+        if !named.file_type().is_dir() {
+            return Err(NativeBackupError::Changed);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let actual = self.directory.metadata()?;
+            if !actual.file_type().is_dir() || (actual.dev(), actual.ino()) != (named.dev(), named.ino()) {
+                return Err(NativeBackupError::Changed);
+            }
+        }
+        #[cfg(windows)]
+        if open_part_windows_directory(&self.path)? != self.identity {
+            return Err(NativeBackupError::Changed);
+        }
+        #[cfg(not(any(unix, windows)))]
+        return Err(NativeBackupError::Unsupported(
+            "Native backup staging file identity is unavailable on this platform.",
+        ));
+        #[cfg(any(unix, windows))]
+        Ok(())
+    }
+    fn create_exclusive(&self, leaf: &std::ffi::OsStr) -> Result<fs::File> {
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            // Same ordinary file mode/umask as the previous writer; actual
+            // creation is relative to the admitted directory, not a second
+            // interpretation of an absolute ancestor path.
+            let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
+            Ok(fs::File::from(
+                openat(
+                    &self.directory,
+                    leaf,
+                    OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    mode,
+                )
+                .map_err(std::io::Error::from)?,
+            ))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            Ok(fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x0020_0000)
+                .open(self.path.join(leaf))?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(NativeBackupError::Unsupported("Native backup staging file identity is unavailable on this platform."))
+    }
+    fn open_leaf(&self, leaf: &std::ffi::OsStr) -> Result<fs::File> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            fs::File::from(
+                openat(
+                    &self.directory,
+                    leaf,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            )
+        };
+        #[cfg(not(unix))]
+        let file = {
+            self.verify()?;
+            open_source_leaf(&self.path.join(leaf))?
+        };
+        admit_source_metadata(&file.metadata()?, MAX_ARCHIVE)?;
+        Ok(file)
+    }
+    fn verify_stamped_leaf(&self, leaf: &std::ffi::OsStr, file: &fs::File, stamp: &fs::Metadata) -> Result<()> {
+        self.verify()?;
+        let opened = file.metadata()?;
+        admit_source_metadata(&opened, MAX_ARCHIVE)?;
+        if !same_source_stamp(stamp, &opened) {
+            return Err(NativeBackupError::Changed);
+        }
+        let named = self.open_leaf(leaf)?;
+        if !same_regular_handle(file, &named)? || !same_source_stamp(&opened, &named.metadata()?) {
+            return Err(NativeBackupError::Changed);
+        }
+        Ok(())
+    }
+    fn remove_owned(&self, leaf: &std::ffi::OsStr, file: &fs::File) -> Result<()> {
+        // On Unix this can reclaim our exact link in the pinned directory
+        // even after its pathname moves. Never traverse a replacement
+        // parent, and never reclaim a different/nonregular leaf.
+        let named = self.open_leaf(leaf)?;
+        if !same_regular_handle(file, &named)? {
+            return Err(NativeBackupError::Changed);
+        }
+        #[cfg(unix)]
+        rustix::fs::unlinkat(&self.directory, leaf, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from)?;
+        #[cfg(not(unix))]
+        {
+            self.verify()?;
+            fs::remove_file(self.path.join(leaf))?;
+        }
+        Ok(())
     }
 }
+
+fn same_regular_handle(a: &fs::File, b: &fs::File) -> Result<bool> {
+    let a_meta = a.metadata()?;
+    let b_meta = b.metadata()?;
+    admit_source_metadata(&a_meta, MAX_ARCHIVE)?;
+    admit_source_metadata(&b_meta, MAX_ARCHIVE)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((a_meta.dev(), a_meta.ino()) == (b_meta.dev(), b_meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(a.try_clone()?)? == same_file::Handle::from_file(b.try_clone()?)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(NativeBackupError::Unsupported("Native backup staging file identity is unavailable on this platform."))
+}
+
+struct Part {
+    parent: PartParent,
+    leaf: std::ffi::OsString,
+    // The exact exclusive file stays open throughout writing, verification,
+    // and publication. A clone never resolves the mutable stage path.
+    file: fs::File,
+}
+impl Part {
+    fn path(&self) -> PathBuf {
+        self.parent.path.join(&self.leaf)
+    }
+    fn seal(&self) -> Result<fs::Metadata> {
+        let stamp = self.file.metadata()?;
+        self.parent.verify_stamped_leaf(&self.leaf, &self.file, &stamp)?;
+        Ok(stamp)
+    }
+    fn verified_file(&self, stamp: &fs::Metadata) -> Result<fs::File> {
+        self.parent.verify_stamped_leaf(&self.leaf, &self.file, stamp)?;
+        Ok(self.file.try_clone()?)
+    }
+    fn check_published(&self, leaf: &std::ffi::OsStr, before: &fs::Metadata) -> Result<()> {
+        let after = self.file.metadata()?;
+        // Our own hardlink/rename can legitimately change ctime. Across
+        // that syscall keep size/mtime and actual inode/handle, then use
+        // the refreshed state as the named identity witness.
+        if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+            return Err(NativeBackupError::Changed);
+        }
+        self.parent.verify_stamped_leaf(leaf, &self.file, &after)
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn link_opened(&self, leaf: &std::ffi::OsStr) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, linkat};
+        use rustix::io::Errno;
+        // Either operation links the actual open handle, not the mutable
+        // .part pathname. AT_EMPTY_PATH may need CAP_DAC_READ_SEARCH.
+        match linkat(&self.file, "", &self.parent.directory, leaf, AtFlags::EMPTY_PATH) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e == Errno::PERM
+                    || e == Errno::ACCESS
+                    || e == Errno::NOENT
+                    || e == Errno::INVAL
+                    || e == Errno::NOSYS
+                    || e == Errno::NOTSUP
+                    || e == Errno::OPNOTSUPP =>
+            {
+                self.link_opened_proc(leaf)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn link_opened_proc(&self, leaf: &std::ffi::OsStr) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, CWD, linkat};
+        use std::os::fd::AsRawFd;
+        let proc_fd = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        linkat(CWD, proc_fd.as_str(), &self.parent.directory, leaf, AtFlags::SYMLINK_FOLLOW)
+            .map_err(std::io::Error::from)
+    }
+    fn publish_new(&self, leaf: &std::ffi::OsStr, seal: &fs::Metadata) -> Result<()> {
+        self.parent.verify_stamped_leaf(&self.leaf, &self.file, seal)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let linked = self.link_opened(leaf);
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        let linked = rustix::fs::linkat(
+            &self.parent.directory,
+            &self.leaf,
+            &self.parent.directory,
+            leaf,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(std::io::Error::from);
+        #[cfg(not(unix))]
+        let linked = fs::hard_link(self.path(), self.parent.path.join(leaf));
+        linked.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists { NativeBackupError::Exists } else { e.into() }
+        })?;
+        // A filesystem without the exact supported publication operation
+        // cannot silently copy/overwrite. On path-link platforms there is
+        // no compare-and-link syscall; uncertain names never report a
+        // verified success, and aren't blindly deleted on failure.
+        self.check_published(leaf, seal).map_err(|e| {
+            invalid(format!(
+                "published backup ownership could not be verified; destination left intact for inspection ({e})"
+            ))
+        })
+    }
+    fn replace_cover(&self, old: &mut OpenedSavedFile<'_>, seal: &fs::Metadata) -> Result<()> {
+        let leaf = std::ffi::OsStr::new("thumbnail.png");
+        old.finish_exact(MAX_ENTRY)?;
+        self.parent.verify_stamped_leaf(leaf, &old.file, &old.opened)?;
+        self.parent.verify_stamped_leaf(&self.leaf, &self.file, seal)?;
+        // This replacement is only the previously verified derived cover
+        // inside the still-unpublished restore/copy directory.
+        #[cfg(unix)]
+        rustix::fs::renameat(&self.parent.directory, &self.leaf, &self.parent.directory, leaf)
+            .map_err(std::io::Error::from)?;
+        #[cfg(not(unix))]
+        fs::rename(self.path(), self.parent.path.join(leaf))?;
+        self.check_published(leaf, seal)
+    }
+}
+impl Drop for Part {
+    fn drop(&mut self) {
+        match self.parent.remove_owned(&self.leaf, &self.file) {
+            Ok(()) => (),
+            Err(NativeBackupError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => log::warn!("leaving native backup temporary alone ({}): {e}", self.path().display()),
+        }
+    }
+}
+
 fn create_part(parent: &Path) -> Result<(Part, fs::File)> {
+    let parent = PartParent::open(parent)?;
     for _ in 0..128 {
-        let name = format!(
+        let leaf = std::ffi::OsString::from(format!(
             ".procraft-native-backup-{}-{}.part",
             std::process::id(),
             NEXT_PART.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = parent.join(name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => return Ok((Part(path), f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+        ));
+        match parent.create_exclusive(&leaf) {
+            Ok(file) => {
+                let part = Part { parent, leaf, file };
+                let writer = part.file.try_clone()?;
+                return Ok((part, writer));
+            }
+            Err(NativeBackupError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(NativeBackupError::Exists)
@@ -638,6 +1425,7 @@ pub fn export_saved_native_backup(
     out.flush()?;
     out.get_ref().sync_all()?;
     drop(out);
+    let seal = part.seal()?;
     // Validate again that the source and copied raw data still belong to
     // the same actual saved document and carrier. Verify the written ZIP
     // before publishing it, not merely the writer's success return.
@@ -647,22 +1435,21 @@ pub fn export_saved_native_backup(
     }
     verify_files(&root, &second, &manifest, cancelled)?;
     {
-        let (zip, back, back_bytes) = read_archive(&part.0)?;
+        // Independently read the completed archive from a clone of the
+        // exact reserved descriptor, never a mutable temporary pathname.
+        let (zip, back, back_bytes) = read_archive_file(part.verified_file(&seal)?)?;
         if back != manifest || back_bytes != bytes {
             return Err(invalid("archive manifest changed on disk"));
         }
         for e in &manifest.files {
-            check_cancel(cancelled)?;
-            let _ = entry_bytes(&zip, e)?;
+            verify_archive_entry(&zip, e, cancelled)?;
         }
     }
     progress(0.95);
     check_cancel(cancelled)?;
-    // Atomic no-overwrite publication. A destination filesystem without
-    // hard-link support fails explicitly rather than copying over a file.
-    fs::hard_link(&part.0, &target).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists { NativeBackupError::Exists } else { e.into() }
-    })?;
+    // Atomic no-overwrite, with completed staging identity revalidated
+    // after the last progress callback and cancellation gate.
+    part.publish_new(name, &seal)?;
     progress(1.0);
     Ok(receipt(&manifest, &bytes))
 }
@@ -672,7 +1459,6 @@ pub fn export_saved_native_backup(
 // Repacked valid ZIP64/descriptor archives can still prove the same manifest.
 // Ordinary artwork/package and legacy history recovery remain independent.
 fn read_archive(path: &Path) -> Result<(StrictZipReader<'static>, Manifest, Vec<u8>)> {
-    const MAX_ARCHIVE: u64 = MAX_TOTAL + MAX_MANIFEST + (4 << 20);
     let m = fs::symlink_metadata(path)?;
     if !m.file_type().is_file() || m.len() > MAX_ARCHIVE {
         return Err(NativeBackupError::Limit);
@@ -699,6 +1485,9 @@ fn read_archive(path: &Path) -> Result<(StrictZipReader<'static>, Manifest, Vec<
     };
     #[cfg(not(any(unix, windows)))]
     let file = fs::File::open(path)?;
+    read_archive_file(file)
+}
+fn read_archive_file(file: fs::File) -> Result<(StrictZipReader<'static>, Manifest, Vec<u8>)> {
     let zip = StrictZipReader::from_file(file, MAX_ARCHIVE, MAX_FILES + 1, MAX_ENTRY as usize)
         .ok_or_else(|| invalid("native backup archive records disagree or are unreadable"))?;
     let mut found = std::collections::BTreeMap::new();
@@ -748,6 +1537,35 @@ fn read_archive(path: &Path) -> Result<(StrictZipReader<'static>, Manifest, Vec<
         }
     }
     Ok((zip, manifest, bytes))
+}
+/// The new ZIP is verified independently from its source and manifest.
+/// Its own v1 STORED members can be streamed through both the exact ZIP
+/// CRC and manifest SHA without retaining complete payloads. Repacked
+/// DEFLATE members keep their existing strict inflater/admission path.
+fn verify_archive_entry(zip: &StrictZipReader<'_>, e: &Entry, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    use menrva_engine::zip::VerifiedChunksError;
+    check_cancel(cancelled)?;
+    let mut count = 0u64;
+    let mut hash = Sha256::new();
+    match zip.visit_verified(&e.name, |chunk| {
+        check_cancel(cancelled)?;
+        count = count.checked_add(chunk.len() as u64).ok_or(NativeBackupError::Limit)?;
+        if count > e.size {
+            return Err(invalid(format!("digest mismatch {}", e.name)));
+        }
+        hash.update(chunk);
+        Ok(())
+    }) {
+        Ok(()) => (),
+        Err(VerifiedChunksError::Unreadable) => return Err(invalid(format!("unreadable {}", e.name))),
+        Err(VerifiedChunksError::Visitor(error)) => return Err(error),
+    }
+    check_cancel(cancelled)?;
+    let actual: [u8; 32] = hash.finalize().into();
+    if count != e.size || actual != e.sha256 {
+        return Err(invalid(format!("digest mismatch {}", e.name)));
+    }
+    Ok(())
 }
 fn entry_bytes(zip: &StrictZipReader<'_>, e: &Entry) -> Result<Vec<u8>> {
     let bytes = zip.read(&e.name).ok_or_else(|| invalid(format!("unreadable {}", e.name)))?;
@@ -856,18 +1674,47 @@ fn verify_native_restore(root: &Path, plan: &Plan) -> Result<RestoredThumbnail> 
 // Called only once the complete extracted source and exact file set were
 // verified. The stage is still unpublished. Only the derived cover can
 // change; if rendering refused, omit it rather than exposing stale pixels.
-fn publish_restored_thumbnail(root: &Path, thumbnail: RestoredThumbnail) -> Result<()> {
+fn publish_restored_thumbnail(root: &Path, thumbnail: RestoredThumbnail, expected: Option<&Entry>) -> Result<()> {
     let RestoredThumbnail::Private(bytes) = thumbnail else { return Ok(()) };
+    let leaf = std::ffi::OsStr::new("thumbnail.png");
+    let entry = expected
+        .filter(|e| e.name == "thumbnail.png")
+        .ok_or_else(|| invalid("missing verified private cover receipt"))?;
     let path = required(root, "thumbnail.png")?;
+    let before = fs::symlink_metadata(&path)?;
+    let mut old = OpenedSavedFile::open(&path, &before, MAX_ENTRY)?;
+    // Revalidate the actual archived derivative before removing or
+    // replacing it. The source manifest, not merely the current pathname,
+    // authorizes this non-destructive cover repair in the hidden stage.
+    verify_opened_source_entry(&mut old, entry, &|| false, |_, _| {})?;
     match bytes {
         Some(bytes) => {
             let (part, mut out) = create_part(root)?;
             out.write_all(&bytes)?;
             out.sync_all()?;
             drop(out);
-            fs::rename(&part.0, &path)?;
+            let seal = part.seal()?;
+            if seal.len() != bytes.len() as u64 {
+                return Err(NativeBackupError::Changed);
+            }
+            // Verify the newly generated cover from its opened reservation.
+            use std::io::Seek;
+            let mut file = part.verified_file(&seal)?;
+            file.rewind()?;
+            let mut actual = Vec::with_capacity(bytes.len());
+            file.take(bytes.len() as u64).read_to_end(&mut actual)?;
+            if actual != bytes {
+                return Err(NativeBackupError::Changed);
+            }
+            part.replace_cover(&mut old, &seal)?;
         }
-        None => fs::remove_file(&path)?,
+        None => {
+            let parent = PartParent::open(root)?;
+            old.finish_exact(MAX_ENTRY)?;
+            parent.verify_stamped_leaf(leaf, &old.file, &old.opened)?;
+            parent.remove_owned(leaf, &old.file)?;
+            parent.verify()?;
+        }
     }
     Ok(())
 }
@@ -917,18 +1764,28 @@ fn earlier_note(dir: &Path) -> Result<(PathBuf, Vec<u8>, u64)> {
 /// the previous version, current document or their shared history.
 pub(crate) fn capture_earlier_copy(
     dir: &Path,
-    stage: Option<&Path>,
+    stage: Option<&crate::gallery::EarlierCopyStage>,
     expected: Option<&EarlierCopyOffer>,
 ) -> Result<EarlierCopy> {
     let (previous, note, kept_ms) = earlier_note(dir)?;
     let source = plan_from(&previous, dir, &|| false)?;
     // Names already sorted and bounded by the original strict backup owner.
     let mut entries = Vec::with_capacity(source.names.len());
+    let mut digest_window = Vec::new();
     for name in &source.names {
         let root = version_file_root(&previous, dir, name);
-        let bytes = read_exact_file(&required(root, name)?, MAX_ENTRY)?;
-        entries.push(Entry { name: name.clone(), size: bytes.len() as u64, sha256: digest(&bytes) });
+        // The offer's initial manifest needs SHA/size only, including
+        // potentially very large retained history pieces. No need to
+        // allocate each file merely to discard it after hashing.
+        entries.push(capture_entry_fingerprint(
+            &required(root, name)?,
+            name,
+            &|| false,
+            &mut digest_window,
+            |_, _| {},
+        )?);
     }
+    drop(digest_window);
     let manifest = Manifest {
         format: FORMAT_TAG.to_owned(),
         version: BACKUP_VERSION,
@@ -964,23 +1821,38 @@ pub(crate) fn capture_earlier_copy(
         return Err(NativeBackupError::Changed);
     }
     if let Some(stage) = stage {
-        // A fresh sibling of the Gallery (not deep inside it): a process
-        // ending before renderer verification cannot publish an artwork.
-        if fs::read_dir(stage)?.next().is_some() {
+        // Revalidate the actual reserved directory, not just an empty name.
+        // The initial source receipt and exact per-entry content checks stay
+        // unchanged. Before (and after) each staging write reject a changed
+        // stage; do not admit a newly empty directory as a replacement.
+        stage.verify()?;
+        let mut initial = fs::read_dir(stage.path())
+            .inspect_err(|_| stage.retain_uncertain("initial stage inventory is unavailable"))?;
+        if initial.next().is_some() {
+            stage.retain_uncertain("fresh earlier copy stage contains an unadmitted entry");
             return Err(invalid("earlier copy stage is not empty"));
         }
+        drop(initial);
         for entry in manifest
             .files
             .iter()
             .filter(|e| e.name != "artwork.json")
             .chain(manifest.files.iter().filter(|e| e.name == "artwork.json"))
         {
+            stage.verify()?;
             let root = version_file_root(&previous, dir, &entry.name);
             let bytes = read_exact_file(&required(root, &entry.name)?, MAX_ENTRY)?;
             if bytes.len() as u64 != entry.size || digest(&bytes) != entry.sha256 {
                 return Err(NativeBackupError::Changed);
             }
-            create_verified_file(stage, &entry.name, &bytes)?;
+            stage.verify()?;
+            if let Err(e) = create_verified_file(stage.path(), &entry.name, &bytes) {
+                if matches!(&e,NativeBackupError::Io(io) if io.kind()==std::io::ErrorKind::AlreadyExists) {
+                    stage.retain_uncertain("an unrelated entry occupies an earlier-copy destination");
+                }
+                return Err(e);
+            }
+            stage.verify()?;
         }
     }
     let again = plan_from(&previous, dir, &|| false)?;
@@ -992,18 +1864,16 @@ pub(crate) fn capture_earlier_copy(
         return Err(NativeBackupError::Changed);
     }
     verify_files_from(&previous, dir, &again, &manifest, &|| false)?;
+    if let Some(stage) = stage {
+        stage.verify()?;
+    }
     Ok(EarlierCopy { offer, manifest })
 }
 
-/// Run after releasing the original's closed-owner lease: native opening
-/// of the isolated staging project must not recursively take that lease.
-pub(crate) fn verify_earlier_copy(stage: &Path, capture: &EarlierCopy) -> Result<()> {
-    let actual = plan(stage, &|| false)?;
-    verify_files(stage, &actual, &capture.manifest, &|| false)?;
-    let thumbnail = verify_native_restore(stage, &actual)?;
-    verify_files(stage, &actual, &capture.manifest, &|| false)?;
+// Exact names in the staged directory, before and after the native renderer.
+fn verify_earlier_inventory(path: &Path, actual: &Plan) -> Result<()> {
     let mut after = BTreeSet::new();
-    for e in fs::read_dir(stage)? {
+    for e in fs::read_dir(path)? {
         let e = e?;
         let name = e.file_name().into_string().map_err(|_| invalid("unexpected earlier-copy file"))?;
         if e.file_type()?.is_dir() && matches!(name.as_str(), "layers" | "history" | "about") {
@@ -1030,7 +1900,80 @@ pub(crate) fn verify_earlier_copy(stage: &Path, capture: &EarlierCopy) -> Result
     if after.iter().ne(actual.names.iter()) {
         return Err(invalid("native earlier copy changed its exact saved file set"));
     }
-    publish_restored_thumbnail(stage, thumbnail)
+    Ok(())
+}
+
+// A native/cover failure can be ordinary (e.g. renderer unavailable or
+// storage refused) and the exact owned stage can still be cleaned. Recheck
+// the data only on that failure path; preserve it on any custody uncertainty.
+fn retain_changed_earlier_stage(
+    stage: &crate::gallery::EarlierCopyStage,
+    actual: &Plan,
+    capture: &EarlierCopy,
+    reason: &str,
+) {
+    if stage.verify().is_err() {
+        stage.retain_uncertain(reason);
+        return;
+    }
+    if verify_files(stage.path(), actual, &capture.manifest, &|| false)
+        .and_then(|_| verify_earlier_inventory(stage.path(), actual))
+        .is_err()
+        || stage.verify().is_err()
+    {
+        stage.retain_uncertain(reason);
+    }
+}
+
+/// Run after releasing the original's closed-owner lease: native opening
+/// of the isolated staging project must not recursively take that lease.
+pub(crate) fn verify_earlier_copy(stage: &crate::gallery::EarlierCopyStage, capture: &EarlierCopy) -> Result<()> {
+    stage.verify()?;
+    let path = stage.path();
+    let actual = plan(path, &|| false)
+        .inspect_err(|_| stage.retain_uncertain("copied project could not be admitted for verification"))?;
+    stage.verify()?;
+    verify_files(path, &actual, &capture.manifest, &|| false)
+        .inspect_err(|_| stage.retain_uncertain("copied entries differ from the admitted manifest"))?;
+    // Before calling the renderer, check for unknown files as well as the
+    // exact named manifest. Otherwise an unadmitted entry could be deleted
+    // by ordinary stage cleanup after native refusal.
+    verify_earlier_inventory(path, &actual)
+        .inspect_err(|_| stage.retain_uncertain("staged inventory contains unknown, missing or unreadable entries"))?;
+    stage.verify()?;
+    let thumbnail = match verify_native_restore(path, &actual) {
+        Ok(thumbnail) => thumbnail,
+        Err(e) => {
+            retain_changed_earlier_stage(
+                stage,
+                &actual,
+                capture,
+                "native refusal left an uncertain earlier-copy stage",
+            );
+            return Err(e);
+        }
+    };
+    stage.verify()?;
+    verify_files(path, &actual, &capture.manifest, &|| false)
+        .inspect_err(|_| stage.retain_uncertain("native verification changed the admitted entries"))?;
+    verify_earlier_inventory(path, &actual)
+        .inspect_err(|_| stage.retain_uncertain("native verification changed the exact staged inventory"))?;
+    // The private/public derivative policy may replace or remove a cover.
+    // It has authority only within our independently verified stage.
+    stage.verify()?;
+    if let Err(e) =
+        publish_restored_thumbnail(path, thumbnail, capture.manifest.files.iter().find(|e| e.name == "thumbnail.png"))
+    {
+        retain_changed_earlier_stage(
+            stage,
+            &actual,
+            capture,
+            "cover publication refusal left an uncertain earlier-copy stage",
+        );
+        return Err(e);
+    }
+    stage.verify()?;
+    Ok(())
 }
 
 /// The Gallery alone creates this fresh directory, holds its import journal
@@ -1105,7 +2048,7 @@ pub(crate) fn restore_into_new_gallery_folder(
         return Err(invalid("native restore changed its saved file set"));
     }
     check_cancel(cancelled)?;
-    publish_restored_thumbnail(root, thumbnail)?;
+    publish_restored_thumbnail(root, thumbnail, manifest.files.iter().find(|e| e.name == "thumbnail.png"))?;
     progress(1.0);
     Ok(receipt(&manifest, &bytes))
 }
@@ -1117,6 +2060,657 @@ mod strict_archive_tests {
     use super::*;
     use crate::history_size_tests::{folder, text};
     use menrva_engine::zip::{ZipReader as LegacyZipReader, crc32};
+
+    #[test]
+    fn native_earlier_copy_initial_fingerprint_reuses_bounded_window_and_exact_manifest() {
+        let root = folder("earlier-initial-fingerprint");
+        fs::create_dir_all(&root).unwrap();
+        let large =
+            (0..(4 * 1024 * 1024 + 37usize)).map(|i| (i.rotate_left(3) ^ i.wrapping_mul(29)) as u8).collect::<Vec<_>>();
+        let small = vec![79; 129];
+        let cases = [
+            ("history/a.bin", large.as_slice()),
+            ("history/b.bin", small.as_slice()),
+            ("history/c.bin", &[][..]),
+            ("history/d.bin", large.as_slice()),
+        ];
+        let mut window = Vec::new();
+        let mut allocation = None;
+        let mut original = Vec::new();
+        let mut streamed = Vec::new();
+        for (i, (name, bytes)) in cases.into_iter().enumerate() {
+            let path = root.join(format!("fixture-{i}"));
+            fs::write(&path, bytes).unwrap();
+            let baseline = read_exact_file(&path, MAX_ENTRY).unwrap();
+            original.push(Entry { name: name.into(), size: baseline.len() as u64, sha256: digest(&baseline) });
+            let mut visits = 0usize;
+            let mut total = 0usize;
+            let mut largest = 0usize;
+            let got = capture_entry_fingerprint(&path, name, &|| false, &mut window, |w, n| {
+                visits += 1;
+                total += n;
+                largest = largest.max(w);
+            })
+            .unwrap();
+            assert_eq!(got, *original.last().unwrap());
+            assert_eq!(
+                (visits, total, largest),
+                (bytes.len().div_ceil(VERIFY_FILE_WINDOW), bytes.len(), bytes.len().min(VERIFY_FILE_WINDOW))
+            );
+            assert_eq!(window.len(), bytes.len().min(VERIFY_FILE_WINDOW));
+            assert!(window.capacity() >= VERIFY_FILE_WINDOW);
+            let current = (window.as_ptr(), window.capacity());
+            if let Some(prior) = allocation {
+                assert_eq!(prior, current, "every member reuses the same bounded allocation");
+            } else {
+                allocation = Some(current);
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            streamed.push(got);
+        }
+        let canonical = |files| {
+            serde_json::to_vec(&Manifest {
+                format: FORMAT_TAG.into(),
+                version: BACKUP_VERSION,
+                time_lapse_included: false,
+                previous_versions_included: false,
+                files,
+            })
+            .unwrap()
+        };
+        assert_eq!(canonical(streamed), canonical(original));
+
+        let source = root.join("fixture-0");
+        let reads = std::cell::Cell::new(0);
+        let stopped = capture_entry_fingerprint(&source, "history/a.bin", &|| reads.get() >= 2, &mut window, |_, _| {
+            reads.set(reads.get() + 1)
+        });
+        assert!(matches!(stopped, Err(NativeBackupError::Cancelled)));
+        assert_eq!(reads.get(), 2);
+        let mut appended = false;
+        let grown = capture_entry_fingerprint(&source, "history/a.bin", &|| false, &mut window, |_, _| {
+            if !appended {
+                fs::OpenOptions::new().append(true).open(&source).unwrap().write_all(&[19]).unwrap();
+                appended = true;
+            }
+        });
+        assert!(matches!(grown, Err(NativeBackupError::Changed)));
+        let mut extra = large.clone();
+        extra.push(19);
+        assert_eq!(fs::read(&source).unwrap(), extra);
+        fs::write(&source, &large).unwrap();
+        assert_eq!(
+            capture_entry_fingerprint(&source, "history/a.bin", &|| false, &mut window, |_, _| {}).unwrap().sha256,
+            digest(&large)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_earlier_copy_initial_fingerprint_refuses_same_bytes_at_replaced_name() {
+        let root = folder("earlier-initial-owner");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("named");
+        let held = root.join("held");
+        let bytes = vec![115; VERIFY_FILE_WINDOW * 2 + 19];
+        fs::write(&source, &bytes).unwrap();
+        let stamp = fs::metadata(&source).unwrap().modified().unwrap();
+        let mut window = Vec::new();
+        let mut changed = false;
+        let mut read = 0;
+        let got = capture_entry_fingerprint(&source, "history/owner", &|| false, &mut window, |_, n| {
+            read += n;
+            if !changed {
+                fs::rename(&source, &held).unwrap();
+                fs::write(&source, &bytes).unwrap();
+                fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
+                changed = true;
+            }
+        });
+        assert!(changed);
+        assert_eq!(read, bytes.len());
+        assert!(matches!(got, Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&held).unwrap(), bytes);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(
+            capture_entry_fingerprint(&source, "history/owner", &|| false, &mut window, |_, _| {}).unwrap().sha256,
+            digest(&bytes)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Exact predecessor of the first digest-only manifest capture, used
+    // solely by the comparator and explicitly requested benchmark below.
+    fn full_buffer_initial_entries(previous: &Path, dir: &Path, names: &[String]) -> (Vec<Entry>, usize) {
+        let mut entries = Vec::with_capacity(names.len());
+        let mut peak = 0;
+        for name in names {
+            let root = version_file_root(previous, dir, name);
+            let bytes = read_exact_file(&required(root, name).unwrap(), MAX_ENTRY).unwrap();
+            peak = peak.max(bytes.capacity());
+            entries.push(Entry { name: name.clone(), size: bytes.len() as u64, sha256: digest(&bytes) });
+        }
+        (entries, peak)
+    }
+
+    fn full_buffer_earlier_offer(dir: &Path) -> EarlierCopyOffer {
+        let (previous, note, kept_ms) = earlier_note(dir).unwrap();
+        let source = plan_from(&previous, dir, &|| false).unwrap();
+        let (files, _) = full_buffer_initial_entries(&previous, dir, &source.names);
+        let manifest = Manifest {
+            format: FORMAT_TAG.into(),
+            version: BACKUP_VERSION,
+            time_lapse_included: false,
+            previous_versions_included: false,
+            files,
+        };
+        let canonical = serde_json::to_vec(&manifest).unwrap();
+        let path = dir.to_str().unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"procraft earlier copy/1\0");
+        hash.update((path.len() as u64).to_le_bytes());
+        hash.update(path.as_bytes());
+        hash.update((note.len() as u64).to_le_bytes());
+        hash.update(&note);
+        hash.update(&canonical);
+        EarlierCopyOffer {
+            kept_ms,
+            identity: hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().concat(),
+            files: manifest.files.len() as u32,
+            bytes: manifest.files.iter().map(|e| e.size).sum(),
+        }
+    }
+
+    // Isolated, ignored actual-data comparison. Use an explicit unchanged
+    // closed local copy of an earlier-version directory, no writes/copy/
+    // publication. Times are measured only when this binary runs.
+    #[test]
+    #[ignore = "set MENRVA_EARLIER_COPY_SOURCE to a closed saved project copy; optimized test binary"]
+    fn native_earlier_copy_initial_fingerprint_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let dir =
+            PathBuf::from(std::env::var("MENRVA_EARLIER_COPY_SOURCE").expect("closed local earlier-copy source path"));
+        let (previous, _, _) = earlier_note(&dir).unwrap();
+        let plan = plan_from(&previous, &dir, &|| false).unwrap();
+        let (want, _) = full_buffer_initial_entries(&previous, &dir, &plan.names);
+        let old = || {
+            let start = Instant::now();
+            let (actual, peak) = full_buffer_initial_entries(&previous, &dir, &plan.names);
+            let time = start.elapsed();
+            assert_eq!(black_box(actual), want);
+            (time, peak)
+        };
+        let new = || {
+            let start = Instant::now();
+            let mut window = Vec::new();
+            let actual = plan
+                .names
+                .iter()
+                .map(|name| {
+                    let root = version_file_root(&previous, &dir, name);
+                    capture_entry_fingerprint(&required(root, name).unwrap(), name, &|| false, &mut window, |_, _| {})
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let time = start.elapsed();
+            let peak = window.capacity();
+            assert_eq!(black_box(actual), want);
+            (time, peak)
+        };
+        let (mut former, mut current) = (Vec::new(), Vec::new());
+        let (mut old_peak, mut new_peak) = (0, 0);
+        for i in 0..7 {
+            let (a, b) = if i % 2 == 0 {
+                (old(), new())
+            } else {
+                let b = new();
+                (old(), b)
+            };
+            former.push(a.0);
+            current.push(b.0);
+            old_peak = old_peak.max(a.1);
+            new_peak = new_peak.max(b.1);
+        }
+        former.sort();
+        current.sort();
+        let total = want.iter().map(|e| e.size).sum::<u64>();
+        eprintln!(
+            "{} exact initial entries / {total} B; full-buffer median {:?}, bounded median {:?}; largest source scratch capacity {old_peak} -> {new_peak} bytes",
+            want.len(),
+            former[3],
+            current[3]
+        );
+    }
+
+    #[test]
+    fn native_backup_part_exact_cleanup_and_no_clobber_preserve_unowned_names() {
+        use std::ffi::OsStr;
+        let root = folder("native-backup-part-custody");
+        fs::create_dir_all(&root).unwrap();
+        let data = b"the completed, exact native backup bytes";
+        let foreign_part = root.join("foreign.part");
+        fs::write(&foreign_part, b"prior .part sentinel").unwrap();
+        let parent = PartParent::open(&root).unwrap();
+        assert!(matches!(parent.create_exclusive(OsStr::new("foreign.part")),
+            Err(NativeBackupError::Io(e)) if e.kind()==std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&foreign_part).unwrap(), b"prior .part sentinel");
+        drop(parent);
+        let (part, mut writer) = create_part(&root).unwrap();
+        let partial = part.path();
+        writer.write_all(b"unfinished").unwrap();
+        drop(writer);
+        drop(part);
+        assert!(!partial.exists(), "only the partial file that was created by this operation is reclaimed");
+        assert_eq!(fs::read(&foreign_part).unwrap(), b"prior .part sentinel");
+        let (part, mut writer) = create_part(&root).unwrap();
+        writer.write_all(data).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let stage = part.path();
+        let seal = part.seal().unwrap();
+        let taken = root.join("taken.pcbak");
+        fs::write(&taken, b"foreign final sentinel").unwrap();
+        assert!(matches!(part.publish_new(OsStr::new("taken.pcbak"), &seal), Err(NativeBackupError::Exists)));
+        assert_eq!(fs::read(&taken).unwrap(), b"foreign final sentinel");
+        part.publish_new(OsStr::new("new.pcbak"), &seal).unwrap();
+        assert_eq!(fs::read(root.join("new.pcbak")).unwrap(), data);
+        drop(part);
+        assert!(!stage.exists());
+        assert_eq!(fs::read(root.join("new.pcbak")).unwrap(), data);
+
+        let (part, mut writer) = create_part(&root).unwrap();
+        writer.write_all(data).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let stage = part.path();
+        let seal = part.seal().unwrap();
+        let held = root.join("held-original.part");
+        fs::rename(&stage, &held).unwrap();
+        fs::write(&stage, b"foreign stage sentinel").unwrap();
+        assert!(part.verified_file(&seal).is_err());
+        assert!(part.publish_new(OsStr::new("must-not-publish.pcbak"), &seal).is_err());
+        drop(part);
+        assert!(!root.join("must-not-publish.pcbak").exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"foreign stage sentinel");
+        assert_eq!(fs::read(&held).unwrap(), data);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_backup_part_linux_exact_fd_link_survives_source_name_race_and_proc_fallback() {
+        use std::ffi::OsStr;
+        let root = folder("native-backup-part-fd-link");
+        fs::create_dir_all(&root).unwrap();
+        let (part, mut writer) = create_part(&root).unwrap();
+        let data = b"exact verified file description";
+        writer.write_all(data).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let seal = part.seal().unwrap();
+        let stage = part.path();
+        assert!(part.verified_file(&seal).is_ok());
+        // Deliberate mutation precisely after the production preflight.
+        // Exercise the private Linux publication primitive directly to
+        // show it cannot resolve the now-foreign staging pathname.
+        let held = root.join("prior.part");
+        fs::rename(&stage, &held).unwrap();
+        fs::write(&stage, b"foreign stage").unwrap();
+        part.link_opened(OsStr::new("fd.pcbak")).unwrap();
+        part.link_opened_proc(OsStr::new("proc.pcbak")).unwrap();
+        for name in ["fd.pcbak", "proc.pcbak"] {
+            let path = root.join(name);
+            assert_eq!(fs::read(&path).unwrap(), data);
+            assert!(same_regular_handle(&part.file, &fs::File::open(path).unwrap()).unwrap());
+        }
+        assert!(part.publish_new(OsStr::new("operation-refuses.pcbak"), &seal).is_err());
+        drop(part);
+        assert!(!root.join("operation-refuses.pcbak").exists());
+        assert_eq!(fs::read(&held).unwrap(), data);
+        assert_eq!(fs::read(&stage).unwrap(), b"foreign stage");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_backup_part_pinned_parent_replacement_leaves_foreign_directory_and_cleans_own_link() {
+        use std::ffi::OsStr;
+        let root = folder("native-backup-part-parent");
+        fs::create_dir_all(&root).unwrap();
+        let parent = root.join("selected-parent");
+        fs::create_dir(&parent).unwrap();
+        let (part, mut writer) = create_part(&parent).unwrap();
+        writer.write_all(b"ours").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let seal = part.seal().unwrap();
+        let leaf = part.leaf.clone();
+        let moved = root.join("moved-parent");
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join(&leaf), b"foreign directory sentinel").unwrap();
+        assert!(part.publish_new(OsStr::new("backup.pcbak"), &seal).is_err());
+        drop(part);
+        assert!(!moved.join(&leaf).exists(), "our exact opened-relative link should be reclaimed");
+        assert_eq!(fs::read(parent.join(&leaf)).unwrap(), b"foreign directory sentinel");
+        assert!(!moved.join("backup.pcbak").exists() && !parent.join("backup.pcbak").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_backup_private_cover_repair_requires_the_admitted_manifest_entry() {
+        let root = folder("native-backup-private-cover-custody");
+        fs::create_dir_all(&root).unwrap();
+        let cover = root.join("thumbnail.png");
+        let old = super::super::png_of(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+        let foreign = super::super::png_of(2, 2, &[0, 0, 255, 255].repeat(4)).unwrap();
+        let filtered = super::super::png_of(2, 2, &[59, 153, 73, 255].repeat(4)).unwrap();
+        let entry = Entry { name: "thumbnail.png".into(), size: old.len() as u64, sha256: digest(&old) };
+        fs::write(&cover, &foreign).unwrap();
+        assert!(publish_restored_thumbnail(&root, RestoredThumbnail::Private(None), Some(&entry)).is_err());
+        assert!(
+            publish_restored_thumbnail(&root, RestoredThumbnail::Private(Some(filtered.clone())), Some(&entry))
+                .is_err()
+        );
+        assert_eq!(fs::read(&cover).unwrap(), foreign);
+        fs::write(&cover, &old).unwrap();
+        publish_restored_thumbnail(&root, RestoredThumbnail::Private(Some(filtered.clone())), Some(&entry)).unwrap();
+        assert_eq!(fs::read(&cover).unwrap(), filtered);
+        let accepted = Entry { name: "thumbnail.png".into(), size: filtered.len() as u64, sha256: digest(&filtered) };
+        publish_restored_thumbnail(&root, RestoredThumbnail::Private(None), Some(&accepted)).unwrap();
+        assert!(!cover.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_backup_publication_after_last_progress_refuses_foreign_stage_and_final_name() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        let gpu = gpu().expect("actual native GPU required for backup part custody");
+        let root = folder("native-backup-part-final-progress");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("original");
+        let target = root.join("backup.pcbak");
+        let s = new_canvas(&gpu, 12, 10);
+        let id = s
+            .insert_image(crate::ThumbnailImage { width: 12, height: 10, rgba: [39, 77, 155, 255].repeat(120) }, false)
+            .unwrap();
+        assert!(s.save_if_idle(text(&source)).unwrap());
+        drop(s);
+        let layer = source.join(format!("layers/{id}.png"));
+        let original = fs::read(&layer).unwrap();
+        let document = fs::read(source.join("artwork.json")).unwrap();
+        let held = root.join("held-verified.pcbak");
+        let replaced = std::cell::RefCell::new(None);
+        let result = export_saved_native_backup(&source, &target, &|| false, &|p| {
+            if p >= 0.94 && p < 1.0 && replaced.borrow().is_none() {
+                // Each earlier progress callback is before the independent
+                // ZIP read. This is the last one, after actual file checks.
+                let stage = fs::read_dir(&root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(".procraft-native-backup-") && n.ends_with(".part"))
+                    })
+                    .unwrap();
+                fs::rename(&stage, &held).unwrap();
+                fs::write(&stage, b"foreign stage sentinel").unwrap();
+                *replaced.borrow_mut() = Some(stage);
+            }
+        });
+        let stage = replaced.into_inner().expect("actual final progress reached");
+        assert!(result.is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"foreign stage sentinel");
+        assert!(all_entries(&held).is_ok(), "the actual separately held verified archive survives");
+        assert_eq!(fs::read(&layer).unwrap(), original);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), document);
+        let receipt = export_saved_native_backup(&source, &target, &|| false, &|_| {}).unwrap();
+        assert_eq!(all_entries(&target).unwrap(), receipt);
+        assert_eq!(fs::read(&stage).unwrap(), b"foreign stage sentinel");
+        let final_taken = root.join("newly-taken.pcbak");
+        let result = export_saved_native_backup(&source, &final_taken, &|| false, &|p| {
+            if p >= 0.94 && p < 1.0 {
+                fs::write(&final_taken, b"foreign final sentinel").unwrap();
+            }
+        });
+        assert!(matches!(result, Err(NativeBackupError::Exists)));
+        assert_eq!(fs::read(&final_taken).unwrap(), b"foreign final sentinel");
+        assert_eq!(fs::read(&layer).unwrap(), original);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), document);
+        assert_eq!(gpu.errors(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_backup_named_read_exact_bounds_readonly_and_changed_opened_bytes() {
+        let root = folder("native-backup-named-bytes");
+        fs::create_dir_all(&root).unwrap();
+        let selected = root.join("source.bin");
+        for bytes in [vec![], vec![1], (0..8193).map(|i| (i * 17) as u8).collect::<Vec<_>>()] {
+            fs::write(&selected, &bytes).unwrap();
+            let size = bytes.len() as u64;
+            assert_eq!(read_exact_file(&selected, size).unwrap(), bytes);
+            if size > 0 {
+                assert!(matches!(read_exact_file(&selected, size - 1), Err(NativeBackupError::Limit)));
+            }
+            let permissions = fs::metadata(&selected).unwrap().permissions();
+            let mut readonly = permissions.clone();
+            readonly.set_readonly(true);
+            fs::set_permissions(&selected, readonly).unwrap();
+            let read = read_exact_file(&selected, size);
+            fs::set_permissions(&selected, permissions).unwrap();
+            assert_eq!(read.unwrap(), bytes);
+        }
+        let original = vec![37; 8193];
+        fs::write(&selected, &original).unwrap();
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        let admitted = OpenedSavedFile::open(&selected, &initial, MAX_ENTRY).unwrap();
+        fs::OpenOptions::new().write(true).open(&selected).unwrap().set_len(7).unwrap();
+        assert!(matches!(read_opened_exact_file(admitted, MAX_ENTRY), Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&selected).unwrap(), original[..7]);
+        fs::write(&selected, &original).unwrap();
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        let admitted = OpenedSavedFile::open(&selected, &initial, MAX_ENTRY).unwrap();
+        fs::OpenOptions::new().append(true).open(&selected).unwrap().write_all(&[99]).unwrap();
+        assert!(matches!(read_opened_exact_file(admitted, MAX_ENTRY), Err(NativeBackupError::Changed)));
+        let mut grown = original.clone();
+        grown.push(99);
+        assert_eq!(fs::read(&selected).unwrap(), grown);
+        fs::write(&selected, &original).unwrap();
+        assert_eq!(read_exact_file(&selected, MAX_ENTRY).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_backup_named_read_stable_hardlink_but_not_substituted_regular_or_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = folder("native-backup-named-identity");
+        fs::create_dir_all(&root).unwrap();
+        let selected = root.join("selected.bin");
+        let retained = root.join("retained.bin");
+        let original = vec![13; 4097];
+        let foreign = vec![96; 4097];
+        fs::write(&selected, &original).unwrap();
+        let hard = root.join("hard.bin");
+        fs::hard_link(&selected, &hard).unwrap();
+        assert_eq!(read_exact_file(&selected, MAX_ENTRY).unwrap(), original);
+        assert_eq!(read_exact_file(&hard, MAX_ENTRY).unwrap(), original);
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        let stamp = initial.modified().unwrap();
+        fs::rename(&selected, &retained).unwrap();
+        fs::write(&selected, &foreign).unwrap();
+        fs::File::options().write(true).open(&selected).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(fs::symlink_metadata(&selected).unwrap().modified().unwrap(), stamp);
+        assert_eq!(fs::symlink_metadata(&selected).unwrap().len(), initial.len());
+        assert!(matches!(read_admitted_exact_file(&selected, &initial, MAX_ENTRY), Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&retained).unwrap(), original);
+        assert_eq!(fs::read(&selected).unwrap(), foreign);
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        let admitted = OpenedSavedFile::open(&selected, &initial, MAX_ENTRY).unwrap();
+        let foreign_saved = root.join("foreign.bin");
+        fs::rename(&selected, &foreign_saved).unwrap();
+        fs::write(&selected, &foreign).unwrap();
+        fs::File::options().write(true).open(&selected).unwrap().set_modified(stamp).unwrap();
+        // Same bytes, same length and mtime: the originally opened owner
+        // is no longer at its selected name, even though its hash would match.
+        assert!(matches!(read_opened_exact_file(admitted, MAX_ENTRY), Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&foreign_saved).unwrap(), foreign);
+        assert_eq!(fs::read(&selected).unwrap(), foreign);
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        fs::remove_file(&selected).unwrap();
+        symlink(&foreign_saved, &selected).unwrap();
+        assert!(read_exact_file(&selected, MAX_ENTRY).is_err());
+        assert!(read_admitted_exact_file(&selected, &initial, MAX_ENTRY).is_err());
+        fs::remove_file(&selected).unwrap();
+        fs::rename(&retained, &selected).unwrap();
+        assert_eq!(read_exact_file(&selected, MAX_ENTRY).unwrap(), original);
+        assert_eq!(read_exact_file(&hard, MAX_ENTRY).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_backup_named_read_windows_rechecks_actual_open_handle() {
+        let root = folder("native-backup-named-win-handle");
+        fs::create_dir_all(&root).unwrap();
+        let selected = root.join("selected.bin");
+        let kept = root.join("kept.bin");
+        let bytes = vec![42; 4097];
+        fs::write(&selected, &bytes).unwrap();
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        let admitted = OpenedSavedFile::open(&selected, &initial, MAX_ENTRY).unwrap();
+        fs::rename(&selected, &kept).unwrap();
+        fs::write(&selected, &bytes).unwrap();
+        fs::File::options().write(true).open(&selected).unwrap().set_modified(initial.modified().unwrap()).unwrap();
+        // Even an identical byte payload cannot authorize a different
+        // opened-file receipt at the pathname.
+        assert!(matches!(read_opened_exact_file(admitted, MAX_ENTRY), Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        assert_eq!(read_exact_file(&selected, MAX_ENTRY).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_backup_named_read_substituted_writerless_fifo_refuses_without_blocking() {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::time::Duration;
+        let root = folder("native-backup-named-fifo");
+        fs::create_dir_all(&root).unwrap();
+        let selected = root.join("selected.bin");
+        let kept = root.join("kept.bin");
+        let bytes = vec![55; 8193];
+        fs::write(&selected, &bytes).unwrap();
+        let initial = fs::symlink_metadata(&selected).unwrap();
+        fs::rename(&selected, &kept).unwrap();
+        mkfifoat(CWD, &selected, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(read_exact_file(&selected, MAX_ENTRY).is_err());
+        let worker_path = selected.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(read_admitted_exact_file(&worker_path, &initial, MAX_ENTRY));
+        });
+        let refused = rx.recv_timeout(Duration::from_secs(5));
+        if refused.is_err() {
+            // Release a broken legacy blocking open in this isolated test
+            // rather than leave its worker waiting for a synthetic FIFO.
+            let mut rescue = fs::File::from(
+                open(&selected, OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).unwrap(),
+            );
+            let _ = rescue.write_all(&[0]);
+            std::thread::sleep(Duration::from_millis(50));
+            drop(rescue);
+            if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                worker.join().unwrap();
+            }
+            panic!("native backup named read blocked on substituted FIFO");
+        }
+        assert!(refused.unwrap().is_err());
+        worker.join().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        fs::remove_file(&selected).unwrap();
+        fs::rename(&kept, &selected).unwrap();
+        assert_eq!(read_exact_file(&selected, MAX_ENTRY).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_backup_streamed_source_refuses_same_byte_replacement_during_independent_verification() {
+        let root = folder("native-backup-streamed-named-owner");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.bin");
+        let kept = root.join("prior.bin");
+        let bytes = vec![81; VERIFY_FILE_WINDOW * 3 + 31];
+        fs::write(&source, &bytes).unwrap();
+        let stamp = fs::metadata(&source).unwrap().modified().unwrap();
+        let entry = Entry { name: "artwork.json".into(), size: bytes.len() as u64, sha256: digest(&bytes) };
+        let mut changed = false;
+        let mut observed = 0;
+        let result = verify_source_entry(&source, &entry, &|| false, |_, n| {
+            observed += n;
+            if !changed {
+                fs::rename(&source, &kept).unwrap();
+                fs::write(&source, &bytes).unwrap();
+                fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
+                changed = true;
+            }
+        });
+        assert!(changed);
+        assert_eq!(observed, bytes.len());
+        assert!(matches!(result, Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        // A new deliberate verification of the current stable name works.
+        verify_source_entry(&source, &entry, &|| false, |_, _| {}).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_backup_export_refuses_substituted_saved_layer_without_publication_and_retries() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let gpu = gpu().expect("native GPU required for saved-layer source custody");
+        let root = folder("native-backup-layer-refusal");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("original");
+        let target = root.join("backup.pcbak");
+        let s = new_canvas(&gpu, 12, 10);
+        let id = s
+            .insert_image(crate::ThumbnailImage { width: 12, height: 10, rgba: [73, 117, 181, 255].repeat(120) }, false)
+            .unwrap();
+        assert!(s.save_if_idle(text(&source)).unwrap());
+        drop(s);
+        let layer = source.join(format!("layers/{id}.png"));
+        let kept = root.join("kept.png");
+        let original = fs::read(&layer).unwrap();
+        let document = fs::read(source.join("artwork.json")).unwrap();
+        let changed = std::cell::Cell::new(false);
+        let result = export_saved_native_backup(&source, &target, &|| false, &|_| {
+            if !changed.replace(true) {
+                fs::rename(&layer, &kept).unwrap();
+                mkfifoat(CWD, &layer, Mode::RUSR | Mode::WUSR).unwrap();
+            }
+        });
+        assert!(changed.get());
+        assert!(result.is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&kept).unwrap(), original);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), document);
+        fs::remove_file(&layer).unwrap();
+        fs::rename(&kept, &layer).unwrap();
+        let exported = export_saved_native_backup(&source, &target, &|| false, &|_| {}).unwrap();
+        assert_eq!(all_entries(&target).unwrap(), exported);
+        assert_eq!(fs::read(&layer).unwrap(), original);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), document);
+        assert_eq!(gpu.errors(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     // Actual CPython 3.12.16 zipfile outputs, using force_zip64 for both
     // members. The pipe has data descriptors, and GLOBAL also forces the
@@ -1271,10 +2865,165 @@ mod strict_archive_tests {
     fn all_entries(path: &Path) -> Result<NativeBackupReceipt> {
         let (zip, manifest, bytes) = read_archive(path)?;
         for e in &manifest.files {
-            entry_bytes(&zip, e)?;
+            verify_archive_entry(&zip, e, &|| false)?;
         }
         Ok(receipt(&manifest, &bytes))
     }
+    #[test]
+    fn native_backup_streamed_source_and_archive_receipts_keep_exact_bytes_and_cancellation() {
+        let root = folder("backup-streamed-digest");
+        fs::create_dir_all(&root).unwrap();
+        let original =
+            (0..(4 * 1024 * 1024 + 37usize)).map(|i| (i.wrapping_mul(61) ^ i.rotate_left(3)) as u8).collect::<Vec<_>>();
+        let source = root.join("source.bin");
+        fs::write(&source, &original).unwrap();
+        let entry = Entry { name: "artwork.json".into(), size: original.len() as u64, sha256: digest(&original) };
+        // The old exact one-shot receipt and the new independent bounded
+        // source pass must agree over the actual saved bytes.
+        let baseline = read_exact_file(&source, MAX_ENTRY).unwrap();
+        assert_eq!(digest(&baseline), entry.sha256);
+        let baseline_len = baseline.len();
+        drop(baseline);
+        let mut max_window = 0usize;
+        let mut read = 0usize;
+        let mut reads = 0usize;
+        verify_source_entry(&source, &entry, &|| false, |window, n| {
+            max_window = max_window.max(window);
+            read += n;
+            reads += 1;
+        })
+        .unwrap();
+        assert_eq!(
+            (read, max_window, reads),
+            (baseline_len, VERIFY_FILE_WINDOW, baseline_len.div_ceil(VERIFY_FILE_WINDOW))
+        );
+        let count = std::cell::Cell::new(0);
+        let failed = verify_source_entry(&source, &entry, &|| count.get() >= 2, |_, _| count.set(count.get() + 1));
+        assert!(matches!(failed, Err(NativeBackupError::Cancelled)));
+        assert_eq!(count.get(), 2);
+        // Add one byte during an admitted read. The independent SHA
+        // still covers the expected prefix, but it is not the whole file.
+        let mut appended = false;
+        let grown = verify_source_entry(&source, &entry, &|| false, |_, _| {
+            if !appended {
+                let mut f = fs::OpenOptions::new().append(true).open(&source).unwrap();
+                std::io::Write::write_all(&mut f, &[0]).unwrap();
+                appended = true;
+            }
+        });
+        assert!(matches!(grown, Err(NativeBackupError::Changed)));
+        assert_eq!(fs::metadata(&source).unwrap().len(), entry.size + 1);
+        fs::write(&source, &original).unwrap();
+        let stamp = fs::metadata(&source).unwrap().modified().unwrap();
+        let mut foreign = original.clone();
+        foreign[VERIFY_FILE_WINDOW + 1] ^= 1;
+        fs::write(&source, &foreign).unwrap();
+        fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), stamp);
+        assert!(matches!(verify_source_entry(&source, &entry, &|| false, |_, _| {}), Err(NativeBackupError::Changed)));
+        assert_eq!(fs::read(&source).unwrap(), foreign);
+        fs::write(&source, &original).unwrap();
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            assert!(verify_source_entry(&link, &entry, &|| false, |_, _| {}).is_err());
+            fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        // Build an actual stored native-v1 archive. Structural admission
+        // and its exact CRC/SHA source verification use the real file.
+        let manifest = Manifest {
+            format: FORMAT_TAG.into(),
+            version: BACKUP_VERSION,
+            time_lapse_included: false,
+            previous_versions_included: false,
+            files: vec![entry.clone()],
+        };
+        let metadata = serde_json::to_vec(&manifest).unwrap();
+        let mut writer = ZipWriter::new();
+        writer.add_aligned("artwork.json", &original, 1);
+        writer.add_aligned(MANIFEST, &metadata, 1);
+        let archive = writer.finish();
+        let path = root.join("fixture.pcbak");
+        fs::write(&path, &archive).unwrap();
+        let (zip, m, bytes) = read_archive(&path).unwrap();
+        assert_eq!(m, manifest);
+        assert_eq!(entry_bytes(&zip, &entry).unwrap(), original);
+        verify_archive_entry(&zip, &entry, &|| false).unwrap();
+        let wrong = Entry { sha256: digest(&foreign), ..entry.clone() };
+        assert!(verify_archive_entry(&zip, &wrong, &|| false).is_err(), "CRC alone is not the SHA receipt");
+        let checks = std::cell::Cell::new(0);
+        let stopped = verify_archive_entry(&zip, &entry, &|| {
+            let n = checks.get();
+            checks.set(n + 1);
+            n >= 2
+        });
+        assert!(matches!(stopped, Err(NativeBackupError::Cancelled)));
+        drop(zip);
+        assert_eq!(all_entries(&path).unwrap(), receipt(&m, &bytes));
+        assert_eq!(fs::read(&path).unwrap(), archive);
+        eprintln!(
+            "saved member {} B: baseline whole buffer, streamed source buffer {} B, {} chunks",
+            baseline_len, max_window, reads
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Run on an explicit actual backup (and optionally its unchanged
+    /// saved source) in separate release test processes. No fixture
+    /// writes or artwork publication here. Same archive/source bytes,
+    /// original vs bounded digest-only passes and comparable receipts.
+    #[test]
+    #[ignore = "explicit native backup verification performance comparison"]
+    fn native_backup_streamed_verification_benchmark() {
+        let path = PathBuf::from(std::env::var_os("MENRVA_BACKUP_BENCH_FIXTURE").expect("explicit backup fixture"));
+        let baseline = std::env::var("MENRVA_BACKUP_BENCH_MODE").is_ok_and(|v| v == "full");
+        let source = std::env::var_os("MENRVA_BACKUP_BENCH_SOURCE").map(PathBuf::from);
+        let (zip, m, metadata) = read_archive(&path).unwrap();
+        let want = receipt(&m, &metadata);
+        let verify = || {
+            for e in &m.files {
+                if baseline {
+                    let _ = entry_bytes(&zip, e).unwrap();
+                } else {
+                    verify_archive_entry(&zip, e, &|| false).unwrap();
+                }
+                if let Some(root) = &source {
+                    let p = required(root, &e.name).unwrap();
+                    if baseline {
+                        let data = read_exact_file(&p, MAX_ENTRY).unwrap();
+                        assert_eq!(data.len() as u64, e.size);
+                        assert_eq!(digest(&data), e.sha256);
+                    } else {
+                        verify_source_entry(&p, e, &|| false, |_, _| {}).unwrap();
+                    }
+                }
+            }
+            receipt(&m, &metadata)
+        };
+        assert_eq!(verify(), want);
+        let mut elapsed = Vec::new();
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            assert_eq!(verify(), want);
+            elapsed.push(started.elapsed());
+        }
+        elapsed.sort_unstable();
+        let largest = m.files.iter().map(|e| e.size).max().unwrap_or(0);
+        eprintln!(
+            "baseline={baseline} members={} verified_bytes={} source_pass={} largest_member={}             stored_read_window={} median={:?} archive_identity={:02x?}",
+            want.files,
+            want.bytes,
+            source.is_some(),
+            largest,
+            VERIFY_FILE_WINDOW,
+            elapsed[3],
+            want.identity
+        );
+    }
+
     #[test]
     fn native_backup_exact_zip_v1_and_independent_zip64_descriptor_admission() {
         let root = folder("backup-exact-zip-admission");
@@ -1355,6 +3104,11 @@ mod strict_archive_tests {
         let document = fs::read(kept.join("artwork.json")).unwrap();
         assert_eq!(fs::read(kept.join("thumbnail.png")).unwrap(), red);
         let offer = gallery.earlier_copy_offer(text(&source)).unwrap();
+        assert_eq!(
+            offer,
+            full_buffer_earlier_offer(&source),
+            "canonical real offer identity must match the full-buffer predecessor"
+        );
         let copy = PathBuf::from(gallery.copy_earlier_version(text(&source), offer.clone()).unwrap());
         assert_ne!(copy, source);
         assert_eq!(gallery.list(None).len(), 2);
@@ -1435,7 +3189,8 @@ mod strict_archive_tests {
         assert_eq!(recovered.canvas_thumbnail(12).unwrap(), full);
         drop(recovered);
         // An unavailable derivative must never leave the old pixels behind.
-        publish_restored_thumbnail(&made, RestoredThumbnail::Private(None)).unwrap();
+        let prior = Entry { name: "thumbnail.png".into(), size: png.len() as u64, sha256: digest(&png) };
+        publish_restored_thumbnail(&made, RestoredThumbnail::Private(None), Some(&prior)).unwrap();
         assert!(!made.join("thumbnail.png").exists());
         assert!(made.join("artwork.json").exists());
         assert_eq!(gpu.errors(), 0);

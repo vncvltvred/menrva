@@ -166,6 +166,7 @@ struct RowPress {
     way: Way,
     start: f32,
     mouse: bool,
+    contact: Option<crate::held_layers::Contact>,
 }
 
 /// The blend editor open under a layer's row: how far its modes are scrolled (points, the first
@@ -290,10 +291,11 @@ pub struct Layers {
     /// The panel's box and its rows where the window has them, as last shown: where layers held out
     /// of it drop.
     box_on_window: Option<Rect>,
+    drop_layer: Option<egui::LayerId>,
     rows_on_window: HashMap<u64, Rect>,
     /// A row dragged out past the panel's side: its layer, to be lifted out and held (the app takes
     /// it).
-    pub lifted: Option<u64>,
+    pub(crate) lifted: Option<(u64, crate::held_layers::Contact)>,
     scroll_by: f32,
     /// A press on a row's visibility box: whose, since when, and whether holding it has acted.
     box_press: Option<(u64, Instant, bool)>,
@@ -636,7 +638,9 @@ impl Layers {
         // where the pointer is, for rows dragged under it
         let pointer = ctx.input(|i| i.pointer.interact_pos()).map(|p| panel::in_panel(ctx, p));
 
+        self.drop_layer = None;
         area.show(ctx, |ui| {
+            self.drop_layer = Some(ui.layer_id());
             match hang {
                 panel::Hang::Button(_) => {
                     ui.allocate_rect(rect, Sense::click());
@@ -774,14 +778,22 @@ impl Layers {
                                 }
                                 if response.is_pointer_button_down_on()
                                     && self.press.is_none()
-                                    && let Some(origin) =
-                                        ui.input(|i| i.pointer.interact_pos()).map(|p| panel::in_panel(ctx, p))
+                                    && let Some(window_origin) = ui.input(|i| i.pointer.interact_pos())
                                 {
+                                    let origin = panel::in_panel(ctx, window_origin);
                                     let since = Instant::now();
                                     let way = Way::Undecided;
                                     // a tablet's pen moving the mouse pointer goes as a finger
                                     let mouse = !ui.input(|i| i.any_touches()) && crate::pen::mouse_pen().is_none();
-                                    self.press = Some(RowPress { id: l.id, origin, since, way, start: slide, mouse });
+                                    self.press = Some(RowPress {
+                                        id: l.id,
+                                        origin,
+                                        since,
+                                        way,
+                                        start: slide,
+                                        mouse,
+                                        contact: crate::held_layers::Contact::begin(ctx, window_origin),
+                                    });
                                 }
                                 let mut row_ui = ui.new_child(UiBuilder::new().max_rect(row));
                                 row_ui.set_clip_rect(row.intersect(ui.clip_rect()));
@@ -1590,6 +1602,14 @@ impl Layers {
         now.aside.iter().find(|a| a.id == id).map_or(0.0, |a| a.by)
     }
 
+    /// A drop may target only this frame's actual visible Layers owner, not
+    /// a cached panel rectangle behind another popover or dialog.
+    pub(crate) fn owns_drop_at(&self, ctx: &egui::Context, at: Pos2) -> bool {
+        self.last_frame == ctx.cumulative_frame_nr()
+            && self.box_on_window.is_some_and(|rect| rect.contains(at))
+            && self.drop_layer.is_some_and(|layer| ctx.layer_id_at(at) == Some(layer))
+    }
+
     /// Where layers let go at window point `at` land by the panel's rows (`layer`: the one of
     /// them held, back among its own rows): none off the panel, or with it closed.
     pub fn drop_at(&self, session: &CanvasSession, layer: Option<u64>, at: Pos2) -> Option<RowDrop> {
@@ -1615,6 +1635,7 @@ impl Layers {
             session.finish_layer_blend();
         }
         self.box_on_window = None;
+        self.drop_layer = None;
         self.rows_on_window.clear();
     }
 
@@ -1630,6 +1651,7 @@ impl Layers {
         panel_box: Rect,
     ) {
         let Some(mut p) = self.press else { return };
+        let contact = p.contact.as_mut().map(|contact| contact.sample(ctx));
         let (at, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
         let d = at.map_or(p.origin, |at| panel::in_panel(ctx, at)) - p.origin;
         let l = layers.iter().find(|l| l.id == p.id);
@@ -1673,9 +1695,15 @@ impl Layers {
                 Way::Reorder => {
                     // out past the panel's side, the row (with what goes with it) is lifted out,
                     // held by the pointer from then on wherever it goes
+                    let outside = |x: f32| x < panel_box.left() - LIFT_REACH || x > panel_box.right() + LIFT_REACH;
                     let x = at.map_or(p.origin.x, |at| panel::in_panel(ctx, at).x);
-                    if x < panel_box.left() - LIFT_REACH || x > panel_box.right() + LIFT_REACH {
-                        self.lifted = Some(p.id);
+                    let owner_outside = matches!(contact, Some(crate::held_layers::PointerFrame::Holding { at: Some(owned), .. })
+                        if outside(panel::in_panel(ctx, owned).x));
+                    if outside(x) || owner_outside {
+                        // An unrelated synthetic pointer cannot lift a row.
+                        if owner_outside {
+                            self.lifted = p.contact.map(|contact| (p.id, contact));
+                        }
                         self.press = None;
                         self.end_drag();
                         return;

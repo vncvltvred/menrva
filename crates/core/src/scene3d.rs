@@ -447,15 +447,36 @@ fn unzip_model(bytes: &[u8]) -> Option<Zipped> {
     Some(Zipped { name, model, files })
 }
 
+fn is_model_artwork_member(name: &str) -> bool {
+    !name.contains('/') && name.starts_with("model.") && is_model_name(name)
+}
+
 /// Whether a zip holding `names` is a model's artwork: its folder, as
 /// [`CanvasSession::export_model_artwork`] writes it.
 pub(crate) fn is_model_artwork<'n>(mut names: impl Iterator<Item = &'n str>) -> bool {
     let (mut artwork, mut model) = (false, false);
     names.any(|n| {
         artwork |= n == "artwork.json";
-        model |= !n.contains('/') && n.starts_with("model.") && is_model_name(n);
+        model |= is_model_artwork_member(n);
         artwork && model
     })
+}
+
+/// Checked model-kind inspection for the desktop Gallery's explicit Share
+/// owner. Never interpret a failed/partial inventory as an ordinary canvas.
+/// Same literal member-name predicate as holds_model; not a model decode.
+pub fn gallery_share_model_kind(dir: &Path) -> std::io::Result<bool> {
+    let (mut artwork, mut model) = (false, false);
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        artwork |= name == "artwork.json";
+        model |= is_model_artwork_member(&name);
+    }
+    if !artwork {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing saved artwork marker"));
+    }
+    Ok(model)
 }
 
 /// Every file under `dir` into `zip`, named by its path from `root`.
@@ -4707,6 +4728,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&unpacked);
         let _ = std::fs::remove_file(&shared);
+    }
+
+    #[test]
+    fn gallery_share_model_kind_checks_membership_and_does_not_treat_missing_as_flat() {
+        let dir = std::env::temp_dir().join(format!("menrva-checked-share-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::gallery_share_model_kind(&dir).is_err());
+        std::fs::write(dir.join("artwork.json"), b"{}").unwrap();
+        assert!(!super::gallery_share_model_kind(&dir).unwrap());
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/model.obj"), b"ignored").unwrap();
+        assert!(!super::gallery_share_model_kind(&dir).unwrap());
+        std::fs::write(dir.join("model.OBJ"), b"marker").unwrap();
+        assert!(super::gallery_share_model_kind(&dir).unwrap());
+        assert!(crate::holds_model(dir.to_string_lossy().into_owned()));
+        std::fs::remove_file(dir.join("model.OBJ")).unwrap();
+        assert!(!super::gallery_share_model_kind(&dir).unwrap());
+        assert!(!crate::holds_model(dir.to_string_lossy().into_owned()));
+        assert!(super::gallery_share_model_kind(&dir.join("artwork.json")).is_err());
+        std::fs::remove_file(dir.join("artwork.json")).unwrap();
+        std::fs::write(dir.join("model.obj"), b"marker alone").unwrap();
+        assert!(super::gallery_share_model_kind(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(super::gallery_share_model_kind(&dir).is_err());
     }
 
     #[test]

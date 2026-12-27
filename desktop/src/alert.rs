@@ -140,6 +140,12 @@ impl Alert {
         self.open
     }
 
+    /// Whether a different notice can safely occupy the same native alert area.
+    /// Its closing visual still owns that area until the fade is over.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.open || self.shown() > 0.0
+    }
+
     /// Up again at once, whole, just as it was (after an answer that keeps it asking).
     pub fn reopen(&mut self) {
         self.open = true;

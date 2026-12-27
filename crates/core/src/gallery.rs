@@ -348,21 +348,86 @@ pub fn gallery_pick(entries: Vec<GalleryEntry>, picked: Vec<String>, in_stack: b
 }
 
 /// [`gallery_pick`], Delete's question ending with `ending` in place of [`DELETE_UNDONE`] (the
-/// desktop's deletes go to the system's trash).
+/// desktop's deletes go to the system's trash). Preserve the owned Rust
+/// entry point and the existing UniFFI adapter.
 pub fn gallery_pick_ending(
     entries: Vec<GalleryEntry>,
     picked: Vec<String>,
     in_stack: bool,
     ending: &str,
 ) -> GalleryPick {
-    let chosen: Vec<&GalleryEntry> = entries.iter().filter(|e| picked.iter().any(|p| p == e.dir())).collect();
-    let artworks: Vec<GalleryArtwork> = chosen
+    gallery_pick_ending_ref(&entries, &picked, in_stack, ending)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // Exact top-level membership probes and selected artwork copies.
+    static PICK_WORK: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
+
+fn picked_entry(selected: &std::collections::HashSet<&str>, entry: &GalleryEntry) -> bool {
+    #[cfg(test)]
+    PICK_WORK.with(|w| {
+        let (probes, copies) = w.get();
+        w.set((probes + 1, copies));
+    });
+    selected.contains(entry.dir())
+}
+
+/// Only what the selection buttons need in a frame. No artwork or stack
+/// children are cloned, and vanished paths do not count toward eligibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GalleryPickAvailability {
+    pub any: bool,
+    pub can_stack: bool,
+}
+
+/// Borrow the current listing and count at most the two qualifying visible
+/// rows. Exact folder membership, not display title or stack descendants.
+pub fn gallery_pick_availability(
+    entries: &[GalleryEntry],
+    picked: &[String],
+    in_stack: bool,
+) -> GalleryPickAvailability {
+    if picked.is_empty() {
+        return GalleryPickAvailability::default();
+    }
+    let selected: std::collections::HashSet<&str> = picked.iter().map(String::as_str).collect();
+    let count = entries.iter().filter(|e| picked_entry(&selected, e)).take(if in_stack { 1 } else { 2 }).count();
+    GalleryPickAvailability { any: count != 0, can_stack: !in_stack && count >= 2 }
+}
+
+/// Native callers with an immutable current listing need not clone all
+/// its rows just to materialize an accepted selection action. Only the
+/// chosen artworks are copied; the original listing order is authoritative.
+pub fn gallery_pick_ending_ref(
+    entries: &[GalleryEntry],
+    picked: &[String],
+    in_stack: bool,
+    ending: &str,
+) -> GalleryPick {
+    let selected: std::collections::HashSet<&str> = picked.iter().map(String::as_str).collect();
+    let chosen: Vec<&GalleryEntry> =
+        if selected.is_empty() { Vec::new() } else { entries.iter().filter(|e| picked_entry(&selected, e)).collect() };
+    let count = chosen
         .iter()
-        .flat_map(|e| match e {
-            GalleryEntry::Artwork { artwork } => vec![artwork.clone()],
-            GalleryEntry::Stack { artworks, .. } => artworks.clone(),
+        .map(|e| match e {
+            GalleryEntry::Artwork { .. } => 1,
+            GalleryEntry::Stack { artworks, .. } => artworks.len(),
         })
-        .collect();
+        .sum();
+    let mut artworks = Vec::with_capacity(count);
+    for entry in chosen.iter().copied() {
+        match entry {
+            GalleryEntry::Artwork { artwork } => artworks.push(artwork.clone()),
+            GalleryEntry::Stack { artworks: children, .. } => artworks.extend(children.iter().cloned()),
+        }
+    }
+    #[cfg(test)]
+    PICK_WORK.with(|w| {
+        let (probes, copies) = w.get();
+        w.set((probes, copies + artworks.len()));
+    });
     let stacks: Vec<(&str, usize)> = chosen
         .iter()
         .filter_map(|e| match e {
@@ -422,6 +487,12 @@ pub fn gallery_pick_ending(
 /// The order of the folders `present` (name and time changed), given the order `saved` before:
 /// those not placed yet first, newest first, then the rest as they were.
 fn arrange(present: &[(String, i64)], saved: &[String]) -> Vec<String> {
+    arrange_by(present, saved, |time| *time)
+}
+
+/// Evaluate a timestamp exactly once, and only for a genuinely unplaced name.
+/// Saved names keep their prior positions independent of any timestamp.
+fn arrange_by<T>(present: &[(String, T)], saved: &[String], mut when: impl FnMut(&T) -> i64) -> Vec<String> {
     use std::collections::HashSet;
     let present_names: HashSet<&str> = present.iter().map(|(name, _)| name.as_str()).collect();
     let mut placed_names = HashSet::with_capacity(present.len().min(saved.len()));
@@ -434,9 +505,89 @@ fn arrange(present: &[(String, i64)], saved: &[String]) -> Vec<String> {
             placed.push(name.clone());
         }
     }
-    let mut new: Vec<_> = present.iter().filter(|(name, _)| !placed_names.contains(name.as_str())).collect();
+    let mut new: Vec<_> = present
+        .iter()
+        .filter(|(name, _)| !placed_names.contains(name.as_str()))
+        .map(|(name, value)| (name, when(value)))
+        .collect();
     new.sort_by_key(|p| std::cmp::Reverse(p.1));
     new.into_iter().map(|(p, _)| p.clone()).chain(placed).collect()
+}
+
+/// Retain the same owned directory order and names; never use this pure
+/// projection as a substitute for a caller's complete identity inventory.
+fn arrange_folders(dirs: &[PathBuf], saved: &[String], mut when: impl FnMut(&Path) -> i64) -> Vec<String> {
+    let present: Vec<_> = dirs.iter().enumerate().map(|(i, dir)| (name_of(dir), i)).collect();
+    arrange_by(&present, saved, |&i| when(&dirs[i]))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OrderWork {
+    timestamps: usize,
+    folder_times: usize,
+    stack_children: usize,
+    path_indexes: usize,
+    header_probes: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ORDER_WORK: std::cell::Cell<OrderWork> = const { std::cell::Cell::new(OrderWork {
+        timestamps: 0, folder_times: 0, stack_children: 0, path_indexes: 0, header_probes: 0,
+    }) };
+}
+
+#[cfg(test)]
+fn order_work(add: impl FnOnce(&mut OrderWork)) {
+    ORDER_WORK.with(|count| {
+        let mut work = count.get();
+        add(&mut work);
+        count.set(work);
+    });
+}
+
+// A path lookup uses its first actual projection, never the display name.
+// On a fully saved order even this index is unnecessary.
+fn order_path_index(read: &[GalleryEntry]) -> std::collections::HashMap<&Path, &GalleryEntry> {
+    #[cfg(test)]
+    order_work(|w| w.path_indexes += 1);
+    let mut by_path = std::collections::HashMap::with_capacity(read.len());
+    for entry in read {
+        by_path.entry(Path::new(entry.dir())).or_insert(entry);
+    }
+    by_path
+}
+
+fn order_timestamp(dir: &Path, entry: Option<&GalleryEntry>) -> i64 {
+    #[cfg(test)]
+    order_work(|w| w.timestamps += 1);
+    let folder_time = || {
+        #[cfg(test)]
+        order_work(|w| w.folder_times += 1);
+        modified(dir)
+    };
+    match entry {
+        Some(GalleryEntry::Artwork { artwork }) => artwork.modified_ms,
+        Some(GalleryEntry::Stack { artworks, .. }) => {
+            #[cfg(test)]
+            order_work(|w| w.stack_children += artworks.len());
+            artworks.iter().map(|a| a.modified_ms).max().unwrap_or_else(folder_time)
+        }
+        None => folder_time(),
+    }
+}
+
+// Used in explicit ordering: only a new member's timestamp can require
+// a document projection here. The separate control and order-admission
+// checks still cover every member, whether already placed or not.
+fn order_artwork(dir: &Path) -> Option<GalleryEntry> {
+    if !listing_controls(dir).is_some_and(|(artwork, _)| artwork) {
+        return None;
+    }
+    #[cfg(test)]
+    order_work(|w| w.header_probes += 1);
+    read_artwork(dir).map(|artwork| GalleryEntry::Artwork { artwork })
 }
 
 // Project a complete Gallery listing in the retained order, without
@@ -1148,7 +1299,11 @@ impl DuplicateDir {
     }
 
     fn verify(&self) -> std::io::Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        self.verify_at(&self.path)
+    }
+
+    fn verify_at(&self, path: &Path) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
         if !meta.file_type().is_dir() {
             return Err(duplicate_error("duplicate folder changed"));
         }
@@ -1163,7 +1318,7 @@ impl DuplicateDir {
         {
             use std::os::windows::fs::MetadataExt as _;
             const REPARSE_POINT: u32 = 0x400;
-            if meta.file_attributes() & REPARSE_POINT != 0 || same_file::Handle::from_path(&self.path)? != self.key {
+            if meta.file_attributes() & REPARSE_POINT != 0 || same_file::Handle::from_path(path)? != self.key {
                 return Err(duplicate_error("duplicate folder changed"));
             }
         }
@@ -2240,21 +2395,35 @@ impl GalleryMoveSource {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
+    exclusive_gallery_rename(from, leaf, into, leaf)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn exclusive_gallery_rename(
+    from: &OrderDirectory,
+    leaf: &std::ffi::OsStr,
+    into: &OrderDirectory,
+    new_leaf: &std::ffi::OsStr,
+) -> std::io::Result<()> {
     use rustix::fs::{RenameFlags, renameat_with};
     from.verify()?;
     into.verify()?;
     // Pinned rustix 1.1.5 maps NOREPLACE to RENAME_NOREPLACE on Linux/Android
     // and RENAME_EXCL on Apple. Directory hard-links are not a fallback.
     // If the primitive/filesystem refuses, the artwork remains in its old place.
-    renameat_with(&from.pin._file, leaf, &into.pin._file, leaf, RenameFlags::NOREPLACE)?;
+    renameat_with(&from.pin._file, leaf, &into.pin._file, new_leaf, RenameFlags::NOREPLACE)?;
     Ok(())
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &OrderDirectory) -> std::io::Result<()> {
+fn exclusive_gallery_rename(
+    from: &OrderDirectory,
+    leaf: &std::ffi::OsStr,
+    into: &OrderDirectory,
+    new_leaf: &std::ffi::OsStr,
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -2262,8 +2431,8 @@ fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &
     }
     // OrderDirectory already holds both real parent directories without delete sharing.
     // Resolve only the parents, not the destination leaf (which must not exist).
-    let wide = |parent: &Path| -> std::io::Result<Vec<u16>> {
-        let mut path: Vec<u16> = fs::canonicalize(parent)?.join(leaf).as_os_str().encode_wide().collect();
+    let wide = |parent: &Path, name: &std::ffi::OsStr| -> std::io::Result<Vec<u16>> {
+        let mut path: Vec<u16> = fs::canonicalize(parent)?.join(name).as_os_str().encode_wide().collect();
         if path.contains(&0) {
             return Err(duplicate_error("invalid gallery move path"));
         }
@@ -2272,8 +2441,8 @@ fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &
     };
     from.verify()?;
     into.verify()?;
-    let source = wide(&from.pin.path)?;
-    let destination = wide(&into.pin.path)?;
+    let source = wide(&from.pin.path, leaf)?;
+    let destination = wide(&into.pin.path, new_leaf)?;
     from.verify()?;
     into.verify()?;
     // SAFETY: terminated buffers live for the synchronous call. Flags 0 prohibit
@@ -2285,7 +2454,12 @@ fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
-fn exclusive_gallery_move(_: &OrderDirectory, _: &std::ffi::OsStr, _: &OrderDirectory) -> std::io::Result<()> {
+fn exclusive_gallery_rename(
+    _: &OrderDirectory,
+    _: &std::ffi::OsStr,
+    _: &OrderDirectory,
+    _: &std::ffi::OsStr,
+) -> std::io::Result<()> {
     Err(duplicate_error("exclusive gallery moves are unavailable on this platform"))
 }
 
@@ -2523,6 +2697,35 @@ fn unreadable_artwork(dir: &Path) -> bool {
     dir.join(ARTWORK_FILE).is_file() || dir.join(format!("{ARTWORK_FILE}.damaged")).is_file() || layers
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static UNREADABLE_MEMBERSHIP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Both vectors are sorted exactly as the notice receipt is compared.
+/// Check membership, not multiset subtraction: a repeated current name
+/// was already reported if *any* equal old entry exists. Only advance
+/// past strictly smaller old names, so repetitions keep that meaning.
+fn has_untold_unreadable(names: &[String], told: &[String]) -> bool {
+    use std::cmp::Ordering;
+    let mut next = 0;
+    for name in names {
+        loop {
+            let Some(old) = told.get(next) else {
+                return true;
+            };
+            #[cfg(test)]
+            UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.set(c.get() + 1));
+            match old.cmp(name) {
+                Ordering::Less => next += 1,
+                Ordering::Equal => break,
+                Ordering::Greater => return true,
+            }
+        }
+    }
+    false
+}
+
 /// What the gallery tells of `count` artworks it can't show, kept in `folder`.
 fn unreadable_said(count: usize, folder: &Path) -> String {
     let at = folder.display();
@@ -2613,6 +2816,26 @@ impl ArtworkStore {
             && !is_deleted(at)
             && listing_controls(at).is_some_and(|(artwork, stack)| !artwork && stack)
             && !being_made(at)
+    }
+
+    /// Observe the exact current saved artwork at a direct Gallery location.
+    /// This is the title/thumbnail metadata projection of one published member,
+    /// not a fresh Gallery listing, order normalization, or source-copy receipt.
+    /// A moved or removed row is not resolved by display name in another stack.
+    pub fn published_artwork_at(&self, dir: &str) -> Option<GalleryArtwork> {
+        use std::path::Component::Normal;
+        let path = Path::new(dir);
+        let parent = path.parent()?;
+        let mut components = path.strip_prefix(parent).ok()?.components();
+        if !self.owns_listing(parent)
+            || !matches!((components.next(), components.next()), (Some(Normal(_)), None))
+            || is_deleted(path)
+            || crate::previous::is_version_folder(&name_of(path))
+            || listing_controls(path) != Some((true, false))
+        {
+            return None;
+        }
+        read_artwork(path)
     }
 
     /// Full explicitly prunes an app-created, truly empty stack. Never infer that from an empty
@@ -2816,47 +3039,24 @@ impl ArtworkStore {
         if !listed.dirs.iter().all(|d| listing_controls(d).is_some()) {
             return None;
         }
-        let read: Vec<GalleryEntry> = listed
-            .dirs
-            .iter()
-            .filter_map(|d| {
-                if listing_controls(d).is_some_and(|(artwork, _)| artwork) {
-                    read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let names = Self::order_with(&listed.dirs, &read, &admission.saved_names());
+        let names = arrange_folders(&listed.dirs, &admission.saved_names(), |d| {
+            let artwork = order_artwork(d);
+            order_timestamp(d, artwork.as_ref())
+        });
         admission.still_matches(&names, None).ok()?;
         Some(OrderSnapshot { admission, names })
     }
 
     /// The read-side projection does not have an order-file mutation path.
     fn order_with(dirs: &[PathBuf], read: &[GalleryEntry], saved: &[String]) -> Vec<String> {
-        // A directory path lookup replaces the repeated linear search of
-        // every readable artwork. First match remains authoritative.
-        let mut by_path = std::collections::HashMap::with_capacity(read.len());
-        for entry in read {
-            by_path.entry(Path::new(entry.dir())).or_insert(entry);
-        }
-        // a folder being written keeps its place; if new, its folder's time places it
-        let present: Vec<(String, i64)> = dirs
-            .iter()
-            .map(|d| {
-                let when = by_path.get(d.as_path()).map_or_else(
-                    || modified(d),
-                    |&e| match e {
-                        GalleryEntry::Artwork { artwork } => artwork.modified_ms,
-                        GalleryEntry::Stack { artworks, .. } => {
-                            artworks.iter().map(|a| a.modified_ms).max().unwrap_or_else(|| modified(d))
-                        }
-                    },
-                );
-                (name_of(d), when)
-            })
-            .collect();
-        arrange(&present, saved)
+        let mut by_path = None;
+        // A folder being written keeps its saved place. Only a new
+        // member needs its artwork/stack timestamp, or the folder's
+        // timestamp if no current visible projection is available.
+        arrange_folders(dirs, saved, |dir| {
+            let index = by_path.get_or_insert_with(|| order_path_index(read));
+            order_timestamp(dir, index.get(dir).copied())
+        })
     }
 
     /// The artwork folder `new` takes the place of `old` in their folder's order (the two side by
@@ -2945,6 +3145,174 @@ impl ArtworkStore {
     }
 }
 
+// Earlier-copy staging is outside the Gallery sweep and the source artwork.
+// A reusable pathname alone is not authority to publish or recursively remove
+// an artwork. Keep the freshly reserved directory and its parent identity;
+// normal refused copies clean up that exact reservation, while uncertain or
+// already published contents are never searched for or removed by this owner.
+pub(crate) struct EarlierCopyStage {
+    parent: OrderDirectory,
+    member: DuplicateDir,
+    published: bool,
+    retain: std::cell::Cell<bool>,
+}
+
+impl EarlierCopyStage {
+    fn begin(parent: &Path) -> std::io::Result<Self> {
+        let parent = OrderDirectory::capture(parent)?;
+        let leaf = format!(".procraft-earlier-{}", fresh_name());
+        let path = parent.pin.path.join(&leaf);
+        parent.verify()?;
+        let result = reserve_earlier_stage(&parent, std::ffi::OsStr::new(&leaf));
+        let member = result.inspect_err(|e| {
+            // A failed open after successful mkdir is ambiguous. This is
+            // intentionally not a recursive cleanup of a guessed path.
+            log::warn!("earlier copy stage reservation not admitted at {}: {e}", path.display());
+        })?;
+        let stage = Self { parent, member, published: false, retain: std::cell::Cell::new(false) };
+        stage.verify()?;
+        Ok(stage)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.member.path
+    }
+
+    pub(crate) fn retain_uncertain(&self, reason: &str) {
+        // Even inside our reserved directory, observed unadmitted bytes are
+        // not authority to recursively delete that content on refusal.
+        if !self.retain.replace(true) {
+            log::warn!("earlier copy stage retained at {}: {reason}", self.path().display());
+        }
+    }
+
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        if self.published {
+            return Err(duplicate_error("earlier copy already published"));
+        }
+        if self.retain.get() {
+            return Err(duplicate_error("earlier copy stage has uncertain contents"));
+        }
+        self.parent.verify()?;
+        self.member.verify()?;
+        self.parent.verify()
+    }
+
+    fn publish(&mut self, into: &OrderDirectory, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+        use std::path::Component::Normal;
+        let mut components = Path::new(name).components();
+        if !matches!((components.next(), components.next()), (Some(Normal(_)), None)) {
+            return Err(duplicate_error("invalid earlier copy destination name"));
+        }
+        self.verify()?;
+        into.verify()?;
+        let leaf = self.member.path.file_name().ok_or_else(|| duplicate_error("missing earlier copy name"))?;
+        let dest = into.pin.path.join(name);
+        // A check that the destination does not exist is not a reservation.
+        // Reuse the pinned platform-specific no-replace directory move,
+        // with a different destination leaf. No ordinary rename/copy fallback.
+        exclusive_gallery_rename(&self.parent, leaf, into, name)?;
+        // The old staging name is no longer ours even if subsequent checks
+        // fail or another operation immediately creates a directory there.
+        self.published = true;
+        if let Err(e) = into.verify().and_then(|_| self.member.verify_at(&dest)).and_then(|_| into.verify()) {
+            log::warn!(
+                "earlier copy moved to {}, but publication identity could not be confirmed; retaining contents: {e}",
+                dest.display()
+            );
+            return Err(e);
+        }
+        Ok(dest)
+    }
+}
+
+#[cfg(unix)]
+fn reserve_earlier_stage(parent: &OrderDirectory, leaf: &std::ffi::OsStr) -> std::io::Result<DuplicateDir> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use std::os::unix::fs::MetadataExt as _;
+    // Exclusive mkdir, then pin the actual directory without following a
+    // substituted link or opening a special file. Keep the usual mkdir/umask
+    // permissions, just as for the ordinary Gallery folder.
+    mkdirat(&parent.pin._file, leaf, Mode::from_bits_truncate(0o777))?;
+    let file = fs::File::from(openat(
+        &parent.pin._file,
+        leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.ino() == 0 {
+        return Err(duplicate_error("earlier copy stage identity unavailable"));
+    }
+    Ok(DuplicateDir { path: parent.pin.path.join(leaf), _file: file, key: (meta.dev(), meta.ino()) })
+}
+
+#[cfg(windows)]
+fn reserve_earlier_stage(parent: &OrderDirectory, leaf: &std::ffi::OsStr) -> std::io::Result<DuplicateDir> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let path = parent.pin.path.join(leaf);
+    fs::create_dir(&path)?;
+    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT; keep the ordinary share-
+    // delete access so our own later exclusive directory move can succeed.
+    let file = fs::File::options().read(true).custom_flags(0x0220_0000).open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Err(duplicate_error("earlier copy stage is not a real directory"));
+    }
+    Ok(DuplicateDir { path, key: same_file::Handle::from_file(file)? })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn reserve_earlier_stage(_: &OrderDirectory, _: &std::ffi::OsStr) -> std::io::Result<DuplicateDir> {
+    Err(duplicate_error("earlier copy stage identity unavailable"))
+}
+
+impl Drop for EarlierCopyStage {
+    fn drop(&mut self) {
+        if self.published || self.retain.get() {
+            return;
+        }
+        // This is an ownership check at the cleanup boundary, not a claim
+        // of an atomic compare-and-remove against a hostile same-user writer.
+        // On ambiguity leave both the original and any retained stage alone.
+        if let Err(e) = self.verify() {
+            log::warn!(
+                "earlier copy stage ownership changed at {}; leaving uncertain contents alone: {e}",
+                self.path().display()
+            );
+            return;
+        }
+        if let Err(e) = fs::remove_dir_all(self.path()) {
+            log::warn!("earlier copy stage retained at {}: {e}", self.path().display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod earlier_copy_hook {
+    use std::{cell::RefCell, path::Path};
+    type Hook = Box<dyn FnMut(&Path, &Path)>;
+    thread_local! { static BEFORE_PUBLISH: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+    pub(super) fn with_before_publish<T>(hook: Hook, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<Hook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BEFORE_PUBLISH.with(|s| *s.borrow_mut() = self.0.take());
+            }
+        }
+        let old = BEFORE_PUBLISH.with(|s| s.replace(Some(hook)));
+        let _reset = Reset(old);
+        run()
+    }
+    pub(super) fn before_publish(stage: &Path, destination: &Path) {
+        BEFORE_PUBLISH.with(|s| {
+            if let Some(hook) = s.borrow_mut().as_mut() {
+                hook(stage, destination);
+            }
+        });
+    }
+}
+
 impl ArtworkStore {
     // Exact local Gallery entry (including a real direct stack), with
     // no symlink parent or changed, hidden or foreign folder.
@@ -3005,39 +3373,56 @@ impl ArtworkStore {
             return Err(Error::Changed);
         }
         let parent = self.root.parent().ok_or_else(|| Error::Invalid("missing local Gallery parent".into()))?;
-        // Outside the scan/recovery/sweep boundary, yet on the same
-        // storage in the normal app. Only our freshly created stage can
-        // be removed on error; a cut-short run leaves an unpublished copy.
-        let stage = parent.join(format!(".procraft-earlier-{}", fresh_name()));
-        fs::create_dir(&stage)?;
-        struct Stage(PathBuf);
-        impl Drop for Stage {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let stage = Stage(stage);
-        let capture = self.with_closed_earlier_source(dir, || {
-            crate::project::native_backup::capture_earlier_copy(dir, Some(&stage.0), Some(offer))
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        // Outside the scan/recovery/sweep boundary, yet on the same storage
+        // in the normal app. Capture the exact source and its destination
+        // container while the source lease is held, not after rendering.
+        let mut stage = EarlierCopyStage::begin(parent)?;
+        let (root, source, into, capture) = self.with_closed_earlier_source(dir, || {
+            let root = DuplicateDir::capture(&self.root)?;
+            let source = DuplicateDir::capture(dir)?;
+            let dest_parent = dir.parent().ok_or_else(|| Error::Invalid("missing original Gallery parent".into()))?;
+            let into = OrderDirectory::capture(dest_parent)?;
+            root.verify()?;
+            source.verify()?;
+            into.verify()?;
+            stage.verify()?;
+            let capture = crate::project::native_backup::capture_earlier_copy(dir, Some(&stage), Some(offer))?;
+            root.verify()?;
+            source.verify()?;
+            into.verify()?;
+            stage.verify()?;
+            Ok((root, source, into, capture))
         })?;
-        crate::project::native_backup::verify_earlier_copy(&stage.0, &capture)?;
+        crate::project::native_backup::verify_earlier_copy(&stage, &capture)?;
         let dest = {
             let _keeping = keeping();
-            let dest_parent = dir.parent().ok_or_else(|| Error::Invalid("missing original Gallery parent".into()))?;
+            root.verify()?;
+            source.verify()?;
+            into.verify()?;
+            stage.verify()?;
             if !self.earlier_source(dir) {
                 return Err(Error::Changed);
             }
-            let dest = dest_parent.join(fresh_name());
-            match fs::symlink_metadata(&dest) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Ok(_) => return Err(Error::Exists),
-                Err(e) => return Err(e.into()),
+            let name = fresh_name();
+            #[cfg(test)]
+            earlier_copy_hook::before_publish(stage.path(), &into.pin.path.join(&name));
+            // Both the stage owner and original container must still agree
+            // immediately before the exclusive move. Resolve collisions at
+            // publication, not by a check followed by an ordinary rename.
+            root.verify()?;
+            source.verify()?;
+            let dest = stage
+                .publish(&into, std::ffi::OsStr::new(&name))
+                .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Error::Exists } else { e.into() })?;
+            if let Err(e) = root.verify().and_then(|_| source.verify()).and_then(|_| into.verify()) {
+                log::warn!(
+                    "earlier copy published at {} but Gallery identity changed; retaining copy: {e}",
+                    dest.display()
+                );
+                return Err(e.into());
             }
-            // Whole, verified directory published in one move; never writes
-            // the old document, history or archive. If storage differs,
-            // rename fails and only the new stage is discarded.
-            fs::rename(&stage.0, &dest)?;
-            if let Some(snapshot) = self.order(dest_parent) {
+            if let Some(snapshot) = self.order(&into.pin.path) {
                 let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&dest)).cloned().collect();
                 let place = order.iter().position(|n| *n == name_of(dir)).map_or(0, |i| i + 1);
                 snapshot.commit(&moved(&order, &name_of(&dest), place as i64), None);
@@ -3699,16 +4084,22 @@ impl ArtworkStore {
             .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         told.sort();
-        if names != told {
-            let text: String = names.iter().map(|n| format!("{n}\n")).collect();
-            let kept = crate::project::write_atomically(&file, |p| {
-                crate::storage::write(p, &text).map_err(|e| crate::project::file_error("noting what was told", e)) // i18n: literal
-            });
-            if let Err(e) = kept {
-                log::warn!("{e}");
-            }
+        // The overwhelmingly common unchanged receipt needs neither a
+        // write nor a second, potentially quadratic membership walk.
+        if names == told {
+            return None;
         }
-        if names.iter().all(|n| told.contains(n)) {
+        let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+        let kept = crate::project::write_atomically(&file, |p| {
+            crate::storage::write(p, &text).map_err(|e| crate::project::file_error("noting what was told", e)) // i18n: literal
+        });
+        if let Err(e) = kept {
+            log::warn!("{e}");
+        }
+        // A repaired/removed artwork changes the receipt but does not
+        // cause another warning. A failed receipt write still reports a
+        // newly damaged artwork, exactly as before.
+        if !has_untold_unreadable(&names, &told) {
             return None;
         }
         for dir in &unreadable {
@@ -3999,6 +4390,242 @@ mod tests {
     }
 
     #[test]
+    fn lazy_order_keys_preserve_first_occurrences_and_only_evaluate_new_names() {
+        let items =
+            present(&[("saved", 99), ("duplicate", 7), ("new", 7), ("saved", 3), ("duplicate", 7), ("another", 12)]);
+        let saved = names(&["gone", "saved", "saved"]);
+        let mut calls = Vec::new();
+        let actual = arrange_by(&items, &saved, |time| {
+            calls.push(*time);
+            *time
+        });
+        assert_eq!(actual, names(&["another", "duplicate", "new", "duplicate", "saved"]));
+        assert_eq!(calls, [7, 7, 7, 12]);
+        assert_eq!(actual, arrange(&items, &saved));
+        let all_saved = names(&["new", "duplicate", "another", "saved"]);
+        assert_eq!(arrange_by(&items, &all_saved, |_| panic!("a saved name has no time key")), all_saved);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn gallery_order_only_reads_new_member_times_without_weakening_native_admission() {
+        // The eager preimage path, using actual current source projections
+        // and the same timestamp rules but doing work even for saved names.
+        fn old_order(dirs: &[PathBuf], read: &[GalleryEntry], saved: &[String]) -> Vec<String> {
+            let index = order_path_index(read);
+            let present: Vec<_> = dirs
+                .iter()
+                .map(|dir| (name_of(dir), order_timestamp(dir, index.get(dir.as_path()).copied())))
+                .collect();
+            arrange(&present, saved)
+        }
+        let parent = std::env::temp_dir().join(format!("menrva-gallery-order-work-{}", fresh_name()));
+        fs::create_dir(&parent).unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(parent.clone());
+        let root = parent.join("artworks");
+        fs::create_dir(&root).unwrap();
+        let good = br#"{"name":"Artwork","document":{"width":16,"height":8}}"#;
+        let art = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(ARTWORK_FILE), good).unwrap();
+        };
+        let stack = |dir: &Path, children: usize| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(STACK_FILE), r#"{"name":"Study stack"}"#).unwrap();
+            for i in 0..children {
+                art(&dir.join(format!("child-{i:03}")));
+            }
+        };
+        const ART: usize = 64;
+        const STACKS: usize = 32;
+        const HIDDEN: usize = 32;
+        let mut saved = Vec::new();
+        for i in 0..ART {
+            let name = format!("art-{i:03}");
+            art(&root.join(&name));
+            saved.push(name);
+        }
+        for i in 0..STACKS {
+            let name = format!("stack-{i:03}");
+            stack(&root.join(&name), 3);
+            saved.push(name);
+        }
+        for i in 0..HIDDEN {
+            let name = format!("hidden-{i:03}");
+            fs::create_dir(root.join(&name)).unwrap();
+            saved.push(name);
+        }
+        stack(&root.join("saved-empty"), 0);
+        saved.push("saved-empty".to_owned());
+        saved.reverse(); // user order deliberately unlike enumeration
+        let placed = saved.clone();
+        saved.extend(["missing".to_owned(), placed[0].clone()]);
+        art(&root.join("new-art-a"));
+        art(&root.join("new-art-b"));
+        stack(&root.join("new-stack"), 2);
+        stack(&root.join("new-empty"), 0);
+        fs::create_dir(root.join("new-hidden")).unwrap();
+        // Three actual visible new entries have equal modification times.
+        let tied = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for path in [
+            "new-art-a/artwork.json",
+            "new-art-b/artwork.json",
+            "new-stack/child-000/artwork.json",
+            "new-stack/child-001/artwork.json",
+        ] {
+            fs::File::options().write(true).open(root.join(path)).unwrap().set_modified(tied).unwrap();
+        }
+        let encode = |order: &[String]| order.iter().map(|n| format!("{n}\n")).collect::<String>();
+        let original_order = encode(&saved);
+        fs::write(root.join(ORDER_FILE), &original_order).unwrap();
+        fs::create_dir(root.join("art-000/previous")).unwrap();
+        fs::write(root.join("art-000/previous/artwork.json"), b"retained original").unwrap();
+        fs::write(root.join("art-000/thumbnail.png"), b"public preview untouched").unwrap();
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let mut dirs = listing_folders(&root).dirs;
+        dirs.sort(); // fixed enumeration for the tie/first-match comparison
+        let mut read = store.entries(&root, false).0;
+        let new_art_dir = root.join("new-art-a");
+        let mut duplicate = read.iter().find(|e| Path::new(e.dir()) == new_art_dir.as_path()).cloned().unwrap();
+        if let GalleryEntry::Artwork { artwork } = &mut duplicate {
+            artwork.modified_ms = i64::MAX;
+        }
+        read.push(duplicate); // the first actual path match must still win
+
+        let reset = || ORDER_WORK.with(|c| c.set(OrderWork::default()));
+        let counts = || ORDER_WORK.with(|c| c.get());
+        reset();
+        let expected = old_order(&dirs, &read, &saved);
+        assert_eq!(
+            counts(),
+            OrderWork {
+                timestamps: ART + STACKS + HIDDEN + 6,
+                folder_times: HIDDEN + 3,
+                stack_children: STACKS * 3 + 2,
+                path_indexes: 1,
+                header_probes: 0,
+            }
+        );
+        reset();
+        let actual = ArtworkStore::order_with(&dirs, &read, &saved);
+        assert_eq!(actual, expected);
+        assert_eq!(&actual[5..], placed.as_slice());
+        let ties: Vec<_> = actual
+            .iter()
+            .filter(|n| matches!(n.as_str(), "new-art-a" | "new-art-b" | "new-stack"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(ties, ["new-art-a", "new-art-b", "new-stack"]);
+        assert_eq!(
+            counts(),
+            OrderWork { timestamps: 5, folder_times: 2, stack_children: 2, path_indexes: 1, header_probes: 0 }
+        );
+        reset();
+        assert_eq!(ArtworkStore::order_with(&dirs, &read, &expected), expected);
+        assert_eq!(counts(), OrderWork::default()); // no timestamp or path index on fully saved order
+
+        // Actual mutation snapshot's old header-reading route covered every
+        // artwork, even while the corresponding time was ignored.
+        reset();
+        let previously_read: Vec<_> = dirs.iter().filter_map(|d| order_artwork(d)).collect();
+        let previous_mutation_order = old_order(&dirs, &previously_read, &saved);
+        assert_eq!(
+            counts(),
+            OrderWork {
+                timestamps: ART + STACKS + HIDDEN + 6,
+                folder_times: STACKS + HIDDEN + 4,
+                stack_children: 0,
+                path_indexes: 1,
+                header_probes: ART + 2,
+            }
+        );
+        reset();
+        let snapshot = store.order(&root).expect("actual complete order admission");
+        // Independent read_dir calls need not return equal-time entries in
+        // the same order. Their persisted suffix and new name set must match.
+        assert_eq!(&snapshot.names[5..], placed.as_slice());
+        let mut old_new = previous_mutation_order[..5].to_vec();
+        old_new.sort();
+        let mut actual_new = snapshot.names[..5].to_vec();
+        actual_new.sort();
+        assert_eq!(actual_new, old_new);
+        assert_eq!(
+            counts(),
+            OrderWork { timestamps: 5, folder_times: 3, stack_children: 0, path_indexes: 0, header_probes: 2 }
+        );
+        assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap(), original_order);
+        let final_order = snapshot.names.clone();
+        assert!(snapshot.commit(&final_order, None));
+        drop(snapshot);
+        assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap(), encode(&final_order));
+        reset();
+        let all_saved = store.order(&root).unwrap();
+        assert_eq!(all_saved.names, final_order);
+        assert_eq!(counts(), OrderWork::default());
+        drop(all_saved);
+
+        // Neither skipped time queries nor omitted header projections admit
+        // incomplete inventory or overwrite a later manual order.
+        listing_hook::with_missing(&root, std::ffi::OsStr::new("art-000"), || {
+            assert!(store.order(&root).is_none());
+        });
+        assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap(), encode(&final_order));
+        let mut later = final_order.clone();
+        later.reverse();
+        let later_text = encode(&later);
+        let change_path = root.join(ORDER_FILE);
+        let change_bytes = later_text.clone();
+        listing_hook::after_inventory(
+            &root,
+            move || fs::write(change_path, change_bytes).unwrap(),
+            || {
+                assert!(store.order(&root).is_none());
+            },
+        );
+        assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap(), later_text);
+
+        // On Unix, a saved name can be reused by a different actual member.
+        // The admitted inode inventory must still reject it, not treat its
+        // saved name as sufficient authority. Keep both real projects.
+        #[cfg(unix)]
+        {
+            let member = root.join("art-000");
+            let retired = parent.join("retired-art");
+            let path = member.clone();
+            let old = retired.clone();
+            listing_hook::after_inventory(
+                &root,
+                move || {
+                    fs::rename(&path, &old).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join(ARTWORK_FILE), br#"{"name":"Replacement","document":{"width":1,"height":1}}"#)
+                        .unwrap();
+                },
+                || {
+                    assert!(store.order(&root).is_none());
+                },
+            );
+            assert_eq!(fs::read(retired.join(ARTWORK_FILE)).unwrap().as_slice(), good);
+            assert_eq!(fs::read(retired.join("previous/artwork.json")).unwrap().as_slice(), b"retained original");
+            assert_eq!(fs::read(retired.join("thumbnail.png")).unwrap().as_slice(), b"public preview untouched");
+            assert_ne!(fs::read(member.join(ARTWORK_FILE)).unwrap().as_slice(), good);
+            assert_eq!(fs::read_to_string(root.join(ORDER_FILE)).unwrap(), later_text);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(fs::read(root.join("art-000/artwork.json")).unwrap().as_slice(), good);
+            assert_eq!(fs::read(root.join("art-000/previous/artwork.json")).unwrap().as_slice(), b"retained original");
+            assert_eq!(fs::read(root.join("art-000/thumbnail.png")).unwrap().as_slice(), b"public preview untouched");
+        }
+    }
+
+    #[test]
     fn indexed_gallery_projects_first_matching_entry_even_if_a_name_repeats() {
         let artwork = |dir: &str, name: &str| GalleryEntry::Artwork {
             artwork: GalleryArtwork {
@@ -4120,6 +4747,375 @@ mod tests {
         assert!(!store.earlier_source(&root.join("../foreign")));
         assert!(!store.earlier_source(&outside.join("foreign")));
         fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows))]
+    #[test]
+    fn earlier_copy_stage_owned_cleanup_exclusive_move_and_reused_name() {
+        let base = std::env::temp_dir().join(format!("menrva-earlier-stage-{}", fresh_name()));
+        let gallery = base.join("gallery");
+        fs::create_dir_all(&gallery).unwrap();
+        let into = OrderDirectory::capture(&gallery).unwrap();
+        // Ordinary failure cleanup still removes a genuinely owned stage.
+        let abandoned = EarlierCopyStage::begin(&base).unwrap();
+        let abandoned_path = abandoned.path().to_path_buf();
+        fs::write(abandoned_path.join("owned"), b"not published").unwrap();
+        drop(abandoned);
+        assert!(!abandoned_path.exists());
+
+        let mut stage = EarlierCopyStage::begin(&base).unwrap();
+        let original_name = stage.path().to_path_buf();
+        fs::write(original_name.join("artwork.json"), b"verified stage bytes").unwrap();
+        // Another operation has reserved a new empty project path just before
+        // writing its first marker. Ordinary Unix rename can replace it.
+        let reserved = gallery.join("foreign-empty");
+        fs::create_dir(&reserved).unwrap();
+        let reservation = DuplicateDir::capture(&reserved).unwrap();
+        assert!(stage.publish(&into, std::ffi::OsStr::new("foreign-empty")).is_err());
+        reservation.verify().unwrap();
+        assert!(fs::read_dir(&reserved).unwrap().next().is_none());
+        stage.verify().unwrap();
+        assert_eq!(fs::read(original_name.join("artwork.json")).unwrap(), b"verified stage bytes");
+        let dest = stage.publish(&into, std::ffi::OsStr::new("new-project")).unwrap();
+        assert_eq!(dest, gallery.join("new-project"));
+        assert_eq!(fs::read(dest.join("artwork.json")).unwrap(), b"verified stage bytes");
+        assert!(!original_name.exists());
+        // A successful move relinquishes the staging pathname. Dropping the
+        // old object must not remove a subsequent occupant of that name.
+        fs::create_dir(&original_name).unwrap();
+        fs::write(original_name.join("foreign"), b"new unrelated staging occupant").unwrap();
+        drop(stage);
+        assert_eq!(fs::read(original_name.join("foreign")).unwrap(), b"new unrelated staging occupant");
+        assert_eq!(fs::read(dest.join("artwork.json")).unwrap(), b"verified stage bytes");
+        reservation.verify().unwrap();
+        drop(reservation);
+        drop(into);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn earlier_copy_stage_refuses_replaced_destination_parent_without_publishing() {
+        let base = std::env::temp_dir().join(format!("menrva-earlier-parent-{}", fresh_name()));
+        let gallery = base.join("gallery");
+        let retained = base.join("retained-gallery");
+        fs::create_dir_all(&gallery).unwrap();
+        let into = OrderDirectory::capture(&gallery).unwrap();
+        let mut stage = EarlierCopyStage::begin(&base).unwrap();
+        let path = stage.path().to_path_buf();
+        fs::write(path.join("owned"), b"earlier copy").unwrap();
+        fs::rename(&gallery, &retained).unwrap();
+        fs::create_dir(&gallery).unwrap();
+        fs::write(gallery.join("foreign"), b"new gallery").unwrap();
+        assert!(stage.publish(&into, std::ffi::OsStr::new("new-project")).is_err());
+        assert!(!retained.join("new-project").exists());
+        assert!(!gallery.join("new-project").exists());
+        assert_eq!(fs::read(gallery.join("foreign")).unwrap(), b"new gallery");
+        assert_eq!(fs::read(path.join("owned")).unwrap(), b"earlier copy");
+        drop(stage);
+        drop(into);
+        assert!(!path.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows))]
+    #[test]
+    fn actual_gallery_earlier_copy_refuses_empty_reserved_destination_and_retries() {
+        use crate::history_size_tests::{gpu, new_canvas, opened, text};
+        use std::{cell::RefCell, rc::Rc};
+        let gpu = gpu().expect("actual native earlier-copy renderer required");
+        let base = std::env::temp_dir().join(format!("menrva-earlier-collision-{}", fresh_name()));
+        let root = base.join("gallery");
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtworkStore::open(text(&root));
+        let source = PathBuf::from(store.new_folder(None));
+        let canvas = new_canvas(&gpu, 12, 10);
+        canvas
+            .insert_image(crate::ThumbnailImage { width: 12, height: 10, rgba: [20, 88, 154, 255].repeat(120) }, false)
+            .unwrap();
+        let exact = canvas.canvas_thumbnail(12).unwrap();
+        assert!(canvas.save_if_idle(text(&source)).unwrap());
+        drop(canvas);
+        assert!(crate::previous::keep(&source, crate::previous::Why::Opened).unwrap());
+        let kept = source.join(crate::previous::FOLDER);
+        let original = fs::read(source.join(ARTWORK_FILE)).unwrap();
+        let earlier = fs::read(kept.join(ARTWORK_FILE)).unwrap();
+        let note = fs::read(kept.join("kept.txt")).unwrap();
+        let offer = store.earlier_copy_offer(text(&source)).unwrap();
+
+        // A foreign leaf explicitly observed in a newly reserved stage is
+        // not our copy. This is the actual core capture owner, not a fake
+        // refusal. Both pre-write and post-copy evidence must remain.
+        let pre = EarlierCopyStage::begin(&base).unwrap();
+        let pre_path = pre.path().to_path_buf();
+        fs::write(pre_path.join("foreign"), b"unadmitted before first write").unwrap();
+        assert!(
+            store
+                .with_closed_earlier_source(&source, || crate::project::native_backup::capture_earlier_copy(
+                    &source,
+                    Some(&pre),
+                    Some(&offer)
+                ))
+                .is_err()
+        );
+        drop(pre);
+        assert_eq!(fs::read(pre_path.join("foreign")).unwrap(), b"unadmitted before first write");
+        let copied = EarlierCopyStage::begin(&base).unwrap();
+        let copied_path = copied.path().to_path_buf();
+        let staged = store
+            .with_closed_earlier_source(&source, || {
+                crate::project::native_backup::capture_earlier_copy(&source, Some(&copied), Some(&offer))
+            })
+            .unwrap();
+        fs::write(copied_path.join("foreign"), b"unadmitted after exact copy").unwrap();
+        assert!(crate::project::native_backup::verify_earlier_copy(&copied, &staged).is_err());
+        drop(copied);
+        assert_eq!(fs::read(copied_path.join("foreign")).unwrap(), b"unadmitted after exact copy");
+        assert_eq!(fs::read(copied_path.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(store.list(None).len(), 1);
+
+        let saw = Rc::new(RefCell::new(None));
+        let slot = saw.clone();
+        let expected = earlier.clone();
+        let got = earlier_copy_hook::with_before_publish(
+            Box::new(move |stage, dest| {
+                // The real native renderer/history verification already ran.
+                assert_eq!(fs::read(stage.join(ARTWORK_FILE)).unwrap(), expected);
+                fs::create_dir(dest).unwrap();
+                *slot.borrow_mut() =
+                    Some((stage.to_path_buf(), dest.to_path_buf(), DuplicateDir::capture(dest).unwrap()));
+            }),
+            || store.copy_earlier_version(text(&source), offer.clone()),
+        );
+        assert!(got.is_none());
+        let (stage, dest, foreign) = saw.borrow_mut().take().expect("actual publication boundary");
+        assert!(!stage.exists(), "ordinary exact owned failed stage was cleaned");
+        foreign.verify().unwrap();
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        drop(foreign);
+        fs::remove_dir(&dest).unwrap();
+        assert_eq!(store.list(None).len(), 1);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), original);
+        assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(kept.join("kept.txt")).unwrap(), note);
+        assert_eq!(store.earlier_copy_offer(text(&source)), Some(offer.clone()));
+        let copy = PathBuf::from(store.copy_earlier_version(text(&source), offer).expect("exact native retry"));
+        assert_ne!(copy, source);
+        assert_eq!(copy.parent(), Some(root.as_path()));
+        assert_eq!(fs::read(copy.join(ARTWORK_FILE)).unwrap(), earlier);
+        let recovered = opened(&copy, &gpu);
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(), exact);
+        drop(recovered);
+        assert_eq!(store.list(None).len(), 2);
+        assert_eq!(gpu.errors(), 0);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn actual_gallery_earlier_copy_refuses_substituted_stage_preserves_both_trees() {
+        use crate::history_size_tests::{gpu, new_canvas, opened, text};
+        use std::{cell::RefCell, rc::Rc};
+        let gpu = gpu().expect("actual native earlier-copy renderer required");
+        let base = std::env::temp_dir().join(format!("menrva-earlier-substitute-{}", fresh_name()));
+        let root = base.join("gallery");
+        let retained = base.join("retained-stage");
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtworkStore::open(text(&root));
+        let source = PathBuf::from(store.new_folder(None));
+        let canvas = new_canvas(&gpu, 12, 10);
+        canvas
+            .insert_image(crate::ThumbnailImage { width: 12, height: 10, rgba: [111, 34, 60, 255].repeat(120) }, false)
+            .unwrap();
+        let exact = canvas.canvas_thumbnail(12).unwrap();
+        assert!(canvas.save_if_idle(text(&source)).unwrap());
+        drop(canvas);
+        assert!(crate::previous::keep(&source, crate::previous::Why::Opened).unwrap());
+        let kept = source.join(crate::previous::FOLDER);
+        let original = fs::read(source.join(ARTWORK_FILE)).unwrap();
+        let earlier = fs::read(kept.join(ARTWORK_FILE)).unwrap();
+        let note = fs::read(kept.join("kept.txt")).unwrap();
+        let offer = store.earlier_copy_offer(text(&source)).unwrap();
+
+        let saw = Rc::new(RefCell::new(None));
+        let slot = saw.clone();
+        let kept_path = retained.clone();
+        let expected = earlier.clone();
+        let got = earlier_copy_hook::with_before_publish(
+            Box::new(move |stage, dest| {
+                assert_eq!(fs::read(stage.join(ARTWORK_FILE)).unwrap(), expected);
+                let held = DuplicateDir::capture(stage).unwrap();
+                fs::rename(stage, &kept_path).unwrap();
+                held.verify_at(&kept_path).unwrap();
+                fs::create_dir(stage).unwrap();
+                fs::write(stage.join("foreign"), b"unrelated replacement after verification").unwrap();
+                *slot.borrow_mut() =
+                    Some((stage.to_path_buf(), dest.to_path_buf(), held, DuplicateDir::capture(stage).unwrap()));
+            }),
+            || store.copy_earlier_version(text(&source), offer.clone()),
+        );
+        assert!(got.is_none());
+        let (replacement, dest, held, foreign) = saw.borrow_mut().take().expect("actual publication boundary");
+        assert!(!dest.exists());
+        held.verify_at(&retained).unwrap();
+        foreign.verify().unwrap();
+        assert_eq!(fs::read(retained.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(replacement.join("foreign")).unwrap(), b"unrelated replacement after verification");
+        assert_eq!(store.list(None).len(), 1);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), original);
+        assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(kept.join("kept.txt")).unwrap(), note);
+        assert_eq!(store.earlier_copy_offer(text(&source)), Some(offer.clone()));
+        let copy = PathBuf::from(store.copy_earlier_version(text(&source), offer).expect("exact retry"));
+        assert_ne!(copy, source);
+        assert_eq!(fs::read(copy.join(ARTWORK_FILE)).unwrap(), earlier);
+        let recovered = opened(&copy, &gpu);
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(), exact);
+        drop(recovered);
+        assert_eq!(store.list(None).len(), 2);
+        assert_eq!(gpu.errors(), 0);
+        // Successful retry cannot clean either uncertain tree.
+        held.verify_at(&retained).unwrap();
+        foreign.verify().unwrap();
+        assert_eq!(fs::read(replacement.join("foreign")).unwrap(), b"unrelated replacement after verification");
+        drop(held);
+        drop(foreign);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sorted_unreadable_membership_matches_old_contains_with_duplicates_and_unicode() {
+        let cases: Vec<Vec<String>> = (0..81)
+            .map(|mut code| {
+                let mut case = Vec::new();
+                for token in ["a", "a/b", "e\u{301}", "é"] {
+                    for _ in 0..code % 3 {
+                        case.push(token.to_owned());
+                    }
+                    code /= 3;
+                }
+                case.sort();
+                case
+            })
+            .collect();
+        for names in &cases {
+            for told in &cases {
+                UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.set(0));
+                assert_eq!(has_untold_unreadable(names, told), !names.iter().all(|n| told.contains(n)));
+                assert!(UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.get()) <= names.len() + told.len());
+            }
+        }
+        // Large unchanged membership with obsolete interleaved receipts:
+        // instrument the previous repeated search at the exact string
+        // comparison boundary, not a fabricated elapsed-time estimate.
+        const N: usize = 2048;
+        let names: Vec<_> = (0..N).map(|i| format!("art-{i:05}")).collect();
+        let told: Vec<_> = names.iter().flat_map(|n| [n.clone(), format!("{n}-removed")]).collect();
+        let mut old_comparisons = 0;
+        assert!(names.iter().all(|name| told.iter().any(|old| {
+            old_comparisons += 1;
+            old == name
+        })));
+        assert_eq!(old_comparisons, N * N);
+        UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.set(0));
+        assert!(!has_untold_unreadable(&names, &told));
+        assert_eq!(UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.get()), 3 * N - 2);
+        // A missing name between two known names must still report new.
+        let mut changed = names.clone();
+        changed.push("art-00002-missing".to_owned());
+        changed.sort();
+        assert!(has_untold_unreadable(&changed, &told));
+    }
+
+    #[test]
+    fn unreadable_notice_equality_repair_new_damage_and_failed_receipt_preserve_semantics() {
+        use crate::storage::{FullDisk, simulated};
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let root = std::env::temp_dir().join(format!("menrva-unreadable-notices-{}", fresh_name()));
+        fs::create_dir(&root).unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(root.clone());
+        let good = br#"{"name":"Artwork","document":{"width":16,"height":8}}"#;
+        let damaged = b"{\"name\":\"incomplete";
+        let loose = root.join("loose");
+        let stack = root.join("stack");
+        let inside = stack.join("inside");
+        fs::create_dir_all(&loose).unwrap();
+        fs::create_dir_all(&inside).unwrap();
+        fs::write(stack.join(STACK_FILE), r#"{"name":"Study"}"#).unwrap();
+        for dir in [&loose, &inside] {
+            fs::write(dir.join(ARTWORK_FILE), damaged).unwrap();
+        }
+        fs::create_dir(loose.join("previous")).unwrap();
+        fs::write(loose.join("previous/artwork.json"), good).unwrap();
+        fs::write(loose.join("thumbnail.png"), b"retained public preview").unwrap();
+        let order = b"stack\nloose\n";
+        fs::write(root.join(ORDER_FILE), order).unwrap();
+        let store = ArtworkStore::reading(root.clone());
+        let receipt = root.join(UNREADABLE_TOLD);
+
+        // Trimmed/reordered old lines already cover the exact sorted current
+        // names. Equality means no write, even on a full disk, and no
+        // additional membership comparisons. Existing raw receipt untouched.
+        let old_receipt = b" stack/inside \n\n loose \n";
+        fs::write(&receipt, old_receipt).unwrap();
+        let full = FullDisk::at(&root, 0);
+        UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.set(0));
+        assert_eq!(store.take_unreadable_said(), None);
+        assert_eq!(UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.get()), 0);
+        assert_eq!(full.refused(), 0);
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), old_receipt);
+        drop(full);
+
+        // Duplicated/obsolete old receipts are normalized exactly as before
+        // but contain both known names, so there is no new warning.
+        fs::write(&receipt, b"stack/inside\nold\nloose\nstack/inside\n").unwrap();
+        UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.set(0));
+        assert_eq!(store.take_unreadable_said(), None);
+        assert_eq!(UNREADABLE_MEMBERSHIP_COMPARISONS.with(|c| c.get()), 4);
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), b"loose\nstack/inside\n");
+        // Repairs remove rows from the saved notice without another warning;
+        // even the empty receipt is written as before.
+        fs::write(loose.join(ARTWORK_FILE), good).unwrap();
+        assert_eq!(store.take_unreadable_said(), None);
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), b"stack/inside\n");
+        fs::write(inside.join(ARTWORK_FILE), good).unwrap();
+        assert_eq!(store.take_unreadable_said(), None);
+        assert!(fs::read(&receipt).unwrap().is_empty());
+        fs::write(loose.join(ARTWORK_FILE), damaged).unwrap();
+        assert_eq!(store.take_unreadable_said(), Some(unreadable_said(1, &loose)));
+        assert_eq!(store.take_unreadable_said(), None);
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), b"loose\n");
+
+        // New damage still reports all damaged artworks, even if persisting
+        // the updated receipt fails. Retained good receipt permits retry.
+        let second = root.join("second");
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join(ARTWORK_FILE), damaged).unwrap();
+        let full = FullDisk::at(&root, 0);
+        assert_eq!(store.take_unreadable_said(), Some(unreadable_said(2, &root)));
+        assert!(full.refused() > 0);
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), b"loose\n");
+        full.make_room(1024);
+        assert_eq!(store.take_unreadable_said(), Some(unreadable_said(2, &root)));
+        assert_eq!(fs::read(&receipt).unwrap().as_slice(), b"loose\nsecond\n");
+        assert_eq!(store.take_unreadable_said(), None);
+        drop(full);
+        simulated::fresh();
+        assert_eq!(fs::read(loose.join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+        assert_eq!(fs::read(loose.join("previous/artwork.json")).unwrap().as_slice(), good);
+        assert_eq!(fs::read(loose.join("thumbnail.png")).unwrap().as_slice(), b"retained public preview");
+        assert_eq!(fs::read(second.join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+        assert_eq!(fs::read(inside.join(ARTWORK_FILE)).unwrap().as_slice(), good);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap().as_slice(), order);
     }
 
     #[test]
@@ -4429,6 +5425,37 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn published_artwork_title_observes_current_exact_row_without_reordering() {
+        let (root, store, dirs) = mixed_gallery();
+        let source = &dirs["A"];
+        let stack = &dirs["One"];
+        let order = |p: &Path| {
+            (fs::read(p.join(ORDER_FILE)).unwrap(), fs::metadata(p.join(ORDER_FILE)).unwrap().modified().unwrap())
+        };
+        let title = "Renamed: 原画 {0} étude";
+        store.rename(source.to_owned(), title.into());
+        let before = order(&root);
+        let a = store.published_artwork_at(source).expect("exact local published row");
+        assert_eq!(&a.dir, source);
+        assert_eq!(a.name, title);
+        assert_eq!(a.display_name(), title);
+        assert!(!a.generated_untitled);
+        assert_eq!(order(&root), before, "one title observation never writes the order");
+        store.move_entry(source.to_owned(), 1, Some(stack.to_owned()));
+        let moved = Path::new(stack).join(name_of(Path::new(source)));
+        let root_order = order(&root);
+        let stack_order = order(Path::new(stack));
+        assert!(store.published_artwork_at(source).is_none(), "old location is not an alias");
+        let b = store.published_artwork_at(&moved.to_string_lossy()).unwrap();
+        assert_eq!(b.display_name(), title);
+        assert_eq!(b.dir, moved.to_string_lossy().as_ref());
+        assert_eq!(order(&root), root_order);
+        assert_eq!(order(Path::new(stack)), stack_order);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn select_takes_stacks_and_artworks_together() {
         let (root, store, dirs) = mixed_gallery();
         let entries = store.list(None);
@@ -4474,6 +5501,104 @@ mod tests {
         gone.push(dirs["D"].clone());
         assert_eq!(gallery_pick(entries.clone(), gone, false).dirs.len(), 2);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gallery_selection_eligibility_and_borrowed_action_keep_exact_current_rows_without_deep_copies() {
+        let art = |dir: String, name: &str| GalleryArtwork {
+            dir,
+            name: name.to_owned(),
+            generated_untitled: false,
+            width: 12,
+            height: 9,
+            modified_ms: 1,
+            turns: 0,
+        };
+        const LOOSE: usize = 4096;
+        const CHILDREN: usize = 512;
+        const STALE: usize = 1024;
+        let mut entries: Vec<_> = (0..LOOSE)
+            .map(|i| GalleryEntry::Artwork { artwork: art(format!("/gallery/art-{i:04}"), "Same displayed name") })
+            .collect();
+        let last = format!("/gallery/art-{:04}", LOOSE - 1);
+        let stack = "/gallery/stack".to_owned();
+        let children: Vec<_> = (0..CHILDREN).map(|i| art(format!("{stack}/child-{i:04}"), "Child")).collect();
+        let child_id = children[0].dir.clone();
+        entries.push(GalleryEntry::Stack {
+            dir: stack.clone(),
+            name: "Same displayed name".into(),
+            artworks: children,
+        });
+        // Malformed duplicate rows must still match the old row-by-row
+        // membership semantics, including order and both row records.
+        entries.push(GalleryEntry::Artwork { artwork: art(last.clone(), "Duplicate exact path") });
+        let mut picked: Vec<_> = (0..STALE).map(|i| format!("/missing-{i}")).collect();
+        picked.extend([stack.clone(), last.clone(), last.clone(), child_id.clone()]);
+        let mut old_probes = 0;
+        let old_chosen: Vec<_> = entries
+            .iter()
+            .filter(|e| {
+                picked.iter().any(|p| {
+                    old_probes += 1;
+                    p == e.dir()
+                })
+            })
+            .collect();
+        assert_eq!(old_probes, (LOOSE - 1) * picked.len() + (STALE + 2) * 2 + STALE + 1);
+        let old_artworks: Vec<_> = old_chosen
+            .iter()
+            .flat_map(|e| match e {
+                GalleryEntry::Artwork { artwork } => vec![artwork.clone()],
+                GalleryEntry::Stack { artworks, .. } => artworks.clone(),
+            })
+            .collect();
+        let old_dirs: Vec<_> = old_chosen.iter().map(|e| e.dir().to_owned()).collect();
+        let reset = || PICK_WORK.with(|w| w.set((0, 0)));
+        let counts = || PICK_WORK.with(|w| w.get());
+        reset();
+        assert_eq!(
+            gallery_pick_availability(&entries, &picked, false),
+            GalleryPickAvailability { any: true, can_stack: true }
+        );
+        assert_eq!(counts(), (LOOSE + 1, 0));
+        reset();
+        assert_eq!(
+            gallery_pick_availability(&entries, &picked, true),
+            GalleryPickAvailability { any: true, can_stack: false }
+        );
+        assert_eq!(counts(), (LOOSE, 0));
+        reset();
+        let action = gallery_pick_ending_ref(&entries, &picked, false, "Gone to the bin.");
+        assert_eq!(counts(), (entries.len(), CHILDREN + 2));
+        assert_eq!(action.dirs, old_dirs);
+        assert_eq!(action.artworks, old_artworks);
+        assert_eq!(action.stacks, 1);
+        assert!(action.can_stack);
+        assert_eq!(action.delete_title, "Delete 3 items?");
+        assert_eq!(
+            action.delete_message,
+            format!("The stacks' artworks go with them, {} artworks in all. Gone to the bin.", CHILDREN + 2)
+        );
+        assert_eq!(gallery_pick_ending(entries.clone(), picked.clone(), false, "Gone to the bin."), action);
+
+        reset();
+        let only_child_and_stale = vec![child_id, "/missing".into()];
+        assert_eq!(
+            gallery_pick_availability(&entries, &only_child_and_stale, false),
+            GalleryPickAvailability::default()
+        );
+        assert_eq!(counts(), (entries.len(), 0));
+        assert!(gallery_pick_ending_ref(&entries, &only_child_and_stale, false, "Gone to the bin.").dirs.is_empty());
+        reset();
+        assert_eq!(gallery_pick_availability(&entries, &[], false), GalleryPickAvailability::default());
+        assert!(gallery_pick_ending_ref(&entries, &[], false, "Gone to the bin.").artworks.is_empty());
+        assert_eq!(counts(), (0, 0));
+        // A duplicate picked ID is not two rows by itself.
+        let one = vec![stack.clone(), stack];
+        assert_eq!(
+            gallery_pick_availability(&entries, &one, false),
+            GalleryPickAvailability { any: true, can_stack: false }
+        );
     }
 
     #[test]

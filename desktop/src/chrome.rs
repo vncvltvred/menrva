@@ -53,6 +53,7 @@ pub struct Lit {
 pub struct Bar {
     pub pressed: Option<BarButton>,
     pub rects: Vec<(BarButton, Rect)>,
+    pub(crate) gallery_layer: Option<egui::LayerId>,
     pub down: Option<(BarButton, f64)>,
     pub access: Option<crate::studio_skin::Access>,
 }
@@ -107,6 +108,9 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
         let mut tap = |ui: &Ui, which: BarButton, rect: Rect| {
             let rect = to_window.mul_rect(rect);
             bar.rects.push((which, rect));
+            if which == BarButton::Gallery {
+                bar.gallery_layer = Some(ui.layer_id());
+            }
             let response = ui.interact(rect, ui.scope_id().with(which), Sense::click());
             if response.clicked() {
                 bar.pressed = Some(which);
@@ -330,6 +334,9 @@ pub fn top_bar_halves(
             };
             let mut tap = |ui: &Ui, which: BarButton, rect: Rect| {
                 bar.rects.push((which, to_window.mul_rect(rect)));
+                if which == BarButton::Gallery {
+                    bar.gallery_layer = Some(ui.layer_id());
+                }
                 let response = ui.interact(rect, ui.scope_id().with(which), Sense::click());
                 if response.clicked() {
                     bar.pressed = Some(which);

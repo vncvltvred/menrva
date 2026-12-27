@@ -429,8 +429,9 @@ pub use gallery::finder::{
 };
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
-    GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
-    gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
+    GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, GalleryPickAvailability, ZipKind, gallery_columns,
+    gallery_header_fit, gallery_pick, gallery_pick_availability, gallery_pick_ending, gallery_pick_ending_ref,
+    gallery_spring_ms, zip_file_kind,
 };
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
@@ -545,8 +546,8 @@ pub use run_ends::{
     last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,
 };
 pub use scene3d::{
-    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, holds_model,
-    model_warning_name, share_model_artwork, unpack_model_artwork, zip_model_name,
+    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, gallery_share_model_kind,
+    holds_model, model_warning_name, share_model_artwork, unpack_model_artwork, zip_model_name,
 };
 pub use scroll::{
     ScrollMotion, ScrollSample, scroll_coast_at, scroll_coast_velocity, scroll_drag, scroll_drag_velocity,

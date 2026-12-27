@@ -142,6 +142,14 @@ impl Named {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldTarget {
+    None,
+    Gallery,
+    Rows,
+    Canvas,
+}
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -256,7 +264,7 @@ pub struct Interface {
     /// Layers lifted out of the layers panel, held by the pointer (across the gallery, into
     /// another artwork) until let go; and where the top bar's Gallery is, which they open.
     pub held: Option<crate::held_layers::Held>,
-    gallery_button: Option<Rect>,
+    gallery_button: Option<(Rect, egui::LayerId)>,
     quick_menu: crate::quick_menu::QuickMenu,
     /// A pen button set to the eyedropper is held: its loupe follows the pen until it is let go.
     pen_picking: bool,
@@ -709,6 +717,9 @@ impl Interface {
         // Keep the existing pending input flush, but suspend ordinary
         // plugin/held-tool dispatch while this read-only page owns the UI.
         if studying || self.scientific_atelier.is_some() || self.workspaces.open || self.command_palette.is_some() {
+            if self.held.as_mut().is_some_and(|held| !held.suspend(ui.ctx())) {
+                self.held = None;
+            }
             self.typing = ui.ctx().memory(|m| m.focused().is_some());
             input.keys_taken = self.keys_taken();
             return;
@@ -1153,7 +1164,7 @@ impl Interface {
         }
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
-        self.gallery_button = bar.rect(BarButton::Gallery);
+        self.gallery_button = bar.rect(BarButton::Gallery).zip(bar.gallery_layer);
         let material_badge = if session.wet_material_settings().is_some() {
             Some("WET")
         } else {
@@ -2618,26 +2629,59 @@ impl Interface {
 
     /// Row `id` dragged out of the layers panel: it, with what a drag of it takes along, lifted out
     /// to be held by the pointer, held where it was taken hold of.
-    fn lift_layers(&mut self, ctx: &egui::Context, session: &CanvasSession, id: u64) {
+    fn lift_layers(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        id: u64,
+        mut contact: crate::held_layers::Contact,
+    ) {
         if self.held.is_some() || session.model_info().is_some() {
             return;
         }
+        let crate::held_layers::PointerFrame::Holding { at: Some(at), .. } = contact.sample(ctx) else { return };
         let Some(bundle) = session.lift_layers(id) else { return };
-        let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
         let (thumbnail, row) = self.layers.row_look(id);
         let grab =
             row.map_or(egui::vec2(180.0, 34.5), |r| egui::vec2((at.x - r.left()).clamp(0.0, 360.0), r.height() / 2.0));
-        self.held = Some(crate::held_layers::Held::new(bundle, id, self.artwork_dir.clone(), thumbnail, grab));
+        self.held = Some(crate::held_layers::Held::new(bundle, id, self.artwork_dir.clone(), thumbnail, grab, contact));
     }
 
-    /// The layers held, followed: held a moment over the top bar's Gallery, it goes there; let go,
-    /// they drop where the pointer is.
+    // The final owned point must actually belong to the visible target.
+    // The top bar and another overlay are not the canvas, and a stale
+    // panel rectangle cannot turn an outside drop into a row move.
+    fn held_target(&self, ctx: &egui::Context, session: &CanvasSession, at: egui::Pos2) -> HeldTarget {
+        if !ctx.content_rect().contains(at) || !self.canvas_shown() || self.editing_layout {
+            return HeldTarget::None;
+        }
+        let layer = ctx.layer_id_at(at);
+        if self.gallery_button.is_some_and(|(rect, owner)| {
+            rect.contains(at) && (layer == Some(owner) || (layer.is_none() && owner.order == egui::Order::Background))
+        }) {
+            return HeldTarget::Gallery;
+        }
+        if session.model_info().is_some() {
+            return HeldTarget::None;
+        }
+        if self.layers.owns_drop_at(ctx, at) {
+            return HeldTarget::Rows;
+        }
+        let point = at.to_vec2() * ctx.pixels_per_point();
+        if !crate::screen::on_interface(ctx, (point.x, point.y), self.canvas_rect) {
+            return HeldTarget::Canvas;
+        }
+        HeldTarget::None
+    }
+
+    /// The layers held, followed: held a moment over the visible Gallery
+    /// button, it goes there; a real release on eligible rows/canvas lands.
     fn follow_held(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
-        let Some(held) = self.held.as_mut() else { return };
-        let at = ctx.input(|i| i.pointer.latest_pos());
-        let over_gallery = at.zip(self.gallery_button).is_some_and(|(at, b)| b.contains(at));
-        let lands = session.model_info().is_none() && !over_gallery;
-        match held.frame(ctx, over_gallery.then_some(crate::held_layers::Spring::Gallery), lands) {
+        let Some(sample) = self.held.as_mut().map(|held| held.sample(ctx)) else { return };
+        let target = sample.at().map_or(HeldTarget::None, |at| self.held_target(ctx, session, at));
+        let under = (target == HeldTarget::Gallery).then_some(crate::held_layers::Spring::Gallery);
+        let lands = matches!(target, HeldTarget::Rows | HeldTarget::Canvas);
+        let outcome = self.held.as_mut().unwrap().frame(ctx, sample, under, lands);
+        match outcome {
             crate::held_layers::Outcome::Holding => {}
             crate::held_layers::Outcome::Open(_) => self.actions.push(Action::Gallery),
             crate::held_layers::Outcome::Gone => self.held = None,
@@ -2645,7 +2689,7 @@ impl Interface {
                 if let Some(held) = self.held.take()
                     && lands
                 {
-                    self.drop_held(session, &held, at);
+                    self.drop_held(session, &held, at, target == HeldTarget::Rows);
                 }
             }
         }
@@ -2656,13 +2700,16 @@ impl Interface {
     /// ready to transform as a picture brought in is; over the canvas they came from, copied to
     /// the top. Brought into another artwork, the import card shows the top one's name with its
     /// check as they land.
-    fn drop_held(&mut self, session: &CanvasSession, held: &crate::held_layers::Held, at: egui::Pos2) {
+    fn drop_held(&mut self, session: &CanvasSession, held: &crate::held_layers::Held, at: egui::Pos2, on_rows: bool) {
         let same = held.from.is_some() && held.from == self.artwork_dir;
-        if same && let Some(place) = self.layers.drop_at(session, Some(held.layer), at) {
+        if same
+            && on_rows
+            && let Some(place) = self.layers.drop_at(session, Some(held.layer), at)
+        {
             session.drop_row(held.layer, place);
             return;
         }
-        let place = match self.layers.drop_at(session, None, at) {
+        let place = match on_rows.then(|| self.layers.drop_at(session, None, at)).flatten() {
             Some(place) => menrva_core::LayerDrop::Row { place },
             None if same => menrva_core::LayerDrop::Top,
             None => menrva_core::LayerDrop::AboveCurrent,
@@ -3792,8 +3839,8 @@ impl Interface {
         if let Some((text, warning, kind)) = self.layers.notice.take() {
             self.overlays.notice_of(text, warning, kind);
         }
-        if let Some(id) = self.layers.lifted.take() {
-            self.lift_layers(ctx, session, id);
+        if let Some((id, contact)) = self.layers.lifted.take() {
+            self.lift_layers(ctx, session, id, contact);
         }
         if let Some(copied) = self.layers.copied.take() {
             self.keep_copy(session, copied);
@@ -7147,11 +7194,12 @@ mod tests {
                 Some("elsewhere".to_owned()),
                 None,
                 vec2(10.0, 10.0),
+                crate::held_layers::Contact::unused_insertion_fixture(),
             )
         };
         let one = held(red);
         let before = w.session.layers().len();
-        w.ui.drop_held(&w.session, &one, mid);
+        w.ui.drop_held(&w.session, &one, mid, false);
         assert_eq!(w.session.layers().len(), before + 1);
         assert_eq!(w.session.layers()[0].name, "Red block");
         assert!(w.ui.export_card.busy(), "the import card is up");
@@ -7170,10 +7218,75 @@ mod tests {
         assert!(other.select_layer(blue) && other.pick_layer(red));
         let two = held(blue);
         assert_eq!(two.items, 2);
-        w.ui.drop_held(&w.session, &two, mid);
+        w.ui.drop_held(&w.session, &two, mid, false);
         assert_eq!(w.session.layers().len(), before + 3);
         assert!(!w.ui.transform.on, "several land as they are");
         assert!(w.ui.export_card.busy());
+    }
+
+    #[test]
+    fn native_held_layer_release_uses_owned_touch_point_and_refuses_covered_controls() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.ui.artwork_dir = Some("held-source".into());
+        let id = w
+            .session
+            .paste(menrva_core::ThumbnailImage { width: 400, height: 300, rgba: [180, 20, 40, 255].repeat(400 * 300) })
+            .unwrap();
+        w.ui.open = Some(Popover::Layers);
+        w.frame();
+        w.frame();
+        let lift = |w: &mut Window| {
+            w.ui.open = Some(Popover::Layers);
+            w.frame();
+            w.frame();
+            let row = w.ui.layers.row_look(id).1.expect("paint row is visible");
+            let start = pos2(row.left() + row.width() * 0.55, row.center().y);
+            let canvas = w.ui.canvas_rect.center();
+            assert!(w.ui.held_target(&w.ctx, &w.session, canvas) == HeldTarget::Canvas);
+            assert!(w.ui.held_target(&w.ctx, &w.session, start) == HeldTarget::Rows);
+            w.pen(TouchPhase::Started, start);
+            w.frame();
+            std::thread::sleep(std::time::Duration::from_millis(430));
+            w.frame();
+            w.pen(TouchPhase::Moved, canvas);
+            w.frame();
+            assert!(w.ui.held.is_some(), "actual touch-created layer lift");
+            canvas
+        };
+        let before = w.session.layers().len();
+        let canvas = lift(&mut w);
+        let gallery = w.ui.gallery_button.unwrap().0.center();
+        assert!(w.ui.held_target(&w.ctx, &w.session, gallery) == HeldTarget::Gallery);
+        w.pen(TouchPhase::Moved, gallery);
+        w.frame();
+        // Owner End at a different eligible canvas point immediately followed
+        // by PointerGone, exactly as the native adapter supplies. It lands.
+        w.pen(TouchPhase::Ended, canvas);
+        w.frame();
+        assert!(w.ui.held.is_none());
+        assert_eq!(w.session.layers().len(), before + 1);
+
+        let before = w.session.layers().len();
+        let _ = lift(&mut w);
+        let gallery = w.ui.gallery_button.unwrap().0.center();
+        w.pen(TouchPhase::Ended, gallery);
+        w.frame();
+        assert!(w.ui.held.is_none(), "release over Gallery is not a canvas drop");
+        assert_eq!(w.session.layers().len(), before);
+
+        let _ = lift(&mut w);
+        let other_control = pos2(w.ui.canvas_rect.center().x, w.ui.canvas_rect.top() - 6.0);
+        assert!(w.ui.held_target(&w.ctx, &w.session, other_control) == HeldTarget::None);
+        w.pen(TouchPhase::Ended, other_control);
+        w.frame();
+        assert!(w.ui.held.is_none());
+        assert_eq!(w.session.layers().len(), before, "toolbar cannot accept the bundle");
+
+        let canvas = lift(&mut w);
+        w.pen(TouchPhase::Cancelled, canvas);
+        w.frame();
+        assert!(w.ui.held.is_none());
+        assert_eq!(w.session.layers().len(), before, "cancel never commits the bundle");
     }
 
     /// Paste lands ready to move (Transform on), as a picture brought in does, its layer named

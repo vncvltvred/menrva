@@ -16,7 +16,8 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
 use menrva_core::{
     ArtworkStore, CanvasPreset, DragRest, GalleryAction, GalleryArtwork, GalleryEntry, GalleryHeaderFit, GalleryPick,
-    P3, gallery_columns, gallery_header_fit, gallery_pick_ending, preset_label, presets_from_json, profile_chip,
+    GalleryPickAvailability, P3, gallery_columns, gallery_header_fit, gallery_pick_availability,
+    gallery_pick_ending_ref, preset_label, presets_from_json, profile_chip,
 };
 
 use crate::animated_export::Animated;
@@ -102,27 +103,41 @@ const RENAME_FADE_S: f32 = 0.15;
 /// Several artworks shared as one PDF from the gallery itself (not a stack) are first named so.
 const GROUP: &str = "Artworks";
 
-/// What a swipe opened the actions of: an artwork, or a stack (its folder and name) and what is
-/// in it.
-struct Swiped {
-    dir: String,
-    name: String,
-    display_name: String,
-    artworks: Vec<GalleryArtwork>,
+/// A swipe's visible controls borrow the exact current frame's entry.
+/// Painting (including a disappearing swipe animation) does not copy the
+/// full stack. Only an explicit Share click materializes its ordered list.
+struct Swiped<'a> {
+    dir: &'a str,
+    name: &'a str,
+    display_artwork: Option<&'a GalleryArtwork>,
+    artworks: &'a [GalleryArtwork],
 }
 
-impl Swiped {
-    fn artwork(a: &GalleryArtwork) -> Swiped {
-        Swiped { dir: a.dir.clone(), name: a.name.clone(), display_name: a.display_name(), artworks: vec![a.clone()] }
+#[cfg(test)]
+std::thread_local! {
+    static SWIPE_SHARE_COPIES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl<'a> Swiped<'a> {
+    fn artwork(a: &'a GalleryArtwork) -> Self {
+        Self { dir: &a.dir, name: &a.name, display_artwork: Some(a), artworks: std::slice::from_ref(a) }
     }
 
-    fn stack(dir: &str, name: &str, artworks: &[GalleryArtwork]) -> Swiped {
-        Swiped {
-            dir: dir.to_owned(),
-            name: name.to_owned(),
-            display_name: name.to_owned(),
-            artworks: artworks.to_vec(),
-        }
+    fn stack(dir: &'a str, name: &'a str, artworks: &'a [GalleryArtwork]) -> Self {
+        Self { dir, name, display_artwork: None, artworks }
+    }
+
+    fn display_name(&self) -> String {
+        self.display_artwork.map_or_else(|| self.name.to_owned(), GalleryArtwork::display_name)
+    }
+
+    fn share_artworks(&self) -> Vec<GalleryArtwork> {
+        #[cfg(test)]
+        SWIPE_SHARE_COPIES.with(|work| {
+            let (calls, copied) = work.get();
+            work.set((calls + 1, copied + self.artworks.len()));
+        });
+        self.artworks.to_vec()
     }
 }
 
@@ -144,6 +159,12 @@ const HOLD_S: f64 = 0.4;
 const DRAGGED_FADE: f32 = 0.7;
 const DROP_WASH: u32 = 0x800064DC;
 const PREVIEW_ARROW: u32 = 0xFFB4B4B4;
+
+#[cfg(test)]
+std::thread_local! {
+    // Lightweight availability queries and full action materializations.
+    static PICK_UI_WORK: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
 
 /// One of Select's actions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +244,38 @@ impl ShareRow {
     }
 }
 
+/// One accepted Share operation owns its exact ordered list and source
+/// receipts until a format (and, for PDF, quality) is explicitly chosen.
+/// Passive format frames neither clone the list nor inspect the filesystem.
+struct Sharing {
+    artworks: Vec<GalleryArtwork>,
+    from: Option<Rect>,
+    group: String,
+    sources: Vec<ShareSourceReceipt>,
+    models: bool,
+    checked_refresh: u64,
+}
+
+impl Sharing {
+    fn capture(artworks: Vec<GalleryArtwork>, from: Option<Rect>, group: String, checked_refresh: u64) -> Option<Self> {
+        if artworks.is_empty() {
+            return None;
+        }
+        let sources = artworks.iter().map(ShareSourceReceipt::observe).collect::<Option<Vec<_>>>()?;
+        let models = sources.iter().any(|source| source.model);
+        Some(Self { artworks, from, group, sources, models, checked_refresh })
+    }
+
+    fn still_current(&self) -> bool {
+        self.artworks.len() == self.sources.len()
+            && self
+                .artworks
+                .iter()
+                .zip(&self.sources)
+                .all(|(artwork, source)| ShareSourceReceipt::observe(artwork).as_ref() == Some(source))
+    }
+}
+
 /// Share's formats, as their list shows them, the animated ones last.
 const SHARE_ROWS: [ShareRow; 13] = [
     ShareRow::Still(crate::files::Format::Procraft),
@@ -241,8 +294,28 @@ const SHARE_ROWS: [ShareRow; 13] = [
 ];
 const FORMATS_WIDTH: f32 = 260.0;
 
+/// A drag needs only the lifted kind and at most one cover artwork. Keep
+/// the original cover for the existing between-container fallback; a frame
+/// with the source still present takes its current cover from that listing.
+#[derive(Clone)]
+enum LiftedEntry {
+    Artwork(GalleryArtwork),
+    Stack(Option<GalleryArtwork>),
+}
+
+impl LiftedEntry {
+    fn from_entry(entry: &GalleryEntry) -> Self {
+        match entry {
+            GalleryEntry::Artwork { artwork } => Self::Artwork(artwork.clone()),
+            GalleryEntry::Stack { artworks, .. } => Self::Stack(artworks.first().cloned()),
+        }
+    }
+}
+
 pub struct Gallery {
     pub store: Arc<ArtworkStore>,
+    layers_held: bool,
+    held_release_input: bool,
     /// What a plugin brings in from its folder as the gallery opens, brought on a thread of its own.
     bringing: Option<std::thread::JoinHandle<menrva_core::FolderBroughtIn>>,
     // A refresh publishes a complete immutable listing. A frame borrows
@@ -306,10 +379,12 @@ pub struct Gallery {
     sharp: Option<Sharp>,
     /// An artwork two fingers are spreading open into Preview.
     spreading: Option<Spread>,
+    /// A rejected/cancelled pinch cannot acquire another cell until all touches end.
+    spread_blocked: bool,
     alert: crate::alert::Alert,
     /// Share's PDF asks how well it keeps its pictures first (for these artworks).
     pdf_alert: crate::alert::Alert,
-    pdf_for: Option<(Vec<GalleryArtwork>, String)>,
+    pdf_for: Option<Sharing>,
     /// An artwork lifted and dragged out past the window's edge.
     dragged_out: Option<GalleryArtwork>,
     /// The artwork being renamed, its name as typed, and whether its field has had the focus.
@@ -330,7 +405,7 @@ pub struct Gallery {
     restoring: Option<String>,
     restore_alert: crate::alert::Alert,
     earlier_copy_job: Option<EarlierCopyJob>,
-    earlier_copy_offer: Option<(String, menrva_core::EarlierCopyOffer)>,
+    earlier_copy_offer: Option<EarlierCopyConfirmation>,
     // A successful worker's exact destination, offered by the completion alert only.
     earlier_copy_destination: Option<String>,
     // An explicit reveal scrolls once. Its marker is separate and expires without
@@ -341,9 +416,10 @@ pub struct Gallery {
     dragged: egui::Vec2,
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
     /// Select's, where it last was).
-    sharing: Option<(Vec<GalleryArtwork>, Option<Rect>, String)>,
-    /// The folders of the artworks Share last looked at, and whether one of them is a model's.
-    share_models: (Vec<String>, bool),
+    sharing: Option<Sharing>,
+    /// Queue an informational refusal separately from destructive Delete
+    /// answers; the existing information-only alert has its own OK handler.
+    share_notice_pending: bool,
     share_button: Rect,
     /// The title row as last laid out for the window (what More's list holds), and where More is.
     header_fit: Option<GalleryHeaderFit>,
@@ -355,7 +431,7 @@ pub struct Gallery {
     /// What was lifted and where its picture last sat, for when the gallery changes under the
     /// drag (a stack opened by resting on it, or left by resting on the way back); and what the
     /// drag rests on.
-    lifted_entry: Option<GalleryEntry>,
+    lifted_entry: Option<LiftedEntry>,
     lifted_picture: Rect,
     rest: DragRest,
     /// Custom Canvas, open on a new canvas or a preset.
@@ -380,16 +456,57 @@ pub struct Gallery {
     /// Where each stack's cell was last drawn (by folder), and the cells drawn last frame: what
     /// flies back into a stack as it is left.
     stack_cells: HashMap<String, Rect>,
-    drawn_cells: Vec<(GalleryEntry, Rect)>,
+    drawn_cells: DrawnCells,
     #[cfg(test)]
     cell_widget_ids: HashMap<String, Id>,
+}
+
+/// Visible rectangles retain their exact immutable frame listing. A stack
+/// cell refers to its existing child vector instead of copying every child
+/// and its strings on every repaint. Indices never resolve against a later
+/// refresh (including one made during the drag at the end of this frame).
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug))]
+struct DrawnCells {
+    entries: Arc<Vec<GalleryEntry>>,
+    cells: Vec<(usize, Rect)>,
+}
+
+impl DrawnCells {
+    fn new(entries: Arc<Vec<GalleryEntry>>, cells: Vec<(usize, Rect)>) -> Self {
+        if cells.is_empty() { Self::default() } else { Self { entries, cells } }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (&GalleryEntry, &Rect)> + '_ {
+        self.cells.iter().map(|(index, cell)| (&self.entries[*index], cell))
+    }
+
+    fn clear(&mut self) {
+        if !self.cells.is_empty() {
+            *self = Self::default();
+        }
+    }
+
+    #[cfg(test)]
+    fn last(&self) -> Option<(&GalleryEntry, &Rect)> {
+        self.iter().next_back()
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for DrawnCells {
+    // Match the old visible-cell equality contract; unrelated hidden entries
+    // and the Arc's identity are intentionally irrelevant to this comparison.
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 /// A stack just left: its folder and name, its artworks and where each was, and since when.
 struct LeavingStack {
     dir: String,
     name: String,
-    cells: Vec<(GalleryEntry, Rect)>,
+    cells: DrawnCells,
     since: Instant,
 }
 
@@ -408,6 +525,8 @@ const SPREAD_SETTLE_S: f32 = 0.3;
 /// have spread and moved it, and once they let go, since when, from where, and whether it opens.
 struct Spread {
     artwork: GalleryArtwork,
+    owner: PreviewOwner,
+    refresh: u64,
     from: Rect,
     scale: f32,
     moved: Vec2,
@@ -453,6 +572,12 @@ const PRESSED: (f32, f32) = (0.87, 0.15);
 const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
+struct EarlierCopyConfirmation {
+    dir: String,
+    source_title: String,
+    offer: menrva_core::EarlierCopyOffer,
+}
+
 enum EarlierCopyJob {
     Checking { dir: String, task: std::thread::JoinHandle<Option<menrva_core::EarlierCopyOffer>> },
     Copying(std::thread::JoinHandle<Option<String>>),
@@ -484,6 +609,8 @@ impl Gallery {
         let presets = presets_from_json(crate::kept_files::read(PRESETS));
         let mut gallery = Gallery {
             store,
+            layers_held: false,
+            held_release_input: false,
             bringing: None,
             entries: Arc::new(Vec::new()),
             entry_stamps: HashMap::new(),
@@ -520,6 +647,7 @@ impl Gallery {
             played: None,
             sharp: None,
             spreading: None,
+            spread_blocked: false,
             alert: crate::alert::Alert::default(),
             pdf_alert: crate::alert::Alert::default(),
             pdf_for: None,
@@ -540,7 +668,7 @@ impl Gallery {
             earlier_copy_mark: None,
             dragged: egui::Vec2::ZERO,
             sharing: None,
-            share_models: (Vec::new(), false),
+            share_notice_pending: false,
             share_button: Rect::NOTHING,
             header_fit: None,
             more_button: Rect::NOTHING,
@@ -560,7 +688,7 @@ impl Gallery {
             opening_stack: None,
             leaving_stack: None,
             stack_cells: HashMap::new(),
-            drawn_cells: Vec::new(),
+            drawn_cells: DrawnCells::default(),
             #[cfg(test)]
             cell_widget_ids: HashMap::new(),
         };
@@ -618,6 +746,27 @@ impl Gallery {
 
     /// Publish the listing and its thumbnail index together.
     fn publish_entries(&mut self, entries: Vec<GalleryEntry>) {
+        // A pick is a directly displayed row, not a remembered hidden
+        // folder. Keep surviving picks through ordinary refresh/reorder;
+        // one that disappears must be deliberately picked again if it later
+        // returns. Stack children are not direct Gallery rows.
+        if !self.picked.is_empty() {
+            let present = {
+                let mut pending: std::collections::HashSet<&str> = self.picked.iter().map(String::as_str).collect();
+                let mut present = std::collections::HashSet::with_capacity(pending.len());
+                for entry in &entries {
+                    let dir = entry_dir(entry);
+                    if pending.remove(dir) {
+                        present.insert(dir);
+                    }
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+                present
+            };
+            self.picked.retain(|dir| present.contains(dir.as_str()));
+        }
         self.entries = Arc::new(entries);
         self.entry_stamps = gallery_entry_stamps(&self.entries);
         // Both positive and negative receipts are rechecked lazily after a real
@@ -668,6 +817,55 @@ impl Gallery {
         })
     }
 
+    pub(crate) fn held_input(&mut self, active: bool, terminal: bool) {
+        self.layers_held = active;
+        self.held_release_input = terminal;
+    }
+
+    /// A held layer may dwell only on a currently drawn, unobstructed
+    /// artwork in this Gallery view. A different revision/listing gets its
+    /// own spring rather than inheriting the earlier dwell.
+    pub(crate) fn held_artwork_at(&self, ctx: &egui::Context, at: Pos2) -> Option<crate::held_layers::Spring> {
+        if self.selecting
+            || self.preview.is_some()
+            || self.spreading.is_some()
+            || self.opening_stack.is_some()
+            || self.leaving_stack.is_some()
+            || self.lifted.is_some()
+            || self.swiped.is_some()
+            || self.new_open
+            || self.custom.is_some()
+            || self.renaming.is_some()
+            || self.about
+            || self.more_open
+            || self.sharing.is_some()
+            || self.pdf_for.is_some()
+            || self.share_notice_pending
+            || self.deletes.under_way()
+            || [&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert, &self.elsewhere_alert]
+                .iter()
+                .any(|alert| alert.is_open())
+            || ctx.layer_id_at(at) != Some(Self::layer())
+        {
+            return None;
+        }
+        if !Arc::ptr_eq(&self.drawn_cells.entries, &self.entries) {
+            return None;
+        }
+        let (entry, _) = self.drawn_cells.iter().find(|(_, rect)| rect.contains(at))?;
+        let GalleryEntry::Artwork { artwork } = entry else {
+            return None;
+        };
+        if self.entry_stamps.get(&artwork.dir) != Some(&artwork.modified_ms) {
+            return None;
+        }
+        Some(crate::held_layers::Spring::Artwork {
+            dir: artwork.dir.clone(),
+            modified_ms: artwork.modified_ms,
+            refresh: self.thumbnail_refresh,
+        })
+    }
+
     /// Where the artwork in folder `dir` (its canvas `size` pixels) will be drawn once it shows
     /// turned `turns` quarter turns clockwise (as its canvas was left), if its cell was drawn.
     pub fn picture_as(&self, dir: &str, size: (u32, u32), turns: u32) -> Option<Rect> {
@@ -712,6 +910,8 @@ impl Gallery {
                 let tapped = self.header(ui, look, screen);
                 let grid = Rect::from_min_max(pos2(screen.left(), screen.top() + HEADER), screen.max);
                 let asked = if self.entries.is_empty() {
+                    // The empty page skipped grid entirely: retire its previous visible owner.
+                    self.drawn_cells.clear();
                     let at = grid.center();
                     text(
                         ui.painter(),
@@ -794,7 +994,11 @@ impl Gallery {
         if self.about {
             self.about(ctx, screen);
         }
-        if self.spreading.is_some() || ctx.input(|i| i.multi_touch().is_some()) {
+        if self.layers_held {
+            if self.spreading.is_some() || ctx.input(|i| i.multi_touch().is_some()) {
+                self.cancel_spread(ctx, ctx.input(|i| i.any_touches()));
+            }
+        } else if self.spreading.is_some() || self.spread_blocked || ctx.input(|i| i.multi_touch().is_some()) {
             self.spread(ctx, screen);
         }
         if self.preview.is_some() {
@@ -826,16 +1030,15 @@ impl Gallery {
         if let Some(answer) = self.refused_alert.show(ctx, look) {
             self.refused_answered(answer);
         }
+        self.show_share_notice();
         let _ = self.elsewhere_alert.show(ctx, look);
         if let Some(answer) = self.restore_alert.show(ctx, look) {
             self.restore_answered(answer);
             ctx.request_repaint();
         }
-        if let Some(answer) = self.pdf_alert.show(ctx, look)
-            && let Some((list, group)) = self.pdf_for.take()
-            && let Some(quality) = crate::alert::pdf_jpeg(answer)
-        {
-            asked = Some(Asked::SharePdf(list, quality, group));
+        if let Some(answer) = self.pdf_alert.show(ctx, look) {
+            asked = self.pdf_share_answered(answer).or(asked);
+            ctx.request_repaint();
         }
         if let Some(artwork) = self.dragged_out.take() {
             asked = Some(Asked::DragOut(artwork));
@@ -847,12 +1050,35 @@ impl Gallery {
     /// shown, the artworks they hold, whether they can be stacked, what Delete asks (ending where
     /// they go: the system's trash).
     fn pick(&self) -> GalleryPick {
-        self.pick_of(self.picked.clone())
+        self.pick_of(&self.picked)
     }
 
-    /// [`Self::pick`] of the folders `picked`.
-    fn pick_of(&self, picked: Vec<String>) -> GalleryPick {
-        gallery_pick_ending(self.entries.as_ref().clone(), picked, self.stack.is_some(), tr(crate::trash::DELETED_GO))
+    /// [`Self::pick`] of the folders `picked`, borrowing the immutable
+    /// listing and materializing only the chosen artwork rows.
+    fn pick_of(&self, picked: &[String]) -> GalleryPick {
+        #[cfg(test)]
+        PICK_UI_WORK.with(|w| {
+            let (queries, picks) = w.get();
+            w.set((queries, picks + 1));
+        });
+        gallery_pick_ending_ref(self.entries.as_slice(), picked, self.stack.is_some(), tr(crate::trash::DELETED_GO))
+    }
+
+    fn selection_availability(&self) -> GalleryPickAvailability {
+        #[cfg(test)]
+        PICK_UI_WORK.with(|w| {
+            let (queries, picks) = w.get();
+            w.set((queries + 1, picks));
+        });
+        gallery_pick_availability(self.entries.as_slice(), &self.picked, self.stack.is_some())
+    }
+
+    fn action_available(available: GalleryPickAvailability, action: SelectAction) -> bool {
+        match action {
+            SelectAction::Stack => available.can_stack,
+            SelectAction::More => true,
+            _ => available.any,
+        }
     }
 
     /// Selecting, a tap on the artwork or stack in `dir` picks it, or lets it go.
@@ -873,14 +1099,14 @@ impl Gallery {
 
     /// Whether `action` can act on what is picked now.
     fn can(&self, action: SelectAction) -> bool {
-        match action {
-            SelectAction::Stack => self.pick().can_stack,
-            SelectAction::More => true,
-            _ => !self.pick().dirs.is_empty(),
-        }
+        Self::action_available(self.selection_availability(), action)
     }
 
     fn act(&mut self, action: SelectAction) {
+        if action == SelectAction::More {
+            self.more_open = !self.more_open;
+            return;
+        }
         if !self.can(action) {
             return;
         }
@@ -910,7 +1136,7 @@ impl Gallery {
                 self.delete_offer = self.capture_delete(pick.dirs);
                 self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
             }
-            SelectAction::More => self.more_open = !self.more_open,
+            SelectAction::More => unreachable!("handled without materializing a pick"),
             // several go into one PDF, named after the stack they are in (or the one picked alone)
             SelectAction::Share => {
                 let alone = match pick.dirs.as_slice() {
@@ -921,7 +1147,7 @@ impl Gallery {
                     _ => None,
                 };
                 let group = alone.or_else(|| self.stack.as_ref().map(|(_, name)| name.clone()));
-                self.sharing = Some((pick.artworks, None, group.unwrap_or_else(|| GROUP.to_owned())));
+                self.begin_share(pick.artworks, None, group.unwrap_or_else(|| GROUP.to_owned()));
             }
         }
     }
@@ -972,10 +1198,11 @@ impl Gallery {
         let mut chosen = None;
         let alone = fit.buttons.len() == 1;
         let mut shared = false;
+        let available = self.selection_availability();
         for b in &fit.buttons {
             let action = select_action(b.action);
             let button = Rect::from_min_size(pos2(x, capsule.top()), vec2(b.width, 45.0));
-            let ink = if self.can(action) { argb(TITLE) } else { argb(SIZE) };
+            let ink = if Self::action_available(available, action) { argb(TITLE) } else { argb(SIZE) };
             Self::capsule_label(ui, look, button, &b.label, alone, ink);
             match action {
                 SelectAction::Share => {
@@ -1024,6 +1251,7 @@ impl Gallery {
         let rect = Rect::from_min_size(pos2(left, screen.top() + 57.0), vec2(width, height));
         let mut chosen = None;
         let mut close = false;
+        let available = self.selection_availability();
         egui::Area::new(Id::unique("more options")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             close = ui.allocate_rect(screen, Sense::click()).clicked();
             ui.interact(rect, ui.scope_id().with("panel"), Sense::click_and_drag());
@@ -1061,7 +1289,7 @@ impl Gallery {
                     ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
                 }
                 let on = matches!(action, GalleryAction::Select | GalleryAction::Import | GalleryAction::Photo)
-                    || self.can(select);
+                    || Self::action_available(available, select);
                 let colour = if on { ink } else { argb(ACTIONS_DISABLED) };
                 text(
                     ui.painter(),
@@ -1271,6 +1499,43 @@ impl Gallery {
         }
     }
 
+    /// Hit the actual visible cells only. The pictures map also contains old
+    /// offscreen/transition rectangles: it is not a current touch target set.
+    fn visible_spread_target(&self, at: Pos2) -> Option<(GalleryArtwork, Rect)> {
+        if !Arc::ptr_eq(&self.drawn_cells.entries, &self.entries) {
+            return None;
+        }
+        self.drawn_cells.iter().find_map(|(entry, cell)| match entry {
+            GalleryEntry::Artwork { artwork } => {
+                let picture = Self::fitted(Self::thumb_box(*cell), artwork);
+                picture.contains(at).then(|| (artwork.clone(), picture))
+            }
+            GalleryEntry::Stack { .. } => None,
+        })
+    }
+
+    fn spread_source_current(&self, source: &Spread) -> bool {
+        if self.entry_stamps.get(&source.artwork.dir) != Some(&source.artwork.modified_ms) {
+            return false;
+        }
+        // A root/stack navigation must not accept a hidden child from an
+        // unrelated container just because its exact path is indexed.
+        let mut matches = self.entries.iter().filter_map(|entry| match entry {
+            GalleryEntry::Artwork { artwork } if artwork.dir == source.artwork.dir => Some(artwork),
+            _ => None,
+        });
+        matches.next() == Some(&source.artwork)
+            && matches.next().is_none()
+            && source.owner.still_current(&source.artwork.dir, source.artwork.modified_ms)
+    }
+
+    fn cancel_spread(&mut self, ctx: &egui::Context, any_touches: bool) {
+        self.spreading = None;
+        self.spread_blocked = any_touches;
+        // A suppressed source thumbnail in the just-drawn page can reappear.
+        ctx.request_repaint();
+    }
+
     /// The picked artworks one at a time over the whole window, on black: a drag across goes to
     /// the next or the last, a tap shows (or hides) the close button and the arrows.
     /// Two fingers spread on an artwork (a touch screen's): its picture follows them out of its
@@ -1278,22 +1543,71 @@ impl Gallery {
     /// among the gallery's artworks or, spread too little, goes back into its place (as the
     /// tablet's).
     fn spread(&mut self, ctx: &egui::Context, screen: Rect) {
-        let touch = ctx.input(|i| i.multi_touch());
+        let (touch, any_touches, cancelled) = ctx.input(|i| {
+            (
+                i.multi_touch(),
+                i.any_touches(),
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })),
+            )
+        });
+        if self.spread_blocked {
+            if !any_touches {
+                self.spread_blocked = false;
+            }
+            return;
+        }
+        if cancelled || touch.is_some_and(|touch| touch.num_touches != 2) {
+            self.cancel_spread(ctx, any_touches);
+            return;
+        }
         if self.spreading.is_none() {
-            let Some(t) = touch.filter(|t| t.num_touches == 2) else { return };
-            if self.selecting || self.preview.is_some() || self.lifted.is_some() {
+            let Some(t) = touch else { return };
+            if self.selecting
+                || self.preview.is_some()
+                || self.lifted.is_some()
+                || self.opening_stack.is_some()
+                || self.leaving_stack.is_some()
+            {
+                self.cancel_spread(ctx, any_touches);
                 return;
             }
-            let found = self.entries.iter().find_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => {
-                    self.pictures.get(&artwork.dir).filter(|r| r.contains(t.start_pos)).map(|r| (artwork.clone(), *r))
-                }
-                _ => None,
-            });
-            let Some((artwork, from)) = found else { return };
-            self.spreading = Some(Spread { artwork, from, scale: 1.0, moved: Vec2::ZERO, let_go: None });
+            let Some((artwork, from)) = self.visible_spread_target(t.start_pos) else {
+                self.cancel_spread(ctx, any_touches);
+                return;
+            };
+            let Some(owner) = PreviewOwner::observe(&artwork.dir, artwork.modified_ms) else {
+                self.cancel_spread(ctx, any_touches);
+                return;
+            };
+            let source = Spread {
+                artwork,
+                owner,
+                refresh: self.thumbnail_refresh,
+                from,
+                scale: 1.0,
+                moved: Vec2::ZERO,
+                let_go: None,
+            };
+            if !self.spread_source_current(&source) {
+                self.cancel_spread(ctx, any_touches);
+                return;
+            }
+            self.spreading = Some(source);
+        }
+        // Only a known listing refresh requires an intermediate source
+        // check. The eventual open is checked again even without a refresh.
+        if self
+            .spreading
+            .as_ref()
+            .is_some_and(|source| source.refresh != self.thumbnail_refresh && !self.spread_source_current(source))
+        {
+            self.cancel_spread(ctx, any_touches);
+            return;
         }
         let Some(s) = self.spreading.as_mut() else { return };
+        s.refresh = self.thumbnail_refresh;
         match (touch, s.let_go) {
             (Some(t), None) => {
                 s.scale = (s.scale * t.zoom_delta).max(SPREAD_LEAST);
@@ -1316,6 +1630,10 @@ impl Gallery {
         };
         let from = s.from;
         let artwork = s.artwork.clone();
+        if settled == Some(true) && !self.spreading.as_ref().is_some_and(|source| self.spread_source_current(source)) {
+            self.cancel_spread(ctx, any_touches);
+            return;
+        }
         // how near the whole screen it is: the gallery darkens as far
         let near = ((rect.width() - from.width()) / (full.width() - from.width()).max(1.0)).clamp(0.0, 1.0);
         let texture = self.texture(ctx, &artwork);
@@ -1330,6 +1648,7 @@ impl Gallery {
         ctx.request_repaint();
         if let Some(opens) = settled {
             self.spreading = None;
+            self.spread_blocked = any_touches;
             if opens {
                 let all: Vec<GalleryArtwork> = self
                     .entries
@@ -1339,8 +1658,9 @@ impl Gallery {
                         _ => None,
                     })
                     .collect();
-                let index = all.iter().position(|a| a.dir == artwork.dir).unwrap_or(0);
-                self.preview = Some((all, index, false, 0.0));
+                if let Some(index) = all.iter().position(|a| a == &artwork) {
+                    self.preview = Some((all, index, false, 0.0));
+                }
             }
         }
     }
@@ -1576,11 +1896,16 @@ impl Gallery {
                     if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd)
                 })
             });
+        // A two-finger sequence owns its input through the final release.
+        // It must not also click, lift, swipe or press a Gallery action pill.
+        let spread_input = self.spreading.is_some()
+            || self.spread_blocked
+            || self.held_release_input
+            || ui.input(|input| input.multi_touch().is_some());
         #[cfg(test)]
         self.cell_widget_ids.clear();
         // the cells laid out this frame, for where a drag would land
         let mut cells: Vec<(usize, Rect)> = Vec::new();
-        let mut drawn = Vec::new();
         // a stack opening: its artworks fly out of its cell to their places
         let opening = self.opening_stack.and_then(|(from, since)| {
             let t = since.elapsed().as_secs_f32() / STACK_OPEN_S;
@@ -1635,7 +1960,6 @@ impl Gallery {
                         Some((from, e)) => cell.translate((from.min - cell.min) * (1.0 - e)),
                         None => cell,
                     };
-                    drawn.push((entry.clone(), cell));
                     if let GalleryEntry::Stack { dir, .. } = entry {
                         self.stack_cells.insert(dir.clone(), cell);
                     }
@@ -1646,7 +1970,7 @@ impl Gallery {
                     cells.push((i, cell));
                     // held still, it lifts; a lift let go where it was is no tap
                     if self.lifted.is_none()
-                        && self.spreading.is_none()
+                        && !spread_input
                         && !self.selecting
                         && response.is_pointer_button_down_on()
                         && !response.dragged()
@@ -1655,7 +1979,7 @@ impl Gallery {
                         if held >= HOLD_S {
                             let at = response.interact_pointer_pos().unwrap_or_else(|| cell.center());
                             self.lifted = Some((entry_dir(entry).to_owned(), at));
-                            self.lifted_entry = Some(entry.clone());
+                            self.lifted_entry = Some(LiftedEntry::from_entry(entry));
                             self.rest = DragRest::default();
                             self.swiped = None;
                         } else {
@@ -1664,7 +1988,8 @@ impl Gallery {
                     }
                     let tapped = (response.clicked_by(egui::PointerButton::Primary)
                         || (!fullscreen_enter && response.clicked()))
-                        && self.lifted.is_none();
+                        && self.lifted.is_none()
+                        && !spread_input;
                     // its picture shrinks under a press and grows as it lifts
                     let dir = entry_dir(entry);
                     let pressed = ui.input(|inp| inp.pointer.press_start_time().map_or(0.0, |t| inp.time - t));
@@ -1700,6 +2025,7 @@ impl Gallery {
                             }
                             self.dragged += response.drag_delta();
                             if response.drag_stopped()
+                                && !spread_input
                                 && !self.selecting
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
@@ -1711,7 +2037,7 @@ impl Gallery {
                             let id = ui.scope_id().with(("swipe open", &artwork.dir));
                             let open = ui.ctx().animate_bool_with_time_and_easing(id, swiped, SWIPE_S, swipe_ease);
                             if open > 0.0 {
-                                self.swipe_actions(ui, cell, &Swiped::artwork(artwork), open, swiped);
+                                self.swipe_actions(ui, cell, &Swiped::artwork(artwork), open, swiped && !spread_input);
                             }
                             // selecting, a tap picks it (or lets it go); a tap puts away actions
                             // showing
@@ -1728,7 +2054,8 @@ impl Gallery {
                             }
                             // right-clicked (a mouse's own way, beside what the gallery does), the
                             // version the save before kept is offered back, if one is
-                            if response.secondary_clicked() && !self.selecting && self.lifted.is_none() {
+                            if response.secondary_clicked() && !spread_input && !self.selecting && self.lifted.is_none()
+                            {
                                 self.offer_restore(artwork);
                             }
                         }
@@ -1743,6 +2070,7 @@ impl Gallery {
                             }
                             self.dragged += response.drag_delta();
                             if response.drag_stopped()
+                                && !spread_input
                                 && !self.selecting
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
@@ -1754,7 +2082,7 @@ impl Gallery {
                             let open = ui.ctx().animate_bool_with_time_and_easing(id, swiped, SWIPE_S, swipe_ease);
                             if open > 0.0 {
                                 let on = Swiped::stack(dir, name, artworks);
-                                self.swipe_actions(ui, cell, &on, open, swiped);
+                                self.swipe_actions(ui, cell, &on, open, swiped && !spread_input);
                             }
                             if tapped && self.swiped.is_some() {
                                 self.swiped = None;
@@ -1781,7 +2109,7 @@ impl Gallery {
             });
         });
         self.drag(ui, entries.as_slice(), &cells);
-        self.drawn_cells = drawn;
+        self.drawn_cells = DrawnCells::new(entries, cells);
         if into_stack {
             self.refresh();
         }
@@ -1805,7 +2133,7 @@ impl Gallery {
             .interactable(false)
             .fade_in(false)
             .show(ctx, |ui| {
-                for (entry, cell) in &leaving.cells {
+                for (entry, cell) in leaving.cells.iter() {
                     // to the stack's cell, its top left there (where it isn't known, they just go)
                     let at = match to {
                         Some(to) => cell.translate((to.min - cell.min) * e),
@@ -1873,14 +2201,16 @@ impl Gallery {
         let Some((dir, from)) = self.lifted.clone() else { return };
         // shown here, or carried in from where it was lifted (into a stack, or out of one)
         let here = entries.iter().position(|e| entry_dir(e) == dir);
-        let Some(entry) = here.and_then(|i| entries.get(i).cloned()).or_else(|| self.lifted_entry.clone()) else {
+        let Some(entry) =
+            here.and_then(|i| entries.get(i)).map(LiftedEntry::from_entry).or_else(|| self.lifted_entry.clone())
+        else {
             self.lifted = None;
             return;
         };
         let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
         // an artwork taken past the window's edge leaves it, as a file for wherever it is let go
         // (the pointer outside, or gone as the window lost it)
-        if let GalleryEntry::Artwork { artwork } = &entry
+        if let LiftedEntry::Artwork(artwork) = &entry
             && down
             && cfg!(windows)
             && pointer.is_none_or(|p| !ui.ctx().content_rect().contains(p))
@@ -1889,7 +2219,7 @@ impl Gallery {
             self.lifted = None;
             return;
         }
-        let stacking = self.stack.is_none() && matches!(entry, GalleryEntry::Artwork { .. });
+        let stacking = self.stack.is_none() && matches!(&entry, LiftedEntry::Artwork(_));
         let target = pointer.and_then(|p| Self::drop_at(entries, cells, &dir, p, stacking));
         let back = self.stack.is_some() && pointer.is_some_and(|p| self.back.contains(p));
         // what it rests on that opens: the way back, or a stack it would be put in
@@ -1943,9 +2273,9 @@ impl Gallery {
             }
         }
         // the picture under the pointer, held where it was taken
-        let shown = match &entry {
-            GalleryEntry::Artwork { artwork } => Some(artwork.clone()),
-            GalleryEntry::Stack { artworks, .. } => artworks.first().cloned(),
+        let shown = match entry {
+            LiftedEntry::Artwork(artwork) => Some(artwork),
+            LiftedEntry::Stack(cover) => cover,
         };
         // where its picture sits in its cell (as it last did, the cell gone with the gallery changing)
         if let (Some(a), Some(&(_, cell))) =
@@ -2047,6 +2377,37 @@ impl Gallery {
             tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed."),None);
     }
 
+    fn earlier_copy_source_unavailable(&mut self) {
+        self.restore_alert.tell(tr("Couldn't copy earlier version"),
+            tr("The artwork could not be found at its checked Gallery location. Find it again before making an earlier copy. Your Gallery view was not changed."),None);
+    }
+
+    fn ask_earlier_copy(&mut self, source: GalleryArtwork, offer: menrva_core::EarlierCopyOffer) {
+        // Use the actual current saved display title. It can differ from
+        // the old tile, or from the historical title of the resulting copy.
+        // User-authored braces/Unicode remain literal in the formatted text.
+        let source_title = source.display_name();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let ago = earlier_ago(now.saturating_sub(offer.kept_ms));
+        let title = trf("Copy the earlier version of “{0}”?", &[("0", &source_title)]);
+        let message = trf(
+            "A separate editable artwork will be made from the version kept {0} ({1} verified files). The current artwork and its earlier version stay unchanged. Time-lapse and nested previous versions are not copied. The admitted artwork undo history is preserved.",
+            &[("0", &ago), ("1", &offer.files)],
+        );
+        self.earlier_copy_offer = Some(EarlierCopyConfirmation { dir: source.dir, source_title, offer });
+        self.restore_alert.ask(crate::alert::Asking {
+            title,
+            message,
+            action: tr("Make copy").to_owned(),
+            icon: None,
+            destructive: false,
+            extra: None,
+            first: None,
+            alone: false,
+        });
+    }
+
     fn restore_answered(&mut self, answer: crate::alert::Answer) {
         use crate::alert::Answer;
         // Done, Escape and the backdrop only dismiss the exact completion.
@@ -2057,11 +2418,23 @@ impl Gallery {
             return;
         }
         // This confirmation is bound to the checked exact source. No swap path.
-        if let Some((dir, offer)) = self.earlier_copy_offer.take() {
-            if answer == Answer::Action
-                && self.earlier_copy_job.is_none()
-                && !self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty()
-            {
+        if let Some(checked) = self.earlier_copy_offer.take() {
+            if answer != Answer::Action || self.earlier_copy_job.is_some() {
+                return;
+            }
+            let EarlierCopyConfirmation { dir, source_title, offer } = checked;
+            let Some(source) = self.store.published_artwork_at(&dir) else {
+                self.earlier_copy_source_unavailable();
+                return;
+            };
+            if source.display_name() != source_title {
+                // The exact source still exists, but the question's label
+                // became stale while it was visible. Show the new title
+                // before going ahead, without changing the offered bytes.
+                self.ask_earlier_copy(source, offer);
+                return;
+            }
+            if !self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty() {
                 let store = self.store.clone();
                 match std::thread::Builder::new()
                     .name("earlier-copy".into())
@@ -2077,6 +2450,10 @@ impl Gallery {
             return;
         };
         if answer == Answer::Extra && self.earlier_copy_job.is_none() {
+            if self.store.published_artwork_at(&dir).is_none() {
+                self.earlier_copy_source_unavailable();
+                return;
+            }
             if self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty() {
                 return;
             }
@@ -2109,6 +2486,7 @@ impl Gallery {
             ctx.request_repaint();
         }
         !released
+            && !self.layers_held
             && !ctx.input(|i| i.pointer.any_down() || i.multi_touch().is_some())
             && !self.selecting
             && self.picked.is_empty()
@@ -2117,6 +2495,7 @@ impl Gallery {
             && self.renaming.is_none()
             && self.preview.is_none()
             && self.sharing.is_none()
+            && !self.share_notice_pending
             && !self.new_open
             && self.custom.is_none()
             && !self.about
@@ -2157,20 +2536,34 @@ impl Gallery {
         // are still viewing that very container. In particular, a copy in A
         // never scans root or changes B just because the worker returned.
         let container = self.folder().unwrap_or_else(|| self.store.root());
+        let mut title = None;
         if std::path::Path::new(&destination).parent() == Some(std::path::Path::new(&container))
             && self.earlier_copy_local_destination(&destination)
         {
             let entries = self.store.list(self.folder());
-            if entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.dir == destination))
-                && self.earlier_copy_local_destination(&destination)
+            if let Some(artwork) = entries.iter().find_map(|e| match e {
+                GalleryEntry::Artwork { artwork } if artwork.dir == destination => Some(artwork),
+                _ => None,
+            }) && self.earlier_copy_local_destination(&destination)
             {
+                title = Some(artwork.display_name());
                 self.publish_entries(entries);
             }
         }
+        // A copy's retained version may have a different title from the
+        // source's latest rename. Read only that exact new member if it is
+        // outside the current visible list; do not visit or normalize its stack.
+        let title = title.or_else(|| self.store.published_artwork_at(&destination).map(|a| a.display_name()));
+        let message = match title {
+            Some(title) => {
+                trf("“{0}” is now a separate artwork in the Gallery. The original was not changed.", &[("0", &title)])
+            }
+            None => tr("A separate artwork is now in the Gallery. The original was not changed.").to_owned(),
+        };
         self.earlier_copy_destination = Some(destination);
         self.restore_alert.ask(crate::alert::Asking {
             title: tr("Earlier copy made").to_owned(),
-            message: tr("A separate artwork is now in the Gallery. The original was not changed.").to_owned(),
+            message,
             action: tr("Show copy").to_owned(),
             first: Some(tr("Done").to_owned()),
             icon: None,
@@ -2236,20 +2629,11 @@ impl Gallery {
         };
         match job {
             EarlierCopyJob::Checking { dir, task } => {
-                if let Some(offer) = task.join().ok().flatten() {
-                    self.earlier_copy_offer = Some((dir, offer.clone()));
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis() as u64);
-                    let ago = earlier_ago(now.saturating_sub(offer.kept_ms));
-                    self.restore_alert.ask(crate::alert::Asking{
-                        title:tr("Copy earlier version?").to_owned(),
-                        message:trf("A separate editable artwork will be made from the version kept {0} ({1} verified files). The current artwork and its earlier version stay unchanged. Time-lapse and nested previous versions are not copied. The admitted artwork undo history is preserved.",&[("0",&ago),("1",&offer.files)]),
-                        action:tr("Make copy").to_owned(),icon:None,destructive:false,
-                        extra:None,first:None,alone:false,
-                    });
-                } else {
-                    self.earlier_copy_notice();
+                let offer = task.join().ok().flatten();
+                match (self.store.published_artwork_at(&dir), offer) {
+                    (None, _) => self.earlier_copy_source_unavailable(),
+                    (Some(source), Some(offer)) => self.ask_earlier_copy(source, offer),
+                    (Some(_), None) => self.earlier_copy_notice(),
                 }
             }
             EarlierCopyJob::Copying(task) => {
@@ -2266,7 +2650,7 @@ impl Gallery {
     /// middle of its thumbnail's box, the cell faded back under them, `open` of the way in (they
     /// grow from a fifth of their size about their right end, fading in, as the cell fades back);
     /// tappable once `shown`. A stack's act on all its artworks.
-    fn swipe_actions(&mut self, ui: &Ui, cell: Rect, on: &Swiped, open: f32, shown: bool) {
+    fn swipe_actions(&mut self, ui: &Ui, cell: Rect, on: &Swiped<'_>, open: f32, shown: bool) {
         let alpha = open.clamp(0.0, 1.0);
         ui.painter().rect_filled(cell, 0, argb(BACKGROUND).gamma_multiply(SWIPED_FADE * alpha));
         let frame = Self::thumb_box(cell);
@@ -2300,39 +2684,80 @@ impl Gallery {
                 match label {
                     "Duplicate" => {
                         self.swiped = None;
-                        self.duplicate(vec![on.dir.clone()]);
+                        self.duplicate(vec![on.dir.to_owned()]);
                     }
                     "Delete" => {
                         self.swiped = None;
-                        self.deleting = Some(on.dir.clone());
-                        self.delete_offer = self.capture_delete(vec![on.dir.clone()]);
-                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.display_name)]);
+                        self.deleting = Some(on.dir.to_owned());
+                        self.delete_offer = self.capture_delete(vec![on.dir.to_owned()]);
+                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.display_name())]);
                         // what goes with it, and where (the system's trash), as Select's Delete says
-                        let message = self.pick_of(vec![on.dir.clone()]).delete_message;
+                        let message = self.pick_of(std::slice::from_ref(&on.dir.to_owned())).delete_message;
                         self.alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
                     }
                     _ => {
                         self.swiped = None;
-                        self.sharing = Some((on.artworks.clone(), Some(pill), on.name.clone()));
+                        self.begin_share(on.share_artworks(), Some(pill), on.name.to_owned());
                     }
                 }
             }
         }
     }
 
+    fn begin_share(&mut self, artworks: Vec<GalleryArtwork>, from: Option<Rect>, group: String) {
+        self.sharing = Sharing::capture(artworks, from, group, self.thumbnail_refresh);
+        if self.sharing.is_none() {
+            self.share_notice_pending = true;
+        }
+    }
+
+    fn show_share_notice(&mut self) {
+        if self.share_notice_pending
+            && self.sharing.is_none()
+            && self.pdf_for.is_none()
+            && ![&self.alert, &self.restore_alert, &self.refused_alert, &self.pdf_alert, &self.elsewhere_alert]
+                .iter()
+                .any(|alert| alert.is_visible())
+        {
+            self.share_notice_pending = false;
+            // Unlike self.alert (Delete), this alert's answer changes nothing.
+            self.elsewhere_alert.tell(
+                tr("Can't share"),
+                tr("The selected artwork changed or couldn't be checked. Select it again to share."),
+                None,
+            );
+        }
+    }
+
+    fn pdf_share_answered(&mut self, answer: crate::alert::Answer) -> Option<Asked> {
+        let share = self.pdf_for.take()?;
+        let quality = crate::alert::pdf_jpeg(answer)?;
+        // The quality prompt does not authorize a different saved source.
+        if !share.still_current() {
+            self.share_notice_pending = true;
+            return None;
+        }
+        Some(Asked::SharePdf(share.artworks, quality, share.group))
+    }
+
     /// Share's formats: beside a swiped artwork's Share, pointing at it, on the side with more
     /// room (the other if that one is too narrow), kept 2 inside the window; or under Select's
     /// Share, centred on it, kept 4 inside. A tap on one shares in it, a tap off closes.
     fn formats(&mut self, ctx: &egui::Context, look: &mut Look, screen: Rect) -> Option<Asked> {
-        let (list, from, group) = self.sharing.clone()?;
-        let (width, n) = (FORMATS_WIDTH, SHARE_ROWS.len() as f32);
-        // (the other package holds no model: greyed, as Share is with one open)
-        let ids = list.iter().map(|a| a.dir.as_str()).collect::<Vec<_>>();
-        if self.share_models.0 != ids {
-            let any = list.iter().any(|a| menrva_core::holds_model(a.dir.clone()));
-            self.share_models = (ids.into_iter().map(str::to_owned).collect(), any);
+        // A known Gallery refresh validates this operation once; idle frames
+        // don't walk its paths. Even without a refresh, dispatch rechecks all
+        // selected source receipts, including model-kind inventory.
+        if self.sharing.as_ref()?.checked_refresh != self.thumbnail_refresh {
+            if !self.sharing.as_ref()?.still_current() {
+                self.sharing = None;
+                self.share_notice_pending = true;
+                return None;
+            }
+            self.sharing.as_mut()?.checked_refresh = self.thumbnail_refresh;
         }
-        let models = self.share_models.1;
+        let share = self.sharing.as_ref()?;
+        let (from, models, count) = (share.from, share.models, share.artworks.len());
+        let (width, n) = (FORMATS_WIDTH, SHARE_ROWS.len() as f32);
         // Fit the added row without hiding the prior formats in a short
         // desktop window. At ordinary sizes keep the exact existing 40 pt.
         let free = screen.height() - if from.is_some() { 4.0 } else { 69.0 };
@@ -2400,7 +2825,7 @@ impl Gallery {
                 );
                 let off = (models
                     && matches!(format, ShareRow::Still(crate::files::Format::Package | crate::files::Format::Ora)))
-                    || (matches!(format, ShareRow::NativeBackup) && (models || list.len() != 1));
+                    || (matches!(format, ShareRow::NativeBackup) && (models || count != 1));
                 if i > 0 {
                     let line = Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
                     ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
@@ -2419,24 +2844,32 @@ impl Gallery {
                 }
             }
         });
-        if close || chosen.is_some() {
-            self.sharing = None;
+        let Some(chosen) = chosen else {
+            if close {
+                self.sharing = None;
+            }
+            return None;
+        };
+        let share = self.sharing.take()?;
+        if !share.still_current() {
+            self.share_notice_pending = true;
+            return None;
         }
-        match chosen? {
-            // how well a PDF keeps its pictures, asked first
+        match chosen {
+            // Keep the same owner through the later quality choice.
             ShareRow::Still(crate::files::Format::Pdf) => {
-                self.pdf_for = Some((list, group));
+                self.pdf_for = Some(share);
                 self.pdf_alert.ask(crate::alert::pdf_quality());
                 None
             }
-            ShareRow::Still(format) => Some(Asked::Share(list, format)),
+            ShareRow::Still(format) => Some(Asked::Share(share.artworks, format)),
             // an animation is made from the first of them
             ShareRow::Animated(format) => {
-                let first = list.into_iter().next()?;
+                let first = share.artworks.into_iter().next()?;
                 self.end_selecting();
                 Some(Asked::ShareAnimated(first, format))
             }
-            ShareRow::NativeBackup => list.into_iter().next().map(Asked::NativeBackup),
+            ShareRow::NativeBackup => share.artworks.into_iter().next().map(Asked::NativeBackup),
         }
     }
 
@@ -3666,6 +4099,12 @@ fn accept_thumbnail_reply(
 
 type ThumbnailIdentity = (u64, [u8; 16]);
 
+#[cfg(test)]
+std::thread_local! {
+    // Actual guarded open attempts (all, thumbnail.png), local to each native test.
+    static PREVIEW_OPEN_COUNTS: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
+
 fn open_preview_source(path: &std::path::Path, directory: bool) -> Option<std::fs::File> {
     let before = std::fs::symlink_metadata(path).ok()?;
     if (directory && !before.file_type().is_dir()) || (!directory && !before.file_type().is_file()) {
@@ -3696,6 +4135,11 @@ fn open_preview_source(path: &std::path::Path, directory: bool) -> Option<std::f
     }
     #[cfg(not(any(unix, windows)))]
     return None;
+    #[cfg(test)]
+    PREVIEW_OPEN_COUNTS.with(|count| {
+        let (all, thumbnail) = count.get();
+        count.set((all + 1, thumbnail + usize::from(path.file_name().is_some_and(|n| n == "thumbnail.png"))));
+    });
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
@@ -3789,13 +4233,13 @@ impl ThumbnailFileStamp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PreviewOwner {
+pub(crate) struct PreviewOwner {
     folder: ThumbnailIdentity,
     parent: ThumbnailIdentity,
     document: ThumbnailFileStamp,
 }
 impl PreviewOwner {
-    fn observe(dir: &str, modified: i64) -> Option<Self> {
+    pub(crate) fn observe(dir: &str, modified: i64) -> Option<Self> {
         let path = std::path::Path::new(dir);
         let folder = preview_source_key(&open_preview_source(path, true)?)?.0;
         let parent = preview_source_key(&open_preview_source(path.parent()?, true)?)?.0;
@@ -3805,8 +4249,55 @@ impl PreviewOwner {
         }
         Some(Self { folder, parent, document })
     }
-    fn still_current(&self, dir: &str, modified: i64) -> bool {
+    pub(crate) fn still_current(&self, dir: &str, modified: i64) -> bool {
         Self::observe(dir, modified).as_ref() == Some(self)
+    }
+}
+
+/// Saved source identity plus directory membership revision (the model marker
+/// can be added or removed without touching artwork.json). This is an exact
+/// Gallery admission witness, not an atomic lock through later file dialogs.
+#[derive(Debug, PartialEq, Eq)]
+struct ShareSourceStamp {
+    owner: PreviewOwner,
+    directory_changed: (i64, i64),
+    directory_modified: std::time::SystemTime,
+}
+
+impl ShareSourceStamp {
+    fn observe(artwork: &GalleryArtwork) -> Option<Self> {
+        let path = std::path::Path::new(&artwork.dir);
+        let directory = open_preview_source(path, true)?;
+        let (folder, directory_changed) = preview_source_key(&directory)?;
+        let directory_modified = directory.metadata().ok()?.modified().ok()?;
+        let parent = preview_source_key(&open_preview_source(path.parent()?, true)?)?.0;
+        let document = ThumbnailFileStamp::path(&path.join("artwork.json"))?;
+        if document.gallery_time() != artwork.modified_ms {
+            return None;
+        }
+        Some(Self { owner: PreviewOwner { folder, parent, document }, directory_changed, directory_modified })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShareSourceReceipt {
+    stamp: ShareSourceStamp,
+    model: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SHARE_SOURCE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ShareSourceReceipt {
+    fn observe(artwork: &GalleryArtwork) -> Option<Self> {
+        #[cfg(test)]
+        SHARE_SOURCE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        let before = ShareSourceStamp::observe(artwork)?;
+        let model = menrva_core::gallery_share_model_kind(std::path::Path::new(&artwork.dir)).ok()?;
+        let after = ShareSourceStamp::observe(artwork)?;
+        (before == after).then_some(Self { stamp: before, model })
     }
 }
 
@@ -3817,19 +4308,32 @@ struct ThumbnailObservation {
     // including a path refused for not being a regular file.
     source: Option<ThumbnailFileStamp>,
 }
+// The worker may immediately consume the guarded read handle that supplied
+// its source stamp. Never retain the handle in a cached or mailbox receipt.
+struct ThumbnailInput {
+    observation: ThumbnailObservation,
+    file: Option<std::fs::File>,
+}
 impl ThumbnailObservation {
-    fn observe(dir: &str, modified: i64) -> Option<Self> {
+    fn capture(dir: &str, modified: i64) -> Option<ThumbnailInput> {
         let root = std::path::Path::new(dir);
         let owner = PreviewOwner::observe(dir, modified)?;
-        let source = match std::fs::symlink_metadata(root.join("thumbnail.png")) {
-            Ok(meta) if meta.file_type().is_file() => Some(ThumbnailFileStamp::path(&root.join("thumbnail.png"))?),
-            Ok(_) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let path = root.join("thumbnail.png");
+        let (source, file) = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let file = open_preview_source(&path, false)?;
+                (Some(ThumbnailFileStamp::opened(&file)?), Some(file))
+            }
+            Ok(_) => (None, None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
             // Permission failure/unavailable filesystem metadata is not
             // evidence of a stable missing thumbnail.
             Err(_) => return None,
         };
-        Some(Self { owner, source })
+        Some(ThumbnailInput { observation: Self { owner, source }, file })
+    }
+    fn observe(dir: &str, modified: i64) -> Option<Self> {
+        Some(Self::capture(dir, modified)?.observation)
     }
     fn still_current(&self, dir: &str, modified: i64) -> bool {
         Self::observe(dir, modified).as_ref() == Some(self)
@@ -3841,17 +4345,31 @@ impl ThumbnailObservation {
 /// source or revision mismatch is not. Observe even a negative result
 /// before and after, not merely successful decodes. A separate bounded
 /// mailbox-admission observation is required when the result is used.
-fn read_gallery_thumbnail(dir: &str, modified: i64) -> ThumbnailRead {
-    let Some(observation) = ThumbnailObservation::observe(dir, modified) else { return ThumbnailRead::Retry };
-    let path = std::path::Path::new(dir).join("thumbnail.png");
+fn read_thumbnail_observed(
+    dir: &str,
+    modified: i64,
+    hint: Option<&ThumbnailObservation>,
+    decode: &impl Fn(std::fs::File) -> Result<Option<egui::ColorImage>, ()>,
+) -> ThumbnailRead {
+    // One initial observation for both a cache hit and a cold/changed source.
+    // The exact captured read handle is consumed only on the decode path.
+    let Some(ThumbnailInput { observation, file }) = ThumbnailObservation::capture(dir, modified) else {
+        return ThumbnailRead::Retry;
+    };
+    if hint == Some(&observation) {
+        return ThumbnailRead::Unchanged { observation };
+    }
     let image = match observation.source.as_ref() {
         Some(source) if source.len <= 128 << 20 => {
-            let Some(file) = open_preview_source(&path, false) else { return ThumbnailRead::Retry };
+            let Some(file) = file else { return ThumbnailRead::Retry };
+            // The file's contents can still change after open. Verify the
+            // captured inode immediately before decoding and re-observe the
+            // current owner/name after decoding, as well as at admission.
             let actual = ThumbnailFileStamp::opened(&file);
             if actual.as_ref() != Some(source) {
                 return ThumbnailRead::Retry;
             }
-            match decode_gallery_thumbnail(file) {
+            match decode(file) {
                 Ok(image) => image,
                 Err(()) => return ThumbnailRead::Retry,
             }
@@ -3948,14 +4466,16 @@ fn decode_gallery_thumbnail(mut file: std::fs::File) -> Result<Option<egui::Colo
 
 /// Recheck either cached outcome at a real list refresh. An exact unchanged
 /// observation skips decode/GPU allocation; a new owner or source must decode again.
-fn read_thumbnail_request(request: &ThumbnailRequest, read_one: &impl Fn(&str, i64) -> ThumbnailRead) -> ThumbnailRead {
-    if let Some(observation) = request.hint.as_ref()
-        && observation.still_current(&request.dir, request.modified)
-    {
-        ThumbnailRead::Unchanged { observation: observation.clone() }
-    } else {
-        read_one(&request.dir, request.modified)
-    }
+fn read_thumbnail_request(
+    request: &ThumbnailRequest,
+    decode: &impl Fn(std::fs::File) -> Result<Option<egui::ColorImage>, ()>,
+) -> ThumbnailRead {
+    read_thumbnail_observed(&request.dir, request.modified, request.hint.as_ref(), decode)
+}
+
+#[cfg(test)]
+fn read_gallery_thumbnail(dir: &str, modified: i64) -> ThumbnailRead {
+    read_thumbnail_observed(dir, modified, None, &decode_gallery_thumbnail)
 }
 
 /// One background thumbnail worker. Fixed request bound plus a single
@@ -3967,10 +4487,10 @@ struct ThumbnailReader {
 }
 impl ThumbnailReader {
     fn start() -> Self {
-        Self::with_read(read_gallery_thumbnail).0
+        Self::with_read(|request| read_thumbnail_request(request, &decode_gallery_thumbnail)).0
     }
     fn with_read(
-        read_one: impl Fn(&str, i64) -> ThumbnailRead + Send + 'static,
+        read_one: impl Fn(&ThumbnailRequest) -> ThumbnailRead + Send + 'static,
     ) -> (Self, Option<std::thread::JoinHandle<()>>) {
         let (asks, asked) = std::sync::mpsc::sync_channel::<ThumbnailRequest>(THUMBNAIL_REQUESTS);
         let (send, read) = std::sync::mpsc::sync_channel(1);
@@ -3978,7 +4498,7 @@ impl ThumbnailReader {
             .name("thumbnails".into())
             .spawn(move || {
                 for request in asked {
-                    let read = read_thumbnail_request(&request, &read_one);
+                    let read = read_one(&request);
                     if send.send(ThumbnailReply { request, read }).is_err() {
                         break;
                     }
@@ -4156,7 +4676,7 @@ mod bounded_gallery_thumbnail_tests {
             refresh: 2,
             hint: cache.observation_hint(&root, when),
         };
-        let unchanged = read_thumbnail_request(&request, &|_, _| panic!("unchanged negative must not decode"));
+        let unchanged = read_thumbnail_request(&request, &|_| panic!("unchanged negative must not decode"));
         let (image, verified) = unchanged.current(&root, when).unwrap();
         assert!(image.is_none());
         assert!(cache.unchanged_observation(&root, when, &verified, 2));
@@ -4167,7 +4687,7 @@ mod bounded_gallery_thumbnail_tests {
         let first = [255, 0, 0, 255, 0, 0, 0, 255];
         put(&first);
         assert!(absent.current(&root, when).is_err());
-        let rechecked = read_thumbnail_request(&request, &read_gallery_thumbnail);
+        let rechecked = read_thumbnail_request(&request, &decode_gallery_thumbnail);
         assert!(rechecked.current(&root, when).unwrap().0.is_some(), "new source at same document stamp is decoded");
         let red = read_gallery_thumbnail(&root, when);
         assert!(matches!(&red, ThumbnailRead::Stable { image: Some(_), .. }));
@@ -4229,7 +4749,7 @@ mod bounded_gallery_thumbnail_tests {
             refresh: 2,
             hint: cache.observation_hint(&root, when),
         };
-        let hit = read_thumbnail_request(&request, &|_, _| panic!("unchanged positive must not decode"));
+        let hit = read_thumbnail_request(&request, &|_| panic!("unchanged positive must not decode"));
         assert!(matches!(&hit, ThumbnailRead::Unchanged { .. }));
         let (_, verified) = hit.current(&root, when).unwrap();
         assert!(cache.unchanged_observation(&root, when, &verified, 2));
@@ -4243,12 +4763,116 @@ mod bounded_gallery_thumbnail_tests {
         assert_eq!(ThumbnailFileStamp::path(&doc).unwrap().gallery_time(), when);
         assert!(stale.current(&root, when).is_err());
         assert!(cache.visible(&root, when, 3, 3).is_none());
-        let replacement = read_thumbnail_request(&request, &read_gallery_thumbnail);
+        let replacement = read_thumbnail_request(&request, &decode_gallery_thumbnail);
         let (image, owner) = replacement.current(&root, when).unwrap();
         assert_eq!(image.unwrap().pixels, [Color32::from_rgba_unmultiplied(0, 255, 0, 255)]);
         assert_ne!(owner, observed);
         assert!(!cache.unchanged_observation(&root, when, &owner, 3));
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_worker_reuses_guarded_capture_and_preserves_every_mailbox_check() {
+        use std::cell::Cell;
+        use std::fs;
+        let parent = std::env::temp_dir().join(format!(
+            "menrva-thumb-open-count-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&parent).unwrap();
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(parent.clone());
+        let art = parent.join("art");
+        fs::create_dir(&art).unwrap();
+        let doc = art.join("artwork.json");
+        let document = br#"{"name":"count exact reads","document":{"width":2,"height":1}}"#;
+        fs::write(&doc, document).unwrap();
+        let when = ThumbnailFileStamp::path(&doc).unwrap().gallery_time();
+        let path = art.join("thumbnail.png");
+        let put = |path: &std::path::Path, rgba: &[u8]| {
+            let mut e = png::Encoder::new(fs::File::create(path).unwrap(), 2, 1);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            let mut w = e.write_header().unwrap();
+            w.write_image_data(rgba).unwrap();
+            w.finish().unwrap();
+        };
+        let red = [255, 0, 0, 255, 41, 22, 13, 67];
+        let blue = [0, 0, 255, 255, 17, 59, 91, 233];
+        let green = [0, 255, 0, 255, 48, 12, 25, 177];
+        put(&path, &red);
+        let dir = art.to_string_lossy().into_owned();
+        let request = |hint| ThumbnailRequest { dir: dir.clone(), modified: when, token: 1, refresh: 1, hint };
+        let reset = || PREVIEW_OPEN_COUNTS.with(|c| c.set((0, 0)));
+        let counts = || PREVIEW_OPEN_COUNTS.with(|c| c.get());
+        let decodes = Cell::new(0);
+        let decode = |file| {
+            decodes.set(decodes.get() + 1);
+            decode_gallery_thumbnail(file)
+        };
+        reset();
+        let (red_image, red_observation) = read_thumbnail_request(&request(None), &decode).current(&dir, when).unwrap();
+        assert_eq!(red_image.unwrap().pixels, egui::ColorImage::from_rgba_unmultiplied([2, 1], &red).pixels);
+        assert_eq!(decodes.get(), 1);
+        // Each complete observation opens folder, parent, document and PNG.
+        // Initial + post-decode + mailbox = 12 guarded opens, versus 13
+        // in the old worker (the extra PNG reopen).
+        assert_eq!(counts(), (12, 3));
+        reset();
+        let hit = read_thumbnail_request(&request(Some(red_observation.clone())), &decode);
+        assert!(matches!(&hit, ThumbnailRead::Unchanged { .. }));
+        assert_eq!(hit.current(&dir, when).unwrap().1, red_observation);
+        assert_eq!(decodes.get(), 1);
+        assert_eq!(counts(), (8, 2)); // unchanged cache hit still requires two observations
+
+        // Changed source with the same document time: the old worker did
+        // 17 guarded opens (hint miss, cold read, PNG reopen, two checks).
+        fs::rename(&path, art.join("red.png")).unwrap();
+        put(&path, &blue);
+        reset();
+        let (image, blue_observation) =
+            read_thumbnail_request(&request(Some(red_observation)), &decode).current(&dir, when).unwrap();
+        assert_eq!(image.unwrap().pixels, egui::ColorImage::from_rgba_unmultiplied([2, 1], &blue).pixels);
+        assert_eq!(decodes.get(), 2);
+        assert_eq!(counts(), (12, 3));
+
+        // Replace the current pathname while the older captured handle is
+        // being consumed. Its bytes remain the older exact PNG, and neither
+        // that decoded image nor a negative can be published for the new name.
+        let stale = read_thumbnail_request(&request(None), &|file| {
+            fs::rename(&path, art.join("blue.png")).unwrap();
+            put(&path, &green);
+            let image = decode_gallery_thumbnail(file)?;
+            assert_eq!(image.as_ref().unwrap().pixels, egui::ColorImage::from_rgba_unmultiplied([2, 1], &blue).pixels);
+            Ok(image)
+        });
+        assert!(matches!(stale, ThumbnailRead::Retry));
+        let (image, green_observation) =
+            read_thumbnail_request(&request(Some(blue_observation)), &decode).current(&dir, when).unwrap();
+        assert_eq!(image.unwrap().pixels, egui::ColorImage::from_rgba_unmultiplied([2, 1], &green).pixels);
+        assert_eq!(decodes.get(), 3);
+        // If a source changes after the worker check but before the UI
+        // mailbox is admitted, the separately checked observation still refuses.
+        let pending = read_thumbnail_request(&request(Some(green_observation)), &decode);
+        fs::remove_file(&path).unwrap();
+        assert!(pending.current(&dir, when).is_err());
+        reset();
+        let (none, absent) = read_thumbnail_request(&request(None), &decode).current(&dir, when).unwrap();
+        assert!(none.is_none());
+        assert_eq!(counts(), (9, 0));
+        reset();
+        let hit = read_thumbnail_request(&request(Some(absent)), &decode);
+        assert!(matches!(&hit, ThumbnailRead::Unchanged { .. }));
+        assert!(hit.current(&dir, when).unwrap().0.is_none());
+        assert_eq!(counts(), (6, 0));
+        assert_eq!(decodes.get(), 3);
+        assert_eq!(fs::read(&doc).unwrap().as_slice(), document);
     }
 
     #[test]
@@ -4261,7 +4885,7 @@ mod bounded_gallery_thumbnail_tests {
         let release = Arc::new(Barrier::new(2));
         let calls = Arc::new(AtomicUsize::new(0));
         let (e, r, c) = (entered.clone(), release.clone(), calls.clone());
-        let (reader, worker) = ThumbnailReader::with_read(move |_, _| {
+        let (reader, worker) = ThumbnailReader::with_read(move |_| {
             c.fetch_add(1, Ordering::SeqCst);
             e.wait();
             r.wait();
@@ -4765,6 +5389,106 @@ mod tests {
     }
 
     #[test]
+    fn native_gallery_drawn_cells_borrow_stack_children_and_keep_exact_last_frame_owner() {
+        let (mut shown, stack, root) = with_a_stack("drawn-owner");
+        // Retain two actual saved children and add a large synthetic metadata
+        // load to this one immutable listing, without creating thousands of files.
+        let mut large = shown.gallery.entries.as_ref().clone();
+        let GalleryEntry::Stack { artworks, .. } = &mut large[0] else { panic!("expected stack") };
+        assert_eq!(artworks.len(), 2);
+        let child = artworks[0].clone();
+        for i in 0..4096 {
+            artworks.push(GalleryArtwork { dir: format!("{stack}/synthetic-{i}"), ..child.clone() });
+        }
+        shown.gallery.publish_entries(large);
+        let root_snapshot = Arc::clone(&shown.gallery.entries);
+        let old_root = Arc::downgrade(&root_snapshot);
+        for _ in 0..3 {
+            assert!(shown.frame(Vec::new()).is_none());
+            let drawn = &shown.gallery.drawn_cells;
+            assert!(Arc::ptr_eq(&drawn.entries, &root_snapshot));
+            let (entry, cell) = drawn.iter().find(|(e, _)| entry_dir(e) == stack).unwrap();
+            assert!(std::ptr::eq(entry, &root_snapshot[0]));
+            let GalleryEntry::Stack { artworks, .. } = entry else { panic!("expected stack") };
+            let GalleryEntry::Stack { artworks: source, .. } = &root_snapshot[0] else { unreachable!() };
+            assert_eq!(artworks.len(), 4098);
+            assert!(
+                std::ptr::eq(artworks.as_ptr(), source.as_ptr()),
+                "a visible large stack must not clone its children on repaint"
+            );
+            assert!(shown.gallery.artwork_at(cell.center()).is_none(), "a stack cell is not an artwork drop target");
+        }
+
+        // Navigate into the two actual children. The root snapshot is no
+        // longer retained once its last drawn frame has been replaced.
+        shown.gallery.stack = Some((stack, "Pair".into()));
+        shown.gallery.refresh();
+        assert!(!Arc::ptr_eq(&shown.gallery.entries, &root_snapshot));
+        assert!(shown.frame(Vec::new()).is_none());
+        drop(root_snapshot);
+        assert!(old_root.upgrade().is_none());
+
+        let children = Arc::clone(&shown.gallery.entries);
+        let old_children = Arc::downgrade(&children);
+        let (entry, cell) = shown.gallery.drawn_cells.iter().next().unwrap();
+        assert!(std::ptr::eq(entry, &children[0]));
+        let first = entry_dir(entry).to_owned();
+        let point = cell.center();
+        assert_eq!(shown.gallery.artwork_at(point).as_deref(), Some(first.as_str()));
+
+        // An externally refreshed order is not the last displayed geometry.
+        // A reused index must still refer to the exact old drawn artwork.
+        let mut reordered = children.as_ref().clone();
+        reordered.reverse();
+        assert_ne!(entry_dir(&reordered[0]), first);
+        shown.gallery.publish_entries(reordered);
+        assert!(Arc::ptr_eq(&shown.gallery.drawn_cells.entries, &children));
+        assert_eq!(shown.gallery.artwork_at(point).as_deref(), Some(first.as_str()));
+
+        // Leaving a stack moves the existing frame lease to its animation;
+        // a fresh root listing cannot substitute its own entries at those indices.
+        shown.gallery.leave_stack();
+        let leaving = shown.gallery.leaving_stack.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&leaving.cells.entries, &children));
+        assert_eq!(entry_dir(leaving.cells.iter().next().unwrap().0), first);
+        assert!(shown.gallery.artwork_at(point).is_none());
+        drop(children);
+        assert!(shown.frame(Vec::new()).is_none());
+        assert!(old_children.upgrade().is_some(), "animation owns its departing frame");
+        shown.gallery.leaving_stack.as_mut().unwrap().since =
+            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        shown.whole(Vec::new());
+        assert!(shown.gallery.leaving_stack.is_none());
+        assert!(old_children.upgrade().is_none(), "expired animation releases the old listing");
+
+        // An ordinary real loose artwork is the positive hit-test control.
+        let loose = shown.gallery.store.new_folder(None);
+        std::fs::write(
+            std::path::Path::new(&loose).join("artwork.json"),
+            r#"{"name":"Loose","document":{"width":64,"height":32}}"#,
+        )
+        .unwrap();
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+
+        // The empty page does not call grid: it must release the old snapshot
+        // and cannot continue hit-testing invisible cells of the preceding page.
+        let preceding = Arc::clone(&shown.gallery.drawn_cells.entries);
+        assert!(Arc::ptr_eq(&preceding, &shown.gallery.entries));
+        let dead = Arc::downgrade(&preceding);
+        let old_point = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == loose).unwrap().1.center();
+        assert_eq!(shown.gallery.artwork_at(old_point).as_deref(), Some(loose.as_str()));
+        shown.gallery.publish_entries(Vec::new());
+        drop(preceding);
+        shown.page(Vec::new());
+        assert!(shown.gallery.drawn_cells.iter().next().is_none());
+        assert!(shown.gallery.artwork_at(old_point).is_none());
+        assert!(dead.upgrade().is_none());
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_stack_swiped_left_shares_all_its_artworks_named_after_it() {
         let (mut shown, stack, root) = with_a_stack("share");
         shown.frame(Vec::new());
@@ -4777,12 +5501,121 @@ mod tests {
         let frame = Gallery::thumb_box(cell);
         let left = cell.center().x - (SWIPE_PILL.0 * 3.0 + 6.0) / 2.0;
         shown.click(pos2(left + SWIPE_PILL.0 / 2.0, frame.center().y));
-        let (list, from, group) = shown.gallery.sharing.clone().expect("Share's formats open");
-        let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        let share = shown.gallery.sharing.as_ref().expect("Share's formats open");
+        let names: Vec<&str> = share.artworks.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["A", "B"]);
-        assert!(from.is_some());
-        assert_eq!(group, "Pair");
+        assert!(share.from.is_some());
+        assert_eq!(share.group, "Pair");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_swipe_borrows_membership_until_share_and_refuses_recycled_cell() {
+        let (mut shown, stack, root) = with_a_stack("borrow-swipe");
+        let store = Arc::clone(&shown.gallery.store);
+        let original = store.list(Some(stack.clone()));
+        assert_eq!(original.len(), 2);
+        let add = |name: &str| {
+            let dir = store.new_folder(None);
+            let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+            dir
+        };
+        let decoy = store.stack(vec![add("other A"), add("other B")]);
+        store.rename_stack(decoy.clone(), "Pair".into());
+        store.move_entry(stack.clone(), 0, None);
+        store.move_entry(decoy.clone(), 1, None);
+        shown.gallery.refresh();
+
+        // Large virtual metadata for one native UI frame workload, with two
+        // original saved children and no fabricated filesystem writes.
+        let mut large = shown.gallery.entries.as_ref().clone();
+        let GalleryEntry::Stack { artworks, .. } = &mut large[0] else { panic!("expected stack") };
+        let cover = artworks[0].clone();
+        for i in 0..4096 {
+            artworks.push(GalleryArtwork { dir: format!("{stack}/synthetic-{i}"), ..cover.clone() });
+        }
+        shown.gallery.publish_entries(large);
+        let cell_of = |shown: &Shown, dir: &str| -> Rect {
+            shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).map(|(_, c)| *c).unwrap()
+        };
+        let share_point = |cell: Rect| {
+            let left = cell.center().x - (SWIPE_PILL.0 * 3.0 + 6.0) / 2.0;
+            pos2(left + SWIPE_PILL.0 / 2.0, Gallery::thumb_box(cell).center().y)
+        };
+        SWIPE_SHARE_COPIES.with(|work| work.set((0, 0)));
+        assert!(shown.frame(Vec::new()).is_none());
+        let old_cell = cell_of(&shown, &stack);
+        shown.drag(old_cell.center(), vec2(-120.0, 0.0));
+        shown.settle();
+        assert_eq!(shown.gallery.swiped.as_deref(), Some(stack.as_str()));
+        assert!(shown.gallery.sharing.is_none());
+        let GalleryEntry::Stack { dir, name, artworks } = &shown.gallery.entries[0] else { panic!("expected stack") };
+        let visible = Swiped::stack(dir, name, artworks);
+        assert_eq!(visible.artworks.len(), 4098);
+        assert!(std::ptr::eq(visible.artworks.as_ptr(), artworks.as_ptr()));
+        assert_eq!(
+            SWIPE_SHARE_COPIES.with(|work| work.get()),
+            (0, 0),
+            "the native passive swipe frames materialize no share list"
+        );
+
+        // A different real stack with the same visible name now occupies
+        // the old cell. A click on the old Share coordinate is not authority
+        // to share that stack or the absent previous entry.
+        let without = shown.gallery.entries.iter().filter(|e| entry_dir(e) != stack).cloned().collect();
+        shown.gallery.publish_entries(without);
+        assert!(shown.frame(Vec::new()).is_none());
+        assert_eq!(cell_of(&shown, &decoy), old_cell);
+        shown.click(share_point(old_cell));
+        assert!(shown.gallery.sharing.is_none());
+        assert_eq!(SWIPE_SHARE_COPIES.with(|work| work.get()), (0, 0));
+        assert_eq!(store.list(Some(stack.clone())), original);
+
+        // Re-open the actual source swipe then refresh the real stack's
+        // order and title while its controls remain open. Share must take
+        // the new exact frame membership, not the old or decoy stack.
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+        let cell = cell_of(&shown, &stack);
+        shown.drag(cell.center(), vec2(-120.0, 0.0));
+        shown.settle();
+        assert_eq!(shown.gallery.swiped.as_deref(), Some(stack.as_str()));
+        store.move_entry(entry_dir(&original[1]).to_owned(), 0, None);
+        store.rename_stack(stack.clone(), "Current pair".into());
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+        let expected = store.list(Some(stack.clone()));
+        assert_eq!(entry_dir(&expected[0]), entry_dir(&original[1]));
+        assert_eq!(SWIPE_SHARE_COPIES.with(|work| work.get()), (0, 0));
+        shown.click(share_point(cell_of(&shown, &stack)));
+        let share = shown.gallery.sharing.as_ref().expect("actual current Share");
+        let list = &share.artworks;
+        assert_eq!(share.group, "Current pair");
+        assert!(share.from.is_some());
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|e| {
+                let GalleryEntry::Artwork { artwork } = e else { panic!("expected artwork") };
+                artwork
+            })
+            .collect();
+        assert_eq!(list, &expected);
+        assert_eq!(
+            SWIPE_SHARE_COPIES.with(|work| work.get()),
+            (1, 2),
+            "the explicit Share copies just the two actual current ordered artworks"
+        );
+        assert!(!list.iter().any(|a| a.dir.starts_with(&decoy)));
+        let artwork = &list[0];
+        let single = Swiped::artwork(artwork);
+        assert!(std::ptr::eq(single.artworks.as_ptr(), artwork));
+        assert_eq!(single.name, artwork.name.as_str());
+        assert_eq!(single.display_name(), artwork.display_name());
+
+        drop(shown);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4824,6 +5657,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn native_gallery_lifted_stack_uses_one_cover_and_preserves_refresh_cancel_and_reorder() {
+        let (mut shown, stack, root) = with_a_stack("lifted-cover-owner");
+        let store = Arc::clone(&shown.gallery.store);
+        let loose = store.new_folder(None);
+        std::fs::write(
+            std::path::Path::new(&loose).join("artwork.json"),
+            r#"{"name":"Loose","document":{"width":64,"height":32}}"#,
+        )
+        .unwrap();
+        store.move_entry(stack.clone(), 0, None);
+        store.move_entry(loose.clone(), 1, None);
+        shown.gallery.refresh();
+        let original = store.list(Some(stack.clone()));
+        assert_eq!(original.len(), 2);
+        let source_bytes: Vec<_> = original
+            .iter()
+            .map(|e| std::fs::read(std::path::Path::new(entry_dir(e)).join("artwork.json")).unwrap())
+            .collect();
+        let order = || store.list(None).iter().map(|e| entry_dir(e).to_owned()).collect::<Vec<_>>();
+        assert_eq!(order(), vec![stack.clone(), loose.clone()]);
+
+        // An actual stack with two saved children, plus a large synthetic
+        // metadata list for the native UI's held-frame workload only.
+        let mut large = shown.gallery.entries.as_ref().clone();
+        let GalleryEntry::Stack { artworks, .. } = &mut large[0] else { panic!("expected stack") };
+        let initial_cover = artworks[0].clone();
+        for i in 0..4096 {
+            artworks.push(GalleryArtwork { dir: format!("{stack}/synthetic-{i}"), ..initial_cover.clone() });
+        }
+        assert_eq!(artworks.len(), 4098);
+        shown.gallery.publish_entries(large);
+        let cell_of = |shown: &Shown, dir: &str| -> Rect {
+            shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).map(|(_, c)| *c).unwrap()
+        };
+        let hold = |shown: &mut Shown, at: Pos2| {
+            assert!(shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]).is_none());
+            for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+                assert!(shown.frame(vec![Event::PointerMoved(at)]).is_none());
+            }
+        };
+
+        assert!(shown.frame(Vec::new()).is_none());
+        let from = Gallery::thumb_box(cell_of(&shown, &stack)).center();
+        hold(&mut shown, from);
+        assert_eq!(shown.gallery.lifted.as_ref().map(|l| l.0.as_str()), Some(stack.as_str()));
+        assert!(matches!(&shown.gallery.lifted_entry, Some(LiftedEntry::Stack(Some(cover)))
+            if cover == &initial_cover));
+        let initial_picture = shown.gallery.lifted_picture;
+
+        // Publishing a later listing while the hold continues must prefer its
+        // current cover without replacing the originally captured fallback.
+        let mut refreshed = shown.gallery.entries.as_ref().clone();
+        let GalleryEntry::Stack { artworks, .. } = &mut refreshed[0] else { panic!("expected stack") };
+        artworks.swap(0, 1);
+        artworks[0].width = 32;
+        artworks[0].height = 96;
+        artworks[0].modified_ms += 1;
+        let current_cover = artworks[0].clone();
+        assert_ne!(current_cover.dir, initial_cover.dir);
+        shown.gallery.publish_entries(refreshed);
+        assert!(shown.frame(vec![Event::PointerMoved(from)]).is_none());
+        assert_eq!(
+            shown.gallery.lifted_picture,
+            Gallery::fitted(Gallery::thumb_box(cell_of(&shown, &stack)), &current_cover)
+        );
+        assert_ne!(shown.gallery.lifted_picture, initial_picture);
+        assert!(matches!(&shown.gallery.lifted_entry, Some(LiftedEntry::Stack(Some(cover)))
+            if cover == &initial_cover));
+
+        // The source is absent from the intermediate listing, as in the
+        // existing between-container fallback. Keep the previous geometry,
+        // no new owner, and release over a non-target to make no move.
+        let without = shown.gallery.entries.iter().filter(|e| entry_dir(e) != stack).cloned().collect();
+        let last_picture = shown.gallery.lifted_picture;
+        shown.gallery.publish_entries(without);
+        let cancel = pos2(from.x, 5.0);
+        assert!(shown.frame(vec![Event::PointerMoved(cancel)]).is_none());
+        assert_eq!(shown.gallery.lifted_picture, last_picture);
+        assert!(matches!(&shown.gallery.lifted_entry, Some(LiftedEntry::Stack(Some(cover)))
+            if cover == &initial_cover));
+        assert!(shown.frame(vec![Shown::button(cancel, false)]).is_none());
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.lifted_entry.is_none());
+        assert_eq!(order(), vec![stack.clone(), loose.clone()]);
+
+        // Ordinary real root reorder still uses the exact stack folder and
+        // current visible target rather than a cover child's identity.
+        assert!(shown.frame(Vec::new()).is_none());
+        let from = Gallery::thumb_box(cell_of(&shown, &stack)).center();
+        hold(&mut shown, from);
+        assert!(matches!(&shown.gallery.lifted_entry, Some(LiftedEntry::Stack(Some(cover)))
+            if cover == &initial_cover));
+        let target = cell_of(&shown, &loose);
+        let onto = pos2(target.right() - 8.0, target.center().y);
+        assert!(shown.frame(vec![Event::PointerMoved(onto)]).is_none());
+        assert!(shown.frame(vec![Shown::button(onto, false)]).is_none());
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.lifted_entry.is_none());
+        assert_eq!(order(), vec![loose, stack.clone()]);
+        let after = store.list(Some(stack.clone()));
+        assert_eq!(after, original, "cover and membership of the real stack are unchanged");
+        for (entry, bytes) in after.iter().zip(source_bytes) {
+            assert_eq!(std::fs::read(std::path::Path::new(entry_dir(entry)).join("artwork.json")).unwrap(), bytes);
+        }
+        assert!(matches!(
+            LiftedEntry::from_entry(&GalleryEntry::Stack { dir: stack, name: "Empty".into(), artworks: Vec::new() }),
+            LiftedEntry::Stack(None)
+        ));
+        drop(shown);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// An artwork open in another ProCraft stays where it is, which that one saves into: neither one let
     /// go onto it nor Select's Stack puts it into a stack. Let go of there, both do.
     #[test]
@@ -4847,7 +5792,7 @@ mod tests {
         let d_onto_c = |shown: &mut Shown| {
             let cell = |shown: &Shown, dir: &str| {
                 let cells = &shown.gallery.drawn_cells;
-                Gallery::thumb_box(cells.iter().find(|(e, _)| entry_dir(e) == dir).expect("shown").1).center()
+                Gallery::thumb_box(*cells.iter().find(|(e, _)| entry_dir(e) == dir).expect("shown").1).center()
             };
             let (from, onto) = (cell(shown, &d), cell(shown, &c));
             shown.page(vec![Event::PointerMoved(from), Shown::button(from, true)]);
@@ -5066,6 +6011,107 @@ mod tests {
     }
 
     #[test]
+    fn native_gallery_selection_header_and_more_do_not_materialize_action_rows_each_frame() {
+        let (mut shown, stack, root) = with_a_stack("selection-frame-work");
+        let store = Arc::clone(&shown.gallery.store);
+        let loose = store.new_folder(None);
+        let loose_doc = std::path::Path::new(&loose).join("artwork.json");
+        let loose_bytes = br#"{"name":"C","document":{"width":64,"height":32}}"#;
+        std::fs::write(&loose_doc, loose_bytes).unwrap();
+        store.move_entry(loose.clone(), 1, None);
+        shown.gallery.refresh();
+        let child = shown
+            .gallery
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                GalleryEntry::Stack { dir, artworks, .. } if dir == &stack => Some(artworks[0].dir.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let child_doc = std::path::Path::new(&child).join("artwork.json");
+        let child_bytes = std::fs::read(&child_doc).unwrap();
+        // A large presentation snapshot in addition to the two real
+        // selected owners. No fake row is used for an actual action.
+        let mut entries = shown.gallery.entries.as_ref().clone();
+        for i in 0..4096 {
+            entries.push(GalleryEntry::Artwork {
+                artwork: GalleryArtwork {
+                    dir: root.join(format!("fixture-row-{i}")).to_string_lossy().into_owned(),
+                    name: "Same title".into(),
+                    generated_untitled: false,
+                    width: 64,
+                    height: 32,
+                    modified_ms: 0,
+                    turns: 0,
+                },
+            });
+        }
+        shown.gallery.publish_entries(entries);
+        let snapshot = Arc::clone(&shown.gallery.entries);
+        shown.gallery.selecting = true;
+        shown.gallery.picked = vec![loose.clone(), child, "stale-folder".into(), stack.clone(), stack.clone()];
+        let reset = || PICK_UI_WORK.with(|w| w.set((0, 0)));
+        let counts = || PICK_UI_WORK.with(|w| w.get());
+
+        // Real wide native Gallery header with all five action buttons.
+        // egui may perform multiple passes: every availability query is
+        // lightweight, and there must be zero full pick materializations.
+        shown.size = vec2(1600., 900.);
+        reset();
+        for _ in 0..3 {
+            shown.page(Vec::new());
+        }
+        assert_eq!(shown.gallery.header_fit.as_ref().unwrap().buttons.len(), 5);
+        assert!(counts().0 > 0);
+        assert_eq!(counts().1, 0);
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &snapshot));
+
+        // Actual More popup in narrow mode, including its action rows.
+        shown.size = vec2(400., 600.);
+        shown.gallery.more_open = true;
+        reset();
+        for _ in 0..3 {
+            shown.whole(Vec::new());
+        }
+        assert_eq!(shown.gallery.header_fit.as_ref().unwrap().more.len(), 5);
+        assert!(shown.gallery.more_open);
+        assert!(counts().0 > 0);
+        assert_eq!(counts().1, 0);
+
+        // Preview is an accepted action and materializes exactly once.
+        // Stack children are in native stored order, not pick-click order;
+        // repeated and hidden/stale IDs do not inject extra artworks.
+        reset();
+        shown.gallery.act(SelectAction::Preview);
+        assert_eq!(counts(), (1, 1));
+        let names: Vec<_> = shown.gallery.preview.as_ref().unwrap().0.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &snapshot));
+        shown.gallery.preview = None;
+
+        // Changing the published listing invalidates availability naturally:
+        // a hidden old selection may not open a delete dialog or materialize
+        // action data in the new current view, even though its files exist.
+        shown.gallery.publish_entries(
+            snapshot.iter().filter(|e| entry_dir(e) != stack && entry_dir(e) != loose).cloned().collect(),
+        );
+        reset();
+        shown.gallery.act(SelectAction::Delete);
+        assert_eq!(counts(), (1, 0));
+        assert!(!shown.gallery.alert.is_open());
+        assert!(shown.gallery.delete_offer.is_empty());
+        reset();
+        shown.gallery.act(SelectAction::More);
+        assert_eq!(counts(), (0, 0));
+        assert_eq!(std::fs::read(&loose_doc).unwrap().as_slice(), loose_bytes);
+        assert_eq!(std::fs::read(&child_doc).unwrap(), child_bytes);
+        drop(shown);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn selecting_picks_a_stack_with_artworks_and_stacks_them_all_in_it() {
         let (mut shown, stack, root) = with_a_stack("pick");
         // a loose artwork after the stack
@@ -5105,6 +6151,76 @@ mod tests {
         assert_eq!(shown_now, ["Pair3"]);
         assert!(!shown.gallery.selecting);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_selection_keeps_survivors_and_does_not_resurrect_hidden_rows() {
+        let (mut shown, stack, root) = with_a_stack("selection-refresh");
+        let store = Arc::clone(&shown.gallery.store);
+        let artwork = || {
+            let dir = store.new_folder(None);
+            std::fs::write(
+                std::path::Path::new(&dir).join("artwork.json"),
+                r#"{"name":"Same name","document":{"width":64,"height":32}}"#,
+            )
+            .unwrap();
+            dir
+        };
+        let (a, b) = (artwork(), artwork());
+        store.move_entry(a.clone(), 1, None);
+        store.move_entry(b.clone(), 2, None);
+        shown.gallery.refresh();
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        let cell_of = |shown: &Shown, dir: &str| {
+            shown
+                .gallery
+                .drawn_cells
+                .iter()
+                .find(|(e, _)| entry_dir(e) == dir)
+                .map(|(_, cell)| cell.center())
+                .expect("direct visible row")
+        };
+        shown.click(cell_of(&shown, &a));
+        shown.click(cell_of(&shown, &b));
+        assert_eq!(shown.gallery.picked, [a.clone(), b.clone()]);
+        assert_eq!(shown.gallery.pick().dirs, [a.clone(), b.clone()]);
+
+        // A different window can change visible layout, without changing
+        // our deliberate picks. Actions follow the new Gallery order.
+        store.move_entry(b.clone(), 0, None);
+        shown.gallery.refresh();
+        assert!(shown.gallery.selecting);
+        assert_eq!(shown.gallery.picked, [a.clone(), b.clone()]);
+        assert_eq!(shown.gallery.pick().dirs, [b.clone(), a.clone()]);
+
+        // A moves under a stack in the refreshed view. It remains a real
+        // artwork, but the old root row is no longer selected. Its stack
+        // isn't implicitly selected either.
+        let owned_leaf = std::path::Path::new(&a).file_name().unwrap();
+        let moved = std::path::Path::new(&stack).join(owned_leaf);
+        store.move_entry(a.clone(), 0, Some(stack));
+        assert!(moved.join("artwork.json").is_file());
+        assert!(!std::path::Path::new(&a).exists());
+        shown.gallery.refresh();
+        assert!(shown.gallery.selecting);
+        assert_eq!(shown.gallery.picked, [b.clone()]);
+        assert_eq!(shown.gallery.pick().dirs, [b.clone()]);
+
+        // The same folder returns to exactly its former path. A previously
+        // hidden pick cannot reappear without a new visible user gesture.
+        store.move_entry(moved.to_string_lossy().into_owned(), 1, Some(store.root()));
+        assert!(std::path::Path::new(&a).join("artwork.json").is_file());
+        shown.gallery.refresh();
+        shown.frame(Vec::new());
+        assert!(shown.gallery.selecting);
+        assert_eq!(shown.gallery.picked, [b.clone()]);
+        assert_eq!(shown.gallery.pick().dirs, [b.clone()]);
+        shown.click(cell_of(&shown, &a));
+        assert_eq!(shown.gallery.picked, [b.clone(), a.clone()]);
+        assert_eq!(shown.gallery.pick().dirs, [b, a]);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5255,7 +6371,7 @@ mod tests {
         };
         shown.frame(Vec::new());
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
-        let at = Gallery::thumb_box(cell).center();
+        let at = Gallery::thumb_box(*cell).center();
         let secondary = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Secondary,
@@ -5328,11 +6444,193 @@ mod tests {
         assert!(shown.gallery.earlier_copy_destination.is_none());
         assert!(shown.frame(Vec::new()).is_none(), "reveal must not open or rename");
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == destination).unwrap().1;
-        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(cell).center()), Some(destination.clone()));
+        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(*cell).center()), Some(destination.clone()));
         assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&destination));
         assert!(shown.gallery.renaming.is_none());
         assert!(shown.gallery.earlier_copy_scroll.is_none());
         drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actual_desktop_earlier_copy_names_current_source_and_retained_copy_without_changing_selection() {
+        use crate::alert::{Alert, Answer};
+        use std::path::Path;
+        let root = std::env::temp_dir().join(format!("menrva-earlier-title-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = store.new_folder(None);
+        let path = Path::new(&dir);
+        let kept_title = "原画 {0} • Earlier étude";
+        {
+            let s = menrva_core::CanvasSession::new(32, 32);
+            assert!(s.prepare_offscreen(), "actual native GPU required");
+            assert!(s.set_name(kept_title.into()));
+            s.save(dir.clone()).unwrap();
+        }
+        let old = std::fs::read(path.join("artwork.json")).unwrap();
+        {
+            let s = menrva_core::CanvasSession::open(dir.clone()).unwrap();
+            assert!(s.prepare_offscreen());
+            assert!(s.set_name("Current draft".into()));
+            s.save(dir.clone()).unwrap();
+        }
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), old);
+
+        let dummy = |name: &str, folder: Option<String>| {
+            let d = store.new_folder(folder);
+            let h = format!(r#"{{"name":"{name}","document":{{"width":32,"height":32}}}}"#);
+            std::fs::write(Path::new(&d).join("artwork.json"), h).unwrap();
+            d
+        };
+        let neighbor = dummy("Unrelated root", None);
+        let a = dummy("Kept selection", None);
+        let b = dummy("Second in stack", None);
+        let stack = store.stack(vec![a, b]);
+        store.rename_stack(stack.clone(), "Other stack".into());
+        let mut shown = Shown {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            gallery: Gallery::with_store(store.clone()),
+            time: 0.,
+            size: vec2(1200., 900.),
+        };
+        shown.frame(Vec::new());
+        let answer = |shown: &mut Shown, answer| {
+            shown.gallery.restore_alert = Alert::default();
+            shown.gallery.restore_answered(answer);
+        };
+        let wait_job = |shown: &Shown| {
+            let until = Instant::now() + Duration::from_secs(90);
+            while !shown.gallery.earlier_copy_job.as_ref().expect("actual earlier-copy worker").finished() {
+                assert!(Instant::now() < until, "actual earlier-copy native worker");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let poll = |shown: &mut Shown| shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+
+        // The user's original selection is by the exact saved folder. A
+        // name moved in the meantime is not a different artwork. The
+        // checked offer is still the historical bytes, but the confirmation
+        // should name the *current* source, including authored brace text.
+        let source = store.published_artwork_at(&dir).unwrap();
+        shown.gallery.offer_restore(&source);
+        answer(&mut shown, Answer::Extra);
+        wait_job(&shown);
+        let renamed_one = "今 {0} / First rename";
+        store.rename(dir.clone(), renamed_one.into());
+        poll(&mut shown);
+        assert_eq!(
+            shown.gallery.restore_alert.asking().unwrap().title,
+            format!("Copy the earlier version of “{renamed_one}”?")
+        );
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+        let renamed_two = "Second title: {1} 模型";
+        store.rename(dir.clone(), renamed_two.into());
+        answer(&mut shown, Answer::Action);
+        assert!(shown.gallery.earlier_copy_job.is_none(), "a changed label must be shown before acting");
+        assert_eq!(
+            shown.gallery.restore_alert.asking().unwrap().title,
+            format!("Copy the earlier version of “{renamed_two}”?")
+        );
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+
+        // Reorder the source while the checked offer is showing. The core
+        // copy receives its current position, not a previous UI cell index.
+        store.move_entry(neighbor.clone(), 0, None);
+        store.move_entry(dir.clone(), 1, None);
+        let current = std::fs::read(path.join("artwork.json")).unwrap();
+        answer(&mut shown, Answer::Action);
+        wait_job(&shown);
+        let ordered = store.list(None);
+        let source_at = ordered.iter().position(|e| entry_dir(e) == dir).unwrap();
+        let copy = ordered
+            .iter()
+            .filter_map(|e| match e {
+                GalleryEntry::Artwork { artwork } if artwork.dir != dir && artwork.dir != neighbor => Some(artwork),
+                _ => None,
+            })
+            .next()
+            .expect("actual earlier copy");
+        let destination = copy.dir.clone();
+        assert_eq!(entry_dir(ordered.get(source_at + 1).unwrap()), destination);
+        assert_eq!(copy.display_name(), kept_title);
+        assert_eq!(std::fs::read(Path::new(&destination).join("artwork.json")).unwrap(), old);
+
+        // After the real native publication succeeded, the source is moved
+        // into B. The copy does not move with it and the pending success
+        // must not steal B's current Select picks or navigate to the source.
+        store.move_entry(dir.clone(), 0, Some(stack.clone()));
+        let moved = Path::new(&stack).join(path.file_name().unwrap()).to_string_lossy().into_owned();
+        assert!(store.published_artwork_at(&dir).is_none());
+        assert_eq!(store.published_artwork_at(&moved).unwrap().display_name(), renamed_two);
+        shown.gallery.stack = Some((stack.clone(), "Other stack".into()));
+        shown.gallery.refresh();
+        let before = Arc::clone(&shown.gallery.entries);
+        let picked = entry_dir(before.iter().find(|e| entry_dir(e) != moved).unwrap()).to_owned();
+        shown.gallery.selecting = true;
+        shown.gallery.picked = vec![picked.clone()];
+        poll(&mut shown);
+        assert!(shown.gallery.earlier_copy_job.is_some());
+        assert!(!shown.gallery.restore_alert.is_open());
+        assert_eq!(shown.gallery.folder(), Some(stack.clone()));
+        assert_eq!(shown.gallery.picked, vec![picked]);
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
+        shown.gallery.selecting = false;
+        shown.gallery.picked.clear();
+        poll(&mut shown);
+        assert_eq!(shown.gallery.folder(), Some(stack.clone()));
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(destination.as_str()));
+        assert_eq!(
+            shown.gallery.restore_alert.asking().unwrap().message,
+            format!("“{kept_title}” is now a separate artwork in the Gallery. The original was not changed.")
+        );
+        answer(&mut shown, Answer::Action);
+        assert_eq!(shown.gallery.folder(), None);
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(d, _)| d), Some(&destination));
+        let visible = shown
+            .gallery
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                GalleryEntry::Artwork { artwork } if artwork.dir == destination => Some(artwork),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(visible.display_name(), kept_title);
+        assert_eq!(std::fs::read(Path::new(&moved).join("artwork.json")).unwrap(), current);
+        assert_eq!(std::fs::read(Path::new(&moved).join("previous/artwork.json")).unwrap(), old);
+        assert_eq!(std::fs::read(Path::new(&destination).join("artwork.json")).unwrap(), old);
+        assert!(!shown.gallery.selecting && shown.gallery.picked.is_empty() && shown.gallery.renaming.is_none());
+
+        // Conversely, a source moved while the *check* is outstanding is
+        // not at the offered path anymore. Never present an actionable
+        // stale-title copy prompt, move the view, or make a second copy.
+        shown.gallery.stack = Some((stack.clone(), "Other stack".into()));
+        shown.gallery.refresh();
+        let source = store.published_artwork_at(&moved).unwrap();
+        shown.gallery.offer_restore(&source);
+        answer(&mut shown, Answer::Extra);
+        wait_job(&shown);
+        store.move_entry(moved.clone(), 0, Some(store.root()));
+        let returned = Path::new(&store.root()).join(path.file_name().unwrap()).to_string_lossy().into_owned();
+        shown.gallery.refresh();
+        let before = Arc::clone(&shown.gallery.entries);
+        let root_count = store.list(None).len();
+        poll(&mut shown);
+        assert!(shown.gallery.earlier_copy_offer.is_none());
+        assert!(shown.gallery.earlier_copy_job.is_none());
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().title, "Couldn't copy earlier version");
+        assert!(shown.gallery.restore_alert.asking().unwrap().message.contains("checked Gallery location"));
+        assert_eq!(shown.gallery.folder(), Some(stack));
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
+        assert_eq!(store.published_artwork_at(&returned).unwrap().display_name(), renamed_two);
+        assert_eq!(store.published_artwork_at(&destination).unwrap().display_name(), kept_title);
+        assert_eq!(store.list(None).len(), root_count, "no extra earlier copy");
+        assert!(!shown.gallery.selecting && shown.gallery.picked.is_empty());
+        drop(shown);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5451,7 +6749,7 @@ mod tests {
         let matching =
             shown.gallery.drawn_cells.iter().filter(|(e, _)| entry_dir(e) == destination).collect::<Vec<_>>();
         assert_eq!(matching.len(), 1, "offscreen exact copy must become visible");
-        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(matching[0].1).center()), Some(destination.clone()));
+        assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(*matching[0].1).center()), Some(destination.clone()));
         assert!(!shown.gallery.drawn_cells.iter().any(|(e, _)| entry_dir(e) == decoy));
         assert!(shown.gallery.earlier_copy_scroll.is_none());
         assert!(shown.gallery.renaming.is_none() && !shown.gallery.selecting && shown.gallery.picked.is_empty());
@@ -5539,6 +6837,38 @@ mod tests {
     }
 
     #[test]
+    fn native_gallery_held_dwell_uses_current_visible_artwork_and_does_not_click_on_release() {
+        let (mut shown, stack, root) = with_a_stack("held-visible-dwell");
+        shown.gallery.stack = Some((stack, "Pair".into()));
+        shown.gallery.refresh();
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let target = entry_dir(&shown.gallery.entries[0]).to_owned();
+        let at = shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == target).unwrap().1.center();
+        assert!(matches!(shown.gallery.held_artwork_at(&shown.ctx, at),
+            Some(crate::held_layers::Spring::Artwork { dir, .. }) if dir == target));
+        shown.gallery.about = true;
+        shown.whole(Vec::new());
+        assert!(shown.gallery.held_artwork_at(&shown.ctx, at).is_none(), "visible art behind modal is not a target");
+        shown.gallery.about = false;
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        assert!(matches!(shown.gallery.held_artwork_at(&shown.ctx, at),
+            Some(crate::held_layers::Spring::Artwork { dir, .. }) if dir == target));
+
+        // A preexisting raw primary press over the artwork cannot activate
+        // its ordinary Gallery click when this release belongs to held layers.
+        shown.gallery.held_input(true, false);
+        assert!(shown.whole_asked(vec![Event::PointerMoved(at), Shown::button(at, true)]).is_none());
+        shown.gallery.held_input(true, true);
+        assert!(shown.whole_asked(vec![Shown::button(at, false)]).is_none());
+        shown.gallery.held_input(false, false);
+        assert!(shown.gallery.renaming.is_none());
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn actual_gallery_native_backup_row_dispatches_one_artwork_and_rejects_stack_in_short_window() {
         let (mut shown, stack, root) = with_a_stack("native-backup");
         shown.size = vec2(900.0, 550.0);
@@ -5563,11 +6893,11 @@ mod tests {
             ((550.0_f32 - 69.0 - 65.0 - (SHARE_ROWS.len() as f32 - 1.0)) / SHARE_ROWS.len() as f32).clamp(26.0, 40.0);
         let at = pos2(centre, 69.0 + 55.0 + (row_height + 1.0) * (SHARE_ROWS.len() - 1) as f32 + row_height * 0.5);
         assert!(at.y < 550.0);
-        shown.gallery.sharing = Some((list.clone(), None, "Pair".into()));
+        shown.gallery.begin_share(list.clone(), None, "Pair".into());
         shown.frame(Vec::new());
         let _ = shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]);
         assert!(!matches!(shown.frame(vec![Shown::button(at, false)]), Some(Asked::NativeBackup(_))));
-        shown.gallery.sharing = Some((vec![one.clone()], None, "One".into()));
+        shown.gallery.begin_share(vec![one.clone()], None, "One".into());
         shown.frame(Vec::new());
         let _ = shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]);
         assert!(matches!(shown.frame(vec![Shown::button(at,false)]),Some(Asked::NativeBackup(a)) if a.dir==one.dir));
@@ -5595,7 +6925,7 @@ mod tests {
             ((550.0_f32 - 69.0 - 65.0 - (SHARE_ROWS.len() as f32 - 1.0)) / SHARE_ROWS.len() as f32).clamp(26.0, 40.0);
         let row = SHARE_ROWS.iter().position(|r| matches!(r, ShareRow::Still(crate::files::Format::Ora))).unwrap();
         let at = pos2(centre, 69.0 + 55.0 + (row_height + 1.0) * row as f32 + row_height * 0.5);
-        shown.gallery.sharing = Some((vec![one.clone()], None, "ORA".into()));
+        shown.gallery.begin_share(vec![one.clone()], None, "ORA".into());
         // Egui's first Area frame is a sizing pass. Establish hover on
         // the actual native Share row before pressing, as a real cursor
         // entering the popover does. The visible format must remain open.
@@ -5603,11 +6933,347 @@ mod tests {
         shown.frame(vec![Event::PointerMoved(at)]);
         shown.frame(Vec::new());
         assert!(shown.gallery.sharing.is_some());
-        assert!(!shown.gallery.share_models.1);
+        assert!(!shown.gallery.sharing.as_ref().unwrap().models);
         let _ = shown.frame(vec![Shown::button(at, true)]);
         assert!(matches!(shown.frame(vec![Shown::button(at,false)]),
             Some(Asked::Share(a,crate::files::Format::Ora)) if a.len()==1&&a.first().is_some_and(|x|x.dir==one.dir)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_gallery_share_operation_reuses_list_and_refuses_changed_model_or_pdf_source() {
+        let (mut shown, stack, root) = with_a_stack("share-modal-owner");
+        shown.size = vec2(900.0, 550.0);
+        let original = shown
+            .gallery
+            .store
+            .list(Some(stack))
+            .into_iter()
+            .find_map(|entry| match entry {
+                GalleryEntry::Artwork { artwork } => Some(artwork),
+                _ => None,
+            })
+            .unwrap();
+        let source = std::path::PathBuf::from(&original.dir);
+        let marker = source.join("model.obj");
+        let doc = source.join("artwork.json");
+        let bytes = std::fs::read(&doc).unwrap();
+        let modified = std::fs::metadata(&doc).unwrap().modified().unwrap();
+
+        let centre = 450.0;
+        shown.gallery.share_button = Rect::from_center_size(pos2(centre, 30.0), vec2(90.0, 35.0));
+        let row_height =
+            ((550.0_f32 - 69.0 - 65.0 - (SHARE_ROWS.len() as f32 - 1.0)) / SHARE_ROWS.len() as f32).clamp(26.0, 40.0);
+        let at = |format| {
+            let row = SHARE_ROWS.iter().position(|r| matches!(r, ShareRow::Still(f) if *f == format)).unwrap();
+            pos2(centre, 69.0 + 55.0 + (row_height + 1.0) * row as f32 + row_height * 0.5)
+        };
+        let choose = |shown: &mut Shown, point: Pos2| {
+            assert!(shown.frame(Vec::new()).is_none());
+            assert!(shown.frame(vec![Event::PointerMoved(point)]).is_none());
+            assert!(shown.frame(Vec::new()).is_none());
+            assert!(shown.frame(vec![Shown::button(point, true)]).is_none());
+            shown.frame(vec![Shown::button(point, false)])
+        };
+        let ora = at(crate::files::Format::Ora);
+        SHARE_SOURCE_CHECKS.with(|checks| checks.set(0));
+        shown.gallery.begin_share(vec![original.clone()], None, "One".into());
+        let share = shown.gallery.sharing.as_ref().unwrap();
+        assert!(!share.models);
+        let allocation = share.artworks.as_ptr();
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|checks| checks.get()), 1);
+        for _ in 0..8 {
+            assert!(shown.frame(Vec::new()).is_none());
+            assert_eq!(shown.gallery.sharing.as_ref().unwrap().artworks.as_ptr(), allocation);
+        }
+        assert_eq!(
+            SHARE_SOURCE_CHECKS.with(|checks| checks.get()),
+            1,
+            "passive native format frames must not inspect or clone the list"
+        );
+
+        // Same directory and exact artwork.json stamp, but a new model marker.
+        // No Gallery refresh was requested, so the final choice must recheck.
+        std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert_eq!(std::fs::metadata(&doc).unwrap().modified().unwrap(), modified);
+        assert!(choose(&mut shown, ora).is_none());
+        assert!(shown.gallery.sharing.is_none() && shown.gallery.share_notice_pending);
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|checks| checks.get()), 2);
+        shown.gallery.show_share_notice();
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+
+        // Reopening the exact same path must classify its current kind.
+        shown.gallery.begin_share(vec![original.clone()], None, "Model".into());
+        assert!(shown.gallery.sharing.as_ref().unwrap().models);
+        assert!(choose(&mut shown, ora).is_none(), "incompatible model ORA stays disabled");
+        shown.gallery.begin_share(vec![original.clone()], None, "Model".into());
+        std::fs::remove_file(&marker).unwrap();
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+        assert!(
+            shown.gallery.sharing.is_none() && shown.gallery.share_notice_pending,
+            "a known refresh cannot leave stale model eligibility"
+        );
+        shown.gallery.show_share_notice();
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+
+        // Ordinary source still works, including an unrelated equivalent
+        // Gallery refresh, and the owned Vec moves rather than being copied.
+        shown.gallery.begin_share(vec![original.clone()], None, "One".into());
+        let share = shown.gallery.sharing.as_ref().unwrap();
+        assert!(!share.models);
+        let allocation = share.artworks.as_ptr();
+        let checks = SHARE_SOURCE_CHECKS.with(|checks| checks.get());
+        shown.gallery.refresh();
+        assert!(shown.frame(Vec::new()).is_none());
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|work| work.get()), checks + 1);
+        assert_eq!(shown.gallery.sharing.as_ref().unwrap().artworks.as_ptr(), allocation);
+        let Some(Asked::Share(artworks, crate::files::Format::Ora)) = choose(&mut shown, ora) else {
+            panic!("current ordinary artwork did not dispatch")
+        };
+        assert_eq!(artworks.as_ptr(), allocation);
+        assert_eq!(artworks, vec![original.clone()]);
+
+        // Preserve both normal quality result and cancellation on the same
+        // operation, with its list moved exactly rather than rebuilt.
+        shown.gallery.begin_share(vec![original.clone()], None, "PDF good".into());
+        let allocation = shown.gallery.sharing.as_ref().unwrap().artworks.as_ptr();
+        assert!(choose(&mut shown, at(crate::files::Format::Pdf)).is_none());
+        shown.gallery.pdf_alert = crate::alert::Alert::default();
+        let Some(Asked::SharePdf(artworks, quality, group)) =
+            shown.gallery.pdf_share_answered(crate::alert::Answer::First)
+        else {
+            panic!("current PDF source refused")
+        };
+        assert_eq!((quality, group.as_str()), (60, "PDF good"));
+        assert_eq!(artworks.as_ptr(), allocation);
+        assert_eq!(artworks, vec![original.clone()]);
+        shown.gallery.begin_share(vec![original.clone()], None, "PDF cancel".into());
+        assert!(choose(&mut shown, at(crate::files::Format::Pdf)).is_none());
+        let checks = SHARE_SOURCE_CHECKS.with(|work| work.get());
+        shown.gallery.pdf_alert = crate::alert::Alert::default();
+        assert!(shown.gallery.pdf_share_answered(crate::alert::Answer::Cancel).is_none());
+        assert!(shown.gallery.pdf_for.is_none() && !shown.gallery.share_notice_pending);
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|work| work.get()), checks);
+
+        // Actual native PDF format click transfers exactly the same operation
+        // to its later quality prompt. A same-path replacement (even same
+        // bytes and mtime) cannot inherit that admitted source identity.
+        shown.gallery.begin_share(vec![original.clone()], None, "PDF".into());
+        let allocation = shown.gallery.sharing.as_ref().unwrap().artworks.as_ptr();
+        assert!(choose(&mut shown, at(crate::files::Format::Pdf)).is_none());
+        assert!(shown.gallery.sharing.is_none() && shown.gallery.pdf_alert.is_open());
+        assert_eq!(shown.gallery.pdf_for.as_ref().unwrap().artworks.as_ptr(), allocation);
+        let aside = root.join("retained-original");
+        std::fs::rename(&source, &aside).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(&doc, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
+        assert_eq!(std::fs::metadata(&doc).unwrap().modified().unwrap(), modified);
+        shown.gallery.pdf_alert = crate::alert::Alert::default();
+        assert!(shown.gallery.pdf_share_answered(crate::alert::Answer::Action).is_none());
+        assert!(shown.gallery.pdf_for.is_none() && shown.gallery.share_notice_pending);
+        assert_eq!(std::fs::read(aside.join("artwork.json")).unwrap(), bytes);
+        assert_eq!(std::fs::read(&doc).unwrap(), bytes);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn gallery_pinch_pair(at: Pos2, spacing: f32, phase: egui::TouchPhase) -> Vec<Event> {
+        let first = at - vec2(spacing * 0.5, 0.0);
+        // Match the native desktop adapter's events: first finger owns
+        // the synthetic primary pointer; the other sends only raw Touch.
+        let mut events = vec![Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos: first,
+            force: None,
+        }];
+        match phase {
+            egui::TouchPhase::Start => events.extend([Event::PointerMoved(first), Shown::button(first, true)]),
+            egui::TouchPhase::Move => events.push(Event::PointerMoved(first)),
+            egui::TouchPhase::End => events.extend([Shown::button(first, false), Event::PointerGone]),
+            egui::TouchPhase::Cancel => events.push(Event::PointerGone),
+        }
+        events.push(Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(2),
+            phase,
+            pos: at + vec2(spacing * 0.5, 0.0),
+            force: None,
+        });
+        events
+    }
+
+    fn expand_gallery_pinch(shown: &mut Shown, at: Pos2) {
+        assert!(shown.whole_asked(gallery_pinch_pair(at, 30.0, egui::TouchPhase::Start)).is_none());
+        for i in 1..=10 {
+            assert!(shown.whole_asked(gallery_pinch_pair(at, 30.0 + i as f32 * 5.0, egui::TouchPhase::Move)).is_none());
+        }
+        assert!(
+            shown.gallery.spreading.as_ref().is_some_and(|source| source.scale >= SPREAD_OPEN),
+            "the actual raw two-finger gesture must exceed the opening threshold"
+        );
+    }
+
+    fn settle_gallery_pinch(shown: &mut Shown, at: Pos2) {
+        assert!(shown.whole_asked(gallery_pinch_pair(at, 80.0, egui::TouchPhase::End)).is_none());
+        assert!(shown.gallery.swiped.is_none() && shown.gallery.renaming.is_none());
+        let (since, _, opens) = shown.gallery.spreading.as_mut().unwrap().let_go.as_mut().unwrap();
+        assert!(*opens, "actual gesture decided to open");
+        *since = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+    }
+
+    fn visible_gallery_picture(shown: &Shown, dir: &str) -> Rect {
+        shown
+            .gallery
+            .drawn_cells
+            .iter()
+            .find_map(|(entry, cell)| match entry {
+                GalleryEntry::Artwork { artwork } if artwork.dir == dir => {
+                    Some(Gallery::fitted(Gallery::thumb_box(*cell), artwork))
+                }
+                _ => None,
+            })
+            .expect("actual visible artwork picture")
+    }
+
+    #[test]
+    fn native_gallery_pinch_hits_visible_source_and_never_opens_a_missing_target_fallback() {
+        let (mut shown, stack, root) = with_a_stack("pinch-current-owner");
+        let store = Arc::clone(&shown.gallery.store);
+        for _ in 0..16 {
+            let dir = store.new_folder(Some(stack.clone()));
+            std::fs::write(
+                std::path::Path::new(&dir).join("artwork.json"),
+                r#"{"name":"Same","document":{"width":64,"height":32}}"#,
+            )
+            .unwrap();
+        }
+        shown.size = vec2(500.0, 420.0);
+        shown.gallery.stack = Some((stack.clone(), "Pair".into()));
+        shown.gallery.refresh();
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let first = entry_dir(&shown.gallery.entries[0]).to_owned();
+        let far = entry_dir(shown.gallery.entries.last().unwrap()).to_owned();
+        assert_ne!(first, far);
+        assert!(shown.gallery.pictures.contains_key(&first));
+        // Native grid scrolls far past the first artwork. Its cached picture
+        // rectangle persists (fault witness: recycle that old coordinate).
+        shown.gallery.earlier_copy_scroll = Some(far.clone());
+        for _ in 0..3 {
+            shown.whole(Vec::new());
+        }
+        assert!(!shown.gallery.drawn_cells.iter().any(|(entry, _)| entry_dir(entry) == first));
+        let picture = visible_gallery_picture(&shown, &far);
+        assert!(shown.gallery.pictures.contains_key(&first));
+        shown.gallery.pictures.insert(first.clone(), picture);
+        let at = picture.center();
+        // The old all-entry/pictures lookup would pick first, despite it
+        // being offscreen. Actual native pinch must pick far.
+        expand_gallery_pinch(&mut shown, at);
+        assert_eq!(shown.gallery.spreading.as_ref().unwrap().artwork.dir, far);
+        // A different container title is not a different admitted artwork.
+        store.rename_stack(stack.clone(), "Current pair".into());
+        shown.gallery.refresh();
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::Move));
+        assert_eq!(shown.gallery.spreading.as_ref().unwrap().artwork.dir, far);
+        settle_gallery_pinch(&mut shown, at);
+        shown.whole(Vec::new());
+        let (list, index, _, _) = shown.gallery.preview.as_ref().unwrap();
+        assert_eq!(list[*index].dir, far);
+        shown.whole(key_tap(egui::Key::Escape, egui::Modifiers::NONE));
+        assert!(shown.gallery.preview.is_none());
+
+        // Delete the held target after the actual successful gesture,
+        // before its settling frame, with no fresh listing requested.
+        let at = visible_gallery_picture(&shown, &far).center();
+        expand_gallery_pinch(&mut shown, at);
+        settle_gallery_pinch(&mut shown, at);
+        std::fs::remove_dir_all(&far).unwrap();
+        shown.whole(Vec::new());
+        assert!(
+            shown.gallery.preview.is_none() && shown.gallery.spreading.is_none(),
+            "a missing target must not open the first or another artwork"
+        );
+        assert!(std::path::Path::new(&first).join("artwork.json").is_file());
+        drop(shown);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_pinch_refuses_same_stamp_replacement_and_cancelled_touch_sequence() {
+        let (mut shown, stack, root) = with_a_stack("pinch-replacement-owner");
+        shown.gallery.stack = Some((stack.clone(), "Pair".into()));
+        shown.gallery.refresh();
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let target = entry_dir(&shown.gallery.entries[1]).to_owned();
+        let at = visible_gallery_picture(&shown, &target).center();
+        expand_gallery_pinch(&mut shown, at);
+        settle_gallery_pinch(&mut shown, at);
+        let doc = std::path::Path::new(&target).join("artwork.json");
+        let bytes = std::fs::read(&doc).unwrap();
+        let time = std::fs::metadata(&doc).unwrap().modified().unwrap();
+        let retained = root.join("retained-pinch-source");
+        std::fs::rename(&target, &retained).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(&doc, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&doc).unwrap().set_modified(time).unwrap();
+        assert_eq!(std::fs::metadata(&doc).unwrap().modified().unwrap(), time);
+        // Same path, title, data and timestamp is not the admitted folder.
+        shown.whole(Vec::new());
+        assert!(shown.gallery.preview.is_none() && shown.gallery.spreading.is_none());
+        assert_eq!(std::fs::read(retained.join("artwork.json")).unwrap(), bytes);
+        assert_eq!(std::fs::read(&doc).unwrap(), bytes);
+
+        shown.gallery.refresh();
+        shown.whole(Vec::new());
+        let at = visible_gallery_picture(&shown, &target).center();
+        expand_gallery_pinch(&mut shown, at);
+        // A known new artwork revision cancels the ongoing gesture before it
+        // can bind to the changed owner, without waiting for the final release.
+        shown.gallery.store.rename(target.clone(), "Changed title".into());
+        shown.gallery.refresh();
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::Move));
+        assert!(shown.gallery.spreading.is_none() && shown.gallery.spread_blocked);
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::End));
+        assert!(!shown.gallery.spread_blocked && shown.gallery.preview.is_none());
+
+        let at = visible_gallery_picture(&shown, &target).center();
+        expand_gallery_pinch(&mut shown, at);
+        let third = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(3),
+            phase,
+            pos: at + vec2(0.0, 16.0),
+            force: None,
+        };
+        shown.whole(vec![third(egui::TouchPhase::Start)]);
+        assert!(shown.gallery.spreading.is_none() && shown.gallery.spread_blocked);
+        shown.whole(vec![third(egui::TouchPhase::End)]);
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::Move));
+        assert!(
+            shown.gallery.spreading.is_none() && shown.gallery.spread_blocked,
+            "a continuing cancelled multi-touch sequence cannot begin another pinch"
+        );
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::End));
+        assert!(!shown.gallery.spread_blocked);
+        assert!(shown.gallery.preview.is_none());
+
+        // A fresh valid two-finger start is still accepted. Native cancelled
+        // ending is not interpreted as a willing release at the large spread.
+        expand_gallery_pinch(&mut shown, at);
+        shown.whole(gallery_pinch_pair(at, 80.0, egui::TouchPhase::Cancel));
+        shown.whole(Vec::new());
+        assert!(shown.gallery.preview.is_none() && shown.gallery.spreading.is_none());
+        assert!(!shown.gallery.spread_blocked);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
