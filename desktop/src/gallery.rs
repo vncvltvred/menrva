@@ -1204,6 +1204,16 @@ impl Gallery {
         }
     }
 
+    fn begin_selecting(&mut self) {
+        // A swipe owns ordinary Gallery actions, not a Select gesture.
+        // Retire it before the first picked cell, regardless of which
+        // entrance started Select. Its old animation may fade visually but
+        // has no interactive owner.
+        self.swiped = None;
+        self.selecting = true;
+        self.new_open = false;
+    }
+
     fn clear_picks(&mut self) {
         self.selecting = false;
         self.picked.clear();
@@ -1449,8 +1459,7 @@ impl Gallery {
         self.more_open = false;
         match action {
             GalleryAction::Select => {
-                self.selecting = true;
-                self.new_open = false;
+                self.begin_selecting();
                 None
             }
             GalleryAction::Import => Some(Asked::Import(self.folder())),
@@ -2034,8 +2043,7 @@ impl Gallery {
                         None
                     }
                     _ => {
-                        self.selecting = true;
-                        self.new_open = false;
+                        self.begin_selecting();
                         None
                     }
                 };
@@ -2448,6 +2456,9 @@ impl Gallery {
     /// Back from the stack open to the gallery, its artworks flying back into its cell.
     fn leave_stack(&mut self) {
         if let Some((dir, name)) = self.stack.take() {
+            // Back changes the owning direct listing. A child's ordinary
+            // swipe cannot dismiss a tap or block Finder in the parent.
+            self.swiped = None;
             let cells = std::mem::take(&mut self.drawn_cells);
             self.leaving_stack = Some(LeavingStack { dir, name, cells, since: Instant::now() });
         }
@@ -6018,6 +6029,117 @@ mod tests {
         };
         shown.gallery.locks = root.join("open");
         (shown, stack, root)
+    }
+
+    /// Enter the actual stack, settle its existing transition, and open an
+    /// ordinary swipe on A. Return the exact child owners, not positions.
+    fn swipe_child_for_mode_change(shown: &mut Shown, stack: &str) -> (String, String) {
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).map(|(_, c)| *c).unwrap();
+        shown.click(cell.center());
+        assert_eq!(shown.gallery.folder().as_deref(), Some(stack));
+        // Only advance the pre-existing native transition, not input state.
+        if let Some((_, since)) = shown.gallery.opening_stack.as_mut() {
+            *since = Instant::now() - Duration::from_secs(1);
+        }
+        shown.whole(Vec::new());
+        let child = |name| {
+            shown
+                .gallery
+                .entries
+                .iter()
+                .find_map(|e| match e {
+                    GalleryEntry::Artwork { artwork } if artwork.name == name => Some(artwork.dir.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (a, b) = (child("A"), child("B"));
+        let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == a).map(|(_, c)| *c).unwrap();
+        let distance = (cell.center().x - 8.0).min(120.0).max(30.0);
+        shown.drag(cell.center(), vec2(-distance, 0.0));
+        shown.settle();
+        assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
+        (a, b)
+    }
+
+    #[test]
+    fn native_gallery_select_from_header_and_more_retires_swipe_before_one_pick() {
+        for narrow in [false, true] {
+            let (mut shown, stack, root) =
+                with_a_stack(if narrow { "swipe-select-more" } else { "swipe-select-header" });
+            if narrow {
+                shown.size = vec2(400.0, 800.0);
+            }
+            let (a, b) = swipe_child_for_mode_change(&mut shown, &stack);
+            // Ordinary refresh of a surviving owner does not implicitly
+            // dismiss it or consume its action prematurely.
+            shown.gallery.refresh();
+            shown.whole(Vec::new());
+            assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
+            let click = |shown: &mut Shown, at: Pos2| {
+                assert!(shown.whole_asked(vec![Event::PointerMoved(at), Shown::button(at, true)]).is_none());
+                assert!(shown.whole_asked(vec![Shown::button(at, false)]).is_none());
+            };
+            if narrow {
+                let fit = shown.gallery.header_fit.as_ref().unwrap();
+                assert_eq!(fit.more.first(), Some(&GalleryAction::Select));
+                let more = shown.gallery.more_button.center();
+                click(&mut shown, more);
+                shown.whole(Vec::new());
+                assert!(shown.gallery.more_open);
+                let left = crate::panel::within(more.x - 125.0, 4.0, shown.size.x - 4.0 - 250.0);
+                click(&mut shown, pos2(left + 125.0, 57.0 + panel::ARROW_HEIGHT + 14.0 + 29.0 + 12.0 + 22.0));
+            } else {
+                let fit = shown.gallery.header_fit.as_ref().unwrap();
+                let mut left = fit.capsule_left;
+                let mut select = None;
+                for button in &fit.buttons {
+                    if button.action == GalleryAction::Select {
+                        select = Some(pos2(left + button.width / 2.0, 32.5));
+                        break;
+                    }
+                    left += button.width;
+                }
+                click(&mut shown, select.expect("actual Select header button"));
+            }
+            assert!(shown.gallery.selecting);
+            assert!(shown.gallery.swiped.is_none());
+            assert!(shown.gallery.picked.is_empty());
+            shown.whole(Vec::new());
+            let at =
+                shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == b).map(|(_, c)| c.center()).unwrap();
+            click(&mut shown, at);
+            assert_eq!(shown.gallery.picked, [b], "one deliberate pick, not a swallowed swipe dismissal");
+            assert!(shown.gallery.preview.is_none() && shown.gallery.sharing.is_none());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_gallery_stack_back_retires_child_swipe_and_first_eligible_finder_shortcut() {
+        let (mut shown, stack, root) = with_a_stack("swipe-stack-back");
+        let (a, _) = swipe_child_for_mode_change(&mut shown, &stack);
+        shown.whole(Vec::new());
+        assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
+        let back = pos2(40.0, 32.0);
+        assert!(shown.gallery.back.contains(back));
+        assert!(shown.whole_asked(vec![Event::PointerMoved(back), Shown::button(back, true)]).is_none());
+        assert!(shown.whole_asked(vec![Shown::button(back, false)]).is_none());
+        assert!(shown.gallery.stack.is_none());
+        assert!(shown.gallery.swiped.is_none(), "Back retires the child's direct swipe owner immediately");
+        // Finder intentionally remains gated during the actual stack flight.
+        if let Some(leaving) = shown.gallery.leaving_stack.as_mut() {
+            leaving.since = Instant::now() - Duration::from_secs(1);
+        }
+        shown.whole(Vec::new());
+        assert!(shown.gallery.leaving_stack.is_none());
+        assert!(shown.whole_asked(key_tap(egui::Key::F, egui::Modifiers::CTRL)).is_none());
+        assert!(shown.gallery.finder.is_open(), "first eligible Ctrl+F, no extra artwork tap");
+        shown.gallery.close_finder();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(target_os = "linux")]
