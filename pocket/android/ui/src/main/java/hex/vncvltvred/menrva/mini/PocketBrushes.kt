@@ -883,6 +883,37 @@ fun studioPages(rows: List<PluginBrushControl>): List<StudioPage> = if (rows.isE
 const val GRAIN_BEHAVIOR = "grain_behavior"
 
 /**
+ * The active part owns a taper gesture, not its Boolean part index (A can
+ * become B then A while a pointer is still held). Revoke before selecting
+ * another native part, even before Compose has replaced the old callback.
+ * Accessed by the Studio and its gesture callbacks on the UI thread.
+ */
+internal class TaperPartOwner {
+    var receipt by mutableStateOf(Any())
+        private set
+
+    fun current(held: Any): Boolean = receipt === held
+
+    fun revoke() {
+        receipt = Any()
+    }
+
+    fun changingPart(before: Boolean, requested: Boolean): Boolean {
+        if (before == requested) return false
+        revoke()
+        return true
+    }
+
+    /** Apply both linked writes in their original order; only a real change redraws. */
+    fun move(held: Any, start: Boolean, linked: Boolean, value: Float, write: (Boolean, Float) -> Boolean): Boolean {
+        if (!current(held)) return false
+        val firstChanged = if (start || linked) write(true, value) else false
+        val lastChanged = if ((!start || linked) && current(held)) write(false, value) else false
+        return firstChanged || lastChanged
+    }
+}
+
+/**
  * The brush studio, the whole screen: the drawing pad above with Cancel and Done at its top
  * right, the pages' icons down the left, the chosen page's settings below the pad.
  */
@@ -900,6 +931,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
     // a dual brush: which of its parts the pages show
     val dual = remember { session.studioIsDual() }
     var second by remember { mutableStateOf(session.studioShowsSecond()) }
+    val taperOwner = remember(session) { TaperPartOwner() }
     // a plugin's: Randomise beside Cancel, the brush's settings set at random
     val randomises = remember { studioRandomises(vm.plugins.plugins) }
     // the pages with the rows plugins add, as the studio opens
@@ -907,6 +939,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
     val keys = remember { studioKeys(pages) }
     val values = remember(tick) { keys.zip(session.studioSettings(keys)).toMap() }
     fun close(keep: Boolean) {
+        taperOwner.revoke()
         closed = true
         endStudio(session, vm.libraryAdding, keep, name, typedName.value)
         vm.open(null)
@@ -915,6 +948,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
     // closed by Back or another panel: kept, as Done keeps it (a brush just made, or its new name, too)
     DisposableEffect(Unit) {
         onDispose {
+            taperOwner.revoke()
             if (!closed) {
                 // (the canvas left with the studio open: its session may be closed)
                 runCatching { endStudio(session, vm.libraryAdding, true, name, typedName.value) }
@@ -961,8 +995,13 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
             Box(
                 Modifier.offset(PocketSize.StudioRailX, top + y).size(PocketSize.StudioBrushWidth, PocketSize.StudioBrushHeight).clip(SmoothCornerShape(8.dp))
                     .background(if (i == 0 || dual) c.row else c.row.copy(alpha = 0.5f)).clickable(enabled = dual) {
-                        session.studioShowSecond(i == 1)
-                        second = session.studioShowsSecond()
+                        val before = second
+                        val requested = i == 1
+                        val revoked = taperOwner.changingPart(before, requested)
+                        session.studioShowSecond(requested)
+                        val shown = session.studioShowsSecond()
+                        if (!revoked) taperOwner.changingPart(before, shown)
+                        second = shown
                         tick++
                     },
             ) {
@@ -971,7 +1010,7 @@ fun BrushStudio(vm: PocketViewModel, session: CanvasSession) {
             }
         }
         StudioRail(page, maxHeight, top) { page = it }
-        StudioPagePane(pages[page], maxWidth, maxHeight) { row -> StudioControl(vm, row, values, session, tick, typedName, { editing = it }) { tick++ } }
+        StudioPagePane(pages[page], maxWidth, maxHeight) { row -> StudioControl(vm, row, values, session, tick, taperOwner, typedName, { editing = it }) { tick++ } }
         // the line under the drawing pad, over the pages as they scroll
         Box(Modifier.offset(PocketSize.StudioPaneX, StudioDividerTop).width(maxWidth - PocketSize.StudioPaneX).height(1.dp).background(s.divider))
         editing?.let { kind -> SourceEditor(session, kind) { kept -> editing = null; if (kept) tick++ } }
@@ -1027,7 +1066,7 @@ fun StudioPagePane(page: StudioPage, screenWidth: Dp, screenHeight: Dp, control:
 }
 
 @Composable
-private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<String, Float>, session: CanvasSession, tick: Int, typedName: androidx.compose.runtime.MutableState<String>, edit: (SourceKind) -> Unit, changed: () -> Unit) {
+private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<String, Float>, session: CanvasSession, tick: Int, taperOwner: TaperPartOwner, typedName: androidx.compose.runtime.MutableState<String>, edit: (SourceKind) -> Unit, changed: () -> Unit) {
     val c = LocalPocketColors.current
     when (row) {
         is StudioRow.Slider -> {
@@ -1059,12 +1098,11 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
         is StudioRow.Label -> Text(row.label, Modifier.height(PocketSize.RowHeight).padding(top = 12.dp), color = c.title, fontSize = 17.sp, fontWeight = FontWeight.Bold)
         is StudioRow.TaperBar -> {
             val linked = (values[row.link] ?: 0f) >= 0.5f
-            TaperBarRow(values[row.start] ?: 0f, values[row.end] ?: 0f) { start, v ->
-                // Evaluate both linked writes in their original order, without short-circuiting
-                // the second. Only a real change asks for a new sample.
-                val firstChanged = if (start || linked) session.setStudioSettingChanged(row.start, v) else false
-                val lastChanged = if (!start || linked) session.setStudioSettingChanged(row.end, v) else false
-                if (firstChanged || lastChanged) changed()
+            TaperBarRow(values[row.start] ?: 0f, values[row.end] ?: 0f, taperOwner) { held, start, v ->
+                val moved = taperOwner.move(held, start, linked, v) { first, value ->
+                    session.setStudioSettingChanged(if (first) row.start else row.end, value)
+                }
+                if (moved) changed()
             }
         }
         StudioRow.About -> AboutBrush(vm, session, tick, typedName, changed)
@@ -1079,12 +1117,15 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
  * The taper bar: the band narrowing from each end's line to a point at the box's end, a handle on
  * each line. A drag takes the nearer handle once past the touch slop ([onChange]: the start's end
  * or not, its taper); linked, the other mirrors it. No bubble while dragging.
+ * The part receipt is captured with the gesture: another part cancels it,
+ * never continuing with the selected part's new coordinates or link setting.
  */
 @Composable
-private fun TaperBarRow(start: Float, end: Float, onChange: (Boolean, Float) -> Unit) {
+internal fun TaperBarRow(start: Float, end: Float, owner: TaperPartOwner, onChange: (Any, Boolean, Float) -> Unit) {
     val c = LocalPocketColors.current
     val t = TaperSize
     val width = stretched(t.Width, LocalWidthExtra.current)
+    val receipt = owner.receipt
     val now by androidx.compose.runtime.rememberUpdatedState(start to end)
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     val box = if (c.light) androidx.compose.ui.graphics.Color(0xFFEAEAEA) else TaperDark.Fill
@@ -1093,9 +1134,10 @@ private fun TaperBarRow(start: Float, end: Float, onChange: (Boolean, Float) -> 
     val dot = if (c.light) c.accent else TaperDark.Dot
     Box(Modifier.height(t.Row)) {
         androidx.compose.foundation.Canvas(
-            Modifier.offset(t.X, t.Top).size(width, t.Height).pointerInput(Unit) {
+            Modifier.offset(t.X, t.Top).size(width, t.Height).pointerInput(owner, receipt) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
+                    if (!owner.current(receipt)) return@awaitEachGesture
                     val (s0, e0) = now
                     val w = size.width.toFloat()
                     val startX = taperLineFromEnd(s0, width).toPx()
@@ -1105,13 +1147,13 @@ private fun TaperBarRow(start: Float, end: Float, onChange: (Boolean, Float) -> 
                     var past = false
                     while (true) {
                         val ev = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ev.pressed) break
+                        if (!ev.pressed || !owner.current(receipt)) break
                         val d = ev.position.x - down.position.x
                         if (!past && kotlin.math.abs(d) > slop) past = true
                         if (past) {
                             val moved = d - kotlin.math.sign(d) * slop
                             val x = if (grabStart) startX + moved else w - (endX + moved)
-                            change(grabStart, taperAt(x.toDp(), width))
+                            change(receipt, grabStart, taperAt(x.toDp(), width))
                             ev.consume()
                         }
                     }
