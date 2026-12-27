@@ -98,39 +98,69 @@ const val SOURCE_SIDE = 512
 
 /** The pressure curve: drag a node, touch elsewhere to add one, tap a node to take it away (the ends stay). */
 @Composable
-fun PressureCurveRow(session: CanvasSession, tick: Int, changed: () -> Unit) {
-    val c = LocalPocketColors.current
-    val points = remember(tick) { session.studioCurve().chunked(2).filter { it.size == 2 }.map { Offset(it[0], it[1]) } }
+internal fun PressureCurveRow(session: CanvasSession, tick: Int, owner: TaperPartOwner, changed: () -> Unit) {
+    val receipt = owner.receipt
+    fun read() = session.studioCurve().chunked(2).filter { it.size == 2 }.map { Offset(it[0], it[1]) }
+    val points = remember(session, receipt, tick) { read() }
     val samples = remember(points) { curveSamples(points.flatMap { listOf(it.x, it.y) }, 129u) }
+    PressureCurveGraph(points, samples, owner, ::read) { held, before, after ->
+        val moved = owner.moveCurve(held, before, after) { next ->
+            session.setStudioCurve(next.flatMap { listOf(it.x, it.y) })
+        }
+        if (moved) changed()
+    }
+}
+
+/** The graph's contact is tied to the part and displayed curve that received its first down. */
+@Composable
+internal fun PressureCurveGraph(
+    points: List<Offset>,
+    samples: List<Float>,
+    owner: TaperPartOwner,
+    read: () -> List<Offset>,
+    onChange: (Any, List<Offset>, List<Offset>) -> Unit,
+) {
+    val c = LocalPocketColors.current
+    val receipt = owner.receipt
     val pts by rememberUpdatedState(points)
-    val done by rememberUpdatedState(changed)
+    val current by rememberUpdatedState(read)
+    val change by rememberUpdatedState(onChange)
     // as tall as measured; across a wider phone it widens, its margins kept
     val extra = LocalWidthExtra.current
     val side = SourceSize.CurveSquare
     Box(Modifier.width(stretched(PocketSize.StudioRowWidth, extra)).height(SourceSize.CurveTop + side + SourceSize.CurveFoot)) {
         Canvas(
-            Modifier.offset(y = SourceSize.CurveTop).size(stretched(side, extra), side).pointerInput(Unit) {
+            Modifier.offset(y = SourceSize.CurveTop).size(stretched(side, extra), side).pointerInput(owner, receipt) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
+                    var list = pts
+                    if (!owner.admitsCurve(receipt, list, current)) return@awaitEachGesture
                     down.consume()
-                    if (pts.size < 2) return@awaitEachGesture
                     fun toCurve(p: Offset) = Offset((p.x / size.width).coerceIn(0f, 1f), (1f - p.y / size.height).coerceIn(0f, 1f))
                     val reach = SourceSize.Node.toPx() * 1.5f
-                    var list = pts.toMutableList()
                     var index = list.indexOfFirst { (Offset(it.x * size.width, (1f - it.y) * size.height) - down.position).getDistance() <= reach }
                     val added = index < 0
+                    fun send(next: List<Offset>) {
+                        change(receipt, list, next)
+                        list = next
+                    }
                     if (added) {
                         val at = toCurve(down.position)
-                        list.add(at)
-                        list.sortBy { it.x }
-                        index = list.indexOf(at)
-                        session.setStudioCurve(list.flatMap { listOf(it.x, it.y) })
-                        done()
+                        val next = (list + at).sortedBy { it.x }
+                        index = next.indexOf(at)
+                        send(next)
                     }
                     var moved = false
+                    var released = false
                     while (true) {
                         val ev = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ev.pressed) break
+                        if (!owner.current(receipt) || ev.isConsumed) break
+                        if (!ev.pressed) {
+                            released = ev.previousPressed
+                            if ((ev.position - down.position).getDistance() >= viewConfiguration.touchSlop) moved = true
+                            if (released) ev.consume()
+                            break
+                        }
                         if (!moved && (ev.position - down.position).getDistance() < viewConfiguration.touchSlop) continue
                         moved = true
                         val p = toCurve(ev.position)
@@ -142,15 +172,12 @@ fun PressureCurveRow(session: CanvasSession, tick: Int, changed: () -> Unit) {
                             list.size - 1 -> 1f
                             else -> p.x.coerceIn(lo, hi)
                         }
-                        list = list.toMutableList().also { it[index] = Offset(x, p.y) }
-                        session.setStudioCurve(list.flatMap { listOf(it.x, it.y) })
-                        done()
+                        send(list.toMutableList().also { it[index] = Offset(x, p.y) })
                         ev.consume()
                     }
-                    if (!moved && !added && index > 0 && index < list.size - 1) {
-                        list.removeAt(index)
-                        session.setStudioCurve(list.flatMap { listOf(it.x, it.y) })
-                        done()
+                    // A missing or consumed pointer is cancellation, never tap-to-delete.
+                    if (released && owner.current(receipt) && !moved && !added && index > 0 && index < list.size - 1) {
+                        send(list.toMutableList().also { it.removeAt(index) })
                     }
                 }
             },

@@ -883,9 +883,9 @@ fun studioPages(rows: List<PluginBrushControl>): List<StudioPage> = if (rows.isE
 const val GRAIN_BEHAVIOR = "grain_behavior"
 
 /**
- * The active part owns a taper gesture, not its Boolean part index (A can
- * become B then A while a pointer is still held). Revoke before selecting
- * another native part, even before Compose has replaced the old callback.
+ * The active part owns its taper and pressure-curve gestures, not its Boolean
+ * part index (A can become B then A while a pointer is still held). Revoke
+ * before changing the native part, even before Compose replaces the old callback.
  * Accessed by the Studio and its gesture callbacks on the UI thread.
  */
 internal class TaperPartOwner {
@@ -901,6 +901,17 @@ internal class TaperPartOwner {
     fun changingPart(before: Boolean, requested: Boolean): Boolean {
         if (before == requested) return false
         revoke()
+        return true
+    }
+
+    /** A first contact may only edit the curve it actually saw. */
+    fun admitsCurve(held: Any, shown: List<Offset>, read: () -> List<Offset>): Boolean =
+        current(held) && shown.size >= 2 && shown == read() && current(held)
+
+    /** Reject old contacts at the actual setter, even before a view has recomposed. */
+    fun moveCurve(held: Any, before: List<Offset>, after: List<Offset>, write: (List<Offset>) -> Unit): Boolean {
+        if (!current(held) || before == after) return false
+        write(after)
         return true
     }
 
@@ -958,7 +969,10 @@ internal fun BrushStudio(vm: PocketViewModel, session: CanvasSession, visit: Stu
             if (randomises) {
                 Box(
                     Modifier.padding(top = 2.dp).height(40.dp).clip(CircleShape).background(c.capsule)
-                        .clickable { if (session.studioRandomise()) tick++ }.padding(horizontal = 14.dp),
+                        .clickable {
+                            taperOwner.revoke()
+                            if (session.studioRandomise()) tick++
+                        }.padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text(tr("Randomize"), color = c.glyph, fontSize = 17.sp, maxLines = 1) }
                 Spacer(Modifier.width(9.dp))
@@ -997,7 +1011,10 @@ internal fun BrushStudio(vm: PocketViewModel, session: CanvasSession, visit: Stu
                 if (marked) Box(Modifier.size(PocketSize.StudioIndicator, PocketSize.StudioBrushHeight).background(c.accent))
             }
         }
-        StudioRail(page, maxHeight, top) { page = it }
+        StudioRail(page, maxHeight, top) {
+            if (page != it) taperOwner.revoke()
+            page = it
+        }
         StudioPagePane(pages[page], maxWidth, maxHeight) { row -> StudioControl(vm, row, values, session, tick, taperOwner, typedName, { editing = it }) { tick++ } }
         // the line under the drawing pad, over the pages as they scroll
         Box(Modifier.offset(PocketSize.StudioPaneX, StudioDividerTop).width(maxWidth - PocketSize.StudioPaneX).height(1.dp).background(s.divider))
@@ -1081,7 +1098,7 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
                 }
             }
         }
-        StudioRow.Curve -> PressureCurveRow(session, tick, changed)
+        StudioRow.Curve -> PressureCurveRow(session, tick, taperOwner, changed)
         is StudioRow.Source -> SourceRow(session, row.kind, row.label, tick) { edit(row.kind) }
         is StudioRow.Label -> Text(row.label, Modifier.height(PocketSize.RowHeight).padding(top = 12.dp), color = c.title, fontSize = 17.sp, fontWeight = FontWeight.Bold)
         is StudioRow.TaperBar -> {
@@ -1093,7 +1110,7 @@ private fun StudioControl(vm: PocketViewModel, row: StudioRow, values: Map<Strin
                 if (moved) changed()
             }
         }
-        StudioRow.About -> AboutBrush(vm, session, tick, typedName, changed)
+        StudioRow.About -> AboutBrush(vm, session, tick, taperOwner, typedName, changed)
         is StudioRow.Button -> Text(
             row.label, Modifier.width(stretched(PocketSize.StudioRowWidth, LocalWidthExtra.current)).height(PocketSize.RowHeight).clickable { row.act(session); changed() }.padding(top = 12.dp),
             color = c.accent, fontSize = 17.sp,
@@ -1173,7 +1190,7 @@ internal fun TaperBarRow(start: Float, end: Float, owner: TaperPartOwner, onChan
  * new reset point and Reset brush with when the reset point was made; each asks first.
  */
 @Composable
-private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, typedName: androidx.compose.runtime.MutableState<String>, changed: () -> Unit) {
+private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, owner: TaperPartOwner, typedName: androidx.compose.runtime.MutableState<String>, changed: () -> Unit) {
     val c = LocalPocketColors.current
     val a = AboutSize
     val extra = LocalWidthExtra.current
@@ -1224,7 +1241,11 @@ private fun AboutBrush(vm: PocketViewModel, session: CanvasSession, tick: Int, t
         val made = about.resetMade
         Column(
             Modifier.offset(x = a.CardX).size(stretched(a.CardWidth, extra), if (made != null) a.ResetTall else a.NewPoint).clip(shape).background(button).clickable {
-                vm.alert = AlertShown(tr("Reset this brush?"), tr("It goes back to its last reset point, or to how it came. You can't undo this."), tr("Reset")) { session.studioReset(); changed() }
+                vm.alert = AlertShown(tr("Reset this brush?"), tr("It goes back to its last reset point, or to how it came. You can't undo this."), tr("Reset")) {
+                    owner.revoke()
+                    session.studioReset()
+                    changed()
+                }
             }.padding(start = a.WordsX),
             verticalArrangement = Arrangement.Center,
         ) {
