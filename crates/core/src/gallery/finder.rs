@@ -275,12 +275,19 @@ pub struct FinderRow {
     pub modified_ms: i64,
     pub turns: u32,
     searchable: String,
+    // Byte boundary of the already lowercased visible title, before any
+    // appended raw-name alias. Both fields are owned by this immutable row.
+    sort_title_end: usize,
     identity: RowIdentity,
 }
 
 impl FinderRow {
     pub fn stack_title(&self) -> Option<&str> {
         self.identity.stack.as_ref().map(|stack| stack.title.as_str())
+    }
+
+    fn sort_title(&self) -> &str {
+        &self.searchable[..self.sort_title_end]
     }
 }
 
@@ -407,12 +414,17 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         }
         check_cancel(self.cancelled)?;
         // Keep the genuinely stored name searchable too (somebody may know an earlier export
-        // name), without exposing it as a new file identity or rewriting any manifest.
-        let searchable = if generated && title != raw {
-            format!("{} {}", title.to_lowercase(), raw.to_lowercase())
-        } else {
-            title.to_lowercase()
-        };
+        // name), without exposing it as a new file identity or rewriting any manifest. Sorting
+        // is only by the displayed title, not that search alias; reuse its lowercased prefix so
+        // comparisons need neither a second retained string nor allocations.
+        let mut searchable = title.to_lowercase();
+        let sort_title_end = searchable.len();
+        if generated && title != raw {
+            let alias = raw.to_lowercase();
+            searchable.reserve(1 + alias.len());
+            searchable.push(' ');
+            searchable.push_str(&alias);
+        }
         // Conservative retained-memory accounting: per row struct, Vec spare
         // capacity, strings, shared-stack payload (charged AGAIN for each row),
         // query index and sort scratch. A bounded cloned directory name is
@@ -435,6 +447,7 @@ impl<F: Fn() -> bool> Scan<'_, F> {
             modified_ms,
             turns: (header.turns.unwrap_or(0) % 4) as u32,
             searchable,
+            sort_title_end,
             identity: RowIdentity { directory: component.to_owned(), id, manifest, stack },
         })
     }
@@ -638,7 +651,9 @@ impl FinderIndex {
         match sort {
             FinderSort::GalleryOrder => {}
             FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(self.rows[i].modified_ms)),
-            FinderSort::Title => matches.sort_by(|&a, &b| self.rows[a].searchable.cmp(&self.rows[b].searchable)),
+            // Stable ordering keeps the snapshot's Gallery order among
+            // equal displayed (case-insensitive) titles, including those with aliases.
+            FinderSort::Title => matches.sort_by(|&a, &b| self.rows[a].sort_title().cmp(self.rows[b].sort_title())),
         }
         Ok(matches)
     }
@@ -944,6 +959,61 @@ mod tests {
     }
 
     #[test]
+    fn finder_title_sort_uses_displayed_title_not_localized_search_alias_and_keeps_stable_ties() {
+        let f = Fixture::new();
+        let english = crate::DEFAULT_NAME;
+        let catalog = crate::i18n::messages_for(&[crate::i18n::language_tag("zh-Hans")]);
+        let chinese = catalog[english];
+        assert_eq!(chinese, "未命名作品");
+        for (dir, raw, width) in [("generated-cjk", chinese, 8), ("generated-en", english, 16)] {
+            f.write(
+                &format!("{dir}/artwork.json"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "name":raw, "generated_untitled_name":raw,
+                    "document":{"width":width,"height":32}
+                }))
+                .unwrap(),
+            );
+        }
+        f.artwork("authored-cjk", chinese, 24);
+        f.artwork("authored-en", english, 32);
+        f.artwork("authored-case", &english.to_uppercase(), 40);
+        f.artwork("prefix-en", &format!("{english} suffix"), 48);
+        f.artwork("prefix-cjk", &format!("{chinese} 额外"), 56);
+        // U+0130 lowercases to i plus combining dot (three UTF-8 bytes,
+        // not the original two). A title prefix is measured after folding.
+        f.artwork("expanded", "İ", 64);
+        f.write(
+            "order.txt",
+            b"generated-cjk\ngenerated-en\nauthored-cjk\nauthored-en\nauthored-case\nprefix-en\nprefix-cjk\nexpanded\n",
+        );
+        let before = tree(&f.0);
+
+        for (untitled, expected, expected_raw_en, expected_raw_cjk) in [
+            (english, [64, 8, 16, 32, 40, 48, 24, 56], vec![8, 16, 32, 40, 48], vec![8, 24, 56]),
+            (chinese, [64, 32, 40, 48, 8, 16, 24, 56], vec![16, 32, 40, 48], vec![8, 16, 24, 56]),
+        ] {
+            let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, untitled).unwrap();
+            let widths = |query, sort| {
+                index.query(query, None, sort).unwrap().into_iter().map(|i| index.rows()[i].width).collect::<Vec<_>>()
+            };
+            assert_eq!(widths("", FinderSort::GalleryOrder), [8, 16, 24, 32, 40, 48, 56, 64]);
+            assert_eq!(widths("", FinderSort::Title), expected);
+
+            // Each locale continues to search both the actual stored
+            // alias and its displayed title, in the same Gallery order.
+            assert_eq!(widths(english, FinderSort::GalleryOrder), expected_raw_en);
+            assert_eq!(widths(chinese, FinderSort::GalleryOrder), expected_raw_cjk);
+            for (query, matched) in [(english, expected_raw_en), (chinese, expected_raw_cjk)] {
+                let sorted: Vec<_> = expected.into_iter().filter(|w| matched.contains(w)).collect();
+                assert_eq!(widths(query, FinderSort::Title), sorted);
+            }
+            assert_eq!(index.rows().last().unwrap().sort_title(), "i\u{307}");
+            assert_eq!(tree(&f.0), before);
+        }
+    }
+
+    #[test]
     fn finder_read_only_order_duplicates_and_query() {
         let f = Fixture::new();
         f.artwork("a", "Duplicate", 8);
@@ -1071,13 +1141,16 @@ mod tests {
         // relative identity. No enormous fixture or repeated filesystem scan.
         let manifest = exact.identity.manifest;
         for n in 0..10_000 {
+            let searchable = format!("book {n}");
+            let sort_title_end = searchable.len();
             index.rows.push(FinderRow {
                 title: format!("Book {n}"),
                 width: 1,
                 height: 1,
                 modified_ms: 0,
                 turns: 0,
-                searchable: format!("book {n}"),
+                searchable,
+                sort_title_end,
                 identity: RowIdentity {
                     directory: format!("not-found-{n}"),
                     id: Identity(0, 0),
