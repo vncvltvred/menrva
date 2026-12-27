@@ -5,6 +5,8 @@
 //! environment shows, the exposure, and which environment lights the model. Also the environments
 //! themselves (our own panoramas, bundled with the Android app) a model is lit by.
 
+mod diagnostic;
+
 use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
@@ -515,6 +517,7 @@ impl LightingStudio {
                 let mut child = ui.new_child(UiBuilder::new().max_rect(list));
                 ScrollArea::vertical().id_salt("environments").show(&mut child, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    let _ = diagnostic::show(ui, session);
                     let chosen = session.model_environment();
                     let n = ENVIRONMENTS.len();
                     let (whole, _) =

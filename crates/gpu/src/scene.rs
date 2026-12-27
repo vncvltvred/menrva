@@ -1403,6 +1403,32 @@ impl MeshView {
         self.lighting = lighting;
     }
 
+    /// Relative diffuse environment light at six camera-facing plane normals
+    /// (+X, -X, +Y, -Y, +Z, -Z). Read the applied coefficients, using the same
+    /// transform as the mesh shader. No point lights, reflectance, exposure or
+    /// GPU drawing/readback. Refuse invalid inputs rather than report black.
+    pub fn environment_diffuse_axes(&self, turn: [f32; 4]) -> Option<[[f32; 3]; 6]> {
+        let sh = self.lighting.sh.map(|c| [c[0], c[1], c[2]]);
+        let length = turn.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        // These directions share the actual unit quaternion used in rendering.
+        if !length.is_finite() || (length - 1.0).abs() > 1e-4 {
+            return None;
+        }
+        // A deliberately conservative finite bound for all nine basis terms,
+        // so even a malformed/extreme SH record cannot overflow before the
+        // shared irradiance evaluator's nonnegative clamp.
+        if (0..3).any(|c| {
+            let bound = sh.iter().map(|v| f64::from(v[c]).abs()).sum::<f64>() * 2.0;
+            !bound.is_finite() || bound > f64::from(f32::MAX)
+        }) {
+            return None;
+        }
+        let rows = environment_turn_rows(turn);
+        let axes = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.], [0., 0., 1.], [0., 0., -1.]];
+        let values = axes.map(|axis| menrva_engine::environment::irradiance(&sh, rows.map(|row| dot(row, axis))));
+        values.iter().flatten().all(|v| v.is_finite()).then_some(values)
+    }
+
     /// How bright the light is taken (1 as it is).
     pub fn set_exposure(&mut self, exposure: f32) {
         if exposure.is_finite() {
@@ -1731,7 +1757,7 @@ impl MeshView {
             convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
             counts: [shown as f32, 0.0, 0.0, 0.0],
             turn: {
-                let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| rotate_by(turn, axis));
+                let [x, y, z] = environment_turn_rows(turn);
                 [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0]]
             },
         };
@@ -4018,6 +4044,11 @@ fn quaternion_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 fn normalized_quaternion(q: [f32; 4]) -> [f32; 4] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if n > 1e-12 && n.is_finite() { q.map(|v| v / n) } else { UNTURNED }
+}
+
+/// Rows taking the camera's directions into the environment in the shader.
+fn environment_turn_rows(turn: [f32; 4]) -> [[f32; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| rotate_by(turn, axis))
 }
 
 /// `v` turned by unit quaternion `q`.

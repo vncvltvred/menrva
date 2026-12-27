@@ -558,9 +558,9 @@ pub use run_ends::{
 };
 pub use scene3d::{
     ModelActiveLayerThumbnailRead, ModelActiveLayerThumbnailSource, ModelChannelThumbnailSource,
-    ModelChannelThumbnailVersion, ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo,
-    Turntable, gallery_share_model_kind, holds_model, model_warning_name, share_model_artwork, unpack_model_artwork,
-    zip_model_name,
+    ModelChannelThumbnailVersion, ModelEnvironmentCompass, ModelEnvironmentCompassUnavailable, ModelFile, ModelInfo,
+    ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, gallery_share_model_kind, holds_model,
+    model_warning_name, share_model_artwork, unpack_model_artwork, zip_model_name,
 };
 pub use scroll::{
     ScrollMotion, ScrollSample, scroll_coast_at, scroll_coast_velocity, scroll_drag, scroll_drag_velocity,

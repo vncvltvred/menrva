@@ -220,7 +220,94 @@ fn tint_obj_diffuse(picture: &mut image::RgbaImage, tint: [f32; 3]) {
     }
 }
 
+/// Why the environment compass has no current applied source to report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelEnvironmentCompassUnavailable {
+    NoModel,
+    AwaitingView,
+    AwaitingEnvironment,
+    EnvironmentNotApplied,
+    InvalidLight,
+}
+
+/// A read-only study of six camera-facing virtual white matte planes under
+/// the applied environment's diffuse light only. These are relative linear
+/// RGB values, not calibrated illuminance or measurements of the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelEnvironmentCompass {
+    pub environment_name: Option<String>,
+    pub studio_axes: bool,
+    /// The current exposure setting, separately from the unexposed samples.
+    pub exposure: f32,
+    /// Axis order: +X (right), -X (left), +Y (up), -Y (down), +Z (toward
+    /// viewer), -Z (away).
+    pub linear_rgb: [[f32; 3]; 6],
+    pub relative_y: [f64; 6],
+    /// Signed opposite-plane contrast; none for two zero-luminance planes.
+    pub opposite_contrast: [Option<f64>; 3],
+    /// Minimum/maximum among these six luminance samples, not global extrema.
+    pub six_plane_fill_ratio: Option<f64>,
+}
+
+impl ModelEnvironmentCompass {
+    fn from_axes(
+        environment_name: Option<String>,
+        studio_axes: bool,
+        exposure: f32,
+        linear_rgb: [[f32; 3]; 6],
+    ) -> Option<Self> {
+        if !exposure.is_finite() || exposure < 0.0 || linear_rgb.iter().flatten().any(|&c| !c.is_finite() || c < 0.0) {
+            return None;
+        }
+        // Relative linear sRGB luminance. f64 also admits unusually bright
+        // but finite linear-light samples without overflowing the ratios.
+        let relative_y =
+            linear_rgb.map(|[r, g, b]| 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b));
+        let opposite_contrast = std::array::from_fn(|i| {
+            let (a, b) = (relative_y[2 * i], relative_y[2 * i + 1]);
+            (a + b > 0.0).then(|| (a - b) / (a + b))
+        });
+        let min = relative_y.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = relative_y.iter().copied().fold(0.0, f64::max);
+        let six_plane_fill_ratio = (max > 0.0).then(|| min / max);
+        Some(Self {
+            environment_name,
+            studio_axes,
+            exposure,
+            linear_rgb,
+            relative_y,
+            opposite_contrast,
+            six_plane_fill_ratio,
+        })
+    }
+}
+
 impl CanvasSession {
+    /// Rust-only read of the applied environment. Do not infer it from a
+    /// selected name, force a prefilter or capture a frame on demand.
+    pub fn model_environment_compass(&self) -> Result<ModelEnvironmentCompass, ModelEnvironmentCompassUnavailable> {
+        use ModelEnvironmentCompassUnavailable as Error;
+        let st = self.shared.lock();
+        let scene = st.scene.as_ref().ok_or(Error::NoModel)?;
+        if scene.environment.is_some() {
+            return Err(Error::AwaitingEnvironment);
+        }
+        // A saved environment name is not yet the applied panorama when the
+        // model reopens; the platform must load its actual source first.
+        if scene.environment_name.is_some() && !scene.lit {
+            return Err(Error::EnvironmentNotApplied);
+        }
+        let view = scene.view.as_ref().ok_or(Error::AwaitingView)?;
+        let turn = if scene.studio_open {
+            scene.studio_orbit().ok_or(Error::AwaitingView)?.rotation
+        } else {
+            scene.light_turn.unwrap_or([0.0, 0.0, 0.0, 1.0])
+        };
+        let rgb = view.environment_diffuse_axes(turn).ok_or(Error::InvalidLight)?;
+        ModelEnvironmentCompass::from_axes(scene.environment_name.clone(), scene.studio_open, scene.exposure, rgb)
+            .ok_or(Error::InvalidLight)
+    }
+
     /// Bounded read-only UV diagnostic of the actual selected texture set.
     /// This is a Rust desktop report, not a new file format or channel owner.
     pub fn model_uv_diagnostic(
@@ -6484,6 +6571,186 @@ mod tests {
         let only = vec![file("whatever.mtl", mtl), file("rough.png", b"rough")];
         let s = CanvasSession::open_model(obj.into(), "cube.obj".into(), only, "Cube".into(), 64).unwrap();
         assert_eq!(s.model_texture_files().len(), 1);
+    }
+
+    #[test]
+    fn environment_compass_metrics_are_finite_relative_six_plane_values() {
+        use super::ModelEnvironmentCompass;
+        let values = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3], [0.5; 3], [1.; 3]];
+        let report = ModelEnvironmentCompass::from_axes(Some("Known".into()), true, 0.0, values).unwrap();
+        assert_eq!(report.linear_rgb, values);
+        assert_eq!(report.exposure, 0.0);
+        for (got, want) in report.relative_y.into_iter().zip([0.2126, 0.7152, 0.0722, 0., 0.5, 1.]) {
+            assert!((got - want).abs() < 1e-12);
+        }
+        let expected = [(0.2126 - 0.7152) / (0.2126 + 0.7152), 1., -1. / 3.];
+        for (got, want) in report.opposite_contrast.into_iter().zip(expected) {
+            assert!((got.unwrap() - want).abs() < 1e-12);
+        }
+        assert_eq!(report.six_plane_fill_ratio, Some(0.0));
+
+        let black = ModelEnvironmentCompass::from_axes(None, false, 5.0, [[0.; 3]; 6]).unwrap();
+        assert_eq!(black.opposite_contrast, [None; 3]);
+        assert_eq!(black.six_plane_fill_ratio, None);
+        let bright = ModelEnvironmentCompass::from_axes(None, false, 5.0, [[f32::MAX; 3]; 6]).unwrap();
+        assert!(bright.relative_y.iter().all(|y| y.is_finite() && *y > 0.0));
+        assert_eq!(bright.opposite_contrast, [Some(0.); 3]);
+        assert_eq!(bright.six_plane_fill_ratio, Some(1.));
+        for invalid in [f32::NAN, f32::INFINITY, -0.001] {
+            assert!(ModelEnvironmentCompass::from_axes(None, false, 1.0, [[invalid; 3]; 6]).is_none());
+            assert!(ModelEnvironmentCompass::from_axes(None, false, invalid, [[1.; 3]; 6]).is_none());
+        }
+    }
+
+    #[test]
+    fn actual_model_environment_compass_reads_applied_source_and_camera_without_editing_art() {
+        use super::ModelEnvironmentCompassUnavailable as Error;
+        use menrva_engine::environment::{Equirect, irradiance, read_hdr, write_hdr};
+        use std::f32::consts::PI;
+        let no_model = CanvasSession::new(16, 16);
+        assert_eq!(no_model.model_environment_compass(), Err(Error::NoModel));
+
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Compass".into(), 64).unwrap();
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingView));
+        let (width, height) = (32, 16);
+        let pixels = (0..width * height)
+            .map(|i| {
+                let theta = (i / width) as f32 + 0.5;
+                let theta = theta / height as f32 * PI;
+                let phi = ((i % width) as f32 + 0.5) / width as f32 * (2.0 * PI) - PI;
+                let [x, y, z] = [theta.sin() * phi.sin(), theta.cos(), -theta.sin() * phi.cos()];
+                [0.4 + 0.3 * x, 0.5 + 0.2 * y, 0.6 + 0.25 * z]
+            })
+            .collect();
+        let hdr = write_hdr(&Equirect { width, height, pixels });
+        let source = read_hdr(&hdr).unwrap().at_most(1024).irradiance_sh();
+        let name = "asymmetric".to_owned();
+        assert!(s.set_model_environment(name.clone(), hdr));
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingEnvironment));
+        assert!(s.set_model_texture(0, 0, [44u8, 55, 66, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [93u8, 93, 93, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE ENVIRONMENT COMPASS GPU (pending source receipt passed)");
+        }
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingEnvironment));
+        frame(&s, 200);
+        s.set_model_channel(1);
+        let first_pixels = s.model_pixels().unwrap().pixels;
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                st.revision,
+                scene.current,
+                scene.channel,
+                st.color,
+                st.doc.layer_panel_choices(),
+                canvas.id(),
+                canvas.steps_made(),
+                canvas.undo_step(),
+                canvas.redo_step(),
+                scene.lights.clone(),
+                scene.light_turn,
+                scene.studio,
+            )
+        };
+        let report = || {
+            let before = owner();
+            let r = s.model_environment_compass().unwrap();
+            assert_eq!(owner(), before, "read-only study never mutates a model owner");
+            r
+        };
+        let first = report();
+        assert_eq!(first.environment_name.as_deref(), Some(name.as_str()));
+        assert!(!first.studio_axes);
+        let axes = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.], [0., 0., 1.], [0., 0., -1.]];
+        assert_eq!(first.linear_rgb, axes.map(|n| irradiance(&source, n)));
+        // For a continuous linear directional environment the cosine
+        // convolution simply attenuates its first-order slope by 2/3.
+        // The actual finite HDR sampling and RGBE quantization account for
+        // the small difference from these independent analytic values.
+        let analytic = axes.map(|[x, y, z]| [0.4 + 0.2 * x, 0.5 + (0.4 / 3.0) * y, 0.6 + (0.5 / 3.0) * z]);
+        for (actual, expected) in first.linear_rgb.iter().flatten().zip(analytic.iter().flatten()) {
+            assert!((actual - expected).abs() < 0.02, "relative axis {actual}, want {expected}");
+        }
+        assert!(first.opposite_contrast.into_iter().all(|v| v.unwrap() > 0.0));
+        let min = first.relative_y.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = first.relative_y.iter().copied().fold(0.0, f64::max);
+        assert_eq!(first.six_plane_fill_ratio, Some(min / max));
+
+        // Exposure and point lights are separate; the source is not
+        // recomputed for a display setting or an unrelated model turn.
+        s.set_model_exposure(0.0);
+        s.set_model_lights(Vec::new());
+        s.turn_model(-25.0, 0.0);
+        let unexposed = report();
+        assert_eq!(unexposed.exposure, 0.);
+        assert_eq!(unexposed.linear_rgb, first.linear_rgb);
+        assert_eq!(unexposed.opposite_contrast, first.opposite_contrast);
+        s.set_model_exposure(1.5);
+        assert_eq!(report().exposure, 1.5);
+
+        // Force a known orientation at the authoritative scene, before
+        // another frame can copy it into the view. A +90 degree yaw of the
+        // shader's lighting turn maps camera +X to environment +Z, camera
+        // +Z to environment -X (inverse basis). Studio uses its own orbit.
+        s.shared.lock().scene.as_mut().unwrap().light_turn = Some(Orbit::rotation_of(PI / 2.0, 0.0));
+        let turned = report();
+        for (i, prior) in [4, 5, 2, 3, 1, 0].into_iter().enumerate() {
+            for (actual, expected) in turned.linear_rgb[i].iter().zip(first.linear_rgb[prior]) {
+                assert!((actual - expected).abs() < 2e-6);
+            }
+        }
+        s.set_lighting_studio(true);
+        let studio = report();
+        assert!(studio.studio_axes);
+        assert_eq!(studio.linear_rgb, turned.linear_rgb);
+        s.studio_turn(32.0, 18.0);
+        let moved = report();
+        assert!(moved.studio_axes);
+        assert_ne!(moved.linear_rgb, studio.linear_rgb);
+        s.put_back_light_turn();
+        assert_eq!(report().linear_rgb, turned.linear_rgb);
+        s.set_lighting_studio(false);
+        assert!(!report().studio_axes);
+
+        // Same name, different bytes: never label an old applied panorama
+        // as the replacement while the GPU has not received it.
+        assert!(s.set_model_environment(name.clone(), write_hdr(&Equirect::uniform([0.; 3]))));
+        assert_eq!(s.model_environment(), Some(name.clone()));
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingEnvironment));
+        frame(&s, 200);
+        let black = report();
+        assert_eq!(black.environment_name, Some(name.clone()));
+        assert_eq!(black.linear_rgb, [[0.; 3]; 6]);
+        assert_eq!(black.opposite_contrast, [None; 3]);
+        assert_eq!(black.six_plane_fill_ratio, None);
+        assert!(!s.set_model_environment("invalid".into(), b"not an HDR".to_vec()));
+        assert_eq!(report(), black);
+        assert_eq!(s.model_pixels().unwrap().pixels, first_pixels);
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-environment-compass-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved").to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let again = CanvasSession::open(path).unwrap();
+        assert_eq!(again.model_environment(), Some(name));
+        assert_eq!(again.model_environment_compass(), Err(Error::EnvironmentNotApplied));
+        eprintln!(
+            "ACTUAL ENVIRONMENT COMPASS NATIVE EXECUTED: source custody, camera axes, pending, exposure, saved name"
+        );
     }
 
     #[test]
