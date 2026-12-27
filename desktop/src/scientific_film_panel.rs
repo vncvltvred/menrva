@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod curvature;
 use curvature::CurvaturePanel;
+mod cyanotype_curve;
+use cyanotype_curve::CyanotypeCurvePanel;
 mod directional_gloss;
 use directional_gloss::DirectionalGlossPanel;
 mod drying_skin;
@@ -49,9 +51,10 @@ enum Page {
     DryingSkin,
     RimDeposit,
     KendallPeel,
+    CyanotypeCurve,
 }
 impl Page {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -68,6 +71,7 @@ impl Page {
         Self::DryingSkin,
         Self::RimDeposit,
         Self::KendallPeel,
+        Self::CyanotypeCurve,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -87,6 +91,7 @@ impl Page {
             Self::DryingSkin => tr("Drying skin"),
             Self::RimDeposit => tr("Evaporative rim"),
             Self::KendallPeel => tr("Flexible strip adhesion"),
+            Self::CyanotypeCurve => tr("Cyanotype tonal response"),
         }
     }
 }
@@ -114,6 +119,7 @@ pub(crate) struct FilmPanel {
     drying_skin: DryingSkinPanel,
     rim_deposit: RimDepositPanel,
     kendall_peel: KendallPeelPanel,
+    cyanotype_curve: CyanotypeCurvePanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -145,6 +151,7 @@ impl Default for FilmPanel {
             drying_skin: DryingSkinPanel::default(),
             rim_deposit: RimDepositPanel::default(),
             kendall_peel: KendallPeelPanel::default(),
+            cyanotype_curve: CyanotypeCurvePanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -184,10 +191,12 @@ impl FilmPanel {
                 // virtual example. Only its own clear action removes it.
                 let specimen = std::mem::take(&mut self.specimen_bending);
                 let peel = std::mem::take(&mut self.kendall_peel);
+                let tonal = std::mem::take(&mut self.cyanotype_curve);
                 *self = Self::default();
                 self.page = page;
                 self.specimen_bending = specimen;
                 self.kendall_peel = peel;
+                self.cyanotype_curve = tonal;
             }
         });
         ui.separator();
@@ -208,6 +217,7 @@ impl FilmPanel {
             Page::DryingSkin => self.drying_skin.show(ui),
             Page::RimDeposit => self.rim_deposit.show(ui),
             Page::KendallPeel => self.kendall_peel.show(ui),
+            Page::CyanotypeCurve => self.cyanotype_curve.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -618,7 +628,17 @@ mod tests {
         let peel_after = panel.kendall_peel.evidence();
         assert_ne!(peel_after, peel_before);
         assert!(peel_after.1.is_some());
+        let tonal_before = panel.cyanotype_curve.evidence();
+        page(&mut panel, Page::CyanotypeCurve, &mut frame);
+        let at = panel.cyanotype_curve.button_rect(0).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let at = panel.cyanotype_curve.button_rect(2).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let tonal_after = panel.cyanotype_curve.evidence();
+        assert_ne!(tonal_after, tonal_before);
+        assert!(tonal_after.1.is_some());
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.cyanotype_curve.evidence(), tonal_after);
         assert_eq!(panel.kendall_peel.evidence(), peel_after);
         assert_eq!(panel.rim_deposit.evidence(), rim_after);
         assert_eq!(panel.drying_skin.evidence(), drying_after);
@@ -638,6 +658,11 @@ mod tests {
         assert_eq!(panel.drying_skin.evidence(), drying_before, "detached drying resets with other examples");
         assert_eq!(panel.rim_deposit.evidence(), rim_before, "detached rim study resets with other examples");
         assert_eq!(panel.kendall_peel.evidence(), peel_after, "virtual-example reset is not dimensional peel clear");
+        assert_eq!(
+            panel.cyanotype_curve.evidence(),
+            tonal_after,
+            "virtual-example reset is not local tonal study clear"
+        );
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);

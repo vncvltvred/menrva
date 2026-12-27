@@ -6,6 +6,8 @@ use std::fmt;
 
 /// Detached closed-grid curvature-energy relaxation experiment.
 pub mod curvature;
+/// Detached local characteristic curve from declared relative exposure/density pairs.
+pub mod cyanotype_curve;
 /// Detached directional brushstroke highlight and virtual energy envelope.
 pub mod directional_gloss;
 /// Detached evaporation-induced concentration and local mobility study.
