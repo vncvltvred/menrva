@@ -371,6 +371,9 @@ pub struct Gallery {
     /// artworks shown one at a time (and which), and the alert asking before they are deleted.
     selecting: bool,
     picked: Vec<String>,
+    // Retained select-time owner for a whole-stack merge. A visual refresh
+    // must not replace it with newly published children.
+    stack_picks: HashMap<String, menrva_core::GalleryStackPick>,
     more_open: bool,
     preview: Option<(Vec<GalleryArtwork>, usize, bool, f32)>,
     /// The animation of the artwork shown in Preview, by its folder.
@@ -642,6 +645,7 @@ impl Gallery {
             screen_px: (1920, 1080),
             selecting: false,
             picked: Vec::new(),
+            stack_picks: HashMap::new(),
             more_open: false,
             preview: None,
             played: None,
@@ -766,6 +770,9 @@ impl Gallery {
                 present
             };
             self.picked.retain(|dir| present.contains(dir.as_str()));
+            self.stack_picks.retain(|dir, _| present.contains(dir.as_str()));
+        } else {
+            self.stack_picks.clear();
         }
         self.entries = Arc::new(entries);
         self.entry_stamps = gallery_entry_stamps(&self.entries);
@@ -1081,20 +1088,41 @@ impl Gallery {
         }
     }
 
-    /// Selecting, a tap on the artwork or stack in `dir` picks it, or lets it go.
-    fn toggle_pick(&mut self, dir: &str) {
+    /// Selecting, a tap on the actual drawn row picks it, or lets it go.
+    fn toggle_pick(&mut self, entry: &GalleryEntry) {
+        let dir = entry_dir(entry);
         if let Some(at) = self.picked.iter().position(|d| d == dir) {
             self.picked.remove(at);
+            self.stack_picks.remove(dir);
         } else {
             self.picked.push(dir.to_owned());
+            if let Some(receipt) = self.store.capture_stack_pick(entry) {
+                self.stack_picks.insert(dir.to_owned(), receipt);
+            }
         }
     }
 
-    fn end_selecting(&mut self) {
+    fn clear_picks(&mut self) {
         self.selecting = false;
         self.picked.clear();
+        self.stack_picks.clear();
         self.more_open = false;
+    }
+
+    fn end_selecting(&mut self) {
+        self.clear_picks();
         self.refresh();
+    }
+
+    fn refused_stack_pick(&mut self) {
+        // No ordinary maintaining list on this refused merge: show the
+        // latest published root rows observationally, leaving the actual
+        // source stack, saved order and copies untouched. The user chooses
+        // again after reviewing the new membership.
+        self.clear_picks();
+        self.publish_entries(ArtworkStore::for_reading(self.store.root()).list(self.folder()));
+        self.elsewhere_alert.tell(tr("Stack selection changed"),
+            tr("The selected artworks or stack contents could not be verified. Nothing was stacked. Review the Gallery and select again."), None);
     }
 
     /// Whether `action` can act on what is picked now.
@@ -1120,8 +1148,12 @@ impl Gallery {
                 if dirs.len() < all {
                     return;
                 }
-                self.store.stack_picked(dirs);
-                self.end_selecting();
+                let reviewed: Vec<_> = dirs.iter().filter_map(|dir| self.stack_picks.get(dir)).collect();
+                if self.store.stack_picked_reviewed(dirs, &reviewed).is_some() {
+                    self.end_selecting();
+                } else {
+                    self.refused_stack_pick();
+                }
             }
             SelectAction::Preview => {
                 self.more_open = false;
@@ -2048,7 +2080,7 @@ impl Gallery {
                                 self.renaming = Some((artwork.clone(), initial.clone(), false, initial));
                                 self.renaming_stack = None;
                             } else if tapped && self.selecting {
-                                self.toggle_pick(&artwork.dir);
+                                self.toggle_pick(entry);
                             } else if tapped {
                                 asked = Some(Asked::Open(artwork.dir.clone()));
                             }
@@ -2097,7 +2129,7 @@ impl Gallery {
                                 self.renaming_stack = Some(dir.clone());
                             } else if tapped && self.selecting {
                                 // selecting, a tap picks it (or lets it go), as an artwork's
-                                self.toggle_pick(dir);
+                                self.toggle_pick(entry);
                             } else if tapped {
                                 self.stack = Some((dir.clone(), name.clone()));
                                 self.opening_stack = Some((cell, Instant::now()));
@@ -6151,6 +6183,140 @@ mod tests {
         assert_eq!(shown_now, ["Pair3"]);
         assert!(!shown.gallery.selecting);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn actual_earlier_copy_publication_does_not_expand_a_selected_stack_merge() {
+        use crate::alert::{Alert, Answer};
+        use std::path::Path;
+        let (mut shown, stack, root) = with_a_stack("selection-earlier-copy-worker");
+        let store = shown.gallery.store.clone();
+        let source = store.new_folder(Some(stack.clone()));
+        let source_path = Path::new(&source);
+        {
+            let s = menrva_core::CanvasSession::new(32, 32);
+            assert!(s.prepare_offscreen(), "actual native GPU required");
+            assert!(s.set_name("Earlier in stack".into()));
+            s.save(source.clone()).unwrap();
+        }
+        let old = std::fs::read(source_path.join("artwork.json")).unwrap();
+        {
+            let s = menrva_core::CanvasSession::open(source.clone()).unwrap();
+            assert!(s.prepare_offscreen());
+            assert!(s.set_name("Current in stack".into()));
+            s.save(source.clone()).unwrap();
+        }
+        let current = std::fs::read(source_path.join("artwork.json")).unwrap();
+        assert_eq!(std::fs::read(source_path.join("previous/artwork.json")).unwrap(), old);
+        let loose = store.new_folder(None);
+        let loose_bytes = br#"{"name":"Loose","document":{"width":64,"height":32}}"#;
+        std::fs::write(Path::new(&loose).join("artwork.json"), loose_bytes).unwrap();
+        store.move_entry(stack.clone(), 0, None);
+        store.move_entry(loose.clone(), 1, None);
+        shown.gallery.refresh();
+
+        // Authorize the real earlier-copy offer, then deliberately delay its
+        // worker's publication until both Gallery rows have been selected.
+        // This keeps the race deterministic, without fabricating the copy.
+        let offer = store.earlier_copy_offer(source.clone()).expect("actual earlier-copy offer");
+        let cell = |shown: &Shown, dir: &str| {
+            shown
+                .gallery
+                .drawn_cells
+                .iter()
+                .find(|(entry, _)| entry_dir(entry) == dir)
+                .map(|(_, cell)| cell.center())
+                .unwrap()
+        };
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        shown.click(cell(&shown, &stack));
+        shown.click(cell(&shown, &loose));
+        assert_eq!(shown.gallery.picked, [stack.clone(), loose.clone()]);
+        assert!(shown.gallery.stack_picks.contains_key(&stack), "actual stack-selection receipt");
+        let visible = Arc::clone(&shown.gallery.entries);
+
+        let worker = store.clone();
+        let original = source.clone();
+        shown.gallery.earlier_copy_job =
+            Some(EarlierCopyJob::Copying(std::thread::spawn(move || worker.copy_earlier_version(original, offer))));
+        let until = Instant::now() + Duration::from_secs(90);
+        while !shown.gallery.earlier_copy_job.as_ref().unwrap().finished() {
+            assert!(Instant::now() < until, "actual earlier-copy publication");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read = ArtworkStore::for_reading(store.root());
+        let copy = read
+            .list(Some(stack.clone()))
+            .into_iter()
+            .find_map(|entry| match entry {
+                GalleryEntry::Artwork { artwork } if artwork.display_name() == "Earlier in stack" => Some(artwork.dir),
+                _ => None,
+            })
+            .expect("worker published actual earlier version");
+        let copy_path = Path::new(&copy);
+        assert_eq!(std::fs::read(copy_path.join("artwork.json")).unwrap(), old);
+        shown.frame(Vec::new());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert!(shown.gallery.earlier_copy_job.is_some(), "success prompt waits for Select");
+        assert!(!shown.gallery.restore_alert.is_open());
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &visible), "old selection was not refreshed");
+
+        // An independent published listing may now include the copy while
+        // Select remains active. A visual refresh alone must not adopt it.
+        shown.gallery.publish_entries(read.list(None));
+        assert!(shown.gallery.selecting);
+        assert_eq!(shown.gallery.picked, [stack.clone(), loose.clone()]);
+        assert!(shown.gallery.stack_picks.contains_key(&stack));
+        assert!(shown.gallery.entries.iter().any(|entry| matches!(entry,
+            GalleryEntry::Stack { dir, artworks, .. } if dir == &stack && artworks.iter().any(|a| a.dir == copy))));
+        let root_order = std::fs::read(root.join("order.txt")).unwrap();
+        let stack_order = std::fs::read(Path::new(&stack).join("order.txt")).unwrap();
+        shown.gallery.act(SelectAction::Stack);
+        assert!(shown.gallery.elsewhere_alert.is_open(), "stale membership must be disclosed");
+        assert!(!shown.gallery.selecting && shown.gallery.picked.is_empty());
+        assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), root_order);
+        assert_eq!(std::fs::read(Path::new(&stack).join("order.txt")).unwrap(), stack_order);
+        assert_eq!(std::fs::read(Path::new(&loose).join("artwork.json")).unwrap().as_slice(), loose_bytes);
+        assert_eq!(std::fs::read(source_path.join("artwork.json")).unwrap(), current);
+        assert_eq!(std::fs::read(source_path.join("previous/artwork.json")).unwrap(), old);
+        assert_eq!(std::fs::read(copy_path.join("artwork.json")).unwrap(), old);
+        assert_eq!(read.list(None).len(), 2, "no rejected merge changed Gallery membership");
+
+        // Dismissing the refusal lets the actual earlier-copy completion
+        // appear. Show copy is still deliberate, never an automatic open.
+        shown.gallery.elsewhere_alert = Alert::default();
+        shown.frame(Vec::new());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(copy.as_str()));
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().action, "Show copy");
+        shown.gallery.restore_alert = Alert::default();
+        shown.gallery.restore_answered(Answer::Action);
+        assert_eq!(shown.gallery.folder(), Some(stack.clone()));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&copy));
+        assert!(shown.frame(Vec::new()).is_none());
+
+        // Return to the refreshed root and explicitly select the same rows
+        // again. The now-visible copy is part of the renewed stack receipt.
+        shown.gallery.leave_stack();
+        shown.gallery.leaving_stack = None;
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        shown.click(cell(&shown, &stack));
+        shown.click(cell(&shown, &loose));
+        assert_eq!(shown.gallery.picked, [stack.clone(), loose.clone()]);
+        assert!(shown.gallery.stack_picks.contains_key(&stack));
+        shown.gallery.act(SelectAction::Stack);
+        assert!(!shown.gallery.selecting && !shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(read.list(None).len(), 1);
+        assert_eq!(read.list(Some(stack.clone())).len(), 5);
+        assert!(!Path::new(&loose).exists());
+        let moved = Path::new(&stack).join(Path::new(&loose).file_name().unwrap());
+        assert_eq!(std::fs::read(moved.join("artwork.json")).unwrap().as_slice(), loose_bytes);
+        assert_eq!(std::fs::read(source_path.join("artwork.json")).unwrap(), current);
+        assert_eq!(std::fs::read(copy_path.join("artwork.json")).unwrap(), old);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1302,6 +1302,17 @@ impl DuplicateDir {
         self.verify_at(&self.path)
     }
 
+    fn same_owner(&self, other: &Self) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            self.path == other.path && self.key == other.key
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
     fn verify_at(&self, path: &Path) -> std::io::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.file_type().is_dir() {
@@ -3145,6 +3156,170 @@ impl ArtworkStore {
     }
 }
 
+// An explicit desktop stack pick names every displayed, published member.
+// Keep the exact directory owners alive until that choice is used or cleared.
+// In particular, never admit an earlier-copy publication into an older pick.
+pub struct GalleryStackPick {
+    root: DuplicateDir,
+    stack: DuplicateDir,
+    members: std::collections::BTreeMap<String, DuplicateDir>,
+}
+
+impl GalleryStackPick {
+    fn matches(&self, snapshot: &OrderSnapshot) -> bool {
+        self.root.same_owner(&snapshot.admission.root.pin)
+            && self.stack.same_owner(&snapshot.admission.dir().pin)
+            && self.root.verify().is_ok()
+            && self.stack.verify().is_ok()
+            && self.members.len() == snapshot.names.len()
+            && snapshot.names.iter().all(|name| self.members.get(name).is_some_and(|member| member.verify().is_ok()))
+            && snapshot.admission.still_matches(&snapshot.names, None).is_ok()
+    }
+
+    fn owns_source(&self, source: &GalleryMoveSource) -> bool {
+        self.stack.same_owner(&source.parent.pin)
+            && self.members.get(&name_of(&source.member.path)).is_some_and(|member| member.same_owner(&source.member))
+    }
+}
+
+impl ArtworkStore {
+    /// The exact stack as displayed when the user selected it. A partial or
+    /// physically newer set cannot be silently authorized by the old tile.
+    /// Only the explicit selection tap does this work, never a repaint.
+    pub fn capture_stack_pick(&self, picked: &GalleryEntry) -> Option<GalleryStackPick> {
+        let GalleryEntry::Stack { dir, artworks, .. } = picked else { return None };
+        let _keeping = keeping();
+        let stack = Path::new(dir);
+        if stack.parent() != Some(self.root.as_path()) {
+            return None;
+        }
+        let snapshot = self.order(stack)?;
+        if snapshot.names.len() != artworks.len() {
+            return None;
+        }
+        let mut members = std::collections::BTreeMap::new();
+        for artwork in artworks {
+            let path = Path::new(&artwork.dir);
+            if path.parent() != Some(stack) {
+                return None;
+            }
+            let member = DuplicateDir::capture(path).ok()?;
+            if self.published_artwork_at(&artwork.dir).as_ref() != Some(artwork)
+                || member.verify().is_err()
+                || members.insert(name_of(path), member).is_some()
+            {
+                return None;
+            }
+        }
+        let receipt = GalleryStackPick {
+            root: DuplicateDir::capture(&self.root).ok()?,
+            stack: DuplicateDir::capture(stack).ok()?,
+            members,
+        };
+        receipt.matches(&snapshot).then_some(receipt)
+    }
+
+    /// Native desktop's reviewed merge. None means preflight refused before
+    /// any folder move, stack creation, pruning, or order publication.
+    /// The traditional UniFFI entry point remains unchanged.
+    pub fn stack_picked_reviewed(&self, dirs: Vec<String>, reviewed: &[&GalleryStackPick]) -> Option<String> {
+        self.stack_picked_inner(dirs, Some(reviewed))
+    }
+
+    fn stack_picked_inner(&self, dirs: Vec<String>, reviewed: Option<&[&GalleryStackPick]>) -> Option<String> {
+        let _keeping = keeping();
+        let root_snapshot = self.order(&self.root)?;
+        let order = &root_snapshot.names;
+        let wanted: Vec<String> =
+            dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
+        let picked: Vec<PathBuf> = order.iter().filter(|n| wanted.contains(n)).map(|n| self.root.join(n)).collect();
+        let stacks: Vec<&PathBuf> = picked.iter().filter(|p| p.join(STACK_FILE).is_file()).collect();
+        let approved: Option<std::collections::HashMap<&Path, &GalleryStackPick>> =
+            reviewed.map(|receipts| receipts.iter().map(|receipt| (receipt.stack.path.as_path(), *receipt)).collect());
+        if let (Some(receipts), Some(input)) = (&approved, reviewed) {
+            let wanted: std::collections::HashSet<&Path> = dirs.iter().map(|dir| Path::new(dir)).collect();
+            if wanted.len() != dirs.len()
+                || picked.len() != dirs.len()
+                || picked.len() < 2
+                || !picked.iter().all(|p| wanted.contains(p.as_path()))
+                || receipts.len() != input.len()
+                || receipts.len() != stacks.len()
+                || !stacks.iter().all(|p| receipts.contains_key(p.as_path()))
+            {
+                return None;
+            }
+        }
+        let Some(into) = stacks.first().map(|p| (**p).clone()) else {
+            return Some(self.make_stack(&picked, None).to_string_lossy().into_owned());
+        };
+        let into_snapshot = self.order(&into)?;
+        // Refuse an interrupted source inventory before starting any moves.
+        let mut source_orders = std::collections::HashMap::new();
+        for p in stacks.into_iter().skip(1) {
+            let snapshot = self.order(p)?;
+            source_orders.insert((*p).clone(), snapshot);
+        }
+        // All selected stacks, including the destination, must still have
+        // exactly the displayed membership and owners. Keep these very same
+        // snapshots for the actual merge, under KEEPING, rather than doing a
+        // separate validation followed by a fresh physical scan.
+        if let Some(receipts) = &approved {
+            if !receipts.get(into.as_path()).is_some_and(|receipt| receipt.matches(&into_snapshot))
+                || !source_orders.iter().all(|(path, snapshot)| {
+                    receipts.get(path.as_path()).is_some_and(|receipt| receipt.matches(snapshot))
+                })
+                || root_snapshot.admission.still_matches(order, None).is_err()
+            {
+                return None;
+            }
+        }
+        // each moved whole or left where it is (a folder of that name there already, or a move
+        // that failed): nothing is lost either way
+        let take_in = |from: &Path| {
+            if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() {
+                return false;
+            }
+            let Ok(source) = GalleryMoveSource::capture(self, from) else {
+                return false;
+            };
+            if let Some(receipts) = &approved
+                && source.parent.pin.path != self.root
+                && !receipts.get(source.parent.pin.path.as_path()).is_some_and(|receipt| receipt.owns_source(&source))
+            {
+                return false;
+            }
+            !source.stack && source.move_into(&into_snapshot.admission).is_ok()
+        };
+        let mut inside: Vec<String> = Vec::new();
+        for p in &picked {
+            if *p == into {
+                inside.extend(into_snapshot.names.iter().cloned());
+            } else if let Some(source) = source_orders.remove(p) {
+                inside.extend(
+                    source
+                        .names
+                        .iter()
+                        .filter(|name| source.admission.verify().is_ok() && take_in(&p.join(name)))
+                        .cloned(),
+                );
+                drop(source);
+                // Emptied by this explicit move: prune only a verified empty owned stack.
+                self.prune_empty_stack(p);
+            } else if take_in(p) {
+                inside.push(name_of(p));
+            }
+        }
+        into_snapshot.commit(&inside, None);
+        // where the first picked was, the others out of the gallery's order
+        let gone = |n: &String| picked.iter().any(|p| name_of(p) == *n && *p != into && !p.exists());
+        let at = picked.first().and_then(|f| order.iter().position(|n| *n == name_of(f))).unwrap_or(0);
+        let to = order.iter().take(at).filter(|n| !picked.iter().any(|p| name_of(p) == **n)).count();
+        let rest: Vec<String> = order.iter().filter(|n| !gone(n)).cloned().collect();
+        root_snapshot.commit(&moved(&rest, &name_of(&into), to as i64), None);
+        Some(into.to_string_lossy().into_owned())
+    }
+}
+
 // Earlier-copy staging is outside the Gallery sweep and the source artwork.
 // A reusable pathname alone is not authority to publish or recursively remove
 // an artwork. Keep the freshly reserved directory and its parent identity;
@@ -3824,68 +3999,7 @@ impl ArtworkStore {
     /// in the rest and keeps its name; the others go once emptied. With no stack picked it is a
     /// new stack, as `stack` makes. Returns its folder.
     pub fn stack_picked(&self, dirs: Vec<String>) -> String {
-        let _keeping = keeping();
-        let Some(root_snapshot) = self.order(&self.root) else {
-            return String::new();
-        };
-        let order = &root_snapshot.names;
-        let wanted: Vec<String> =
-            dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
-        let picked: Vec<PathBuf> = order.iter().filter(|n| wanted.contains(n)).map(|n| self.root.join(n)).collect();
-        let Some(into) = picked.iter().find(|p| p.join(STACK_FILE).is_file()).cloned() else {
-            return self.make_stack(&picked, None).to_string_lossy().into_owned();
-        };
-        let Some(into_snapshot) = self.order(&into) else {
-            return String::new();
-        };
-        // Refuse an interrupted source inventory before starting any moves.
-        let mut source_orders = std::collections::HashMap::new();
-        for p in &picked {
-            if *p != into && p.join(STACK_FILE).is_file() {
-                let Some(snapshot) = self.order(p) else {
-                    return String::new();
-                };
-                source_orders.insert(p.clone(), snapshot);
-            }
-        }
-        // each moved whole or left where it is (a folder of that name there already, or a move
-        // that failed): nothing is lost either way
-        let take_in = |from: &Path| {
-            if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() {
-                return false;
-            }
-            let Ok(source) = GalleryMoveSource::capture(self, from) else {
-                return false;
-            };
-            !source.stack && source.move_into(&into_snapshot.admission).is_ok()
-        };
-        let mut inside: Vec<String> = Vec::new();
-        for p in &picked {
-            if *p == into {
-                inside.extend(into_snapshot.names.iter().cloned());
-            } else if let Some(source) = source_orders.remove(p) {
-                inside.extend(
-                    source
-                        .names
-                        .iter()
-                        .filter(|name| source.admission.verify().is_ok() && take_in(&p.join(name)))
-                        .cloned(),
-                );
-                drop(source);
-                // Emptied by this explicit move: prune only a verified empty owned stack.
-                self.prune_empty_stack(p);
-            } else if take_in(p) {
-                inside.push(name_of(p));
-            }
-        }
-        into_snapshot.commit(&inside, None);
-        // where the first picked was, the others out of the gallery's order
-        let gone = |n: &String| picked.iter().any(|p| name_of(p) == *n && *p != into && !p.exists());
-        let at = picked.first().and_then(|f| order.iter().position(|n| *n == name_of(f))).unwrap_or(0);
-        let to = order.iter().take(at).filter(|n| !picked.iter().any(|p| name_of(p) == **n)).count();
-        let rest: Vec<String> = order.iter().filter(|n| !gone(n)).cloned().collect();
-        root_snapshot.commit(&moved(&rest, &name_of(&into), to as i64), None);
-        into.to_string_lossy().into_owned()
+        self.stack_picked_inner(dirs, None).unwrap_or_default()
     }
 
     /// The stack in `dir` named `name` ("Stack" if it is empty).
@@ -5631,6 +5745,65 @@ mod tests {
         assert_ne!(Path::new(&made), Path::new(&dirs["One"]));
         assert_eq!(shown(&store, None), names(&["Stack[A,F]", "One[B,C,D,E]"]));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reviewed_stack_merge_refuses_new_members_and_replaced_member_owners_before_moves() {
+        let (root, store, dirs) = mixed_gallery();
+        let one = dirs["One"].clone();
+        let two = dirs["Two"].clone();
+        let capture = |dir: &str| {
+            let entry = store.list(None).into_iter().find(|entry| entry.dir() == dir).unwrap();
+            store.capture_stack_pick(&entry).expect("current visible complete stack")
+        };
+        let current_one = capture(&one);
+        let current_two = capture(&two);
+        let extra = artwork(&store, "A freshly published child", Some(two.clone()));
+        let before_root = fs::read(root.join(ORDER_FILE)).unwrap();
+        let before_one = fs::read(Path::new(&one).join(ORDER_FILE)).unwrap();
+        let before_two = fs::read(Path::new(&two).join(ORDER_FILE)).unwrap();
+        let bytes = fs::read(Path::new(&extra).join(ARTWORK_FILE)).unwrap();
+        let stale = store.stack_picked_reviewed(vec![one.clone(), two.clone()], &[&current_one, &current_two]);
+        assert!(stale.is_none(), "unreviewed physical member must not join a selected stack merge");
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), before_root);
+        assert_eq!(fs::read(Path::new(&one).join(ORDER_FILE)).unwrap(), before_one);
+        assert_eq!(fs::read(Path::new(&two).join(ORDER_FILE)).unwrap(), before_two);
+        assert_eq!(fs::read(Path::new(&extra).join(ARTWORK_FILE)).unwrap(), bytes);
+        assert!(Path::new(&two).exists());
+
+        // A fresh selection is valid until a different directory reuses one
+        // of the same reviewed names. Equal names and bytes aren't identity.
+        let now_one = capture(&one);
+        let now_two = capture(&two);
+        let extra_path = Path::new(&extra);
+        let kept = root.with_extension("reviewed-stack-retained-member");
+        let _ = fs::remove_dir_all(&kept);
+        fs::rename(extra_path, &kept).unwrap();
+        fs::create_dir(extra_path).unwrap();
+        fs::write(extra_path.join(ARTWORK_FILE), &bytes).unwrap();
+        let before_root = fs::read(root.join(ORDER_FILE)).unwrap();
+        let before_two = fs::read(Path::new(&two).join(ORDER_FILE)).unwrap();
+        assert!(store.stack_picked_reviewed(vec![one.clone(), two.clone()], &[&now_one, &now_two]).is_none());
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), before_root);
+        assert_eq!(fs::read(Path::new(&two).join(ORDER_FILE)).unwrap(), before_two);
+        assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(extra_path.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert!(Path::new(&two).exists());
+
+        // Only an explicit renewed inventory authorizes the present members.
+        let latest_one = capture(&one);
+        let latest_two = capture(&two);
+        assert_eq!(
+            store.stack_picked_reviewed(vec![one.clone(), two.clone()], &[&latest_one, &latest_two]),
+            Some(one.clone())
+        );
+        assert!(!Path::new(&two).exists());
+        let moved = Path::new(&one).join(extra_path.file_name().unwrap());
+        assert_eq!(fs::read(moved.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), bytes);
+        drop((current_one, current_two, now_one, now_two, latest_one, latest_two));
+        let _ = fs::remove_dir_all(kept);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
