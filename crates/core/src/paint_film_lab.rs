@@ -18,6 +18,8 @@ pub mod kendall_peel;
 pub mod lateral_paper;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
+/// Detached two-state paper dimension/coordinate strain arithmetic.
+pub mod paper_strain;
 /// Detached evaporative radial pigment redistribution and deposition.
 pub mod rim_deposit;
 /// Independent explicit virtual gravity/yield material-flow study.

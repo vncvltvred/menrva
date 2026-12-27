@@ -19,6 +19,8 @@ mod lateral_paper;
 use lateral_paper::LateralPaperPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
+mod paper_strain;
+use paper_strain::PaperStrainPanel;
 mod rim_deposit;
 use rim_deposit::RimDepositPanel;
 mod sag;
@@ -55,9 +57,10 @@ enum Page {
     KendallPeel,
     CyanotypeCurve,
     LateralPaper,
+    PaperStrain,
 }
 impl Page {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -76,6 +79,7 @@ impl Page {
         Self::KendallPeel,
         Self::CyanotypeCurve,
         Self::LateralPaper,
+        Self::PaperStrain,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -97,6 +101,7 @@ impl Page {
             Self::KendallPeel => tr("Flexible strip adhesion"),
             Self::CyanotypeCurve => tr("Cyanotype tonal response"),
             Self::LateralPaper => tr("Watercolor paper transport"),
+            Self::PaperStrain => tr("Paper dimensional strain"),
         }
     }
 }
@@ -126,6 +131,7 @@ pub(crate) struct FilmPanel {
     kendall_peel: KendallPeelPanel,
     cyanotype_curve: CyanotypeCurvePanel,
     lateral_paper: LateralPaperPanel,
+    paper_strain: PaperStrainPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -159,6 +165,7 @@ impl Default for FilmPanel {
             kendall_peel: KendallPeelPanel::default(),
             cyanotype_curve: CyanotypeCurvePanel::default(),
             lateral_paper: LateralPaperPanel::default(),
+            paper_strain: PaperStrainPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -199,11 +206,13 @@ impl FilmPanel {
                 let specimen = std::mem::take(&mut self.specimen_bending);
                 let peel = std::mem::take(&mut self.kendall_peel);
                 let tonal = std::mem::take(&mut self.cyanotype_curve);
+                let paper_strain = std::mem::take(&mut self.paper_strain);
                 *self = Self::default();
                 self.page = page;
                 self.specimen_bending = specimen;
                 self.kendall_peel = peel;
                 self.cyanotype_curve = tonal;
+                self.paper_strain = paper_strain;
             }
         });
         ui.separator();
@@ -226,6 +235,7 @@ impl FilmPanel {
             Page::KendallPeel => self.kendall_peel.show(ui),
             Page::CyanotypeCurve => self.cyanotype_curve.show(ui),
             Page::LateralPaper => self.lateral_paper.show(ui),
+            Page::PaperStrain => self.paper_strain.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -653,7 +663,18 @@ mod tests {
         assert_ne!(paper_after, paper_before);
         assert_eq!(paper_after.pulses(), 1);
         assert_eq!(panel.cyanotype_curve.evidence(), tonal_after);
+        let strain_before = panel.paper_strain.evidence();
+        page(&mut panel, Page::PaperStrain, &mut frame);
+        let at = panel.paper_strain.button_rect(0).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let at = panel.paper_strain.button_rect(2).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let strain_after = panel.paper_strain.evidence();
+        assert_ne!(strain_after, strain_before);
+        assert!(strain_after.1.is_some());
+        assert_eq!(panel.lateral_paper.evidence(), paper_after);
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.paper_strain.evidence(), strain_after);
         assert_eq!(panel.lateral_paper.evidence(), paper_after);
         assert_eq!(panel.cyanotype_curve.evidence(), tonal_after);
         assert_eq!(panel.kendall_peel.evidence(), peel_after);
@@ -675,6 +696,11 @@ mod tests {
         assert_eq!(panel.drying_skin.evidence(), drying_before, "detached drying resets with other examples");
         assert_eq!(panel.rim_deposit.evidence(), rim_before, "detached rim study resets with other examples");
         assert_eq!(panel.lateral_paper.evidence(), paper_before, "detached paper resets with other virtual examples");
+        assert_eq!(
+            panel.paper_strain.evidence(),
+            strain_after,
+            "virtual-example reset is not dimensional paper input clear"
+        );
         assert_eq!(panel.kendall_peel.evidence(), peel_after, "virtual-example reset is not dimensional peel clear");
         assert_eq!(
             panel.cyanotype_curve.evidence(),
