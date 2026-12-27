@@ -119,6 +119,7 @@ impl WetMaterialPanel {
             if entering_age {
                 self.draft.drag = 0;
                 self.draft.leveling = 0;
+                self.draft.pressure_squeeze = 0;
             }
         }
         let palette = current.as_ref().map(|i| i.palette.clone()).or(prepared).or_else(|| active_palette.clone());
@@ -147,6 +148,9 @@ impl WetMaterialPanel {
             if active.pressure_paper_reach {
                 ui.small(tr("Pressure-sensitive paper reach active"));
             }
+            if active.pressure_squeeze > 0 {
+                ui.small(format!("{}: {}", tr("Pressure squeeze (virtual)"), active.pressure_squeeze));
+            }
             if ui.button(tr("Use active settings as draft")).clicked() {
                 self.draft = active;
                 if let Some(cure) = session.wet_cure_settings() {
@@ -166,6 +170,7 @@ impl WetMaterialPanel {
                     {
                         self.draft.drag = 0;
                         self.draft.leveling = 0;
+                        self.draft.pressure_squeeze = 0;
                     }
                 });
             });
@@ -223,6 +228,7 @@ impl WetMaterialPanel {
         ui.checkbox(&mut self.draft.continuous_contact, tr("Continuous bristle contact"));
         if !self.draft.continuous_contact {
             self.draft.ribbon_strain = 0;
+            self.draft.pressure_squeeze = 0;
         }
         ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
             control(ui, &mut self.draft.ribbon_strain, tr("Compliant ribbon strain"));
@@ -258,6 +264,10 @@ impl WetMaterialPanel {
         control(ui, &mut self.draft.viscosity, tr("Viscosity"));
         control(ui, &mut self.draft.drag, tr("Directional drag"));
         control(ui, &mut self.draft.leveling, tr("Leveling"));
+        ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
+            control(ui, &mut self.draft.pressure_squeeze, tr("Pressure squeeze (virtual)"));
+        });
+        ui.small(tr("Optional outward movement of existing mobile material from differences in actual settled bristle load and support contact. Continuous bristles are required. Zero retains the previous flow; the virtual force is not calibrated."));
         control(ui, &mut self.draft.yield_threshold, tr("Yield threshold (virtual)"));
         ui.small(tr("Optional local resistance to face flow: weak drag or shallow height-driven leveling can stop while stronger admitted drives can still move mobile material. Zero retains the original flow; pickup and deposit are independent. This is not measured yield stress."));
         if self.bound && self.chronological {

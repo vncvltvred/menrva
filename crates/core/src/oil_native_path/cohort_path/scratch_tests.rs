@@ -122,7 +122,10 @@ fn native_cohort_flow_scratch_same_artifact_for_real_multiage_paper_and_exchange
             rates,
             &mut prior,
             p,
-            stroke::stage_with_flow_fresh_reference,
+            |layer, owner, source, capacity, pulses, pressures, rates| {
+                assert!(pressures.is_none());
+                stroke::stage_with_flow_fresh_reference(layer, owner, source, capacity, pulses, rates)
+            },
         )
         .unwrap()
         .unwrap();
@@ -196,7 +199,10 @@ fn native_cohort_flow_scratch_noop_and_refusal_are_exact() {
             r,
             &mut Renderer::default(),
             None,
-            stroke::stage_with_flow_fresh_reference,
+            |layer, owner, source, capacity, pulses, pressures, rates| {
+                assert!(pressures.is_none());
+                stroke::stage_with_flow_fresh_reference(layer, owner, source, capacity, pulses, rates)
+            },
         );
         (a, b)
     };

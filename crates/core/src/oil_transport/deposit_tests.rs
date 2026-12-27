@@ -22,6 +22,7 @@ const DAB: Rates = Rates {
     drag: 0,
     leveling: 0,
     yield_threshold: 0,
+    pressure_squeeze: 0,
     pickup: 0,
     deposit: ONE / 2,
     setting: 0,

@@ -679,6 +679,8 @@ impl<'a> Tip<'a> {
 pub struct RasterContact {
     writable: Vec<bool>,
     touch: Vec<u16>,
+    // Allocated only for the opt-in continuous load-dependent face flow.
+    pressure: Option<Vec<u16>>,
     motion: Motion,
 }
 impl RasterContact {
@@ -698,8 +700,21 @@ impl RasterContact {
                 return Err(Error::Contact);
             }
             *v = ((u32::from(*v) * u32::from(q) + u32::from(ONE) / 2) / u32::from(ONE)) as u16;
+            if let Some(pressure) = &mut self.pressure {
+                let p = &mut pressure[i];
+                // The SAME original support gate, once. Do not use the
+                // already opacity-weighted touch as the pressure amplitude.
+                *p = if *v == 0 {
+                    0
+                } else {
+                    ((u32::from(*p) * u32::from(q) + u32::from(ONE) / 2) / u32::from(ONE)) as u16
+                };
+            }
         }
         Ok(())
+    }
+    pub(crate) fn pressure(&self) -> Option<&[u16]> {
+        self.pressure.as_deref()
     }
     /// A native brush pulse exists only when admitted contact survives all
     /// opacity/shape/tooth gates and integer quantization. Keep the writable
@@ -726,6 +741,18 @@ pub fn raster_contact(
     allowed: &[bool],
     motion: Motion,
 ) -> Result<RasterContact, Error> {
+    raster_contact_with_pressure(extent, rect, dab, tip, allowed, motion, false)
+}
+
+pub(crate) fn raster_contact_with_pressure(
+    extent: Extent,
+    rect: Rect,
+    dab: Dab,
+    tip: Tip<'_>,
+    allowed: &[bool],
+    motion: Motion,
+    pressure_enabled: bool,
+) -> Result<RasterContact, Error> {
     if dab_roi(extent, dab)? != Some(rect)
         || allowed.len() != rect.pixels()
         || u32::from(motion.x.unsigned_abs()) + u32::from(motion.y.unsigned_abs()) > u32::from(ONE)
@@ -733,6 +760,11 @@ pub fn raster_contact(
         return Err(Error::Contact);
     }
     let gain = f64::from(dab.alpha) * f64::from(dab.opacity);
+    let load = if pressure_enabled {
+        Some(tip.normal_load().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)).ok_or(Error::Contact)?)
+    } else {
+        None
+    };
     if let Some(footprint) = tip.continuous {
         // Already in canvas axes; do not rotate the actual contact twice.
         if (dab.roundness - 1.).abs() > 1e-6 || dab.flip != [false; 2] {
@@ -743,10 +775,10 @@ pub fn raster_contact(
         if shape.len() != rect.pixels() || shape.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
             return Err(Error::Contact);
         }
-        let touch = shape
-            .into_iter()
+        let touch: Vec<u16> = shape
+            .iter()
             .zip(allowed)
-            .map(|(shape, &yes)| {
+            .map(|(&shape, &yes)| {
                 if yes {
                     (f64::from(shape) * gain * f64::from(ONE)).round().clamp(0.0, f64::from(ONE)) as u16
                 } else {
@@ -754,7 +786,22 @@ pub fn raster_contact(
                 }
             })
             .collect();
-        return Ok(RasterContact { writable: allowed.to_vec(), touch, motion });
+        // Actual settled continuous geometry × independent normalized load.
+        // Alpha/opacity only admit the cell; never multiply pressure by them.
+        let pressure = load.map(|load| {
+            shape
+                .into_iter()
+                .zip(&touch)
+                .map(|(shape, &touch)| {
+                    if touch == 0 {
+                        0
+                    } else {
+                        (f64::from(shape) * load * f64::from(ONE)).round().clamp(0.0, f64::from(ONE)) as u16
+                    }
+                })
+                .collect()
+        });
+        return Ok(RasterContact { writable: allowed.to_vec(), touch, pressure, motion });
     }
     let (sin, cos) = f64::from(dab.angle).sin_cos();
     let radius = f64::from(dab.radius);
@@ -779,7 +826,7 @@ pub fn raster_contact(
         }
         *cell = (tip.sample(u, v) * gain * f64::from(ONE)).round().clamp(0.0, f64::from(ONE)) as u16;
     }
-    Ok(RasterContact { writable: allowed.to_vec(), touch, motion })
+    Ok(RasterContact { writable: allowed.to_vec(), touch, pressure: None, motion })
 }
 
 /// Actual accepted subpixel displacement in canvas pixel units. Reject a

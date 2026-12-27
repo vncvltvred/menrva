@@ -195,13 +195,10 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     if pulses.len() > MAX_DABS {
         return Err(Error::Limit);
     }
-    if rates.setting != 0 || (!flow && (rates.drag != 0 || rates.leveling != 0)) {
+    if rates.setting != 0 || (!flow && rates.flow_enabled()) {
         return Err(Error::Unsupported);
     }
-    if [rates.mobility, rates.viscosity, rates.pickup, rates.deposit, rates.drag, rates.leveling, rates.yield_threshold]
-        .into_iter()
-        .any(|n| n > ONE)
-    {
+    if !rates.valid() {
         return Err(Error::Amount);
     }
     let mut cells = 0usize;
@@ -234,6 +231,9 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     // Four optional per-face threshold evaluations, conservatively charged
     // only when flow and the new gate are enabled (zero preserves the old budget).
     let yield_work = if flow && rates.yield_threshold != 0 { 32 } else { 0 };
+    // Four pressure-face drops/offers plus linear sidecar admission. The
+    // disabled path has identical work admission to the previous version.
+    let pressure_work = if flow && rates.pressure_squeeze != 0 { 32 } else { 0 };
     // Aggregate binder admission is O(cohorts) per pulse (not per
     // fragment); a local pickup may check each of its four real donors.
     let binder_cell = if rates.pickup > 0 { 80 } else { 0 };
@@ -242,7 +242,10 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     } else {
         0
     };
-    let per_cell = 64 + (layer.cohorts.len() as u64 + 2) * 12 + binder_cell + if flow { 192 + yield_work } else { 0 };
+    let per_cell = 64
+        + (layer.cohorts.len() as u64 + 2) * 12
+        + binder_cell
+        + if flow { 192 + yield_work + pressure_work } else { 0 };
     if (cells as u64).saturating_mul(per_cell).saturating_add(binder_pulse) > MAX_STROKE_WORK {
         return Err(Error::Limit);
     }
@@ -733,7 +736,7 @@ pub fn stage(
     pulses: &[Pulse<'_>],
     rates: Rates,
 ) -> Result<Option<Prepared>, Error> {
-    stage_inner(layer, expected, source, capacity, pulses, None, rates, flow::advect)
+    stage_inner(layer, expected, source, capacity, pulses, None, None, rates, flow::advect_with_pressure)
         .map(|p| p.map(|(prepared, _)| prepared))
 }
 
@@ -748,7 +751,20 @@ pub fn stage_with_flow(
     pulses: &[FlowPulse<'_>],
     rates: Rates,
 ) -> Result<Option<FlowPrepared>, Error> {
-    stage_with_flow_using(layer, expected, source, capacity, pulses, rates, flow::advect)
+    stage_with_flow_pressures(layer, expected, source, capacity, pulses, None, rates)
+}
+/// Native continuous pressure supplied as a separately admitted plane per
+/// actual settled contact. Public legacy FlowPulse needs no new fields.
+pub(crate) fn stage_with_flow_pressures(
+    layer: &Layer,
+    expected: Owner,
+    source: Option<&FreshSupply>,
+    capacity: u32,
+    pulses: &[FlowPulse<'_>],
+    pressures: Option<&[&[u16]]>,
+    rates: Rates,
+) -> Result<Option<FlowPrepared>, Error> {
+    stage_with_flow_using(layer, expected, source, capacity, pulses, pressures, rates, flow::advect_with_pressure)
 }
 #[cfg(test)]
 pub(crate) fn stage_with_flow_fresh_reference(
@@ -765,8 +781,12 @@ pub(crate) fn stage_with_flow_fresh_reference(
         source,
         capacity,
         pulses,
+        None,
         rates,
-        flow::fresh_reference::advect_fresh_reference,
+        |stage, brush, pulse, motion, pressure, rates, receipt, scratch| {
+            debug_assert!(pressure.is_none());
+            flow::fresh_reference::advect_fresh_reference(stage, brush, pulse, motion, rates, receipt, scratch)
+        },
     )
 }
 fn stage_with_flow_using<F>(
@@ -775,6 +795,7 @@ fn stage_with_flow_using<F>(
     source: Option<&FreshSupply>,
     capacity: u32,
     pulses: &[FlowPulse<'_>],
+    pressures: Option<&[&[u16]]>,
     rates: Rates,
     advect: F,
 ) -> Result<Option<FlowPrepared>, Error>
@@ -784,6 +805,7 @@ where
         &Brush,
         Pulse<'b>,
         Motion,
+        Option<&[u16]>,
         Rates,
         &mut FlowReceipt,
         &mut flow::FlowScratch,
@@ -797,7 +819,7 @@ where
     }
     let contacts = pulses.iter().map(|p| p.contact).collect::<Vec<_>>();
     let motions = pulses.iter().map(|p| p.motion).collect::<Vec<_>>();
-    stage_inner(layer, expected, source, capacity, &contacts, Some(&motions), rates, advect)
+    stage_inner(layer, expected, source, capacity, &contacts, Some(&motions), pressures, rates, advect)
         .map(|p| p.map(|(prepared, flow)| FlowPrepared { prepared, flow }))
 }
 
@@ -808,6 +830,7 @@ fn stage_inner<F>(
     capacity: u32,
     pulses: &[Pulse<'_>],
     motions: Option<&[Motion]>,
+    pressures: Option<&[&[u16]]>,
     rates: Rates,
     mut advect: F,
 ) -> Result<Option<(Prepared, FlowReceipt)>, Error>
@@ -817,6 +840,7 @@ where
         &Brush,
         Pulse<'b>,
         Motion,
+        Option<&[u16]>,
         Rates,
         &mut FlowReceipt,
         &mut flow::FlowScratch,
@@ -826,8 +850,22 @@ where
     if motions.is_some_and(|m| m.len() != pulses.len()) {
         return Err(Error::Custody);
     }
-    let active_flow = motions.is_some() && (rates.drag > 0 || rates.leveling > 0);
+    let active_flow = motions.is_some() && rates.flow_enabled();
     let contact_cells = preflight(layer, pulses, rates, active_flow)?;
+    // Validate the entire stroke before staging any stock, even if a later
+    // contact is malformed. An empty admitted pressure list is valid only
+    // for a genuinely empty opt-in stroke.
+    if pressures.is_some() != (rates.pressure_squeeze != 0) || pressures.is_some_and(|a| a.len() != pulses.len()) {
+        return Err(Error::Amount);
+    }
+    if let Some(pressures) = pressures {
+        for (p, &pressure) in pulses.iter().zip(pressures) {
+            let contact = transport::Contact { writable: p.writable, touch: p.touch, motion: Motion::default() };
+            if !rates.valid_pressure(contact, Some(pressure)) {
+                return Err(Error::Amount);
+            }
+        }
+    }
     let mut brush = Brush::start(layer, source, capacity)?;
     let introduced = source.map_or(Stock::EMPTY, |s| s.stock).units();
     let mut receipt = Receipt {
@@ -853,7 +891,8 @@ where
     for (i, &p) in pulses.iter().enumerate() {
         if active_flow {
             let m = motions.and_then(|m| m.get(i)).copied().ok_or(Error::Custody)?;
-            advect(&mut work, &brush, p, m, rates, &mut flux, &mut flow_scratch)?;
+            let pressure = pressures.map(|a| a[i]);
+            advect(&mut work, &brush, p, m, pressure, rates, &mut flux, &mut flow_scratch)?;
         }
         if rates.pickup > 0 || rates.deposit > 0 {
             pulse(&mut work, source, &mut brush, p, rates, &mut receipt, &prior)?;

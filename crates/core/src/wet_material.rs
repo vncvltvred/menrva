@@ -21,6 +21,8 @@ use menrva_gpu::{STORE_OIL_MATERIAL, is_oil_kind};
 mod activation_tests;
 mod bound;
 #[cfg(test)]
+mod pressure_squeeze_tests;
+#[cfg(test)]
 mod settled_stamp_tests;
 pub use bound::{BoundWetInfo, CureSettings, WetCohortReceipt};
 pub(crate) use bound::{InfoCache, Preparation};
@@ -112,6 +114,9 @@ pub struct WetSettings {
     pub viscosity: u16,
     pub drag: u16,
     pub leveling: u16,
+    /// Opt-in outward face flow from actual settled continuous load.
+    /// Zero keeps prior wet material behavior. This is not physical pressure.
+    pub pressure_squeeze: u16,
     /// Explicit virtual face-flow resistance; zero retains the original transport.
     /// Not a calibrated yield stress, nor an additional contact/opacity gate.
     pub yield_threshold: u16,
@@ -133,6 +138,7 @@ impl Default for WetSettings {
             viscosity: 150,
             drag: 350,
             leveling: 120,
+            pressure_squeeze: 0,
             yield_threshold: 0,
             pickup: 200,
             deposit: 300,
@@ -162,6 +168,7 @@ impl WetSettings {
             viscosity: rate(h.flow_resistance),
             leveling: if chronological { 0 } else { rate(h.leveling) },
             drag: if chronological { 0 } else { self.drag },
+            pressure_squeeze: if chronological { 0 } else { self.pressure_squeeze },
             ..self
         };
         mapped.valid().then_some(mapped)
@@ -174,6 +181,7 @@ impl WetSettings {
     }
     fn valid(self) -> bool {
         (self.ribbon_strain == 0 || self.continuous_contact)
+            && (self.pressure_squeeze == 0 || self.continuous_contact)
             && self.ribbon_strain <= continuous::MAX_RIBBON_STRAIN
             && (!self.pressure_paper_reach || (self.native_paper_contact && self.continuous_contact))
             && self.stroke_load <= t::BRUSH_CAP / 2
@@ -183,6 +191,7 @@ impl WetSettings {
                 self.viscosity,
                 self.drag,
                 self.leveling,
+                self.pressure_squeeze,
                 self.yield_threshold,
                 self.pickup,
                 self.deposit,
@@ -196,6 +205,7 @@ impl WetSettings {
             viscosity: self.viscosity,
             drag: self.drag,
             leveling: self.leveling,
+            pressure_squeeze: self.pressure_squeeze,
             yield_threshold: self.yield_threshold,
             pickup: self.pickup,
             deposit: self.deposit,

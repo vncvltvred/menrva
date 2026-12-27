@@ -275,6 +275,7 @@ fn cohort_face_portions(
     Ok(amounts)
 }
 
+#[cfg(test)]
 pub(super) fn advect(
     stage: &mut Stage<'_>,
     brush: &Brush,
@@ -284,13 +285,26 @@ pub(super) fn advect(
     receipt: &mut FlowReceipt,
     scratch: &mut FlowScratch,
 ) -> Result<(), Error> {
+    advect_with_pressure(stage, brush, p, motion, None, rates, receipt, scratch)
+}
+pub(super) fn advect_with_pressure(
+    stage: &mut Stage<'_>,
+    brush: &Brush,
+    p: Pulse<'_>,
+    motion: Motion,
+    pressure: Option<&[u16]>,
+    rates: Rates,
+    receipt: &mut FlowReceipt,
+    scratch: &mut FlowScratch,
+) -> Result<(), Error> {
     if !valid_motion(motion) {
         return Err(Error::Amount);
     }
-    if rates.mobility == 0 || rates.viscosity == ONE || (rates.drag == 0 && rates.leveling == 0) {
+    // Native stage preflight already admitted this exact pressure sidecar.
+    if rates.mobility == 0 || rates.viscosity == ONE || !rates.flow_enabled() {
         return Ok(());
     }
-    if rates.leveling == 0 && motion == Motion::default() {
+    if rates.leveling == 0 && rates.pressure_squeeze == 0 && motion == Motion::default() {
         return Ok(());
     }
     let (x, y, w, h) = p.rect.xywh();
@@ -307,8 +321,8 @@ pub(super) fn advect(
     }
 
     // Face requests from original source/recipient geometry only. Aging
-    // offers cap the combined outgoing amount across all faces; directional
-    // drag and height-driven leveling cannot each spend the same stock.
+    // offers cap combined flow across all faces; directional drag, leveling
+    // and squeeze cannot each spend the same original eligible stock.
     let flux = FlowScratch::active(&mut scratch.flux, n)?;
     flux.fill([0; 4]);
     for (i, (src, out)) in field.iter().zip(flux.iter_mut()).enumerate() {
@@ -334,7 +348,8 @@ pub(super) fn advect(
             let level = scale(rates.wet_response(slope), rates.leveling) / 4;
             let direction = directional(motion, d);
             let directed = scale(drag, direction);
-            *offer = rates.flow_offer(directed + level, slope, touch, direction).min(CELL_CAP - dest.height);
+            let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
+            *offer = rates.face_offer(directed + level, cap, slope, touch, direction, drop).min(CELL_CAP - dest.height);
         }
         *out = allocate_faces(wanted, cap);
     }

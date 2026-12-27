@@ -364,6 +364,9 @@ pub struct Rates {
     pub viscosity: u16,
     pub drag: u16,
     pub leveling: u16,
+    /// Optional outward flow from actual continuous-contact pressure differences.
+    /// Zero preserves the original pulse; a nonzero value requires a pressure plane.
+    pub pressure_squeeze: u16,
     /// Optional local virtual flow-yield gate (0 = exact original transport).
     /// This affects only cardinal face transport, not pickup, deposit or setting.
     pub yield_threshold: u16,
@@ -378,6 +381,7 @@ impl Default for Rates {
             viscosity: 0,
             drag: 0,
             leveling: 0,
+            pressure_squeeze: 0,
             yield_threshold: 0,
             pickup: 0,
             deposit: 0,
@@ -392,6 +396,7 @@ impl Rates {
             self.viscosity,
             self.drag,
             self.leveling,
+            self.pressure_squeeze,
             self.yield_threshold,
             self.pickup,
             self.deposit,
@@ -399,6 +404,25 @@ impl Rates {
         ]
         .iter()
         .all(|&v| v <= ONE)
+    }
+    pub(crate) fn flow_enabled(self) -> bool {
+        self.drag != 0 || self.leveling != 0 || self.pressure_squeeze != 0
+    }
+    /// Explicit pressure is a separate, admitted normalized field. An alpha
+    /// value alone is not a pressure measurement. Every positive pressure
+    /// entry must have actual effective contact and writable ownership.
+    pub(crate) fn valid_pressure(self, contact: Contact<'_>, pressure: Option<&[u16]>) -> bool {
+        if self.pressure_squeeze == 0 {
+            return pressure.is_none();
+        }
+        pressure.is_some_and(|p| {
+            p.len() == contact.touch.len()
+                && p.len() == contact.writable.len()
+                && p.iter()
+                    .zip(contact.touch)
+                    .zip(contact.writable)
+                    .all(|((&q, &touch), &writable)| q <= ONE && (q == 0 || (touch != 0 && writable)))
+        })
     }
     /// Common responsive mobile-stock budget, used by both actual oil
     /// paths. The caller supplies original eligible stock: all mobile in
@@ -416,6 +440,39 @@ impl Rates {
     /// Donor/receiver limits and exact stock apportionment still apply after it.
     #[inline]
     pub(crate) fn flow_offer(self, offered: u32, slope: u32, touch: u16, direction: u16) -> u32 {
+        self.flow_offer_with_squeeze_drive(offered, slope, touch, direction, 0)
+    }
+
+    /// Separate pressure-driven offer, not more opacity or another stock
+    /// budget. A positive face drop tends outward even on level film and
+    /// a stationary dab. This is a virtual finite-volume surrogate, not
+    /// an SI pressure, force, viscosity or thin-film PDE solver.
+    #[inline]
+    pub(crate) fn face_offer(
+        self,
+        offered: u32,
+        cap: u32,
+        slope: u32,
+        touch: u16,
+        direction: u16,
+        pressure_drop: u16,
+    ) -> u32 {
+        if self.pressure_squeeze == 0 || pressure_drop == 0 {
+            return self.flow_offer(offered, slope, touch, direction);
+        }
+        let drive = u32::from(self.pressure_squeeze) * u32::from(pressure_drop);
+        let squeezed = (u64::from(cap) * u64::from(drive) / (4 * u64::from(ONE).pow(2))) as u32;
+        self.flow_offer_with_squeeze_drive(offered + squeezed, slope, touch, direction, drive / u32::from(ONE))
+    }
+    #[inline]
+    fn flow_offer_with_squeeze_drive(
+        self,
+        offered: u32,
+        slope: u32,
+        touch: u16,
+        direction: u16,
+        squeeze_drive: u32,
+    ) -> u32 {
         // Exact compatibility at zero, with no extra products or division.
         if self.yield_threshold == 0 || offered == 0 {
             return offered;
@@ -423,7 +480,7 @@ impl Rates {
         let drag_drive = scaled(scaled(u32::from(self.drag), touch), direction);
         let slope_q = ((u64::from(slope.min(CELL_CAP)) * u64::from(ONE)) / u64::from(CELL_CAP)) as u32;
         let level_drive = scaled(slope_q, self.leveling);
-        let drive = (drag_drive + level_drive).min(u32::from(ONE));
+        let drive = (drag_drive + level_drive + squeeze_drive).min(u32::from(ONE));
         let excess = drive.saturating_sub(u32::from(self.yield_threshold));
         if excess == 0 {
             return 0;
@@ -557,18 +614,28 @@ impl Film {
         rates: Rates,
         scratch: &mut PulseScratch,
     ) -> Result<Report, Error> {
+        self.step_with_pressure(brush, contact, None, rates, scratch)
+    }
+    pub(crate) fn step_with_pressure(
+        &mut self,
+        brush: &mut BrushLoad,
+        contact: Contact<'_>,
+        pressure: Option<&[u16]>,
+        rates: Rates,
+        scratch: &mut PulseScratch,
+    ) -> Result<Report, Error> {
         let n = self.cells.len();
         if contact.writable.len() != n || contact.touch.len() != n {
             return Err(Error::Length);
         }
-        if !rates.valid() || contact.touch.iter().any(|&v| v > ONE) {
+        if !rates.valid() || contact.touch.iter().any(|&v| v > ONE) || !rates.valid_pressure(contact, pressure) {
             return Err(Error::Rate);
         }
         if !contact.motion.valid() {
             return Err(Error::Motion);
         }
         let mut report = Report::default();
-        self.advect(contact, rates, &mut report, scratch);
+        self.advect(contact, pressure, rates, &mut report, scratch);
         self.exchange(brush, contact, rates, &mut report, scratch);
         if rates.setting > 0 {
             for (cell, &allowed) in self.cells.iter_mut().zip(contact.writable) {
@@ -599,8 +666,15 @@ impl Film {
             _ => None,
         }
     }
-    fn advect(&mut self, c: Contact<'_>, r: Rates, report: &mut Report, scratch: &mut PulseScratch) {
-        if r.mobility == 0 || r.viscosity == ONE || (r.drag == 0 && r.leveling == 0) {
+    fn advect(
+        &mut self,
+        c: Contact<'_>,
+        pressure: Option<&[u16]>,
+        r: Rates,
+        report: &mut Report,
+        scratch: &mut PulseScratch,
+    ) {
+        if r.mobility == 0 || r.viscosity == ONE || !r.flow_enabled() {
             return;
         }
         let n = self.cells.len();
@@ -632,11 +706,11 @@ impl Film {
                 let level = scaled(r.wet_response(slope), r.leveling) / 4;
                 let direction = c.motion.in_direction(d);
                 let directed = scaled(drag, direction);
-                *w = r.flow_offer(directed + level, slope, c.touch[i], direction).min(dest.space());
+                let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
+                *w = r.face_offer(directed + level, cap, slope, c.touch[i], direction, drop).min(dest.space());
             }
-            // Directional drag and height-driven leveling both spend
-            // the same responsive mobile-stock budget. Changing two
-            // controls cannot bypass mobility or viscosity.
+            // Drag, leveling and squeeze all spend one responsive original
+            // mobile-stock budget; no control can bypass mobility/viscosity.
             *request = allocate_faces(wanted, cap);
         }
         // Several sources may converge. Each recipient's ORIGINAL free space
@@ -1255,6 +1329,7 @@ mod tests {
                 viscosity: rate(),
                 drag: rate(),
                 leveling: rate(),
+                pressure_squeeze: 0,
                 yield_threshold: 0,
                 pickup: rate(),
                 deposit: rate(),

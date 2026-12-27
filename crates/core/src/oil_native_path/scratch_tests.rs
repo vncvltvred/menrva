@@ -96,6 +96,7 @@ fn transport_scratch_native_exact_artifact_for_varied_dabs_paper_and_partial_hea
         deposit: ONE / 3,
         setting: ONE / 50,
         yield_threshold: 0,
+        pressure_squeeze: 0,
     };
     let tooth = PaperContact::new(&CanvasPaper {
         tile: (0..256 * 256).map(|i| (20 + i * 29 % 237) as u8).collect(),
@@ -119,7 +120,10 @@ fn transport_scratch_native_exact_artifact_for_varied_dabs_paper_and_partial_hea
             rates,
             &mut Renderer::default(),
             gate,
-            Film::step_fresh_reference,
+            |field, brush, contact, pressure, rates| {
+                assert!(pressure.is_none());
+                field.step_fresh_reference(brush, contact, rates)
+            },
         )
         .unwrap()
         .unwrap();
@@ -155,10 +159,12 @@ fn transport_scratch_native_inhibited_and_capture_refusal_never_call_pulse() {
     let mut renderer = Renderer::default();
     assert!(stroke_with_paper(extent, b, raw.clone(), &dabs, brush, r, &mut renderer, None).unwrap().is_none());
     let mut calls = 0;
-    let mut invoke = |field: &mut Film, brush: &mut BrushLoad, c: t::Contact<'_>, r: Rates| {
-        calls += 1;
-        field.step_fresh_reference(brush, c, r)
-    };
+    let mut invoke =
+        |field: &mut Film, brush: &mut BrushLoad, c: t::Contact<'_>, pressure: Option<&[u16]>, r: Rates| {
+            assert!(pressure.is_none());
+            calls += 1;
+            field.step_fresh_reference(brush, c, r)
+        };
     assert!(
         stroke_with_paper_using(extent, b, raw.clone(), &dabs, brush, r, &mut renderer, None, &mut invoke)
             .unwrap()
@@ -218,7 +224,10 @@ fn transport_scratch_native_fresh_cohort_has_same_raw_display_and_exact_age_cust
         r,
         &mut Renderer::default(),
         None,
-        Film::step_fresh_reference,
+        |field, brush, contact, pressure, rates| {
+            assert!(pressure.is_none());
+            field.step_fresh_reference(brush, contact, rates)
+        },
     )
     .unwrap()
     .unwrap();

@@ -339,6 +339,7 @@ fn transport_scratch_varying_masks_dimensions_phases_and_readonly_refusal_match_
                 drag: rate(),
                 leveling: rate(),
                 yield_threshold: rate() / 2,
+                pressure_squeeze: 0,
                 pickup: rate(),
                 deposit: rate(),
                 setting: rate() / 24,

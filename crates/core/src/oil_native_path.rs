@@ -15,6 +15,8 @@ pub(crate) mod paper;
 mod scratch_tests;
 #[cfg(test)]
 mod shared_flow_tests;
+#[cfg(test)]
+mod squeeze_tests;
 
 const MAX_DABS: usize = 512;
 const MAX_CONTACT_CELLS: usize = 1_048_576;
@@ -120,7 +122,9 @@ pub(crate) fn stroke_with_paper(
         rates,
         renderer,
         paper,
-        |field, brush, contact, rates| field.step_with_scratch(brush, contact, rates, &mut scratch),
+        |field, brush, contact, pressure, rates| {
+            field.step_with_pressure(brush, contact, pressure, rates, &mut scratch)
+        },
     )
 }
 // One native capture/contact/projection path. The immutable fresh-allocation
@@ -138,7 +142,7 @@ fn stroke_with_paper_using<F>(
     mut pulse: F,
 ) -> Result<Option<MaterialEdit>, Error>
 where
-    F: for<'a> FnMut(&mut Film, &mut BrushLoad, t::Contact<'a>, Rates) -> Result<Report, t::Error>,
+    F: for<'a> FnMut(&mut Film, &mut BrushLoad, t::Contact<'a>, Option<&'a [u16]>, Rates) -> Result<Report, t::Error>,
 {
     if bounds(extent, dabs)? != Some(expected) || capture.rect() != expected.captured {
         return Err(Error::Capture);
@@ -159,8 +163,16 @@ where
         previous = Some(item.dab.center);
         let motion = planes::directional_motion(tangent, t::ONE).map_err(|_| Error::Transport)?;
         let allowed = vec![true; roi.pixels()]; // native owner explicitly refuses even partial selections
-        let mut contact =
-            planes::raster_contact(extent, roi, item.dab, item.tip, &allowed, motion).map_err(|_| Error::Transport)?;
+        let mut contact = planes::raster_contact_with_pressure(
+            extent,
+            roi,
+            item.dab,
+            item.tip,
+            &allowed,
+            motion,
+            rates.pressure_squeeze != 0,
+        )
+        .map_err(|_| Error::Transport)?;
         if let Some(p) = paper {
             p.apply_for_tip(roi, &mut contact, item.tip).map_err(|_| Error::Transport)?;
         }
@@ -179,7 +191,8 @@ where
             }
         }
         let mut field = Film::from_cells(w as usize, h as usize, patch).map_err(|_| Error::Transport)?;
-        let report = pulse(&mut field, &mut brush, contact.contact(), rates).map_err(|_| Error::Transport)?;
+        let report = pulse(&mut field, &mut brush, contact.contact(), contact.pressure(), rates)
+            .map_err(|_| Error::Transport)?;
         aggregate.moved += report.moved;
         aggregate.flux_edges += report.flux_edges;
         aggregate.picked += report.picked;

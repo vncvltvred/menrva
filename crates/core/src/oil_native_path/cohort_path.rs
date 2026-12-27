@@ -90,7 +90,7 @@ pub(crate) fn cohort_stroke_with_paper(
         rates,
         renderer,
         paper,
-        stroke::stage_with_flow,
+        stroke::stage_with_flow_pressures,
     )
 }
 // One exact native capture/contact/projection route. The alternate flow
@@ -116,6 +116,7 @@ where
         Option<&FreshSupply>,
         u32,
         &[stroke::FlowPulse<'a>],
+        Option<&[&'a [u16]]>,
         Rates,
     ) -> Result<Option<stroke::FlowPrepared>, age::Error>,
 {
@@ -131,7 +132,7 @@ where
     // refuses partial user selections in Wet Material. Independent new modes
     // may supply an admitted mask; never substitute this all-true assumption
     // when a native selection, alpha lock, or other restriction exists.
-    let flow_enabled = rates.drag != 0 || rates.leveling != 0;
+    let flow_enabled = rates.flow_enabled();
     let mut contact = Vec::with_capacity(dabs.len());
     let mut previous: Option<[f32; 2]> = None;
     for d in dabs {
@@ -148,7 +149,15 @@ where
             Motion::default()
         };
         let allowed = vec![true; r.pixels()];
-        let mut raster = planes::raster_contact(extent, r, d.dab, d.tip, &allowed, motion)?;
+        let mut raster = planes::raster_contact_with_pressure(
+            extent,
+            r,
+            d.dab,
+            d.tip,
+            &allowed,
+            motion,
+            rates.pressure_squeeze != 0,
+        )?;
         if let Some(p) = paper {
             p.apply_for_tip(r, &mut raster, d.tip)?;
         }
@@ -167,7 +176,14 @@ where
                 motion: *m,
             })
             .collect::<Vec<_>>();
-        stage_flow(layer, owner, source, capacity, &pulses, rates)?.map(|p| {
+        // The bounded optional pressure planes belong to these exact
+        // admitted contacts, never to raw/predicted samples or another dab.
+        let pressures = if rates.pressure_squeeze != 0 {
+            Some(contact.iter().map(|(_, c, _)| c.pressure().ok_or(Error::Capture)).collect::<Result<Vec<_>, _>>()?)
+        } else {
+            None
+        };
+        stage_flow(layer, owner, source, capacity, &pulses, pressures.as_deref(), rates)?.map(|p| {
             let (prepared, flow) = p.into_parts();
             (prepared, Some(flow))
         })
