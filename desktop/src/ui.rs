@@ -1092,7 +1092,7 @@ impl Interface {
                 p.text(
                     ui.max_rect().left_top() + egui::vec2(8.0, 8.0),
                     egui::Align2::LEFT_TOP,
-                    format!("LIVE {}", preset.short()),
+                    format!("{} {}", tr("LIVE"), preset.short()),
                     egui::FontId::proportional(11.0),
                     Color32::from_rgb(255, 210, 128),
                 );

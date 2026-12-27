@@ -1692,7 +1692,7 @@ mod ffmpeg {
             let Some(output) = child.stdout.take() else {
                 let _ = child.kill();
                 let _ = child.wait();
-                return self.failed("ffmpeg gave no output".into());
+                return self.failed(menrva_core::tr("ffmpeg gave no output").into());
             };
             self.reading = Some((child, output));
             self.next = i;
@@ -1771,7 +1771,7 @@ mod ffmpeg {
         // can be observed. Failed waits do not leave an owned child behind.
         fn finish_eof<T>(&mut self) -> Result<Option<T>, String> {
             let Some((mut child, output)) = self.reading.take() else {
-                return self.failed("ffmpeg reader is unavailable".into());
+                return self.failed(menrva_core::tr("ffmpeg reader is unavailable").into());
             };
             drop(output);
             self.rgba = Vec::new();

@@ -38,7 +38,7 @@ pub struct Descriptor {
 pub const DESCRIPTORS: [Descriptor; 10] = [
     Descriptor {
         key: "studio",
-        title: "Studio",
+        title: "Studio", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Layers,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -53,7 +53,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "canvas-focus",
-        title: "Canvas Focus",
+        title: "Canvas Focus", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::None,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -68,7 +68,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "color",
-        title: "Color & Munsell",
+        title: "Color & Munsell", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Color,
         secondary: PanelIntent::None,
         bottom: BottomIntent::PaletteHistory,
@@ -83,7 +83,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "brush-material",
-        title: "Brush & Material",
+        title: "Brush & Material", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Brushes,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -98,7 +98,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "layers-composite",
-        title: "Layers & Composite",
+        title: "Layers & Composite", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Layers,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -113,7 +113,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "reference-perspective",
-        title: "Reference & Perspective",
+        title: "Reference & Perspective", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Reference,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -128,7 +128,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "animation",
-        title: "Animation & Pages",
+        title: "Animation & Pages", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::Layers,
         secondary: PanelIntent::None,
         bottom: BottomIntent::AnimationTimeline,
@@ -143,7 +143,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "type-graphic",
-        title: "Type & Graphic",
+        title: "Type & Graphic", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::TextAndShape,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,
@@ -158,7 +158,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "3d-texture",
-        title: "Model & Texture",
+        title: "Model & Texture", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::ModelLayers,
         secondary: PanelIntent::Reference,
         bottom: BottomIntent::None,
@@ -173,7 +173,7 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
     },
     Descriptor {
         key: "scientific-study",
-        title: "Scientific Study",
+        title: "Scientific Study", // i18n: literal (internal geometry descriptor; visible names are owned by workspace.rs)
         primary: PanelIntent::StudyActions,
         secondary: PanelIntent::None,
         bottom: BottomIntent::None,

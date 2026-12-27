@@ -242,8 +242,8 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
             vec![
                 Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
                 Button(
-                    "View study",
-                    Some(if showing.study_grey { "Gray (legacy)" } else { showing.study.label() }),
+                    tr("View study"),
+                    Some(if showing.study_grey { tr("Gray (legacy)") } else { tr(showing.study.label()) }),
                     Some(Act::Page(Page::ViewStudy)),
                 ),
             ],
@@ -473,8 +473,8 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             vec![
                 Button(tr("Canvas information"), None, Some(Act::CanvasInfo)),
                 Button(
-                    "View study",
-                    Some(if showing.study_grey { "Gray (legacy)" } else { showing.study.label() }),
+                    tr("View study"),
+                    Some(if showing.study_grey { tr("Gray (legacy)") } else { tr(showing.study.label()) }),
                     Some(Act::Page(Page::ViewStudy)),
                 ),
             ],
@@ -491,7 +491,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Menrva"), None, Some(Act::Share(Format::Procraft))),
                 Button("Procreate", None, Some(Act::Share(Format::Package))), // i18n: literal (a file format's name)
                 Button(tr("PSD"), None, Some(Act::Share(Format::Psd))),
-                Button("OpenRaster", None, Some(Act::Share(Format::Ora))),
+                Button("OpenRaster", None, Some(Act::Share(Format::Ora))), // i18n: literal (a file format name)
                 Button(tr("PDF"), None, Some(Act::Share(Format::Pdf))),
                 Button(tr("JPEG"), None, Some(Act::Share(Format::Jpeg))),
                 Button(tr("PNG"), None, Some(Act::Share(Format::Png))),
@@ -2245,7 +2245,7 @@ impl Actions {
     /// Advanced cursor settings: when the brush cursor shows, and how it is drawn.
     fn study_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, showing: &Showing) -> Option<Tapped> {
         use menrva_core::ViewStudy;
-        if self.page_header(ui, look, body, "View study") {
+        if self.page_header(ui, look, body, tr("View study")) {
             return None;
         }
         let list =

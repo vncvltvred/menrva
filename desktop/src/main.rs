@@ -541,7 +541,7 @@ fn main() {
     }
     // Resolve the compatible data root before any preference, log or gallery uses it.
     if let Err(error) = files::init_app_dir() {
-        files::tell("Menrva cannot open its data folder", &error.to_string());
+        files::tell(tr("Menrva cannot open its data folder"), &error.to_string());
         std::process::exit(1);
     }
     // the language picked in Advanced settings, else the system's, before anything shows words
