@@ -7,7 +7,7 @@
 //! groups only. It does not infer compatibility by a blend's display name.
 
 use super::{CanvasSession,ExportLayers,MobileError,file_error,file_said,thumbnail,write_file_atomically};
-use menrva_engine::{document::{BlendMode,Document,Layer,LayerId,LayerKind},profile::Profile,zip::{ZipReader,ZipWriter}};
+use menrva_engine::{document::{BlendMode,Document,Layer,LayerId,LayerKind},profile::Profile,zip::{StrictZipReader as ZipReader,ZipWriter}};
 use roxmltree::Node;
 use std::{collections::BTreeSet,path::Path,sync::Arc,io::Cursor};
 
@@ -293,8 +293,26 @@ fn offset(image:Image,w:u32,h:u32,x:i32,y:i32)->Result<Vec<u8>>{
 fn archive(path:&Path)->Result<(ZipReader<'static>,Stack)>{
     let m=std::fs::symlink_metadata(path).map_err(|_|invalid())?;
     if !m.file_type().is_file()||m.len()>MAX_ARCHIVE{return Err(limit());}
-    let zip=ZipReader::open(path).ok_or_else(invalid)?;
-    if !zip.names_agree()||!zip.first_stored_entry("mimetype")||zip.size("mimetype")!=Some(MIME.len())
+    // Admit the actual opened regular file; on Unix a substituted FIFO or
+    // symlink must not block the import worker after the path's first stat.
+    #[cfg(unix)]
+    let file={
+        use rustix::fs::{open,Mode,OFlags};
+        std::fs::File::from(open(path,OFlags::RDONLY|OFlags::NONBLOCK|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(|_|invalid())?)
+    };
+    #[cfg(windows)]
+    let file={
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        let file=std::fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(path).map_err(|_|invalid())?;
+        if file.metadata().map_err(|_|invalid())?.file_attributes()&0x400!=0{return Err(invalid());}
+        file
+    };
+    #[cfg(not(any(unix,windows)))]
+    let file=std::fs::File::open(path).map_err(|_|invalid())?;
+    let zip=ZipReader::from_file(file,MAX_ARCHIVE,MAX_NODES+32,MAX_PNG).ok_or_else(invalid)?;
+    // Already admitted one exact physical/central record inventory; the
+    // physical first file must be uncompressed, independent of CD order.
+    if !zip.first_stored_entry("mimetype")||zip.size("mimetype")!=Some(MIME.len())
         ||zip.read("mimetype").as_deref()!=Some(MIME.as_bytes()){
         return Err(invalid());
     }
@@ -578,6 +596,169 @@ mod tests{
         std::fs::create_dir_all(&p).unwrap();p
     }
     fn at(p:&[u8],x:usize,y:usize)->[u8;4]{p[(y*8+x)*4..(y*8+x+1)*4].try_into().unwrap()}
+
+    // Independent fixtures produced entirely in memory with Python's
+    // Python 3.12.16 standard zipfile writer, force_zip64=True for XML
+    // and PNG entries. Both contain an actual 2x2 opaque red PNG and UTF-8
+    // filename. The unseekable writer emits 32-bit descriptors for stored
+    // mimetype and the directory, and 64-bit descriptors for each PNG/XML.
+    const PYTHON_ORA_PIPE:&str="UEsDBBQACAAAAK02ml0AAAAAAAAAAAAAAAAIAAAAbWltZXR5cGVpbWFnZS9vcGVucmFzdGVyUEsHCMea8IwQAAAAEAAAAFBLAwQUAAgAAACtNppdAAAAAAAAAAAAAAAABQAAAGRhdGEvUEsHCAAAAAAAAAAAAAAAAFBLAwQtAAgACAAAACEAAAAAAP//////////CQAUAHN0YWNrLnhtbAEAEAAAAAAAAAAAAAAAAAAAAAAAs8nMTUxPVShLLSrOzM+zVTLQM9AzU1Iot1UyUlLIAJMVRanFtkrmQFYljGVnU1ySmJxtZ5OTWJlapJCXmJtqq3S4s6Q0JVVJobgo2VYpJbEkUf/wSpCIXkFeupK+nY0+VI8+2Eo7AFBLBwjsDBQvZwAAAAAAAAB6AAAAAAAAAFBLAwQtAAgICAAAACEAAAAAAP//////////DwAUAGRhdGEvw6l0dWRlLnBuZwEAEAAAAAAAAAAAAAAAAAAAAAAA6wzwc+flkuJiYGDg9fRwCQLSTCDMwQYki7bxqgApQU8Xx5CKOck/zh/4IN8imcDD4H6K/Wd6ZN52oCSDp6ufyzqnhCYAUEsHCGq3RGxFAAAAAAAAAEoAAAAAAAAAUEsDBC0ACAAIAAAAIQAAAAAA//////////8PABQAbWVyZ2VkaW1hZ2UucG5nAQAQAAAAAAAAAAAAAAAAAAAAAADrDPBz5+WS4mJgYOD19HAJAtJMIMzBBiSLtvGqAClBTxfHkIo5yT/OH/gg3yKZwMPgfor9Z3pk3nagJIOnq5/LOqeEJgBQSwcIardEbEUAAAAAAAAASgAAAAAAAABQSwMELQAIAAgAAAAhAAAAAAD//////////xgAFABUaHVtYm5haWxzL3RodW1ibmFpbC5wbmcBABAAAAAAAAAAAAAAAAAAAAAAAOsM8HPn5ZLiYmBg4PX0cAkC0kwgzMEGJIu28aoAKUFPF8eQijnJP84f+CDfIpnAw+B+iv1nemTedqAkg6ern8s6p4QmAFBLBwhqt0RsRQAAAAAAAABKAAAAAAAAAFBLAQIUAxQACAAAAK02ml3HmvCMEAAAABAAAAAIAAAAAAAAAAAAAACAAQAAAABtaW1ldHlwZVBLAQIUAxQACAAAAK02ml0AAAAAAAAAAAAAAAAFAAAAAAAAAAAAEAD9QUYAAABkYXRhL1BLAQItAy0ACAAIAAAAIQDsDBQvZwAAAHoAAAAJAAAAAAAAAAAAAACAAXkAAABzdGFjay54bWxQSwECLQMtAAgICAAAACEAardEbEUAAABKAAAADwAAAAAAAAAAAAAAgAEzAQAAZGF0YS/DqXR1ZGUucG5nUEsBAi0DLQAIAAgAAAAhAGq3RGxFAAAASgAAAA8AAAAAAAAAAAAAAIAB0QEAAG1lcmdlZGltYWdlLnBuZ1BLAQItAy0ACAAIAAAAIQBqt0RsRQAAAEoAAAAYAAAAAAAAAAAAAACAAW8CAABUaHVtYm5haWxzL3RodW1ibmFpbC5wbmdQSwUGAAAAAAYABgBgAQAAFgMAAAAA";
+    const PYTHON_ORA_SEEK:&str="UEsDBBQAAAAAAK02ml3HmvCMEAAAABAAAAAIAAAAbWltZXR5cGVpbWFnZS9vcGVucmFzdGVyUEsDBBQAAAAAAK02ml0AAAAAAAAAAAAAAAAFAAAAZGF0YS9QSwMELQAAAAgAAAAhAOwMFC///////////wkAFABzdGFjay54bWwBABAAegAAAAAAAABnAAAAAAAAALPJzE1MT1UoSy0qzszPs1Uy0DPQM1NSKLdVMlJSyACTFUWpxbZK5kBWJYxlZ1NckpicbWeTk1iZWqSQl5ibaqt0uLOkNCVVSaG4KNlWKSWxJFH/8EqQiF5BXrqSvp2NPlSPPthKOwBQSwMELQAACAgAAAAhAGq3RGz//////////w8AFABkYXRhL8OpdHVkZS5wbmcBABAASgAAAAAAAABFAAAAAAAAAOsM8HPn5ZLiYmBg4PX0cAkC0kwgzMEGJIu28aoAKUFPF8eQijnJP84f+CDfIpnAw+B+iv1nemTedqAkg6ern8s6p4QmAFBLAwQtAAAACAAAACEAardEbP//////////DwAUAG1lcmdlZGltYWdlLnBuZwEAEABKAAAAAAAAAEUAAAAAAAAA6wzwc+flkuJiYGDg9fRwCQLSTCDMwQYki7bxqgApQU8Xx5CKOck/zh/4IN8imcDD4H6K/Wd6ZN52oCSDp6ufyzqnhCYAUEsDBC0AAAAIAAAAIQBqt0Rs//////////8YABQAVGh1bWJuYWlscy90aHVtYm5haWwucG5nAQAQAEoAAAAAAAAARQAAAAAAAADrDPBz5+WS4mJgYOD19HAJAtJMIMzBBiSLtvGqAClBTxfHkIo5yT/OH/gg3yKZwMPgfor9Z3pk3nagJIOnq5/LOqeEJgBQSwECFAMUAAAAAACtNppdx5rwjBAAAAAQAAAACAAAAAAAAAAAAAAAgAEAAAAAbWltZXR5cGVQSwECFAMUAAAAAACtNppdAAAAAAAAAAAAAAAABQAAAAAAAAAAABAA/UE2AAAAZGF0YS9QSwECLQMtAAAACAAAACEA7AwUL2cAAAB6AAAACQAAAAAAAAAAAAAAgAFZAAAAc3RhY2sueG1sUEsBAi0DLQAACAgAAAAhAGq3RGxFAAAASgAAAA8AAAAAAAAAAAAAAIAB+wAAAGRhdGEvw6l0dWRlLnBuZ1BLAQItAy0AAAAIAAAAIQBqt0RsRQAAAEoAAAAPAAAAAAAAAAAAAACAAYEBAABtZXJnZWRpbWFnZS5wbmdQSwECLQMtAAAACAAAACEAardEbEUAAABKAAAAGAAAAAAAAAAAAAAAgAEHAgAAVGh1bWJuYWlscy90aHVtYm5haWwucG5nUEsFBgAAAAAGAAYAYAEAAJYCAAAAAA==";
+    // Same real writer with its ZIP64 threshold lowered *only in the
+    // fixture process*. Global end records, agreeing classic narrow end
+    // fields, size-wide descriptors and an offset-only empty member.
+    const PYTHON_ORA_GLOBAL:&str="UEsDBC0ACAAAAFE3ml0AAAAA//////////8IABQAbWltZXR5cGUBABAAAAAAAAAAAAAAAAAAAAAAAGltYWdlL29wZW5yYXN0ZXJQSwcIx5rwjBAAAAAAAAAAEAAAAAAAAABQSwMEFAAIAAAAUTeaXQAAAAAAAAAAAAAAAAUAAABkYXRhL1BLBwgAAAAAAAAAAAAAAABQSwMELQAIAAgAUTeaXQAAAAD//////////wkAFABzdGFjay54bWwBABAAAAAAAAAAAAAAAAAAAAAAALPJzE1MT1UoSy0qzszPs1Uy0DPQM1NSKLdVMlJSyACTFUWpxbZK5kBWJYxlZ1NckpicbWeTk1iZWqSQl5ibaqt0uLOkNCVVSaG4KNlWKSWxJFH/8EqQiF5BXrqSvp2NPlSPPthKOwBQSwcI7AwUL2cAAAAAAAAAegAAAAAAAABQSwMELQAICAgAUTeaXQAAAAD//////////w8AFABkYXRhL8OpdHVkZS5wbmcBABAAAAAAAAAAAAAAAAAAAAAAAOsM8HPn5ZLiYmBg4PX0cAkC0kwgzMEGJIu28aoAKUFPF8eQijnJP84f+CDfIpnAw+B+iv1nemTedqAkg6ern8s6p4QmAFBLBwhqt0RsRQAAAAAAAABKAAAAAAAAAFBLAwQtAAgACABRN5pdAAAAAP//////////DwAUAG1lcmdlZGltYWdlLnBuZwEAEAAAAAAAAAAAAAAAAAAAAAAA6wzwc+flkuJiYGDg9fRwCQLSTCDMwQYki7bxqgApQU8Xx5CKOck/zh/4IN8imcDD4H6K/Wd6ZN52oCSDp6ufyzqnhCYAUEsHCGq3RGxFAAAAAAAAAEoAAAAAAAAAUEsDBC0ACAAIAFE3ml0AAAAA//////////8YABQAVGh1bWJuYWlscy90aHVtYm5haWwucG5nAQAQAAAAAAAAAAAAAAAAAAAAAADrDPBz5+WS4mJgYOD19HAJAtJMIMzBBiSLtvGqAClBTxfHkIo5yT/OH/gg3yKZwMPgfor9Z3pk3nagJIOnq5/LOqeEJgBQSwcIardEbEUAAAAAAAAASgAAAAAAAABQSwECLQMtAAgAAABRN5pdx5rwjP//////////CAAUAAAAAAAAAAAAgAEAAAAAbWltZXR5cGUBABAAEAAAAAAAAAAQAAAAAAAAAFBLAQItAy0ACAAAAFE3ml0AAAAAAAAAAAAAAAAFAAwAAAAAAAAAEAD9Qf////9kYXRhLwEACABiAAAAAAAAAFBLAQItAy0ACAAIAFE3ml3sDBQv//////////8JABwAAAAAAAAAAACAAf////9zdGFjay54bWwBABgAegAAAAAAAABnAAAAAAAAAJUAAAAAAAAAUEsBAi0DLQAICAgAUTeaXWq3RGz//////////w8AHAAAAAAAAAAAAIAB/////2RhdGEvw6l0dWRlLnBuZwEAGABKAAAAAAAAAEUAAAAAAAAATwEAAAAAAABQSwECLQMtAAgACABRN5pdardEbP//////////DwAcAAAAAAAAAAAAgAH/////bWVyZ2VkaW1hZ2UucG5nAQAYAEoAAAAAAAAARQAAAAAAAADtAQAAAAAAAFBLAQItAy0ACAAIAFE3ml1qt0Rs//////////8YABwAAAAAAAAAAACAAf////9UaHVtYm5haWxzL3RodW1ibmFpbC5wbmcBABgASgAAAAAAAABFAAAAAAAAAIsCAAAAAAAAUEsGBiwAAAAAAAAALQAtAAAAAAAAAAAABgAAAAAAAAAGAAAAAAAAAPABAAAAAAAAMgMAAAAAAABQSwYHAAAAACIFAAAAAAAAAQAAAFBLBQYAAAAABgAGAPABAAAyAwAAAAA=";
+
+    fn z16(bytes:&[u8],at:usize)->u16{u16::from_le_bytes(bytes[at..at+2].try_into().unwrap())}
+    fn z32(bytes:&[u8],at:usize)->u32{u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())}
+    fn put16(bytes:&mut[u8],at:usize,n:u16){bytes[at..at+2].copy_from_slice(&n.to_le_bytes());}
+    fn put32(bytes:&mut[u8],at:usize,n:u32){bytes[at..at+4].copy_from_slice(&n.to_le_bytes());}
+    #[derive(Clone)]
+    struct FixtureRecord { name:String, central:usize, local:usize, body:usize, compressed:usize }
+
+    // All local/central positions in these small generated test fixtures
+    // (wide LOCAL headers are handled; their central fields fit u32).
+    fn fixture_records(bytes:&[u8])->(usize,usize,Vec<FixtureRecord>){
+        let end=bytes.len()-22;assert_eq!(z32(bytes,end),0x0605_4B50);
+        let directory=z32(bytes,end+16)as usize;
+        let mut at=directory;let mut records=Vec::new();
+        for _ in 0..z16(bytes,end+10){
+            assert_eq!(z32(bytes,at),0x0201_4B50);
+            let n=z16(bytes,at+28)as usize;
+            let name=std::str::from_utf8(&bytes[at+46..at+46+n]).unwrap().to_owned();
+            let local=z32(bytes,at+42)as usize;
+            assert_eq!(z32(bytes,local),0x0403_4B50);
+            let body=local+30+z16(bytes,local+26)as usize+z16(bytes,local+28)as usize;
+            records.push(FixtureRecord{name,central:at,local,body,compressed:z32(bytes,at+20)as usize});
+            at+=46+n+z16(bytes,at+30)as usize+z16(bytes,at+32)as usize;
+        }
+        assert_eq!(at,end);
+        (directory,end,records)
+    }
+    fn fixture_record(bytes:&[u8],name:&str)->FixtureRecord{
+        fixture_records(bytes).2.into_iter().find(|r|r.name==name).unwrap()
+    }
+
+    // Modify only a synthetic fixture at a data/descriptor boundary.
+    // Update every actual subsequent local offset and the directory start,
+    // so negative cases cannot accidentally fail mere Zip offset mismatch.
+    fn fixture_splice(bytes:&[u8],at:usize,remove:usize,insert:&[u8])->Vec<u8>{
+        let (directory,end,records)=fixture_records(bytes);
+        assert!(at+remove<=directory);
+        let shift=|p:usize|if p>=at+remove{p-remove+insert.len()}else{p};
+        let mut out=bytes.to_vec();
+        out.splice(at..at+remove,insert.iter().copied());
+        for r in records{
+            put32(&mut out,shift(r.central)+42,shift(r.local)as u32);
+        }
+        put32(&mut out,shift(end)+16,shift(directory)as u32);
+        out
+    }
+
+    #[test]
+    fn actual_openraster_python_streaming_and_seekable_zip64_descriptor_controls() {
+        use crate::history_size_tests::{gpu,show};
+        let gpu=gpu().expect("actual native GPU required for independent Python ORA witness");
+        let dir=root("openraster-strict-python");
+        let seek=menrva_engine::base64::decode(PYTHON_ORA_SEEK).unwrap();
+        let pipe=menrva_engine::base64::decode(PYTHON_ORA_PIPE).unwrap();
+        let global=menrva_engine::base64::decode(PYTHON_ORA_GLOBAL).unwrap();
+        let mut unsigned=pipe.clone();
+        // Strip exactly the optional signatures from one conventional 32-bit
+        // descriptor and one LOCAL Zip64 64-bit descriptor; all offsets
+        // coherent, CRC and actual sizes unchanged.
+        for name in ["mimetype","stack.xml"] {
+            let r=fixture_record(&unsigned,name);let at=r.body+r.compressed;
+            assert_eq!(z32(&unsigned,at),0x0807_4B50);
+            unsigned=fixture_splice(&unsigned,at,4,&[]);
+        }
+        for (n,bytes) in [("seekable",seek),("stream",pipe),("unsigned",unsigned),("global",global)]{
+            let file=dir.join(format!("{n}.ora"));std::fs::write(&file,&bytes).unwrap();
+            let (zip,stack)=archive(&file).unwrap();
+            assert!(zip.first_stored_entry("mimetype"));
+            assert_eq!((stack.w,stack.h),(2,2));
+            assert!(zip.names().any(|name|name=="data/étude.png"));
+            drop(zip);
+            let session=open(&file,n).unwrap();show(&session,&gpu);
+            {
+                let mut st=session.shared.lock();let st=&mut *st;
+                let(c,g)=(st.canvas.as_mut().unwrap(),st.gpu.as_ref().unwrap());
+                c.render(g,&mut st.doc,None);
+                let [layer]=st.doc.layers() else{panic!("actual one-layer ORA")};
+                assert_eq!(layer.name,"Étude");
+                assert_eq!(c.read_layer(g,layer.id).unwrap(),[255,0,0,255].repeat(4));
+                assert_eq!(c.read_composite(g).unwrap(),[255,0,0,255].repeat(4));
+            }
+            assert_eq!(std::fs::read(&file).unwrap(),bytes);
+        }
+        assert_eq!(gpu.errors(),0);
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("NATIVE OPENRASTER EXACT ZIP PYTHON ZIP64 AND DESCRIPTORS EXECUTED");
+    }
+
+    #[test]
+    fn openraster_refuses_exact_local_central_descriptor_and_deflate_disagreement(){
+        let dir=root("openraster-strict-byte-mutations");
+        let original=dir.join("original.ora");fixture(&original,XML,None);
+        let good=std::fs::read(&original).unwrap();
+        assert!(archive(&original).is_ok());
+        let r=fixture_record(&good,"stack.xml");
+        assert_eq!(z16(&good,r.local+8),8);
+        let mut bads=Vec::new();
+        // Local crc, compressed/uncompressed sizes, method or descriptor
+        // flag conflict. The directory-led older reader still sees XML.
+        for delta in [6usize,8,14,18,22]{
+            let mut b=good.clone();b[r.local+delta]^=1;bads.push(b);
+        }
+        // Both headers say bit3 set with zero local placeholders, but no
+        // actual descriptor exists between the two physical records.
+        let mut no_descriptor=good.clone();
+        let flags=z16(&no_descriptor,r.local+6)|8;
+        put16(&mut no_descriptor,r.local+6,flags);
+        put16(&mut no_descriptor,r.central+8,flags);
+        no_descriptor[r.local+14..r.local+26].fill(0);
+        bads.push(no_descriptor);
+        // A valid DEFLATE prefix plus extra bytes or a second complete
+        // raw stream. Both local and central sizes and every subsequent
+        // physical offset are exactly adjusted. Only complete input
+        // decoding can detect this, not CRC/decompressed length alone.
+        for suffix in [vec![0xA5,0x5A],miniz_oxide::deflate::compress_to_vec(b"second",6)]{
+            let mut b=fixture_splice(&good,r.body+r.compressed,0,&suffix);
+            let now=fixture_record(&b,"stack.xml");
+            put32(&mut b,now.local+18,(r.compressed+suffix.len())as u32);
+            put32(&mut b,now.central+20,(r.compressed+suffix.len())as u32);
+            bads.push(b);
+        }
+        for (i,bytes) in bads.into_iter().enumerate(){
+            let old=menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+            assert!(old.names_agree());
+            assert_eq!(old.read("stack.xml").as_deref(),Some(XML.as_bytes()),"old prefix/header salvage control {i}");
+            let file=dir.join(format!("bad-{i}.ora"));
+            std::fs::write(&file,&bytes).unwrap();
+            assert!(open(&file,"refused").is_err(),"actual ORA import refuses {i}");
+            assert_eq!(std::fs::read(&file).unwrap(),bytes);
+        }
+
+        // Exact signed Zip64 descriptor and placeholder extra-field
+        // mutations of the independent unseekable Python ZIP.
+        let pipe=menrva_engine::base64::decode(PYTHON_ORA_PIPE).unwrap();
+        let r=fixture_record(&pipe,"stack.xml");
+        let at=r.body+r.compressed;
+        assert_eq!(z32(&pipe,at),0x0807_4B50);
+        let local_extra=r.local+30+z16(&pipe,r.local+26)as usize;
+        assert_eq!(z16(&pipe,local_extra),1);
+        for (i,point) in [at+4,at+8,at+16,local_extra,local_extra+4].into_iter().enumerate(){
+            let mut b=pipe.clone();b[point]^=1;
+            let old=menrva_engine::zip::ZipReader::new(&b).unwrap();
+            assert_eq!(old.read("stack.xml"),menrva_engine::zip::ZipReader::new(&pipe).unwrap().read("stack.xml"));
+            let file=dir.join(format!("bad-descriptor-{i}.ora"));
+            std::fs::write(&file,&b).unwrap();
+            assert!(open(&file,"refused").is_err(),"wrong CRC/size or conflicting/missing Zip64 local extra {i}");
+            assert_eq!(std::fs::read(&file).unwrap(),b);
+        }
+        assert_eq!(std::fs::read(&original).unwrap(),good);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn openraster_name_escape_and_raw_xml_budgets_are_symmetric(){
