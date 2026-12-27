@@ -102,6 +102,9 @@ pub struct QuickMenu {
     /// list showing), the button the touch that opened it aims at, and what that touch let go
     /// tapped, for the next frame to do.
     ring: Option<Pos2>,
+    // Only the native command that opened this ring can aim/release it.
+    // Keyboard or menu-button toggles do not inherit an older touch.
+    aiming: bool,
     aimed: Option<usize>,
     let_go: Option<Ran>,
     /// The menus (each six buttons, clockwise from the top), the one kept as active, and the one
@@ -135,6 +138,7 @@ impl Default for QuickMenu {
             scroll_to: false,
             press: None,
             ring: None,
+            aiming: false,
             aimed: None,
             let_go: None,
             menus,
@@ -166,8 +170,37 @@ impl QuickMenu {
         self.from = 0.0;
         self.choosing = None;
         self.shown_menu = self.active;
+        self.cancel_input();
+    }
+
+    /// Opened by the native touch command. Core touch routing owns the
+    /// initiating contact; any ordinary toggle revokes that ownership.
+    pub fn touch_toggle(&mut self, at: Pos2) {
+        self.toggle(at);
+        self.aiming = self.open;
+    }
+
+    fn stop_aim(&mut self) {
+        self.aiming = false;
         self.ring = None;
         self.aimed = None;
+    }
+
+    fn cancel_input(&mut self) {
+        self.stop_aim();
+        self.press = None;
+        self.let_go = None;
+    }
+
+    /// Check the actual window's focus events, including loss and regain
+    /// batched in one frame. A later holder release cannot act for that
+    /// old focus. Called also by the host when panes hide this menu.
+    pub(crate) fn cancel_unfocused(&mut self, ctx: &egui::Context) -> bool {
+        let lost = ctx.input(|i| !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if lost {
+            self.cancel_input();
+        }
+        lost
     }
 
     /// The touch that opened it, still down, is at `at` (points): the button it aims at shows
@@ -181,21 +214,33 @@ impl QuickMenu {
     /// tapped.
     pub fn let_go(&mut self, session: &CanvasSession, at: Pos2, run: bool) {
         let slot = self.aim_at(at).filter(|_| run);
-        self.aimed = None;
+        // One terminal per touch, even when it aimed at nothing or cancelled.
+        self.stop_aim();
+        if !run {
+            self.let_go = None;
+            return;
+        }
         let (Some(i), Some(opened)) = (slot, self.at) else { return };
         let Some(&action) = self.slots().get(i) else { return };
-        self.let_go = Some(self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush));
+        let tapped = self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush);
         self.close();
+        // Explicit closes and new opens revoke this, but closing for this
+        // accepted release must itself leave the single result available.
+        self.let_go = Some(tapped);
     }
 
     /// The button a touch at `at` (points) aims at, the ring as last drawn.
     fn aim_at(&self, at: Pos2) -> Option<usize> {
+        if !self.aiming || self.choosing.is_some() || self.menus_open || !at.x.is_finite() || !at.y.is_finite() {
+            return None;
+        }
         let (opened, c) = (self.at.filter(|_| self.open)?, self.ring?);
         let aimed = quick_menu_aim(at.x - c.x, at.y - c.y, opened.x - c.x, opened.y - c.y)?;
         usize::try_from(aimed).ok()
     }
 
     pub fn close(&mut self) {
+        self.cancel_input();
         if self.open {
             self.from = self.shown();
             self.open = false;
@@ -221,6 +266,20 @@ impl QuickMenu {
         self.menus.get(self.shown_menu).map_or(&[], |m| &m.slots)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_action(&mut self, action: QuickAction) {
+        self.close();
+        self.at = None;
+        self.menus = vec![QuickMenuSet { name: "Test menu".into(), slots: vec![action; 6], brushes: vec![0; 6] }];
+        self.active = 0;
+        self.shown_menu = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_finish_open(&mut self) {
+        self.since = Instant::now() - Duration::from_secs_f32(OPEN_SECS);
+    }
+
     fn keep(&self) {
         crate::files::keep_quick_menus(&quick_menus_saved(self.menus.clone()), self.active);
     }
@@ -244,23 +303,31 @@ impl QuickMenu {
         session: &CanvasSession,
         keep_brushes: &mut bool,
     ) -> Option<Ran> {
-        // what the touch that opened it tapped as it let go
+        if self.cancel_unfocused(ctx) {
+            return None;
+        }
+        // Escape owns an undelivered aimed release too, even though its
+        // ring has already begun closing. Do not let it become a shortcut.
+        if (self.open || self.let_go.is_some()) && crate::ui::escape(ctx) {
+            self.cancel_input();
+            if self.open {
+                if self.choosing.is_some() {
+                    self.choosing = None;
+                } else if self.menus_open {
+                    self.close_menus();
+                } else {
+                    self.close();
+                }
+            }
+        }
+        // What the initiating touch tapped is consumed exactly once,
+        // including ordinary frames while the closed ring is still fading.
         let tapped = self.let_go.take();
         let Some(at) = self.at else { return tapped };
         let shown = self.shown();
         if !self.open && shown <= 0.0 {
             self.at = None;
             return tapped;
-        }
-        // Escape closes the picker if it is open, else the menu, as a tap elsewhere does
-        if self.open && crate::ui::escape(ctx) {
-            if self.choosing.is_some() {
-                self.choosing = None;
-            } else if self.menus_open {
-                self.close_menus();
-            } else {
-                self.close();
-            }
         }
         if self.since.elapsed().as_secs_f32() < OPEN_SECS.max(CLOSE_SECS) {
             ctx.request_repaint();
@@ -276,7 +343,7 @@ impl QuickMenu {
         );
         // the touch that opened it aims at the buttons against the ring as drawn, while no button's
         // picker or the menus' list shows
-        self.ring = (self.open && self.choosing.is_none() && !self.menus_open).then_some(c);
+        self.ring = (self.aiming && self.open && self.choosing.is_none() && !self.menus_open).then_some(c);
         let alpha = shown.clamp(0.0, 1.0);
         let fade = |argb_colour: u32| argb(argb_colour).gamma_multiply(alpha);
         let mut ran = None;
@@ -359,6 +426,11 @@ impl QuickMenu {
                 }
             }
         });
+        // A nested picker/list becomes the input owner as soon as it opens;
+        // a previously saved ring centre cannot authorize the old release.
+        if self.choosing.is_some() || self.menus_open {
+            self.stop_aim();
+        }
         if let Some(i) = self.choosing {
             let (dx, dy) = SLOTS.get(i).copied().unwrap_or_default();
             let centre_x = c.x + dx;
@@ -392,7 +464,7 @@ impl QuickMenu {
         if ran.is_some() {
             self.close();
         }
-        ran
+        tapped.or(ran)
     }
 
     /// Button `i` (or the middle) pressed this frame: true the frame its hold's time runs out (it
@@ -815,5 +887,176 @@ impl QuickMenu {
         self.marked = None;
         self.swipe = None;
         self.keep();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    fn frame(menu: &mut QuickMenu, session: &CanvasSession, ctx: &egui::Context, events: Vec<Event>) -> Vec<Ran> {
+        let mut results = Vec::new();
+        let mut look = Look::default();
+        let mut keep = false;
+        let mut output = ctx.clone().run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                events,
+                ..RawInput::default()
+            },
+            |ui| {
+                if let Some(result) = menu.show(ui.ctx(), &mut look, session, &mut keep) {
+                    results.push(result);
+                }
+            },
+        );
+        output.textures_delta.clear();
+        results
+    }
+
+    fn setup() -> (QuickMenu, std::sync::Arc<CanvasSession>, egui::Context, Pos2, Pos2) {
+        let mut menu = QuickMenu::default();
+        menu.fixture_action(QuickAction::NewLayer);
+        let session = CanvasSession::new(32, 32);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let origin = pos2(450.0, 350.0);
+        let aimed = origin + vec2(SLOTS[0].0, SLOTS[0].1);
+        (menu, session, ctx, origin, aimed)
+    }
+
+    fn open(menu: &mut QuickMenu, session: &CanvasSession, ctx: &egui::Context, origin: Pos2) {
+        menu.touch_toggle(origin);
+        menu.fixture_finish_open();
+        assert!(frame(menu, session, ctx, Vec::new()).is_empty());
+        assert!(menu.open && menu.aiming && menu.ring.is_some());
+    }
+
+    fn fading(menu: &mut QuickMenu) {
+        assert!(!menu.open && menu.let_go.is_some());
+        // Hold the deterministic nonzero visual fade for this test. The
+        // native show/dispatch path, not a simulated action consumer, runs.
+        menu.since = Instant::now() + Duration::from_secs(30);
+        assert!(menu.shown() > 0.0);
+    }
+
+    #[test]
+    fn native_quick_menu_aimed_release_dispatches_once_during_fade_and_after_fade() {
+        let (mut menu, session, ctx, origin, aimed) = setup();
+        open(&mut menu, &session, &ctx, origin);
+        menu.aim(aimed);
+        assert_eq!(menu.aimed, Some(0));
+        menu.let_go(&session, aimed, true);
+        fading(&mut menu);
+        // A duplicate native terminal cannot replace or add to the first.
+        menu.let_go(&session, origin + vec2(191.0, 39.0), true);
+        let actual = frame(&mut menu, &session, &ctx, Vec::new());
+        assert!(matches!(actual.as_slice(), [Ran::Action(QuickAction::NewLayer, at)] if *at == origin));
+        assert!(menu.at.is_some() && !menu.open, "real result returned before visual fade ends");
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        menu.let_go(&session, aimed, true);
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, aimed, true);
+        menu.since = Instant::now() - Duration::from_secs(1);
+        let actual = frame(&mut menu, &session, &ctx, Vec::new());
+        assert!(matches!(actual.as_slice(), [Ran::Action(QuickAction::NewLayer, at)] if *at == origin));
+        assert!(menu.at.is_none());
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn native_quick_menu_release_cancel_focus_escape_nested_and_new_open_refuse_old_owner() {
+        let (mut menu, session, ctx, origin, aimed) = setup();
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, aimed, false);
+        assert!(menu.open && !menu.aiming);
+        menu.let_go(&session, aimed, true);
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        menu.close();
+
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, origin, true);
+        assert!(menu.open && !menu.aiming, "a central release leaves the menu open");
+        menu.let_go(&session, aimed, true);
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        menu.close();
+
+        for choosing in [true, false] {
+            open(&mut menu, &session, &ctx, origin);
+            // A submenu opened during the previous draw, while its old
+            // ring centre is still cached. This release must not run it.
+            if choosing {
+                menu.choosing = Some(0);
+            } else {
+                menu.menus_open = true;
+            }
+            assert!(menu.ring.is_some());
+            menu.let_go(&session, aimed, true);
+            assert!(menu.open && !menu.aiming && menu.let_go.is_none());
+            menu.close();
+        }
+
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, aimed, true);
+        fading(&mut menu);
+        let escape = [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .collect();
+        assert!(frame(&mut menu, &session, &ctx, escape).is_empty());
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, aimed, true);
+        fading(&mut menu);
+        assert!(
+            frame(&mut menu, &session, &ctx, vec![Event::WindowFocused(false), Event::WindowFocused(true)]).is_empty()
+        );
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+
+        open(&mut menu, &session, &ctx, origin);
+        assert!(
+            frame(&mut menu, &session, &ctx, vec![Event::WindowFocused(false), Event::WindowFocused(true)]).is_empty()
+        );
+        menu.let_go(&session, aimed, true);
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        menu.close();
+
+        open(&mut menu, &session, &ctx, origin);
+        menu.let_go(&session, aimed, true);
+        fading(&mut menu);
+        menu.toggle(origin);
+        assert!(menu.open && !menu.aiming && menu.let_go.is_none());
+        menu.let_go(&session, aimed, true);
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        menu.close();
+    }
+
+    #[test]
+    fn native_quick_menu_ordinary_pointer_button_still_dispatches_one_action() {
+        let (mut menu, session, ctx, origin, aimed) = setup();
+        menu.toggle(origin);
+        menu.fixture_finish_open();
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
+        let button = |pressed| Event::PointerButton {
+            pos: aimed,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(frame(&mut menu, &session, &ctx, vec![Event::PointerMoved(aimed), button(true)]).is_empty());
+        let actual = frame(&mut menu, &session, &ctx, vec![button(false)]);
+        assert!(matches!(actual.as_slice(), [Ran::Action(QuickAction::NewLayer, at)] if *at == origin));
+        assert!(frame(&mut menu, &session, &ctx, Vec::new()).is_empty());
     }
 }

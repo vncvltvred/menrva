@@ -573,6 +573,8 @@ impl Interface {
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
     pub fn closing(&mut self, session: &CanvasSession) {
+        // An undispatched radial-menu action belongs to the old canvas.
+        self.quick_menu.close();
         self.overlays.cancel_all_reference_picks();
         self.scientific_atelier = None;
         self.workspace_requested = false;
@@ -940,6 +942,7 @@ impl Interface {
             }
         }
         self.commands(&ctx, session, input);
+        self.quick_menu.cancel_unfocused(&ctx);
         // the brush library closed: what was done in it is kept
         let brushes_open = self.open == Some(Popover::Brushes);
         if self.brushes_were_open && !brushes_open {
@@ -2038,7 +2041,9 @@ impl Interface {
                 TouchCommand::RecolorTapped { x, y } => session.recolor_tap(x, y),
                 TouchCommand::CopyPaste => self.copy_paste = true,
                 TouchCommand::LayerSelect { x, y } => self.layer_select(ctx, session, x, y),
-                TouchCommand::QuickMenu { x, y } => self.quick_menu.toggle(egui::pos2(x, y) / ctx.pixels_per_point()),
+                TouchCommand::QuickMenu { x, y } => {
+                    self.quick_menu.touch_toggle(egui::pos2(x, y) / ctx.pixels_per_point())
+                }
                 // the touch that opened it aims at its buttons, and lifted taps the one it aims at
                 TouchCommand::QuickMenuAim { x, y } => self.quick_menu.aim(egui::pos2(x, y) / ctx.pixels_per_point()),
                 TouchCommand::QuickMenuLetGo { x, y, run } => {
@@ -7233,6 +7238,45 @@ mod tests {
         assert_eq!(w.session.layers().len(), before + 3);
         assert!(!w.ui.transform.on, "several land as they are");
         assert!(w.ui.export_card.busy());
+    }
+
+    #[test]
+    fn native_quick_menu_touch_command_dispatch_changes_canvas_once_and_rejects_focus_and_escape() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.ui.quick_menu.fixture_action(QuickAction::NewLayer);
+        let origin = w.ctx.content_rect().center();
+        let aimed = origin - vec2(0.0, 69.0);
+        let open = |w: &mut Window| {
+            w.input.commands.push(TouchCommand::QuickMenu { x: origin.x, y: origin.y });
+            w.frame();
+            w.ui.quick_menu.fixture_finish_open();
+            w.frame();
+        };
+        let release = |w: &mut Window| {
+            w.input.commands.push(TouchCommand::QuickMenuAim { x: aimed.x, y: aimed.y });
+            w.input.commands.push(TouchCommand::QuickMenuLetGo { x: aimed.x, y: aimed.y, run: true });
+        };
+        let before = w.session.layers().len();
+        open(&mut w);
+        release(&mut w);
+        w.frame();
+        assert_eq!(w.session.layers().len(), before + 1, "real QuickAction reaches the canvas");
+        release(&mut w);
+        w.frame();
+        w.frame();
+        assert_eq!(w.session.layers().len(), before + 1, "duplicate terminal is inert");
+
+        open(&mut w);
+        release(&mut w);
+        w.events.extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        w.frame();
+        w.frame();
+        assert_eq!(w.session.layers().len(), before + 1);
+
+        open(&mut w);
+        release(&mut w);
+        w.key(Key::Escape, false, false);
+        assert_eq!(w.session.layers().len(), before + 1, "Escape cancels undelivered action");
     }
 
     #[test]
