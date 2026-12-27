@@ -1,5 +1,7 @@
-//! Immutable pre-scratch allocation reference, copied from the exact kernel preimage.
-//! Test-only: no duplicate production algorithm or alternate native mode.
+//! Pre-scratch allocation reference, copied from the exact kernel preimage.
+//! Independently corrected face apportionment is shared, as for deposit and
+//! pickup: this comparator isolates scratch storage, not the old bias.
+//! Test-only: no alternate native mode.
 use super::*;
 
 impl Film {
@@ -100,13 +102,17 @@ impl Film {
         // Keep the original donor composition separate from incoming amounts.
         // A receiver never sends the just-arrived material farther this pulse.
         let old: Vec<Stock> = self.cells.iter().map(|cell| cell.mobile).collect();
-        for (i, mut donor) in old.into_iter().enumerate() {
+        for (i, donor) in old.into_iter().enumerate() {
+            if flux[i] == [0; 4] {
+                continue;
+            }
+            let (_, portions) = split_face_stock(donor, flux[i]);
             for (d, &q) in flux[i].iter().enumerate() {
                 if q == 0 {
                     continue;
                 }
                 let j = self.neighbor(i, d).expect("accepted cardinal edge");
-                let portion = donor.take(q);
+                let portion = portions[d];
                 self.cells[i].mobile.subtract(portion);
                 self.cells[j].mobile.add(portion);
                 report.moved += u64::from(q);

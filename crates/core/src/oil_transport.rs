@@ -158,6 +158,18 @@ impl StockPortions {
     }
 }
 
+/// All accepted cardinal faces of one ORIGINAL stationary donor share one
+/// proportional channel sample. Re-sampling the shrinking remainder per
+/// face repeats the same quantization residual, e.g. four one-unit offers
+/// from an 8+8 donor can all take binder instead of the accepted 2+2.
+pub(crate) fn split_face_stock(mut original: Stock, faces: [u32; 4]) -> (Stock, [Stock; 4]) {
+    let total = faces.into_iter().sum::<u32>();
+    let mut sample = StockPortions::new(original.take(total));
+    let split = faces.map(|q| sample.take(q).expect("admitted donor face quota"));
+    debug_assert_eq!(sample.remaining(), 0);
+    (original, split)
+}
+
 /// A pulse-local periodic sequence of an ORIGINAL per-cell distribution.
 /// Unlike a shrinking brush sample, each pickup has a DIFFERENT donor. The
 /// whole period is that donor's exact vector; any cyclic subrange no longer
@@ -653,13 +665,17 @@ impl Film {
         // incoming material never becomes part of the same-phase snapshot.
         PulseScratch::clear_for(&mut scratch.donors, n);
         scratch.donors.extend(self.cells.iter().map(|cell| cell.mobile));
-        for (i, mut donor) in scratch.donors.iter().copied().enumerate() {
+        for (i, donor) in scratch.donors.iter().copied().enumerate() {
+            if flux[i] == [0; 4] {
+                continue;
+            }
+            let (_, portions) = split_face_stock(donor, flux[i]);
             for (d, &q) in flux[i].iter().enumerate() {
                 if q == 0 {
                     continue;
                 }
                 let j = self.neighbor(i, d).expect("accepted cardinal edge");
-                let portion = donor.take(q);
+                let portion = portions[d];
                 self.cells[i].mobile.subtract(portion);
                 self.cells[j].mobile.add(portion);
                 report.moved += u64::from(q);
@@ -789,6 +805,8 @@ pub(crate) fn allocate_faces(offers: [u32; 4], budget: u32) -> [u32; 4] {
 
 #[cfg(test)]
 mod deposit_tests;
+#[cfg(test)]
+mod face_quota_tests;
 #[cfg(test)]
 mod pickup_tests;
 #[cfg(test)]

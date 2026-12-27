@@ -1,4 +1,5 @@
-//! Exact pre-scratch allocation reference, test-only.
+//! Pre-scratch allocation reference, test-only. Shares the independently
+//! corrected accepted donor apportionment so tests isolate scratch storage.
 use super::*;
 #[derive(Default)]
 struct ReferenceCellBefore {
@@ -115,10 +116,15 @@ pub(in crate::oil_curing_cohorts::stroke) fn advect_fresh_reference(
         if !src.writable || out == [0; 4] {
             continue;
         }
-        let mut eligible = src.parts.iter().map(|f| brush.cohort_offer(f)).collect::<Result<Vec<_>, _>>()?;
+        let eligible = src
+            .parts
+            .iter()
+            .map(|f| u32::try_from(brush.cohort_offer(f)?).map_err(|_| Error::Custody))
+            .collect::<Result<Vec<_>, _>>()?;
         if out.into_iter().sum::<u32>() > src.eligible {
             return Err(Error::Custody);
         }
+        let portions = cohort_face_portions(&mut src.parts, &eligible, out)?;
         for (d, wanted) in out.into_iter().enumerate() {
             if wanted == 0 {
                 continue;
@@ -126,27 +132,12 @@ pub(in crate::oil_curing_cohorts::stroke) fn advect_fresh_reference(
             let j = neighbor(i, wu, hu, d).ok_or(Error::Custody)?;
             let cell = (y + j as u32 / w) * canvas_w + x + j as u32 % w;
             let dst = arrivals.get_mut(j).ok_or(Error::Custody)?;
-            let sum = eligible.iter().sum::<u64>();
-            if u64::from(wanted) > sum {
-                return Err(Error::Custody);
-            }
-            let (mut prefix, mut prior) = (0u64, 0u64);
-            for (part, offer) in src.parts.iter_mut().zip(&mut eligible) {
-                prefix += *offer;
-                let q = share(u64::from(wanted), prefix, sum);
-                let take = (q - prior) as u32;
-                prior = q;
-                if take == 0 {
+            for (part, amount) in src.parts.iter().zip(portions[d]) {
+                if amount == [0; CHANNELS] {
                     continue;
                 }
-                let (amount, remain) = proportional(part.mobile, take)?;
-                part.mobile = remain;
-                *offer = offer.checked_sub(u64::from(take)).ok_or(Error::Custody)?;
                 insert_mobile(dst, cell, part.cohort, amount)?;
                 receipt.record(part.cohort, d, amount)?;
-            }
-            if prior != u64::from(wanted) {
-                return Err(Error::Custody);
             }
             receipt.moved += u64::from(wanted);
             receipt.edges += 1;

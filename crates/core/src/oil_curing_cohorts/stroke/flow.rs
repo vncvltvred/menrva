@@ -5,7 +5,7 @@
 //! donors until a subsequent actual dab. Then existing finite brush-exchange
 //! phase runs with the post-flux field and pre-exchange brush.
 use super::*;
-use crate::oil_transport::{Motion, allocate_faces};
+use crate::oil_transport::{Motion, allocate_faces, split_face_stock};
 
 #[derive(Clone, Copy)]
 pub struct FlowPulse<'a> {
@@ -209,6 +209,72 @@ fn insert_mobile(dst: &mut Vec<Fragment>, cell: u32, id: CohortId, amount: Amoun
     }
 }
 
+/// One immutable donor opportunity, then bounded cardinal portions.
+/// First choose the accepted aggregate share of each original eligible age.
+/// Split that fixed inventory across the already accepted face volumes,
+/// then sample each donor cohort's original channels once and partition
+/// its stock. No face borrows another face/age's capacity or fresh arrivals.
+fn cohort_face_portions(
+    parts: &mut [Fragment],
+    offers: &[u32],
+    faces: [u32; 4],
+) -> Result<[[Amounts; MAX_COHORTS_PER_CELL]; 4], Error> {
+    if parts.len() != offers.len() || parts.len() > MAX_COHORTS_PER_CELL {
+        return Err(Error::Custody);
+    }
+    let mut weights = [0u32; MAX_COHORTS_PER_CELL];
+    for (i, (part, &offer)) in parts.iter().zip(offers).enumerate() {
+        if offer > volume(part.mobile) {
+            return Err(Error::Custody);
+        }
+        weights[i] = offer;
+    }
+    let total = faces.into_iter().sum::<u32>();
+    if total > weights.into_iter().sum::<u32>() {
+        return Err(Error::Custody);
+    }
+    // Exactly the original single-face proportional age admission, now
+    // applied once to the full accepted total before any part is depleted.
+    let accepted = allocate_faces(weights, total);
+    if accepted.into_iter().sum::<u32>() != total {
+        return Err(Error::Custody);
+    }
+    let mut prefix = [0u32; MAX_COHORTS_PER_CELL + 1];
+    for (i, q) in accepted.into_iter().enumerate() {
+        prefix[i + 1] = prefix[i] + q;
+    }
+    let mut lot_faces = [[0u32; 4]; MAX_COHORTS_PER_CELL];
+    let mut placed = 0u32;
+    for (d, wanted) in faces.into_iter().enumerate() {
+        let end = placed + wanted;
+        let mut shares = [0u32; MAX_COHORTS_PER_CELL];
+        cumulative_quota_delta(&prefix, placed, end, &mut shares);
+        if shares.into_iter().sum::<u32>() != wanted {
+            return Err(Error::Custody);
+        }
+        for (row, q) in lot_faces.iter_mut().zip(shares) {
+            row[d] = q;
+        }
+        placed = end;
+    }
+    let mut amounts = [[[0u16; CHANNELS]; MAX_COHORTS_PER_CELL]; 4];
+    for (i, part) in parts.iter_mut().enumerate() {
+        if lot_faces[i].into_iter().sum::<u32>() != accepted[i] {
+            return Err(Error::Custody);
+        }
+        if accepted[i] == 0 {
+            continue;
+        }
+        let source = Stock::new(part.mobile.map(u32::from))?;
+        let (remaining, portions) = split_face_stock(source, lot_faces[i]);
+        part.mobile = remaining.units().map(|n| n as u16);
+        for (d, stock) in portions.into_iter().enumerate() {
+            amounts[d][i] = stock.units().map(|n| n as u16);
+        }
+    }
+    Ok(amounts)
+}
+
 pub(super) fn advect(
     stage: &mut Stage<'_>,
     brush: &Brush,
@@ -306,13 +372,14 @@ pub(super) fn advect(
         if !src.writable || out == [0; 4] {
             continue;
         }
-        // Neither brush workability nor these original snapshot rows has
-        // changed since capture. Spend these exact ordered offers in the
-        // original face sequence; later arrivals still cannot be donors.
-        let eligible = &mut src.offers[..src.parts.len()];
+        // Neither workability nor these original snapshot rows has
+        // changed since capture. Determine the complete accepted age and
+        // channel sample once, then visit the original face order.
+        let eligible = &src.offers[..src.parts.len()];
         if out.into_iter().sum::<u32>() > src.eligible {
             return Err(Error::Custody);
         }
+        let portions = cohort_face_portions(&mut src.parts, eligible, out)?;
         for (d, wanted) in out.into_iter().enumerate() {
             if wanted == 0 {
                 continue;
@@ -320,27 +387,12 @@ pub(super) fn advect(
             let j = neighbor(i, wu, hu, d).ok_or(Error::Custody)?;
             let cell = (y + j as u32 / w) * canvas_w + x + j as u32 % w;
             let dst = arrivals.get_mut(j).ok_or(Error::Custody)?;
-            let sum = eligible.iter().map(|&q| u64::from(q)).sum::<u64>();
-            if u64::from(wanted) > sum {
-                return Err(Error::Custody);
-            }
-            let (mut prefix, mut prior) = (0u64, 0u64);
-            for (part, offer) in src.parts.iter_mut().zip(eligible.iter_mut()) {
-                prefix += u64::from(*offer);
-                let q = share(u64::from(wanted), prefix, sum);
-                let take = (q - prior) as u32;
-                prior = q;
-                if take == 0 {
+            for (part, amount) in src.parts.iter().zip(portions[d]) {
+                if amount == [0; CHANNELS] {
                     continue;
                 }
-                let (amount, remain) = proportional(part.mobile, take)?;
-                part.mobile = remain;
-                *offer = offer.checked_sub(take).ok_or(Error::Custody)?;
                 insert_mobile(dst, cell, part.cohort, amount)?;
                 receipt.record(part.cohort, d, amount)?;
-            }
-            if prior != u64::from(wanted) {
-                return Err(Error::Custody);
             }
             receipt.moved += u64::from(wanted);
             receipt.edges += 1;

@@ -231,3 +231,336 @@ fn aged_native_flow_retains_stricter_workability_and_original_fixed_cohort_stock
     assert_eq!(Layer::decode(&result.prepared.after().encode()).unwrap(), *result.prepared.after());
     assert_eq!(book.encode(), original);
 }
+
+// Actual admitted settled contact at either side of the arbitrary 256-cell
+// tile boundary. Fresh one-cohort flow must remain bit-for-bit ordinary
+// stock and relief; multi-cohort flow must apportion accepted age totals
+// before the original face sequence, not spend the newer residual first.
+#[test]
+fn native_cardinal_face_quotas_exact_mixture_age_and_shifted_tile_halo() {
+    let extent = Extent::new(513, 9).unwrap();
+    let mask = [255; 64];
+    let tip = Tip::new(8, &mask).unwrap();
+    let brush = BrushLoad::empty(65535).unwrap();
+    let r = Rates { leveling: 256, ..Rates::default() };
+    let mut samples = None;
+    for x in [255u32, 256] {
+        let mut book = Layer::empty(Owner::new(96, 0, extent, PALETTE_LAYOUT).unwrap()).unwrap();
+        let cell = book.index(x, 4).unwrap();
+        let mut fresh =
+            book.fresh_supply(Stock::new([8, 0, 0, 0, 8]).unwrap(), Formulation::default(), 0.5, 1., 0.5).unwrap();
+        let id = book.deposit(book.owner(), &mut fresh, cell, true, 16).unwrap().cohort;
+        assert_eq!(book.cohort(id).unwrap().workability_q16(), u16::MAX);
+        let d = [ContactDab {
+            dab: Dab {
+                center: [x as f32 + 0.5, 4.5],
+                radius: 0.5,
+                roundness: 1.,
+                angle: 0.,
+                alpha: 1.,
+                opacity: 1.,
+                flip: [false; 2],
+            },
+            tip,
+        }];
+        let b = bounds(extent, &d).unwrap().unwrap();
+        let capture = book.projection(b.captured).unwrap();
+        let saved = book.encode();
+        let ordinary = stroke(extent, b, capture.clone(), &d, brush, r, &mut Renderer::default()).unwrap().unwrap();
+        let age = cohort_path::cohort_stroke(
+            extent,
+            b,
+            &capture,
+            &book,
+            book.owner(),
+            None,
+            65535,
+            &d,
+            r,
+            &mut Renderer::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ordinary.raw, age.raw);
+        assert_eq!(ordinary.visible, age.visible);
+        assert_eq!((ordinary.report.moved, ordinary.report.flux_edges), (4, 4));
+        assert_eq!(ordinary.load_after, brush);
+        assert_eq!(ordinary.raw.custody(), capture.custody());
+        assert_eq!(at(&ordinary.raw, x, 4).mobile().units(), [6, 0, 0, 0, 6]);
+        let faces = [(x, 3), (x + 1, 4), (x, 5), (x - 1, 4)];
+        for (i, (xx, yy)) in faces.into_iter().enumerate() {
+            let expected = if i % 2 == 0 { [0, 0, 0, 0, 1] } else { [1, 0, 0, 0, 0] };
+            assert_eq!(at(&ordinary.raw, xx, yy).mobile().units(), expected);
+            assert_eq!(age.flow.as_ref().unwrap().directions[i], expected.map(u64::from));
+            assert_eq!(age.flow.as_ref().unwrap().cohorts[0].directions[i], expected.map(u64::from));
+        }
+        assert_eq!(age.prepared.after().cohort(id), book.cohort(id));
+        assert_eq!(age.prepared.after().custody(), book.custody());
+        assert_eq!(age.prepared.after().clock(), book.clock());
+        assert_eq!(book.encode(), saved);
+        if let Some((previous_raw, previous_rgba)) = &samples {
+            assert_eq!(ordinary.raw.planes(), previous_raw);
+            assert_eq!(&ordinary.visible, previous_rgba);
+        } else {
+            samples = Some((ordinary.raw.planes().clone(), ordinary.visible.clone()));
+        }
+
+        // Exact two fresh formulations with equal initial eligibility.
+        // Four one-unit offers formerly debited all four from the second
+        // cohort, despite equal original amount. The accepted age sample
+        // now owes two units to each age and one pigment + one binder each.
+        let mut book = Layer::empty(Owner::new(97, 0, extent, PALETTE_LAYOUT).unwrap()).unwrap();
+        let target = book.index(x, 4).unwrap();
+        let mut ids = Vec::new();
+        for (units, depth) in [([4, 0, 0, 0, 4], 0.5), ([0, 4, 0, 0, 4], 1.)] {
+            let mut supply =
+                book.fresh_supply(Stock::new(units).unwrap(), Formulation::default(), depth, 1., 0.5).unwrap();
+            ids.push(book.deposit(book.owner(), &mut supply, target, true, 8).unwrap().cohort);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|&id| book.cohort(id).unwrap().workability_q16() == u16::MAX));
+        let capture = book.projection(b.captured).unwrap();
+        let saved = book.encode();
+        let result = cohort_path::cohort_stroke(
+            extent,
+            b,
+            &capture,
+            &book,
+            book.owner(),
+            None,
+            65535,
+            &d,
+            r,
+            &mut Renderer::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let after = result.prepared.after();
+        let flow = result.flow.as_ref().unwrap();
+        assert_eq!(flow.moved, 4);
+        assert_eq!(flow.edges, 4);
+        assert_eq!(flow.signed, [0, 0]);
+        for (i, &id) in ids.iter().enumerate() {
+            let by_face = &flow.cohorts.iter().find(|c| c.cohort == id).unwrap().directions;
+            let mut moved = [0u64; CHANNELS];
+            for face in by_face {
+                for (a, q) in moved.iter_mut().zip(face) {
+                    *a += *q;
+                }
+            }
+            let mut expected = [0u64; CHANNELS];
+            expected[i] = 1;
+            expected[4] = 1;
+            assert_eq!(moved, expected);
+            assert_eq!(after.cohort_custody(id), book.cohort_custody(id));
+            assert_eq!(after.cohort(id), book.cohort(id));
+        }
+        assert_eq!(after.cell_fragments(target).unwrap()[0].mobile(), [3, 0, 0, 0, 3]);
+        assert_eq!(after.cell_fragments(target).unwrap()[1].mobile(), [0, 3, 0, 0, 3]);
+        assert_eq!(after.custody(), book.custody());
+        assert_eq!(after.clock(), book.clock());
+        assert_eq!(result.raw, after.projection(result.raw.rect()).unwrap());
+        assert_eq!(Layer::decode(&after.encode()).unwrap(), *after);
+        assert_eq!(book.encode(), saved);
+    }
+}
+
+#[test]
+fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_windows() {
+    let extent = Extent::new(261, 261).unwrap();
+    let (w, h) = extent.size();
+    let cell = |x: usize, y: usize| -> Cell {
+        if (x + 2 * y) % 11 == 0 {
+            return Cell::default();
+        }
+        let k = ((x * 3 + y * 7) % 17) as u32;
+        let m = Stock::new([1000 + 257 * k, 0, 53 + k, 0, 800]).unwrap();
+        let f = Stock::new([0, 819 + 310 * k, 0, 0, 1000]).unwrap();
+        Cell::new(m, f).unwrap()
+    };
+    let mut raw = planes::empty_full(extent);
+    for r in tiles(extent) {
+        let (x, y, rw, rh) = r.xywh();
+        let data = (0..rh as usize)
+            .flat_map(|j| (0..rw as usize).map(move |i| cell(x as usize + i, y as usize + j)))
+            .collect();
+        let film = Film::from_cells(rw as usize, rh as usize, data).unwrap();
+        let region = Region::of_film(r, &film).unwrap();
+        for (dst, src) in raw.iter_mut().zip(region.planes()) {
+            patch_rows(w, dst, r, src);
+        }
+    }
+    let saved = raw.clone();
+    let target = 50000u16;
+    let result = setting(extent, &raw, target, &mut Renderer::default()).unwrap().unwrap();
+    assert!(result.fixed > 0);
+    assert_eq!(raw, saved);
+    let before = planes::validate_full(extent, &raw).unwrap();
+    let after = planes::validate_full(extent, &result.planes).unwrap();
+    for i in 0..CHANNELS {
+        assert_eq!(before.mobile[i] + before.fixed[i], after.mobile[i] + after.fixed[i]);
+    }
+    // Independent post-setting cell oracle: original exact fixed amount,
+    // monotone quantized absolute target and original mobile headroom.
+    let settled = |x: usize, y: usize| -> Option<Cell> {
+        let prior = cell(x, y);
+        let mut mobile = prior.mobile().units();
+        let mut fixed = prior.fixed().units();
+        for (m, f) in mobile.iter_mut().zip(&mut fixed) {
+            let want = (u64::from(*m + *f) * u64::from(target) / 65535) as u32;
+            let gain = want.saturating_sub(*f).min(*m);
+            *m -= gain;
+            *f += gain;
+        }
+        Some(Cell::new(Stock::new(mobile).unwrap(), Stock::new(fixed).unwrap()).unwrap())
+    };
+    // Different windows from setting's 256x256 partition, deliberately
+    // straddling both tile axes and true far canvas edges.
+    for roi in [
+        oil_render::Rect { x: 249, y: 249, w: 10, h: 10 },
+        oil_render::Rect { x: 251, y: 9, w: 9, h: 7 },
+        oil_render::Rect { x: 9, y: 251, w: 7, h: 9 },
+        oil_render::Rect { x: 257, y: 257, w: 4, h: 4 },
+    ] {
+        let region = Renderer::default().region([w as usize, h as usize], roi, settled).unwrap();
+        for y in region.rect.y..region.rect.y + region.rect.h {
+            let dst = (y * w as usize + region.rect.x) * 4;
+            let src = (y - region.rect.y) * region.rect.w * 4;
+            assert_eq!(&result.visible[dst..dst + region.rect.w * 4], &region.rgba[src..src + region.rect.w * 4]);
+        }
+        let r =
+            Rect::new(extent, region.rect.x as u32, region.rect.y as u32, region.rect.w as u32, region.rect.h as u32)
+                .unwrap();
+        let decoded = planes::extract(extent, r, &result.planes).unwrap().film().unwrap();
+        for (i, c) in decoded.cells().iter().enumerate() {
+            assert_eq!(Some(*c), settled(region.rect.x + i % region.rect.w, region.rect.y + i / region.rect.w));
+        }
+    }
+}
+
+// Real ordinary source read and witnessed GPU material transaction. Supply
+// the exact admitted cells and computed relief, not an RGB-inferred film;
+// use the same native contact adapter and verify inverse history bytes.
+#[test]
+fn native_cardinal_donor_quota_witnessed_gpu_region_and_inverse_history() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use menrva_engine::geom::IRect;
+    let gpu = gpu().expect("native donor quota proof requires GPU");
+    let s = new_canvas(&gpu, 513, 9);
+    let extent = Extent::new(513, 9).unwrap();
+    let seed = |x: usize, y: usize| -> Option<Cell> {
+        if !(254..=256).contains(&x) || !(3..=5).contains(&y) {
+            return Some(Cell::default());
+        }
+        let fixed = Stock::new([0, 8192, 0, 0, 8192]).unwrap();
+        let mobile = if (x, y) == (255, 4) { Stock::new([8, 0, 0, 0, 8]).unwrap() } else { Stock::EMPTY };
+        Some(Cell::new(mobile, fixed).unwrap())
+    };
+    let native = |r: Rect| {
+        let (x, y, w, h) = r.xywh();
+        IRect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32)
+    };
+    let initial = Renderer::default().region([513, 9], oil_render::Rect { x: 254, y: 3, w: 3, h: 3 }, seed).unwrap();
+    let rr = initial.rect;
+    let rect = Rect::new(extent, rr.x as u32, rr.y as u32, rr.w as u32, rr.h as u32).unwrap();
+    let cells = (0..rr.h).flat_map(|j| (0..rr.w).map(move |i| seed(rr.x + i, rr.y + j).unwrap())).collect();
+    let raw = Region::of_film(rect, &Film::from_cells(rr.w, rr.h, cells).unwrap()).unwrap();
+    let layer = s.shared.lock().doc.current();
+    let profile = s.shared.lock().doc.profile;
+    {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        st.flush();
+        let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        let id = c.id();
+        let version = c.layer_version(layer);
+        assert!(
+            c.commit_oil_material_region(g, &st.doc, layer, id, version, native(rect), &initial.rgba, raw.planes())
+                .unwrap()
+        );
+    }
+    let actual = || {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        st.flush();
+        let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+        let store = c.store(layer).unwrap();
+        assert_eq!(store.kind, menrva_gpu::STORE_OIL_MATERIAL);
+        assert!(store.material.is_none());
+        (
+            c.read_layer(g, layer).unwrap(),
+            store.planes.iter().map(|&id| c.read_layer(g, id).unwrap()).collect::<Vec<_>>(),
+        )
+    };
+    let before = actual();
+    let mask = [255u8; 64];
+    let tip = Tip::new(8, &mask).unwrap();
+    let d = [ContactDab {
+        dab: Dab {
+            center: [255.5, 4.5],
+            radius: 0.5,
+            roundness: 1.,
+            angle: 0.,
+            alpha: 1.,
+            opacity: 1.,
+            flip: [false; 2],
+        },
+        tip,
+    }];
+    let b = bounds(extent, &d).unwrap().unwrap();
+    let edit = {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        st.flush();
+        let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        let id = c.id();
+        let version = c.layer_version(layer);
+        let receipt = c.read_oil_material_region(g, layer, native(b.captured)).unwrap();
+        let capture = Region::new(b.captured, receipt.planes().to_vec().try_into().unwrap()).unwrap();
+        let edit = stroke(
+            extent,
+            b,
+            capture.clone(),
+            &d,
+            BrushLoad::empty(65535).unwrap(),
+            Rates { leveling: 256, ..Rates::default() },
+            &mut Renderer::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((edit.report.moved, edit.report.flux_edges), (4, 4));
+        assert_eq!(edit.raw.custody(), capture.custody());
+        assert_eq!(at(&edit.raw, 255, 4).mobile().units(), [6, 0, 0, 0, 6]);
+        assert_eq!(at(&edit.raw, 255, 4).fixed().units(), [0, 8192, 0, 0, 8192]);
+        assert!(
+            c.commit_oil_material_region_from_read(
+                g,
+                &st.doc,
+                layer,
+                id,
+                version,
+                native(edit.raw.rect()),
+                &edit.visible,
+                edit.raw.planes(),
+                &receipt
+            )
+            .unwrap()
+        );
+        edit
+    };
+    let after = actual();
+    assert_ne!(after.1, before.1);
+    assert_eq!(planes::extract(extent, edit.raw.rect(), &after.1).unwrap(), edit.raw);
+    let (x, y, w, h) = edit.raw.rect().xywh();
+    for j in 0..h as usize {
+        let source = ((y as usize + j) * 513 + x as usize) * 4;
+        let dst = j * w as usize * 4;
+        assert_eq!(&after.0[source..source + w as usize * 4], &edit.visible[dst..dst + w as usize * 4]);
+    }
+    assert!(s.undo().is_some());
+    assert_eq!(actual(), before);
+    assert!(s.redo().is_some());
+    assert_eq!(actual(), after);
+    assert_eq!(s.shared.lock().doc.profile, profile);
+    assert_eq!(gpu.errors(), 0);
+}
