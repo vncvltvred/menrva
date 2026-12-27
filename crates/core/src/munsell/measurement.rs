@@ -600,7 +600,7 @@ fn difference(a: Triple, b: Triple) -> Difference {
     };
     Difference { de00: delta_e00(a, b), de76: dl.hypot(da.hypot(db)), dl, da, db, dc: cb - ca, hue }
 }
-pub fn compare(a: &Measurement, b: &Measurement) -> Result<Difference, Error> {
+fn comparable_pair(a: &Measurement, b: &Measurement) -> Result<(), Error> {
     if a.origin != b.origin {
         return Err(Error::MixedOrigin);
     }
@@ -613,7 +613,48 @@ pub fn compare(a: &Measurement, b: &Measurement) -> Result<Difference, Error> {
     if a.method != b.method {
         return Err(Error::IncompatibleMethod);
     }
+    Ok(())
+}
+pub fn compare(a: &Measurement, b: &Measurement) -> Result<Difference, Error> {
+    comparable_pair(a, b)?;
     Ok(difference(a.lab, b.lab))
+}
+
+/// Hybrid city-block lightness and Euclidean chromatic-plane distance,
+/// proposed for large color differences in Abasi, Amani Tehran &
+/// Fairchild (2019), Eq. 3, doi:10.1002/col.22451. This is a research
+/// metric, not a standardized acceptability, visibility, or matching rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hyab {
+    lightness: f64,
+    chromatic: f64,
+}
+impl Hyab {
+    pub fn lightness(self) -> f64 {
+        self.lightness
+    }
+    pub fn chromatic(self) -> f64 {
+        self.chromatic
+    }
+    pub fn distance(self) -> f64 {
+        self.lightness + self.chromatic
+    }
+    pub fn receipt(self) -> String {
+        let [distance, lightness, chromatic] =
+            [self.distance(), self.lightness(), self.chromatic()].map(|v| displayed_rounded(v, 6, false));
+        format!(
+            "HyAB {distance} = |ΔL*| {lightness} + chromatic-plane distance {chromatic}\n|ΔL*| + hypot(Δa*, Δb*); Abasi et al., doi:10.1002/col.22451.\nSupplementary research metric studied for very large differences; not a calibrated visibility or acceptance threshold. Existing atlas ranking remains ΔE00.", // i18n: literal — canonical scientific receipt.
+        )
+    }
+}
+/// Explicit optional comparison between two actual same-condition,
+/// same-protocol admitted records; no RGB/atlas ranking or source changes.
+/// The bounded CIELAB domain uses a stable hypot rather than squaring
+/// tiny differences before their magnitude is recovered.
+pub fn compare_hyab(a: &Measurement, b: &Measurement) -> Result<Hyab, Error> {
+    comparable_pair(a, b)?;
+    let [dl, da, db] = std::array::from_fn(|i| b.lab[i] - a.lab[i]);
+    Ok(Hyab { lightness: dl.abs(), chromatic: da.hypot(db) })
 }
 
 /// An exact numerical atlas target's unadapted coordinates. It remains an
@@ -1003,6 +1044,40 @@ mod tests {
     }
 
     #[test]
+    fn measurement_hyab_large_pair_rank_reversal_and_exact_same_condition_domain() {
+        let a = sample(Input::Lab([50., 0., 0.]));
+        let b = sample(Input::Lab([62., 8., 6.]));
+        let c = sample(Input::Lab([50., 18., 0.]));
+        let [ab, ac] = [&b, &c].map(|m| compare_hyab(&a, m).unwrap());
+        // Independent closed-form witnesses: ΔL*=12, a*b* distance 10;
+        // versus only a* difference 18. ΔE76 sqrt(244) <18 but HyAB 22>18.
+        assert!((ab.lightness() - 12.).abs() < 1e-10);
+        assert!((ab.chromatic() - 10.).abs() < 1e-10);
+        assert!((ab.distance() - 22.).abs() < 1e-10);
+        assert!((ac.distance() - 18.).abs() < 1e-10);
+        assert!((compare(&a, &b).unwrap().de76 - 244.0_f64.sqrt()).abs() < 1e-10);
+        assert!(compare(&a, &b).unwrap().de76 < compare(&a, &c).unwrap().de76 && ab.distance() > ac.distance());
+        assert_eq!(compare_hyab(&b, &a).unwrap(), ab);
+        assert_eq!(compare_hyab(&c, &a).unwrap(), ac);
+        assert_eq!(compare_hyab(&a, &a).unwrap().distance().to_bits(), 0);
+        assert!(ab.receipt().contains("HyAB 22.000000 = |ΔL*| 12.000000 + chromatic-plane distance 10.000000"));
+        assert!(ab.receipt().contains("not a calibrated visibility or acceptance threshold"));
+        let black = sample(Input::Xyz([0.; 3]));
+        let dark = sample(Input::Xyz([1e-300, 2e-300, 3e-300]));
+        let tiny = compare_hyab(&black, &dark).unwrap();
+        assert!(tiny.distance() > 0. && tiny.distance() < 1e-290);
+        assert_eq!(tiny, compare_hyab(&dark, &black).unwrap());
+        assert!(tiny.receipt().contains(&format!("HyAB {:.6e}", tiny.distance())));
+        // Existing pair and atlas ranking receipts remain distinct.
+        assert!(!compare(&a, &b).unwrap().receipt().contains("HyAB"));
+        let atlas_before = nearest_reference(&a).unwrap();
+        let _ = compare_hyab(&a, &c).unwrap();
+        assert_eq!(nearest_reference(&a).unwrap(), atlas_before);
+        assert!(!atlas_before.difference.receipt().contains("HyAB"));
+        eprintln!("NATIVE HYAB MATCHED MEASUREMENT LARGE DISTANCE AND RANK REVERSAL EXECUTED");
+    }
+
+    #[test]
     fn measurement_admission_refuses_unreported_or_mismatched_scope_white_geometry_and_origin() {
         let c = Condition::atlas_c2();
         let m = method();
@@ -1036,12 +1111,15 @@ mod tests {
         for cond in [c_declared, d50.clone(), d50_ten.clone()] {
             let b = make(cond, m.clone(), Origin::Declared);
             assert_eq!(compare(&a, &b), Err(Error::IncompatibleCondition));
+            assert_eq!(compare_hyab(&a, &b), Err(Error::IncompatibleCondition));
             assert_eq!(nearest_reference(&b), Err(Error::AtlasCondition));
             assert_eq!(compare_reference(&b, 1), Err(Error::AtlasCondition));
         }
         let d = make(d50.clone(), m.clone(), Origin::Declared);
         for cond in [d50_ten, d50_wrong_white] {
-            assert_eq!(compare(&d, &make(cond, m.clone(), Origin::Declared)), Err(Error::IncompatibleCondition));
+            let b = make(cond, m.clone(), Origin::Declared);
+            assert_eq!(compare(&d, &b), Err(Error::IncompatibleCondition));
+            assert_eq!(compare_hyab(&d, &b), Err(Error::IncompatibleCondition));
         }
         for other in [
             Method::new(Geometry::Unknown, Backing::Opaque, Uv::Controlled, m.setup()).unwrap(),
@@ -1051,6 +1129,7 @@ mod tests {
         ] {
             let b = make(c.clone(), other, Origin::Declared);
             assert_eq!(compare(&a, &b), Err(Error::IncompleteMethod));
+            assert_eq!(compare_hyab(&a, &b), Err(Error::IncompleteMethod));
             // Renotation is a numerical target, not a physical repeatability certificate.
             assert!(compare_reference(&b, lookup_notation("N 5/").unwrap()).is_ok());
         }
@@ -1060,9 +1139,13 @@ mod tests {
             Method::new(Geometry::FortyFive0, Backing::Opaque, Uv::Included, m.setup()).unwrap(),
             Method::new(Geometry::FortyFive0, Backing::Opaque, Uv::Controlled, "different declared setup").unwrap(),
         ] {
-            assert_eq!(compare(&a, &make(c.clone(), other, Origin::Declared)), Err(Error::IncompatibleMethod));
+            let b = make(c.clone(), other, Origin::Declared);
+            assert_eq!(compare(&a, &b), Err(Error::IncompatibleMethod));
+            assert_eq!(compare_hyab(&a, &b), Err(Error::IncompatibleMethod));
         }
-        assert_eq!(compare(&a, &make(c, m, Origin::Synthetic)), Err(Error::MixedOrigin));
+        let synthetic = make(c, m, Origin::Synthetic);
+        assert_eq!(compare(&a, &synthetic), Err(Error::MixedOrigin));
+        assert_eq!(compare_hyab(&a, &synthetic), Err(Error::MixedOrigin));
         assert!(a.receipt().contains("not independently verified"));
     }
 

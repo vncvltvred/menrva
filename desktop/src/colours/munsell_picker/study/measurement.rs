@@ -8,7 +8,7 @@ use menrva_core::munsell::{
     chips,
     measurement::{
         AtlasMatch, Backing, Basis, Condition, Error, Geometry, Illuminant, Input, Measurement, Method, Observer,
-        Origin, Uv, compare, compare_reference, nearest_reference,
+        Origin, Uv, compare, compare_hyab, compare_reference, nearest_reference,
     },
     notation,
 };
@@ -193,6 +193,7 @@ pub(super) struct MeasurementState {
     slots: [Slot; 2],
     active: usize,
     report: Option<AtlasReport>,
+    hyab_open: bool,
     spectral_open: bool,
     spectra: spectra::SpectralState,
     uncertainty: uncertainty::UncertaintyState,
@@ -206,6 +207,8 @@ pub(super) struct MeasurementState {
 struct Hits {
     demo: Option<egui::Rect>,
     atlas: Option<egui::Rect>,
+    hyab: Option<egui::Rect>,
+    pair_copy: Option<egui::Rect>,
     first_value: Option<egui::Rect>,
     first_value_id: Option<Id>,
     values: [Option<egui::Rect>; 3],
@@ -535,9 +538,41 @@ impl MeasurementState {
                 Ok(d) => {
                     ui.label(format!("{} → {}", a.name(), b.name()));
                     ui.label(d.receipt());
+                    let toggle =
+                        ui.checkbox(&mut self.hyab_open, menrva_core::tr("Optional HyAB large-difference metric"));
+                    #[cfg(test)]
+                    {
+                        self.hits.hyab = Some(toggle.rect);
+                    }
+                    #[cfg(not(test))]
+                    let _ = toggle;
+                    let hyab = if self.hyab_open {
+                        match compare_hyab(a, b) {
+                            Ok(metric) => {
+                                let text = metric.receipt();
+                                ui.label(&text);
+                                Some(text)
+                            }
+                            Err(e) => {
+                                ui.label(e.message());
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let supplement = self.uncertainty.show(ui, a, b);
-                    if ui.button("Copy same-condition A/B report").clicked() {
+                    let copy = ui.button("Copy same-condition A/B report");
+                    #[cfg(test)]
+                    {
+                        self.hits.pair_copy = Some(copy.rect);
+                    }
+                    if copy.clicked() {
                         let mut receipt = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), d.receipt());
+                        if let Some(hyab) = hyab {
+                            receipt.push_str("\n\n");
+                            receipt.push_str(&hyab);
+                        }
                         if let Some(supplement) = supplement {
                             receipt.push_str("\n\n");
                             receipt.push_str(&supplement);
@@ -980,6 +1015,117 @@ mod tests {
         assert!(state.slots[0].record.is_none());
         assert_eq!(state.slots[1].record.as_ref(), Some(&b));
         eprintln!("NATIVE MEASUREMENT DECIMAL UNDERFLOW REFUSAL EXECUTED");
+    }
+
+    #[test]
+    fn native_measurement_optional_hyab_large_metric_copy_and_invalid_pair_removal() {
+        use egui::OutputCommand;
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        s.slots[0].draft = Draft { values: ["50", "0", "0"].map(str::to_owned), ..Draft::example(0) };
+        s.slots[1].draft = Draft { values: ["62", "8", "6"].map(str::to_owned), ..Draft::example(1) };
+        let frame = |s: &mut MeasurementState, events| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 2500.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState, at| {
+            let _ = frame(s, pointer(at, true));
+            let out = frame(s, pointer(at, false));
+            let _ = frame(s, vec![]);
+            out
+        };
+        let copy = |s: &mut MeasurementState| {
+            let at = s.hits.pair_copy.unwrap().center();
+            click(s, at)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .expect("actual A/B report copy")
+        };
+        fn visible(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(text),
+                egui::Shape::Vec(children) => children.iter().any(|s| visible(s, text)),
+                _ => false,
+            }
+        }
+        let _ = frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        let _ = click(&mut s, at);
+        let at = s.hits.b.unwrap().center();
+        let _ = click(&mut s, at);
+        let at = s.hits.record.unwrap().center();
+        let _ = click(&mut s, at);
+        let a = s.slots[0].record.clone().unwrap();
+        let b = s.slots[1].record.clone().unwrap();
+        let standard = compare(&a, &b).unwrap();
+        let expected_standard = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), standard.receipt());
+        assert!(!s.hyab_open);
+        assert_eq!(copy(&mut s), expected_standard);
+        let at = s.hits.atlas.unwrap().center();
+        let _ = click(&mut s, at);
+        let atlas = s.report.unwrap();
+        let at = s.hits.hyab.unwrap().center();
+        let _ = click(&mut s, at);
+        assert!(s.hyab_open);
+        let metric = compare_hyab(&a, &b).unwrap();
+        let out = frame(&mut s, vec![]);
+        assert!(out.shapes.iter().any(|s| visible(&s.shape, "HyAB 22.000000")));
+        assert_eq!(copy(&mut s), format!("{expected_standard}\n\n{}", metric.receipt()));
+        assert_eq!(s.report, Some(atlas));
+        let (selected, nearest) = atlas.result.unwrap();
+        assert!(!atlas_text(selected).contains("HyAB") && !atlas_text(nearest).contains("HyAB"));
+
+        // A different actual Record changes the optional metric without
+        // affecting its own opt-in choice or reusing the old result.
+        s.slots[1].draft.values = ["50", "18", "0"].map(str::to_owned);
+        s.slots[1].record = None;
+        s.report = None;
+        let _ = frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        let _ = click(&mut s, at);
+        let c = s.slots[1].record.clone().unwrap();
+        let other = compare_hyab(&a, &c).unwrap();
+        assert!(standard.de76 < compare(&a, &c).unwrap().de76 && metric.distance() > other.distance());
+        let out = frame(&mut s, vec![]);
+        assert!(out.shapes.iter().any(|s| visible(&s.shape, "HyAB 18.000000")));
+        assert!(copy(&mut s).contains(&other.receipt()));
+        assert!(!copy(&mut s).contains(&metric.receipt()));
+        let at = s.hits.hyab.unwrap().center();
+        let _ = click(&mut s, at);
+        assert!(!s.hyab_open);
+        assert!(!copy(&mut s).contains("HyAB"));
+        let at = s.hits.hyab.unwrap().center();
+        let _ = click(&mut s, at);
+        assert!(s.hyab_open);
+        // Real re-recorded declared D50 versus original C/2 must refuse;
+        // never show or copy a stale previously compatible HyAB.
+        let at = s.hits.declared.unwrap().center();
+        let _ = click(&mut s, at);
+        s.slots[1].draft.white = ["96.42", "82.52"].map(str::to_owned);
+        let _ = frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        let _ = click(&mut s, at);
+        let b = s.slots[1].record.as_ref().unwrap();
+        assert_eq!(compare_hyab(&a, b), Err(Error::IncompatibleCondition));
+        let out = frame(&mut s, vec![]);
+        assert!(s.hits.hyab.is_none() && s.hits.pair_copy.is_none());
+        assert!(!out.shapes.iter().any(|s| visible(&s.shape, "HyAB 18.000000")));
+        assert_eq!(s.slots[0].record.as_ref(), Some(&a));
+        eprintln!("NATIVE MEASUREMENT OPTIONAL HYAB COPY AND MATCHED CONDITION REFUSAL EXECUTED");
     }
 
     #[test]
