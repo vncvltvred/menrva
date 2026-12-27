@@ -6,6 +6,7 @@
 use super::{C, chips, delta_e00, source_metrics, xyz};
 use std::sync::OnceLock;
 
+pub mod repeatability;
 pub mod uncertainty;
 pub mod y_uncertainty;
 

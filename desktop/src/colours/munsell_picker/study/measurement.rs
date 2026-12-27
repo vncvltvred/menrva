@@ -12,6 +12,7 @@ use menrva_core::munsell::{
     },
     notation,
 };
+mod repeatability;
 mod spectra;
 mod uncertainty;
 mod y_uncertainty;
@@ -196,6 +197,7 @@ pub(super) struct MeasurementState {
     spectra: spectra::SpectralState,
     uncertainty: uncertainty::UncertaintyState,
     y_uncertainty: y_uncertainty::State,
+    repeatability: repeatability::State,
     #[cfg(test)]
     hits: Hits,
 }
@@ -537,16 +539,19 @@ impl MeasurementState {
                         ui.ctx().copy_text(receipt);
                     }
                     self.y_uncertainty.show(ui, a, b);
+                    self.repeatability.show(ui, a, b);
                 }
                 Err(e) => {
                     self.uncertainty.clear_pair();
                     self.y_uncertainty.clear_pair();
+                    self.repeatability.clear_pair();
                     ui.label(e.message());
                 }
             },
             _ => {
                 self.uncertainty.clear_pair();
                 self.y_uncertainty.clear_pair();
+                self.repeatability.clear_pair();
                 ui.label("Record both samples to compare. No stale draft values are used.");
             }
         }
