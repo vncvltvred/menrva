@@ -491,20 +491,22 @@ fn choice(ui: &egui::Ui, at: Rect, name: &str, options: &[&str], chosen: usize, 
     None
 }
 
-/// The Language row's options: System (the system's language, as the app starts out), then each
-/// language the app is in, named in itself.
-fn language_options(choices: &[menrva_core::LanguageChoice]) -> Vec<&str> {
-    std::iter::once(tr("System")).chain(choices.iter().map(|c| c.name.as_str())).collect()
+/// The Language row's options: freshly translated System, then the immutable native autonyms.
+/// All the labels are borrowed; the fixed-size reference array needs no per-frame allocation.
+const LANGUAGE_OPTIONS: usize = menrva_core::LANGUAGE_CHOICE_COUNT + 1;
+
+fn language_options(system: &str) -> [&str; LANGUAGE_OPTIONS] {
+    std::array::from_fn(|i| if i == 0 { system } else { menrva_core::LANGUAGE_CHOICE_TABLE[i - 1].1 })
 }
 
 /// Which of [`language_options`] the language `picked` (none: System) is.
 fn language_shown(picked: Option<&str>) -> usize {
-    picked.and_then(|tag| menrva_core::language_chosen(vec![tag.to_owned()])).map_or(0, |i| i as usize + 1)
+    picked.and_then(menrva_core::language_chosen_tag).map_or(0, |i| i as usize + 1)
 }
 
 /// The language option `option` of [`language_options`] picks (none: System).
-fn language_picked(choices: &[menrva_core::LanguageChoice], option: usize) -> Option<String> {
-    option.checked_sub(1).and_then(|i| choices.get(i)).map(|c| c.tag.clone())
+fn language_picked(option: usize) -> Option<String> {
+    option.checked_sub(1).and_then(|i| menrva_core::LANGUAGE_CHOICE_TABLE.get(i)).map(|&(tag, _)| tag.to_owned())
 }
 
 /// The Language group, `width` wide: System or a language picked, which the app shows at once and
@@ -515,11 +517,10 @@ fn language_group(ui: &mut egui::Ui, width: f32, prefs: &mut Prefs) -> bool {
     let (group, _) = ui.allocate_exact_size(vec2(width, 14.0 + 21.0 + 14.0), Sense::hover());
     let group = group.shrink2(vec2(MARGIN, 0.0));
     ui.painter().rect_filled(group, 12, argb(GROUP));
-    let choices = menrva_core::language_choices();
-    let options = language_options(&choices);
+    let options = language_options(tr("System"));
     let shown = language_shown(prefs.language.as_deref());
     let Some(option) = choice(ui, group, tr("Language"), &options, shown, (GROUPS.len() + 1, 0)) else { return false };
-    let picked = language_picked(&choices, option);
+    let picked = language_picked(option);
     if picked == prefs.language {
         return false;
     }
@@ -603,18 +604,176 @@ mod tests {
     #[test]
     fn the_language_choice_offers_system_then_each_language() {
         let choices = menrva_core::language_choices();
-        let options = language_options(&choices);
+        let options = language_options(super::tr("System"));
         assert_eq!(options.len(), choices.len() + 1);
+        assert_eq!(options[0], super::tr("System"));
         assert_eq!(options.get(1..4), Some(&["English", "العربية", "বাংলা"][..]));
         assert!(options.contains(&"Français") && options.contains(&"日本語") && options.contains(&"Deutsch"));
         assert_eq!(language_shown(None), 0);
-        assert_eq!(language_picked(&choices, 0), None);
+        assert_eq!(language_picked(0), None);
         for (i, choice) in choices.iter().enumerate() {
             assert_eq!(language_shown(Some(&choice.tag)), i + 1);
-            assert_eq!(language_picked(&choices, i + 1).as_deref(), Some(choice.tag.as_str()));
+            assert_eq!(language_picked(i + 1).as_deref(), Some(choice.tag.as_str()));
         }
         assert_eq!(options.get(language_shown(Some("fr-CA"))), Some(&"Français"));
-        assert_eq!(language_picked(&choices, choices.len() + 1), None);
+        assert_eq!(language_picked(choices.len() + 1), None);
+    }
+
+    fn former_language_options<'a>(choices: &'a [menrva_core::LanguageChoice], system: &'a str) -> Vec<&'a str> {
+        std::iter::once(system).chain(choices.iter().map(|c| c.name.as_str())).collect()
+    }
+
+    fn former_language_shown(picked: Option<&str>) -> usize {
+        picked.and_then(|tag| menrva_core::language_chosen(vec![tag.to_owned()])).map_or(0, |i| i as usize + 1)
+    }
+
+    #[test]
+    fn native_settings_language_labels_borrow_one_table_and_follow_current_system_label() {
+        use std::{collections::HashSet, hint::black_box, time::Instant};
+
+        const FRAMES: usize = 128;
+        let system = String::from("Système");
+        // Keep all former allocations alive simultaneously, so allocator reuse cannot mask the
+        // old per-frame ownership. The outer test collections are not part of either UI path.
+        let old: Vec<_> = (0..FRAMES).map(|_| menrva_core::language_choices()).collect();
+        let old_options: Vec<_> = old.iter().map(|choices| former_language_options(choices, &system)).collect();
+        let new: Vec<_> = (0..FRAMES).map(|_| language_options(&system)).collect();
+        let count = menrva_core::LANGUAGE_CHOICE_COUNT;
+        assert_eq!(count, menrva_core::LANGUAGE_CHOICE_TABLE.len());
+        assert_eq!(new[0].len(), count + 1);
+        let distinct_strings: HashSet<_> =
+            old.iter().flat_map(|choices| choices.iter().flat_map(|c| [c.tag.as_ptr(), c.name.as_ptr()])).collect();
+        assert_eq!(distinct_strings.len(), FRAMES * count * 2);
+        let choice_vectors: HashSet<_> = old.iter().map(|choices| choices.as_ptr()).collect();
+        let name_vectors: HashSet<_> = old_options.iter().map(|options| options.as_ptr()).collect();
+        assert_eq!(choice_vectors.len(), FRAMES);
+        assert_eq!(name_vectors.len(), FRAMES);
+        let copied_text: usize = old[0].iter().map(|c| c.tag.len() + c.name.len()).sum();
+        let old_payload = old[0].capacity() * std::mem::size_of::<menrva_core::LanguageChoice>()
+            + old_options[0].capacity() * std::mem::size_of::<&str>()
+            + copied_text;
+        for (before, after) in old_options.iter().zip(&new) {
+            assert_eq!(before.as_slice(), after.as_slice());
+            assert_eq!(after[0].as_ptr(), system.as_ptr());
+            for (caption, &(_, canonical_name)) in after[1..].iter().zip(menrva_core::LANGUAGE_CHOICE_TABLE) {
+                assert_eq!(caption.as_ptr(), canonical_name.as_ptr(), "the literal, not a heap copy");
+            }
+        }
+        // Not even the System label is cached; swapping its borrowed current translation
+        // changes only index zero, with the same exact autonyms and current preference.
+        let english = language_options("System");
+        let japanese = language_options("システム");
+        assert_eq!((english[0], japanese[0], new[0][0]), ("System", "システム", "Système"));
+        assert_eq!(&english[1..], &japanese[1..]);
+        assert_eq!(&english[1..], &new[0][1..]);
+        for tagged in [None, Some(""), Some("fr-CA"), Some("zh-Hant"), Some("es-MX"), Some("EN"), Some("xx")] {
+            assert_eq!(language_shown(tagged), former_language_shown(tagged), "{tagged:?}");
+        }
+
+        // A bounded same-artifact paired workload. Actual ownership/count assertions above,
+        // not elapsed time on a shared machine, establish the removed allocations.
+        let iterations = 4096;
+        let timed = |former| {
+            let start = Instant::now();
+            for i in 0..iterations {
+                let (tag, _) = menrva_core::LANGUAGE_CHOICE_TABLE[i % count];
+                let tag = (i % 3 != 0).then_some(black_box(tag));
+                if former {
+                    let choices = menrva_core::language_choices();
+                    let options = former_language_options(&choices, black_box(&system));
+                    black_box(options[former_language_shown(tag)]);
+                } else {
+                    let options = language_options(black_box(&system));
+                    black_box(options[language_shown(tag)]);
+                }
+            }
+            start.elapsed()
+        };
+        let (former, borrowed) = (timed(true), timed(false));
+        println!(
+            "NATIVE LANGUAGE OPTIONS: {count} choices; {copied_text} UTF-8 bytes copied per former frame; former Vec capacities and string payload {old_payload} bytes; new fixed references {} bytes; paired {iterations} calls {former:?}/{borrowed:?}",
+            std::mem::size_of_val(&new[0])
+        );
+    }
+
+    #[test]
+    fn native_settings_borrowed_language_options_keep_row_menu_glyphs_and_current_choice() {
+        use super::{GROUPS, choice};
+        use egui::{Pos2, RawInput};
+
+        let fresh = || {
+            let ctx = egui::Context::default();
+            crate::look::install_fonts_now(&ctx);
+            ctx
+        };
+        let former = fresh();
+        let borrowed = fresh();
+        let owned = menrva_core::language_choices();
+        let id = (GROUPS.len() + 1, 0);
+        let draw = |ctx: &egui::Context, options: &[&str], chosen: usize, menu: bool, height: f32, time: f64| {
+            // Actual settings choice row and its menu, with real shaped/textured glyphs.
+            // No preference write or process-global language mutation in this fixture.
+            ctx.data_mut(|data| data.insert_temp(egui::Id::unique("settings choice open"), menu.then_some(id)));
+            let raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(880.0, height))),
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.clone().run_ui(raw, |ui| {
+                let at = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(560.0, 49.0));
+                ui.allocate_rect(at, egui::Sense::hover());
+                assert!(choice(ui, at, super::tr("Language"), options, chosen, id).is_none());
+            })
+        };
+        for (step, (system, tag, menu, height)) in [
+            ("System", None, false, 720.0),
+            ("System", Some("fr-CA"), true, 1800.0),
+            ("Système", None, false, 720.0),
+            ("Système", Some("zh-TW"), true, 720.0),
+            ("システム", None, true, 1800.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let old = former_language_options(&owned, system);
+            let new = language_options(system);
+            let old_chosen = former_language_shown(tag);
+            let chosen = language_shown(tag);
+            assert_eq!(old.as_slice(), new.as_slice());
+            assert_eq!(old_chosen, chosen);
+            assert_eq!(
+                language_picked(chosen),
+                chosen.checked_sub(1).and_then(|i| owned.get(i)).map(|c| c.tag.clone())
+            );
+            let time = (step + 1) as f64 / 60.0;
+            let a = draw(&former, &old, old_chosen, menu, height, time);
+            let b = draw(&borrowed, &new, chosen, menu, height, time);
+            let jobs_a = former.tessellate(a.shapes, a.pixels_per_point);
+            let jobs_b = borrowed.tessellate(b.shapes, b.pixels_per_point);
+            assert!(!jobs_a.is_empty());
+            assert_eq!(jobs_a.len(), jobs_b.len());
+            for (a, b) in jobs_a.iter().zip(&jobs_b) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("native settings choice uses ordinary glyph/shape meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+            assert_eq!(a.textures_delta.set.len(), b.textures_delta.set.len());
+            for (id, textures) in &a.textures_delta.set {
+                let new = b.textures_delta.set.get(id).expect("matching glyph texture owner");
+                assert_eq!(textures.len(), new.len());
+                for (a, b) in textures.iter().zip(new) {
+                    assert_eq!((a.pos, a.options), (b.pos, b.options));
+                    let (egui::ImageData::Color(a), egui::ImageData::Color(b)) = (&a.image, &b.image);
+                    assert_eq!(a.size, b.size);
+                    assert_eq!(a.pixels, b.pixels);
+                }
+            }
+        }
     }
 
     /// A choice's menu shows all its options while the window has room; past it, as many as fit

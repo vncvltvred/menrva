@@ -35,11 +35,13 @@ fn a_language_picked_in_the_settings_wins_over_the_system_s_until_system_is_pick
 
     // French picked: the app's words and a bundled plugin's in French
     follow(Some("fr"));
+    assert_eq!(tr("System"), "Système");
     assert_eq!(tr("Layers"), "Calques");
     assert_eq!(view_tools_name("fr"), "Outils d'affichage");
 
     // English picked on the German system: English, the plugin's too
     follow(Some("en"));
+    assert_eq!(tr("System"), "System");
     assert_eq!(tr("Layers"), "Layers");
     assert_eq!(view_tools_name("en"), "View tools");
 

@@ -446,8 +446,8 @@ pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use history_steps::localized_history_step_name;
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
 pub use i18n::{
-    LanguageChoice, app_language, configure_app_language, language_choices, language_chosen, languages_to_follow, tr,
-    trf,
+    LANGUAGE_CHOICE_COUNT, LANGUAGE_CHOICE_TABLE, LanguageChoice, app_language, configure_app_language,
+    language_choices, language_chosen, language_chosen_tag, languages_to_follow, tr, trf,
 };
 pub use interface_choice::{
     INTERFACE_CHOICE_FILE, InterfaceChoice, interface_choice, other_interface, set_interface_choice,

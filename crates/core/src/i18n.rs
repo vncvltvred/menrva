@@ -175,6 +175,13 @@ const CHOICES: &[(&str, &str)] = &[
     ("zh-Hant", "繁體中文"),
 ];
 
+/// The number of native language choices, without the locally translated System option.
+pub const LANGUAGE_CHOICE_COUNT: usize = CHOICES.len();
+
+/// The immutable language tags and autonyms, in settings order. Rust hosts can borrow these
+/// directly; foreign hosts still receive the owned records from [`language_choices`].
+pub static LANGUAGE_CHOICE_TABLE: &[(&str, &str)] = CHOICES;
+
 /// A language the app can be shown in, as the settings' Language row lists it.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct LanguageChoice {
@@ -187,7 +194,10 @@ pub struct LanguageChoice {
 /// The languages the settings' Language row offers after System, in its order.
 #[uniffi::export]
 pub fn language_choices() -> Vec<LanguageChoice> {
-    CHOICES.iter().map(|&(tag, name)| LanguageChoice { tag: tag.to_owned(), name: name.to_owned() }).collect()
+    LANGUAGE_CHOICE_TABLE
+        .iter()
+        .map(|&(tag, name)| LanguageChoice { tag: tag.to_owned(), name: name.to_owned() })
+        .collect()
 }
 
 /// Which of [`language_choices`] the language chosen for the app is (its tags, as the system or the
@@ -195,8 +205,21 @@ pub fn language_choices() -> Vec<LanguageChoice> {
 /// the choice whose words show for it, English for one the app has no words for.
 #[uniffi::export]
 pub fn language_chosen(chosen: Vec<String>) -> Option<u32> {
-    let tag = chosen.iter().map(|tag| language_tag(tag)).find(|tag| !tag.is_empty())?;
-    let place = |tag: &str| CHOICES.iter().position(|(choice, _)| choice.eq_ignore_ascii_case(tag));
+    language_chosen_tags(chosen.iter().map(String::as_str))
+}
+
+/// The settings' single kept tag, with exactly the same regional/script fallbacks as
+/// [`language_chosen`]. A native choice's canonical tag needs no owned normalization.
+pub fn language_chosen_tag(tag: &str) -> Option<u32> {
+    if let Some(i) = LANGUAGE_CHOICE_TABLE.iter().position(|(choice, _)| choice.eq_ignore_ascii_case(tag)) {
+        return u32::try_from(i).ok();
+    }
+    language_chosen_tags(std::iter::once(tag))
+}
+
+fn language_chosen_tags<'a>(chosen: impl Iterator<Item = &'a str>) -> Option<u32> {
+    let tag = chosen.map(language_tag).find(|tag| !tag.is_empty())?;
+    let place = |tag: &str| LANGUAGE_CHOICE_TABLE.iter().position(|(choice, _)| choice.eq_ignore_ascii_case(tag));
     // Spanish with no region, or another region's, as the brushes' names take it: Latin America's
     let found = locale_chain(std::slice::from_ref(&tag))
         .find_map(|tag| place(tag).or_else(|| if tag == "es" { place("es-419") } else { None }))
@@ -746,12 +769,12 @@ mod tests {
     fn a_chosen_language_shows_as_its_choice() {
         let shown = |tags: &[&str]| {
             language_chosen(tags.iter().map(|t| (*t).to_owned()).collect())
-                .and_then(|i| CHOICES.get(i as usize))
+                .and_then(|i| LANGUAGE_CHOICE_TABLE.get(i as usize))
                 .map(|(tag, _)| *tag)
         };
         assert_eq!(shown(&[]), None);
         assert_eq!(shown(&[""]), None);
-        for &(tag, _) in CHOICES {
+        for &(tag, _) in LANGUAGE_CHOICE_TABLE {
             assert_eq!(shown(&[tag]), Some(tag));
         }
         assert_eq!(shown(&["fr-CA"]), Some("fr"));
@@ -767,6 +790,46 @@ mod tests {
         assert_eq!(shown(&["es_ES.UTF-8"]), Some("es-ES"));
         assert_eq!(shown(&["pt-PT"]), Some("en"));
         assert_eq!(shown(&["xx-YY"]), Some("en"));
+    }
+
+    #[test]
+    fn native_borrowed_language_choices_match_owned_records_and_resolution() {
+        let owned = language_choices();
+        assert_eq!(LANGUAGE_CHOICE_COUNT, owned.len());
+        assert_eq!(LANGUAGE_CHOICE_TABLE.len(), owned.len());
+        for (i, (&(tag, name), choice)) in LANGUAGE_CHOICE_TABLE.iter().zip(&owned).enumerate() {
+            assert_eq!((tag, name), (choice.tag.as_str(), choice.name.as_str()));
+            for input in [tag.to_owned(), tag.to_ascii_uppercase(), tag.to_ascii_lowercase()] {
+                assert_eq!(language_chosen_tag(&input), Some(i as u32));
+                assert_eq!(language_chosen_tag(&input), language_chosen(vec![input.clone()]));
+            }
+        }
+        // Exact aliases and normalization (including unknown and malformed retained strings).
+        for input in [
+            "",
+            " ",
+            "fr-CA",
+            "de_DE.UTF-8",
+            "zh-TW",
+            "zh",
+            "pa",
+            "in-ID",
+            "tl",
+            "es",
+            "es-MX",
+            "es_ES.UTF-8",
+            "pt-PT",
+            "xx-YY",
+            "@invalid",
+            "ja@calendar=JP",
+            "en-GB",
+        ] {
+            assert_eq!(language_chosen_tag(input), language_chosen(vec![input.to_owned()]), "{input}");
+        }
+        assert_eq!(
+            language_chosen(vec![String::new(), "fr-CA".to_owned(), "en".to_owned()]),
+            language_chosen_tag("fr-CA")
+        );
     }
 
     /// The language chosen in the settings is followed, else the system's (asked only then).
