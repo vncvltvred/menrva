@@ -1,0 +1,40 @@
+{
+  "basis": "staged Git index (stage 0; intent-to-add excluded)",
+  "source_snapshot_sha256": "f97e770f77aed98bb1cacddbac720e2a63093e5ca74c0e7ab275097461a53a37",
+  "total_source_lines": 946348,
+  "lines": {
+    "Rust": 752806,
+    "Kotlin": 107879,
+    "Swift": 56360,
+    "WGSL": 9694,
+    "Python": 15768,
+    "Shell": 3047,
+    "Java": 369,
+    "PowerShell": 267,
+    "Nix": 158
+  },
+  "files": {
+    "Rust": 850,
+    "Kotlin": 441,
+    "Swift": 114,
+    "WGSL": 88,
+    "Python": 94,
+    "Shell": 21,
+    "Java": 6,
+    "PowerShell": 3,
+    "Nix": 2
+  },
+  "source_extensions": {
+    ".rs": "Rust",
+    ".kt": "Kotlin",
+    ".kts": "Kotlin",
+    ".swift": "Swift",
+    ".wgsl": "WGSL",
+    ".py": "Python",
+    ".sh": "Shell",
+    ".java": "Java",
+    ".ps1": "PowerShell",
+    ".nix": "Nix"
+  },
+  "method": "Counts physical lines (including tests, comments and blanks) from commit-eligible index blobs. Empty files have zero lines; an unterminated final line counts once. Includes inherited and fork source; counts only regular tracked source blobs with the listed extensions, including .kts as Kotlin. No untracked files, working-tree-only edits or downloaded runtime dependencies are counted."
+}

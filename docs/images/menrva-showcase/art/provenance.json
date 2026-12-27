@@ -1,0 +1,53 @@
+{
+  "title": "Counterpoint in Oxide",
+  "dimensions": [
+    960,
+    640
+  ],
+  "seed": 620315,
+  "provenance": "Original deterministic code-authored nonrepresentational raster study; no fetched artwork; no native painting or physical material claim. The source icon informs hue families only.",
+  "palette_source_icon_sha256": "cc31a3f31fd081c984d4c492ef1d002732120b77b02af619385727345b50f6de",
+  "composite_sha256": "8482232450680eba28b8fd16b2f18cee1d03a8a4202155f583b8d2fa5ed42a51",
+  "layer_manifest_sha256": "91ec8703aff699dd0ee215064e61ee2a99c6476086bc99e4b6ff792999280c45",
+  "layers": [
+    {
+      "file": "01-wine-ground.png",
+      "title": "Wine-black ground",
+      "sha256": "66bfe02644716f8db0d6ea80cac07de2d9f20bf4fe6f6b72f83cbd4a9a1f5062",
+      "nonzero_alpha_pixels": 614400
+    },
+    {
+      "file": "02-oxide-fields.png",
+      "title": "Oxide fields",
+      "sha256": "c2b77e79f74f337f1b505e56c773003c5d9483baad54f42082b1bbc89f375026",
+      "nonzero_alpha_pixels": 283892
+    },
+    {
+      "file": "03-scumbled-rose.png",
+      "title": "Scumbled rose",
+      "sha256": "6d24da7ae9b211348953e495244554d0b301aa73d432173aa786c50d0592110c",
+      "nonzero_alpha_pixels": 117730
+    },
+    {
+      "file": "04-displaced-patina.png",
+      "title": "Displaced patina",
+      "sha256": "3ed857ec14959934dd0ed9eedbd47ae73d59acc6e6e57ff3af5b0c10143702a9",
+      "nonzero_alpha_pixels": 136522
+    },
+    {
+      "file": "05-ink-counterforce.png",
+      "title": "Ink counterforce",
+      "sha256": "9a88af585e5fcd01240a06afb6fce45952174a26eeeab55aa9fe8b5b917af1e9",
+      "nonzero_alpha_pixels": 113255
+    },
+    {
+      "file": "06-broken-gilt-seam.png",
+      "title": "Broken gilt seam",
+      "sha256": "3e0b68660e8fe63268725cef5388c03f60f2e9a8ee269d093e2b8536bb0f1621",
+      "nonzero_alpha_pixels": 5964
+    }
+  ],
+  "gilt_hide_changed_pixels": 5792,
+  "ora_sha256": "7e09907f356585ff403b7f71ef16aa4d96d58c0ff555c815dac243729f99c117",
+  "license": "Original study provided as editable showcase fixture."
+}
