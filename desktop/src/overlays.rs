@@ -462,8 +462,11 @@ impl Overlays {
                 }
             });
         }
-        if let (Some(info), true, true) = (self.shape.clone(), bar_shown, self.picking.is_none()) {
-            chosen = self.shape_bar(&ctx, look, info, under_bar, window);
+        if bar_shown
+            && self.picking.is_none()
+            && let Some(info) = &self.shape
+        {
+            chosen = Self::shape_bar(&mut self.shape_editing, &ctx, look, info, under_bar, window);
         }
         if self.notice.is_some() || self.picking.is_some() {
             ctx.request_repaint();
@@ -641,29 +644,31 @@ impl Overlays {
     /// Each is an area of its own, as big as it shows: a press there is the interface's, where it
     /// would otherwise reach the canvas, which lets the shape go.
     fn shape_bar(
-        &mut self,
+        shape_editing: &mut bool,
         ctx: &egui::Context,
         look: &mut Look,
-        info: QuickShapeInfo,
+        info: &QuickShapeInfo,
         top: f32,
         window: Rect,
     ) -> Option<QuickShapeKind> {
+        #[cfg(test)]
+        SHAPE_BAR_STORAGE.with(|seen| seen.set(Some(shape_info_storage(info))));
         let bar = Rect::from_min_size(pos2(window.left(), top), vec2(window.width(), 32.0));
         let several = info.choices.len() > 1;
         strip_area("shape bar", bar, ctx, |ui| {
             ui.painter().rect_filled(bar, 0, argb(pc::MODE_BAR));
             if ui.allocate_rect(bar, Sense::click()).clicked() {
-                self.shape_editing = true;
+                *shape_editing = true;
             }
             let ink = argb(pc::MODE_TEXT);
-            let name = if self.shape_editing { "Editing" } else { label(info.kind) };
+            let name = if *shape_editing { "Editing" } else { label(info.kind) };
             // laid out from the middle: the icon, the name, the kind in grey and the disclosure
             let painter = ui.painter();
             let measure = |s: &str, size: f32, w: Weight| {
                 crate::look::layout_no_wrap(painter, s.into(), w.font(size), ink).size().x
             };
             let mut width = 29.0 + measure(name, 17.0, Weight::Bold);
-            if self.shape_editing && several {
+            if *shape_editing && several {
                 width += 3.0 + measure(label(info.kind), 15.0, Weight::Regular);
             }
             if several {
@@ -673,7 +678,7 @@ impl Overlays {
             look.icon(ui, icon(info.kind), pos2(x + 14.5, bar.center().y), 28.0, ink);
             x += 29.0;
             x = text(ui.painter(), pos2(x, bar.center().y), Align2::LEFT_CENTER, name, 17.0, Weight::Bold, ink).right();
-            if self.shape_editing && several {
+            if *shape_editing && several {
                 x = text(
                     ui.painter(),
                     pos2(x + 3.0, bar.center().y),
@@ -689,7 +694,7 @@ impl Overlays {
                 look.icon(ui, &icons::DISCLOSE, pos2(x + 16.5, bar.center().y), 32.0, ink);
             }
         });
-        if !(self.shape_editing && several) {
+        if !(*shape_editing && several) {
             return None;
         }
         // the kinds it can be shown as, the chosen one blue
@@ -731,6 +736,22 @@ impl Overlays {
         });
         chosen
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // Actual bar entry, original record and each vector's storage (address only).
+    static SHAPE_BAR_STORAGE: std::cell::Cell<Option<[usize; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn shape_info_storage(info: &QuickShapeInfo) -> [usize; 4] {
+    [
+        info as *const QuickShapeInfo as usize,
+        info.choices.as_ptr() as usize,
+        info.handles.as_ptr() as usize,
+        info.anchors.as_ptr() as usize,
+    ]
 }
 
 /// An area over the canvas exactly `rect` big, for the bars that hang under the top bar.
@@ -970,6 +991,15 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Option<QuickShapeKind> {
+            self.frame_with_bar(events, true).0
+        }
+
+        fn frame_with_bar(
+            &mut self,
+            events: Vec<Event>,
+            bar_shown: bool,
+        ) -> (Option<QuickShapeKind>, Vec<egui::epaint::ClippedShape>) {
+            SHAPE_BAR_STORAGE.with(|seen| seen.set(None));
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -980,10 +1010,10 @@ mod tests {
             let Shown { ctx, look, overlays, .. } = self;
             let mut chosen = None;
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                chosen = overlays.show(ui, look, Color32::WHITE, true);
+                chosen = overlays.show(ui, look, Color32::WHITE, bar_shown);
             });
             output.textures_delta.clear();
-            chosen
+            (chosen, output.shapes)
         }
 
         /// A press and a lift at `at`, as they reach the interface.
@@ -1055,6 +1085,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_quickshape_bar_borrows_current_record_and_preserves_handle_and_kind_actions() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual QuickShape GPU");
+        let session = CanvasSession::new(200, 200);
+        session.use_gpu(gpu);
+        session.show_in(200, 200);
+        session.set_brush_size(0.2);
+        // A near-round ellipse: native recognition offers Circle above its
+        // existing 0.75 roundness threshold.
+        let samples: Vec<_> = (0..=60)
+            .map(|i| {
+                let t = i as f32 / 60.0 * std::f32::consts::TAU;
+                menrva_core::PenSample {
+                    x: 100.0 + 60.0 * t.cos() + 2.0 * (7.0 * t).sin(),
+                    y: 100.0 + 58.0 * t.sin(),
+                    pressure: 1.0,
+                    tilt: 0.0,
+                    orientation: 0.0,
+                    time_ms: f64::from(i) * 8.0,
+                    roll: 0.0,
+                }
+            })
+            .collect();
+        session.stroke_begin(menrva_core::PointerKind::Finger, samples[..1].to_vec());
+        session.stroke_add(samples[1..].to_vec());
+        let recognised = session.quickshape_hold().expect("actual snapped ellipse");
+        assert_eq!(recognised.kind, QuickShapeKind::Ellipse);
+        session.stroke_end(Vec::new());
+        let mut s = Shown::new();
+        s.overlays.shape = session.quickshape_info();
+        let exact = s.overlays.shape.as_ref().unwrap().clone();
+        assert_eq!(exact.kind, QuickShapeKind::Ellipse);
+        assert_eq!(exact.handles.len(), 8);
+        let stored = shape_info_storage(s.overlays.shape.as_ref().unwrap());
+        for _ in 0..4 {
+            assert!(s.frame(Vec::new()).is_none());
+            assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), Some(stored));
+            assert_eq!(s.overlays.shape.as_ref(), Some(&exact));
+        }
+        // Hidden interface and the active loupe do not enter the bar.
+        assert!(s.frame_with_bar(Vec::new(), false).0.is_none());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), None);
+        s.overlays.picking = Some(Picking {
+            at: pos2(500.0, 400.0),
+            image: None,
+            rgb: None,
+            reference: None,
+            from_layer: false,
+            switched: None,
+            lift: 0.0,
+        });
+        assert!(s.frame(Vec::new()).is_none());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), None);
+        let _ = s.overlays.finish_pick();
+        s.frame(Vec::new());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), Some(stored));
+        let bar = pos2(600.0, pc::BAR_HEIGHT + 16.0);
+        assert!(s.interface_at(bar));
+        assert!(s.tap(bar).is_none());
+        assert!(s.overlays.shape_editing);
+        let (_, shapes) = s.frame_with_bar(Vec::new(), true);
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), Some(stored));
+        for &[x, y] in exact.handles.as_chunks::<2>().0 {
+            let at = pos2(x, y) / s.ctx.pixels_per_point();
+            assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
+                if c.center == at && c.radius == 6.5 && c.fill == Color32::WHITE)));
+            assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
+                if c.center == at && c.radius == 5.0 && c.fill == argb(pc::ACCENT))));
+        }
+        // The actual native shape's available kind and row position, not a
+        // synthetic choice: route it through the normal overlay response.
+        let i = exact.choices.iter().position(|kind| *kind == QuickShapeKind::Circle).unwrap();
+        let each = if exact.choices.len() > 2 { 154.0 } else { 116.0 };
+        let wide = each * exact.choices.len() as f32 + 2.0 * (exact.choices.len() as f32 + 1.0);
+        let choice = pos2(600.0 - wide / 2.0 + 2.0 + (each + 2.0) * i as f32 + each / 2.0, pc::BAR_HEIGHT + 68.0);
+        assert!(s.interface_at(choice));
+        assert_eq!(s.tap(choice), Some(QuickShapeKind::Circle));
+        assert_eq!(s.overlays.shape.as_ref(), Some(&exact), "bar selection does not rewrite core info");
+        s.overlays.shape = session.quickshape_choose(QuickShapeKind::Circle);
+        let circle = s.overlays.shape.as_ref().unwrap();
+        assert_eq!(circle.kind, QuickShapeKind::Circle);
+        let stored = shape_info_storage(circle);
+        s.frame(Vec::new());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), Some(stored));
+        session.quickshape_done();
+        s.overlays.shape = None;
+        s.frame(Vec::new());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), None);
+
+        // A representative plugin curve record, including nonempty anchor storage.
+        // This checks the same actual overlay entry with all three vectors.
+        s.overlays.shape = Some(QuickShapeInfo {
+            kind: QuickShapeKind::Curve,
+            choices: vec![QuickShapeKind::Curve, QuickShapeKind::Polyline],
+            handles: vec![50.0, 200.0, 70.0, 180.0, 90.0, 180.0, 100.0, 200.0],
+            anchors: vec![QuickShapeAnchor::Smooth, QuickShapeAnchor::Broken],
+        });
+        let exact = s.overlays.shape.as_ref().unwrap().clone();
+        let stored = shape_info_storage(s.overlays.shape.as_ref().unwrap());
+        s.frame(Vec::new());
+        assert_eq!(SHAPE_BAR_STORAGE.with(std::cell::Cell::get), Some(stored));
+        assert_eq!(s.overlays.shape.as_ref(), Some(&exact));
+        println!("QUICKSHAPE_BAR_BORROWED_INFO_EXECUTED");
     }
 
     #[test]
