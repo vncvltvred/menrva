@@ -9500,12 +9500,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.getOrNull() == true
         }
-        if (camera != null && !ownsCameraCapture(camera)) return
-        if (!added) {
+        settlePalettePicture(added, camera == null || ownsCameraCapture(camera), ::refreshPalettes) {
             message = tr("This picture can't be read.")
-            return
         }
-        refreshPalettes()
     }
 
     /** An accepted New from file belongs to this retained model, not the palette panel. */
