@@ -132,6 +132,9 @@ pub struct CanvasInfo {
     video: Vec<String>,
     /// Done with another profile picked asks first.
     asking: crate::alert::Alert,
+    /// The exact source and proposed artwork profile named in the open
+    /// confirmation. Never substitute the independent preview target.
+    pending_assignment: Option<(String, String)>,
     /// What couldn't be kept on Done, for the window to tell.
     failure: Option<&'static str>,
 }
@@ -162,6 +165,7 @@ impl CanvasInfo {
             lapse,
             video: menrva_core::time_lapse_setting_names(video),
             asking: crate::alert::Alert::default(),
+            pending_assignment: None,
             failure: None,
         }
     }
@@ -197,6 +201,56 @@ impl CanvasInfo {
         }
     }
 
+    /// Done retains the existing About edits, then asks before changing the
+    /// artwork's profile. The proof target has no effect on that choice.
+    fn done(&mut self, session: &CanvasSession) -> Option<Ended> {
+        self.keep(session);
+        let current = session.profile();
+        if self.profile == current {
+            return Some(Ended::Done(None));
+        }
+        let proposed = self.profile.clone();
+        self.asking.ask(crate::alert::Asking {
+            title: tr("Assign color profile?").into(),
+            message: format!(
+                "{}: {}\n{}: {}\n\n{}\n{}: {}",
+                tr("Current color profile"),
+                current,
+                tr("Proposed artwork profile"),
+                proposed,
+                tr("Assigning keeps artwork color numbers and changes their interpretation, including the time-lapse. It does not convert artwork pixels."),
+                tr("Proof target (independent sample)"),
+                self.proof_target,
+            ),
+            action: tr("Assign").into(),
+            icon: None,
+            destructive: false,
+            extra: None,
+            first: Some(tr("Don't change").into()),
+            alone: false,
+        });
+        self.pending_assignment = Some((current, proposed));
+        None
+    }
+
+    fn assignment_answer(&mut self, session: &CanvasSession, answer: crate::alert::Answer) -> Ended {
+        let pending = self.pending_assignment.take();
+        if answer == crate::alert::Answer::Action
+            && let Some((current, proposed)) = pending
+        {
+            // A different current profile would require a new, informed
+            // confirmation, not assignment from a stale modal.
+            if session.profile() == current {
+                return Ended::Done(Some(proposed));
+            }
+            self.failure = self
+                .failure
+                .or(Some(tr("The artwork profile changed while confirmation was open. No profile was assigned.")));
+        }
+        // Don't change or dismiss: the About edits were already retained.
+        Ended::Done(None)
+    }
+
     /// Shows it over the whole window; returns how it ended, once it has.
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> Option<Ended> {
         if !self.photo_read {
@@ -209,8 +263,14 @@ impl CanvasInfo {
         let screen = ctx.content_rect();
         let wide = screen.width() > screen.height();
         let mut ended = None;
-        let escape = crate::ui::escape(ctx) && ctx.memory(|m| m.focused().is_none());
+        let confirming = self.asking.is_open();
+        let escape = !confirming && crate::ui::escape(ctx) && ctx.memory(|m| m.focused().is_none());
         egui::Area::new(Id::unique("canvas info")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
+            if confirming {
+                // The confirmation owns input, including keyboard focus;
+                // underlying draft controls cannot replace its choice.
+                ui.disable();
+            }
             ui.allocate_rect(screen, Sense::click());
             let painter = ui.painter().clone();
             painter.rect_filled(screen, 0, argb(SCREEN));
@@ -223,7 +283,15 @@ impl CanvasInfo {
                 );
                 painter.rect_filled(card, 20.0, argb(RAIL));
                 painter.rect_stroke(card, 20.0, Stroke::new(1.0, argb(CARD_EDGE)), egui::StrokeKind::Inside);
-                text(&painter, card.min + vec2(24.0, 19.0), Align2::LEFT_TOP, tr("Canvas Info"), 24.0, Weight::Bold, ink);
+                text(
+                    &painter,
+                    card.min + vec2(24.0, 19.0),
+                    Align2::LEFT_TOP,
+                    tr("Canvas Info"),
+                    24.0,
+                    Weight::Bold,
+                    ink,
+                );
                 for (i, (label, icon, size)) in PAGES.into_iter().enumerate() {
                     let label = tr(label);
                     let row = Rect::from_min_size(
@@ -309,23 +377,7 @@ impl CanvasInfo {
             painter.rect_filled(done, 22.0, argb(DONE));
             look.icon(ui, &icons::DONE_TICK, done.center(), 40.0, Color32::WHITE);
             if ui.interact(done, ui.scope_id().with("done"), Sense::click()).clicked() {
-                self.keep(session);
-                let changed = (self.profile != session.profile()).then(|| self.profile.clone());
-                // another profile is asked about first, as measured (a time-lapse recorded or not)
-                if changed.is_some() {
-                    self.asking.ask(crate::alert::Asking {
-                        title: tr("Assign color profile?").into(),
-                        message: tr("Assigning keeps artwork color numbers and changes their interpretation, including the time-lapse. It does not convert artwork pixels.").into(),
-                        action: tr("Assign").into(),
-                        icon: None,
-                        destructive: false,
-                        extra: None,
-                        first: Some(tr("Don't change").into()),
-                        alone: false,
-                    });
-                } else {
-                    ended = Some(Ended::Done(changed));
-                }
+                ended = self.done(session);
             }
             let (start, end) = if wide { (WIDE_START, WIDE_END) } else { (105.0, 24.0) };
             let page = Rect::from_min_max(
@@ -340,11 +392,8 @@ impl CanvasInfo {
                 });
             });
         });
-        match self.asking.show(ctx, look) {
-            Some(crate::alert::Answer::Action) => ended = Some(Ended::Done(Some(self.profile.clone()))),
-            // kept in the profile it has (the rest kept)
-            Some(_) => ended = Some(Ended::Done(None)),
-            None => {}
+        if let Some(answer) = self.asking.show(ctx, look) {
+            ended = Some(self.assignment_answer(session, answer));
         }
         if escape && !self.asking.is_open() {
             ended = Some(Ended::Cancel);
@@ -444,7 +493,9 @@ impl CanvasInfo {
             }
             3 => {
                 let current = session.profile();
-                rows(ui, width, &[(tr("Current color profile"), current.clone())], 44.0);
+                ui.label(format!("{}: {}", tr("Current color profile"), current));
+                ui.label(format!("{}: {}", tr("Proposed artwork profile"), self.profile));
+                ui.label(tr("Done assigns only the proposed artwork profile. Proofing is independent."));
                 ui.add_space(18.0);
                 egui::CollapsingHeader::new(tr("Color-proof inspector (sample only)")).show(ui, |ui| {
                     self.proof_inspector(ui, session);
@@ -530,9 +581,13 @@ impl CanvasInfo {
     /// profile assignment, conversion of artwork, paint or history changes.
     fn proof_inspector(&mut self, ui: &mut Ui, session: &CanvasSession) {
         ui.label(tr("Inspect current brush bytes through the native profile transforms. Assigning an artwork profile preserves its color numbers; conversion changes the sample numbers to approximate the same color."));
+        ui.label(tr("Changing this proof target does not select an artwork profile."));
+        let current = session.profile();
+        ui.label(format!("{}: {}", tr("Current color profile"), current));
+        ui.label(format!("{}: {}", tr("Proposed artwork profile"), self.profile));
+        ui.label(tr("Proof target (independent sample)"));
         let mut targets = color_profiles();
         targets.extend(cmyk_profiles());
-        let current = session.profile();
         if !targets.contains(&current) {
             targets.push(current);
         }
@@ -603,7 +658,9 @@ impl CanvasInfo {
         ui.horizontal_wrapped(|ui| patch(ui, tr("Before (sRGB preview)"), report.before_srgb));
         ui.horizontal_wrapped(|ui| patch(ui, tr("After (sRGB preview)"), report.after_srgb));
         if let Some(assigned) = report.assigned_srgb {
-            ui.horizontal_wrapped(|ui| patch(ui, tr("Assign same RGB numbers (sRGB preview)"), assigned));
+            ui.horizontal_wrapped(|ui| {
+                patch(ui, tr("Hypothetical assignment to proof target (same RGB numbers; sRGB preview)"), assigned)
+            });
         }
         ui.label(format!("{}: {:.2}", tr("Display ΔE00 (round-trip proxy, not gamut test)"), report.display_delta_e00));
         ui.label(tr("Common 8-bit sRGB previews may clip. The profile engine chooses its available transform; these are not calibrated monitor or printer measurements, paper simulation, or an exact gamut boundary."));
@@ -846,6 +903,160 @@ mod native_profile_proof_tests {
         assert_eq!(session.display_name(), "模型: {0}");
     }
 
+    fn text_at(shape: &Shape, words: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| text_at(s, words)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn native_profile_confirmation_names_actual_source_and_proposed_target_not_proof() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        use menrva_engine::profile::Profile;
+
+        fn click(
+            run: &mut impl FnMut(&mut CanvasInfo, Vec<Event>) -> (Option<Ended>, egui::FullOutput),
+            info: &mut CanvasInfo,
+            at: Pos2,
+        ) -> (Option<Ended>, egui::FullOutput) {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(run(info, vec![Event::PointerMoved(at)]).0.is_none());
+            assert!(run(info, vec![press(true)]).0.is_none());
+            run(info, vec![press(false)])
+        }
+        for (current, proposed, proof, answer) in [
+            (Profile::Srgb, Profile::DisplayP3, menrva_engine::cmyk::NAME, Some("Assign")),
+            (Profile::DisplayP3, Profile::Srgb, Profile::SrgbV4Appearance.name(), Some("Don't change")),
+            (Profile::Srgb, Profile::DisplayP3, Profile::SrgbV4Preference.name(), None),
+            // Same proof/proposed name is still independent.
+            (Profile::DisplayP3, Profile::Srgb, Profile::Srgb.name(), Some("stale")),
+            // Only the proof target changed: Done does not ask or assign.
+            (Profile::Srgb, Profile::Srgb, Profile::DisplayP3.name(), Some("proof only")),
+        ] {
+            let session = CanvasSession::new(8, 8);
+            assert!(session.set_new_profile(current.name().to_owned()));
+            session.set_color(0.71, 0.29, 0.15);
+            let colour = session.color();
+            let mut info = CanvasInfo::new(&session, None, (200, 400), menrva_core::TimeLapseSettings::default());
+            info.page = 3;
+            info.proof_target = proof.to_owned();
+            info.author = "Retained author".to_owned();
+            let ctx = Context::default();
+            crate::look::install_fonts(&ctx);
+            let mut look = Look::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1360., 830.));
+            let done = pos2(screen.right() - 42.0, screen.top() + 42.5);
+            let mut tick = 0;
+            let mut run = |info: &mut CanvasInfo, events: Vec<Event>| {
+                let mut ended = None;
+                let mut output = ctx.clone().run_ui(
+                    RawInput { screen_rect: Some(screen), time: Some(tick as f64 / 60.), events, ..Default::default() },
+                    |ui| {
+                        if let Some(answer) = info.show(ui.ctx(), &mut look, &session) {
+                            ended = Some(answer);
+                        }
+                    },
+                );
+                tick += 1;
+                output.textures_delta.clear();
+                (ended, output)
+            };
+            run(&mut info, vec![]);
+            let (_, output) = run(&mut info, vec![]);
+            if proposed != current {
+                let at =
+                    output.shapes.iter().find_map(|s| text_at(&s.shape, proposed.name())).expect("actual profile row");
+                assert!(click(&mut run, &mut info, at).0.is_none());
+            }
+            let (_, output) = run(&mut info, vec![]);
+            assert_eq!(info.profile, proposed.name());
+            assert_eq!(info.proof_target, proof);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| has_text(&s.shape, &format!("{}: {}", tr("Current color profile"), current.name())))
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| has_text(&s.shape, &format!("{}: {}", tr("Proposed artwork profile"), proposed.name())))
+            );
+            assert_eq!(session.profile(), current.name());
+            assert_eq!(session.color(), colour);
+            let (ended, _) = click(&mut run, &mut info, done);
+            assert_eq!(session.artwork_info().author, "Retained author");
+            if proposed == current {
+                assert!(matches!(ended, Some(Ended::Done(None))));
+                assert!(!info.asking.is_open() && info.pending_assignment.is_none());
+                assert_eq!(session.profile(), current.name());
+                continue;
+            }
+            assert!(ended.is_none() && info.asking.is_open());
+            let warning = info.asking.asking().unwrap().message.clone();
+            assert!(warning.contains(&format!("{}: {}", tr("Current color profile"), current.name())));
+            assert!(warning.contains(&format!("{}: {}", tr("Proposed artwork profile"), proposed.name())));
+            assert!(warning.contains(&format!("{}: {}", tr("Proof target (independent sample)"), proof)));
+            assert!(warning.contains(tr("Assigning keeps artwork color numbers and changes their interpretation, including the time-lapse. It does not convert artwork pixels.")));
+            // Later draft/diagnostic changes cannot substitute a different
+            // target for the source and target named in the confirmation.
+            info.profile = Profile::SrgbV4PreferenceDisplayClass.name().to_owned();
+            info.proof_target = Profile::DisplayP3.name().to_owned();
+            if answer == Some("stale") {
+                assert!(session.set_new_profile(Profile::SrgbV4Appearance.name().to_owned()));
+            }
+            info.asking.reopen(); // actual modal fully settled; no wall-clock sleep
+            let (_, output) = run(&mut info, vec![]);
+            let ended = if let Some(button) = answer {
+                let button = if button == "stale" { "Assign" } else { button };
+                let at = output.shapes.iter().find_map(|s| text_at(&s.shape, tr(button))).expect("native modal button");
+                click(&mut run, &mut info, at).0
+            } else {
+                run(
+                    &mut info,
+                    vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: Some(Key::Escape),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .0
+            };
+            assert!(info.pending_assignment.is_none() && !info.asking.is_open());
+            if answer == Some("Assign") {
+                let Some(Ended::Done(Some(target))) = ended else {
+                    panic!("actual Assign should carry the named proposed profile")
+                };
+                assert_eq!(target, proposed.name());
+                assert_eq!(session.profile(), current.name()); // only outer owner changes artwork
+                assert_eq!(session.color(), colour);
+                assert!(session.change_profile(target));
+                assert_eq!(session.profile(), proposed.name());
+            } else {
+                assert!(matches!(ended, Some(Ended::Done(None))));
+                if answer == Some("stale") {
+                    assert_eq!(session.profile(), Profile::SrgbV4Appearance.name());
+                    assert!(info.take_failure().is_some());
+                } else {
+                    assert_eq!(session.profile(), current.name());
+                    assert_eq!(session.color(), colour);
+                    assert!(info.take_failure().is_none());
+                }
+            }
+        }
+        eprintln!("NATIVE CANVAS INFO PROOF VS EXACT PROFILE ASSIGNMENT CONFIRMATION EXECUTED");
+    }
+
     #[test]
     fn native_profile_proof_inspector_preserves_document_and_reports_conversion() {
         let session = CanvasSession::new(8, 8);
@@ -863,6 +1074,12 @@ mod native_profile_proof_tests {
         let mut output = ctx.run_ui(raw, |ui| info.proof_inspector(ui, &session));
         output.textures_delta.clear();
         assert!(output.shapes.iter().any(|s| has_text(&s.shape, tr("Converted target RGB"))));
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, tr("Proof target (independent sample)"))));
+        assert!(output.shapes.iter().any(|s| has_text(&s.shape, tr("Proposed artwork profile"))));
+        assert!(output.shapes.iter().any(|s| has_text(
+            &s.shape,
+            tr("Hypothetical assignment to proof target (same RGB numbers; sRGB preview)")
+        )));
         assert!(
             output.shapes.iter().any(|s| has_text(&s.shape, tr("Display ΔE00 (round-trip proxy, not gamut test)")))
         );
