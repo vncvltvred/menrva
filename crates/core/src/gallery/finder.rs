@@ -224,6 +224,8 @@ struct Header {
     document: Dimensions,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default, deserialize_with = "crate::artwork_title::deserialize_receipt")]
+    generated_untitled_name: Option<String>,
     #[serde(default)]
     turns: Option<u64>,
 }
@@ -343,6 +345,8 @@ struct Entry {
 
 struct Scan<'a, F> {
     cancelled: &'a F,
+    // One catalog snapshot per bounded index; a later capture follows a new locale.
+    untitled: &'a str,
     coverage: FinderCoverage,
     remaining: usize,
     used: usize,
@@ -380,12 +384,25 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         let (bytes, manifest) = self.read(dir, ARTWORK_FILE, MAX_MANIFEST)?;
         if being_imported(dir) { return Err(ReadFailure::Refused); }
         let header: Header = serde_json::from_slice(&bytes).map_err(|_| ReadFailure::Refused)?;
-        let title = header.name.unwrap_or_else(|| crate::tr(UNTITLED).to_owned());
+        let generated = header.name.as_deref().is_some_and(|raw| {
+            crate::artwork_title::generated(raw, header.generated_untitled_name.as_deref())
+        });
+        let raw = header.name.unwrap_or_else(|| self.untitled.to_owned());
+        if raw.len() > MAX_TITLE {
+            return Err(ReadFailure::Limit);
+        }
+        let title = crate::artwork_title::display_with_default(&raw, generated, self.untitled).to_owned();
         if title.len() > MAX_TITLE {
             return Err(ReadFailure::Limit);
         }
         check_cancel(self.cancelled)?;
-        let searchable = title.to_lowercase();
+        // Keep the genuinely stored name searchable too (somebody may know an earlier export
+        // name), without exposing it as a new file identity or rewriting any manifest.
+        let searchable = if generated && title != raw {
+            format!("{} {}", title.to_lowercase(), raw.to_lowercase())
+        } else {
+            title.to_lowercase()
+        };
         // Conservative retained-memory accounting: per row struct, Vec spare
         // capacity, strings, shared-stack payload (charged AGAIN for each row),
         // query index and sort scratch. A bounded cloned directory name is
@@ -507,11 +524,15 @@ impl FinderIndex {
     /// Blocking, bounded construction. Use the asynchronous owner for the GUI.
     /// Linux with an available procfs self-fd path only.
     pub fn capture(root: PathBuf, cancelled: impl Fn() -> bool) -> Result<Self, FinderError> {
+        Self::capture_with_untitled(root, cancelled, crate::tr(UNTITLED))
+    }
+
+    fn capture_with_untitled(root: PathBuf, cancelled: impl Fn() -> bool, untitled: &str) -> Result<Self, FinderError> {
         if cancelled() { return Err(FinderError::Cancelled); }
         let opened = open_root(&root).map_err(|_| FinderError::RootUnavailable)?;
         let root_id = Identity::of(&opened).map_err(|_| FinderError::RootUnavailable)?;
         let mut scan = Scan {
-            cancelled: &cancelled, coverage: FinderCoverage::default(), remaining: MAX_READ, used: 0, count: 0,
+            cancelled: &cancelled, untitled, coverage: FinderCoverage::default(), remaining: MAX_READ, used: 0, count: 0,
         };
         let entries = scan.enumerate(&opened, None);
         if cancelled() { return Err(FinderError::Cancelled); }
@@ -777,6 +798,46 @@ mod tests {
         recurse(root, root, &mut result);
         result.sort();
         result
+    }
+
+    #[test]
+    fn finder_projects_only_explicit_generated_titles_and_keeps_raw_search_read_only() {
+        let f = Fixture::new();
+        let raw = crate::DEFAULT_NAME;
+        f.artwork("authored", raw, 8);
+        f.write("generated/artwork.json", &serde_json::to_vec(&serde_json::json!({
+            "name":raw, "generated_untitled_name":raw, "document":{"width":16,"height":32}
+        })).unwrap());
+        f.write("stale/artwork.json", &serde_json::to_vec(&serde_json::json!({
+            "name":"模型: {0}", "generated_untitled_name":raw, "document":{"width":24,"height":32}
+        })).unwrap());
+        f.write("malformed/artwork.json", &serde_json::to_vec(&serde_json::json!({
+            "name":raw, "generated_untitled_name":{"kind":"unknown"}, "document":{"width":32,"height":32}
+        })).unwrap());
+        let before = tree(&f.0);
+        let catalog = crate::i18n::messages_for(&[crate::i18n::language_tag("zh-Hans")]);
+        let chinese = catalog[raw];
+        assert_eq!(chinese, "未命名作品");
+        // Genuine read-only scanning/query, same manifest bytes for each catalog; no global
+        // process locale mutation and no writable/sole-owner transfer to this detached index.
+        for untitled in [raw, chinese, raw] {
+            let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, untitled).unwrap();
+            let title = |width| index.rows.iter().find(|r| r.width == width).unwrap().title.as_str();
+            assert_eq!(title(8), raw);
+            assert_eq!(title(16), untitled);
+            assert_eq!(title(24), "模型: {0}");
+            assert_eq!(title(32), raw);
+            let found = |query: &str| {
+                let mut widths = index.query(query, None, FinderSort::GalleryOrder).unwrap().into_iter()
+                    .map(|i| index.rows[i].width).collect::<Vec<_>>();
+                widths.sort_unstable();
+                widths
+            };
+            assert_eq!(found(raw), [8, 16, 32]);
+            assert_eq!(found(chinese), if untitled == chinese { vec![16] } else { vec![] });
+            assert_eq!(found("模型: {0}"), [24]);
+            assert_eq!(tree(&f.0), before);
+        }
     }
 
     #[test]
