@@ -31,6 +31,40 @@ pub fn fit(width: u32, height: u32, max_side: u32, mut fits: impl FnMut(u32, u32
     None
 }
 
+// The raw stream has no frame separators: a short or long generated RGBA
+// buffer can shift every subsequent frame even if the encoder exits OK.
+// Native RGB32 sample lengths also use u32. Validate the same full frame
+// size before either native sample submission or raw pipe writes.
+const BAD_RGBA_FRAME: &str = "a frame has the wrong RGBA byte length";
+
+fn rgba_frame_bytes(width: u32, height: u32) -> Result<usize, String> {
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n != 0)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "video frame size out of range".into())
+}
+
+fn exact_rgba_frame(generated: Option<Vec<u8>>, expected: usize) -> Result<Vec<u8>, String> {
+    let rgba = generated.ok_or("a frame couldn't be drawn")?;
+    if rgba.len() != expected {
+        return Err(BAD_RGBA_FRAME.into());
+    }
+    Ok(rgba)
+}
+
+// The callback gives this writer its own Vec. Media Foundation and
+// AVFoundation copy the bytes into their platform-owned sample buffers
+// synchronously, so converting the uniquely owned allocation is sufficient.
+#[cfg(any(windows, target_os = "macos", test))]
+fn native_bgrx(rgba: &mut [u8]) {
+    for [r, _, b, a] in rgba.as_chunks_mut::<4>().0 {
+        std::mem::swap(r, b);
+        *a = 255;
+    }
+}
+
 /// Media Foundation's calls, unsafe as the system's COM interfaces are.
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -894,6 +928,31 @@ pub fn read_frames(path: &Path, mut each: impl FnMut(Vec<u8>, u32, u32, f64) -> 
     Ok(frames)
 }
 
+/// A synchronous, read-only visitor over the exact same decoded frames.
+/// Callers that need to own a picture still use read_frames. The borrow
+/// ends before the next decoder read; no retained frame aliases reused
+/// storage. As with read_frames, false stops early, not successful EOF.
+pub fn read_frames_borrowed(path: &Path, mut each: impl FnMut(&[u8], u32, u32, f64) -> bool) -> Result<u32, String> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let mut reader = SystemReader::open(path).map_err(|e| e.to_string())?;
+        let mut frames = 0;
+        while let Some(keep) = reader.visit_frame(&mut each)? {
+            frames += 1;
+            if !keep {
+                break;
+            }
+        }
+        Ok(frames)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        // Native system readers retain their existing media buffer path.
+        // Only the Linux raw pipe has an exclusive reusable RGBA owner.
+        read_frames(path, |rgba, w, h, at| each(&rgba, w, h, at))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// `count` frames as an MP4 at `out`, H.264 (or HEVC) at `fps` frames a second (to a thousandth),
 /// the picture `width` × `height` fitted to `max_side`; `frame(i, w, h)` gives frame `i` as
@@ -938,6 +997,9 @@ fn write_mp4_whole(
         // the largest size the encoder takes
         let mut writer = None;
         fit(width, height, max_side, |w, h| {
+            if rgba_frame_bytes(w, h).is_err() {
+                return false;
+            }
             match system::Writer::new(out, w, h, rate, hevc, bits_per_pixel, key_every) {
                 Ok(made) => {
                     writer = Some((made, w, h));
@@ -952,10 +1014,11 @@ fn write_mp4_whole(
         let Some((mut writer, w, h)) = writer else {
             return Err("no encoder takes this video".into());
         };
+        let expected = rgba_frame_bytes(w, h)?;
         for i in 0..count {
-            let rgba = frame(i, w, h).ok_or("a frame couldn't be drawn")?;
-            let bgrx: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [b, g, r, 255]).collect();
-            writer.frame(&bgrx).map_err(|e| e.to_string())?;
+            let mut rgba = exact_rgba_frame(frame(i, w, h), expected)?;
+            native_bgrx(&mut rgba);
+            writer.frame(&rgba).map_err(|e| e.to_string())?;
         }
         writer.finish().map_err(|e| e.to_string())?;
         Ok((w, h))
@@ -1042,6 +1105,422 @@ mod ffmpeg {
         all.get(i).or(all.last()).copied().unwrap_or((&[], "h264", "format=yuv420p"))
     }
 
+    // Production FFmpeg is the Linux writer (Windows/macOS use the
+    // native encoders above). Multiplex both parent pipe ends with the
+    // already-pinned rustix APIs; there is no diagnostic worker to join or
+    // leak, and no unbounded stderr collection.
+    #[cfg(target_os = "linux")]
+    mod writer_pipes {
+        use rustix::{
+            event::{PollFd, PollFlags, Timespec, poll},
+            fs::{OFlags, fcntl_getfl, fcntl_setfl},
+            io::{Errno, ioctl_fionread},
+        };
+        use std::{
+            io::{ErrorKind, Read, Write},
+            os::fd::AsFd,
+            process::{Child, ChildStderr, ChildStdin, ExitStatus},
+            time::{Duration, Instant},
+        };
+
+        const HEAD: usize = 16 * 1024;
+        const TAIL: usize = 48 * 1024;
+        const DRAIN_STEP: usize = 64 * 1024;
+        const POLL_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+
+        // Keep the original onset of an encoder error and the terminal
+        // diagnostic rather than only its last line. The omitted byte count
+        // makes bounded presentation explicit.
+        struct Diagnostic {
+            head: Vec<u8>,
+            tail: Vec<u8>,
+            total: u64,
+        }
+        impl Diagnostic {
+            fn new() -> Self {
+                Self { head: Vec::with_capacity(HEAD), tail: Vec::with_capacity(TAIL), total: 0 }
+            }
+            fn push(&mut self, bytes: &[u8]) {
+                self.total = self.total.saturating_add(bytes.len() as u64);
+                let (early, later) = bytes.split_at(bytes.len().min(HEAD - self.head.len()));
+                self.head.extend_from_slice(early);
+                if later.len() >= TAIL {
+                    self.tail.clear();
+                    self.tail.extend_from_slice(later.split_at(later.len() - TAIL).1);
+                } else {
+                    let discard = (self.tail.len() + later.len()).saturating_sub(TAIL);
+                    drop(self.tail.drain(..discard));
+                    self.tail.extend_from_slice(later);
+                }
+            }
+            fn text(&self) -> String {
+                let omitted = self.total.saturating_sub((self.head.len() + self.tail.len()) as u64);
+                if omitted == 0 {
+                    // Interpret UTF-8 across the head/tail boundary only
+                    // after their exact original bytes have been joined.
+                    let mut all = self.head.clone();
+                    all.extend_from_slice(&self.tail);
+                    return String::from_utf8_lossy(&all).trim().to_owned();
+                }
+                format!(
+                    "{}\n[... {omitted} diagnostic bytes omitted ...]\n{}",
+                    String::from_utf8_lossy(&self.head).trim(),
+                    String::from_utf8_lossy(&self.tail).trim()
+                )
+            }
+        }
+
+        fn nonblocking(fd: &impl AsFd) -> Result<(), String> {
+            let flags = fcntl_getfl(fd).map_err(|e| format!("ffmpeg pipe flags: {e}"))?;
+            fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|e| format!("ffmpeg pipe flags: {e}"))
+        }
+
+        struct Pipes {
+            child: Child,
+            input: Option<ChildStdin>,
+            error: Option<ChildStderr>,
+            diagnostic: Diagnostic,
+            scratch: [u8; 8192],
+        }
+        impl Pipes {
+            fn new(mut child: Child) -> Result<Self, String> {
+                let input = child.stdin.take();
+                let error = child.stderr.take();
+                let pipes = Self { child, input, error, diagnostic: Diagnostic::new(), scratch: [0; 8192] };
+                // Only our two ends are changed, never FFmpeg's stdin or
+                // stderr end. On setup failure Drop terminates/reaps it.
+                nonblocking(pipes.input.as_ref().ok_or("ffmpeg took no input")?)?;
+                nonblocking(pipes.error.as_ref().ok_or("ffmpeg gave no diagnostic pipe")?)?;
+                Ok(pipes)
+            }
+            fn drain(&mut self, limit: usize) -> Result<usize, String> {
+                let mut read = 0usize;
+                while read < limit {
+                    let Some(error) = self.error.as_mut() else { break };
+                    let window = self.scratch.split_at_mut((limit - read).min(8192)).0;
+                    match error.read(window) {
+                        Ok(0) => {
+                            drop(self.error.take());
+                            break;
+                        }
+                        Ok(n) => {
+                            let bytes = window.get(..n).ok_or("ffmpeg diagnostic read length")?;
+                            self.diagnostic.push(bytes);
+                            read += n;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => (),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(format!("ffmpeg diagnostic pipe: {e}")),
+                    }
+                }
+                Ok(read)
+            }
+            fn poll(&self) -> Result<(), String> {
+                // A finite wait permits checking the actual Child status
+                // even if an unrelated process still holds a pipe end.
+                let result = match (&self.input, &self.error) {
+                    (Some(i), Some(e)) => {
+                        poll(&mut [PollFd::new(i, PollFlags::OUT), PollFd::new(e, PollFlags::IN)], Some(&POLL_WAIT))
+                    }
+                    (Some(i), None) => poll(&mut [PollFd::new(i, PollFlags::OUT)], Some(&POLL_WAIT)),
+                    (None, Some(e)) => poll(&mut [PollFd::new(e, PollFlags::IN)], Some(&POLL_WAIT)),
+                    (None, None) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        return Ok(());
+                    }
+                };
+                match result {
+                    Ok(_) | Err(Errno::INTR) => Ok(()),
+                    Err(e) => Err(format!("ffmpeg pipe poll: {e}")),
+                }
+            }
+            fn live(&mut self) -> Result<(), String> {
+                self.drain(DRAIN_STEP)?;
+                if self.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                    Err("ffmpeg exited before all requested frames were fed".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn send(&mut self, mut remaining: &[u8]) -> Result<(), String> {
+                while !remaining.is_empty() {
+                    // Fast path writes directly when input has room. A
+                    // partial write retains this frame and the exact offset.
+                    let input = self.input.as_mut().ok_or("ffmpeg took no input")?;
+                    match input.write(remaining) {
+                        Ok(n) if n > 0 && n <= remaining.len() => remaining = remaining.split_at(n).1,
+                        Ok(_) => return Err("ffmpeg raw input made no progress".into()),
+                        Err(e) if e.kind() == ErrorKind::Interrupted => (),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            // Drain concurrently *before* waiting for a
+                            // writable stdin; cap each burst to prevent logs
+                            // from starving input. live/finish also drain.
+                            self.drain(DRAIN_STEP)?;
+                            if self.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                                return Err("ffmpeg exited while a frame was being fed".into());
+                            }
+                            self.poll()?;
+                        }
+                        Err(e) => return Err(format!("ffmpeg raw input: {e}")),
+                    }
+                }
+                Ok(())
+            }
+            fn finish(&mut self, abort_after: Option<Duration>) -> Result<ExitStatus, String> {
+                // No success before every input byte, actual child exit and
+                // its pending diagnostic bytes. A failed feed closes stdin;
+                // only errors/cancellations have an abort deadline.
+                drop(self.input.take());
+                let deadline = abort_after.and_then(|d| Instant::now().checked_add(d));
+                let mut killed = false;
+                loop {
+                    self.drain(DRAIN_STEP)?;
+                    if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                        if let Some(error) = &self.error {
+                            // The child's writes have ended and were ordered
+                            // in this FIFO. Read the actual queued prefix;
+                            // don't wait for EOF owned by possible extra
+                            // inherited write ends. Their future bytes aren't
+                            // proof of this child's result.
+                            let queued = ioctl_fionread(error).map_err(|e| format!("ffmpeg diagnostic count: {e}"))?;
+                            if queued > i32::MAX as u64 {
+                                return Err("ffmpeg diagnostic count out of range".into());
+                            }
+                            let queued = usize::try_from(queued).map_err(|e| e.to_string())?;
+                            if self.drain(queued)? != queued {
+                                return Err("ffmpeg diagnostic pipe changed before final read".into());
+                            }
+                        }
+                        drop(self.error.take());
+                        return Ok(status);
+                    }
+                    if !killed && deadline.is_some_and(|t| Instant::now() >= t) {
+                        // A process which exits between try_wait and kill
+                        // still has its real status collected on the loop.
+                        if let Err(e) = self.child.kill() {
+                            if self.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                                return Err(format!("ffmpeg termination: {e}"));
+                            }
+                        }
+                        killed = true;
+                    }
+                    self.poll()?;
+                }
+            }
+        }
+        impl Drop for Pipes {
+            fn drop(&mut self) {
+                // Close our pipe ends and reap only this child on any setup,
+                // callback, poll/read/wait failure or unwinding. There is no
+                // detached drain thread or wait on unowned descriptors.
+                drop(self.input.take());
+                drop(self.error.take());
+                if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        enum FeedFailure {
+            Draw(String),
+            Pipe(String),
+        }
+
+        fn status_text(status: ExitStatus, detail: &str) -> String {
+            if detail.is_empty() { format!("ffmpeg: {status}") } else { format!("ffmpeg: {status}: {detail}") }
+        }
+
+        pub(super) fn feed(
+            child: Child,
+            count: usize,
+            frame: impl Fn(usize) -> Result<Vec<u8>, String>,
+        ) -> Result<(), String> {
+            let mut pipes = Pipes::new(child)?;
+            let fed = (|| -> Result<(), FeedFailure> {
+                for i in 0..count {
+                    pipes.live().map_err(FeedFailure::Pipe)?;
+                    let rgba = frame(i).map_err(FeedFailure::Draw)?;
+                    pipes.send(&rgba).map_err(FeedFailure::Pipe)?;
+                }
+                Ok(())
+            })();
+            // The producer's refusal/cancellation is authoritative: no more
+            // frames. A raw pipe error may be secondary to an encoder error,
+            // so allow its terminal diagnostic a brief grace before abort.
+            let abort_after = match &fed {
+                Ok(()) => None,
+                Err(FeedFailure::Draw(_)) => Some(Duration::ZERO),
+                Err(FeedFailure::Pipe(_)) => Some(Duration::from_secs(2)),
+            };
+            let done = pipes.finish(abort_after);
+            let detail = pipes.diagnostic.text();
+            match (fed, done) {
+                (Ok(()), Ok(status)) if status.success() => Ok(()),
+                (Err(FeedFailure::Draw(e)), Ok(status)) => {
+                    if !detail.is_empty() {
+                        log::warn!("{}", status_text(status, &detail));
+                    }
+                    Err(e)
+                }
+                (Err(FeedFailure::Pipe(e)), Ok(status)) => Err(format!("{e}; {}", status_text(status, &detail))),
+                (Ok(()), Ok(status)) => Err(status_text(status, &detail)),
+                (feed, Err(completion)) => {
+                    let completion = if detail.is_empty() { completion } else { format!("{completion}: {detail}") };
+                    match feed {
+                        Ok(()) => Err(completion),
+                        Err(FeedFailure::Draw(e) | FeedFailure::Pipe(e)) => Err(format!("{e}; {completion}")),
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use std::process::{Command, Stdio};
+
+            fn bounded_shell(script: &str) -> Child {
+                // The external watchdog only belongs to the test. An old
+                // deadlocking pump fails boundedly instead of wedging CI.
+                Command::new("timeout")
+                    .args(["--kill-after=1s", "8s", "sh", "-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            }
+
+            #[test]
+            fn native_ffmpeg_writer_retains_bounded_head_tail_and_exact_short_diagnostics() {
+                let sample = (0..1_048_639).map(|i| ((i * 37 + i / 5) & 255) as u8).collect::<Vec<_>>();
+                for chunk in [1usize, 4097, 65536, sample.len()] {
+                    let mut d = Diagnostic::new();
+                    for bytes in sample.chunks(chunk) {
+                        d.push(bytes);
+                    }
+                    assert_eq!(d.total, sample.len() as u64);
+                    assert_eq!(d.head, &sample[..HEAD]);
+                    assert_eq!(d.tail, &sample[sample.len() - TAIL..]);
+                    assert_eq!(d.head.len() + d.tail.len(), HEAD + TAIL);
+                    assert!(d.text().contains(&format!("{} diagnostic bytes omitted", sample.len() - HEAD - TAIL)));
+                }
+                // A UTF-8 scalar spanning the boundary is exact when no
+                // intervening bytes needed omitting.
+                let text = format!("{}é actual error", "a".repeat(HEAD - 1));
+                let mut d = Diagnostic::new();
+                d.push(text.as_bytes());
+                assert_eq!(d.text(), text);
+            }
+
+            #[test]
+            fn native_ffmpeg_writer_drains_both_pipes_and_keeps_terminal_encoder_error() {
+                let noisy = "printf 'ORIGINAL-CAUSE\\n' >&2; head -c 1048576 /dev/zero | tr '\\000' '!' >&2; n=$(wc -c); printf '\\nTERMINAL-COUNT %s\\n' \"$n\" >&2; test \"$n\" -eq 1048576 || exit 9";
+                feed(bounded_shell(&format!("{noisy}; exit 0")), 1, |_| Ok(vec![7; 1_048_576])).unwrap();
+                let e = feed(bounded_shell(&format!("{noisy}; exit 7")), 1, |_| Ok(vec![8; 1_048_576])).unwrap_err();
+                assert!(
+                    e.contains("ORIGINAL-CAUSE")
+                        && e.contains("TERMINAL-COUNT 1048576")
+                        && e.contains("diagnostic bytes omitted")
+                        && e.contains("exit status: 7"),
+                    "{e}"
+                );
+                // Broken parent stdin is not allowed to replace the
+                // authoritative error from the encoder process.
+                let e = feed(bounded_shell("printf 'codec refused profile\\n' >&2; exit 11"), 1, |_| {
+                    Ok(vec![9; 1_048_576])
+                })
+                .unwrap_err();
+                assert!(e.contains("codec refused profile") && e.contains("exit status: 11"), "{e}");
+            }
+
+            #[test]
+            fn native_ffmpeg_writer_reaps_child_with_an_extra_stderr_write_end_held() {
+                use std::os::fd::OwnedFd;
+                // Retain our own duplicate writer; no orphan subprocess
+                // and no elapsed-time guess about when EOF might arrive.
+                let (read, held) = std::io::pipe().unwrap();
+                let mut child = Command::new("timeout")
+                    .args([
+                        "--kill-after=1s",
+                        "8s",
+                        "sh",
+                        "-c",
+                        "cat >/dev/null; printf 'final diagnostic under held pipe\\n' >&2; exit 13",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::from(held.try_clone().unwrap()))
+                    .spawn()
+                    .unwrap();
+                child.stderr = Some(ChildStderr::from(OwnedFd::from(read)));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let _ = tx.send(feed(child, 1, |_| Ok(vec![1; 8192])));
+                });
+                let received = rx.recv_timeout(Duration::from_secs(6));
+                // Even if this gate regresses, releasing our fixture handle
+                // makes its worker's old wait finite before joining it.
+                drop(held);
+                worker.join().unwrap();
+                let e = received.expect("waited for an unrelated stderr writer rather than direct child").unwrap_err();
+                assert!(e.contains("final diagnostic under held pipe") && e.contains("exit status: 13"), "{e}");
+            }
+
+            #[test]
+            fn native_ffmpeg_writer_cancelled_source_aborts_prefix_without_finishing_encoder() {
+                // A direct shell would spend six extra seconds finishing a
+                // prefix after EOF. Kill/reap that same process on refusal.
+                let child = Command::new("sh")
+                    .args(["-c", "cat >/dev/null; exec sleep 6"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let began = Instant::now();
+                let calls = std::cell::Cell::new(0);
+                let e = feed(child, 3, |i| {
+                    calls.set(calls.get() + 1);
+                    if i == 1 { Err("source cancelled".into()) } else { Ok(vec![9; 131_072]) }
+                })
+                .unwrap_err();
+                assert_eq!(e, "source cancelled");
+                assert_eq!(calls.get(), 2);
+                assert!(began.elapsed() < Duration::from_secs(5), "encoder finalized a discarded prefix");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    use writer_pipes::feed as feed_writer;
+
+    // Native Windows/macOS exports do not use this path. Keep the existing
+    // portable FFmpeg helper for non-Linux hosts/tests until those pipe
+    // primitives are qualified separately.
+    #[cfg(not(target_os = "linux"))]
+    fn feed_writer(
+        mut child: Child,
+        count: usize,
+        frame: impl Fn(usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let fed = (|| {
+            let mut input = child.stdin.take().ok_or("ffmpeg took no input")?;
+            for i in 0..count {
+                let rgba = frame(i)?;
+                input.write_all(&rgba).map_err(|e| e.to_string())?;
+            }
+            Ok::<(), String>(())
+        })();
+        let done = child.wait_with_output().map_err(|e| e.to_string())?;
+        fed?;
+        if !done.status.success() {
+            return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&done.stderr).trim()));
+        }
+        Ok(())
+    }
+
     /// `count` frames of `width` × `height` (even) as an MP4 at `out`: H.264, or HEVC, at `rate` and
     /// `bit_rate` bits a second; `frame(i, w, h)` gives frame `i` as straight RGBA rows.
     #[allow(clippy::too_many_arguments)]
@@ -1056,11 +1535,12 @@ mod ffmpeg {
         count: usize,
         frame: impl Fn(usize, u32, u32) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
+        let expected = super::rgba_frame_bytes(width, height)?;
         let _ = std::fs::remove_file(out);
         // on the GPU where it can be
         let (device, codec, filter) = encoder(hevc, width, height);
         log::info!("making a {width} x {height} video with {codec}");
-        let mut child = run("ffmpeg")
+        let child = run("ffmpeg")
             .args(["-hide_banner", "-nostats", "-loglevel", "error"])
             .args(device)
             .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba"])
@@ -1075,26 +1555,13 @@ mod ffmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| missing(&e))?;
-        let fed = (|| {
-            let mut input = child.stdin.take().ok_or("ffmpeg took no input")?;
-            for i in 0..count {
-                let rgba = frame(i, width, height).ok_or("a frame couldn't be drawn")?;
-                input.write_all(&rgba).map_err(|e| e.to_string())?;
-            }
-            Ok::<(), String>(())
-        })();
-        // its input closed (dropped above), it finishes the file
-        let done = child.wait_with_output().map_err(|e| e.to_string())?;
-        // (a frame that couldn't be drawn: the short video ffmpeg ended goes)
-        if let Err(e) = fed {
+        let made = feed_writer(child, count, |i| super::exact_rgba_frame(frame(i, width, height), expected));
+        // Every failed feed/diagnostic/exit is settled by its child owner
+        // before removing this operation's failed output.
+        if made.is_err() {
             let _ = std::fs::remove_file(out);
-            return Err(e);
         }
-        if !done.status.success() {
-            let _ = std::fs::remove_file(out);
-            return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&done.stderr).trim()));
-        }
-        Ok(())
+        made
     }
 
     // A probe can emit plausible metadata before reporting a broken input.
@@ -1157,6 +1624,11 @@ mod ffmpeg {
         // can start a new decoder after EOF or a terminal failure.
         terminal: Option<Result<(), String>>,
         next: u32,
+        /// Exclusive initialized raw frame. Retained for skims and
+        /// synchronous visitors; moved out for a requested owned picture.
+        rgba: Vec<u8>,
+        #[cfg(test)]
+        buffers_initialized: usize,
     }
 
     impl Reader {
@@ -1168,7 +1640,18 @@ mod ffmpeg {
                 .output()
                 .map_err(|e| missing(&e))?;
             let (width, height, rate) = probe_dimensions(&probe)?;
-            Ok(Reader { path: path.to_owned(), width, height, rate, reading: None, terminal: None, next: 0 })
+            Ok(Reader {
+                path: path.to_owned(),
+                width,
+                height,
+                rate,
+                reading: None,
+                terminal: None,
+                next: 0,
+                rgba: Vec::new(),
+                #[cfg(test)]
+                buffers_initialized: 0,
+            })
         }
 
         /// Frames a second, as the video says.
@@ -1219,9 +1702,12 @@ mod ffmpeg {
         /// (ffmpeg hands over every frame converted)
         pub fn skims(&mut self) {}
 
-        /// When the next frame shows (seconds) and, if `wanted` says so of that, its picture; none
-        /// after the last.
-        pub fn frame(&mut self, wanted: impl FnOnce(f64) -> bool) -> Result<Option<super::Read>, String> {
+        /// Read exactly one complete raw frame into the reader's exclusive
+        /// buffer. An initialized buffer may be reused because every byte
+        /// must be overwritten before success. No consumer is ever called
+        /// for a partial read, and no successful terminal status is inferred
+        /// merely from stdout EOF.
+        fn next_raw(&mut self) -> Result<Option<f64>, String> {
             if let Some(terminal) = &self.terminal {
                 return match terminal {
                     Ok(()) => Ok(None),
@@ -1236,28 +1722,59 @@ mod ffmpeg {
                 .checked_mul(self.height as usize)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| menrva_core::tr("video frame size overflow").to_owned())?;
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(len).map_err(|_| menrva_core::tr("not enough memory for video frame").to_owned())?;
-            rgba.resize(len, 0u8);
-            match read_raw_frame(output, &mut rgba) {
+            if self.rgba.len() != len {
+                self.rgba
+                    .try_reserve_exact(len.saturating_sub(self.rgba.len()))
+                    .map_err(|_| menrva_core::tr("not enough memory for video frame").to_owned())?;
+                self.rgba.resize(len, 0u8);
+                #[cfg(test)]
+                {
+                    self.buffers_initialized += 1;
+                }
+            }
+            match read_raw_frame(output, &mut self.rgba) {
                 Ok(true) => {
                     let at = f64::from(self.next) / self.rate;
                     self.next += 1;
-                    Ok(Some((at, wanted(at).then_some((rgba, self.width, self.height)))))
+                    Ok(Some(at))
                 }
                 Ok(false) => self.finish_eof(),
                 Err(e) => self.failed(e),
             }
         }
 
+        /// When the next frame shows and, if wanted, its owned picture.
+        /// Unwanted frames never escape the reusable reader buffer.
+        pub fn frame(&mut self, wanted: impl FnOnce(f64) -> bool) -> Result<Option<super::Read>, String> {
+            let Some(at) = self.next_raw()? else {
+                return Ok(None);
+            };
+            let picture =
+                if wanted(at) { Some((std::mem::take(&mut self.rgba), self.width, self.height)) } else { None };
+            Ok(Some((at, picture)))
+        }
+
+        /// The caller reads the exact frame synchronously; returning keeps
+        /// the buffer available for the next complete overwrite.
+        pub(super) fn visit_frame(
+            &mut self,
+            each: impl FnOnce(&[u8], u32, u32, f64) -> bool,
+        ) -> Result<Option<bool>, String> {
+            let Some(at) = self.next_raw()? else {
+                return Ok(None);
+            };
+            Ok(Some(each(&self.rgba, self.width, self.height, at)))
+        }
+
         // EOF in stdout alone does not prove the decoder succeeded. Its
         // ordinary child is reaped now, without killing it before status
         // can be observed. Failed waits do not leave an owned child behind.
-        fn finish_eof(&mut self) -> Result<Option<super::Read>, String> {
+        fn finish_eof<T>(&mut self) -> Result<Option<T>, String> {
             let Some((mut child, output)) = self.reading.take() else {
                 return self.failed("ffmpeg reader is unavailable".into());
             };
             drop(output);
+            self.rgba = Vec::new();
             let done = match child.wait() {
                 Ok(status) if status.success() => Ok(()),
                 Ok(status) => Err(format!("ffmpeg: {status}")),
@@ -1273,6 +1790,7 @@ mod ffmpeg {
 
         fn failed<T>(&mut self, error: String) -> Result<T, String> {
             self.stop();
+            self.rgba = Vec::new();
             self.terminal = Some(Err(error.clone()));
             Err(error)
         }
@@ -1399,6 +1917,8 @@ mod ffmpeg {
                     reading: Some((child, output)),
                     terminal: None,
                     next: 0,
+                    rgba: Vec::new(),
+                    buffers_initialized: 0,
                 }
             };
             let mut good = reader(r"printf '\001\002\003\004\005\006\007\010'; exit 0");
@@ -1462,6 +1982,244 @@ mod ffmpeg {
             ));
             std::fs::create_dir(&dir).unwrap();
             dir
+        }
+
+        #[test]
+        fn native_ffmpeg_reusable_buffer_preserves_exact_owned_borrowed_and_skipped_frames() {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let (n, w, h, fps) = (18usize, 16u32, 8u32, 12u32);
+            let dir = native_video_fixture_root("reusable-buffer");
+            let path = dir.join("alpha-lossless.mkv");
+            let all: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    (0..h as usize)
+                        .flat_map(|y| {
+                            (0..w as usize).flat_map(move |x| {
+                                [
+                                    (x * 17 + i * 11) as u8,
+                                    (y * 31 + i * 7) as u8,
+                                    ((x + y) * 9 + i * 3) as u8,
+                                    (x * 13 + y * 19 + i * 23) as u8,
+                                ]
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-s",
+                    "16x8",
+                    "-r",
+                    "12",
+                    "-i",
+                    "-",
+                    "-c:v",
+                    "ffv1",
+                    "-level",
+                    "3",
+                    "-pix_fmt",
+                    "bgra",
+                ])
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut input = child.stdin.take().unwrap();
+                for frame in &all {
+                    input.write_all(frame).unwrap();
+                }
+            }
+            let done = child.wait_with_output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            let source = std::fs::read(&path).unwrap();
+
+            // The owned path all the way to EOF exercises the old
+            // full-buffer creation cadence. Holding frames proves that
+            // none can alias the next raw overwrite.
+            let mut owned = super::Reader::open(&path).unwrap();
+            let mut actual = Vec::new();
+            while let Some((at, Some((rgba, fw, fh)))) = owned.frame(|_| true).unwrap() {
+                assert_eq!((fw, fh, at), (w, h, actual.len() as f64 / f64::from(fps)));
+                actual.push(rgba);
+            }
+            assert_eq!(actual, all);
+            assert_eq!(owned.buffers_initialized, n + 1, "old owned cadence includes EOF read");
+            assert!(owned.rgba.capacity() == 0 && owned.reading.is_none());
+
+            // Same real decoder, complete synchronous borrowed path,
+            // one buffer for the whole stream including final EOF probe.
+            let mut borrowed = super::Reader::open(&path).unwrap();
+            let mut i = 0;
+            while let Some(true) = borrowed
+                .visit_frame(|rgba, fw, fh, at| {
+                    assert_eq!((fw, fh, at), (w, h, i as f64 / f64::from(fps)));
+                    assert_eq!(rgba, all[i].as_slice());
+                    i += 1;
+                    true
+                })
+                .unwrap()
+            {}
+            assert_eq!(i, n);
+            assert_eq!(borrowed.buffers_initialized, 1);
+            assert!(borrowed.rgba.capacity() == 0 && borrowed.reading.is_none());
+            assert!(borrowed.visit_frame(|_, _, _, _| panic!("no frame after successful EOF")).unwrap().is_none());
+
+            // The export cleanup's public visitor uses the identical
+            // counts and early-stop contract, not a second decoder loop
+            // with weaker terminal semantics.
+            let mut seen = 0;
+            assert_eq!(
+                super::super::read_frames_borrowed(&path, |rgba, fw, fh, t| {
+                    assert_eq!((fw, fh, t), (w, h, seen as f64 / f64::from(fps)));
+                    assert_eq!(rgba, all[seen].as_slice());
+                    seen += 1;
+                    true
+                })
+                .unwrap(),
+                n as u32
+            );
+            assert_eq!(seen, n);
+            assert_eq!(
+                super::super::read_frames_borrowed(&path, |rgba, _, _, _| {
+                    assert_eq!(rgba, all[0].as_slice());
+                    false
+                })
+                .unwrap(),
+                1
+            );
+
+            let mut skim = super::Reader::open(&path).unwrap();
+            let mut kept = Vec::new();
+            let mut read = 0;
+            while let Some((at, picture)) = skim.frame(|_| read % 6 == 5).unwrap() {
+                assert_eq!(at, read as f64 / f64::from(fps));
+                if read % 6 == 5 {
+                    let (rgba, fw, fh) = picture.unwrap();
+                    assert_eq!((fw, fh), (w, h));
+                    assert_eq!(rgba, all[read]);
+                    kept.push(rgba);
+                } else {
+                    assert!(picture.is_none());
+                }
+                read += 1;
+            }
+            assert_eq!(read, n);
+            assert_eq!(skim.buffers_initialized, 4, "three groups of six plus EOF after moving last frame");
+            assert_eq!(kept, vec![all[5].clone(), all[11].clone(), all[17].clone()]);
+            // Retaining a skipped frame in scratch cannot contaminate a
+            // seek: every byte of the old frame is overwritten first.
+            let mut sought = super::Reader::open(&path).unwrap();
+            assert!(sought.frame(|_| false).unwrap().unwrap().1.is_none());
+            assert!(sought.frame(|_| false).unwrap().unwrap().1.is_none());
+            sought.seek(0).unwrap();
+            assert_eq!(sought.frame(|_| true).unwrap().unwrap().1.unwrap().0, all[0]);
+            assert_eq!(sought.buffers_initialized, 1);
+            drop(sought);
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_ffmpeg_reusable_buffer_never_visits_partial_or_failed_terminal() {
+            let reader = |script: &str| {
+                let mut child = std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let output = child.stdout.take().unwrap();
+                super::Reader {
+                    path: std::path::PathBuf::from("/not-a-borrowed-video-reader-fixture"),
+                    width: 2,
+                    height: 1,
+                    rate: 1.0,
+                    reading: Some((child, output)),
+                    terminal: None,
+                    next: 0,
+                    rgba: Vec::new(),
+                    buffers_initialized: 0,
+                }
+            };
+            for (script, why) in [
+                (r"printf '\001\002\003\004\005\006\007\010\011\012\013'; exit 0", "3 of 8"),
+                (r"printf '\001\002\003\004\005\006\007\010'; exit 9", "9"),
+            ] {
+                let mut r = reader(script);
+                assert_eq!(
+                    r.visit_frame(|rgba, w, h, at| {
+                        assert_eq!((w, h, at), (2, 1, 0.0));
+                        assert_eq!(rgba, &[1, 2, 3, 4, 5, 6, 7, 8]);
+                        true
+                    })
+                    .unwrap(),
+                    Some(true)
+                );
+                let err = r.visit_frame(|_, _, _, _| panic!("no complete next raw frame")).unwrap_err();
+                assert!(err.contains(why), "{err}");
+                assert_eq!(r.buffers_initialized, 1);
+                assert!(r.rgba.capacity() == 0 && r.reading.is_none());
+                assert_eq!(r.visit_frame(|_, _, _, _| panic!("sticky decoder failure")).unwrap_err(), err);
+            }
+        }
+
+        /// Use an explicitly supplied local native clip (ideally a real
+        /// 1280² painting time-lapse) and each mode in a separate process.
+        /// Same actual R44 cell consumer, exact same decode flags and
+        /// frame/byte checks; counts observed buffer initializations.
+        #[test]
+        #[ignore = "explicit performance run; set MENRVA_VIDEO_BUFFER_FIXTURE and MODE"]
+        fn native_ffmpeg_reusable_buffer_benchmark() {
+            let path = std::path::PathBuf::from(
+                std::env::var_os("MENRVA_VIDEO_BUFFER_FIXTURE").expect("fixture must be explicitly supplied"),
+            );
+            let old = std::env::var("MENRVA_VIDEO_BUFFER_MODE").is_ok_and(|v| v == "owned");
+            let mut r = super::Reader::open(&path).unwrap();
+            let mut frames = 0u32;
+            let mut digest = 0u64;
+            let mut each = |rgba: &[u8], w, h, _| {
+                let cells = menrva_core::time_lapse_verification_cells(rgba, w, h).expect("proof-size frame");
+                for c in cells {
+                    digest = digest.wrapping_mul(257).wrapping_add(u64::from(c));
+                }
+                frames += 1;
+                true
+            };
+            let started = std::time::Instant::now();
+            if old {
+                while let Some((at, Some((rgba, w, h)))) = r.frame(|_| true).unwrap() {
+                    assert!(each(&rgba, w, h, at));
+                }
+            } else {
+                while let Some(true) = r.visit_frame(&mut each).unwrap() {}
+            }
+            let elapsed = started.elapsed();
+            drop(each);
+            let bytes = r.width as u64 * r.height as u64 * 4;
+            eprintln!(
+                "owned={old} frames={frames} exact_cell_digest={digest:016x} \
+                buffer_initializations={} initialized_frame_bytes={} elapsed={elapsed:?}",
+                r.buffers_initialized,
+                bytes * r.buffers_initialized as u64
+            );
+            assert!(frames > 0);
+            assert_eq!(r.buffers_initialized, if old { frames as usize + 1 } else { 1 });
         }
 
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -1662,6 +2420,15 @@ mod ffmpeg {
                 .is_err()
             );
             assert!(count <= 5);
+            let mut borrowed_count = 0;
+            assert!(
+                super::super::read_frames_borrowed(&broken, |_, _, _, _| {
+                    borrowed_count += 1;
+                    true
+                })
+                .is_err()
+            );
+            assert!(borrowed_count <= 5);
             drop(r);
             assert_eq!(std::fs::read(&good).unwrap(), original);
             assert_eq!(std::fs::read(&broken).unwrap(), damaged);
@@ -1770,6 +2537,78 @@ mod ffmpeg {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_video_generated_rgba_exact_frame_shape_and_owned_bgrx_bytes() {
+        let len = super::rgba_frame_bytes(257, 19).unwrap();
+        assert_eq!(len, 257 * 19 * 4);
+        assert!(super::rgba_frame_bytes(0, 19).is_err());
+        assert!(super::rgba_frame_bytes(u32::MAX, 2).is_err());
+        assert!(super::rgba_frame_bytes(32768, 32768).is_err());
+        for n in [0, len - 4, len - 1, len + 1, len + 4] {
+            assert_eq!(super::exact_rgba_frame(Some(vec![0; n]), len).unwrap_err(), super::BAD_RGBA_FRAME);
+        }
+        assert_eq!(super::exact_rgba_frame(None, len).unwrap_err(), "a frame couldn't be drawn");
+        let original: Vec<u8> = (0..len).map(|i| ((i * 107 + i / 7 + 29) & 255) as u8).collect();
+        let legacy: Vec<u8> = original.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [b, g, r, 255]).collect();
+        let mut owned = original.clone();
+        let (ptr, capacity) = (owned.as_ptr(), owned.capacity());
+        owned = super::exact_rgba_frame(Some(owned), len).unwrap();
+        super::native_bgrx(&mut owned);
+        assert_eq!((owned.as_ptr(), owned.capacity()), (ptr, capacity));
+        assert_eq!(owned, legacy);
+        assert_ne!(owned, original);
+    }
+
+    // Exercise the actual writer, not merely its buffer helper: a valid
+    // prefix followed by too few/many bytes is not a successful short or
+    // misaligned MP4. A fresh valid retry has the exact number and shape.
+    #[test]
+    fn native_video_generated_rgba_refuses_malformed_middle_frame_and_retries() {
+        let root = std::env::temp_dir().join(format!(
+            "menrva-video-frame-shape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let out = root.join("movie.mp4");
+        for delta in [-4isize, -1, 1, 4] {
+            let calls = std::cell::Cell::new(0);
+            let made = super::write_mp4(&out, 64, 48, 64, 6.0, false, 4, None, 3, |i, w, h| {
+                calls.set(calls.get() + 1);
+                let len = super::rgba_frame_bytes(w, h).unwrap();
+                let len = if i == 1 { len.checked_add_signed(delta).unwrap() } else { len };
+                Some(vec![117; len])
+            });
+            if made.as_ref().err().is_some_and(|e| e == super::NO_FFMPEG) {
+                let _ = std::fs::remove_dir_all(&root);
+                return eprintln!("skipped: no ffmpeg");
+            }
+            assert_eq!(made.unwrap_err(), super::BAD_RGBA_FRAME, "delta {delta}");
+            assert_eq!(calls.get(), 2, "a malformed frame must stop the writer");
+            assert!(!out.exists(), "failed prefix leaked as a complete movie");
+        }
+        assert_eq!(
+            super::write_mp4(&out, 64, 48, 64, 6.0, false, 4, None, 3, |i, w, h| {
+                Some([80 + 40 * i as u8, 90, 180, 255].repeat(w as usize * h as usize))
+            })
+            .unwrap(),
+            (64, 48)
+        );
+        let mut times = Vec::new();
+        let count = super::read_frames(&out, |rgba, w, h, at| {
+            assert_eq!((w, h, rgba.len()), (64, 48, 64 * 48 * 4));
+            times.push(at);
+            true
+        })
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(times.len(), 3);
+        for (i, at) in times.into_iter().enumerate() {
+            assert!((at - i as f64 / 6.0).abs() < 1e-3);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A video is read in the colours it says it has: its standard and its range, not those its
     /// height is taken for, whether its frames are skimmed or not. (BT.2020 is left out: the system's
     /// H.264 decoder doesn't tell of it. Its rule has a test of its own below.)

@@ -465,9 +465,12 @@ fn drop_pictures(lapse: &TimeLapse, going: &dyn Fn() -> bool) -> u32 {
             return 0;
         };
         let mut accepted = true;
-        let decoded = crate::video::read_frames(std::path::Path::new(&entry.clip.path), |rgba, w, h, _| {
+        // Verification consumes only synchronous cells, never owns the
+        // full decoded picture. Linux can reuse the same exact raw frame
+        // buffer across the entire proof; every frame/EOF gate is unchanged.
+        let decoded = crate::video::read_frames_borrowed(std::path::Path::new(&entry.clip.path), |rgba, w, h, _| {
             accepted = going()
-                && menrva_core::time_lapse_verification_cells(&rgba, w, h)
+                && menrva_core::time_lapse_verification_cells(rgba, w, h)
                     .is_some_and(|cells| cleanup.verify_frame(ordinal, w, h, cells));
             accepted
         });
@@ -687,13 +690,28 @@ fn dissolved(finished: &[u8], first: &[u8], mix: f32) -> Vec<u8> {
         .collect()
 }
 
+// image 0.25's ImageBuffer accepts a borrowed sample container. Retain
+// the exact source and its prior dimensions/shape admission without making
+// another full-sized RGBA copy for each selected/dissolved/segment frame.
+fn frame_picture(frame: &menrva_core::ThumbnailImage) -> Option<image::ImageBuffer<image::Rgba<u8>, &[u8]>> {
+    image::ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.as_slice())
+}
+
 fn on_white(frame: &menrva_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
     let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
-    if let Some(picture) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()) {
+    if let Some(picture) = frame_picture(frame) {
         let k = (w as f32 / frame.width.max(1) as f32).min(h as f32 / frame.height.max(1) as f32);
         let (dw, dh) = (((frame.width as f32 * k) as u32).max(1), ((frame.height as f32 * k) as u32).max(1));
-        let fitted = image::imageops::resize(&picture, dw, dh, image::imageops::FilterType::Triangle);
-        image::imageops::overlay(&mut out, &fitted, i64::from((w - dw.min(w)) / 2), i64::from((h - dh.min(h)) / 2));
+        let (x, y) = (i64::from((w - dw.min(w)) / 2), i64::from((h - dh.min(h)) / 2));
+        // Pinned image::resize returns a pixel-for-pixel copy when the
+        // requested dimensions already match. The same overlay can read
+        // the view directly in that case (including its original alpha).
+        if (dw, dh) == picture.dimensions() {
+            image::imageops::overlay(&mut out, &picture, x, y);
+        } else {
+            let fitted = image::imageops::resize(&picture, dw, dh, image::imageops::FilterType::Triangle);
+            image::imageops::overlay(&mut out, &fitted, x, y);
+        }
     }
     out.into_raw()
 }
@@ -1121,6 +1139,105 @@ fn surround_grid(ui: &egui::Ui, screen: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exact predecessor, not a newly approximated resize/compositing model.
+    fn old_on_white(frame: &ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
+        let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+        if let Some(picture) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()) {
+            let k = (w as f32 / frame.width.max(1) as f32).min(h as f32 / frame.height.max(1) as f32);
+            let (dw, dh) = (((frame.width as f32 * k) as u32).max(1), ((frame.height as f32 * k) as u32).max(1));
+            let fitted = image::imageops::resize(&picture, dw, dh, image::imageops::FilterType::Triangle);
+            image::imageops::overlay(&mut out, &fitted, i64::from((w - dw.min(w)) / 2), i64::from((h - dh.min(h)) / 2));
+        }
+        out.into_raw()
+    }
+
+    fn handoff_frame(width: u32, height: u32) -> ThumbnailImage {
+        let rgba = (0..width * height)
+            .flat_map(|i| {
+                let a = ((i * 53 + i / 11) & 255) as u8;
+                [((i * 17) & 255) as u8, ((i * 23 + 7) & 255) as u8, ((i * 101 + 29) & 255) as u8, a]
+            })
+            .collect();
+        ThumbnailImage { width, height, rgba }
+    }
+
+    #[test]
+    fn native_time_lapse_borrowed_fit_exact_previous_white_compositing() {
+        // Same size, exact-fit with side bars (both orientations), genuine
+        // upscale/downscale, odd dimensions and single-pixel sources.
+        for (sw, sh) in [(8, 6), (7, 13), (13, 7), (1, 1), (1, 17), (17, 1), (0, 5), (5, 0)] {
+            let frame = handoff_frame(sw, sh);
+            for (w, h) in [(sw, sh), (8, 6), (16, 12), (19, 5), (5, 19), (2, 2), (0, 1), (1, 0)] {
+                for delta in [0isize, -1, 1, 4] {
+                    let mut sample = frame.clone();
+                    let Some(n) = sample.rgba.len().checked_add_signed(delta) else { continue };
+                    sample.rgba.resize(n, 129);
+                    let before = sample.clone();
+                    let old = image::RgbaImage::from_raw(sw, sh, sample.rgba.clone());
+                    let borrowed = frame_picture(&sample);
+                    assert_eq!(borrowed.is_some(), old.is_some());
+                    if let Some(view) = borrowed {
+                        assert_eq!(view.as_raw().as_ptr(), sample.rgba.as_ptr());
+                    }
+                    assert_eq!(
+                        on_white(&sample, w, h),
+                        old_on_white(&sample, w, h),
+                        "{sw}x{sh} to {w}x{h}, sample length delta {delta}"
+                    );
+                    assert_eq!(sample, before, "source is immutable");
+                }
+            }
+        }
+        let a = handoff_frame(13, 7);
+        let b = handoff_frame(7, 13);
+        let old_a = old_on_white(&a, 14, 14);
+        let old_b = old_on_white(&b, 14, 14);
+        let new_a = on_white(&a, 14, 14);
+        let new_b = on_white(&b, 14, 14);
+        for mix in [0.0, 0.125, 0.5, 0.875, 1.0] {
+            assert_eq!(dissolved(&old_a, &old_b, mix), dissolved(&new_a, &new_b, mix));
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode local frame-fit benchmark; reports measured times only"]
+    fn native_time_lapse_borrowed_fit_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let source = handoff_frame(1280, 960);
+        for (w, h) in [(1280, 960), (1440, 960), (854, 640)] {
+            let exact = old_on_white(&source, w, h);
+            assert_eq!(on_white(&source, w, h), exact);
+            let mut former = Vec::new();
+            let mut next = Vec::new();
+            for i in 0..7 {
+                let run = |f: fn(&ThumbnailImage, u32, u32) -> Vec<u8>| {
+                    let start = Instant::now();
+                    let bytes = black_box(f(black_box(&source), w, h));
+                    let elapsed = start.elapsed();
+                    assert_eq!(bytes, exact);
+                    elapsed
+                };
+                if i % 2 == 0 {
+                    former.push(run(old_on_white));
+                    next.push(run(on_white));
+                } else {
+                    next.push(run(on_white));
+                    former.push(run(old_on_white));
+                }
+            }
+            former.sort();
+            next.sort();
+            let k = (w as f32 / source.width as f32).min(h as f32 / source.height as f32);
+            let (dw, dh) = (((source.width as f32 * k) as u32).max(1), ((source.height as f32 * k) as u32).max(1));
+            let saved =
+                source.rgba.len() + if (dw, dh) == (source.width, source.height) { source.rgba.len() } else { 0 };
+            eprintln!(
+                "{w}x{h}: previous median {:?}, borrowed median {:?}; removed {saved} bytes of explicitly allocated source/identity copies per frame",
+                former[3], next[3]
+            );
+        }
+    }
 
     /// The intro's frames: the finished artwork with the first frame shown over it by the share
     /// its dissolve has reached.
