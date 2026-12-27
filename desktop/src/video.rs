@@ -333,6 +333,9 @@ mod system {
             loop {
                 let (mut flags, mut sample) = (0u32, None);
                 unsafe { self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))? };
+                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                    return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     return Ok(None);
                 }
@@ -740,8 +743,10 @@ mod system {
                         if wanted(at) { Some(rgba_of(&image).ok_or("a frame's pixels can't be read")?) } else { None };
                     return Ok(Some((at, picture)));
                 }
-                if reader.status() == AVAssetReaderStatus::Failed {
-                    return Err(said(reader.error(), "the video can't be read"));
+                // Null from copyNextSampleBuffer is a successful EOF
+                // only when the native reader positively completed.
+                if reader.status() != AVAssetReaderStatus::Completed {
+                    return Err(said(reader.error(), "the video reader did not complete"));
                 }
             }
             Ok(None)

@@ -26,6 +26,9 @@ use parking_lot::Mutex;
 use crate::layers::ThumbnailImage;
 use crate::project::{PackageTimeLapse, file_error, write_atomically};
 
+mod cleanup;
+pub use cleanup::{TimeLapseCleanup,TimeLapseCleanupClip,time_lapse_verification_cells};
+
 /// The replay's and the video's frames a second.
 pub const TIME_LAPSE_FPS: u32 = 30;
 /// A frame's longest side kept, pixels.
@@ -1086,31 +1089,33 @@ impl TimeLapse {
         true
     }
 
-    /// The videos whose frames are still pictures too: what an app reads back before those
-    /// pictures go ([`Self::drop_clip_frames`]), a header not saying that a device can read it.
+    /// The videos with any canonical retained picture in their range.
+    /// This includes a clip whose first picture was removed by an earlier
+    /// interrupted cleanup. Header information alone is not deletion proof.
     pub fn clips_with_pictures(&self) -> Vec<TimeLapseClip> {
-        self.clips().into_iter().filter(|c| self.frame_path(c.first).exists()).collect()
+        let mut pictures:Vec<u32>=frame_files(&self.dir).into_iter()
+            .filter_map(|f|frame_index(&f).filter(|&i|f==self.frame_path(i))).collect();
+        pictures.sort_unstable();
+        self.clips().into_iter().filter(|c|{
+            let i=pictures.partition_point(|&i|i<c.first);
+            pictures.get(i).is_some_and(|&i|i-c.first<c.frames)
+        }).collect()
     }
 
-    /// The frames kept as pictures that its videos hold too, gone (as the artwork file keeps a
-    /// time-lapse: only as video); of each video only once its frames, counted from its header,
-    /// are as many as it is noted to hold. How many went.
-    pub fn drop_clip_frames(&self) -> u32 {
-        let _noting = self.noting.lock();
-        let holding: Vec<TimeLapseClip> = self
-            .clips()
-            .into_iter()
-            .filter(|c| mp4_frames(Path::new(&c.path)).is_some_and(|m| m.frames == c.frames))
-            .collect();
-        let mut gone = 0;
-        for f in frame_files(&self.dir) {
-            let held = frame_index(&f).is_some_and(|i| holding.iter().any(|c| i >= c.first && i - c.first < c.frames));
-            if held && fs::remove_file(&f).is_ok() {
-                gone += 1;
-            }
+    /// A one-shot destructive-retention proof. The app must decode every
+    /// frame, positively reach EOF, and commit this exact source receipt.
+    pub fn clip_cleanup(&self)->Option<Arc<TimeLapseCleanup>>{
+        match self.prepare_cleanup(){
+            Ok(plan)=>plan,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>{log::warn!("time-lapse cleanup retained pictures: {e}");None}
         }
-        gone
     }
+
+    /// The old bindings' header-only deletion request no longer authorizes
+    /// removing originals. Keep ABI compatibility and fail closed until
+    /// the host uses the complete one-shot decoder proof above.
+    pub fn drop_clip_frames(&self) -> u32 { 0 }
 
     /// The time-lapse as a package keeps it: its settings, and its videos once made.
     pub fn for_package(&self) -> PackageTimeLapse {
@@ -1569,6 +1574,10 @@ fn frame_index(path: &Path) -> Option<u32> {
 /// one that can be read so.
 pub(crate) fn mp4_frames(path: &Path) -> Option<Mp4> {
     let mut file = fs::File::open(path).ok()?;
+    mp4_frames_from(&mut file)
+}
+/// Same legacy header parser using a caller's already admitted opened file.
+fn mp4_frames_from(mut file: &mut fs::File) -> Option<Mp4> {
     let len = file.metadata().ok()?.len();
     let moov = mp4_box(&mut file, 0, len, b"moov")?;
     // the video track: the one whose handler is 'vide'
@@ -2145,7 +2154,7 @@ pub(crate) mod tests {
         assert_eq!(t.segment_made(plan, 672, 1102, true), None);
         assert_eq!(t.clips().len(), 3);
         // the picture the new video holds goes
-        assert_eq!(t.drop_clip_frames(), 1);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 1);
         assert!(frame_files(&t.dir).is_empty());
         assert_eq!(TimeLapse::new(artwork).count(), 6);
         // a video whose frames can't be counted: taken in frame by frame instead
@@ -2157,6 +2166,83 @@ pub(crate) mod tests {
         );
         assert!(bad.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_needs_all_frames_successful_end_and_every_remaining_original() {
+        let dir=std::env::temp_dir().join(format!("menrva-cleanup-proof-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        let t=TimeLapse::new(dir.to_string_lossy().into_owned());
+        for rgb in [[240,10,20,255],[10,240,20,255],[10,20,240,255]]{assert!(t.record(rgb.repeat(16),4,4));}
+        let samples=(0..3).map(|i|{
+            let f=t.frame(i).unwrap();time_lapse_verification_cells(&f.rgba,4,4).unwrap()
+        }).collect::<Vec<_>>();
+        let made=t.segment_plan().unwrap();fake_mp4(Path::new(&made.path),3,4,4);
+        assert!(t.segment_made(made,4,4,true).is_none());
+        let files=(1..3).map(|i|fs::read(t.frame_path(i)).unwrap()).collect::<Vec<_>>();
+        // Interrupted earlier cleanup: the first picture is gone, but
+        // the remainder must still be candidates, never silently skipped.
+        fs::remove_file(t.frame_path(0)).unwrap();
+        assert_eq!(t.clips_with_pictures().len(),1);
+        assert_eq!(t.drop_clip_frames(),0,"the old unproved path is inert");
+        let keep=||{for i in 1..3{assert_eq!(fs::read(t.frame_path(i)).unwrap(),files[i as usize-1]);}};
+        let partial=t.clip_cleanup().unwrap();
+        assert!(partial.verify_frame(0,4,4,samples[0].clone()));
+        assert!(!partial.finish_clip(0));
+        assert_eq!(partial.commit(),0);keep();
+        let no_eof=t.clip_cleanup().unwrap();
+        for s in &samples{assert!(no_eof.verify_frame(0,4,4,s.clone()));}
+        assert_eq!(no_eof.commit(),0);keep();
+        let wrong=t.clip_cleanup().unwrap();
+        assert!(wrong.verify_frame(0,4,4,samples[0].clone()));
+        assert!(!wrong.verify_frame(0,4,4,samples[2].clone()));
+        assert_eq!(wrong.commit(),0);keep();
+        let good=t.clip_cleanup().unwrap();
+        for s in &samples{assert!(good.verify_frame(0,4,4,s.clone()));}
+        assert!(good.finish_clip(0));
+        assert_eq!(good.commit(),2);assert_eq!(good.commit(),0);
+        assert!(t.clips_with_pictures().is_empty());
+        assert!(t.frame_file(1).is_none()&&t.frame_file(2).is_none());
+        assert_eq!(t.count(),3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_refuses_substituted_clip_note_and_still_after_complete_proof() {
+        let dir=std::env::temp_dir().join(format!("menrva-cleanup-substitution-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        let t=TimeLapse::new(dir.to_string_lossy().into_owned());
+        for rgb in [[220,10,30,255],[20,220,40,255]]{assert!(t.record(rgb.repeat(16),4,4));}
+        let samples=(0..2).map(|i|{
+            let f=t.frame(i).unwrap();time_lapse_verification_cells(&f.rgba,4,4).unwrap()
+        }).collect::<Vec<_>>();
+        let original=(0..2).map(|i|fs::read(t.frame_path(i)).unwrap()).collect::<Vec<_>>();
+        let made=t.segment_plan().unwrap();fake_mp4(Path::new(&made.path),2,4,4);
+        t.segment_made(made,4,4,true);
+        let path=PathBuf::from(t.clips()[0].path.clone());
+        let movie=fs::read(&path).unwrap();let note=t.dir.join("segments.json");let metadata=fs::read(&note).unwrap();
+        let verified=||{
+            let plan=t.clip_cleanup().unwrap();
+            for s in &samples{assert!(plan.verify_frame(0,4,4,s.clone()));}
+            assert!(plan.finish_clip(0));plan
+        };
+        let changed_movie=verified();
+        let mut different=movie.clone();let payload=different.windows(4).position(|v|v==b"mdat").unwrap()+4;
+        different[payload]^=1;fs::write(&path,&different).unwrap();
+        assert_eq!(mp4_frames(&path).unwrap().frames,2);
+        assert_eq!(changed_movie.commit(),0);
+        for i in 0..2{assert_eq!(fs::read(t.frame_path(i)).unwrap(),original[i as usize]);}
+        fs::write(&path,&movie).unwrap();
+        let changed_note=verified();let mut other_note=metadata.clone();other_note.push(b' ');
+        fs::write(&note,&other_note).unwrap();assert_eq!(changed_note.commit(),0);
+        fs::write(&note,&metadata).unwrap();
+        let changed_picture=verified();fs::write(t.frame_path(0),&original[1]).unwrap();
+        assert_eq!(changed_picture.commit(),0);assert_eq!(fs::read(t.frame_path(0)).unwrap(),original[1]);
+        assert_eq!(fs::read(t.frame_path(1)).unwrap(),original[1]);
+        fs::write(t.frame_path(0),&original[0]).unwrap();
+        assert_eq!(verified().commit(),2,"fresh matching proof succeeds");
+        assert_eq!(fs::read(&path).unwrap(),movie);assert_eq!(fs::read(&note).unwrap(),metadata);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2172,7 +2258,7 @@ pub(crate) mod tests {
         fake_mp4(Path::new(&plan.path), 2, 2, 2);
         assert_eq!(t.segment_made(plan.clone(), 2, 2, true), None);
         assert!(t.clips().is_empty() && !Path::new(&plan.path).exists());
-        assert_eq!(t.drop_clip_frames(), 0);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 0);
         assert_eq!(frame_files(&t.dir).len(), 3);
         // a video noted that then holds fewer (cut short on the disk): its pictures stay
         let plan = t.segment_plan().unwrap();
@@ -2180,9 +2266,9 @@ pub(crate) mod tests {
         assert_eq!(t.segment_made(plan, 2, 2, true), None);
         let clip = t.clips().remove(0);
         fake_mp4(Path::new(&clip.path), 2, 2, 2);
-        assert_eq!(t.drop_clip_frames(), 0);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 0);
         fake_mp4(Path::new(&clip.path), 3, 2, 2);
-        assert_eq!(t.drop_clip_frames(), 3);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 3);
         assert_eq!((t.count(), TimeLapse::new(dir.to_string_lossy().into_owned()).count()), (3, 3));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2202,7 +2288,7 @@ pub(crate) mod tests {
             made += 1;
             plan = t.segment_made(p, pw, ph, true);
         }
-        t.drop_clip_frames();
+        cleanup::header_fixture_cleanup(&t);
         made
     }
 
@@ -2319,7 +2405,7 @@ pub(crate) mod tests {
         assert_eq!(t.clips_with_pictures(), [first]);
         // an app that can't read it back leaves them: every frame is still there
         assert_eq!(frame_files(&t.dir).len(), 3);
-        assert_eq!(t.drop_clip_frames(), 3);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 3);
         assert!(t.clips_with_pictures().is_empty());
         // the next video is the only one to check
         assert!(t.record([9, 0, 0, 255].repeat(4), 2, 2));
@@ -2625,7 +2711,7 @@ pub(crate) mod tests {
         assert_eq!(spans(&again), [(0, 3), (3, 1)]);
         assert_eq!((opened(&artwork).count(), again.segment_plan()), (4, None));
         assert!(again.all_in_videos());
-        assert_eq!(again.drop_clip_frames(), 4);
+        assert_eq!(cleanup::header_fixture_cleanup(&again), 4);
         assert!((0..4).all(|i| again.frame_kept(i)));
         let _ = fs::remove_dir_all(&artwork);
     }
@@ -2679,7 +2765,7 @@ pub(crate) mod tests {
         assert_eq!((plan.frames.len(), plan.append, plan.noted), (3, true, 40));
         fake_mp4(Path::new(&plan.path), 3, 1280, 1280);
         assert_eq!(t.segment_made(plan, 1280, 1280, true), None);
-        assert_eq!(t.drop_clip_frames(), 3);
+        assert_eq!(cleanup::header_fixture_cleanup(&t), 3);
         assert_eq!((opened(&artwork).count(), t.clips().len(), t.all_in_videos()), (end + 3, 41, true));
         // frame numbers past six digits
         picture(&dir, 1_234_567);

@@ -180,8 +180,6 @@ class TimeLapse(artwork: File) {
     private val undecodable = HashSet<String>()
     /** Videos a frame of which was found unfilled (green), not to be put end to end as they are: by file. */
     private val broken = HashSet<String>()
-    /** Videos made and read back right while open (their first frame and how many): their pictures may go. */
-    private val checked = HashSet<Pair<Int, Int>>()
     /** The share of the last frame the system's reader gave that was the green of a frame left unfilled. */
     private var lastGreen = 0f
 
@@ -401,7 +399,8 @@ class TimeLapse(artwork: File) {
         }
         // a video that couldn't be noted (or one gone): the frames out of them are made afresh
         if (!core.allInVideos()) return null.also { AppLog.i("ProCraft", "the time-lapse's frames aren't all in its videos: made afresh") }
-        dropClipFrames()
+        dropClipFrames { going(1f) }
+        if (!going(1f)) return false
         // a video a frame of which read back unfilled here (made before videos were read back as
         // they are made) isn't copied as it is: made afresh, with the frame before in its place
         if (synchronized(clipLock) { broken.isNotEmpty() }) return null.also { AppLog.i("ProCraft", "a time-lapse video reads back unfilled here: made afresh") }
@@ -499,8 +498,6 @@ class TimeLapse(artwork: File) {
             }
             if (missed > 0) AppLog.w("ProCraft", "$missed of $frames time-lapse frames couldn't be read: the one before each shows in its place")
             unread = missed
-            val inRow = picks.isNotEmpty() && picks.last() - picks.first() == picks.size - 1
-            if (made == VideoWriter.Made.CHECKED && missed == 0 && inRow && mixes.isEmpty()) synchronized(clipLock) { checked += picks.first() to picks.size }
             if (made == VideoWriter.Made.NONE) failure = "the ${w}x$h $mime video of $frames frames wasn't made (the encoders' lines above say why)"
             return if (made != VideoWriter.Made.NONE) w to h else null
         } finally {
@@ -565,74 +562,49 @@ class TimeLapse(artwork: File) {
             plan = core.segmentMade(plan, (video?.first ?: 0).toUInt(), (video?.second ?: 0).toUInt(), video != null)
         }
         if (!going()) return false
-        dropClipFrames()
+        dropClipFrames(going)
+        if (!going()) return false
         if (made > 0) AppLog.i("ProCraft", "the time-lapse's videos for $what made in ${android.os.SystemClock.elapsedRealtime() - started} ms ($made frames)")
         return true
     }
 
     /**
-     * The pictures its videos hold too gone (the core checks each video's frames first), once
-     * this device has read every frame of those videos back as its picture shows (a video made
-     * and read back so while open isn't read again): where it can't, the pictures are all there
-     * is to replay, and they stay.
+     * Destructive still cleanup must prove the exact captured clip and
+     * every real decoded frame, including successful codec EOS. Neither a
+     * cached (first,count) result nor a retriever's first/last snapshots
+     * authorize removing the original pictures. Ordinary playback/export
+     * may still use those fallback readers.
      */
-    private fun dropClipFrames() {
+    private fun dropClipFrames(going: () -> Boolean = { true }) {
+        if (!going()) return
         forgetClips()
-        val readable = core.clipsWithPictures().all { clip ->
-            synchronized(clipLock) { clip.first.toInt() to clip.frames.toInt() in checked } || readsAsPictures(clip)
-        }
-        forgetClips()
-        if (!readable) {
-            AppLog.w("ProCraft", "the time-lapse's videos can't be read here: their pictures stay")
-            return
-        }
-        val gone = core.dropClipFrames()
-        if (gone > 0u) android.util.Log.i("ProCraft", "the time-lapse's videos hold $gone frames: their pictures went")
-    }
-
-    /**
-     * Whether every frame of [clip] decodes here as its picture shows (none unfilled, none apart
-     * from its picture fitted as [encode] fits it); where the device's decoder can't be used, its
-     * first and last frames read by the system's reader, as before.
-     */
-    private fun readsAsPictures(clip: hex.vncvltvred.menrva.core.TimeLapseClip): Boolean {
-        val first = clip.first.toInt()
-        val frames = VideoFrames.open(clip.path)
-            ?: return listOf(first, first + clip.frames.toInt() - 1).all { f -> clipFrame(f)?.also { it.recycle() } != null }
-        return try {
-            frames.use {
-                if (it.count != clip.frames.toInt()) return false
-                (0 until it.count).all { k ->
-                    var size = 0 to 0
-                    val look = it.read(k) { p, m ->
-                        size = p.width to p.height
-                        Yuv.cells(p, m).takeIf { Yuv.unfilledShare(p) <= Yuv.UNFILLED_MOST }
+        try {
+            val cleanup = core.clipCleanup() ?: return
+            val readable = cleanup.clips().withIndex().all { (ordinal, entry) ->
+                if (!going()) return@all false
+                try {
+                    val decoder = VideoFrames.open(entry.clip.path) ?: return@all false
+                    decoder.use {
+                        it.count.toUInt() == entry.clip.frames &&
+                            it.verifyComplete { p, m ->
+                                going() && p.width.toUInt() == entry.width && p.height.toUInt() == entry.height &&
+                                    Yuv.unfilledShare(p) <= Yuv.UNFILLED_MOST &&
+                                    cleanup.verifyFrame(ordinal.toUInt(), p.width.toUInt(), p.height.toUInt(), Yuv.cells(p, m))
+                            } && going() && cleanup.finishClip(ordinal.toUInt())
                     }
-                    val picture = core.frameFile((first + k).toUInt())?.let { f -> pictureLook(f, size.first, size.second) }
-                    val right = look != null && picture != null && !Yuv.apart(look, picture)
-                    if (!right) AppLog.w("ProCraft", "${File(clip.path).name}'s frame $k of ${it.count} doesn't read back as its picture here")
-                    right
+                } catch (e: Exception) {
+                    AppLog.w("ProCraft", "reading a time-lapse video back", e)
+                    false
                 }
             }
-        } catch (e: Exception) {
-            AppLog.w("ProCraft", "reading a time-lapse video back", e)
-            false
-        }
-    }
-
-    /** The picture in [file] as a [width] x [height] frame of it shows it (fitted on white, as [encode] fits it): its [Yuv.cells]. */
-    private fun pictureLook(file: String, width: Int, height: Int): ByteArray? {
-        if (width <= 0 || height <= 0) return null
-        val source = runCatching { BitmapFactory.decodeFile(file) }.getOrNull() ?: return null
-        val frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        return try {
-            fitOnWhite(frame, source, Paint(Paint.FILTER_BITMAP_FLAG))
-            val argb = IntArray(width * height)
-            frame.getPixels(argb, 0, width, 0, 0, width, height)
-            Yuv.cells(argb, width, height)
+            if (!readable || !going()) {
+                AppLog.w("ProCraft", "the time-lapse's videos can't be verified here: their pictures stay")
+                return
+            }
+            val gone = cleanup.commit()
+            if (gone > 0u) android.util.Log.i("ProCraft", "the time-lapse's videos hold $gone frames: their pictures went")
         } finally {
-            frame.recycle()
-            source.recycle()
+            forgetClips()
         }
     }
 

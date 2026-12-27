@@ -41,6 +41,7 @@ class TimeLapseSelfTest : BroadcastReceiver() {
     private fun run(dir: File, frames: Int) {
         dir.deleteRecursively()
         dir.mkdirs()
+        cleanupProof(File(dir, "cleanup-artwork"))
         var wrong = 0
         val sizes = listOf(904 to 1280, 1280 to 904, 958 to 1280, 1280 to 852, 806 to 1076, 896 to 1280, 1280 to 1280)
         for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)) for ((w, h) in sizes) {
@@ -88,6 +89,45 @@ class TimeLapseSelfTest : BroadcastReceiver() {
             }
         }
         Log.i(TAG, "done: $wrong wrong")
+    }
+
+    /** Actual device decoder proof gate, independent synthetic H.264 fixture from ffmpeg 7.1.6. */
+    private fun cleanupProof(artwork: File) {
+        artwork.mkdirs()
+        val core = hex.vncvltvred.menrva.core.TimeLapse(artwork.path)
+        val red = byteArrayOf(240.toByte(),20,20,255.toByte())
+        val green = byteArrayOf(20,240.toByte(),20,255.toByte())
+        val blue = byteArrayOf(20,20,240.toByte(),255.toByte())
+        for (c in listOf(red,green,blue)) check(core.keepFrame(ByteArray(64*64*4) { c[it % 4] },64u,64u))
+        val originals = (0..2).map { File(checkNotNull(core.frameFile(it.toUInt()))) }
+        val bytes = originals.map { it.readBytes() }
+        val plan = checkNotNull(core.segmentPlan())
+        val movie = android.util.Base64.decode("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",android.util.Base64.DEFAULT)
+        File(plan.path).writeBytes(movie)
+        check(core.segmentMade(plan,64u,64u,true)==null)
+        val clip = core.clips().single()
+        val partial = checkNotNull(core.clipCleanup())
+        var visited = 0
+        checkNotNull(VideoFrames.open(clip.path)).use { f ->
+            check(f.count==3)
+            check(!f.verifyComplete { p,m ->
+                visited++ == 0 && partial.verifyFrame(0u,p.width.toUInt(),p.height.toUInt(),Yuv.cells(p,m))
+            })
+        }
+        check(partial.commit()==0u)
+        originals.zip(bytes).forEach { (p,b) -> check(p.readBytes().contentEquals(b)) }
+        val complete = checkNotNull(core.clipCleanup())
+        checkNotNull(VideoFrames.open(clip.path)).use { f ->
+            check(f.count==3)
+            check(f.verifyComplete { p,m ->
+                Yuv.unfilledShare(p)<=Yuv.UNFILLED_MOST &&
+                    complete.verifyFrame(0u,p.width.toUInt(),p.height.toUInt(),Yuv.cells(p,m))
+            })
+        }
+        check(complete.finishClip(0u))
+        check(complete.commit()==3u)
+        check(originals.none { it.exists() } && File(clip.path).readBytes().contentEquals(movie))
+        Log.i(TAG, "NATIVE CLEANUP PROOF: actual H264 codec EOS; early stop retained all originals; fresh proof removed exactly three")
     }
 
     /** Every frame read by the system's reader in runs, as the replay read them: frames read, green ones, ones apart. */

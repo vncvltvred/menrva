@@ -89,6 +89,48 @@ class VideoFrames private constructor(
     }
 
     /**
+     * Cleanup-only proof: a fresh decoder must see every sample in order
+     * and an actual codec end-of-stream after its input was exhausted.
+     * Indexed replay reads can stop at the requested last frame without
+     * observing EOS, so they are not a destructive retention receipt.
+     */
+    fun verifyComplete(use: (YuvPicture, Yuv.Matrix) -> Boolean): Boolean {
+        if (given || times.isEmpty()) return false
+        seek(0)
+        var shown = 0
+        var until = System.nanoTime() + READ_MOST_NS
+        while (System.nanoTime() < until) {
+            feed()
+            val index = codec.dequeueOutputBuffer(info, TIMEOUT_US)
+            when {
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    outputFormat = codec.outputFormat
+                    said = true
+                }
+                index >= 0 -> {
+                    said = true
+                    val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    try {
+                        if (!config && (info.size > 0 || !end)) {
+                            if (shown >= times.size || info.presentationTimeUs != times[shown]) return false
+                            val decoded = picture(index) ?: return false
+                            if (!use(decoded, matrix)) return false
+                            shown++
+                            until = System.nanoTime() + READ_MOST_NS
+                        }
+                        if (end) return inputDone && shown == times.size
+                    } finally {
+                        codec.releaseOutputBuffer(index, false)
+                    }
+                }
+            }
+        }
+        AppLog.w("ProCraft", "time-lapse cleanup decoder did not reach EOS after $shown of $count frames")
+        return false
+    }
+
+    /**
      * The decoder taken back to the key frame at or before frame [i]: flushed, unless nothing was
      * given it yet; started afresh where it was given samples but gave nothing back yet (a flush
      * then would lose the codec data its format gave, and it would decode garbage).

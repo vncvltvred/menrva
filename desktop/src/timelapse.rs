@@ -64,7 +64,7 @@ impl TimeLapseUi {
             let lapse = Arc::clone(lapse);
             std::thread::spawn(move || {
                 in_background();
-                let gone = drop_pictures(&lapse);
+                let gone = drop_pictures(&lapse,&||true);
                 if gone > 0 {
                     log::info!("the time-lapse's videos hold {gone} frames: their pictures went");
                 }
@@ -434,8 +434,8 @@ fn into_videos(lapse: &TimeLapse, going: &dyn Fn() -> bool) -> bool {
     if !going() {
         return false;
     }
-    drop_pictures(lapse);
-    true
+    drop_pictures(lapse,going);
+    going()
 }
 
 /// The thread this is called on yields to the app's others (Windows's background mode: lower
@@ -452,27 +452,28 @@ fn in_background() {
     }
 }
 
-/// The pictures its videos hold too gone, once this system has read those videos: videos go
-/// through its own decoders, and where it has none for them the pictures are all there is to
-/// replay. How many went.
-fn drop_pictures(lapse: &TimeLapse) -> u32 {
-    let readable = lapse.clips_with_pictures().iter().all(|clip| {
-        let mut read = false;
-        let done = crate::video::read_frames(std::path::Path::new(&clip.path), |_, _, _, _| {
-            read = true;
-            false
+/// Destructive cleanup requires the same captured clip bytes, every
+/// actual frame in order, successful EOF and matching retained pictures.
+/// Callback false, decoder error, stale source and uncertain count all
+/// retain the originals. Ordinary time-lapse playback/export is unchanged.
+fn drop_pictures(lapse: &TimeLapse,going:&dyn Fn()->bool) -> u32 {
+    if !going(){return 0;}
+    let Some(cleanup)=lapse.clip_cleanup()else{return 0;};
+    for (ordinal,entry) in cleanup.clips().into_iter().enumerate(){
+        let Ok(ordinal)=u32::try_from(ordinal)else{return 0;};
+        let mut accepted=true;
+        let decoded=crate::video::read_frames(std::path::Path::new(&entry.clip.path),|rgba,w,h,_|{
+            accepted=going()&&menrva_core::time_lapse_verification_cells(&rgba,w,h)
+                .is_some_and(|cells|cleanup.verify_frame(ordinal,w,h,cells));
+            accepted
         });
-        if let Err(e) = done {
-            log::warn!("a time-lapse video: {e}");
+        if let Err(e)=&decoded{log::warn!("a time-lapse video: {e}");}
+        if !accepted||decoded.ok()!=Some(entry.clip.frames)||!going()||!cleanup.finish_clip(ordinal){
+            log::warn!("the time-lapse's videos can't be verified here: their pictures stay");
+            return 0;
         }
-        read
-    });
-    if readable {
-        lapse.drop_clip_frames()
-    } else {
-        log::warn!("the time-lapse's videos can't be read here: their pictures stay");
-        0
     }
+    if going(){cleanup.commit()}else{0}
 }
 
 /// Sets its flag once dropped: what it stops, stopped however its holder ends.
@@ -1117,6 +1118,66 @@ mod tests {
 
     /// The intro's frames: the finished artwork with the first frame shown over it by the share
     /// its dissolve has reached.
+    #[cfg(not(any(windows,target_os="macos")))]
+    #[test]
+    fn actual_time_lapse_cleanup_refuses_readable_prefix_wrong_video_and_cancel_before_unlink(){
+        use std::process::Command;
+        let root=std::env::temp_dir().join(format!("menrva-native-cleanup-{}-{}",
+            std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let lapse=TimeLapse::new(root.to_string_lossy().into_owned());
+        for rgb in [[240,20,20,255],[20,240,20,255],[20,20,240,255]]{
+            assert!(lapse.record(rgb.repeat(32*16),32,16));
+        }
+        let stills=(0..3).map(|i|std::path::PathBuf::from(lapse.frame_file(i).unwrap())).collect::<Vec<_>>();
+        let originals=stills.iter().map(|p|std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        let plan=lapse.segment_plan().unwrap();
+        assert!(Command::new("ffmpeg").args(["-v","error","-y","-framerate","1","-i"])
+            .arg(root.join("timelapse/frame-%06d.jpg"))
+            .args(["-c:v","mpeg4","-g","1","-pix_fmt","yuv420p","-f","mp4"])
+            .arg(&plan.path).status().unwrap().success());
+        assert!(lapse.segment_made(plan,32,16,true).is_none());
+        let clip=std::path::PathBuf::from(lapse.clips()[0].path.clone());
+        let genuine=std::fs::read(&clip).unwrap();
+        let packets=Command::new("ffprobe").args(["-v","error","-select_streams","v:0",
+            "-show_entries","packet=pos,size","-of","compact=p=0:nk=0"]).arg(&clip).output().unwrap();
+        assert!(packets.status.success());
+        let packets=String::from_utf8(packets.stdout).unwrap();
+        let third=packets.lines().nth(2).unwrap();
+        let field=|name:&str|third.split('|').find_map(|v|v.strip_prefix(name)).unwrap().parse::<usize>().unwrap();
+        let(at,size)=(field("pos="),field("size="));assert!(size>12);
+        let mut corrupt=genuine.clone();corrupt[at..at+12].fill(0);std::fs::write(&clip,&corrupt).unwrap();
+        // The old gate accepts this actual first frame, and the MP4
+        // header still claims the exact three original pictures.
+        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|false).unwrap(),1);
+        assert_eq!(lapse.clips()[0].frames,3);
+        assert_eq!(drop_pictures(&lapse,&||true),0);
+        for (path,bytes) in stills.iter().zip(&originals){assert_eq!(&std::fs::read(path).unwrap(),bytes);}
+        // Interrupted prior cleanup: only first picture missing. A valid,
+        // unrelated same-count/same-size replacement still cannot authorize
+        // deleting the surviving green and blue originals.
+        std::fs::remove_file(&stills[0]).unwrap();
+        let wrong=root.join("wrong.mp4");
+        assert!(Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i","color=c=black:s=32x16:r=1:d=3",
+            "-c:v","mpeg4","-g","1","-pix_fmt","yuv420p","-f","mp4"]).arg(&wrong).status().unwrap().success());
+        std::fs::write(&clip,std::fs::read(&wrong).unwrap()).unwrap();
+        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|true).unwrap(),3);
+        assert_eq!(drop_pictures(&lapse,&||true),0);
+        for i in 1..3{assert_eq!(std::fs::read(&stills[i]).unwrap(),originals[i]);}
+        std::fs::write(&clip,&genuine).unwrap();
+        let checks=std::cell::Cell::new(0usize);
+        assert_eq!(drop_pictures(&lapse,&||{let n=checks.get();checks.set(n+1);n<2}),0);
+        for i in 1..3{assert_eq!(std::fs::read(&stills[i]).unwrap(),originals[i]);}
+        // The true native decoder exhausts and compares every remaining
+        // picture, then the exact source proof durably admits only those.
+        assert_eq!(drop_pictures(&lapse,&||true),2);
+        assert!(stills.iter().all(|p|!p.exists()));
+        assert_eq!(std::fs::read(&clip).unwrap(),genuine);
+        assert_eq!(lapse.count(),3);
+        assert_eq!(crate::video::read_frames(&clip,|_,_,_,_|true).unwrap(),3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn the_intro_dissolves_from_the_finished_artwork_to_the_first_frame() {
         let finished = [200u8, 100, 0, 255];

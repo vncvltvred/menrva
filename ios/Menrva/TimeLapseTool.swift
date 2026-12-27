@@ -373,7 +373,8 @@ final class ArtworkTimeLapse {
         }
         // a video that couldn't be noted (or one gone): the frames out of them are made afresh
         guard core.allInVideos() else { return nil }
-        dropClipFrames()
+        dropClipFrames(going: { going(1) })
+        guard going(1) else { return false }
         let kept = core.forPackage()
         let parts = kept.segments.map { URL(fileURLWithPath: $0) }
         guard !parts.isEmpty else { return nil }
@@ -494,21 +495,89 @@ final class ArtworkTimeLapse {
             plan = core.segmentMade(plan: making, width: UInt32(made?.0 ?? 0), height: UInt32(made?.1 ?? 0), made: made != nil)
         }
         guard going() else { return false }
-        dropClipFrames()
-        return true
+        dropClipFrames(going: going)
+        return going()
     }
 
-    /// The pictures its videos hold too gone (the core checks each video's frames first), once this
-    /// device has read those videos back: where it can't, the pictures are all there is to replay.
-    private func dropClipFrames() {
+    /// Destructive cleanup requires an exact source-bound, sequential
+    /// decoder proof, not image generator first/last snapshots. Ordinary
+    /// frame playback/export still has the existing fallback.
+    private func dropClipFrames(going: () -> Bool = { true }) {
+        guard going() else { return }
         forgetClips()
-        let readable = core.clipsWithPictures().allSatisfy { clip in
-            [clip.first, clip.first + clip.frames - 1].allSatisfy { clipFrame(Int($0)) != nil }
+        defer { forgetClips() }
+        guard let cleanup = core.clipCleanup() else { return }
+        for (i, entry) in cleanup.clips().enumerated() {
+            guard let ordinal = UInt32(exactly: i),
+                  Self.verifyCleanupClip(entry, ordinal: ordinal, receipt: cleanup, going: going)
+            else {
+                AppLog.warn("ProCraft", "the time-lapse's videos can't be verified here: their pictures stay")
+                return
+            }
         }
-        forgetClips()
-        if readable {
-            _ = core.dropClipFrames()
+        if going() { _ = cleanup.commit() }
+    }
+
+    /// A separate full AVAssetReader, never the replay image generator.
+    /// Only its positive completed status after every exact sample can
+    /// mark this clip finished on the captured cleanup receipt.
+    static func verifyCleanupClip(
+        _ entry: TimeLapseCleanupClip, ordinal: UInt32, receipt: TimeLapseCleanup, going: () -> Bool
+    ) -> Bool {
+        guard going() else { return false }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: entry.clip.path))
+        guard let track = asset.tracks(withMediaType: .video).first,
+              let reader = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        while let sample = output.copyNextSampleBuffer() {
+            guard going() else { reader.cancelReading(); return false }
+            let accepted: Bool = autoreleasepool {
+                guard let buffer = CMSampleBufferGetImageBuffer(sample),
+                      let cells = cleanupCells(buffer, width: Int(entry.width), height: Int(entry.height))
+                else { return false }
+                return receipt.verifyFrame(clip: ordinal, width: entry.width, height: entry.height, actual: cells)
+            }
+            guard accepted else { reader.cancelReading(); return false }
         }
+        return reader.status == .completed && going() && receipt.finishClip(clip: ordinal)
+    }
+
+    /// RGB cells sampled directly from the locked coded BGRA rows. Same
+    /// 16×16 cells × 6×6 evenly spaced samples as the shared proof and
+    /// Android YUV decoder, with no full extra frame/FFI copy.
+    private static func cleanupCells(_ buffer: CVPixelBuffer, width: Int, height: Int) -> Data? {
+        guard width > 0, height > 0, width <= 3840, height <= 3840,
+              CVPixelBufferGetWidth(buffer) == width, CVPixelBufferGetHeight(buffer) == height,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              !CVPixelBufferIsPlanar(buffer),
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
+        else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let (needed, overflow) = stride.multipliedReportingOverflow(by: height)
+        guard stride >= width * 4, !overflow, needed <= CVPixelBufferGetDataSize(buffer) else { return nil }
+        let source = base.assumingMemoryBound(to: UInt8.self)
+        let cells = 16, points = 6, grid = 96
+        var sums = [Int](repeating: 0, count: cells * cells * 3)
+        for j in 0..<grid {
+            let y = min(height - 1, (2 * j + 1) * height / (2 * grid))
+            for i in 0..<grid {
+                let x = min(width - 1, (2 * i + 1) * width / (2 * grid))
+                let pixel = y * stride + x * 4
+                let cell = (j / points * cells + i / points) * 3
+                sums[cell] += Int(source[pixel + 2])
+                sums[cell + 1] += Int(source[pixel + 1])
+                sums[cell + 2] += Int(source[pixel])
+            }
+        }
+        return Data(sums.map { UInt8($0 / (points * points)) })
     }
 
     /// Takes a package's time-lapse: as the package keeps it, its videos as they are (nothing decoded);
