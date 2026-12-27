@@ -43,6 +43,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -100,6 +102,74 @@ private fun hueColor(t: Float): Color {
     return androidx.compose.ui.graphics.lerp(HueStops[i], HueStops[i + 1], at - i)
 }
 
+/** One exact pointer, in the view's native pixels. Slop still measures Manhattan path length. */
+internal class LightingStudioDrag(private val start: Offset, private val slop: Float) {
+    private var last = start
+    private var travelled = 0f
+    private var suppressed = false
+
+    val tap: Boolean get() = !suppressed && travelled <= slop
+
+    /** A pinch, cancelled or transferred pointer can't later move the grabbed light or tap it. */
+    fun suppress() {
+        suppressed = true
+    }
+
+    fun advance(at: Offset): Offset? {
+        if (suppressed) return null
+        val d = at - last
+        last = at
+        val before = travelled
+        travelled += abs(d.x) + abs(d.y)
+        if (travelled <= slop) return null
+        // At the threshold we owe the whole displacement since down, not just this sample.
+        val moved = if (before <= slop) at - start else d
+        return moved.takeUnless { it == Offset.Zero }
+    }
+}
+
+/** The lighting view's real gesture owner; true only for the original pointer's actual tap. */
+internal suspend fun AwaitPointerEventScope.trackLightingStudioDrag(
+    down: PointerInputChange,
+    slop: Float,
+    moved: (Offset) -> Unit,
+    zoom: (Float) -> Unit,
+): Boolean {
+    val drag = LightingStudioDrag(down.position, slop)
+    var pinch: Float? = null
+    var lifted = false
+    fun advance(at: Offset) {
+        drag.advance(at)?.let(moved)
+    }
+    while (true) {
+        val ev = awaitPointerEvent()
+        val pressed = ev.changes.filter { it.pressed }
+        if (pressed.size >= 2) {
+            // Two fingers still take the camera nearer or farther, never move the original grab or tap.
+            val apart = (pressed[0].position - pressed[1].position).getDistance()
+            pinch?.let { if (it > 0f) zoom(apart / it) }
+            pinch = apart
+            drag.suppress()
+        } else {
+            val c = ev.changes.firstOrNull { it.id == down.id }
+            if (c == null || c.isConsumed || pressed.any { it.id != down.id } || (!c.pressed && !c.previousPressed)) {
+                // Compose cancellation arrives consumed; a different finger cannot take this grab.
+                drag.suppress()
+            } else {
+                // Historical samples matter for path slop, even if a movement returned to its
+                // previous position before dispatch. The up itself can also hold the last motion.
+                for (sample in c.historical) advance(sample.position)
+                advance(c.position)
+                if (!c.pressed) lifted = true
+            }
+            pinch = null
+        }
+        ev.changes.forEach { it.consume() }
+        if (pressed.isEmpty()) break
+    }
+    return lifted && drag.tap
+}
+
 /**
  * The Lighting Studio over a model: its bar (Cancel, Add Light, Environment and Done), the model
  * on its floor among its lights, seen through the studio's camera, which a finger takes round
@@ -138,34 +208,14 @@ fun LightingStudio(vm: CanvasViewModel) {
                         return@awaitEachGesture
                     }
                     val grabbed = vm.lightAt(down.position.x, down.position.y)
-                    var last = down.position
-                    var travelled = 0f
-                    var pinch: Float? = null
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val pressed = ev.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) break
-                        if (pressed.size >= 2) {
-                            // two fingers: nearer or farther, never a tap
-                            val apart = (pressed[0].position - pressed[1].position).getDistance()
-                            pinch?.let { if (it > 0f) vm.studioZoom(apart / it) }
-                            pinch = apart
-                            travelled = Float.MAX_VALUE
-                        } else {
-                            val c = ev.changes.firstOrNull { it.id == down.id && it.pressed } ?: pressed[0]
-                            val (dx, dy) = c.position.x - last.x to c.position.y - last.y
-                            last = c.position
-                            pinch = null
-                            // still for a tap until it goes past the slop
-                            val before = travelled
-                            travelled += abs(dx) + abs(dy)
-                            if (travelled > slop && before != Float.MAX_VALUE) {
-                                if (grabbed != null) vm.moveLight(grabbed, dx, dy) else vm.studioTurn(dx, dy)
-                            }
-                        }
-                        ev.changes.forEach { it.consume() }
-                    }
-                    if (grabbed != null && travelled <= slop) lightOpen = grabbed
+                    val tapped = trackLightingStudioDrag(
+                        down, slop,
+                        moved = { d ->
+                            if (grabbed != null) vm.moveLight(grabbed, d.x, d.y) else vm.studioTurn(d.x, d.y)
+                        },
+                        zoom = vm::studioZoom,
+                    )
+                    if (grabbed != null && tapped) lightOpen = grabbed
                 }
             },
         )
