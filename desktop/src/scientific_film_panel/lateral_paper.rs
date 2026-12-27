@@ -180,6 +180,7 @@ impl LateralPaperPanel {
                 let _ = i;
             }
         });
+        ui.small(tr("Capacity variation lowers pore capacity in stripes or mottling. At maximum variation, every non-barrier cell retains at least one capacity quantum; only an explicit impermeable barrier has zero capacity. Variation is inactive for uniform and barrier patterns."));
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Initial pore occupancy / 1024"));
             ui.add(egui::DragValue::new(&mut self.draft.prewet).range(0..=lab::Q));
@@ -281,9 +282,10 @@ impl LateralPaperPanel {
                 #[cfg(not(test))]
                 let _ = i;
             }
-            ui.label(tr("Wet threshold / 1024"));
+            ui.label(tr("Pore wetness threshold / 1024"));
             ui.add(egui::DragValue::new(&mut self.threshold).range(0..=lab::Q));
         });
+        ui.small(tr("Display-only pore wetness: 0 counts every cell with any nonzero pore water; 1024 counts only fully saturated pores. Surface water alone does not count, and capacity-zero barriers never count."));
         ui.small(tr("Common map scale: occupancy and threshold use saturation relative to local capacity; labelled stock and capacity use whole-cell quanta out of 1024. Dark end is the zero scale (small nonzero values can share a display code), red means blocked pore, white ring means nonzero surface water. Colours identify model quantities, not pigment or display calibration."));
         let seed = self.study.seed().stats(self.threshold).expect("bounded display threshold"); // i18n: literal
         ui.label(format!(
@@ -384,6 +386,83 @@ fn metrics(ui: &mut Ui, s: Stats, t: Transfer) {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_pore_threshold_map_and_capacity_extremes_are_exact_display_only() {
+        let c = |capacity, pore, surface| lab::Cell {
+            capacity,
+            pore: lab::Water { volume: pore, labelled: 0 },
+            surface: lab::Water { volume: surface, labelled: 0 },
+        };
+        let cells = vec![c(0, 0, 8), c(4, 0, 8), c(4, 1, 0), c(4, 4, 0), c(1, 1, 0), c(4, 0, 0)];
+        let g = Grid::new(3, 2, cells.clone()).unwrap();
+        assert_eq!(g.stats(0).unwrap().wet_cells, 3);
+        assert_eq!(g.stats(256).unwrap().wet_cells, 3);
+        assert_eq!(g.stats(257).unwrap().wet_cells, 2);
+        assert_eq!(g.stats(lab::Q).unwrap().wet_cells, 2);
+        assert_eq!(g.stats(lab::Q + 1), Err(lab::Error::WetThreshold));
+        assert_eq!(g.stats(0).unwrap().water(), g.stats(lab::Q).unwrap().water());
+        assert_eq!(Map::WetThreshold.color(cells[0], 0), BARRIER);
+        assert_eq!(Map::WetThreshold.color(cells[0], lab::Q), BARRIER);
+        assert_eq!(Map::WetThreshold.color(cells[1], 0), Map::WetThreshold.color(cells[5], 0));
+        assert_ne!(Map::WetThreshold.color(cells[2], 0), Map::WetThreshold.color(cells[2], lab::Q));
+        assert_eq!(Map::WetThreshold.color(cells[3], lab::Q), Map::WetThreshold.color(cells[4], lab::Q));
+        assert_eq!(g.cells(), cells.as_slice());
+
+        let stripes =
+            Setup { side: 9, capacity: 512, variation: lab::Q, pattern: Pattern::Stripes, ..Setup::default() };
+        let stripe_grid = Comparison::new(stripes).unwrap();
+        assert!(
+            stripe_grid
+                .seed()
+                .cells()
+                .iter()
+                .enumerate()
+                .all(|(i, c)| { c.capacity == if i % stripes.side % 2 == 0 { stripes.capacity } else { 1 } })
+        );
+        let mottled = Setup { pattern: Pattern::Mottled, ..stripes };
+        assert!(Comparison::new(mottled).unwrap().seed().cells().iter().all(|c| c.capacity >= 1));
+        let barrier = Setup { pattern: Pattern::GappedBarrier, ..stripes };
+        let b = Comparison::new(barrier).unwrap();
+        assert_eq!(b.seed().cells().iter().filter(|c| c.capacity == 0).count(), barrier.side - 2);
+        assert!(b.seed().cells().iter().all(|c| c.capacity == 0 || c.capacity == barrier.capacity));
+
+        let mut p = LateralPaperPanel::default();
+        p.draft = stripes;
+        p.load();
+        let loaded = p.evidence();
+        p.map = Map::WetThreshold;
+        let ctx = egui::Context::default();
+        for threshold in [0, 256, lab::Q] {
+            p.threshold = threshold;
+            let out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.))),
+                    ..Default::default()
+                },
+                |ui| p.show(ui),
+            );
+            fn contains(sh: &egui::Shape, text: &str) -> bool {
+                match sh {
+                    egui::Shape::Text(t) => t.galley.text().contains(text),
+                    egui::Shape::Vec(v) => v.iter().any(|s| contains(s, text)),
+                    _ => false,
+                }
+            }
+            for words in [
+                tr("Pore wetness threshold / 1024"),
+                tr(
+                    "Display-only pore wetness: 0 counts every cell with any nonzero pore water; 1024 counts only fully saturated pores. Surface water alone does not count, and capacity-zero barriers never count.",
+                ),
+                tr(
+                    "Capacity variation lowers pore capacity in stripes or mottling. At maximum variation, every non-barrier cell retains at least one capacity quantum; only an explicit impermeable barrier has zero capacity. Variation is inactive for uniform and barrier patterns.",
+                ),
+            ] {
+                assert!(out.shapes.iter().any(|s| contains(&s.shape, words)));
+            }
+            assert_eq!(p.evidence(), loaded);
+        }
+    }
+
     #[test]
     fn native_paper_compare_load_old_draft_map_replay_and_refusal() {
         let mut p = LateralPaperPanel::default();
