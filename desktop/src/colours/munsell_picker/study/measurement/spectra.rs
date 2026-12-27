@@ -13,6 +13,7 @@ use menrva_core::munsell::{
 };
 use menrva_core::viewing_conditions::{Surround,ViewingConditions};
 mod resolution;
+mod mismatch;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Slot {
     #[default] A,B,ReferenceLight,AlternateLight,ReferenceObserver,AlternateObserver,
@@ -66,12 +67,13 @@ pub(super) struct SpectralState{
     notice:[Option<String>;6],report:Option<Results>,
     appearance_conditions:ViewingConditions,appearance_report:Option<AppearanceResults>,
     resolution:resolution::ResolutionPanel,
+    mismatch:mismatch::MismatchPanel,
     #[cfg(test)] hits:Hits,
 }
 #[cfg(test)]
 #[derive(Default)]
 struct Hits{slots:[Option<Rect>;6],import:Option<Rect>,calculate:Option<Rect>,clear:Option<Rect>,
-    appearance_calculate:Option<Rect>,appearance_surround:[Option<Rect>;3],resolution_header:Option<Rect>}
+    appearance_calculate:Option<Rect>,appearance_surround:[Option<Rect>;3],resolution_header:Option<Rect>,mismatch_header:Option<Rect>}
 
 fn field(ui:&mut Ui,label:&str,text:&mut String,bound:usize)->egui::Response{
     ui.label(label);
@@ -107,6 +109,7 @@ impl SpectralState{
         self.report=None;
         self.appearance_report=None;
         self.resolution.source_changed(slot);
+        self.mismatch.source_changed(slot);
         Ok(())
     }
     fn clear(&mut self,slot:Slot){
@@ -118,6 +121,7 @@ impl SpectralState{
         }
         self.notice[i]=None;self.drafts[i]=Draft::default();self.report=None;self.appearance_report=None;
         self.resolution.source_changed(slot);
+        self.mismatch.source_changed(slot);
     }
     fn source(&self,slot:Slot)->Option<String>{
         let i=slot.index();
@@ -268,6 +272,12 @@ impl SpectralState{
                 self.observers.first().and_then(Option::as_ref));
         });
         #[cfg(test)]{self.hits.resolution_header=Some(_resolution.header_response.rect);}
+        let [a,b]=&self.samples;let [reference,alternate]=&self.lights;
+        let _mismatch=ui.collapsing("Paired illuminant mismatch attribution",|ui|{
+            self.mismatch.show(ui,a.as_ref(),b.as_ref(),reference.as_ref(),alternate.as_ref(),
+                self.observers.first().and_then(Option::as_ref));
+        });
+        #[cfg(test)]{self.hits.mismatch_header=Some(_mismatch.header_response.rect);}
         ui.separator();
         ui.strong("Compare admitted spectral pair");
         ui.label("Reference calculation requires A, B, reference SPD and reference observer. Optional alternate SPD and observer are computed separately, changing only one factor. Normalizing the perfect diffuser to second channel 100 is sampled numerical colorimetry, not instrument calibration; generic functions cannot yield standardized CIE Lab/ΔE.");
@@ -484,6 +494,109 @@ mod tests{
         assert!(resolution_click(&ctx,&mut s,at).iter().any(|c|matches!(c,egui::OutputCommand::CopyText(t) if t==&expected)));
         assert_eq!((s.samples.clone(),s.lights.clone(),s.observers.clone()),original);
         assert!(s.report.is_none()&&s.appearance_report.is_none()&&s.calculate().is_none());
+    }
+
+    #[test]
+    fn munsell_native_spectral_mismatch_attribution_actual_sources_copy_and_independent_controls(){
+        struct Scratch(PathBuf);
+        impl Drop for Scratch{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=Scratch(std::env::temp_dir().join(format!("menrva-mismatch-{}-{tick}",std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let mut b=[0.5;N];b[..4].copy_from_slice(&[0.75,0.75,0.75,0.25]);
+        let mut alt=[1.;N];alt[3]=2.;
+        let mut f=[[0.;3];N];f[0]=[1.,0.,0.];f[1]=[0.,1.,0.];f[2]=[0.,0.,1.];f[3]=[1.;3];
+        let files=[(Slot::A,csv_scalar("wavelength_nm,reflectance_fraction",[0.5;N])),
+            (Slot::B,csv_scalar("wavelength_nm,reflectance_fraction",b)),
+            (Slot::ReferenceLight,csv_scalar("wavelength_nm,relative_spd",[1.;N])),
+            (Slot::AlternateLight,csv_scalar("wavelength_nm,relative_spd",alt)),
+            (Slot::ReferenceObserver,csv_obs(f))];
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut s=SpectralState::default();
+        for _ in 0..3{resolution_frame(&ctx,&mut s,vec![]);}
+        for (slot,contents) in files{
+            let i=slot.index();let path=dir.0.join(format!("fixture{i}.csv"));std::fs::write(&path,&contents).unwrap();
+            let at=s.hits.slots[i].unwrap().center();resolution_click(&ctx,&mut s,at);
+            s.drafts[i]=Draft{path:path.to_string_lossy().into_owned(),name:format!("Original numerical source {i}"),
+                geometry:Geometry::FortyFive0,backing:Backing::Opaque,uv:Uv::Controlled,setup:"Shared numerical setup".into(),
+                confirmed:true,origin:Origin::Synthetic,..Default::default()};
+            resolution_frame(&ctx,&mut s,vec![]);
+            let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);assert!(s.present(slot));
+        }
+        let original=(s.samples.clone(),s.lights.clone(),s.observers.clone());
+        let at=s.hits.calculate.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let pair=s.report.unwrap();
+        let at=s.hits.resolution_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.resolution.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let holdout=s.resolution.fixture_study().unwrap().clone();
+        // Close the independent panel to keep the actual narrow test dock scannable.
+        let at=s.hits.resolution_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.hits.mismatch_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.mismatch.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let result=s.mismatch.fixture_result().unwrap().clone();
+        assert_eq!(result.reference,pair.reference.unwrap());assert_eq!(result.alternate,pair.light.unwrap().unwrap());
+        assert_eq!(result.reference.delta,[0.;3]);assert!(result.reference.cie.is_none());
+        assert!((result.reweight_balance[1].net+25./3.).abs()<1e-10);
+        assert_eq!(result.reference_balance[1].cancellation,Some(1.));
+        let expected=s.mismatch.fixture_text().unwrap();
+        let at=s.mismatch.copy_rect.unwrap().center();
+        assert!(resolution_click(&ctx,&mut s,at).iter().any(|c|matches!(c,egui::OutputCommand::CopyText(t) if t==&expected)));
+        assert_eq!((s.samples.clone(),s.lights.clone(),s.observers.clone()),original);
+        assert_eq!(s.report,Some(pair));assert_eq!(s.resolution.fixture_study(),Some(&holdout));
+        // Alternate observer is unrelated to this same-observer attribution.
+        let at=s.hits.slots[5].unwrap().center();resolution_click(&ctx,&mut s,at);
+        s.drafts[5]=Draft{path:dir.0.join("fixture4.csv").to_string_lossy().into_owned(),
+            name:"Separate alternate observer fixture".into(),..Default::default()};
+        resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.present(Slot::AlternateObserver));
+        assert_eq!(s.mismatch.fixture_result(),Some(&result));
+        // Failed alternate SPD import retains the actual frozen sources.
+        let at=s.hits.slots[3].unwrap().center();resolution_click(&ctx,&mut s,at);
+        let bad=dir.0.join("bad.csv");std::fs::write(&bad,"wavelength_nm,relative_spd\n380,NaN\n").unwrap();
+        s.drafts[3].path=bad.to_string_lossy().into_owned();resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert_eq!(s.mismatch.fixture_result(),Some(&result));
+        s.drafts[3].path=dir.0.join("fixture3.csv").to_string_lossy().into_owned();resolution_frame(&ctx,&mut s,vec![]);
+        let at=s.hits.import.unwrap().center();resolution_click(&ctx,&mut s,at);
+        assert!(s.mismatch.fixture_result().is_none()&&s.report.is_none());
+        assert_eq!(s.resolution.fixture_study(),Some(&holdout),"alternate SPD is not a holdout input");
+    }
+
+    #[test]
+    #[ignore="Requires exact original local CIE D65 and 1931 files"]
+    fn munsell_native_spectral_mismatch_attribution_verified_d65_separate_test_spd(){
+        let ctx=Context::default();crate::look::install_fonts(&ctx);
+        let mut s=SpectralState::default();
+        let local=|var:&str|{
+            let path=PathBuf::from(std::env::var_os(var).unwrap_or_else(||panic!("Set {var} to exact original CIE CSV")));
+            read_file(&path).unwrap()
+        };
+        let method=Method::new(Geometry::FortyFive0,Backing::Opaque,Uv::Controlled,"Original synthetic D65 nullspace fixture").unwrap();
+        let sample=|name:&str,v:[f64;N]|Reflectance::from_csv(name,csv_scalar("wavelength_nm,reflectance_fraction",v).as_bytes(),method.clone(),Origin::Synthetic,true).unwrap();
+        let mut b=[0.5;N];b[16]=0.4979630783729242;b[30]=0.5939390425121143;b[40]=0.3293209158650963;b[50]=0.75;
+        s.samples=[Some(sample("Authored A",[0.5;N])),Some(sample("Authored B",b))];
+        let mut alt=[1.;N];alt[50]=3.;
+        s.lights=[Some(Illuminant::from_csv("Original D65",&local("MENRVA_TEST_D65_CSV")).unwrap()),
+            Some(Illuminant::from_csv("Explicit synthetic test SPD",csv_scalar("wavelength_nm,relative_spd",alt).as_bytes()).unwrap())];
+        s.observers[0]=Some(Observer::from_csv("Original CIE 1931",&local("MENRVA_TEST_CIE1931_CSV")).unwrap());
+        assert_eq!(s.lights[0].as_ref().unwrap().receipt().official(),Some(Official::D65));
+        assert_eq!(s.lights[1].as_ref().unwrap().receipt().official(),None);
+        assert_eq!(s.observers[0].as_ref().unwrap().verified_cie(),Some(Official::Cie1931));
+        let original=(s.samples.clone(),s.lights.clone(),s.observers.clone());
+        for _ in 0..3{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.hits.mismatch_header.unwrap().center();resolution_click(&ctx,&mut s,at);
+        for _ in 0..12{resolution_frame(&ctx,&mut s,vec![]);}
+        let at=s.mismatch.evaluate_rect.unwrap().center();resolution_click(&ctx,&mut s,at);
+        let p=s.mismatch.fixture_result().unwrap();
+        assert!(p.reference.cie.unwrap().de00<1e-8);
+        assert!((p.alternate.cie.unwrap().de00-3.3340899560210686).abs()<1e-8);
+        assert!((p.bands[50].reweight[0]-1.5669622511233512).abs()<1e-8);
+        assert_eq!((s.samples.clone(),s.lights.clone(),s.observers.clone()),original);
+        assert!(s.report.is_none()&&s.appearance_report.is_none()&&s.resolution.fixture_study().is_none());
     }
 
     #[test]

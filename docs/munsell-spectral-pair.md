@@ -15,7 +15,11 @@ Both reflectance files require explicit passive opaque/nonfluorescent/non-emissi
 [Spectral grid sensitivity](spectral-grid-sensitivity.md) experiment retains
 real wavelengths from this complete record, then estimates omitted rows
 inside the same endpoints without importing, replacing or authenticating
-a reconstructed spectrum. Import requirements are unchanged.
+a reconstructed spectrum. Import requirements are unchanged. The
+[Paired illuminant mismatch attribution](spectral-mismatch-attribution.md)
+keeps both admitted SPDs and the same observer, decomposing signed linear
+per-wavelength changes in within-condition mismatch without a spectral
+correction or a standardized metamerism index.
 
 ## Official datasets, optional and not bundled
 

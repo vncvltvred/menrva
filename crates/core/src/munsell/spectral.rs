@@ -13,6 +13,7 @@ use super::delta_e00;
 use crate::viewing_conditions::{Appearance, ViewingConditions, appearance_sampled_cie1931};
 
 pub mod grid_resolution;
+pub mod mismatch_attribution;
 
 pub const FIRST_NM:u16=380;
 pub const LAST_NM:u16=780;
@@ -266,28 +267,47 @@ pub fn compare_pair(a:&Reflectance,b:&Reflectance,light:&Illuminant,observer:&Ob
     compare_values(a.values(),b.values(),light,observer)
 }
 
-/// Private identical integration path for admitted reflectance pairs and
-/// the bounded holdout reconstruction of one admitted reflectance record.
-fn compare_values(a:&[f64;N],b:&[f64;N],light:&Illuminant,observer:&Observer)->Result<PairResult,Error>{
+// The identical source-weight producer serves both ordinary pair integration
+// and signed mismatch attribution. Raw weights and positive diffuser sums
+// retain the original arithmetic and wavelength/component ordering.
+struct Weighting{
+    raw:[[f64;3];N],sums:Triple,k:f64,lmax:f64,
+}
+fn weighting(light:&Illuminant,observer:&Observer)->Result<Weighting,Error>{
     // Renormalize positive relative SPD and all observer channels by common
     // maxima only to keep arithmetic bounded. Both global scales cancel in k.
     // Equal 5 nm grid spacing also cancels in the perfect-diffuser normalization.
     let lmax=light.values.iter().copied().fold(0.0_f64,f64::max);
     let cmax=observer.values.iter().flatten().copied().fold(0.0_f64,f64::max);
     if !(lmax>0.0&&cmax>0.0){return Err(Error::Normalization)}
-    let mut w=[0.0;3];let mut ra=[0.0;3];let mut rb=[0.0;3];
-    let mut max_delta=0.0_f64;let mut sum_sq=0.0;
-    for i in 0..N{
-        let s=light.values[i]/lmax;
-        for j in 0..3{
-            let weight=s*(observer.values[i][j]/cmax);
-            w[j]+=weight;ra[j]+=weight*a[i];rb[j]+=weight*b[i];
+    let mut raw=[[0.0;3];N];let mut w=[0.0;3];
+    for ((row,&value),functions) in raw.iter_mut().zip(light.values()).zip(observer.values()){
+        let s=value/lmax;
+        for ((value,sum),&c) in row.iter_mut().zip(&mut w).zip(functions){
+            let weight=s*(c/cmax);
+            *value=weight;*sum+=weight;
         }
-        let d=a[i]-b[i];max_delta=max_delta.max(d.abs());sum_sq+=d*d;
     }
-    if !w[1].is_finite()||w[1]<1e-12{return Err(Error::Normalization)}
-    let k=100.0/w[1];
-    let mut white=w.map(|n|n*k);white[1]=100.0;
+    let [_,y,_]=w;
+    if !y.is_finite()||y<1e-12{return Err(Error::Normalization)}
+    let k=100.0/y;
+    Ok(Weighting{raw,sums:w,k,lmax})
+}
+
+/// Private identical integration path for admitted reflectance pairs and
+/// the bounded holdout reconstruction of one admitted reflectance record.
+fn compare_values(a:&[f64;N],b:&[f64;N],light:&Illuminant,observer:&Observer)->Result<PairResult,Error>{
+    let table=weighting(light,observer)?;
+    let mut ra=[0.0;3];let mut rb=[0.0;3];
+    let mut max_delta=0.0_f64;let mut sum_sq=0.0;
+    for ((row,&a),&b) in table.raw.iter().zip(a).zip(b){
+        for ((ra,rb),&weight) in ra.iter_mut().zip(&mut rb).zip(row){
+            *ra+=weight*a;*rb+=weight*b;
+        }
+        let d=a-b;max_delta=max_delta.max(d.abs());sum_sq+=d*d;
+    }
+    let k=table.k;
+    let mut white=table.sums.map(|n|n*k);white[1]=100.0;
     let a=ra.map(|n|n*k);let b=rb.map(|n|n*k);
     if !white.into_iter().chain(a).chain(b).all(|n|n.is_finite()&&(0.0..=1e9).contains(&n)){return Err(Error::Normalization)}
     let delta=std::array::from_fn(|i|b[i]-a[i]);
