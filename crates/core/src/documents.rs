@@ -122,22 +122,29 @@ impl DocumentAccess for AppDocuments<'_> {
             Placing::Replace(id) => {
                 let old = local(id)?;
                 // an open one is never brought in over
-                let held = folders::unless_in_use(&old, || revision_of(&old)).ok_or_else(in_use)?;
+                let held = folders::unless_in_use(&old, || revision_of(&old))
+                    .ok_or_else(in_use)?
+                    .ok_or_else(|| DocumentError::NotFound("it isn't saved yet".into()))?;
                 (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held)))
             }
         };
         let new = folders::bring_package_named(&store, from, &into, naming).map_err(DocumentError::Failed)?;
         #[cfg(test)]
-        brought_hook::brought();
+        brought_hook::brought(&new);
         match (&old, placing) {
             (Some((old, held)), _) => {
                 // (nor one opened while the package was read, which takes seconds with a big one, or
                 // painted on and shut again meanwhile)
-                let changed = revision_of(old) != *held;
-                if changed || folders::put_over(&store, old, &new).is_none() {
-                    let _ = std::fs::remove_dir_all(&new);
-                    let why = DocumentError::Busy("it changed as the file was read".into());
-                    return Err(if changed { why } else { in_use() });
+                if folders::put_over_if(&store, old, &new, || revision_of(old).as_ref() == Some(held)).is_none() {
+                    // bring_package_named has already published this artwork. Another Gallery or
+                    // editor may own it now, even if it was closed again. Refusal is not authority
+                    // to remove it, or to remove whatever now occupies that path.
+                    self.folders.note_brought(|b| b.copies += 1);
+                    return Err(DocumentError::Retained(format!(
+                        "replacement refused: the original changed, is open, or its Gallery place could not be updated; \
+                         imported document `{}` was already published and was not removed. Review Gallery before retrying",
+                        folder_name(&new),
+                    )));
                 }
                 self.folders.note_brought(|b| b.updated += 1);
             }
@@ -154,8 +161,9 @@ impl DocumentAccess for AppDocuments<'_> {
 #[cfg(test)]
 pub(crate) mod brought_hook {
     use std::cell::RefCell;
+    use std::path::Path;
 
-    type Hook = Box<dyn FnOnce()>;
+    type Hook = Box<dyn FnOnce(&Path)>;
 
     thread_local! {
         static BROUGHT: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -166,9 +174,9 @@ pub(crate) mod brought_hook {
         BROUGHT.set(Some(hook));
     }
 
-    pub(crate) fn brought() {
+    pub(crate) fn brought(dir: &Path) {
         if let Some(hook) = BROUGHT.take() {
-            hook();
+            hook(dir);
         }
     }
 }

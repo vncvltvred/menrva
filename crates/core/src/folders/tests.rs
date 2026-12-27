@@ -918,9 +918,9 @@ fn an_artwork_painted_on_while_its_newer_package_is_read_keeps_what_was_painted(
 }
 
 /// An artwork is in use from the moment it is opened, not only once it is kept saved in its folder: a
-/// plugin's import in its place is refused, before the package is read and after, the folder left as
-/// it is and nothing left beside it. Shut, it is replaced; opened only to be read, or as it can't be
-/// opened, its folder isn't held.
+/// plugin's import in its place is refused, before the package is read and after. A late refusal
+/// leaves the already published document beside the original; an early refusal makes no copy.
+/// Shut, it is replaced; opened only to be read, or as it can't be opened, its folder isn't held.
 #[test]
 fn a_plugins_import_never_takes_the_folder_of_an_artwork_just_opened() {
     use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
@@ -940,23 +940,49 @@ fn a_plugins_import_never_takes_the_folder_of_an_artwork_just_opened() {
 
     // opened while the package was read
     let (dir, opened) = (dragon.clone(), Arc::clone(&held));
-    crate::documents::brought_hook::on_brought(Box::new(move || {
+    crate::documents::brought_hook::on_brought(Box::new(move |_| {
         *opened.lock().unwrap() = Some(open(&dir).unwrap());
     }));
+    assert!(matches!(import(), Err(DocumentError::Retained(_))));
+    assert_eq!(folders.take_brought().copies, 1);
+    // open before: no second copy
     assert!(matches!(import(), Err(DocumentError::Busy(_))));
-    // open before
-    assert!(matches!(import(), Err(DocumentError::Busy(_))));
-    assert_eq!((artworks(), artwork_colour(&dragon)), (before, [2, 2, 2, 255]));
+    assert_eq!((artworks(), artwork_colour(&dragon)), (before + 1, [2, 2, 2, 255]));
+    assert_eq!(folders.take_brought(), FolderBroughtIn::default());
     // being opened
     let opening = Opening::begin(&dragon);
     *held.lock().unwrap() = None;
     assert!(matches!(import(), Err(DocumentError::Busy(_))));
     drop(opening);
 
-    // painted on, saved and shut again while the package was read
-    crate::documents::brought_hook::on_brought(Box::new(app.painter(&dragon, [11, 12, 13, 255])));
-    assert!(matches!(import(), Err(DocumentError::Busy(_))));
-    assert_eq!((artworks(), artwork_colour(&dragon)), (before, [11, 12, 13, 255]));
+    // painted on, saved and shut again while the package was read. The incoming artwork is
+    // already visible too: actually adopt and edit it in another saved session before refusal.
+    let paint_original = app.painter(&dragon, [11, 12, 13, 255]);
+    let adopted_package = app.root.join("Adopted.procraft");
+    std::fs::write(&adopted_package, package_bytes("Adopted", [71, 72, 73, 255])).unwrap();
+    let adopted = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&adopted);
+    crate::documents::brought_hook::on_brought(Box::new(move |new| {
+        assert_eq!(artwork_colour(new), [40, 50, 60, 255]);
+        paint_original();
+        let session = CanvasSession::open_package(adopted_package.to_string_lossy().into_owned()).unwrap();
+        session.save(new.to_string_lossy().into_owned()).unwrap();
+        drop(session);
+        let open = open(new).unwrap();
+        *captured.lock().unwrap() = Some((new.to_path_buf(), open));
+    }));
+    let error = import().unwrap_err();
+    assert!(matches!(&error, DocumentError::Retained(_)));
+    let api = error.to_api();
+    assert_eq!(api.code, "retained");
+    let (kept, open_adopted) = adopted.lock().unwrap().take().unwrap();
+    assert!(api.message.contains(&folder_name(&kept)));
+    assert!(unless_in_use(&kept, || ()).is_none());
+    assert_eq!((artworks(), artwork_colour(&dragon)), (before + 2, [11, 12, 13, 255]));
+    assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
+    drop(open_adopted);
+    assert_eq!(artwork_colour(&kept), [71, 72, 73, 255]);
+    assert_eq!(artwork_name(&kept), "Adopted");
 
     // another one open, this one only read or not openable: replaced
     let _other = open(&other).unwrap();
@@ -968,7 +994,46 @@ fn a_plugins_import_never_takes_the_folder_of_an_artwork_just_opened() {
     let placed = import().unwrap();
     assert!(!dragon.exists());
     let new = Path::new(&app.store.root()).join(placed.document);
-    assert_eq!((artworks(), artwork_colour(&new)), (before, [40, 50, 60, 255]));
+    assert_eq!((artworks(), artwork_colour(&new)), (before + 2, [40, 50, 60, 255]));
+    assert_eq!(artwork_colour(&kept), [71, 72, 73, 255]);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() });
+}
+
+#[test]
+fn a_plugins_import_with_refused_gallery_order_keeps_both_published_artworks() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
+    EDITION.set(Edition::V2);
+    let app = App::new("import-order-refused", &[]);
+    let original = app.artwork("Original", [4, 5, 6, 255]);
+    let package = app.root.join("Incoming.procraft");
+    let bytes = package_bytes("Incoming", [81, 82, 83, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let root = PathBuf::from(app.store.root());
+    let id = folder_name(&original);
+    let edited_package = app.root.join("Edited.procraft");
+    std::fs::write(&edited_package, package_bytes("Edited", [91, 92, 93, 255])).unwrap();
+    crate::documents::brought_hook::on_brought(Box::new(move |new| {
+        assert_eq!(artwork_colour(new), [81, 82, 83, 255]);
+        let session = CanvasSession::open_package(edited_package.to_string_lossy().into_owned()).unwrap();
+        session.save(new.to_string_lossy().into_owned()).unwrap();
+        drop(session);
+        assert_eq!(unless_in_use(new, || ()), Some(()));
+    }));
+    let error = crate::gallery::listing_hook::with_missing(&root, original.file_name().unwrap(), || {
+        documents.import(&package, "Incoming.procraft", Placing::Replace(&id), Naming::AsItCame)
+    })
+    .unwrap_err();
+    assert!(matches!(&error, DocumentError::Retained(_)));
+    let gallery = app.gallery();
+    assert_eq!(gallery.len(), 2);
+    let (_, incoming) = gallery.iter().find(|(name, _)| name == "Edited").unwrap();
+    assert!(error.to_api().message.contains(&folder_name(incoming)));
+    assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
+    assert_eq!(artwork_colour(incoming), [91, 92, 93, 255]);
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
 }
 
 #[test]

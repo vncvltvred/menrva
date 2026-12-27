@@ -72,7 +72,7 @@ pub enum Placing<'a> {
     /// Beside document `id`, in its stack.
     Beside(&'a str),
     /// In document `id`'s place, which goes (refused while it is open, or if it changed as the file
-    /// was read).
+    /// was read). If the incoming document was already published before refusal, it is not removed.
     Replace(&'a str),
 }
 
@@ -92,6 +92,9 @@ pub enum DocumentError {
     NotFound(String),
     /// Not now: something under way on it, or it is open. Try again before long.
     Busy(String),
+    /// Replacement was refused after the incoming document was published. Review Gallery before
+    /// trying again; this is not permission to bring in another copy automatically.
+    Retained(String),
     /// Something this app can't do (a format it doesn't write, a file it doesn't read).
     Unsupported(String),
     /// Anything else (a file that doesn't read, no room): nothing was changed.
@@ -103,6 +106,7 @@ impl DocumentError {
         match self {
             DocumentError::NotFound(why) => ApiError::not_found(why.clone()),
             DocumentError::Busy(why) => ApiError::new("busy", why.clone()),
+            DocumentError::Retained(why) => ApiError::new("retained", why.clone()),
             DocumentError::Unsupported(why) => ApiError::unsupported(why.clone()),
             DocumentError::Failed(why) => ApiError::refused(why.clone()),
         }

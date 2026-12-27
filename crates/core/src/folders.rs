@@ -1442,8 +1442,19 @@ pub(crate) fn open_dir_named(id: &str) -> Option<PathBuf> {
 /// The artwork folder `new` in the place of `old`, which goes, in the gallery `store`; none, nothing
 /// done, if a session has `old` (see [`unless_in_use`]).
 pub(crate) fn put_over(store: &ArtworkStore, old: &Path, new: &Path) -> Option<()> {
+    put_over_if(store, old, new, || true)
+}
+
+/// Check the plugin's expected saved revision under the same in-use lock that guards replacing
+/// the original, rather than between a revision check and admission of a new editor.
+pub(crate) fn put_over_if(
+    store: &ArtworkStore,
+    old: &Path,
+    new: &Path,
+    still_expected: impl FnOnce() -> bool,
+) -> Option<()> {
     unless_in_use(old, || {
-        if !store.put_in_place_of(old, new) {
+        if !still_expected() || !store.put_in_place_of(old, new) {
             return None;
         }
         let _ = std::fs::remove_dir_all(old);
