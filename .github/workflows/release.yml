@@ -117,6 +117,7 @@ jobs:
           python3 packaging/android-native-symbols.py --self-test
           python3 packaging/android-elf-alignment.py --self-test
           python3 -B packaging/android-tools-test.py
+          python3 -B packaging/android-signing-test.py
           python3 -I packaging/release-inventory.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
@@ -264,15 +265,25 @@ jobs:
       - name: Release key
         env:
           KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
+          PROCRAFT_KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
+          PROCRAFT_KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ]; then
+            umask 077
             printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
-            echo "PROCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
+            # Bind the expected public certificate before Gradle can produce
+            # any APK. The password is passed only through keytool's env mode.
+            signer="$(env -u KEYSTORE_BASE64 python3 -I packaging/android-signing-verify.py certificate "$JAVA_HOME/bin/keytool" "$RUNNER_TEMP/release.p12")"
+            [[ "$signer" =~ ^[0-9a-f]{64}$ ]]
+            printf 'PROCRAFT_KEYSTORE=%s\nMENRVA_ANDROID_SIGNING_MODE=release\nMENRVA_ANDROID_SIGNER_SHA256=%s\n' \
+              "$RUNNER_TEMP/release.p12" "$signer" >>"$GITHUB_ENV"
           elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             echo "::error::No release key: a release is never signed with the debug key"
             exit 1
           else
             echo "::warning::No release key: this dry run is signed with the debug key"
+            printf 'MENRVA_ANDROID_SIGNING_MODE=debug\nMENRVA_ANDROID_SIGNER_SHA256=\n' >>"$GITHUB_ENV"
           fi
 
       - uses: gradle/actions/setup-gradle@v4
@@ -330,20 +341,13 @@ jobs:
           python3 packaging/android-elf-alignment.py --readelf "$MENRVA_ANDROID_READELF" --zipalign "$MENRVA_ANDROID_BUILD_TOOLS/zipalign" "${args[@]}" >>"$GITHUB_STEP_SUMMARY"
 
       - name: APK
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          MINI_VERSION: ${{ steps.assemble.outputs.mini_version }}
         run: |
+          set -euo pipefail
           apksigner="$MENRVA_ANDROID_BUILD_TOOLS/apksigner"
-          echo >>"$GITHUB_STEP_SUMMARY"
-          for apk in dist/*.apk; do
-            certs="$("$apksigner" verify --print-certs "$apk")"
-            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ] && grep -q "CN=Android Debug" <<<"$certs"; then
-              echo "::error::$apk is signed with the debug key"
-              exit 1
-            fi
-            {
-              echo "    $(basename "$apk")"
-              grep -E "certificate (DN|SHA-256)" <<<"$certs" | sed 's/^/      /'
-            } >>"$GITHUB_STEP_SUMMARY"
-          done
+          python3 -I packaging/android-signing-verify.py verify "$GITHUB_WORKSPACE/dist" "$apksigner" "$VERSION" "$MINI_VERSION" >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:

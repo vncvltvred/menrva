@@ -47,12 +47,8 @@ for command in ("bash ios/build-ipa.sh --edition ipad", "bash ios/build-ipa.sh -
                 "bash ios/sign-ipa.sh --edition ipad", "bash ios/sign-ipa.sh --edition mini",
                 ":app:assembleFullRelease :app:assembleMiniRelease",
                 "android-release-verify.py", "android-native-symbols.py",
-                "android-elf-alignment.py", "apksigner verify"):
-    # The actual verifier invokes "$apksigner" rather than its bare name.
-    if command == "apksigner verify":
-        assert '"$apksigner" verify' in RELEASE
-    else:
-        assert command in RELEASE, command
+                "android-elf-alignment.py", "android-signing-verify.py verify"):
+    assert command in RELEASE, command
 
 
 def executable(path, script):
