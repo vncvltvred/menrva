@@ -7,7 +7,7 @@ Version: %{package_version}
 Release: 1%{?dist}
 Summary: Painting, drawing and sketching studio
 License: MIT OR Apache-2.0
-URL: https://github.com/vncvltvred/procraft-munsell
+URL: https://github.com/vncvltvred/menrva
 Source0: menrva-%{artifact_version}-linux-%{artifact_arch}.tar.gz
 ExclusiveArch: x86_64 aarch64
 

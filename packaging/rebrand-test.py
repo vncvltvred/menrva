@@ -15,6 +15,8 @@ import xml.etree.ElementTree as ET
 
 ROOT=Path(__file__).resolve().parent.parent
 P=ROOT/'packaging'
+CANONICAL_REPO='vncvltvred/menrva'
+REPO_URL=f'https://github.com/{CANONICAL_REPO}'
 
 def read(relative): return (ROOT/relative).read_text()
 
@@ -59,6 +61,17 @@ def main():
     typ=mime.find('m:mime-type',ns)
     assert typ.get('type')=='application/x-procraft' and typ.find('m:glob',ns).get('pattern')=='*.procraft'
     assert typ.find('m:comment',ns).text=='Menrva Artwork'
+    # Installed/distribution metadata follows the canonical fork, while
+    # package and document compatibility identifiers remain independent.
+    assert re.findall(r"^url='([^']+)'$", read('packaging/linux/arch/PKGBUILD.in'), re.M)==[REPO_URL]
+    assert re.findall(r'^URL:\s*(\S+)$', read('packaging/linux/rpm/menrva.spec'), re.M)==[REPO_URL]
+    metainfo=ET.parse(P/'linux/menrva.metainfo.xml').getroot()
+    urls=[(u.get('type'),u.text) for u in metainfo.findall('url')]
+    assert urls==[('homepage',REPO_URL),('bugtracker',REPO_URL+'/issues')]
+    assert metainfo.findtext('id')=='hex.vncvltvred.menrva'
+    assert metainfo.findtext('launchable')=='hex.vncvltvred.menrva.desktop'
+    assert metainfo.findtext('provides/binary')=='menrva'
+    assert metainfo.findtext('provides/mediatype')=='application/x-procraft'
     assert '\nname: procraft\n' in read('packaging/linux/nfpm.yaml')
     plist=plistlib.loads((P/'macos/Info.plist').read_bytes())
     assert plist['CFBundleDisplayName']==plist['CFBundleName']=='Menrva'
@@ -104,7 +117,7 @@ def main():
         t=Path(tmp); script=t/'update.sh'; receipt=t/'release.json'; sums=t/'sums'; mock=t/'curl'
         shutil.copyfile(P/'nix/update.sh',script)
         mock.write_text('#!/bin/sh\n[ "$1" = -fsSL ] && [ "$2" = https://github.com/$EXPECTED_REPO/releases/download/v1.2.3/SHA256SUMS.txt ] || exit 8\ncat "$CHECKSUM_FIXTURE"\n');mock.chmod(0o755)
-        env={'PATH':str(t)+os.pathsep+os.defpath,'CHECKSUM_FIXTURE':str(sums),'EXPECTED_REPO':'vncvltvred/procraft-munsell'}
+        env={'PATH':str(t)+os.pathsep+os.defpath,'CHECKSUM_FIXTURE':str(sums),'EXPECTED_REPO':CANONICAL_REPO}
         def line(stem,arch,digit):return f'{digit*64}  {stem}-1.2.3-linux-{arch}.tar.gz\n'
         old=line('procraft','x86_64','a')+line('procraft','aarch64','b')
         new=line('menrva','x86_64','c')+line('menrva','aarch64','d')
@@ -115,7 +128,7 @@ def main():
                 assert result.returncode!=0 and receipt.read_bytes()==b'unchanged receipt',(contents,result.stdout,result.stderr)
             else:
                 assert result.returncode==0,result.stderr
-                actual=json.loads(receipt.read_text());assert actual['assetStem']==wanted and actual['version']==version and actual['repository']=='vncvltvred/procraft-munsell'
+                actual=json.loads(receipt.read_text());assert actual['assetStem']==wanted and actual['version']==version and actual['repository']==CANONICAL_REPO
                 digits=('a','b') if wanted=='procraft' else ('c','d')
                 assert actual['sha256']==dict(zip(('x86_64','aarch64'),(d*64 for d in digits)))
         check(old,'procraft');check(new,'menrva');check(old+new,'menrva')
@@ -127,10 +140,22 @@ def main():
         result=subprocess.run(['bash',str(script),'v1.2.3','bearcraft-studios/procraft'],env=upstream_env,capture_output=True,text=True)
         assert result.returncode==0,result.stderr
         assert json.loads(receipt.read_text())['repository']=='bearcraft-studios/procraft'
+        # A deliberate historical feed override still chooses its exact
+        # repository; a positional canonical repository takes precedence.
+        override=dict(upstream_env,MENRVA_RELEASE_REPOSITORY='bearcraft-studios/procraft')
+        receipt.write_bytes(b'unchanged receipt')
+        result=subprocess.run(['bash',str(script),'v1.2.3'],env=override,capture_output=True,text=True)
+        assert result.returncode==0,result.stderr
+        assert json.loads(receipt.read_text())['repository']=='bearcraft-studios/procraft'
+        receipt.write_bytes(b'unchanged receipt')
+        result=subprocess.run(['bash',str(script),'v1.2.3',CANONICAL_REPO],
+                              env=dict(override,EXPECTED_REPO=CANONICAL_REPO),capture_output=True,text=True)
+        assert result.returncode==0,result.stderr
+        assert json.loads(receipt.read_text())['repository']==CANONICAL_REPO
         receipt.write_bytes(b'unchanged receipt')
         result=subprocess.run(['bash',str(script),'v1.2.3','../bad/repo'],env=env,capture_output=True,text=True)
         assert result.returncode!=0 and receipt.read_bytes()==b'unchanged receipt'
 
-    print('Menrva packaging identity: 21 assets, preserved format/install/signing owners, 9 isolated Nix checksum/repository cases passed.')
+    print('Menrva packaging identity: 21 assets, preserved format/install/signing owners, 11 isolated Nix checksum/repository cases passed.')
 
 if __name__=='__main__':main()

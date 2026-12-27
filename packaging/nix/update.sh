@@ -3,13 +3,15 @@
 # the release's SHA256SUMS.txt. Run it once the release is published, then commit release.json.
 # Needs Bash, curl and standard GNU coreutils, no Nix.
 #
-# Usage: packaging/nix/update.sh <tag>      (v0.0.9-beta)
+# Usage: packaging/nix/update.sh <tag> [owner/repo]    (v1.2.3-beta)
+# Defaults to the current Menrva repository. An explicit repository (or the
+# MENRVA_RELEASE_REPOSITORY environment override) still supports historical releases.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TAG="${1:?usage: update.sh <tag of a release, such as v0.0.9-beta>}"
+TAG="${1:?usage: update.sh <tag of a release, such as v1.2.3-beta> [owner/repo]}"
 [[ "$TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z.-]{0,127}$ ]] || { echo 'invalid release tag' >&2; exit 2; }
 VERSION="${TAG#v}"
-REPO="${2:-${MENRVA_RELEASE_REPOSITORY:-vncvltvred/procraft-munsell}}"
+REPO="${2:-${MENRVA_RELEASE_REPOSITORY:-vncvltvred/menrva}}"
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || { echo 'invalid release repository' >&2; exit 2; }
 SUMS="$(curl -fsSL "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt")"
 
