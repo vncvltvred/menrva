@@ -2559,7 +2559,14 @@ impl Interface {
                     crate::files::no_room_later(session);
                 }
                 match inserted {
-                    Inserted::Frames { assist: true, .. } => _ = session.set_animation_assist(true),
+                    Inserted::Frames { added, assist, partial, .. } => {
+                        if assist {
+                            let _ = session.set_animation_assist(true);
+                        }
+                        if partial {
+                            crate::files::tell_later(tr("Video import incomplete"), &partial_video_notice(added));
+                        }
+                    }
                     Inserted::Failed(what) => crate::files::tell_later(tr("Can't insert it"), tr(what)),
                     _ => {}
                 }
@@ -2589,12 +2596,14 @@ impl Interface {
                     }
                 }
                 Inserted::Picture(false) => crate::files::no_room(session),
-                Inserted::Frames { added, full, assist } => {
+                Inserted::Frames { added, full, assist, partial } => {
                     if assist {
                         self.animation.reset(session);
                         session.set_animation_assist(true);
                     }
-                    if added > 0 {
+                    if partial {
+                        crate::files::tell(tr("Video import incomplete"), &partial_video_notice(added));
+                    } else if added > 0 {
                         self.overlays.done(tr("Frames saved to timeline"), false);
                     }
                     if full {
@@ -5144,10 +5153,58 @@ enum Inserted {
     /// A picture on a layer of its own (to transform), or none for want of room.
     Picture(bool),
     /// Frames each on a layer of its own (a moving picture's or a video's): how many, whether the
-    /// canvas ran out of room, and whether Animation Assist comes on with them.
-    Frames { added: u32, full: bool, assist: bool },
+    /// canvas ran out of room, whether Animation Assist comes on, and whether an actual video
+    /// decoder failure stopped the stream after some editable layers were already added.
+    Frames { added: u32, full: bool, assist: bool, partial: bool },
     /// It couldn't be read.
     Failed(&'static str),
+}
+
+fn partial_video_notice(added: u32) -> String {
+    trf(
+        "{0} frames were added before the video could no longer be read. Those frames have been kept; the remaining video was not imported.",
+        &[("0", &added)],
+    )
+}
+
+/// Insert the decoder's actual ordered frames as native layers. A decoder
+/// terminal failure does not erase an already-accepted editable prefix or
+/// report it as a complete video import. Deliberate layer/capacity stopping
+/// still returns Ok from the reader and is a distinct result.
+fn read_video_insert(
+    session: &CanvasSession,
+    private: bool,
+    read_frames: impl FnOnce(&mut dyn FnMut(Vec<u8>, u32, u32, f64) -> bool) -> Result<u32, String>,
+) -> Inserted {
+    let settings = session.animation_settings();
+    let fps = f64::from(settings.as_ref().map_or(VIDEO_FPS, |a| a.fps).clamp(1, 60));
+    let (mut added, mut full, mut start) = (0u32, false, None);
+    let read = read_frames(&mut |rgba, width, height, at| {
+        // Its time from the first frame's (a video may start late); the
+        // frames due nearer it than the next one's take it.
+        let at = at - *start.get_or_insert(at);
+        while !full && added < MOST_VIDEO_FRAMES && at + 0.5 / fps + 1e-3 >= f64::from(added) / fps {
+            let image = menrva_core::ThumbnailImage { width, height, rgba: rgba.clone() };
+            if session.insert_frame(image, private).is_some() {
+                added += 1;
+            } else {
+                full = true;
+            }
+        }
+        !full && added < MOST_VIDEO_FRAMES
+    });
+    match (added, read) {
+        (0, Ok(_)) if full => Inserted::Frames { added: 0, full: true, assist: false, partial: false },
+        (0, Err(e)) if e == crate::video::NO_FFMPEG => Inserted::Failed(crate::video::NO_FFMPEG),
+        (0, _) => Inserted::Failed(message!("This video can't be opened.")),
+        (_, result) => {
+            let partial = result.is_err();
+            if let Err(e) = result {
+                log::warn!("video import stopped after {added} inserted frames: {e}");
+            }
+            Inserted::Frames { added, full, assist: settings.is_none_or(|a| a.pages), partial }
+        }
+    }
 }
 
 /// The file at `path` brought onto the canvas (private layers, if `private`): a video's frames
@@ -5157,36 +5214,14 @@ enum Inserted {
 fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -> Inserted {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if VIDEOS.contains(&extension.as_str()) {
-        let settings = session.animation_settings();
-        let fps = f64::from(settings.as_ref().map_or(VIDEO_FPS, |a| a.fps).clamp(1, 60));
-        let (mut added, mut full, mut start) = (0u32, false, None);
-        let read = crate::video::read_frames(path, |rgba, width, height, at| {
-            // its time from the first frame's (a video may start late); the frames falling due
-            // nearer it than the next one's take it
-            let at = at - *start.get_or_insert(at);
-            while !full && added < MOST_VIDEO_FRAMES && at + 0.5 / fps + 1e-3 >= f64::from(added) / fps {
-                let image = menrva_core::ThumbnailImage { width, height, rgba: rgba.to_vec() };
-                if session.insert_frame(image, private).is_some() {
-                    added += 1;
-                } else {
-                    full = true;
-                }
-            }
-            !full && added < MOST_VIDEO_FRAMES
-        });
-        return match (added, read) {
-            (0, Ok(_)) if full => Inserted::Frames { added: 0, full: true, assist: false },
-            (0, Err(e)) if e == crate::video::NO_FFMPEG => Inserted::Failed(crate::video::NO_FFMPEG),
-            (0, _) => Inserted::Failed(message!("This video can't be opened.")),
-            _ => Inserted::Frames { added, full, assist: settings.is_none_or(|a| a.pages) },
-        };
+        return read_video_insert(session, private, |each| crate::video::read_frames(path, each));
     }
     let Ok(bytes) = std::fs::read(path) else { return Inserted::Failed(message!("This picture can't be opened.")) };
     if let Some(done) = session.insert_gif_frames(bytes.clone(), private) {
         if done.added == 0 && !done.full {
             return Inserted::Failed(message!("This picture can't be opened."));
         }
-        return Inserted::Frames { added: done.added, full: done.full, assist: false };
+        return Inserted::Frames { added: done.added, full: done.full, assist: false, partial: false };
     }
     match menrva_core::read_upright(&bytes) {
         Ok(picture) => {
@@ -5270,6 +5305,38 @@ mod tests {
     use winit::event::{DeviceId, ElementState, Force, MouseButton, Touch, TouchPhase, WindowEvent};
 
     use super::*;
+
+    #[test]
+    fn native_video_partial_insert_preserves_real_private_layers_and_reports_failure() {
+        let s = CanvasSession::new(8, 8);
+        assert!(s.prepare_offscreen(), "actual native GPU required for the partial insert witness");
+        let red = [255, 0, 0, 255].repeat(64);
+        let blue = [0, 0, 255, 255].repeat(64);
+        let result = read_video_insert(&s, true, |each| {
+            assert!(each(red.clone(), 8, 8, 0.0));
+            assert!(each(blue.clone(), 8, 8, 1.0 / f64::from(VIDEO_FPS)));
+            Err("actual decoder failed after two frames (controlled receipt)".into())
+        });
+        assert!(matches!(result, Inserted::Frames { added: 2, full: false, assist: true, partial: true }));
+        let kept: Vec<_> =
+            s.layers().into_iter().filter(|l| l.private).map(|l| s.copy_layer_contents(l.id).unwrap().rgba).collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&red) && kept.contains(&blue), "native accepted prefix remains editable and private");
+        assert!(partial_video_notice(2).contains("2"));
+        let clean = CanvasSession::new(8, 8);
+        assert!(clean.prepare_offscreen());
+        let normal = read_video_insert(&clean, false, |each| {
+            assert!(each(red, 8, 8, 0.0));
+            Ok(1)
+        });
+        assert!(matches!(normal, Inserted::Frames { added: 1, full: false, partial: false, .. }));
+        let empty = CanvasSession::new(8, 8);
+        assert!(empty.prepare_offscreen());
+        assert!(matches!(
+            read_video_insert(&empty, false, |_| Err("decoder failed before any frame".into())),
+            Inserted::Failed(_)
+        ));
+    }
 
     /// The interface over a canvas in a window (a pixel a point), its input handed on as the app's
     /// window hands it on: a touch to egui (the first one down its pointer as well, as egui-winit
