@@ -6,7 +6,10 @@ python3 packaging/linux/rpm/build.py --version 1.2.3 --arch x86_64 \
   --archive menrva-1.2.3-linux-x86_64.tar.gz --checksums SHA256SUMS.txt --out rpms
 ```
 `--check` validates metadata and payload without compiling or installing.
-The main app and optional same-version WebKit adapter are separate packages;
+Before the build, RPM's spec query resolves the exact native distribution release
+suffix, and before output publication both binary headers and standard filenames
+must match that version, release and architecture. Unexpected or incomplete pairs
+are refused. The main app and optional same-version WebKit adapter are separate packages;
 restart Menrva after installing the adapter. The RPM owns neither the historical
 `procraft` executable nor its old desktop file. Existing artwork format remains.
 The explicit runtime SONAME/file dependencies complement RPM's native automatic

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Offline input admission; cannot certify a native RPM transaction."""
-import importlib.util, io, tarfile, tempfile
+"""Offline input and output admission; cannot certify a native RPM transaction."""
+import importlib.util, io, subprocess, sys, tarfile, tempfile
 from pathlib import Path
+from unittest.mock import patch
 spec=importlib.util.spec_from_file_location("build",Path(__file__).with_name("build.py"))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
@@ -42,3 +43,123 @@ with tempfile.TemporaryDirectory() as temp:
         except ValueError:pass
         else:raise AssertionError(args)
     print("RPM input admission: archive digest, version, architecture, duplicate, traversal, required paths and symlinks checked.")
+
+    # Model RPM's documented header query format, not fabricated RPM archives.
+    # Exercise the actual preflight, build invocation, complete-pair verification
+    # and output publication code with an offline producer and synthetic files.
+    create()
+    sums.write_text(m.digest(archive)+"  "+archive.name+"\n")
+    v=m.version_info(version)
+    query_format=r"%{NAME}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"
+    def row(name, release, arch="x86_64", ver=v):
+        return (name, ver, release, arch)
+    def encode(*rows):
+        return "".join("\t".join(fields)+"\n" for fields in rows)
+    def pair(release, arch="x86_64"):
+        return [row(name, release, arch) for name in ("menrva", "menrva-webview")]
+    def artifact(fields, filename=None):
+        name, ver, rel, arch=fields
+        return (filename or f"{name}-{ver}-{rel}.{arch}.rpm", encode(fields))
+    def attempt(label, expected, produced, success=False, preflight_failure=False):
+        out=t/label
+        options=None
+        built=False
+        spec_path=str(Path(m.__file__).with_name("menrva.spec"))
+        def query(command, **kwargs):
+            nonlocal options
+            assert kwargs == {"text": True}
+            if command[0]=="rpmspec":
+                assert options is None and not built
+                assert command[:5]==["rpmspec","-q","--rpms","--qf",query_format]
+                assert command[-1]==spec_path
+                options=command[5:-1]
+                assert options[:3]==["--target","x86_64","--define"]
+                assert options[3].startswith("_topdir ")
+                assert options[4:]==["--define",f"artifact_version {version}","--define",
+                                     "artifact_arch x86_64","--define",f"package_version {v}"]
+                if isinstance(expected,Exception): raise expected
+                return expected
+            assert built and command[:4]==["rpm","-qp","--qf",query_format]
+            result=dict(produced)[Path(command[-1]).name]
+            if isinstance(result,Exception): raise result
+            return result
+        def build(command, **kwargs):
+            nonlocal built
+            assert not built and options is not None and kwargs=={"check":True}
+            assert command==["rpmbuild","-bb",*options,spec_path]
+            rpms=Path(options[3][len("_topdir "):])/"RPMS"/"x86_64"
+            rpms.mkdir()
+            for filename,_ in produced:
+                (rpms/filename).write_bytes(filename.encode())
+            built=True
+        argv=["build.py","--version",version,"--arch","x86_64","--archive",str(archive),
+              "--checksums",str(sums),"--out",str(out)]
+        with patch.object(sys,"argv",argv), patch.object(m.platform,"machine",return_value="x86_64"), \
+             patch.object(m.subprocess,"check_output",side_effect=query), \
+             patch.object(m.subprocess,"run",side_effect=build):
+            try:
+                m.main()
+            except (ValueError, subprocess.CalledProcessError):
+                assert not success,label
+                assert built == (not preflight_failure),label
+                assert out.is_dir() and not list(out.iterdir()),label
+            else:
+                assert success and built,label
+                assert {p.name for p in out.iterdir()}=={name for name,_ in produced},label
+                assert all((out/name).read_bytes()==name.encode() for name,_ in produced),label
+    argv=["build.py","--version",version,"--arch","x86_64","--archive",str(archive),
+          "--checksums",str(sums),"--check"]
+    with patch.object(sys,"argv",argv), patch.object(m.subprocess,"check_output") as query, \
+         patch.object(m.subprocess,"run") as build:
+        m.main()
+        query.assert_not_called(); build.assert_not_called()
+    cases=0
+    for rel in ("1", "1.fc43", "1.lp156"):
+        fields=pair(rel)
+        attempt("good-"+rel,encode(*fields),[artifact(x) for x in fields],success=True)
+        cases+=1
+    fields=pair("1.fc43"); expected=encode(*fields); good=[artifact(x) for x in fields]
+    for label, produced in {
+        "wrong-release-both":[artifact(x) for x in pair("999.fc43")],
+        "wrong-release-webview":[good[0],artifact(row("menrva-webview","1.fc42"))],
+        "wrong-basename":[good[0],artifact(fields[1],"unexpected.rpm")],
+        "wrong-release-filename":[good[0],artifact(fields[1],"menrva-webview-"+v+"-1.fc42.x86_64.rpm")],
+        "wrong-arch":[good[0],artifact(row("menrva-webview","1.fc43","aarch64"))],
+        "wrong-version":[good[0],artifact(row("menrva-webview","1.fc43",ver="1.2.2"))],
+        "foreign-name":[good[0],artifact(row("foreign","1.fc43"))],
+        "duplicate-header":[good[0],artifact(fields[0],"second.rpm")],
+        "incomplete":good[:1],
+        "extra":good+[artifact(row("foreign","1.fc43"))],
+        "empty-header":[good[0],(good[1][0],"")],
+        "malformed-header":[good[0],(good[1][0],"menrva-webview\t1.2.3\n")],
+        "multiple-headers":[good[0],(good[1][0],expected)],
+        "failed-query":[good[0],(good[1][0],subprocess.CalledProcessError(1,"rpm"))],
+    }.items():
+        attempt(label,expected,produced)
+        cases+=1
+    for label, invalid in {
+        "spec-mismatched-release":encode(fields[0],row("menrva-webview","1.fc42")),
+        "spec-bad-release":encode(*pair("../bad")),
+        "spec-wrong-arch":encode(*pair("1.fc43","aarch64")),
+        "spec-wrong-version":encode(fields[0],row("menrva-webview","1.fc43",ver="1.2.2")),
+        "spec-duplicate":encode(fields[0],fields[0]),
+        "spec-incomplete":encode(fields[0]),
+        "spec-extra":encode(*fields,row("foreign","1.fc43")),
+        "spec-malformed":"not a header\n",
+        "spec-empty":"",
+        "spec-query-failed":subprocess.CalledProcessError(1,"rpmspec"),
+    }.items():
+        attempt(label,invalid,good,preflight_failure=True)
+        cases+=1
+    # Exercise the other supported native target's exact architecture and
+    # expected basename without pretending the x86 fixture is an ARM RPM.
+    arm=pair("1","aarch64")
+    options=["--target","aarch64"]
+    spec_path=Path(m.__file__).with_name("menrva.spec")
+    with patch.object(m.subprocess,"check_output",return_value=encode(*arm)) as query:
+        assert m.expected_release(spec_path,options,v,"aarch64")=="1"
+        query.assert_called_once_with(["rpmspec","-q","--rpms","--qf",query_format,*options,str(spec_path)],text=True)
+    arm_files=[Path(artifact(x)[0]) for x in arm]
+    with patch.object(m.subprocess,"check_output",side_effect=[encode(x) for x in arm]):
+        m.verify_rpm_pair(arm_files,v,"1","aarch64")
+    print(f"RPM output admission: {cases} mocked producer/receipt cases and aarch64 query/name controls passed.")
