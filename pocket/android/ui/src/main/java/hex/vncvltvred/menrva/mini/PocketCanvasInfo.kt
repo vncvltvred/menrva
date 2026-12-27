@@ -16,27 +16,36 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +69,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -268,6 +278,55 @@ val InfoDark = InfoColors(
     signLine = Color(0xFF494949), signInk = Color(0xFF4E4E4E), button = Color(0xFF1A1A1A),
 )
 
+/** The rail scrolls independently of the page, within the current unobscured window. */
+@Composable
+internal fun CanvasInfoRail(
+    k: InfoColors,
+    page: InfoPage,
+    onPage: (InfoPage) -> Unit,
+    insets: WindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical),
+) {
+    val c = LocalPocketColors.current
+    val scroll = rememberScrollState()
+    val requesters = remember { InfoPage.entries.map { BringIntoViewRequester() } }
+    Box(Modifier.width(InfoSize.RailWidth).fillMaxHeight().background(k.rail).windowInsetsPadding(insets)) {
+        // Reaching the selected page after a resize must not reset the user's ordinary rail scroll.
+        LaunchedEffect(page, scroll.viewportSize) {
+            if (scroll.viewportSize > 0) requesters[page.ordinal].bringIntoView()
+        }
+        Box(Modifier.fillMaxSize().verticalScroll(scroll).selectableGroup()) {
+            Box(Modifier.fillMaxWidth().height(infoCellTop(InfoPage.entries.lastIndex, 0.dp) + InfoSize.CellHeight)) {
+                InfoPage.entries.forEachIndexed { i, p ->
+                    val chosen = p == page
+                    val (glyph, side) = INFO_GLYPHS[i]
+                    Box(
+                        Modifier.offset(InfoSize.CellX, infoCellTop(i, 0.dp)).size(InfoSize.CellWidth, InfoSize.CellHeight)
+                            .bringIntoViewRequester(requesters[i]).selectable(selected = chosen, role = Role.Tab, onClick = { onPage(p) }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (chosen) Box(Modifier.size(InfoSize.Chosen).clip(CircleShape).background(c.accent))
+                        Icon(glyph, p.label, Modifier.requiredSize(side), tint = if (chosen) c.onAccent else k.railIdle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The page's own scrolling region, leaving the header, rail and covered bottom outside it. */
+@Composable
+internal fun CanvasInfoRowsViewport(
+    safeTop: Dp,
+    bottomInsets: WindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().padding(start = InfoSize.RowsX, end = InfoSize.RowsEnd, top = safeTop + InfoSize.RowsTop - 8.dp)
+            .windowInsetsPadding(bottomInsets).verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 40.dp),
+        content = content,
+    )
+}
+
 /**
  * Canvas information (Actions › Canvas), over the whole screen: the rail of six pages at the left,
  * the artwork's name and Cancel and Done at the top, and the page. Done keeps the name, the
@@ -336,18 +395,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
     BoxWithConstraints(Modifier.fillMaxSize().background(k.page).pointerInput(Unit) { detectTapGestures { } }) {
         val safeTop = WindowInsets.safeDrawing.asPaddingValues().calculateTopPadding()
         // the rail of pages
-        Box(Modifier.width(InfoSize.RailWidth).fillMaxHeight().background(k.rail))
-        InfoPage.entries.forEachIndexed { i, p ->
-            val chosen = p == page
-            val (glyph, side) = INFO_GLYPHS[i]
-            Box(
-                Modifier.offset(InfoSize.CellX, infoCellTop(i, safeTop)).size(InfoSize.CellWidth, InfoSize.CellHeight).clickable { choosePage(p) },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (chosen) Box(Modifier.size(InfoSize.Chosen).clip(CircleShape).background(c.accent))
-                Icon(glyph, p.label, Modifier.requiredSize(side), tint = if (chosen) c.onAccent else k.railIdle)
-            }
-        }
+        CanvasInfoRail(k, page, ::choosePage)
         // the name; Import (the colour profile page's) and Cancel in a white capsule, and Done
         val (importX, cancelX, doneX) = infoButtonsX(maxWidth)
         val capsuleX = if (page == InfoPage.Profile) importX else cancelX
@@ -381,11 +429,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
             }
         }
         // the page
-        val rowsWidth = maxWidth - InfoSize.RowsX - InfoSize.RowsEnd
-        Column(
-            Modifier.offset(InfoSize.RowsX, safeTop + InfoSize.RowsTop - 8.dp).width(rowsWidth).height(maxHeight - safeTop - InfoSize.RowsTop + 8.dp)
-                .verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 40.dp),
-        ) {
+        CanvasInfoRowsViewport(safeTop) {
             when (page) {
                 InfoPage.About -> AboutPage(k, info.createdMs.toLong(), dir, photo, author.text, author::change, {
                     runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
