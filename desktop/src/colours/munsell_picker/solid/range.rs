@@ -2,7 +2,7 @@
 //! working-color key. Inspired by Munsell's single-attribute studies and
 //! Long/Luke's color-control discussion, not copied charts or prescriptions
 //! of harmony. Constraints guide selection; they never lock the brush.
-mod substitute;
+use super::super::outline;
 use super::{Action, FOOTER, control, describe, of_hex, srgb};
 use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
@@ -16,6 +16,7 @@ use menrva_core::{
     },
     tr,
 };
+mod substitute;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Pane {
@@ -46,6 +47,10 @@ pub(super) struct RangeState {
     #[cfg(test)]
     pin_rect: Rect,
     #[cfg(test)]
+    pin_tiles: Vec<(usize, Rect)>,
+    #[cfg(test)]
+    remove_rect: Rect,
+    #[cfg(test)]
     save_rect: Rect,
 }
 impl Default for RangeState {
@@ -70,6 +75,10 @@ impl Default for RangeState {
             apply_rect: Rect::NOTHING,
             #[cfg(test)]
             pin_rect: Rect::NOTHING,
+            #[cfg(test)]
+            pin_tiles: Vec::new(),
+            #[cfg(test)]
+            remove_rect: Rect::NOTHING,
             #[cfg(test)]
             save_rect: Rect::NOTHING,
         }
@@ -551,10 +560,22 @@ impl RangeState {
         #[cfg(test)]
         {
             self.pin_rect = pin;
+            self.pin_tiles.clear();
         }
-        let name =
-            candidate.and_then(|i| chips().get(i)).map_or_else(|| tr("No staged sample").to_owned(), |c| notation(c));
-        label(ui, Rect::from_min_max(top.min, pos2(pin.left() - 2., top.bottom())), &name, Weight::Medium);
+        let staged = candidate.and_then(|i| chips().get(i));
+        let name = staged.map_or_else(
+            || tr("No staged sample").to_owned(),
+            |c| {
+                let name = format!("{}: {}", tr("Candidate"), notation(c));
+                if c.in_gamut { name } else { format!("{name} · {}", tr("Outside sRGB")) }
+            },
+        );
+        let staged_label = Rect::from_min_max(top.min, pos2(pin.left() - 2., top.bottom()));
+        label(ui, staged_label, &name, Weight::Medium);
+        if let Some(c) = staged {
+            ui.interact(staged_label, base.with("pinned candidate detail"), Sense::hover())
+                .on_hover_text(describe(c, &notation(c)));
+        }
         if control(ui, pin, base.with("pin sample"), tr("Pin staged"), false, eligible).clicked()
             && let Some(i) = candidate
         {
@@ -573,58 +594,81 @@ impl RangeState {
                 pos2(grid.left() + (n % 6) as f32 * tile_w, grid.top() + (n / 6) as f32 * 31.),
                 vec2(tile_w - 2., 29.),
             );
+            #[cfg(test)]
+            self.pin_tiles.push((id, r));
             let color = Rect::from_min_size(r.min, vec2(r.width(), 19.));
+            let staged = candidate == Some(id);
+            let removal = self.cursor == Some(n);
+            let inside = self.accepted.admits(c);
+            let name = notation(c);
+            let mut detail = format!(
+                "{} {} · {} · {}",
+                tr("Pinned"),
+                n + 1,
+                describe(c, &name),
+                if inside { tr("Inside key") } else { tr("Outside current key") }
+            );
+            if staged {
+                detail.push_str(&format!(" · {}", tr("Candidate")));
+            }
+            if removal {
+                detail.push_str(&format!(" · {} {name}", tr("Remove")));
+                ui.painter().rect_filled(r, 2., ui.visuals().selection.bg_fill.gamma_multiply(0.28));
+            }
+            // Source identity is stable even if an earlier pin is removed.
+            // The selected metadata represents the independent removal cursor.
+            let response = ui.interact(r, base.with(("pinned", id)), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, removal, &detail));
+            if response.clicked() {
+                self.cursor = Some(n);
+                action = Action::Pick(id);
+                response.request_focus();
+            }
             ui.painter().rect_filled(color, 2., srgb(of_hex(c.rgb)));
-            if !self.accepted.admits(c) {
+            if !inside {
                 ui.painter().line_segment([color.left_bottom(), color.right_top()], Stroke::new(1.5, Color32::WHITE));
             }
-            if self.cursor == Some(n) || candidate == Some(id) {
-                ui.painter().rect_stroke(color, 2., Stroke::new(2., Color32::WHITE), StrokeKind::Inside);
+            if staged {
+                // Staged sample: the swatch alone has a contrast-safe ring.
+                outline(ui, color);
             }
+            if response.has_focus() {
+                // Focus: the whole tile, including its caption, has a ring.
+                outline(ui, r);
+            }
+            let caption = if removal { format!("› {name}") } else { name };
             text_in(
                 ui.painter(),
                 pos2(r.center().x, r.bottom() - 4.),
                 Align2::CENTER_CENTER,
-                &notation(c),
+                &caption,
                 8.6,
-                Weight::Regular,
+                if removal { Weight::Medium } else { Weight::Regular },
                 ink,
                 r.width(),
             );
-            let response = ui.interact(r, base.with(("pinned", n)), Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Button, true, self.cursor == Some(n), &notation(c))
-            });
-            if response.clicked() {
-                self.cursor = Some(n);
-                action = Action::Pick(id);
-            }
-            response.on_hover_text(format!(
-                "{} · {}",
-                describe(c, &notation(c)),
-                if self.accepted.admits(c) { tr("Inside key") } else { tr("Outside current key") }
-            ));
+            response.on_hover_text(detail);
         }
         let row = Rect::from_min_size(pos2(body.left(), grid.bottom() + 1.), vec2(body.width(), 24.));
         let w = row.width() / 3.;
         let button = |i: usize| {
             Rect::from_min_size(pos2(row.left() + i as f32 * w, row.top()), vec2((w - 1.).max(1.), row.height()))
         };
-        if control(
-            ui,
-            button(0),
-            base.with("remove pin"),
-            tr("Remove"),
-            false,
-            self.cursor.is_some_and(|n| self.pins.get(n).is_some()),
-        )
-        .clicked()
+        let removal = self.cursor.and_then(|n| self.pins.get(n)).and_then(|&id| chips().get(id));
+        let remove_name =
+            removal.map_or_else(|| tr("Remove").to_owned(), |c| format!("{} {}", tr("Remove"), notation(c)));
+        #[cfg(test)]
         {
-            if let Some(n) = self.cursor.filter(|&n| self.pins.get(n).is_some()) {
-                self.pins.remove(n);
-                self.cursor = None;
-                self.status = None;
-            }
+            self.remove_rect = button(0);
+        }
+        let response = control(ui, button(0), base.with("remove pin"), &remove_name, false, removal.is_some());
+        let response = if let Some(c) = removal { response.on_hover_text(describe(c, &notation(c))) } else { response };
+        if response.clicked()
+            && let Some(n) = self.cursor.filter(|&n| self.pins.get(n).is_some())
+        {
+            self.pins.remove(n);
+            self.cursor = None;
+            self.status = None;
         }
         if control(ui, button(1), base.with("clear pins"), tr("Clear pins"), false, !self.pins.is_empty()).clicked() {
             self.pins.clear();
@@ -890,6 +934,303 @@ mod tests {
         let oog = menrva_core::munsell::lookup_notation("7.5PB 1/38").unwrap();
         assert!(!picker.solid.range.pin_sample(oog));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn munsell_range_native_pin_cursor_focus_and_context_preserve_exact_owner() {
+        use egui::{FullOutput, Shape, output::OutputEvent};
+        use menrva_core::munsell::lookup_notation;
+        fn text_at(shape: &Shape, words: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.),
+                Shape::Vec(children) => children.iter().find_map(|s| text_at(s, words)),
+                _ => None,
+            }
+        }
+        fn visible_text(out: &FullOutput, words: &str) -> Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|s| text_at(&s.shape, words).filter(|at| s.clip_rect.contains(*at)))
+                .unwrap_or_else(|| panic!("missing actual visible label {words}"))
+        }
+        fn stroke_at(shape: &Shape, rect: Rect, stroke: Stroke) -> bool {
+            match shape {
+                Shape::Rect(r) => r.rect == rect && r.stroke == stroke,
+                Shape::Vec(children) => children.iter().any(|s| stroke_at(s, rect, stroke)),
+                _ => false,
+            }
+        }
+        fn ground_pair(out: &FullOutput, a: usize, b: usize, candidate: usize) {
+            for (side, id) in [(tr("A ground"), a), (tr("B ground"), b)] {
+                let chip = &chips()[id];
+                visible_text(out, &format!("{side}: {} · #{:06X}", notation(chip), chip.rgb));
+            }
+            visible_text(out, tr("Candidate center is a clipped sRGB preview."));
+            fn circles(shape: &Shape, clip: Rect, values: &mut Vec<(Pos2, f32, Color32)>) {
+                match shape {
+                    Shape::Circle(c) if clip.contains(c.center) => values.push((c.center, c.radius, c.fill)),
+                    Shape::Vec(children) => children.iter().for_each(|s| circles(s, clip, values)),
+                    _ => {}
+                }
+            }
+            let mut values = Vec::new();
+            for s in &out.shapes {
+                circles(&s.shape, s.clip_rect, &mut values);
+            }
+            let center_rgb = srgb(of_hex(chips()[candidate].rgb));
+            let mut centers = Vec::new();
+            for id in [a, b] {
+                let outer = srgb(of_hex(chips()[id].rgb));
+                let mut matching: Vec<_> = values
+                    .iter()
+                    .filter_map(|&(at, radius, fill)| {
+                        (radius >= 26.
+                            && fill == outer
+                            && !centers.contains(&at)
+                            && values
+                                .iter()
+                                .any(|&(p, r, c)| p == at && c == center_rgb && (r / radius - 0.44).abs() < 1e-5))
+                        .then_some(at)
+                    })
+                    .collect();
+                matching.sort_by(|a, b| a.x.total_cmp(&b.x));
+                centers.push(*matching.first().expect("actual unchanged clipped center and chosen ground fill"));
+            }
+            assert!(centers[0].x < centers[1].x);
+        }
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let file = std::env::temp_dir().join(format!(
+            "menrva-pins-cursor-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        let before = palettes.list();
+        let default = palettes.default_palette();
+        let rgb = 0x35547B;
+        let c2 = lookup_notation("5R 5/2").unwrap();
+        let c4 = lookup_notation("5R 5/4").unwrap();
+        let oog = lookup_notation("5GY 1/4").unwrap();
+        let n5 = lookup_notation("N5").unwrap();
+        assert!(chips()[c2].in_gamut && chips()[c4].in_gamut && !chips()[oog].in_gamut);
+        assert_eq!(
+            [chips()[c2].rgb, chips()[c4].rgb, chips()[oog].rgb, chips()[n5].rgb],
+            [0x8A7573, 0x9B6E6C, 0x102100, 0x797979]
+        );
+        let rect = Rect::from_min_size(pos2(16., 16.), vec2(350., 620.));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(500., 720.));
+        let mut picker = MunsellPicker::default();
+        picker.sync(rgb);
+        picker.open_solid();
+        let mut time = 0.;
+        let mut run = |p: &mut MunsellPicker, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut selected = None;
+            let mut output = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    selected = p.show(ui, rect, rgb, palettes.as_ref())
+                });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            assert_eq!(selected, None, "no ordinary Use color or clipped-preview consent was activated");
+            assert_eq!(p.current, Some(rgb));
+            output
+        };
+        let ptr = |at: Pos2, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        let click =
+            |p: &mut MunsellPicker, at: Pos2, run: &mut dyn FnMut(&mut MunsellPicker, Vec<Event>) -> FullOutput| {
+                run(p, ptr(at, true));
+                run(p, ptr(at, false));
+                run(p, vec![])
+            };
+        let top = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 12.5);
+        let lower = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 39.5);
+        let tile_color = |r: Rect| Rect::from_min_size(r.min, vec2(r.width(), 19.));
+        for _ in 0..3 {
+            run(&mut picker, vec![]);
+        }
+        click(&mut picker, top(4), &mut run);
+        assert_eq!(picker.solid.view, View::Range);
+        let at = ray_rect(picker.solid.range.chart, 1, 50).center();
+        click(&mut picker, at, &mut run);
+        let at = strip_rect(picker.solid.range.strip, 2).center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.candidate, Some(c2));
+        click(&mut picker, lower(4), &mut run);
+        let at = picker.solid.range.pin_rect.center();
+        click(&mut picker, at, &mut run);
+        click(&mut picker, lower(0), &mut run);
+        let at = strip_rect(picker.solid.range.strip, 4).center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.candidate, Some(c4));
+        click(&mut picker, lower(4), &mut run);
+        let at = picker.solid.range.pin_rect.center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.solid.range.pins, [c2, c4]);
+        assert_eq!(picker.solid.range.cursor, Some(1));
+
+        let [(first, first_rect), (second, second_rect)] = picker.solid.range.pin_tiles.as_slice() else {
+            panic!("two actual pinned tiles")
+        };
+        assert_eq!((*first, *second), (c2, c4));
+        let (first_rect, second_rect) = (*first_rect, *second_rect);
+        click(&mut picker, first_rect.center(), &mut run);
+        assert_eq!(picker.candidate, Some(c2));
+        assert_eq!(picker.solid.range.cursor, Some(0));
+        let tab = run(&mut picker, key(Keyboard::Tab, true));
+        let focused = run(&mut picker, key(Keyboard::Tab, false));
+        assert_eq!(picker.candidate, Some(c2));
+        assert_eq!(picker.solid.range.cursor, Some(0));
+        assert!(tab.platform_output.events.iter().chain(&focused.platform_output.events).any(|e| {
+            matches!(e, OutputEvent::FocusGained(info) if info.enabled && info.selected == Some(false)
+                && info.label.as_deref().is_some_and(|s| s.contains("5R 5/4") && s.contains("#9B6E6C")))
+        }));
+        let has = |r, s| focused.shapes.iter().any(|x| stroke_at(&x.shape, r, s));
+        assert!(has(second_rect, Stroke::new(3., Color32::BLACK)));
+        assert!(has(second_rect.shrink(1.), Stroke::new(1.5, Color32::WHITE)));
+        assert!(has(tile_color(first_rect), Stroke::new(3., Color32::BLACK)));
+        assert!(!has(tile_color(second_rect), Stroke::new(3., Color32::BLACK)));
+        visible_text(&focused, &format!("{} 5R 5/2", tr("Remove")));
+        run(&mut picker, key(Keyboard::Enter, true));
+        run(&mut picker, key(Keyboard::Enter, false));
+        assert_eq!(picker.candidate, Some(c4));
+        assert_eq!(picker.solid.range.cursor, Some(1));
+
+        // Stage a different pin via the ray, not by selecting the removal
+        // cursor. The actual Remove label and visual markers must disagree
+        // with the staged candidate in this deliberately divergent case.
+        click(&mut picker, lower(0), &mut run);
+        let at = strip_rect(picker.solid.range.strip, 2).center();
+        click(&mut picker, at, &mut run);
+        let out = click(&mut picker, lower(4), &mut run);
+        assert_eq!(picker.candidate, Some(c2));
+        assert_eq!(picker.solid.range.cursor, Some(1));
+        let has = |r, s| out.shapes.iter().any(|x| stroke_at(&x.shape, r, s));
+        assert!(has(tile_color(first_rect), Stroke::new(3., Color32::BLACK)));
+        assert!(!has(tile_color(second_rect), Stroke::new(3., Color32::BLACK)));
+        visible_text(&out, &format!("{} 5R 5/4", tr("Remove")));
+        visible_text(&out, "› 5R 5/4");
+
+        // Real Study/Context controls use the two pinned colours as
+        // independent stored grounds, then stage an actual OOG candidate
+        // via the exact notation input. The pins and cursor remain separate.
+        click(&mut picker, top(5), &mut run);
+        assert!(picker.study.open);
+        let out = click(&mut picker, pos2(rect.left() + rect.width() / 6., rect.top() + 68.), &mut run);
+        let at = visible_text(&out, tr("Candidate → ground A"));
+        click(&mut picker, at, &mut run);
+        let find = pos2(rect.right() - 77., rect.top() + 13.);
+        let query = pos2(find.x - 53., find.y);
+        let find_exact =
+            |p: &mut MunsellPicker, name: &str, run: &mut dyn FnMut(&mut MunsellPicker, Vec<Event>) -> FullOutput| {
+                click(p, query, run);
+                let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+                run(
+                    p,
+                    vec![
+                        Event::Key {
+                            key: Keyboard::A,
+                            physical_key: Some(Keyboard::A),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: ctrl,
+                        },
+                        Event::Key {
+                            key: Keyboard::A,
+                            physical_key: Some(Keyboard::A),
+                            pressed: false,
+                            repeat: false,
+                            modifiers: ctrl,
+                        },
+                        Event::Text(name.to_owned()),
+                    ],
+                );
+                click(p, find, run)
+            };
+        let out = find_exact(&mut picker, "5R 5/4", &mut run);
+        assert_eq!(picker.candidate, Some(c4));
+        let at = visible_text(&out, tr("Candidate → ground B"));
+        click(&mut picker, at, &mut run);
+        let mut out = find_exact(&mut picker, "5GY 1/4", &mut run);
+        assert_eq!(picker.candidate, Some(oog));
+        for (control, a, b) in [
+            (tr("Split grounds"), c2, c4),
+            (tr("Same ground A"), c2, c2),
+            (tr("Isolate N 5/"), n5, n5),
+            (tr("Split grounds"), c2, c4),
+        ] {
+            let at = visible_text(&out, control);
+            out = click(&mut picker, at, &mut run);
+            ground_pair(&out, a, b, oog);
+            assert_eq!(picker.candidate, Some(oog));
+            assert_eq!(picker.solid.range.pins, [c2, c4]);
+            assert_eq!(picker.solid.range.cursor, Some(1));
+            assert_eq!(palettes.list(), before);
+        }
+        // OOG candidate cannot become a physical-atlas ground or pin.
+        let at = visible_text(&out, tr("Candidate → ground A"));
+        out = click(&mut picker, at, &mut run);
+        ground_pair(&out, c2, c4, oog);
+        click(&mut picker, pos2(rect.right() - 27., rect.top() + 13.), &mut run);
+        assert!(!picker.study.open);
+        let out = click(&mut picker, super::super::entry_rect(rect).center(), &mut run);
+        assert_eq!(picker.solid.view, View::Range);
+        assert_eq!(picker.solid.range.pane, Pane::Pins);
+        visible_text(&out, &format!("{}: 5GY 1/4 · {}", tr("Candidate"), tr("Outside sRGB")));
+        visible_text(&out, &format!("{} 5R 5/4", tr("Remove")));
+        let at = picker.solid.range.pin_rect.center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.candidate, Some(oog));
+        assert_eq!(picker.solid.range.pins, [c2, c4]);
+        assert_eq!(picker.solid.range.cursor, Some(1));
+
+        // Narrow the key using the genuine Apply action. The incompatible
+        // pin remains in its original position, marked and refused for Save.
+        click(&mut picker, lower(3), &mut run);
+        picker.solid.range.draft = Key {
+            min_value: 50,
+            max_value: 50,
+            min_chroma: 2,
+            max_chroma: 2,
+            hue_center: Some(1),
+            hue_radius: 0,
+            include_neutral: false,
+        };
+        run(&mut picker, vec![]);
+        let at = picker.solid.range.apply_rect.center();
+        click(&mut picker, at, &mut run);
+        let out = click(&mut picker, lower(4), &mut run);
+        visible_text(&out, &format!("1 {}", tr("outside key; resolve before Save")));
+        let at = picker.solid.range.save_rect.center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(palettes.list(), before);
+        assert_eq!(picker.solid.range.pins, [c2, c4]);
+        assert_eq!(picker.solid.range.cursor, Some(1));
+        let at = picker.solid.range.remove_rect.center();
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.solid.range.pins, [c2]);
+        assert_eq!(picker.solid.range.cursor, None);
+        assert_eq!(picker.candidate, Some(oog));
+        // No automatic reassignment to the surviving row and no second
+        // removal (including a repeated activation of the now-disabled area).
+        click(&mut picker, at, &mut run);
+        assert_eq!(picker.solid.range.pins, [c2]);
+        assert_eq!(picker.solid.range.cursor, None);
+        assert_eq!(picker.candidate, Some(oog));
+        assert!(range::selection_receipt(picker.solid.range.accepted, &picker.solid.range.pins).is_some());
+        assert_eq!(palettes.list(), before);
+        assert_eq!(palettes.default_palette(), default);
+        assert_eq!(picker.current, Some(rgb));
+        let _ = std::fs::remove_file(file);
     }
     #[test]
     fn munsell_range_compact_chart_hit_and_real_ray_tsv() {
