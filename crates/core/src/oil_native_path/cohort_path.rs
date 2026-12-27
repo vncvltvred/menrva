@@ -46,6 +46,16 @@ pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Re
     owner:Owner,source:Option<&FreshSupply>,capacity:u32,dabs:&[ContactDab<'_>],
     rates:Rates,renderer:&mut Renderer,paper:Option<&super::paper::PaperContact>)->Result<Option<CohortMaterialEdit>,Error>
 {
+    cohort_stroke_with_paper_using(extent,expected,capture,layer,owner,source,capacity,dabs,rates,renderer,paper,
+        stroke::stage_with_flow)
+}
+// One exact native capture/contact/projection route. The alternate flow
+// stage exists only in tests and runs the immutable earlier kernel.
+fn cohort_stroke_with_paper_using<F>(extent:Extent,expected:Bounds,capture:&Region,layer:&Layer,
+    owner:Owner,source:Option<&FreshSupply>,capacity:u32,dabs:&[ContactDab<'_>],
+    rates:Rates,renderer:&mut Renderer,paper:Option<&super::paper::PaperContact>,stage_flow:F)->Result<Option<CohortMaterialEdit>,Error>
+where F:for<'a> FnOnce(&Layer,Owner,Option<&FreshSupply>,u32,&[stroke::FlowPulse<'a>],Rates)->Result<Option<stroke::FlowPrepared>,age::Error>
+{
     if layer.owner()!=owner||owner.extent()!=extent||bounds(extent,dabs)?!=Some(expected)
         ||capture.rect()!=expected.captured||layer.projection(expected.captured)?!=*capture{
         return Err(Error::Capture);
@@ -80,7 +90,7 @@ pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Re
         let pulses=contact.iter().map(|(r,c,m)|stroke::FlowPulse{
             contact:stroke::Pulse{rect:*r,writable:c.writable(),touch:c.touch()},motion:*m})
             .collect::<Vec<_>>();
-        stroke::stage_with_flow(layer,owner,source,capacity,&pulses,rates)?
+        stage_flow(layer,owner,source,capacity,&pulses,rates)?
             .map(|p|{let(prepared,flow)=p.into_parts();(prepared,Some(flow))})
     }else{
         let pulses=contact.iter().map(|(r,c,_)|stroke::Pulse{rect:*r,writable:c.writable(),touch:c.touch()})
@@ -107,6 +117,9 @@ pub(crate) fn cohort_stroke_with_paper(extent:Extent,expected:Bounds,capture:&Re
     if rendered.rgba.len()!=raw.rect().plane_bytes(){return Err(Error::Capture);}
     Ok(Some(CohortMaterialEdit{prepared,flow,raw,visible:rendered.rgba,work:rendered.work}))
 }
+
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {

@@ -575,7 +575,7 @@ fn cohort_sums(layer:&Layer)->Result<Vec<Custody>,Error>{
 pub fn stage(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
     pulses:&[Pulse<'_>],rates:Rates)->Result<Option<Prepared>,Error>
 {
-    stage_inner(layer,expected,source,capacity,pulses,None,rates)
+    stage_inner(layer,expected,source,capacity,pulses,None,rates,flow::advect)
         .map(|p|p.map(|(prepared,_)|prepared))
 }
 
@@ -585,16 +585,29 @@ pub fn stage(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u3
 pub fn stage_with_flow(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
     pulses:&[FlowPulse<'_>],rates:Rates)->Result<Option<FlowPrepared>,Error>
 {
+    stage_with_flow_using(layer,expected,source,capacity,pulses,rates,flow::advect)
+}
+#[cfg(test)]
+pub(crate) fn stage_with_flow_fresh_reference(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[FlowPulse<'_>],rates:Rates)->Result<Option<FlowPrepared>,Error>
+{
+    stage_with_flow_using(layer,expected,source,capacity,pulses,rates,flow::fresh_reference::advect_fresh_reference)
+}
+fn stage_with_flow_using<F>(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[FlowPulse<'_>],rates:Rates,advect:F)->Result<Option<FlowPrepared>,Error>
+where F:for<'a,'b> FnMut(&mut Stage<'a>,&Brush,Pulse<'b>,Motion,Rates,&mut FlowReceipt,&mut flow::FlowScratch)->Result<(),Error>
+{
     if pulses.len()>MAX_DABS{return Err(Error::Limit);}
     if pulses.iter().any(|p|!flow::valid_motion(p.motion)){return Err(Error::Amount);}
     let contacts=pulses.iter().map(|p|p.contact).collect::<Vec<_>>();
     let motions=pulses.iter().map(|p|p.motion).collect::<Vec<_>>();
-    stage_inner(layer,expected,source,capacity,&contacts,Some(&motions),rates)
+    stage_inner(layer,expected,source,capacity,&contacts,Some(&motions),rates,advect)
         .map(|p|p.map(|(prepared,flow)|FlowPrepared{prepared,flow}))
 }
 
-fn stage_inner(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
-    pulses:&[Pulse<'_>],motions:Option<&[Motion]>,rates:Rates)->Result<Option<(Prepared,FlowReceipt)>,Error>
+fn stage_inner<F>(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:u32,
+    pulses:&[Pulse<'_>],motions:Option<&[Motion]>,rates:Rates,mut advect:F)->Result<Option<(Prepared,FlowReceipt)>,Error>
+where F:for<'a,'b> FnMut(&mut Stage<'a>,&Brush,Pulse<'b>,Motion,Rates,&mut FlowReceipt,&mut flow::FlowScratch)->Result<(),Error>
 {
     layer.check(expected)?;
     if motions.is_some_and(|m|m.len()!=pulses.len()){return Err(Error::Custody);}
@@ -610,10 +623,11 @@ fn stage_inner(layer:&Layer,expected:Owner,source:Option<&FreshSupply>,capacity:
     let prior=cohort_sums(layer)?;
     let mut work=Stage::start(layer);
     let mut flux=FlowReceipt::default();
+    let mut flow_scratch=flow::FlowScratch::default();
     for (i,&p) in pulses.iter().enumerate(){
         if active_flow{
             let m=motions.and_then(|m|m.get(i)).copied().ok_or(Error::Custody)?;
-            flow::advect(&mut work,&brush,p,m,rates,&mut flux)?;
+            advect(&mut work,&brush,p,m,rates,&mut flux,&mut flow_scratch)?;
         }
         if rates.pickup>0||rates.deposit>0{pulse(&mut work,source,&mut brush,p,rates,&mut receipt,&prior)?;}
     }

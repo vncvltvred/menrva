@@ -108,7 +108,55 @@ struct CellBefore{
     eligible:u32,
     height:u32,
     writable:bool,
+    // Exact offers for these same ordered unspent snapshot fragments.
+    offers:[u32;MAX_COHORTS_PER_CELL],
 }
+
+/// These rows are tied to this pulse's actual ordered donor snapshots.
+/// Retain allocation capacity only; reset every active row from Stage.
+/// All fields and arrivals are dropped at stroke end, never persisted.
+#[derive(Default)]
+pub(super) struct FlowScratch {
+    field: Vec<CellBefore>,
+    flux: Vec<[u32;4]>,
+    arrivals: Vec<Vec<Fragment>>,
+}
+impl FlowScratch {
+    fn active<T:Default>(storage:&mut Vec<T>,n:usize)->Result<&mut[T],Error>{
+        if n>transport::MAX_CELLS{return Err(Error::Limit);}
+        // High-water allocation amortizes varying actual footprints.
+        // Do not eagerly reserve the maximum or use inactive entries.
+        if n>storage.len(){
+            if n>storage.capacity(){
+                let target=n.next_power_of_two().min(transport::MAX_CELLS);
+                storage.reserve_exact(target-storage.len());
+            }
+            storage.resize_with(n,T::default);
+        }
+        Ok(&mut storage[..n])
+    }
+}
+impl CellBefore {
+    fn capture(&mut self,stage:&mut Stage<'_>,brush:&Brush,cell:u32,writable:bool)->Result<(),Error>{
+        self.cell=cell;self.eligible=0;self.height=0;
+        self.offers=[0;MAX_COHORTS_PER_CELL];self.writable=writable;
+        if !writable{self.parts.clear();return Ok(());}
+        // A fresh snapshot even for the same cell, count, and total mass.
+        // A previous exchange may have replaced its exact cohort identities,
+        // mobile stock or order. Allocation reuse is not eligibility reuse.
+        self.parts.clone_from(stage.load(cell)?);
+        let mut eligible=0u64;let mut height=0u32;
+        for (i,f) in self.parts.iter().enumerate(){
+            let q=brush.cohort_offer(f)?;
+            *self.offers.get_mut(i).ok_or(Error::Custody)?=u32::try_from(q).map_err(|_|Error::Custody)?;
+            eligible+=q;height+=f.height();
+        }
+        if height>CELL_CAP||eligible>u64::from(height){return Err(Error::Custody);}
+        self.eligible=eligible as u32;self.height=height;
+        Ok(())
+    }
+}
+
 fn insert_mobile(dst:&mut Vec<Fragment>,cell:u32,id:CohortId,amount:Amounts)->Result<(),Error>{
     match dst.binary_search_by_key(&id,|f|f.cohort){
         Ok(i)=>combine(&mut dst.get_mut(i).ok_or(Error::Custody)?.mobile,amount),
@@ -120,7 +168,7 @@ fn insert_mobile(dst:&mut Vec<Fragment>,cell:u32,id:CohortId,amount:Amounts)->Re
 }
 
 pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion,rates:Rates,
-    receipt:&mut FlowReceipt)->Result<(),Error>
+    receipt:&mut FlowReceipt,scratch:&mut FlowScratch)->Result<(),Error>
 {
     if !valid_motion(motion){return Err(Error::Amount);}
     if rates.mobility==0||rates.viscosity==ONE||(rates.drag==0&&rates.leveling==0){return Ok(());}
@@ -129,25 +177,21 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
     let (wu,hu)=(w as usize,h as usize);
     let canvas_w=stage.original.owner.extent().size().0;
     let n=p.rect.pixels();
-    let mut field=Vec::with_capacity(n);
+    let field=FlowScratch::active(&mut scratch.field,n)?;
     // Original data for every writable donor and receiver in this closed ROI.
     // A zero-contact cell may receive flow; explicit leveling may donate
     // within this same writable ROI, as in existing unbound transport.
-    for (i,&allowed) in p.writable.iter().enumerate(){
+    for (i,(row,&allowed)) in field.iter_mut().zip(p.writable).enumerate(){
         let cell=(y+i as u32/w)*canvas_w+x+i as u32%w;
-        if !allowed{field.push(CellBefore{cell,..CellBefore::default()});continue;}
-        let parts=stage.load(cell)?.clone();
-        let mut eligible=0u64;let mut height=0u32;
-        for f in &parts{eligible+=brush.cohort_offer(f)?;height+=f.height();}
-        if height>CELL_CAP||eligible>u64::from(height){return Err(Error::Custody);}
-        field.push(CellBefore{cell,parts,eligible:eligible as u32,height,writable:true});
+        row.capture(stage,brush,cell,allowed)?;
     }
 
     // Face requests from original source/recipient geometry only. Aging
     // offers cap the combined outgoing amount across all faces; directional
     // drag and height-driven leveling cannot each spend the same stock.
-    let mut flux=vec![[0u32;4];n];
-    for(i,(src,out)) in field.iter().zip(&mut flux).enumerate(){
+    let flux=FlowScratch::active(&mut scratch.flux,n)?;
+    flux.fill([0;4]);
+    for(i,(src,out)) in field.iter().zip(flux.iter_mut()).enumerate(){
         if !src.writable||src.eligible==0{continue;}
         let cap=rates.wet_response(src.eligible);
         if cap==0{continue;}
@@ -185,30 +229,34 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
     }
 
     if flux.iter().all(|a|*a==[0;4]){return Ok(());}
-    let mut arrivals=vec![Vec::<Fragment>::new();n];
+    let arrivals=FlowScratch::active(&mut scratch.arrivals,n)?;
+    for row in arrivals.iter_mut(){row.clear();}
     // Source rows in 'field' still contain ONLY original stationary material.
     // Incoming lots are staged separately. No face can send an earlier
     // arriving lot onwards within the same actual dab.
-    for(i,(src,out))in field.iter_mut().zip(flux).enumerate(){
+    for(i,(src,&out))in field.iter_mut().zip(flux.iter()).enumerate(){
         if !src.writable||out==[0;4]{continue;}
-        let mut eligible=src.parts.iter().map(|f|brush.cohort_offer(f)).collect::<Result<Vec<_>,_>>()?;
+        // Neither brush workability nor these original snapshot rows has
+        // changed since capture. Spend these exact ordered offers in the
+        // original face sequence; later arrivals still cannot be donors.
+        let eligible=&mut src.offers[..src.parts.len()];
         if out.into_iter().sum::<u32>()>src.eligible{return Err(Error::Custody);}
         for(d,wanted)in out.into_iter().enumerate(){
             if wanted==0{continue;}
             let j=neighbor(i,wu,hu,d).ok_or(Error::Custody)?;
             let cell=(y+j as u32/w)*canvas_w+x+j as u32%w;
             let dst=arrivals.get_mut(j).ok_or(Error::Custody)?;
-            let sum=eligible.iter().sum::<u64>();
+            let sum=eligible.iter().map(|&q|u64::from(q)).sum::<u64>();
             if u64::from(wanted)>sum{return Err(Error::Custody);}
             let(mut prefix,mut prior)=(0u64,0u64);
-            for (part,offer) in src.parts.iter_mut().zip(&mut eligible){
-                prefix+=*offer;
+            for (part,offer) in src.parts.iter_mut().zip(eligible.iter_mut()){
+                prefix+=u64::from(*offer);
                 let q=share(u64::from(wanted),prefix,sum);
                 let take=(q-prior)as u32;prior=q;
                 if take==0{continue;}
                 let(amount,remain)=proportional(part.mobile,take)?;
                 part.mobile=remain;
-                *offer=offer.checked_sub(u64::from(take)).ok_or(Error::Custody)?;
+                *offer=offer.checked_sub(take).ok_or(Error::Custody)?;
                 insert_mobile(dst,cell,part.cohort,amount)?;
                 receipt.record(part.cohort,d,amount)?;
             }
@@ -221,9 +269,9 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
     // has spent its original volume. Exact final four-cohort capacity: do
     // not drop one age to make convergent flux fit.
     let(mut old_rows,mut new_rows)=(0usize,0usize);
-    for (src,got)in field.iter_mut().zip(arrivals){
+    for (src,got)in field.iter_mut().zip(arrivals.iter_mut()){
         if !src.writable{if !got.is_empty(){return Err(Error::Custody);}continue;}
-        for f in got{insert_mobile(&mut src.parts,src.cell,f.cohort,f.mobile)?;}
+        for f in got.drain(..){insert_mobile(&mut src.parts,src.cell,f.cohort,f.mobile)?;}
         let height=src.parts.iter().map(|f|f.height()).sum::<u32>();
         if height>CELL_CAP{return Err(Error::Capacity);}
         let old=stage.changed.get(&src.cell).ok_or(Error::Custody)?;
@@ -232,9 +280,20 @@ pub(super) fn advect(stage:&mut Stage<'_>,brush:&Brush,p:Pulse<'_>,motion:Motion
     }
     stage.rows=stage.rows.checked_sub(old_rows).and_then(|n|n.checked_add(new_rows)).ok_or(Error::Custody)?;
     if stage.rows>MAX_FRAGMENTS{return Err(Error::Limit);}
-    for src in field.into_iter().filter(|s|s.writable){stage.changed.insert(src.cell,src.parts);}
+    for src in field.iter_mut().filter(|s|s.writable){
+        // Transfer the exact final rows into their already loaded stage
+        // slots. The replaced old Vec is allocation scratch for a later
+        // pulse, not retained source truth; capture always clones afresh.
+        let dst=stage.changed.get_mut(&src.cell).ok_or(Error::Custody)?;
+        std::mem::swap(dst,&mut src.parts);
+    }
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) mod fresh_reference;
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests{
