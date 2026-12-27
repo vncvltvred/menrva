@@ -2664,6 +2664,207 @@ impl OrderSnapshot {
     }
 }
 
+// A visible stack title is an optimistic edit of that exact stack.json,
+// not permission to write whatever directory later occupies a pathname.
+const MAX_STACK_NAME_FILE: u64 = 64 * 1024;
+
+struct StackNameVersion {
+    owner: crate::storage::OwnedPath,
+    _file: fs::File,
+    bytes: Vec<u8>,
+    name: String,
+}
+
+impl StackNameVersion {
+    fn capture(stack: &OrderDirectory) -> std::io::Result<Self> {
+        use std::io::Read as _;
+        let mut file = stack.regular(STACK_FILE)?;
+        let stamp = DuplicateStamp::from(file.metadata()?)?;
+        if stamp.directory || stamp.size > MAX_STACK_NAME_FILE {
+            return Err(duplicate_error("stack name is not a bounded regular file"));
+        }
+        let owner = crate::storage::OwnedPath::from_open_file(&stack.pin.path.join(STACK_FILE), &file)?;
+        owner.verify()?;
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_STACK_NAME_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != stamp.size || DuplicateStamp::from(file.metadata()?)? != stamp {
+            return Err(duplicate_error("stack name changed while being read"));
+        }
+        owner.verify()?;
+        // Match the visible Gallery's existing fallback for a malformed
+        // name file, while keeping its literal bytes as the preimage.
+        let name = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|json| json.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| STACK.to_owned());
+        Ok(Self { owner, _file: file, bytes, name })
+    }
+
+    fn still_current(&self, stack: &OrderDirectory) -> std::io::Result<()> {
+        self.owner.verify()?;
+        let current = Self::capture(stack)?;
+        if current.bytes != self.bytes {
+            return Err(duplicate_error("the saved stack name changed"));
+        }
+        self.owner.verify()
+    }
+}
+
+/// Desktop's title edit receipt. Keeping both directory owners and the
+/// original name file open separates the visible row from a replacement.
+pub struct GalleryStackRename {
+    root: DuplicateDir,
+    stack: DuplicateDir,
+    version: StackNameVersion,
+}
+
+impl GalleryStackRename {
+    pub fn dir(&self) -> &Path {
+        &self.stack.path
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STACK_RENAME_STAGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn stack_rename_staged() {
+    if let Some(callback) = STACK_RENAME_STAGED.with(std::cell::Cell::take) {
+        callback();
+    }
+}
+
+impl ArtworkStore {
+    fn stack_rename_offer(&self, dir: &str) -> std::io::Result<GalleryStackRename> {
+        let _keeping = keeping();
+        let path = Path::new(dir);
+        if path.parent() != Some(self.root.as_path()) || !self.owns_listing(path) {
+            return Err(duplicate_error("stack title is not an owned Gallery stack"));
+        }
+        let root = OrderDirectory::capture(&self.root)?;
+        let stack = OrderDirectory::capture(path)?;
+        let version = StackNameVersion::capture(&stack)?;
+        root.verify()?;
+        stack.verify()?;
+        if !self.owns_listing(path) {
+            return Err(duplicate_error("stack title owner changed"));
+        }
+        version.owner.verify()?;
+        Ok(GalleryStackRename { root: root.pin, stack: stack.pin, version })
+    }
+
+    /// Capture the title as actually displayed at the start of an edit.
+    /// A stale visible label must be refreshed before it can be edited.
+    pub fn capture_stack_rename(&self, dir: &str, displayed: &str) -> Option<GalleryStackRename> {
+        self.stack_rename_offer(dir).ok().filter(|offer| offer.version.name == displayed)
+    }
+
+    /// Exact location still owned, independently of a concurrently changed
+    /// title. For showing the current real title when an untouched edit ends.
+    pub fn stack_rename_owner_current(&self, offer: &GalleryStackRename) -> bool {
+        offer.root.path == self.root
+            && offer.stack.path.parent() == Some(self.root.as_path())
+            && offer.root.verify().is_ok()
+            && offer.stack.verify().is_ok()
+            && self.owns_listing(&offer.stack.path)
+    }
+
+    /// Publish a reviewed edit only while both directory and file preimage
+    /// agree. The lock is shared by cooperating Gallery order/title writers.
+    pub fn rename_stack_reviewed(&self, offer: &GalleryStackRename, name: &str) -> bool {
+        self.rename_stack_checked(offer, name).inspect_err(|e| log::warn!("renaming stack refused: {e}")).is_ok()
+    }
+
+    fn rename_stack_checked(&self, offer: &GalleryStackRename, name: &str) -> std::io::Result<()> {
+        let _keeping = keeping();
+        if !self.stack_rename_owner_current(offer) {
+            return Err(duplicate_error("stack title owner changed"));
+        }
+        let root = OrderDirectory::capture(&self.root)?;
+        let stack = OrderDirectory::capture(offer.dir())?;
+        let recheck = || -> std::io::Result<()> {
+            if !offer.root.same_owner(&root.pin)
+                || !offer.stack.same_owner(&stack.pin)
+                || !self.stack_rename_owner_current(offer)
+            {
+                return Err(duplicate_error("stack title owner changed"));
+            }
+            root.verify()?;
+            stack.verify()?;
+            offer.version.still_current(&stack)
+        };
+        recheck()?;
+        // Do not create/replace a file merely to dismiss an identical name.
+        let name = if name.trim().is_empty() { STACK } else { name.trim() };
+        if name == offer.version.name {
+            return Ok(());
+        }
+        let bytes = serde_json::json!({ "name": name }).to_string();
+        if bytes.len() as u64 > MAX_STACK_NAME_FILE {
+            return Err(duplicate_error("stack name exceeds its admission limit"));
+        }
+        struct Unlock(fs::File);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _locked = Unlock(root.lock()?);
+        recheck()?;
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+            let temp = format!(".stack-rename-{}.tmp", fresh_name());
+            let fd = openat(
+                &stack.pin._file,
+                temp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let file = fs::File::from(fd);
+            let write = crate::storage::write_opened(&stack.pin.path.join(&temp), &file, bytes.as_bytes());
+            #[cfg(test)]
+            stack_rename_staged();
+            let owned = || -> std::io::Result<bool> {
+                Ok(DuplicateStamp::from(file.metadata()?)? == DuplicateStamp::from(stack.regular(&temp)?.metadata()?)?)
+            };
+            let result = write.and_then(|()| recheck()).and_then(|()| {
+                if !owned()? {
+                    return Err(duplicate_error("staged stack name changed"));
+                }
+                renameat(&stack.pin._file, temp.as_str(), &stack.pin._file, STACK_FILE).map_err(std::io::Error::from)
+            });
+            if result.is_err() && owned().unwrap_or(false) {
+                let _ = unlinkat(&stack.pin._file, temp.as_str(), AtFlags::empty());
+            }
+            result.map_err(crate::storage::noted)
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let temp = stack.pin.path.join(format!(".stack-rename-{}.tmp", fresh_name()));
+            let mut file = crate::storage::create_new(&temp)?;
+            let written = file.write_all(bytes.as_bytes()).and_then(|()| file.sync_new(&temp));
+            let owned = file.owned_path(&temp)?;
+            #[cfg(test)]
+            stack_rename_staged();
+            let result = written.and_then(|()| recheck()).and_then(|()| {
+                owned.verify()?;
+                fs::rename(&temp, stack.pin.path.join(STACK_FILE))
+            });
+            if result.is_err() {
+                let _ = owned.remove();
+            }
+            result.map_err(crate::storage::noted)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("reviewed stack title publication unavailable"))
+    }
+}
+
 /// Names the stack in `dir` (written whole); false if it couldn't be.
 fn write_stack_name(dir: &Path, name: &str) -> bool {
     let name = if name.trim().is_empty() { STACK } else { name.trim() };
@@ -4004,7 +4205,15 @@ impl ArtworkStore {
 
     /// The stack in `dir` named `name` ("Stack" if it is empty).
     pub fn rename_stack(&self, dir: String, name: String) {
-        write_stack_name(Path::new(&dir), &name);
+        // Preserve the UniFFI signature. Current-name clients still use
+        // the same checked publication/lock as reviewed desktop edits.
+        let _keeping = keeping();
+        match self.stack_rename_offer(&dir) {
+            Ok(offer) => {
+                self.rename_stack_reviewed(&offer, &name);
+            }
+            Err(e) => log::warn!("renaming stack refused: {e}"),
+        }
     }
 
     /// Looks for artworks the gallery can't show and puts them in a new stack, "Recovered
@@ -5745,6 +5954,104 @@ mod tests {
         assert_ne!(Path::new(&made), Path::new(&dirs["One"]));
         assert_eq!(shown(&store, None), names(&["Stack[A,F]", "One[B,C,D,E]"]));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reviewed_stack_rename_rejects_competing_title_and_same_name_owner_replacement() {
+        let (root, store, dirs) = mixed_gallery();
+        let dir = &dirs["One"];
+        let file = Path::new(dir).join(STACK_FILE);
+        let original = fs::read(&file).unwrap();
+        let offer = store.capture_stack_rename(dir, "One").expect("exact visible title");
+        assert!(store.rename_stack_reviewed(&offer, " One "));
+        assert_eq!(fs::read(&file).unwrap(), original, "unchanged normalized text does not write");
+
+        // Another current-name client changes the stack while our field is
+        // still open. Neither replaying the old name nor our edit is allowed.
+        store.rename_stack(dir.clone(), "Another window".into());
+        let other = fs::read(&file).unwrap();
+        assert_ne!(other, original);
+        assert!(store.capture_stack_rename(dir, "One").is_none());
+        assert!(!store.rename_stack_reviewed(&offer, "My old field"));
+        assert_eq!(fs::read(&file).unwrap(), other);
+        let newer = store.capture_stack_rename(dir, "Another window").unwrap();
+        assert!(store.stack_rename_owner_current(&newer));
+
+        // A new exact file with equal visible title/JSON bytes does not
+        // inherit the old reviewed file owner.
+        let saved_file = Path::new(dir).join("retained-stack-name");
+        fs::rename(&file, &saved_file).unwrap();
+        fs::write(&file, &other).unwrap();
+        assert!(!store.rename_stack_reviewed(&newer, "Unreviewed replacement"));
+        assert_eq!(fs::read(&file).unwrap(), other);
+        assert_eq!(fs::read(&saved_file).unwrap(), other);
+        let retry = store.capture_stack_rename(dir, "Another window").unwrap();
+        assert!(store.rename_stack_reviewed(&retry, " Reviewed title "));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap()["name"],
+            "Reviewed title"
+        );
+
+        // A replacement directory at the same path, same displayed label,
+        // is not the stack originally selected either.
+        let before_swap = store.capture_stack_rename(dir, "Reviewed title").unwrap();
+        let title_bytes = fs::read(&file).unwrap();
+        let retained_stack = root.with_extension("reviewed-title-retained-stack");
+        let _ = fs::remove_dir_all(&retained_stack);
+        fs::rename(Path::new(dir), &retained_stack).unwrap();
+        fs::create_dir(Path::new(dir)).unwrap();
+        fs::write(&file, &title_bytes).unwrap();
+        assert!(!store.stack_rename_owner_current(&before_swap));
+        assert!(!store.rename_stack_reviewed(&before_swap, "Wrong stack"));
+        assert_eq!(fs::read(&file).unwrap(), title_bytes);
+        assert_eq!(fs::read(retained_stack.join(STACK_FILE)).unwrap(), title_bytes);
+        drop((offer, newer, retry, before_swap));
+        let _ = fs::remove_dir_all(retained_stack);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_stack_rename_rechecks_after_staging_and_preserves_name_on_full_disk() {
+        use crate::storage::{FullDisk, simulated};
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let (root, store, dirs) = mixed_gallery();
+        let dir = &dirs["One"];
+        let at = Path::new(dir);
+        let file = at.join(STACK_FILE);
+        let order = fs::read(at.join(ORDER_FILE)).unwrap();
+        let original = fs::read(&file).unwrap();
+        let offer = store.capture_stack_rename(dir, "One").unwrap();
+        let full = FullDisk::at(&root, 0);
+        assert!(!store.rename_stack_reviewed(&offer, "Cannot write on full disk"));
+        assert!(full.refused() > 0);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        drop(full);
+        let no_stage = || {
+            !fs::read_dir(at).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".stack-rename-"))
+        };
+        assert!(no_stage());
+
+        // Another non-cooperating writer changes the name after our new
+        // bytes were staged but before publication. Keep its exact bytes;
+        // cleanup may take only our own temporary file.
+        let competing = br#"{"name":"Late external title","other":42}"#;
+        let external_file = file.clone();
+        STACK_RENAME_STAGED.with(|slot| slot.set(Some(Box::new(move || fs::write(external_file, competing).unwrap()))));
+        assert!(!store.rename_stack_reviewed(&offer, "Staged stale edit"));
+        assert_eq!(fs::read(&file).unwrap().as_slice(), competing);
+        assert_eq!(fs::read(at.join(ORDER_FILE)).unwrap(), order);
+        assert!(no_stage());
+        let retry = store.capture_stack_rename(dir, "Late external title").unwrap();
+        assert!(store.rename_stack_reviewed(&retry, "Explicit renewed edit"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap()["name"],
+            "Explicit renewed edit"
+        );
+        assert_eq!(fs::read(at.join(ORDER_FILE)).unwrap(), order);
+        assert!(no_stage());
+        drop((offer, retry));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

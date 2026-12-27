@@ -392,8 +392,8 @@ pub struct Gallery {
     dragged_out: Option<GalleryArtwork>,
     /// The artwork being renamed, its name as typed, and whether its field has had the focus.
     renaming: Option<(GalleryArtwork, String, bool, String)>,
-    /// The stack being renamed instead (its folder), shown as its top artwork under its name.
-    renaming_stack: Option<String>,
+    /// The exact stack/title being renamed instead, shown as its top artwork.
+    renaming_stack: Option<menrva_core::GalleryStackRename>,
     /// When the renaming began (its picture rising from its cell), and one just done, fading
     /// away (its name as kept, since when).
     rename_since: Option<Instant>,
@@ -1447,16 +1447,56 @@ impl Gallery {
             let edited = name != initial && !name.trim().is_empty();
             let kept = if edited { name.trim().to_owned() } else { initial.clone() };
             self.rename_since = None;
-            self.rename_fading = Some((a.clone(), kept.clone(), Instant::now()));
-            match self.renaming_stack.take() {
-                Some(stack) => self.store.rename_stack(stack, kept),
-                None if edited => self.store.rename(a.dir, kept),
-                None => {}
+            if let Some(stack) = self.renaming_stack.take() {
+                // Untouched, empty or trim-equivalent text is no edit. It
+                // must not replace another window's new stack name.
+                let changed = edited && kept != initial;
+                if changed && !self.store.rename_stack_reviewed(&stack, &kept) {
+                    self.refused_stack_rename();
+                } else {
+                    self.refreshed_stack_rename(&stack);
+                }
+            } else {
+                // The ordinary artwork rename and dismissal path is unchanged.
+                self.rename_fading = Some((a.clone(), kept.clone(), Instant::now()));
+                if edited {
+                    self.store.rename(a.dir, kept);
+                }
+                self.refresh();
             }
-            self.refresh();
         } else {
             self.renaming = Some((a, name, focused, initial));
         }
+    }
+
+    fn refresh_stack_titles(&mut self) {
+        // Reading current titles must not repair or recreate a stale stack.
+        self.publish_entries(ArtworkStore::for_reading(self.store.root()).list(self.folder()));
+    }
+
+    fn refreshed_stack_rename(&mut self, stack: &menrva_core::GalleryStackRename) {
+        self.rename_fading = None;
+        self.refresh_stack_titles();
+        // Fade the title and cover that actually exist, not the old field
+        // text nor any unrelated replacement at the same pathname.
+        if self.store.stack_rename_owner_current(stack) {
+            self.rename_fading = self.entries.iter().find_map(|entry| match entry {
+                GalleryEntry::Stack { dir, name, artworks } if std::path::Path::new(dir) == stack.dir() => {
+                    artworks.first().map(|top| (top.clone(), name.clone(), Instant::now()))
+                }
+                _ => None,
+            });
+        }
+    }
+
+    fn refused_stack_rename(&mut self) {
+        self.renaming = None;
+        self.renaming_stack = None;
+        self.rename_since = None;
+        self.rename_fading = None;
+        self.refresh_stack_titles();
+        self.elsewhere_alert.tell(tr("Couldn't rename stack"),
+            tr("The stack name changed or could not be saved. Your edit was not saved. Review the Gallery and try again."), None);
     }
 
     /// What the app is, over the gallery under a near-black veil: its mark 300 across in its
@@ -2123,10 +2163,14 @@ impl Gallery {
                                 && !self.selecting
                                 && let Some(top) = artworks.first()
                             {
-                                let shown =
-                                    GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
-                                self.renaming = Some((shown, name.clone(), false, name.clone()));
-                                self.renaming_stack = Some(dir.clone());
+                                if let Some(offer) = self.store.capture_stack_rename(dir, name) {
+                                    let shown =
+                                        GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
+                                    self.renaming = Some((shown, name.clone(), false, name.clone()));
+                                    self.renaming_stack = Some(offer);
+                                } else {
+                                    self.refused_stack_rename();
+                                }
                             } else if tapped && self.selecting {
                                 // selecting, a tap picks it (or lets it go), as an artwork's
                                 self.toggle_pick(entry);
@@ -5418,6 +5462,110 @@ mod tests {
         };
         shown.gallery.locks = root.join("open");
         (shown, stack, root)
+    }
+
+    #[test]
+    fn native_gallery_stack_rename_dismissal_keeps_external_title_and_conflict_requires_retry() {
+        let (mut shown, stack, root) = with_a_stack("title-conflict");
+        let store = shown.gallery.store.clone();
+        let file = std::path::Path::new(&stack).join("stack.json");
+        let open = |shown: &mut Shown| {
+            // Ordinary transition already finished; the next field is a new
+            // deliberate native click on the currently visible stack title.
+            shown.gallery.rename_fading = None;
+            shown.frame(Vec::new());
+            let cell =
+                *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).map(|(_, cell)| cell).unwrap();
+            let at = pos2(cell.center().x, Gallery::thumb_box(cell).bottom() + 18.0);
+            assert!(cell.contains(at));
+            shown.click(at);
+            assert!(shown.gallery.renaming_stack.is_some());
+            shown.whole(Vec::new());
+            shown.whole(Vec::new());
+            assert!(shown.gallery.renaming.as_ref().is_some_and(|(_, _, focused, _)| *focused));
+        };
+        let enter = |shown: &mut Shown| {
+            shown.whole(key_tap(egui::Key::Enter, egui::Modifiers::NONE));
+            shown.whole(Vec::new());
+            assert!(shown.gallery.renaming.is_none() && shown.gallery.renaming_stack.is_none());
+        };
+        let title = |shown: &Shown| {
+            shown
+                .gallery
+                .entries
+                .iter()
+                .find_map(|e| match e {
+                    GalleryEntry::Stack { dir, name, .. } if dir == &stack => Some(name.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // Untouched native field dismissal must issue no stale write or
+        // success animation using the previous title.
+        open(&mut shown);
+        assert_eq!(shown.gallery.renaming.as_ref().unwrap().1, "Pair");
+        store.rename_stack(stack.clone(), "Other window".into());
+        let external = std::fs::read(&file).unwrap();
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), external);
+        assert_eq!(title(&shown), "Other window");
+        assert!(!shown.gallery.elsewhere_alert.is_open());
+        if let Some((_, name, _)) = &shown.gallery.rename_fading {
+            assert_eq!(name, "Other window");
+        }
+
+        // Trim-equivalent text is not an edit either, even if the saved
+        // title again changed after opening this field.
+        open(&mut shown);
+        shown.whole(vec![Event::Text(" Other window ".into())]);
+        assert_eq!(shown.gallery.renaming.as_ref().unwrap().1, " Other window ");
+        store.rename_stack(stack.clone(), "New external title".into());
+        let external = std::fs::read(&file).unwrap();
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), external);
+        assert_eq!(title(&shown), "New external title");
+
+        // An actual edited field conflicts with an independent writer.
+        // Refuse, refresh to that writer's title and don't fade a false
+        // success. Only a new, explicit field opened on the new row can win.
+        open(&mut shown);
+        shown.whole(vec![Event::Text("My requested title".into())]);
+        assert_eq!(shown.gallery.renaming.as_ref().unwrap().1, "My requested title");
+        store.rename_stack(stack.clone(), "Competing title".into());
+        let external = std::fs::read(&file).unwrap();
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), external);
+        assert_eq!(title(&shown), "Competing title");
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.rename_fading.is_none());
+
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        open(&mut shown);
+        shown.whole(vec![Event::Text("Reviewed title".into())]);
+        assert_eq!(shown.gallery.renaming.as_ref().unwrap().1, "Reviewed title");
+        // The established modal's tap-away/blur also commits an actual edit.
+        let outside = pos2(35.0, shown.size.y - 30.0);
+        shown.whole(vec![Event::PointerMoved(outside), Shown::button(outside, true)]);
+        shown.whole(vec![Shown::button(outside, false)]);
+        shown.whole(Vec::new());
+        assert!(shown.gallery.renaming.is_none());
+        assert!(!shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(title(&shown), "Reviewed title");
+        assert_eq!(std::fs::read(&file).unwrap(), br#"{"name":"Reviewed title"}"#);
+
+        // Escape retains the established field dismissal behavior too;
+        // untouched text cannot overwrite the latest title on that route.
+        open(&mut shown);
+        store.rename_stack(stack.clone(), "Escape external title".into());
+        let external = std::fs::read(&file).unwrap();
+        shown.whole(key_tap(egui::Key::Escape, egui::Modifiers::NONE));
+        shown.whole(Vec::new());
+        assert!(shown.gallery.renaming.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), external);
+        assert_eq!(title(&shown), "Escape external title");
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
