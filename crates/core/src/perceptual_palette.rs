@@ -11,6 +11,11 @@ const MAX_EXACT: usize = 4096;
 const BINS: usize = 1 << 12;
 const ROUNDS: usize = 12;
 
+#[cfg(test)]
+std::thread_local! {
+    static BIN_MEAN_CALLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy, Default)]
 struct Bin {
     weight: u64,
@@ -24,11 +29,25 @@ impl Bin {
             *sum = sum.saturating_add(u64::from(value));
         }
     }
-    fn consider(&mut self, rgb: u32) {
+    /// This exact mean is invariant throughout the second source scan.
+    /// Keep the former division, not a rounded reciprocal or colour code.
+    fn mean(&self) -> [f64; 3] {
+        if self.weight == 0 {
+            return [0.0; 3];
+        }
+        #[cfg(test)]
+        BIN_MEAN_CALLS.with(|calls| {
+            if let Some(n) = calls.get() {
+                calls.set(Some(n + 1));
+            }
+        });
+        self.sum.map(|v| v as f64 / self.weight as f64)
+    }
+
+    fn consider(&mut self, rgb: u32, mean: [f64; 3]) {
         if self.weight == 0 {
             return;
         }
-        let mean = self.sum.map(|v| v as f64 / self.weight as f64);
         let distance = distance2(channels(rgb).map(f64::from), mean);
         if self.representative.is_none_or(|(d, c)| distance.total_cmp(&d).then(rgb.cmp(&c)).is_lt()) {
             self.representative = Some((distance, rgb));
@@ -65,10 +84,34 @@ fn admitted(pixel: u32) -> Option<u32> {
     (pixel >> 24 > 128).then_some(pixel & 0xFF_FFFF)
 }
 
+/// The first histogram pass is complete: only the representative can
+/// change below, never its bin's sums or frequency. Visit each admitted
+/// RGB candidate in the original order, using the same distance and tie
+/// comparator. The fixed vector is only allocated for the large path.
+fn select_bin_representatives<const FIXED_MEANS: bool>(pixels: &[u32], bins: &mut [Bin]) {
+    let means = FIXED_MEANS.then(|| bins.iter().map(Bin::mean).collect::<Vec<_>>());
+    for rgb in pixels.iter().copied().filter_map(admitted) {
+        let i = bin(rgb);
+        if let Some(b) = bins.get_mut(i) {
+            let mean = match &means {
+                Some(means) => means[i],
+                // Test-only earlier repeated division of the same weight
+                // and sums. The real source and candidate scan are shared.
+                None => b.mean(),
+            };
+            b.consider(rgb, mean);
+        }
+    }
+}
+
 /// Actual visible source representatives. Small colour sets remain
 /// exact; large sets use a bounded source histogram and actual source
 /// representative for each occupied box. No per-pixel Lab storage.
 pub(crate) fn extract(pixels: &[u32], count: usize) -> Vec<u32> {
+    extract_using::<true>(pixels, count)
+}
+
+fn extract_using<const FIXED_MEANS: bool>(pixels: &[u32], count: usize) -> Vec<u32> {
     let count = count.min(palette::SLOTS);
     if count == 0 {
         return Vec::new();
@@ -99,11 +142,7 @@ pub(crate) fn extract(pixels: &[u32], count: usize) -> Vec<u32> {
         None => {
             // Nearest actual RGB in its own bounded bin, not an invented
             // average. This second pass is only taken for large histograms.
-            for rgb in pixels.iter().copied().filter_map(admitted) {
-                if let Some(b) = bins.get_mut(bin(rgb)) {
-                    b.consider(rgb);
-                }
-            }
+            select_bin_representatives::<FIXED_MEANS>(pixels, &mut bins);
             bins.into_iter()
                 .filter_map(|b| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight)))
                 .collect::<Vec<_>>()
@@ -185,6 +224,9 @@ fn representatives(points: &[Point], count: usize) -> Vec<u32> {
     }
     centres.into_iter().filter_map(|i| points.get(i).map(|p| p.rgb)).collect()
 }
+
+#[cfg(test)]
+mod bin_mean_tests;
 
 #[cfg(test)]
 mod tests {
