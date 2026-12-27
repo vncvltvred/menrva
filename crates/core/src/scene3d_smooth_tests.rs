@@ -135,6 +135,184 @@ impl Shown {
     }
 }
 
+/// A model's screen-space builder supplies the actual pressure-dependent footprint, without
+/// the retained flat UV view's scale or turn. Projection and channel changes also retire it.
+#[test]
+fn actual_model_pressure_cursor_uses_screen_stamps_and_retires_with_owner() {
+    use menrva_engine::{geom::Vec2, stroke::StrokeBuilder, view::View};
+    use std::f32::consts::FRAC_PI_2;
+
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED MODEL PRESSURE CURSOR NATIVE") };
+    let shown = Shown::new(&gpu, CUBE, 256, (256, 256));
+    let s = &shown.s;
+    s.set_brush_size(0.3);
+    {
+        let mut st = s.shared.lock();
+        let (set, index) = st.brush_ref(st.tool);
+        let brush = &mut st.library[set].brushes[index];
+        for (key, value) in [
+            ("streamline", 0.0),
+            ("stabilization", 0.0),
+            ("motion_filtering", 0.0),
+            ("pen_taper_start", 0.0),
+            ("pen_taper_end", 0.0),
+            ("shape_rotation", 0.0),
+            ("input_style", 1.0),
+            ("relative_to_stroke", 0.0),
+            ("orient_to_screen", 0.0),
+            ("randomized", 0.0),
+            ("scatter", 0.0),
+            ("pressure_size_response", 0.0),
+        ] {
+            brush.set_setting(key, value);
+        }
+        brush.shape.rotation = 0.37;
+        brush.pressure_size = 1.0;
+        brush.min_size = 0.0;
+        brush.pressure_smoothing = 0.0;
+    }
+    // Establish an actual flat view before returning to the model. The old affine deliberately
+    // remains on State, and must not be used by the screen-space stroke.
+    let retained_flat = || {
+        assert!(s.model_flat());
+        let mut st = s.shared.lock();
+        let mut view = View::fit((256, 256), (256, 256));
+        view.gesture(Vec2::new(128.0, 128.0), Vec2::ZERO, 3.0, FRAC_PI_2);
+        st.view = Some(view);
+        view
+    };
+    s.set_model_flat(true);
+    let retained = retained_flat();
+    s.set_model_flat(false);
+    {
+        let st = s.shared.lock();
+        assert!(st.scene_shown());
+        assert_eq!(st.view, Some(retained));
+        assert!((retained.zoom() - 3.0).abs() < 1e-6);
+        assert!((retained.rotation() - FRAC_PI_2).abs() < 1e-6);
+    }
+    let low = || {
+        (0..12)
+            .map(|i| PenSample {
+                pressure: 0.2,
+                orientation: 0.25,
+                ..sample(82.0 + i as f32 * 4.0, 128.0, f64::from(i) * 8.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let high = || {
+        (12..26)
+            .map(|i| PenSample {
+                pressure: 0.8,
+                orientation: 1.1,
+                ..sample(82.0 + i as f32 * 4.0, 128.0, f64::from(i) * 8.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let check_actual = |screen: bool| {
+        let st = s.shared.lock();
+        assert_eq!(st.scene_shown(), screen);
+        let stamp = st.stroke.as_deref().and_then(StrokeBuilder::newest_stamp).expect("real native stamp");
+        let own = st.brush(st.tool).shape.rotation;
+        let (zoom, turn) = if screen {
+            (1.0, 0.0)
+        } else {
+            let view = st.view.unwrap();
+            (view.zoom(), view.rotation())
+        };
+        let radius = stamp.radius * zoom;
+        let angle = stamp.angle - own + turn;
+        assert!(radius.is_finite() && radius > 0.0 && angle.is_finite());
+        // Read the public atomics while the actual State is held: they must not wait on it.
+        assert_eq!(s.cursor_radius().map(f32::to_bits), Some(radius.to_bits()));
+        assert_eq!(s.cursor_turn().to_bits(), angle.to_bits());
+        (radius, angle)
+    };
+    let hovered = s.cursor_hovers(82.0, 128.0, None);
+    assert_eq!(hovered, 0.0, "model hover also has no flat canvas turn");
+    assert_eq!(s.cursor_radius(), None);
+    let blank = shown.textures().remove(0);
+    s.stroke_begin(PointerKind::Stylus, Vec::new());
+    assert!(s.shared.lock().stroke.as_deref().and_then(StrokeBuilder::newest_stamp).is_none());
+    assert_eq!(s.cursor_radius(), None);
+    s.stroke_cancel();
+
+    s.stroke_begin(PointerKind::Stylus, low());
+    let light = check_actual(true);
+    s.stroke_add(high());
+    let heavy = check_actual(true);
+    assert!(heavy.0 > light.0 * 1.5, "pressure: {light:?} -> {heavy:?}");
+    assert!((heavy.1 - light.1).abs() > 0.2, "pen rotation: {light:?} -> {heavy:?}");
+    // Model prediction is deliberately not laid; it cannot supply a newer cursor footprint.
+    s.stroke_predict(vec![PenSample { pressure: 0.0, orientation: 2.4, ..sample(212.0, 128.0, 240.0) }]);
+    assert_eq!(check_actual(true), heavy);
+    s.stroke_cancel();
+    assert_eq!(s.cursor_radius(), None);
+    assert_eq!(s.cursor_turn(), hovered);
+    assert_eq!(shown.textures().remove(0), blank, "cancellation kept no texture paint");
+
+    // An ordinary direct lift may first drain a queued move; publication for that last real
+    // move must not resurrect a cursor after the model stroke has been kept.
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(true);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(high());
+    assert!(s.shared.input_waiting());
+    s.stroke_end(Vec::new());
+    s.shared.set_frames_take_pen(false);
+    assert!(!s.shared.input_waiting());
+    assert!(s.shared.lock().stroke.is_none());
+    assert_eq!(s.cursor_radius(), None);
+    assert_eq!(s.cursor_turn(), hovered);
+    assert_ne!(shown.textures().remove(0), blank, "the real model pen stroke painted texture");
+    assert!(s.info().can_undo);
+
+    // A save/export's State::finish_stroke does not have to send a Shared frame. It still
+    // retires the real screen footprint.
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(true);
+    s.shared.lock().finish_stroke();
+    assert!(s.shared.lock().stroke.is_none());
+    assert_eq!(s.cursor_radius(), None);
+    assert_eq!(s.cursor_turn(), hovered);
+
+    // Actual projector transitions terminate the previous owner. The returned flat texture
+    // uses its own scale and angle, exactly as the ordinary 2D path has always done.
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(true);
+    s.set_model_flat(true);
+    assert!(s.model_flat());
+    assert!(s.shared.lock().stroke.is_none());
+    assert_eq!(s.cursor_radius(), None);
+    retained_flat();
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(false);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(high());
+    assert!(s.shared.input_waiting());
+    s.stroke_end(Vec::new());
+    s.shared.set_frames_take_pen(false);
+    assert!(!s.shared.input_waiting());
+    assert_eq!(s.cursor_radius(), None);
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(false);
+    s.set_model_flat(false);
+    assert!(s.shared.lock().stroke.is_none());
+    assert_eq!(s.cursor_radius(), None);
+    s.stroke_begin(PointerKind::Stylus, low());
+    check_actual(true);
+    s.set_model_channel(1);
+    assert_eq!(s.model_channel(), 1);
+    assert!(s.shared.lock().stroke.is_none());
+    assert_eq!(s.cursor_radius(), None);
+    assert_eq!(s.cursor_turn(), hovered);
+
+    assert_eq!(gpu.errors(), 0);
+    eprintln!(
+        "ACTUAL MODEL PRESSURE CURSOR NATIVE: begin/add, screen transform, pressure/angle, cancel, queued model/flat lifts, direct finish, flat/channel transitions"
+    );
+}
+
 fn differs(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, u8)> {
     assert_eq!(a.len(), b.len(), "as many textures");
     a.iter()

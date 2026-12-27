@@ -149,12 +149,23 @@ pub struct CursorHover {
     pub fill: f32,
 }
 
+/// The last real stamp's turn and radius on the screen (f32 bits, NaN before it has one).
+/// Shared by the input entry points and the actual stroke owner, which may be ended by a
+/// model's export or channel/view change without going through a pen event or a frame.
+pub(crate) struct PaintedCursor {
+    turn: AtomicU32,
+    radius: AtomicU32,
+}
+
+impl Default for PaintedCursor {
+    fn default() -> Self {
+        Self { turn: AtomicU32::new(f32::NAN.to_bits()), radius: AtomicU32::new(f32::NAN.to_bits()) }
+    }
+}
+
 /// The brush cursor's turns, kept beside the canvas's lock.
 pub(crate) struct CursorTurns {
-    /// The newest stamp's while a stroke is painted (an f32's bits; NaN before it has one), and
-    /// its radius on the screen (window pixels).
-    painted: AtomicU32,
-    painted_radius: AtomicU32,
+    pub(crate) painted: std::sync::Arc<PaintedCursor>,
     /// As last worked out where the pointer hovers.
     hovered: AtomicU32,
     heading: parking_lot::Mutex<Heading>,
@@ -170,8 +181,7 @@ pub(crate) struct CursorTurns {
 impl Default for CursorTurns {
     fn default() -> CursorTurns {
         CursorTurns {
-            painted: AtomicU32::new(f32::NAN.to_bits()),
-            painted_radius: AtomicU32::new(f32::NAN.to_bits()),
+            painted: std::sync::Arc::default(),
             hovered: AtomicU32::new(0f32.to_bits()),
             heading: parking_lot::Mutex::new(Heading::default()),
             fade: parking_lot::Mutex::new(HoverFade::default()),
@@ -190,9 +200,10 @@ fn store(a: &AtomicU32, v: f32) {
 }
 
 impl State {
-    /// The canvas's turn on the screen (radians, clockwise).
+    /// The stroke's canvas turn on the screen (radians, clockwise). A shown model is painted in
+    /// window pixels already: its retained flat texture view does not turn those stamps.
     fn view_turn(&self) -> f32 {
-        self.view.map_or(0.0, |v| v.rotation())
+        if self.scene_shown() { 0.0 } else { self.view.map_or(0.0, |v| v.rotation()) }
     }
 
     /// How far the cursor's outline turns past the current brush's own rotation (which
@@ -207,7 +218,8 @@ impl State {
     /// stroke painted, none before it has one.
     fn painted_stamp(&self) -> Option<(f32, f32)> {
         let stamp = self.stroke.as_ref()?.newest_stamp()?;
-        let zoom = self.view.map_or(1.0, |v| v.zoom());
+        // A model's stroke builder lays its stamps in window pixels, not UV/canvas pixels.
+        let zoom = if self.scene_shown() { 1.0 } else { self.view.map_or(1.0, |v| v.zoom()) };
         let radius = stamp.radius * zoom;
         Some((self.cursor_turn_for(stamp.angle), if radius.is_finite() { radius.max(0.0) } else { f32::NAN }))
     }
@@ -225,19 +237,31 @@ impl State {
     }
 }
 
+impl PaintedCursor {
+    /// Notes the newest stamp actually laid by the current stroke.
+    pub(crate) fn note(&self, st: &State) {
+        let (turn, radius) = st.painted_stamp().unwrap_or((f32::NAN, f32::NAN));
+        store(&self.turn, turn);
+        store(&self.radius, radius);
+    }
+
+    /// The owner no longer has a painted footprint.
+    pub(crate) fn forget(&self) {
+        store(&self.turn, f32::NAN);
+        store(&self.radius, f32::NAN);
+    }
+}
+
 impl Shared {
     /// Notes the newest stamp's turn and size for the cursor, the stroke's stamps laid (as `st`
     /// now is).
     pub(crate) fn note_painted_turn(&self, st: &State) {
-        let (turn, radius) = st.painted_stamp().unwrap_or((f32::NAN, f32::NAN));
-        store(&self.cursor.painted, turn);
-        store(&self.cursor.painted_radius, radius);
+        self.cursor.painted.note(st);
     }
 
     /// No stroke is painted: the cursor turns as it hovers, as big as the brush.
     pub(crate) fn forget_painted_turn(&self) {
-        store(&self.cursor.painted, f32::NAN);
-        store(&self.cursor.painted_radius, f32::NAN);
+        self.cursor.painted.forget();
     }
 }
 
@@ -299,7 +323,7 @@ impl CanvasSession {
     /// clockwise), as the stamps it stands for: while a stroke is painted, as its newest stamp is;
     /// else as one laid where the pointer last hovered would be. Read without waiting on the canvas.
     pub fn cursor_turn(&self) -> f32 {
-        let painted = load(&self.shared.cursor.painted);
+        let painted = load(&self.shared.cursor.painted.turn);
         if painted.is_finite() { painted } else { load(&self.shared.cursor.hovered) }
     }
 
@@ -317,7 +341,7 @@ impl CanvasSession {
     /// on the screen (window pixels), as it is laid (its pressure and start taper in); none before
     /// it has one, or not painting (the brush's own size then). Read without waiting on the canvas.
     pub fn cursor_radius(&self) -> Option<f32> {
-        Some(load(&self.shared.cursor.painted_radius)).filter(|r| r.is_finite())
+        Some(load(&self.shared.cursor.painted.radius)).filter(|r| r.is_finite())
     }
 }
 

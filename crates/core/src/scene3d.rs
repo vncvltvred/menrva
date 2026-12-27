@@ -3161,6 +3161,7 @@ impl State {
     /// The tool that had the texture shown flat has ended: the model shows again.
     pub(crate) fn scene_back_from_tool(&mut self) {
         if let Some(scene) = self.scene.as_mut().filter(|s| s.flat_for_tool) {
+            self.painted_cursor.forget();
             scene.flat = false;
             scene.flat_for_tool = false;
         }
@@ -3501,6 +3502,7 @@ impl State {
         if !laid {
             self.begin_material_strokes(&brush, canvas_style, current);
         }
+        self.painted_cursor.note(self);
     }
 
     /// A stroke on a part's colour paints its roughness and metalness too, on the same layer and
@@ -3560,6 +3562,9 @@ impl State {
     }
 
     pub(crate) fn scene_stroke_add(&mut self, samples: &[PenSample], last: bool) {
+        if last {
+            self.painted_cursor.forget();
+        }
         let Some(builder) = self.stroke.as_mut() else { return };
         let stamps = builder.add(&window_samples(samples));
         let drawn = builder.stamp_count();
@@ -3582,10 +3587,13 @@ impl State {
             // carried on at once and kept, so undo sees it as soon as the pen lifts
             scene.ending = true;
             self.carry_stroke();
+        } else {
+            self.painted_cursor.note(self);
         }
     }
 
     pub(crate) fn scene_stroke_cancel(&mut self) {
+        self.painted_cursor.forget();
         self.stroke = None;
         let Some(scene) = self.scene.as_mut() else { return };
         scene.stroking = false;

@@ -956,6 +956,8 @@ pub(crate) fn nearest_quarter_turns(angle: f32) -> Option<u8> {
 }
 
 pub(crate) struct State {
+    // The model stroke owner can publish/retire its real footprint even without a Shared frame.
+    painted_cursor: Arc<cursor_turn::PaintedCursor>,
     pub(crate) doc: Document,
     /// Fitted once the window's size is known.
     pub(crate) view: Option<View>,
@@ -1683,6 +1685,11 @@ impl State {
 
     /// Finishes an open stroke.
     fn finish_stroke(&mut self) {
+        // A shown model or its flat texture can be finished without the input entry point,
+        // including by a save/export or when changing which projection is painted.
+        if self.scene.is_some() {
+            self.painted_cursor.forget();
+        }
         self.wet_cancel_pending();
         // a stroke filling what it encloses fills it
         if self.end_fill(&[]) {
@@ -4002,7 +4009,9 @@ impl CanvasSession {
         let [paint_brush, erase_brush, smudge_brush] =
             [(1, 0), (3, 0), (2, 0)].map(|origin| brush_library::place_of(&shelf, origin));
         let painted_on = doc.current().0;
+        let cursor = cursor_turn::CursorTurns::default();
         let state = State {
+            painted_cursor: Arc::clone(&cursor.painted),
             doc,
             view: None,
             view_motion: None,
@@ -4308,7 +4317,7 @@ impl CanvasSession {
                 read_wait_ms: std::sync::atomic::AtomicU64::new(
                     u64::try_from(FRAMES_LAY_MOST.as_millis()).unwrap_or(u64::MAX),
                 ),
-                cursor: cursor_turn::CursorTurns::default(),
+                cursor,
                 lands_on: pour::LandsOn::default(),
                 frame_notes: Box::default(),
                 sound_read: parking_lot::Mutex::new(None),
@@ -4975,6 +4984,11 @@ impl Shared {
             self.stroke_open.store(false, std::sync::atomic::Ordering::Release);
             // (the input waiting for the canvas came before)
             self.take_queued_input(st);
+        }
+        // A queued move may just have republished the last real stamp of a model's flat
+        // texture. The pen is lifting, and this path does not end via scene_stroke_add.
+        if st.scene.is_some() && !st.scene_shown() {
+            self.forget_painted_turn();
         }
         if st.hold_end(&samples) {
             return false;
@@ -5662,6 +5676,9 @@ impl CanvasSession {
             st.board.let_go_textures();
             st.shape_aside = None;
             st.pending_pixels.clear();
+            if st.scene.is_some() {
+                st.painted_cursor.forget();
+            }
             st.scene = None;
             // and the canvas the brushes' sample strokes are drawn on, and the pictures they drew
             st.preview = None;
