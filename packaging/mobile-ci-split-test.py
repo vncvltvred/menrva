@@ -17,6 +17,9 @@ RELEASE = (WORKFLOWS / "release.yml").read_text()
 def workflow_call(name):
     command = "run: bash ios/check-ipad-build.sh " + name
     assert IPAD.count(command) == 1
+    # GitHub runner context is available in steps.env, not jobs.<job_id>.env.
+    step_env = "        env:\n          IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device\n"
+    assert IPAD.count(step_env + "        " + command) == 1
     return command[len("run: "):].split()
 
 
@@ -26,7 +29,8 @@ for workflow in (IPAD, MINI, CI):
     assert "ios/build-ipa.sh" not in workflow and "ios/sign-ipa.sh" not in workflow
     assert "assembleFullRelease" not in workflow and "assembleMiniRelease" not in workflow
     assert "ipados-work-in-progress" not in workflow and "dist-widget" not in workflow
-assert "IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device" in IPAD
+assert IPAD.count("IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device") == 2
+assert "    env:\n      IPAD_CI_DERIVED:" not in IPAD
 assert "name: Plugin filters on Metal" in IPAD and "name: iPad screens (simulator)" in IPAD
 assert "xcrun simctl install" in IPAD and "name: ipad-screens" in IPAD
 assert "bash ios/test-mini.sh" in MINI and "MenrvaMini.xcresult" in MINI

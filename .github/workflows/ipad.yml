@@ -27,8 +27,6 @@ jobs:
     if: ${{ !github.event.repository.private }}
     # An Intel Mac can cross-compile for the device without taking a simulator runner.
     runs-on: macos-15-intel
-    env:
-      IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device
     steps:
       - uses: actions/checkout@v4
 
@@ -45,12 +43,16 @@ jobs:
         run: brew install xcodegen
 
       - name: Compile the iPad device app
+        env:
+          IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device
         run: bash ios/check-ipad-build.sh app
 
       # Preserve the optional widget compile check, without archiving, signing
       # or generating an IPA. Reuse the first device build's derived data.
       - name: Compile the Recent artwork widget
         continue-on-error: true
+        env:
+          IPAD_CI_DERIVED: ${{ runner.temp }}/menrva-ipad-device
         run: bash ios/check-ipad-build.sh widget
 
   # plugin filters' GPU path on Metal, which nothing else here runs it on. A test with no GPU says
