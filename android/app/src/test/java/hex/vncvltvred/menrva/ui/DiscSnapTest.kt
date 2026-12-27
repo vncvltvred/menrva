@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
@@ -142,6 +144,187 @@ class DiscSnapTest {
         assertEquals(1, picks.count { it.second })
         assertFalse("the continuation is unsnapped", picks.last().second)
         assertTrue(picks.last().first.x > picks.first().first.x)
+    }
+
+    /** Native batched event through the real shared Compose picker. A motion can
+     * exceed slop in historical samples and return to its starting position
+     * before the event is dispatched. That is still a drag. */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun coalescedOutAndBackMotionIsNotATapAndReleasesAnAlreadySnappedDrag() {
+        val picks = mutableListOf<Pair<Offset, Boolean>>()
+        var historicalSamples = 0
+        compose.setContent {
+            Box(Modifier.size(300.dp).pointerInput(Unit) {
+                // Positive evidence that the real Android injection delivered history.
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        historicalSamples += event.changes.sumOf { it.historical.size }
+                    }
+                }
+            }) {
+                Box(Modifier.size(300.dp).testTag("disc").pointerInput(Unit) {
+                    val taps = DiscSnapTaps()
+                    awaitEachGesture {
+                        val down = awaitPickerDown(size.width / 2f)
+                        if (down == null) {
+                            taps.clear()
+                            return@awaitEachGesture
+                        }
+                        trackDiscTouch(taps, down, onRing = false) { p, snap -> picks.add(p to snap) }
+                    }
+                })
+            }
+        }
+        val node = compose.onNodeWithTag("disc")
+        node.performTouchInput {
+            down(center)
+            // The dispatch position stays center; only the real event history leaves
+            // the slop region. Without history this looks like a short stationary tap.
+            moveWithHistory(
+                relativeHistoricalTimes = listOf(-10L, -5L),
+                historicalCoordinates = listOf(center + Offset(size.width * 0.25f, 0f), center),
+                delayMillis = 30L,
+            )
+            up()
+            advanceEventTime(100L)
+            down(center)
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue("the pointer event really carried intermediate samples", historicalSamples >= 2)
+        assertTrue(picks.isNotEmpty())
+        assertTrue("an out-and-back drag cannot arm the later snap", picks.none { it.second })
+
+        val firstHistory = historicalSamples
+        picks.clear()
+        node.performTouchInput {
+            advanceEventTime(400L)
+            down(center)
+            advanceEventTime(20L)
+            up()
+            advanceEventTime(100L)
+            down(center)
+            // A legitimate second tap did snap. This batched excursion now
+            // crosses slop, though the newest position is back inside it.
+            moveWithHistory(
+                relativeHistoricalTimes = listOf(-10L, -5L),
+                historicalCoordinates = listOf(center + Offset(size.width * 0.25f, 0f), center),
+                delayMillis = 30L,
+            )
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue(historicalSamples >= firstHistory + 2)
+        assertEquals(1, picks.count { it.second })
+        assertFalse("the snapped second contact becomes an ordinary drag on the batched event", picks.last().second)
+        assertEquals("do not replay historical colour updates", picks.first().first, picks.last().first)
+
+        val secondHistory = historicalSamples
+        picks.clear()
+        node.performTouchInput {
+            advanceEventTime(400L)
+            down(center)
+            moveWithHistory(
+                relativeHistoricalTimes = listOf(-5L),
+                historicalCoordinates = listOf(center + Offset(1f, 0f)),
+                delayMillis = 20L,
+            )
+            up()
+            advanceEventTime(100L)
+            down(center)
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue(historicalSamples > secondHistory)
+        assertEquals("genuine short taps with history within slop still snap", 1, picks.count { it.second })
+        assertTrue(picks.last().second)
+    }
+
+    /** Cancellation and an actual multi-pointer event still leave no tap receipt. */
+    @Test
+    fun consumedUpAndPinchRemainDisarmedBeforeANewTouch() {
+        val picks = mutableListOf<Pair<Offset, Boolean>>()
+        var cancelled = false
+        var pinches = 0
+        compose.setContent {
+            Box(Modifier.size(300.dp).pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (!cancelled) {
+                            event.changes.firstOrNull { it.previousPressed && !it.pressed }?.let {
+                                it.consume()
+                                cancelled = true
+                            }
+                        }
+                    }
+                }
+            }) {
+                Box(Modifier.size(300.dp).testTag("disc").pointerInput(Unit) {
+                    val taps = DiscSnapTaps()
+                    awaitEachGesture {
+                        val down = awaitPickerDown(size.width / 2f)
+                        if (down == null) {
+                            taps.clear()
+                            return@awaitEachGesture
+                        }
+                        val pinch = trackDiscTouch(taps, down, onRing = false) { p, snap -> picks.add(p to snap) }
+                        if (pinch != null) {
+                            pinches++
+                            pinch.changes.forEach { it.consume() }
+                            // The actual picker delegates the rest to discPinch.
+                            while (currentEvent.changes.any { it.pressed }) {
+                                awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                })
+            }
+        }
+        val node = compose.onNodeWithTag("disc")
+        node.performTouchInput {
+            down(center)
+            advanceEventTime(20L)
+            up() // consumed in Initial pass, no genuine first tap
+            advanceEventTime(100L)
+            down(center)
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue(cancelled)
+        assertTrue(picks.none { it.second })
+
+        picks.clear()
+        node.performTouchInput {
+            advanceEventTime(400L)
+            down(0, center)
+            advanceEventTime(20L)
+            down(1, center + Offset(size.width * 0.20f, 0f))
+            advanceEventTime(20L)
+            up(1)
+            up(0)
+            advanceEventTime(100L)
+            down(center)
+            up()
+        }
+        compose.waitForIdle()
+        assertEquals(1, pinches)
+        assertTrue("a pinch cannot leave a first tap", picks.none { it.second })
+
+        picks.clear()
+        node.performTouchInput {
+            advanceEventTime(400L)
+            down(center)
+            advanceEventTime(20L)
+            up()
+            advanceEventTime(100L)
+            down(center)
+            up()
+        }
+        compose.waitForIdle()
+        assertEquals("deliberate single-pointer taps still work after cancellation and pinch", 1, picks.count { it.second })
     }
 
     @Test

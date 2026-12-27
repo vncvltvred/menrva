@@ -63,7 +63,7 @@ internal class DiscSnapTaps {
         val snapped: Boolean get() = wasSnapped && !moved
 
         fun observe(at: Offset) {
-            if ((at - down).getDistance() > slop) moved = true
+            if (!moved && (at - down).getDistance() > slop) moved = true
         }
     }
 
@@ -112,11 +112,21 @@ internal suspend fun AwaitPointerEventScope.trackDiscTouch(
             taps.clear()
             return null
         }
+        val wasSnapped = touch.snapped
+        // A coalesced pointer event can travel out past slop and return to its last
+        // position before dispatch. Such a contact was a drag, not a fresh tap.
+        // History changes only the gesture classification; keep one live colour
+        // update at the current position, not one for every old sample.
+        for (sample in ch.historical) {
+            if (touch.moved) break
+            touch.observe(sample.position)
+        }
         touch.observe(ch.position)
         if (!ch.pressed) {
             if (ch.previousPressed) {
-                // Include motion carried by the actual terminal up; a displaced lift is a drag.
-                if (touch.moved && ch.position != ch.previousPosition) send(ch.position, false)
+                // Include terminal motion, also when a batched excursion returned
+                // to the previous position but released a deliberate snap.
+                if (touch.moved && (wasSnapped || ch.position != ch.previousPosition)) send(ch.position, false)
                 taps.finish(touch, ch.uptimeMillis, released = true, timeoutMs = timeout)
             } else taps.clear()
             return null
