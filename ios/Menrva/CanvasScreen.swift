@@ -346,6 +346,7 @@ struct CanvasScreen: View {
                 }
                 if model.canvasInfoOpen {
                     CanvasInfoPage(model: model, screen: screen.size)
+                        .id(model.canvasInfoVisit)
                         .transition(.move(edge: .bottom))
                 }
                 if model.gestureControlsOpen {
@@ -1220,12 +1221,14 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         model.noteTime()
         model.keepChoicesNow()
         leaving = true
+        model.canvasInfoLeaving = true
         // off the main thread: a large artwork takes a while
         DispatchQueue.global(qos: .userInitiated).async {
             let left = session.saveToLeave(dir: dir)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.leaving = false
+                model.canvasInfoLeaving = false
                 switch left {
                 case .left:
                     model.saveSucceeded()
@@ -1262,6 +1265,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         let lapse = model.timeLapse.lapse
         let then = model.afterLeaving
         model.afterLeaving = nil
+        model.canvasInfoLeaving = true
+        model.canvasInfoOpen = false
         model.stopWatching()
         StrokeSound.shared.follow(nil, on: false)
         // the gallery zooms out of the artwork's cell, a picture of the canvas fading away over it

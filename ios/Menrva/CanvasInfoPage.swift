@@ -144,6 +144,65 @@ private struct Rows: View {
     }
 }
 
+/// The exact Canvas Info visit, including the immutable session and folder behind it.
+struct CanvasInfoOwner {
+    private let session: ObjectIdentifier
+    let folder: String
+    let visit: UUID
+
+    init(session: AnyObject, folder: String, visit: UUID) {
+        self.session = ObjectIdentifier(session)
+        self.folder = folder
+        self.visit = visit
+    }
+
+    func matches(session: AnyObject, folder: String, visit: UUID, open: Bool) -> Bool {
+        open && self.session == ObjectIdentifier(session) && self.folder == folder && self.visit == visit
+    }
+}
+
+/// An old unreadable signature can appear empty. Only drawing or Clear approves its replacement.
+struct CanvasSignatureDraft {
+    private(set) var strokes: [[CGPoint]]
+    private var edited = false
+    private var receipt = UUID()
+
+    struct Contact {
+        fileprivate let receipt: UUID
+        fileprivate let index: Int
+    }
+
+    init(_ strokes: [[CGPoint]]) {
+        self.strokes = strokes
+    }
+
+    mutating func begin(_ point: CGPoint) -> Contact? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        edited = true
+        let contact = Contact(receipt: receipt, index: strokes.count)
+        strokes.append([point])
+        return contact
+    }
+
+    @discardableResult
+    mutating func append(_ contact: Contact, _ point: CGPoint) -> Bool {
+        guard receipt == contact.receipt, strokes.indices.contains(contact.index), point.x.isFinite, point.y.isFinite else { return false }
+        strokes[contact.index].append(point)
+        return true
+    }
+
+    mutating func clear() {
+        receipt = UUID()
+        edited = true
+        strokes = []
+    }
+
+    /// nil is untouched; an empty array is explicitly Clear. This is a detached snapshot.
+    func edit() -> [[Float]]? {
+        edited ? strokes.map { stroke in stroke.flatMap { [Float($0.x), Float($0.y)] } } : nil
+    }
+}
+
 /// Canvas information, full screen: a rail of pages (about the artwork, its dimensions, layers,
 /// colour profile, video and statistics), the artwork's name to edit as the title, Cancel and Done.
 struct CanvasInfoPage: View {
@@ -163,14 +222,17 @@ struct CanvasInfoPage: View {
     @State private var profile: String
     @State private var askProfile = false
     @State private var profileAsked = false
-    /// Strokes of points across the signature's box, 0..1.
-    @State private var signature: [[CGPoint]]
+    /// Strokes of points across the signature's box, 0..1, plus explicit edit intent.
+    @State private var signature: CanvasSignatureDraft
     private let info: ArtworkInfo
+    private let owner: CanvasInfoOwner
+    private static let aboutWrites = DispatchQueue(label: "menrva.canvas-info.about", qos: .utility)
 
     init(model: CanvasModel, screen: CGSize) {
         self.model = model
         self.screen = screen
         let session = model.session
+        owner = CanvasInfoOwner(session: session, folder: model.dir, visit: model.canvasInfoVisit)
         let about = session.artworkInfo()
         info = about
         let initial = session.displayName()
@@ -183,18 +245,25 @@ struct CanvasInfoPage: View {
         let strokes = readSignature(dir: model.dir).map { flat in
             stride(from: 0, to: flat.count - 1, by: 2).map { CGPoint(x: CGFloat(flat[$0]), y: CGFloat(flat[$0 + 1])) }
         }
-        _signature = State(initialValue: strokes)
+        _signature = State(initialValue: CanvasSignatureDraft(strokes))
     }
 
     private var wide: Bool {
         screen.width > screen.height
     }
 
+    private var ownsCanvasInfo: Bool {
+        owner.matches(session: model.session, folder: model.dir, visit: model.canvasInfoVisit, open: model.canvasInfoOpen && !model.canvasInfoLeaving)
+    }
+
     private func close() {
-        model.canvasInfoOpen = false
+        if ownsCanvasInfo {
+            model.canvasInfoOpen = false
+        }
     }
 
     private func done(asked: Bool = false) {
+        guard ownsCanvasInfo else { return }
         let session = model.session
         // another profile is asked about first, as measured (a time-lapse recorded or not)
         if !asked, profile != session.profile() {
@@ -213,20 +282,23 @@ struct CanvasInfoPage: View {
         close()
     }
 
-    /// Keeps the author's photo and the signature in the artwork's folder, off the main thread.
+    /// Keeps explicitly edited About fields in the admitted artwork's folder, off the main thread.
     private func keepAbout() {
-        let dir = model.dir
+        guard ownsCanvasInfo else { return }
+        let dir = owner.folder
         let photo = newPhoto
-        let strokes = signature.map { stroke in stroke.flatMap { [Float($0.x), Float($0.y)] } }
-        DispatchQueue.global(qos: .utility).async { [model] in
+        let strokes = signature.edit()
+        guard photo != nil || strokes != nil else { return }
+        Self.aboutWrites.async { [weak model] in
             var failed: String?
             if let photo, (try? writePhoto(dir: dir, bytes: photo)) == nil {
                 failed = tr("The photo couldn't be kept.")
-            } else if (try? writeSignature(dir: dir, strokes: strokes)) == nil {
-                failed = tr("The signature couldn't be kept.")
+            }
+            if (try? writeSignatureEdit(dir: dir, strokes: strokes)) == nil {
+                failed = failed ?? tr("The signature couldn't be kept.")
             }
             if let failed {
-                DispatchQueue.main.async { model.showNotice(failed, warning: true) }
+                DispatchQueue.main.async { [weak model] in model?.showNotice(failed, warning: true) }
             }
         }
     }
@@ -482,8 +554,10 @@ struct CanvasInfoPage: View {
                 ) : nil,
                 onCancel: {
                     askProfile = false
-                    profile = model.session.profile()
-                    done(asked: true)
+                    if ownsCanvasInfo {
+                        profile = model.session.profile()
+                        done(asked: true)
+                    }
                 },
                 onAction: {
                     askProfile = false
@@ -497,7 +571,7 @@ struct CanvasInfoPage: View {
             photoItem = nil
             Task { @MainActor in
                 // only a picture that reads takes the old photo's place
-                if let data = try? await item.loadTransferable(type: Data.self), let picture = UIImage(data: data) {
+                if let data = try? await item.loadTransferable(type: Data.self), let picture = UIImage(data: data), ownsCanvasInfo {
                     newPhoto = data
                     photo = picture
                 }
@@ -505,6 +579,10 @@ struct CanvasInfoPage: View {
         }
         .filePicker(isPresented: $profileAsked, types: [.item]) { urls in
             // a profile of the canvas's kind is picked to change to
+            guard ownsCanvasInfo else {
+                urls.first?.dropPickedCopy()
+                return
+            }
             guard let url = urls.first, let bytes = url.readPicked() else {
                 ImportProblem.tell(tr("This file couldn't be read."))
                 return
@@ -525,11 +603,12 @@ struct CanvasInfoPage: View {
 private struct AboutCard: View {
     let photo: UIImage?
     @Binding var author: String
-    @Binding var signature: [[CGPoint]]
+    @Binding var signature: CanvasSignatureDraft
     let onPhoto: () -> Void
 
-    /// The stroke a touch is drawing.
-    @State private var drawing = false
+    /// The exact stroke a touch is drawing; Clear invalidates it without starting another.
+    @State private var drawing: CanvasSignatureDraft.Contact?
+    @GestureState private var pressing = false
 
     private func signatureBox() -> some View {
         let width: CGFloat = 401
@@ -541,7 +620,7 @@ private struct AboutCard: View {
                 line.move(to: CGPoint(x: from, y: 82))
                 line.addLine(to: CGPoint(x: from + 305, y: 82))
                 context.stroke(line, with: .color(signLine), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
-                for stroke in signature {
+                for stroke in signature.strokes {
                     var path = Path()
                     path.addLines(stroke.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) })
                     context.stroke(path, with: .color(ink), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
@@ -551,17 +630,22 @@ private struct AboutCard: View {
             // drawn with a finger or pen over the dashed line
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($pressing) { _, down, _ in down = true }
                     .onChanged { drag in
                         let p = CGPoint(x: drag.location.x / width, y: drag.location.y / height)
-                        if drawing, !signature.isEmpty {
-                            signature[signature.count - 1].append(p)
+                        if let held = drawing {
+                            signature.append(held, p)
                         } else {
-                            drawing = true
-                            signature.append([p])
+                            drawing = signature.begin(p)
                         }
                     }
-                    .onEnded { _ in drawing = false }
+                    .onEnded { _ in drawing = nil }
             )
+            .onChange(of: pressing) { _, down in
+                if !down {
+                    drawing = nil
+                }
+            }
             Text(verbatim: tr("Sign here"))
                 .font(.system(size: 11))
                 .foregroundStyle(signInk)
@@ -572,7 +656,7 @@ private struct AboutCard: View {
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(signClear))
                 .contentShape(Circle())
-                .onTapGesture { signature = [] }
+                .onTapGesture { signature.clear() }
                 .offset(x: 330, y: 58)
         }
         .frame(width: width, height: height)
