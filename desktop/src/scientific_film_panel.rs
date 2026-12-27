@@ -5,6 +5,8 @@ use menrva_core::{
     paint_film_lab::{self as lab, Film, LabError, MediumState},
     tr,
 };
+mod curvature;
+use curvature::CurvaturePanel;
 mod sag;
 use sag::SagPanel;
 mod uptake;
@@ -22,10 +24,19 @@ enum Page {
     Sag,
     Uptake,
     Thixotropy,
+    Curvature,
 }
 impl Page {
-    const ALL: [Self; 7] =
-        [Self::Hiding, Self::Interface, Self::Order, Self::Rewet, Self::Sag, Self::Uptake, Self::Thixotropy];
+    const ALL: [Self; 8] = [
+        Self::Hiding,
+        Self::Interface,
+        Self::Order,
+        Self::Rewet,
+        Self::Sag,
+        Self::Uptake,
+        Self::Thixotropy,
+        Self::Curvature,
+    ];
     fn name(self) -> &'static str {
         match self {
             Self::Hiding => tr("Hiding & coverage"),
@@ -35,6 +46,7 @@ impl Page {
             Self::Sag => tr("Oil sag · incline"),
             Self::Uptake => tr("Ground uptake"),
             Self::Thixotropy => tr("Thixotropy"),
+            Self::Curvature => tr("Curvature"),
         }
     }
 }
@@ -53,6 +65,7 @@ pub(crate) struct FilmPanel {
     sag: SagPanel,
     uptake: UptakePanel,
     thixotropy: RheologyPanel,
+    curvature: CurvaturePanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
 }
@@ -73,6 +86,7 @@ impl Default for FilmPanel {
             sag: SagPanel::default(),
             uptake: UptakePanel::default(),
             thixotropy: RheologyPanel::default(),
+            curvature: CurvaturePanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
         }
@@ -108,6 +122,7 @@ impl FilmPanel {
             Page::Sag => self.sag.show(ui),
             Page::Uptake => self.uptake.show(ui),
             Page::Thixotropy => self.thixotropy.show(ui),
+            Page::Curvature => self.curvature.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -352,14 +367,22 @@ mod tests {
         let before = panel.film;
         let uptake_before = panel.uptake.evidence();
         let rheology_before = panel.thixotropy.evidence();
+        let curvature_before = panel.curvature.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
         let hiding = lab::hiding_study(panel.film).unwrap();
         assert_ne!(hiding.dark_full, hiding.dark_covered);
-        for target in
-            [Page::Order, Page::Interface, Page::Rewet, Page::Sag, Page::Uptake, Page::Thixotropy, Page::Hiding]
-        {
+        for target in [
+            Page::Order,
+            Page::Interface,
+            Page::Rewet,
+            Page::Sag,
+            Page::Uptake,
+            Page::Thixotropy,
+            Page::Curvature,
+            Page::Hiding,
+        ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: p,
@@ -382,6 +405,11 @@ mod tests {
                 panel.thixotropy.evidence(),
                 rheology_before,
                 "navigation does not shear or age the virtual rheology sample"
+            );
+            assert_eq!(
+                panel.curvature.evidence(),
+                curvature_before,
+                "navigation does not advance or reconfigure the detached curvature sample"
             );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();

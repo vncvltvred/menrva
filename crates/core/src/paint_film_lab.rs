@@ -4,6 +4,8 @@
 //! calibrated surface, canvas mutation, profile inference or file I/O.
 use std::fmt;
 
+/// Detached closed-grid curvature-energy relaxation experiment.
+pub mod curvature;
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
 /// Independent reversible structure/viscosity history study.
