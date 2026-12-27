@@ -2504,6 +2504,18 @@ fn waiting_picture(
     read
 }
 
+/// Update only the actual shared compositing settings of a waiting channel's
+/// matching layer owners. Unlike an export's temporary read, the viewport binds
+/// the waiting canvas's own composite texture and must keep these settings adopted.
+/// No layer topology, raw bytes, document steps or other panel/profile state changes.
+fn follow_waiting_picture(gpu: &Gpu, set: &mut TextureSet, shared: &Document) {
+    let TextureSet { canvas: Some(canvas), doc, .. } = set else { return };
+    let Some(picture) = doc.with_matching_layer_composite_settings(shared) else { return };
+    *doc = picture;
+    canvas.invalidate();
+    canvas.render_finished(gpu, doc);
+}
+
 /// Makes `set`'s canvas if it has none (with the pixels it waits with): one that takes the
 /// strokes carried onto the model, drawing them in `stroke`, and goes without brush images.
 fn set_canvas(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<(), String> {
@@ -4042,6 +4054,32 @@ impl State {
             // the session's canvas draws its strokes in the texture its kind shares, as the others
             let stroke = scene.stroke(gpu, scene.channel != 0);
             canvas.draw_strokes_in(gpu, &stroke);
+        }
+        // The active canvas has rendered (including a queued undo or a live
+        // opacity drag). Its document is the current part's shared authority.
+        // Other parts' parked Color documents own their matching layer settings.
+        // The retained channel views and albedo mip inputs must reflect these
+        // settings before the model binds them, not just after a channel switch.
+        if scene.channel != 0
+            && let Some(set) = scene.sets.get_mut(scene.current).and_then(Option::as_mut)
+        {
+            follow_waiting_picture(gpu, set, &self.doc);
+        }
+        for (part, pair) in scene.channels.iter_mut().enumerate() {
+            let shared = if part == scene.current {
+                Some(&self.doc)
+            } else {
+                scene.sets.get(part).and_then(Option::as_ref).map(|set| &set.doc)
+            };
+            if let Some(shared) = shared {
+                for (k, slot) in pair.iter_mut().enumerate() {
+                    if (part, k + 1) != (scene.current, scene.channel)
+                        && let Some(set) = slot.as_mut()
+                    {
+                        follow_waiting_picture(gpu, set, shared);
+                    }
+                }
+            }
         }
         scene.tell_view_what_shows();
         let Some(view) = scene.view.as_mut() else { return };
@@ -6849,6 +6887,183 @@ f 1/1 2/2",
         assert_eq!(owners(false), before);
         assert_eq!((s.texture_set(), s.model_channel()), (1, 1));
         assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_model_viewport_adopts_shared_settings_before_channel_binding_without_extra_steps() {
+        // Two separate complete cubes, not a split single cube whose second
+        // material could be on a face that the default camera cannot see.
+        const TWO: &str = "v -3 -1 -1\nv -1 -1 -1\nv -1 1 -1\nv -3 1 -1\n\
+                           v -3 -1 1\nv -1 -1 1\nv -1 1 1\nv -3 1 1\n\
+                           v 1 -1 -1\nv 3 -1 -1\nv 3 1 -1\nv 1 1 -1\n\
+                           v 1 -1 1\nv 3 -1 1\nv 3 1 1\nv 1 1 1\n\
+                           vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                           usemtl left\nf 1/1 4/4 3/3 2/2\nf 5/1 6/2 7/3 8/4\nf 4/1 8/2 7/3 3/4\n\
+                           f 2/1 3/2 7/3 6/4\nf 1/1 5/2 8/3 4/4\nf 1/1 2/2 6/3 5/4\n\
+                           usemtl right\nf 9/1 12/4 11/3 10/2\nf 13/1 14/2 15/3 16/4\nf 12/1 16/2 15/3 11/4\n\
+                           f 10/1 11/2 15/3 14/4\nf 9/1 13/2 16/3 12/4\nf 9/1 10/2 14/3 13/4\n";
+        let make = || {
+            CanvasSession::open_model(TWO.as_bytes().to_vec(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap()
+        };
+        let s = make();
+        let raw: [[Vec<u8>; 3]; 2] = [
+            [[166, 23, 98, 255], [55, 55, 55, 255], [179, 179, 179, 255]],
+            [[18, 141, 217, 255], [102, 102, 102, 255], [207, 207, 207, 255]],
+        ]
+        .map(|part| part.map(|p| p.repeat(64 * 64)));
+        let clear = vec![0u8; 64 * 64 * 4];
+        let load = |s: &CanvasSession, maps: &[[&[u8]; 3]; 2]| {
+            for (part, channels) in maps.iter().enumerate() {
+                for (channel, rgba) in channels.iter().enumerate() {
+                    assert!(s.set_model_texture(part as u32, channel as u32, rgba.to_vec()));
+                }
+            }
+        };
+        load(&s, &raw.each_ref().map(|part| part.each_ref().map(Vec::as_slice)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MATCHING MODEL VIEWPORT GPU");
+        }
+        let gpu = s.shared.lock().gpu.as_ref().unwrap().clone();
+        // Independently render the exact same geometry/camera/lights with explicit
+        // transparent texture bytes where the model should show its own material.
+        // No shared-metadata propagation is involved in these reference frames.
+        let control = |maps: [[&[u8]; 3]; 2]| {
+            let other = make();
+            load(&other, &maps);
+            {
+                let mut st = other.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            frame_pixels(&other, 128)
+        };
+        let half = control([[clear.as_slice(); 3], raw[1].each_ref().map(Vec::as_slice)]);
+        let none = control([[clear.as_slice(); 3]; 2]);
+        assert_ne!(half, none, "a painted second part visibly differs from model material");
+        assert_ne!(frame_pixels(&s, 128), half);
+        let base = s.shared.lock().doc.current();
+        // Warm the six actual channel owners and give each genuine retained
+        // document history without changing the final paint or topology.
+        for part in 0..2 {
+            s.choose_texture_set(part);
+            for channel in 0..3 {
+                s.set_model_channel(channel);
+                assert!(s.set_layer_opacity(base.0, 0.0, true));
+                assert!(s.set_layer_opacity(base.0, 1.0, true));
+                frame(&s, 128);
+            }
+        }
+        #[derive(Debug, PartialEq)]
+        struct Owner {
+            doc: super::Document,
+            id: u64,
+            history: (u64, u64, (usize, usize), Option<u64>, Option<u64>),
+            raw: Vec<u8>,
+            composite: Vec<u8>,
+            composites: u64,
+        }
+        let owners = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let scene = st.scene.as_mut().unwrap();
+            let (current, channel) = (scene.current, scene.channel);
+            let keep = |doc: &super::Document, c: &super::Canvas| Owner {
+                doc: doc.clone(),
+                id: c.id(),
+                history: (c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step()),
+                raw: c.read_layer(&gpu, base).unwrap(),
+                composite: c.read_composite(&gpu).unwrap(),
+                composites: c.composites(),
+            };
+            let mut found = Vec::new();
+            for p in 0..2 {
+                for k in 0..3 {
+                    let entry = if (p, k) == (current, channel) {
+                        keep(&st.doc, st.canvas.as_deref().unwrap())
+                    } else {
+                        let set = scene.slot(p, k).unwrap().as_ref().unwrap();
+                        keep(&set.doc, set.canvas.as_deref().unwrap())
+                    };
+                    assert_eq!(&entry.raw, &raw[p][k]);
+                    assert!(entry.history.3.is_some());
+                    found.push(entry);
+                }
+            }
+            (found, scene.view.as_ref().unwrap().texels_drawn())
+        };
+        let (original, _) = owners();
+        // Depart part 0 without an intervening viewport frame. Its Color document
+        // is authoritative, but both old grey composites were visibly painted.
+        s.choose_texture_set(0);
+        s.set_model_channel(0);
+        assert!(s.set_layer_visible(base.0, false));
+        s.choose_texture_set(1);
+        s.set_model_channel(1);
+        let (before, _) = owners();
+        assert_eq!(before[1].composite, raw[0][1]);
+        assert_eq!(before[2].composite, raw[0][2]);
+        assert_eq!(frame_pixels(&s, 128), half, "inactive part's grey maps adopt parked Color settings");
+        let check = |after: &[Owner], second_visible: bool, second_opacity: f32| {
+            for (i, item) in after.iter().enumerate() {
+                let (part, channel) = (i / 3, i % 3);
+                let (visible, opacity) = if part == 0 { (false, 1.0) } else { (second_visible, second_opacity) };
+                let mut expected_doc = original[i].doc.clone();
+                assert!(expected_doc.set_visible(base.0, visible));
+                assert!(expected_doc.set_opacity(base.0, opacity));
+                assert_eq!(item.doc, expected_doc, "channel's exact non-picture state and shared metadata: {i}");
+                assert_eq!(item.id, original[i].id);
+                assert_eq!(&item.raw, &raw[part][channel]);
+                let expected = if visible && opacity > 0.0 { &raw[part][channel] } else { &clear };
+                assert_eq!(&item.composite, expected, "actual composite {i}");
+                if i != 0 && i != 4 {
+                    assert_eq!(item.history, original[i].history, "waiting channel history {i}");
+                }
+            }
+            assert_eq!((s.texture_set(), s.model_channel()), (1, 1));
+        };
+        check(&owners().0, true, 1.0);
+        // Current part's active Roughness supplies its shared layer settings;
+        // its Color mip input and Metallic texture are both parked.
+        assert!(s.set_layer_visible(base.0, false));
+        assert_eq!(frame_pixels(&s, 128), none);
+        check(&owners().0, false, 1.0);
+        assert!(s.set_layer_visible(base.0, true));
+        assert_eq!(frame_pixels(&s, 128), half);
+        let (before_drag, _) = owners();
+        assert!(s.set_layer_opacity(base.0, 0.0, false));
+        assert_eq!(frame_pixels(&s, 128), none, "uncommitted drag already shown");
+        let (dragged, mip_work) = owners();
+        check(&dragged, true, 0.0);
+        assert_eq!(dragged[4].history, before_drag[4].history);
+        assert_eq!(frame_pixels(&s, 128), none);
+        let (same, next_mip_work) = owners();
+        assert_eq!(next_mip_work, mip_work, "unchanged frame does not rebuild albedo mips");
+        for i in [0, 1, 2, 3, 5] {
+            assert_eq!(same[i], dragged[i], "unchanged waiting channel did no extra composites");
+        }
+        assert!(s.set_layer_opacity(base.0, 0.0, true));
+        assert_eq!(frame_pixels(&s, 128), none);
+        let committed = owners().0;
+        assert_eq!(committed[4].history.0, before_drag[4].history.0 + 1);
+        assert!(s.undo().is_some());
+        assert_eq!(frame_pixels(&s, 128), half);
+        check(&owners().0, true, 1.0);
+        assert!(s.redo().is_some());
+        assert_eq!(frame_pixels(&s, 128), none);
+        check(&owners().0, true, 0.0);
+
+        // A real newly added layer makes the two parked topologies different:
+        // this exact-settings path does not allocate or retire their layers.
+        let (before_structure, _) = owners();
+        let added = s.add_layer();
+        assert!(added != 0 && added != base.0);
+        assert_eq!(s.shared.lock().doc.layers().len(), 2);
+        assert!(s.set_layer_visible(base.0, false));
+        let _ = frame_pixels(&s, 128);
+        let (after_structure, _) = owners();
+        assert_eq!(after_structure[3], before_structure[3]);
+        assert_eq!(after_structure[5], before_structure[5]);
     }
 
     #[test]
