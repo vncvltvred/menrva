@@ -7751,6 +7751,62 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
     }
 
     #[test]
+    fn actual_usdz_export_and_reopen_retains_authored_polygon_corner_normals() {
+        let source = "v -1 -1 0
+v 0 -1 0
+v -1 0 0
+v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 1 0
+vt 0 0
+vt 0.25 0
+vt 0 0.25
+vt 0.5 0.5
+vt 0.75 0.5
+vt 0.75 1
+vt 0.5 0.75
+vn 0 0 1
+vn 0 1 0
+usemtl Shared
+o Lower
+f 1/1/1 2/2/1 3/3/1
+o Tall
+f 4/4/2 5/5/2 6/6/2 7/7/2
+";
+        let original = menrva_engine::mesh::read_obj(source, None).unwrap();
+        let s = CanvasSession::open_model(
+            source.as_bytes().to_vec(),
+            "shared.obj".into(),
+            Vec::new(),
+            "Authored normals".into(),
+            64,
+        )
+        .unwrap();
+        let before = s.model_info().unwrap();
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE USDZ AUTHORED NORMALS GPU");
+        }
+        frame(&s, 200);
+        let path = std::env::temp_dir().join(format!("menrva-usdz-authored-normals-{}.usdz", std::process::id()));
+        s.export_model_usdz(path.to_string_lossy().into_owned()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let reopened = CanvasSession::open_model(bytes, "own.usdz".into(), Vec::new(), "Reopened".into(), 64).unwrap();
+        let guard = reopened.shared.lock();
+        let mesh = &guard.scene.as_ref().unwrap().mesh;
+        assert_eq!(mesh.parts, original.parts);
+        assert_eq!(mesh.triangles.len(), original.triangles.len());
+        for (a, b) in mesh.triangles.iter().zip(&original.triangles) {
+            let corners = |m: &menrva_engine::mesh::Mesh, t: &[u32; 3]| t.map(|i| m.vertices[i as usize]);
+            assert_eq!(corners(mesh, a), corners(&original, b));
+        }
+        assert_eq!(mesh.vertices[mesh.triangles[1][0] as usize].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(s.model_info().unwrap(), before);
+        eprintln!("NATIVE USDZ AUTHORED NORMALS EXECUTED: real export and model reopen retain exact corner attributes");
+    }
+
+    #[test]
     fn a_model_exports_as_a_glb_for_viewers() {
         let two = CUBE.replacen("f 1/1", "usemtl front\nf 1/1", 1).replacen("f 1/1 2/2", "usemtl sides\nf 1/1 2/2", 1);
         let s = CanvasSession::open_model(two.into_bytes(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();

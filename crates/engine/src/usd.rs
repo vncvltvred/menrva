@@ -746,6 +746,31 @@ fn inverse(m: &Matrix) -> Option<Matrix> {
     ])
 }
 
+/// Transform an authored normal by the inverse transpose of the affine linear
+/// transform, not as a point, and use the same Z-up conversion as the points.
+/// Keep the direction for the mesh's existing final normalization. Rescale
+/// extreme finite values before narrowing so that f32's length cannot overflow
+/// or underflow; a zero or nonfinite direction is not an authored normal.
+fn transformed_normal(inv: &Matrix, n: [f32; 3], z_up: bool) -> Option<[f32; 3]> {
+    if n.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = n.map(f64::from);
+    let mut q: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| inv[c][r] * n[c]).sum());
+    if z_up {
+        q = [q[0], q[2], -q[1]];
+    }
+    if q.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let largest = q.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if largest == 0.0 {
+        return None;
+    }
+    let scale = if (1e-6..=1e6).contains(&largest) { 1.0 } else { largest };
+    Some(q.map(|v| (v / scale) as f32))
+}
+
 /// A value as the stage reads it, whichever kind of file it came from.
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -871,6 +896,14 @@ impl<'a> Stage<'a> {
         match &self.fields {
             Fields::Crate(file, specs) => specs.get(path)?.get(name).and_then(|&r| file.value(r)),
             Fields::Text(specs) => specs.get(path)?.get(name).cloned(),
+        }
+    }
+
+    /// Admission can check static authorship without decoding/copying the array twice.
+    fn has_field(&self, path: &str, name: &str) -> bool {
+        match &self.fields {
+            Fields::Crate(_, specs) => specs.get(path).is_some_and(|fields| fields.contains_key(name)),
+            Fields::Text(specs) => specs.get(path).is_some_and(|fields| fields.contains_key(name)),
         }
     }
 
@@ -1041,6 +1074,7 @@ impl<'a> Stage<'a> {
         let Some(counts) = self.value(path, "faceVertexCounts").and_then(Value::ints) else { return };
         let Some(indices) = self.value(path, "faceVertexIndices").and_then(Value::ints) else { return };
         let uv = self.texture_coordinates(path);
+        let normals = self.authored_normals(path, world, z_up, points.len(), &counts, &indices);
         // each face's material: its subset's, else the mesh's own (by name; its path kept)
         let mut name_of = |p: Option<String>| -> String {
             let Some(p) = p else { return String::new() };
@@ -1084,12 +1118,117 @@ impl<'a> Stage<'a> {
                 let Some(&point) = indices.get(corner + k) else { return };
                 let Ok(point) = usize::try_from(point) else { return };
                 let t = uv.as_ref().and_then(|uv| uv.at(point, corner + k, face));
-                poly.push((base + point, t));
+                let n = normals.as_ref().and_then(|n| n.at(point, corner + k, face));
+                poly.push((base + point, t, n));
             }
             corner += n;
             let material = face_material.get(face).cloned().flatten().unwrap_or_else(|| own.clone());
             out.face(&poly, &material);
         }
+    }
+
+    /// Authored polygonal normals. Built-in normals default to vertex interpolation;
+    /// the namespaced primvar takes precedence, defaults to constant, and may be
+    /// indexed. Only an admitted, complete static sample may replace the existing
+    /// generated normals: missing/unsupported/invalid samples keep the prior path.
+    fn authored_normals(
+        &self,
+        mesh: &str,
+        world: &Matrix,
+        z_up: bool,
+        point_count: usize,
+        counts: &[i64],
+        topology: &[i64],
+    ) -> Option<NormalCoordinates> {
+        // Subdivision normals are defined by subdivision, which this polygon
+        // reader does not evaluate. Authored normals are for polygonal meshes.
+        if self.value(mesh, "subdivisionScheme")?.token()? != "none"
+            || world[3] != [0.0, 0.0, 0.0, 1.0]
+            || world.iter().flatten().any(|v| !v.is_finite())
+            || !["points", "faceVertexCounts", "faceVertexIndices"].iter().all(|name| {
+                let attribute = format!("{mesh}.{name}");
+                self.has_field(&attribute, "default") && !self.has_field(&attribute, "timeSamples")
+            })
+        {
+            return None;
+        }
+        let primvar_path = format!("{mesh}.primvars:normals");
+        let has_primvar =
+            |path: &str| ["typeName", "default", "timeSamples"].iter().any(|name| self.has_field(path, name));
+        let primvar = has_primvar(&primvar_path);
+        if !primvar {
+            // This reader does not compose inherited primvars. An ancestor's
+            // possible override is not permission to prefer a local built-in.
+            let mut ancestor = mesh;
+            while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                if has_primvar(&format!("{parent}.primvars:normals")) {
+                    return None;
+                }
+                ancestor = parent;
+            }
+        }
+        let path = if primvar { primvar_path } else { format!("{mesh}.normals") };
+        let mut values = self.field(&path, "default")?.vec3s()?;
+        let interpolation = match self.token(&path, "interpolation") {
+            Some(name) => name,
+            None if self.has_field(&path, "interpolation") => return None,
+            None => if primvar { "constant" } else { "vertex" }.into(),
+        };
+        let mut corners = 0usize;
+        for &n in counts {
+            corners = corners.checked_add(usize::try_from(n).ok()?)?;
+        }
+        if corners != topology.len()
+            || topology.iter().any(|&p| usize::try_from(p).ok().is_none_or(|p| p >= point_count))
+        {
+            return None;
+        }
+        let required = match interpolation.as_str() {
+            "constant" => 1,
+            "uniform" => counts.len(),
+            "vertex" | "varying" => point_count,
+            "faceVarying" => corners,
+            _ => return None,
+        };
+        let indices = if primvar {
+            // One vector per interpolation element. Do not pretend to interpret
+            // grouped elements or unauthored indexed values.
+            if (self.has_field(&path, "elementSize")
+                && self.field(&path, "elementSize").and_then(|v| v.number()) != Some(1.0))
+                || (self.has_field(&path, "unauthoredValuesIndex")
+                    && self.field(&path, "unauthoredValuesIndex").and_then(|v| v.number()) != Some(-1.0))
+            {
+                return None;
+            }
+            let index_path = format!("{path}:indices");
+            match self.field(&index_path, "default") {
+                Some(v) => Some(v.ints()?),
+                None if ["typeName", "default", "timeSamples"].iter().any(|name| self.has_field(&index_path, name)) => {
+                    return None;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if required == 0 || values.is_empty() {
+            return None;
+        }
+        if let Some(ix) = &indices {
+            if ix.len() != required || ix.iter().any(|&i| usize::try_from(i).ok().is_none_or(|i| i >= values.len())) {
+                return None;
+            }
+        } else if values.len() != required {
+            return None;
+        }
+        let inv = inverse(world)?;
+        for n in &mut values {
+            *n = transformed_normal(&inv, *n, z_up)?;
+        }
+        Some(NormalCoordinates { values, indices, interpolation })
     }
 
     /// The mesh's texture coordinates: `primvars:st`, else its first two-component primvar
@@ -1512,6 +1651,24 @@ impl TextReader {
         if let Some(Raw::Text(i)) = meta.get("interpolation") {
             self.put(&path, "interpolation", Value::Token(i.clone()));
         }
+        if let Some(raw) = meta.get("interpolation") {
+            if !matches!(raw, Raw::Text(_)) && matches!(name.as_str(), "normals" | "primvars:normals") {
+                self.put(&path, "interpolation", Value::Token(String::new()));
+            }
+        }
+        // Normal primvars must be able to refuse grouped/unauthored indexed
+        // elements instead of treating them as ordinary vectors.
+        if name == "primvars:normals" {
+            for name in ["elementSize", "unauthoredValuesIndex"] {
+                if let Some(raw) = meta.get(name) {
+                    let v = match raw {
+                        Raw::Num(n) => Value::Number(*n),
+                        _ => Value::Token(String::new()),
+                    };
+                    self.put(&path, name, v);
+                }
+            }
+        }
         if let Some(v) = value.and_then(|v| typed(&type_name, v)) {
             self.put(&path, "default", v);
         }
@@ -1637,14 +1794,42 @@ impl Coordinates {
     }
 }
 
+/// A validated authored normal sample. Its interpolation/indexing was checked
+/// against the full topology before any corner of this mesh was gathered.
+struct NormalCoordinates {
+    values: Vec<[f32; 3]>,
+    indices: Option<Vec<i64>>,
+    interpolation: String,
+}
+
+impl NormalCoordinates {
+    fn at(&self, point: usize, corner: usize, face: usize) -> Option<[f32; 3]> {
+        let element = match self.interpolation.as_str() {
+            "constant" => 0,
+            "uniform" => face,
+            "vertex" | "varying" => point,
+            "faceVarying" => corner,
+            _ => return None,
+        };
+        let index = match &self.indices {
+            Some(ix) => usize::try_from(*ix.get(element)?).ok()?,
+            None => element,
+        };
+        self.values.get(index).copied()
+    }
+}
+
 /// Faces gathered from the stage's meshes.
 #[derive(Default)]
 struct Gather {
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     uv_index: HashMap<[u32; 2], usize>,
+    normals: Vec<[f32; 3]>,
+    normal_index: HashMap<[u32; 3], usize>,
     corners: Vec<[usize; 3]>,
     known: HashMap<[usize; 2], usize>,
+    known_normal: HashMap<[usize; 3], usize>,
     faces: Vec<[usize; 3]>,
     parts: Vec<Part>,
     /// Each run's mesh, and the mesh whose faces come now.
@@ -1655,14 +1840,14 @@ struct Gather {
 }
 
 impl Gather {
-    /// A polygon of (position, texture coordinate) corners, fanned into triangles.
-    fn face(&mut self, poly: &[(usize, Option<[f32; 2]>)], material: &str) {
+    /// A polygon of (position, texture coordinate, authored normal) corners, fanned into triangles.
+    fn face(&mut self, poly: &[(usize, Option<[f32; 2]>, Option<[f32; 3]>)], material: &str) {
         if poly.len() < 3 {
             return;
         }
         let corners: Vec<usize> = poly
             .iter()
-            .map(|&(p, uv)| {
+            .map(|&(p, uv, normal)| {
                 let t = uv.map_or(usize::MAX, |uv| {
                     let key = [uv[0].to_bits(), uv[1].to_bits()];
                     *self.uv_index.entry(key).or_insert_with(|| {
@@ -1670,10 +1855,26 @@ impl Gather {
                         self.uvs.len() - 1
                     })
                 });
-                *self.known.entry([p, t]).or_insert_with(|| {
-                    self.corners.push([p, t, usize::MAX]);
-                    self.corners.len() - 1
-                })
+                let n = normal.map_or(usize::MAX, |normal| {
+                    let key = normal.map(f32::to_bits);
+                    *self.normal_index.entry(key).or_insert_with(|| {
+                        self.normals.push(normal);
+                        self.normals.len() - 1
+                    })
+                });
+                // Normal-free meshes retain the existing two-index lookup.
+                if n == usize::MAX {
+                    *self.known.entry([p, t]).or_insert_with(|| {
+                        self.corners.push([p, t, usize::MAX]);
+                        self.corners.len() - 1
+                    })
+                } else {
+                    // A shared position and UV need not share an authored normal.
+                    *self.known_normal.entry([p, t, n]).or_insert_with(|| {
+                        self.corners.push([p, t, n]);
+                        self.corners.len() - 1
+                    })
+                }
             })
             .collect();
         if self.parts.last().is_none_or(|p| p.material != material) || self.objects.last() != Some(&self.object) {
@@ -1693,7 +1894,7 @@ impl Gather {
         Gathered {
             positions: self.positions,
             uvs: self.uvs,
-            normals: Vec::new(),
+            normals: self.normals,
             corners: self.corners,
             faces: self.faces,
             parts: self.parts,
@@ -1770,6 +1971,185 @@ mod tests {
         assert_eq!(half(0x3c00), 1.0);
         assert_eq!(half(0xc000), -2.0);
         assert_eq!(half(0x3800), 0.5);
+    }
+
+    const NORMAL_OBJECTS: &str = "v -1 -1 0
+v 0 -1 0
+v -1 0 0
+v 0 0 0
+v 1 0 0
+v 1 2 0
+v 0 1 0
+vt 0 0
+vt 0.25 0
+vt 0 0.25
+vt 0.5 0.5
+vt 0.75 0.5
+vt 0.75 1
+vt 0.5 0.75
+vn 0 0 1
+vn 0 1 0
+usemtl Shared
+o Lower
+f 1/1/1 2/2/1 3/3/1
+o Tall
+f 4/4/2 5/5/2 6/6/2 7/7/2
+";
+
+    #[test]
+    fn our_usdz_authored_polygon_normals_survive_the_actual_reader() {
+        let mesh = crate::mesh::read_obj(NORMAL_OBJECTS, None).unwrap();
+        let images = PartImages {
+            maps: [
+                ("color.png".into(), vec![1; 5]),
+                ("rough.png".into(), vec![2; 5]),
+                ("metal.png".into(), vec![3; 5]),
+            ],
+            normal: Some(("normal.png".into(), vec![4; 7])),
+            ..PartImages::default()
+        };
+        let bytes = write_usdz(&mesh, &[images]);
+        let read = read_usdz(&bytes).unwrap();
+        assert_eq!(read.parts, mesh.parts);
+        assert_eq!(read.triangles.len(), mesh.triangles.len());
+        for (a, b) in read.triangles.iter().zip(&mesh.triangles) {
+            let corners = |m: &Mesh, a: &[u32; 3]| a.map(|i| m.vertices[i as usize]);
+            assert_eq!(corners(&read, a), corners(&mesh, b));
+        }
+        assert_eq!(read.materials[0].normal_map.as_deref(), Some("textures/normal.png"));
+        // The second object's authored normal is deliberately different from its
+        // geometric normal; the old importer returned +Z for every triangle.
+        assert_eq!(read.vertices[read.triangles[1][0] as usize].normal, [0.0, 1.0, 0.0]);
+    }
+
+    fn normal_layer(attributes: &str, scheme: &str, up: &str, transforms: &str) -> String {
+        format!(
+            r#"#usda 1.0
+(
+    defaultPrim = "Holder"
+    upAxis = "{up}"
+)
+def Xform "Holder"
+{{
+    {transforms}
+    def Mesh "Panels"
+    {{
+        {scheme}
+        point3f[] points = [(0,0,0),(1,0,0),(1,1,0),(0,1,0)]
+        int[] faceVertexCounts = [3,3]
+        int[] faceVertexIndices = [0,1,2,0,2,3]
+        texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] ( interpolation = "vertex" )
+        {attributes}
+    }}
+}}
+"#
+        )
+    }
+
+    fn normals_for(mesh: &Mesh, triangle: usize) -> [[f32; 3]; 3] {
+        mesh.triangles[triangle].map(|i| mesh.vertices[i as usize].normal)
+    }
+
+    #[test]
+    fn polygon_normals_keep_hard_edges_and_use_inverse_transpose_and_z_up() {
+        let attributes = r#"normal3f[] normals = [(1,1,0),(1,1,0),(1,1,0),(0,0,1),(0,0,1),(0,0,1)] ( interpolation = "faceVarying" )"#;
+        let transforms = r#"double3 xformOp:translate = (10,20,30)
+        float3 xformOp:scale = (2,3,4)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]"#;
+        let mesh = read_usda(&normal_layer(attributes, r#"uniform token subdivisionScheme = "none""#, "Z", transforms))
+            .unwrap();
+        let r = 13.0f32.sqrt();
+        let expected = [3.0 / r, 0.0, -2.0 / r];
+        for n in normals_for(&mesh, 0) {
+            assert!(n.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{n:?}");
+        }
+        assert_eq!(normals_for(&mesh, 1), [[0.0, 1.0, 0.0]; 3]);
+        // Same geometric point and UV, but genuinely separate hard normals.
+        let a = mesh.triangles[0][0] as usize;
+        let b = mesh.triangles[1][0] as usize;
+        assert_ne!(a, b);
+        assert_eq!(mesh.vertices[a].position, [10.0, 30.0, -20.0]);
+        assert_eq!(mesh.vertices[a].position, mesh.vertices[b].position);
+        assert_eq!(mesh.vertices[a].uv, mesh.vertices[b].uv);
+    }
+
+    #[test]
+    fn inverse_transpose_handles_shear_reflection_and_finite_extreme_directions() {
+        let world = [[2.0, 1.0, 0.0, 11.0], [0.0, 3.0, 0.0, 12.0], [0.0, 0.0, -4.0, 13.0], [0.0, 0.0, 0.0, 1.0]];
+        let inv = inverse(&world).unwrap();
+        let n = transformed_normal(&inv, [1.0, 1.0, 0.0], false).unwrap();
+        // (1,-1,0) was perpendicular to (1,1,0) before the shear.
+        // Its world direction is (1,-3,0), so their dot is still zero.
+        assert!((n[0] - 3.0 * n[1]).abs() < 1e-7);
+        assert_eq!(transformed_normal(&inv, [0.0, 0.0, 1.0], false), Some([0.0, 0.0, -0.25]));
+        assert_eq!(transformed_normal(&IDENTITY, [f32::MAX, 0.0, 0.0], false), Some([1.0, 0.0, 0.0]));
+        assert_eq!(transformed_normal(&IDENTITY, [f32::from_bits(1), 0.0, 0.0], false), Some([1.0, 0.0, 0.0]));
+        assert_eq!(transformed_normal(&IDENTITY, [0.0; 3], false), None);
+        assert_eq!(transformed_normal(&IDENTITY, [f32::NAN, 0.0, 0.0], false), None);
+    }
+
+    #[test]
+    fn admitted_normal_interpolation_primvar_precedence_and_invalid_fallback() {
+        let polygon = r#"uniform token subdivisionScheme = "none""#;
+        let get = |a: &str| read_usda(&normal_layer(a, polygon, "Y", "")).unwrap();
+        let generated = get("");
+        assert_eq!(normals_for(&generated, 0), [[0.0, 0.0, 1.0]; 3]);
+        for interpolation in ["vertex", "varying"] {
+            let a = format!(
+                r#"normal3f[] normals = [(1,0,0),(0,1,0),(0,0,1),(0,-1,0)] ( interpolation = "{interpolation}" )"#
+            );
+            let m = get(&a);
+            assert_eq!(normals_for(&m, 0), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            assert_eq!(normals_for(&m, 1), [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]);
+        }
+        let default_vertex = get("normal3f[] normals = [(1,0,0),(1,0,0),(1,0,0),(1,0,0)]");
+        assert_eq!(normals_for(&default_vertex, 1), [[1.0, 0.0, 0.0]; 3]);
+        let uniform = get(r#"normal3f[] normals = [(1,0,0),(0,1,0)] ( interpolation = "uniform" )"#);
+        assert_eq!(normals_for(&uniform, 0), [[1.0, 0.0, 0.0]; 3]);
+        assert_eq!(normals_for(&uniform, 1), [[0.0, 1.0, 0.0]; 3]);
+        let constant = get(r#"normal3f[] normals = [(0,1,0)] ( interpolation = "constant" )"#);
+        assert_eq!(normals_for(&constant, 0), [[0.0, 1.0, 0.0]; 3]);
+        let primvar = r#"normal3f[] normals = [(1,0,0)] ( interpolation = "constant" )
+        normal3f[] primvars:normals = [(0,1,0),(0,0,-1)] ( interpolation = "faceVarying" )
+        int[] primvars:normals:indices = [0,0,0,1,1,1]"#;
+        let m = get(primvar);
+        assert_eq!(normals_for(&m, 0), [[0.0, 1.0, 0.0]; 3]);
+        assert_eq!(normals_for(&m, 1), [[0.0, 0.0, -1.0]; 3]);
+        let default_constant = get("normal3f[] primvars:normals = [(0,-1,0)]");
+        assert_eq!(normals_for(&default_constant, 0), [[0.0, -1.0, 0.0]; 3]);
+        let bad = [
+            "normal3f[] normals = [(1,0,0)]".into(), // insufficient vertex elements
+            r#"normal3f[] normals = [(0,0,0)] ( interpolation = "constant" )"#.into(),
+            r#"normal3f[] normals = [(1,0,0)] ( interpolation = "unknown" )"#.into(),
+            r#"normal3f[] normals = [(1,0,0),(1,0,0),(1,0,0),(1,0,0)] ( interpolation = 2 )"#.into(),
+            primvar.replace("[0,0,0,1,1,1]", "[0,0,0,9,1,1]"),
+            primvar.replace("[0,0,0,1,1,1]", "[0,0,0,1,1]"),
+            primvar.replace(
+                r#"( interpolation = "faceVarying" )"#,
+                r#"( interpolation = "faceVarying" elementSize = 2 )"#,
+            ),
+            primvar.replace(
+                r#"( interpolation = "faceVarying" )"#,
+                r#"( interpolation = "faceVarying" unauthoredValuesIndex = 1 )"#,
+            ),
+        ];
+        for attrs in bad {
+            assert_eq!(get(&attrs), generated, "invalid normals retain the old generation path");
+        }
+        let inherited = read_usda(&normal_layer(
+            r#"normal3f[] normals = [(1,0,0)] ( interpolation = "constant" )"#,
+            polygon,
+            "Y",
+            r#"normal3f[] primvars:normals = [(0,1,0)] ( interpolation = "constant" )"#,
+        ))
+        .unwrap();
+        assert_eq!(inherited, generated, "no invented inherited primvar composition");
+        let no_polygon = read_usda(&normal_layer(primvar, "", "Y", "")).unwrap();
+        assert_eq!(no_polygon, generated, "subdivision is not evaluated");
+        let singular = r#"float3 xformOp:scale = (1,1,0)
+        uniform token[] xformOpOrder = ["xformOp:scale"]"#;
+        let m = read_usda(&normal_layer(primvar, polygon, "Y", singular)).unwrap();
+        assert_eq!(m, generated, "singular normal matrix is not an authored transform");
     }
 
     #[test]
