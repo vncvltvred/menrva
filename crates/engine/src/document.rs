@@ -1299,12 +1299,48 @@ impl Document {
         items
     }
 
+    /// Explicit and effective privacy of the roots before they are detached. The latter comes
+    /// from the same ancestor/mask semantics as raster merge admission, not just a row's flag.
+    fn reparent_witnesses(&self, items: &[LayerId]) -> Option<Vec<(LayerId, bool, bool)>> {
+        items.iter().map(|&id| {
+            Some((id, self.layer(id)?.private, self.effective_raster_private(id)?))
+        }).collect()
+    }
+
+    fn private_parent(&self, parent: Option<LayerId>) -> Option<bool> {
+        let Some(parent) = parent else { return Some(false) };
+        if self.layer(parent)?.kind != LayerKind::Group { return None; }
+        self.effective_raster_private(parent)
+    }
+
+    /// A rearrangement is not an instruction to disclose a reference or to suppress previously
+    /// public artwork. When private ancestry is left, retain the excluded root explicitly; while
+    /// it remains private, retain its existing explicit marker rather than relabelling every
+    /// child. A public root cannot join a private parent without a separate privacy decision.
+    fn reparent_markers(
+        &self, witnesses: &[(LayerId, bool, bool)], parent: Option<LayerId>,
+    ) -> Option<Vec<(LayerId, bool)>> {
+        let inherited = self.private_parent(parent)?;
+        witnesses.iter().map(|&(id, explicit, effective)| {
+            if inherited && !effective { None }
+            else { Some((id, explicit || (effective && !inherited))) }
+        }).collect()
+    }
+
+    fn reparent_row(row: &mut Layer, markers: &[(LayerId, bool)], parent: Option<LayerId>) {
+        if let Some((_, private)) = markers.iter().find(|(id, _)| *id == row.id) {
+            row.parent = parent;
+            row.private = *private;
+        }
+    }
+
     /// Puts what is chosen in a new group where the top of it was (in its group), keeping its
-    /// order; the picks are cleared. Returns the group.
+    /// order and effective privacy; the picks are cleared. Returns the group.
     pub fn group_chosen(&mut self) -> Option<LayerId> {
         let items = self.chosen_items();
         let top = *items.last()?;
         let parent = self.group_of(top);
+        let privacy = self.reparent_markers(&self.reparent_witnesses(&items)?, parent)?;
         let top_end = self.unit(top)?.end;
         // lifted out top down, so the ranges below stay where they were
         let mut moved: Vec<Layer> = Vec::new();
@@ -1317,9 +1353,7 @@ impl Document {
         let group = self.blank(LayerKind::Group, "New group".to_owned(), parent);
         let gid = group.id;
         for l in &mut moved {
-            if items.contains(&l.id) {
-                l.parent = Some(gid);
-            }
+            Self::reparent_row(l, &privacy, Some(gid));
         }
         let at = top_end.saturating_sub(moved.len()).min(self.layers.len());
         self.layers.splice(at..at, moved.into_iter().chain(std::iter::once(group)));
@@ -1335,6 +1369,7 @@ impl Document {
         let items = self.chosen_items();
         let top = *items.last()?;
         let parent = self.group_of(top);
+        let privacy = self.reparent_markers(&self.reparent_witnesses(&items)?, parent)?;
         let at = self.unit(top)?.end;
         let mut copies: Vec<Layer> = Vec::new();
         let mut pairs = Vec::new();
@@ -1351,7 +1386,10 @@ impl Document {
                 let mut c = l.clone();
                 c.id = renamed(l.id);
                 c.reference = false;
-                c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
+                c.parent = if l.id == *id {
+                    c.private = privacy.iter().find(|(owner, _)| *owner == l.id)?.1;
+                    parent
+                } else { l.parent.map(renamed) };
                 if l.kind != LayerKind::Group {
                     pairs.push((l.id, c.id));
                 }
@@ -1391,10 +1429,14 @@ impl Document {
         let mut out = Vec::new();
         for owner in owners {
             let Some(unit) = self.unit(owner) else { continue };
+            // The lifted root will no longer inherit its old group's private marker. Keep
+            // that effective exclusion in the detached copy itself, without mutating the source.
+            let Some(private) = self.effective_raster_private(owner) else { return Vec::new() };
             for l in self.layers.get(unit).unwrap_or_default() {
                 let mut l = l.clone();
                 if l.id == owner {
                     l.parent = None;
+                    l.private = private;
                 }
                 out.push(l);
             }
@@ -1426,6 +1468,11 @@ impl Document {
             Landing::Top => (self.layers.len(), None),
             Landing::Row(place) => self.slot(place)?,
         };
+        // Bundle roots were detached by items_layers, which materializes inherited privacy.
+        // Landing public roots inside private ancestry would silently hide them instead.
+        if self.private_parent(parent)? && layers.iter().any(|l| is_item(l) && !l.private) {
+            return None;
+        }
         at = at.min(self.layers.len());
         let mut made = std::collections::HashMap::new();
         for id in &given {
@@ -1550,6 +1597,7 @@ impl Document {
         }) {
             return false;
         }
+        let Some(witnesses) = self.reparent_witnesses(items) else { return false };
         let before = self.layers.clone();
         let mut moved: Vec<Layer> = Vec::new();
         for id in items.iter().rev() {
@@ -1565,10 +1613,12 @@ impl Document {
             self.layers = before;
             return false;
         };
+        let Some(privacy) = self.reparent_markers(&witnesses, parent) else {
+            self.layers = before;
+            return false;
+        };
         for l in &mut moved {
-            if items.contains(&l.id) {
-                l.parent = parent;
-            }
+            Self::reparent_row(l, &privacy, parent);
         }
         let at = at.min(self.layers.len());
         self.layers.splice(at..at, moved);
@@ -1587,9 +1637,14 @@ impl Document {
         if items.is_empty() {
             return false;
         }
+        let Some(witnesses) = self.reparent_witnesses(&items) else { return false };
+        let before = self.layers.clone();
         let mut moved: Vec<Layer> = Vec::new();
         for id in items.iter().rev() {
-            let Some(unit) = self.unit(*id) else { return false };
+            let Some(unit) = self.unit(*id) else {
+                self.layers = before;
+                return false;
+            };
             let mut part: Vec<Layer> = self.layers.drain(unit).collect();
             part.append(&mut moved);
             moved = part;
@@ -1603,10 +1658,12 @@ impl Document {
             LayerKind::Group => Some(above.id),
             _ => self.group_of(above.id),
         });
+        let Some(privacy) = self.reparent_markers(&witnesses, parent) else {
+            self.layers = before;
+            return false;
+        };
         for l in &mut moved {
-            if items.contains(&l.id) {
-                l.parent = parent;
-            }
+            Self::reparent_row(l, &privacy, parent);
         }
         self.layers.splice(to..to, moved);
         self.fix_clips();
@@ -1956,11 +2013,12 @@ impl Document {
         let below = self.below(id)?;
         let unit = self.unit(id)?;
         if self.layer(below)?.kind == LayerKind::Group {
+            let privacy = self.reparent_markers(&self.reparent_witnesses(&[id])?, Some(below))?;
             // the group's entry moves up over the layer, which joins it at its top
             let at = self.index_of(below)?;
             let entry = self.layers.remove(at);
             self.layers.insert(unit.end - 1, entry);
-            self.layer_mut(id)?.parent = Some(below);
+            Self::reparent_row(self.layer_mut(id)?, &privacy, Some(below));
             return Some(below);
         }
         let group = self.blank(LayerKind::Group, "New group".to_owned(), self.group_of(id));
@@ -1982,12 +2040,16 @@ impl Document {
         }
         let up = self.group_of(id);
         let members = self.members(Some(id));
+        let Some(witnesses) = self.reparent_witnesses(&members) else { return false };
+        let Some(privacy) = self.reparent_markers(&witnesses, up) else { return false };
+        let Some(at) = self.index_of(id) else { return false };
+        // The group's own marker is about to disappear; direct roots take its exclusion
+        // with them when the new parent would otherwise show their pixels publicly.
         for m in &members {
             if let Some(l) = self.layer_mut(*m) {
-                l.parent = up;
+                Self::reparent_row(l, &privacy, up);
             }
         }
-        let Some(at) = self.index_of(id) else { return false };
         self.layers.remove(at);
         if self.current == id {
             self.current = members.last().copied().unwrap_or(id);
@@ -2127,7 +2189,9 @@ impl Document {
         if self.layer(id).is_none_or(|l| l.kind == LayerKind::Mask) {
             return false;
         }
+        let Some(witnesses) = self.reparent_witnesses(&[id]) else { return false };
         let Some(range) = self.unit(id) else { return false };
+        let start = range.start;
         let unit: Vec<Layer> = self.layers.drain(range).collect();
         let mut to = to.min(self.layers.len());
         // never between a layer and its mask
@@ -2139,10 +2203,12 @@ impl Document {
             LayerKind::Group => Some(above.id),
             _ => self.group_of(above.id),
         });
+        let Some(privacy) = self.reparent_markers(&witnesses, parent) else {
+            self.layers.splice(start..start, unit);
+            return false;
+        };
         for (k, mut l) in unit.into_iter().enumerate() {
-            if l.id == id {
-                l.parent = parent;
-            }
+            Self::reparent_row(&mut l, &privacy, parent);
             self.layers.insert(to + k, l);
         }
         self.fix_clips();
@@ -2971,6 +3037,160 @@ mod tests {
         assert!(d.finish_merge_down(g));
         assert_eq!(ids(&d), vec![a, g]);
         assert_eq!(d.merge_target(g), None);
+    }
+
+    fn legacy_private_group_fixture() -> (Document, LayerId, LayerId, LayerId, LayerId) {
+        let mut d = Document::new(16, 16);
+        let public = d.current();
+        let a = d.add_layer();
+        let b = d.add_layer();
+        let group = d.combine_down(b).unwrap();
+        assert!(d.set_private(group, true));
+        assert!(!d.layer(a).unwrap().private && !d.layer(b).unwrap().private);
+        assert_eq!(d.effective_raster_private(a), Some(true));
+        assert_eq!(d.effective_raster_private(b), Some(true));
+        (d, public, a, b, group)
+    }
+
+    #[test]
+    fn explicit_private_group_ungroup_preserves_exclusion_at_the_new_roots() {
+        let (mut d, public, a, b, outer) = legacy_private_group_fixture();
+        let inner = d.combine_down(b).unwrap();
+        let mask = d.add_mask(b).unwrap();
+        assert_ne!(inner, outer);
+        assert_eq!(d.private_layers(), [outer]);
+        let mut still_inside = d.clone();
+        assert!(still_inside.ungroup(inner));
+        assert_eq!(still_inside.private_layers(), [outer]);
+        assert_eq!(still_inside.effective_raster_private(b), Some(true));
+        assert!(!still_inside.layer(b).unwrap().private);
+        assert!(d.ungroup(outer));
+        assert_eq!(d.private_layers(), [inner]);
+        assert_eq!(d.group_of(inner), None);
+        assert_eq!(d.effective_raster_private(a), Some(true));
+        assert!(!d.layer(a).unwrap().private);
+        assert!(!d.layer(b).unwrap().private);
+        assert!(d.ungroup(inner));
+        assert_eq!(d.private_layers(), [a, b]);
+        assert_eq!(d.mask_of(b), Some(mask));
+        assert!(!d.layer(mask).unwrap().private);
+        assert_eq!(d.effective_raster_private(mask), Some(true));
+        assert!(!d.layer(public).unwrap().private);
+    }
+
+    #[test]
+    fn inherited_private_moves_materialize_only_when_leaving_private_ancestry() {
+        let (d, public, a, b, group) = legacy_private_group_fixture();
+        let mut reordered = d.clone();
+        assert!(reordered.move_to(a, Place::Above(b)));
+        assert!(!reordered.layer(a).unwrap().private);
+        assert_eq!(reordered.group_of(a), Some(group));
+        assert_eq!(reordered.private_layers(), [group]);
+
+        let mut single = d.clone();
+        assert!(single.move_layer(b, usize::MAX));
+        assert!(single.layer(b).unwrap().private);
+        assert_eq!(single.group_of(b), None);
+        assert!(!single.layer(a).unwrap().private);
+        assert!(!single.layer(public).unwrap().private);
+
+        let mut row = d.clone();
+        assert!(row.move_to(b, Place::Above(group)));
+        assert!(row.layer(b).unwrap().private);
+        assert_eq!(row.group_of(b), None);
+
+        for indexed in [false, true] {
+            let mut moved = d.clone();
+            moved.set_current(b);
+            moved.toggle_pick(a);
+            assert!(if indexed { moved.move_chosen(usize::MAX) }
+                else { moved.move_chosen_to(Place::Above(group)) });
+            assert!(moved.layer(a).unwrap().private && moved.layer(b).unwrap().private);
+            assert_eq!(moved.group_of(a), None);
+            assert_eq!(moved.group_of(b), None);
+            assert!(!moved.layer(public).unwrap().private);
+            assert!(moved.layer(group).unwrap().private);
+        }
+    }
+
+    #[test]
+    fn grouped_and_duplicate_roots_keep_private_content_without_hiding_public_siblings() {
+        let (mut d, public, a, b, group) = legacy_private_group_fixture();
+        d.set_current(group);
+        let top = d.add_layer();
+        assert!(!d.layer(top).unwrap().private);
+        d.toggle_pick(b);
+        let mut copied = d.clone();
+        let pairs = copied.duplicate_chosen().unwrap();
+        let copy = |id| pairs.iter().find(|(old, _)| *old == id).unwrap().1;
+        assert!(copied.layer(copy(b)).unwrap().private);
+        assert!(!copied.layer(copy(top)).unwrap().private);
+        assert!(!copied.layer(b).unwrap().private);
+        assert_eq!(copied.group_of(b), Some(group));
+
+        let new = d.group_chosen().unwrap();
+        assert!(!d.layer(new).unwrap().private);
+        assert_eq!(d.group_of(b), Some(new));
+        assert_eq!(d.group_of(top), Some(new));
+        assert!(d.layer(b).unwrap().private);
+        assert!(!d.layer(top).unwrap().private);
+        assert!(!d.layer(a).unwrap().private);
+        assert_eq!(d.group_of(a), Some(group));
+        assert!(!d.layer(public).unwrap().private);
+    }
+
+    #[test]
+    fn public_roots_cannot_be_reparented_or_copied_into_private_ancestry_without_a_decision() {
+        let (mut d, public, _a, b, group) = legacy_private_group_fixture();
+        d.set_current(public);
+        let before = d.clone();
+        assert!(!d.move_to(public, Place::Onto(group)));
+        assert!(!d.move_layer(public, 0));
+        assert!(!d.move_chosen_to(Place::Onto(group)));
+        assert!(!d.move_chosen(0));
+        assert_eq!(d, before);
+
+        d.set_current(b);
+        d.toggle_pick(public);
+        let before = d.clone();
+        assert!(d.group_chosen().is_none());
+        assert!(d.duplicate_chosen().is_none());
+        assert_eq!(d, before);
+
+        d.set_current(group);
+        d.clear_picks();
+        let top = d.add_layer();
+        let before = d.clone();
+        assert!(d.combine_down(top).is_none(), "combining onto a private group would hide a public root");
+        assert_eq!(d, before);
+        let public_bundle = d.items_layers(&[public]);
+        assert!(d.insert_copies(&public_bundle, Landing::Row(Place::Onto(group))).is_none());
+        assert_eq!(d, before);
+    }
+
+    #[test]
+    fn detached_private_roots_and_masks_keep_their_exclusion_in_another_document() {
+        let (mut d, public, _a, b, group) = legacy_private_group_fixture();
+        let mask = d.add_mask(b).unwrap();
+        let before = d.clone();
+        let lifted = d.items_layers(&[mask]);
+        assert_eq!(lifted.iter().map(|l| l.id).collect::<Vec<_>>(), [b, mask]);
+        assert_eq!(lifted[0].parent, None);
+        assert!(lifted[0].private);
+        assert!(!lifted[1].private && lifted[1].parent == Some(b));
+        assert_eq!(d, before);
+        assert!(!d.layer(b).unwrap().private);
+        assert_eq!(d.group_of(b), Some(group));
+        assert!(!d.layer(public).unwrap().private);
+
+        let mut target = Document::new(16, 16);
+        let pairs = target.insert_copies(&lifted, Landing::Top).unwrap();
+        let owner = pairs[0].1;
+        let copied_mask = pairs[1].1;
+        assert!(target.layer(owner).unwrap().private);
+        assert_eq!(target.mask_of(owner), Some(copied_mask));
+        assert_eq!(target.effective_raster_private(copied_mask), Some(true));
+        assert_eq!(target.private_layers(), [owner]);
     }
 
     #[test]

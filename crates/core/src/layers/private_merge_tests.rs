@@ -167,3 +167,132 @@ fn private_mask_cannot_be_baked_into_public_layer_but_private_owner_can_apply_it
     assert!(marker(&s, owner));
     assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
 }
+
+#[test]
+fn legacy_private_group_move_and_ungroup_keep_actual_public_preview_and_undo_ownership() {
+    let gpu = Gpu::headless().expect("actual native GPU required");
+    let s = new_canvas(&gpu, 32, 32);
+    let public = picture(&s, [0, 0, 255, 255], false);
+    let a = picture(&s, [255, 0, 0, 255], false);
+    let b = picture(&s, [0, 255, 0, 255], false);
+    let outer = s.combine_down(b).unwrap();
+    let inner = s.combine_down(b).unwrap();
+    let mask = s.add_mask(b).unwrap();
+    assert!(s.shared.lock().doc.set_private(LayerId(outer), true)); // legacy valid document
+    let hidden = s.time_lapse_frame(32).unwrap();
+    let seen = s.canvas_thumbnail(32).unwrap();
+    assert_eq!(middle(&hidden), [0, 0, 255, 255]);
+    assert_eq!(middle(&seen), [0, 255, 0, 255]);
+    assert!(!marker(&s, a) && !marker(&s, b) && !marker(&s, inner));
+    let parent = |id| s.layers().iter().find(|l| l.id == id).unwrap().parent;
+
+    // Numeric move out and undo/redo, including the attached mask.
+    assert!(s.move_layer(b, u32::MAX));
+    assert!(marker(&s, b) && parent(b).is_none());
+    assert_eq!(parent(mask), Some(b));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.undo().is_some());
+    assert!(!marker(&s, b) && parent(b) == Some(inner));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.redo().is_some());
+    assert!(marker(&s, b) && parent(b).is_none());
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.undo().is_some());
+
+    // Removing a legacy private group transfers exclusion to the direct nested group,
+    // then to its own paint roots when it too is ungrouped.
+    assert!(s.ungroup(outer));
+    assert!(marker(&s, inner) && parent(inner).is_none());
+    assert!(!marker(&s, a) && !marker(&s, b));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.undo().is_some());
+    assert!(marker(&s, outer) && !marker(&s, inner));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.redo().is_some());
+    assert!(marker(&s, inner));
+    assert!(s.ungroup(inner));
+    assert!(marker(&s, a) && marker(&s, b));
+    assert!(parent(a).is_none() && parent(b).is_none());
+    assert_eq!(parent(mask), Some(b));
+    assert!(!marker(&s, mask) && !marker(&s, public));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert_eq!(s.canvas_thumbnail(32).unwrap(), seen);
+    assert!(s.undo().is_some());
+    assert!(marker(&s, inner) && !marker(&s, b));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.redo().is_some());
+    assert!(marker(&s, b));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+
+    let dir = std::env::temp_dir().join(format!("menrva-private-reparent-{}-{}",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    s.save(dir.to_string_lossy().into_owned()).unwrap();
+    let png = std::fs::read(dir.join("thumbnail.png")).unwrap();
+    let (w, h, rgba) = crate::brush_files::thumbnail_pixels(&png).unwrap();
+    let at = ((h / 2 * w + w / 2) * 4) as usize;
+    assert_eq!(&rgba[at..at + 3], &[0, 0, 255]);
+    let restored = opened(&dir, &gpu);
+    assert!(marker(&restored, a) && marker(&restored, b));
+    assert_eq!(restored.time_lapse_frame(32).unwrap(), hidden);
+    assert_eq!(restored.canvas_thumbnail(32).unwrap(), seen);
+    drop(restored);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_group_refuses_cross_domain_public_reparent_but_detached_private_copy_is_safe() {
+    use crate::layer_bundle::LayerDrop;
+    let gpu = Gpu::headless().expect("actual native GPU required");
+    let s = new_canvas(&gpu, 32, 32);
+    let public = picture(&s, [0, 0, 255, 255], false);
+    let a = picture(&s, [255, 0, 0, 255], false);
+    let b = picture(&s, [0, 255, 0, 255], false);
+    let group = s.combine_down(b).unwrap();
+    assert!(s.shared.lock().doc.set_private(LayerId(group), true));
+    let hidden = s.time_lapse_frame(32).unwrap();
+
+    assert!(s.select_layer(public));
+    let before = snapshot(&s);
+    assert!(!s.drop_row(public, RowDrop::Onto { target: group }));
+    assert!(!s.move_layer(public, 0));
+    assert!(!s.move_chosen(0));
+    assert_eq!(snapshot(&s), before);
+    let public_bundle = s.lift_layers(public).unwrap();
+    assert!(s.drop_layers(public_bundle, LayerDrop::Row { place: RowDrop::Onto { target: group } }).is_none());
+    assert_eq!(snapshot(&s), before);
+
+    assert!(s.select_layer(b));
+    assert!(s.pick_layer(public));
+    let selected = snapshot(&s);
+    assert_eq!(s.group_picked(), 0);
+    assert!(!s.duplicate_picked());
+    assert_eq!(snapshot(&s), selected);
+
+    // A row drop explicitly out of the private group is an organizational edit, not make-public.
+    assert!(s.select_layer(b));
+    assert!(s.drop_row(b, RowDrop::Above { target: group }));
+    assert!(marker(&s, b) && !marker(&s, a));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+    assert!(s.undo().is_some());
+    assert!(!marker(&s, b));
+    assert_eq!(s.time_lapse_frame(32).unwrap(), hidden);
+
+    let source = snapshot(&s);
+    let bundle = s.lift_layers(b).unwrap();
+    assert_eq!(snapshot(&s), source);
+    let other = new_canvas(&gpu, 32, 32);
+    picture(&other, [0, 0, 255, 255], false);
+    let original = other.time_lapse_frame(32).unwrap();
+    let pasted = other.drop_layers(bundle, LayerDrop::Top).unwrap();
+    assert!(marker(&other, pasted));
+    assert_eq!(other.time_lapse_frame(32).unwrap(), original);
+    assert_eq!(middle(&other.canvas_thumbnail(32).unwrap()), [0, 255, 0, 255]);
+    assert!(other.undo().is_some());
+    assert_eq!(other.time_lapse_frame(32).unwrap(), original);
+    assert_eq!(other.canvas_thumbnail(32).unwrap(), original);
+    assert!(other.redo().is_some());
+    assert!(marker(&other, pasted));
+    assert_eq!(other.time_lapse_frame(32).unwrap(), original);
+    assert_eq!(snapshot(&s), source);
+}
