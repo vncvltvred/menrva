@@ -25,6 +25,15 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
+      # Use this workflow's verifier even when the selected release predates
+      # it. Its renderer and actual metadata always come from the selected tag.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .menrva-workflow-admission
+          sparse-checkout: packaging/linux/release_input.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Admit pinned release payload
         env:
           TAG: ${{ inputs.tag }}
@@ -46,6 +55,7 @@ jobs:
           test "$checked" = "$tagged"
           mkdir -p input artifacts
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-$ARCH.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B .menrva-workflow-admission/packaging/linux/release_input.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --selected-source .
           python3 -B packaging/linux/flatpak/prepare.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --out recipe
           cp recipe/source-receipt.json artifacts/
           printf 'MENRVA_FLATPAK_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
