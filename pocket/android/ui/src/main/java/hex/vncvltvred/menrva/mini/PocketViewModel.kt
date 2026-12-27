@@ -1534,18 +1534,17 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Canvas information's Done: the artwork's [name] (unless blank) and [author]; the author's
+     * Canvas information's Done: the artwork's explicitly edited [name] and [author]; the author's
      * [photo] (a picture's bytes, if one was picked) and [signature] (strokes of x, y across its
      * box, null when untouched) kept in the artwork's folder off the main thread; and the colour
      * profile [profile], if another was picked (the colour in use turned into it).
      */
     internal fun keepCanvasInfo(
-        owner: CanvasInfoOwner, name: String, author: String, photo: ByteArray?, signature: List<List<Float>>?, profile: String?,
+        owner: CanvasInfoOwner, name: String?, author: String?, photo: ByteArray?, signature: List<List<Float>>?, profile: String?,
     ): Boolean {
         if (!ownsCanvasInfo(owner)) return false
         val s = session ?: return false
-        if (name.isNotBlank()) s.setName(name.trim())
-        s.setAuthor(author)
+        s.setCanvasInfoTextEdits(name, author)
         if (profile != null) {
             val from = s.profile()
             val rgb = s.color().let { c -> c.take(3).fold(0) { acc, v -> (acc shl 8) or (v.coerceIn(0f, 1f) * 255f + 0.5f).toInt() } }

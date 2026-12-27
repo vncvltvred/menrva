@@ -149,9 +149,8 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
     val about = remember(dir) { dir?.let { File(it, "about") } }
     val info = remember { vm.artworkInfo() }
     var page by remember { mutableIntStateOf(0) }
-    val initialDisplayName = remember(session) { session.displayName() }
-    var name by remember(session) { mutableStateOf(initialDisplayName) }
-    var author by remember { mutableStateOf(info?.author ?: "") }
+    val name = remember(session) { CanvasInfoTextDraft(session.displayName()) }
+    val author = remember(session) { CanvasInfoTextDraft(info?.author ?: "") }
     var photo by remember { mutableStateOf<ImageBitmap?>(about?.let { File(it, "photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
     var newPhoto by remember { mutableStateOf<android.net.Uri?>(null) }
     // the profile picked on its page, set on Done
@@ -189,7 +188,7 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
             askProfile = true
             return
         }
-        if (!vm.changeArtworkInfo(owner, name.takeUnless { it == initialDisplayName }.orEmpty(), author)) return
+        if (!vm.changeArtworkInfo(owner, name.edit(), author.edit())) return
         vm.keepAbout(owner, newPhoto, signature.edit())
         if (profile != session.profile()) vm.changeProfile(profile)
         close()
@@ -218,8 +217,8 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
         }
         // the name (centred over the page when wide), Cancel and Done
         BasicTextField(
-            name,
-            { name = it.take(256) },
+            name.text,
+            name::change,
             singleLine = true,
             textStyle = TextStyle(color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, textAlign = if (wide) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start),
             cursorBrush = SolidColor(Color.White),
@@ -243,7 +242,7 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
         Column(Modifier.padding(start = if (wide) WideContentStart else 105.dp, end = if (wide) WideContentEnd else 24.dp, top = 100.dp).kineticVerticalScroll(rememberScrollState())) {
             when (page) {
                 0 -> {
-                    AboutCard(photo, author, { author = it.take(256) }, { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, signature)
+                    AboutCard(photo, author.text, author::change, { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, signature)
                     Spacer(Modifier.height(21.dp))
                     val created = info?.createdMs?.toLong()?.takeIf { it > 0 } ?: dir?.let { File(it, "artwork.json").lastModified() }?.takeIf { it > 0 }
                     val modified = dir?.let { File(it, "artwork.json").lastModified() }?.takeIf { it > 0 } ?: created

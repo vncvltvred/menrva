@@ -46,6 +46,7 @@ val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/canvas/Yuv.kt",
     "hex/vncvltvred/menrva/ui/Icons.kt",
     "hex/vncvltvred/menrva/ui/CanvasSignatureDraft.kt",
+    "hex/vncvltvred/menrva/ui/CanvasInfoTextDraft.kt",
     "hex/vncvltvred/menrva/ui/Hsv.kt",
     "hex/vncvltvred/menrva/ui/MaterialCustodyUi.kt",
     "hex/vncvltvred/menrva/ui/GradientScience.kt",

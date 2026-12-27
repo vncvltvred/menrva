@@ -70,6 +70,7 @@ import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.LayerStats
 import hex.vncvltvred.menrva.core.TimeLapseSettings
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
+import hex.vncvltvred.menrva.ui.CanvasInfoTextDraft
 import hex.vncvltvred.menrva.ui.CanvasSignatureDraft
 import hex.vncvltvred.menrva.ui.PcIcons
 import hex.vncvltvred.menrva.ui.signing
@@ -285,9 +286,8 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
     val dir = owner.folder
     val info = remember { session.artworkInfo() }
     var page by remember { mutableStateOf(InfoPage.About) }
-    val initialDisplayName = remember(session) { session.displayName() }
-    var name by remember(session) { mutableStateOf(initialDisplayName) }
-    var author by remember { mutableStateOf(info.author) }
+    val name = remember(session) { CanvasInfoTextDraft(session.displayName()) }
+    val author = remember(session) { CanvasInfoTextDraft(info.author) }
     var profile by remember { mutableStateOf(session.profile()) }
     var photo by remember { mutableStateOf(dir?.let { File(it, "about/photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
     var newPhoto by remember { mutableStateOf<ByteArray?>(null) }
@@ -340,8 +340,8 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
         val (importX, cancelX, doneX) = infoButtonsX(maxWidth)
         val capsuleX = if (page == InfoPage.Profile) importX else cancelX
         BasicTextField(
-            name,
-            { name = it.take(256) },
+            name.text,
+            name::change,
             singleLine = true,
             textStyle = TextStyle(color = k.ink, fontSize = 16.sp, fontWeight = FontWeight.Bold),
             cursorBrush = SolidColor(c.accent),
@@ -364,8 +364,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
             RoundButton(PcIcons.Tick, tr("Done"), size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
                 if (vm.ownsCanvasInfo(owner)) {
                     val chosen = profile.takeIf { it != session.profile() }
-                    val renamed = name.takeUnless { it == initialDisplayName }.orEmpty()
-                    if (vm.keepCanvasInfo(owner, renamed, author, newPhoto, signature.edit(), chosen)) close()
+                    if (vm.keepCanvasInfo(owner, name.edit(), author.edit(), newPhoto, signature.edit(), chosen)) close()
                 }
             }
         }
@@ -376,7 +375,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
                 .verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 40.dp),
         ) {
             when (page) {
-                InfoPage.About -> AboutPage(k, info.createdMs.toLong(), dir, photo, author, { author = it.take(256) }, {
+                InfoPage.About -> AboutPage(k, info.createdMs.toLong(), dir, photo, author.text, author::change, {
                     runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                 }, signature)
                 InfoPage.Profile -> {

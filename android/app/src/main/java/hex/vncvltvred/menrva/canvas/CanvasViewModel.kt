@@ -5039,12 +5039,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The time-lapse's video settings, kept with the artwork. */
     fun timeLapseSettings(): TimeLapseSettings = timeLapse?.settings ?: TimeLapseSettings()
 
-    /** Renames the artwork and sets its author, from Canvas information. */
-    internal fun changeArtworkInfo(owner: CanvasInfoOwner, name: String, author: String): Boolean {
+    /** Keeps only the explicitly edited artwork title and author, from Canvas information. */
+    internal fun changeArtworkInfo(owner: CanvasInfoOwner, name: String?, author: String?): Boolean {
         if (!ownsCanvasInfo(owner)) return false
         val s = session ?: return false
-        if (name.isNotBlank()) s.setName(name.trim())
-        s.setAuthor(author)
+        s.setCanvasInfoTextEdits(name, author)
         return true
     }
 
