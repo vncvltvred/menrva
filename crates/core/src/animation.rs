@@ -812,7 +812,7 @@ impl CanvasSession {
         self.change(crate::message!("hold frame length"), |d| {
             let a = d.animation.as_mut()?;
             let hold = a.hold(LayerId(id)).checked_sub(1)?;
-            a.set_hold(LayerId(id), hold);
+            a.set_hold_exact(LayerId(id), hold);
             Some(())
         })
         .is_some()
@@ -828,8 +828,8 @@ impl CanvasSession {
         }
         self.duplicated(id, crate::message!("split held frame"), |doc, copy| {
             if let Some(a) = doc.animation.as_mut() {
-                a.set_hold(LayerId(id), at - 1);
-                a.set_hold(copy, hold - at);
+                a.set_hold_exact(LayerId(id), at - 1);
+                a.set_hold_exact(copy, hold - at);
             }
         })
     }
@@ -1022,6 +1022,96 @@ mod tests {
             .filter_map(|(at, _)| u32::try_from(at).ok())
             .collect();
         (sequence, order, places, timeline_comparisons, play_comparisons)
+    }
+
+    /// Load the same serialized hold representation as existing native art:
+    /// do not use the authored slider to manufacture a 120-extra-frame hold.
+    fn native_long_hold_artwork(mut doc: Document, frame: LayerId) -> Document {
+        doc.animation = Some(Animation { holds: vec![(frame, 120)], ..Default::default() });
+        serde_json::from_slice::<Document>(&serde_json::to_vec(&doc).unwrap()).unwrap().repaired()
+    }
+
+    #[test]
+    fn native_long_imported_hold_split_drop_and_history_preserve_duration() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual imported animation GPU");
+        let mut doc = Document::new(24, 24);
+        let first = doc.current();
+        let last = doc.add_layer();
+        let s = CanvasSession::with_document(native_long_hold_artwork(doc, first), String::new(), Vec::new());
+        s.use_gpu(gpu);
+        s.show_in(120, 120);
+        let initial = [&[0; 121][..], &[1]].concat();
+        assert_eq!(s.animation_frames(), [first.0, last.0]);
+        assert_eq!(s.frame_hold(first.0), 120);
+        assert_eq!(s.animation_sequence(), initial);
+
+        // Long remainder on either side; the formerly clamped setter lost 59
+        // slots in each case. Both history directions must preserve duration.
+        for at in [1, 120] {
+            let copy = s.split_held_frame(first.0, at).unwrap();
+            let split = [vec![0; at as usize], vec![1; 121 - at as usize], vec![2]].concat();
+            assert_eq!(s.animation_frames(), [first.0, copy, last.0]);
+            assert_eq!((s.frame_hold(first.0), s.frame_hold(copy)), (at - 1, 120 - at));
+            assert_eq!(s.animation_sequence(), split);
+            s.undo();
+            assert_eq!(s.animation_frames(), [first.0, last.0]);
+            assert_eq!(s.frame_hold(first.0), 120);
+            assert_eq!(s.animation_sequence(), initial);
+            s.redo();
+            assert_eq!(s.animation_frames(), [first.0, copy, last.0]);
+            assert_eq!(s.animation_sequence(), split);
+            s.undo();
+            assert_eq!(s.animation_sequence(), initial);
+        }
+        assert!(s.split_held_frame(first.0, 0).is_none());
+        assert!(s.split_held_frame(first.0, 121).is_none());
+        assert_eq!(s.animation_sequence(), initial);
+        assert!(s.drop_held_frame(first.0));
+        let dropped = [&[0; 120][..], &[1]].concat();
+        assert_eq!(s.frame_hold(first.0), 119);
+        assert_eq!(s.animation_sequence(), dropped);
+        s.undo();
+        assert_eq!(s.frame_hold(first.0), 120);
+        assert_eq!(s.animation_sequence(), initial);
+        s.redo();
+        assert_eq!(s.frame_hold(first.0), 119);
+        assert_eq!(s.animation_sequence(), dropped);
+        s.undo();
+        // The ordinary authored UI API remains restricted to 60 extras.
+        assert!(s.change_frame_hold(first.0, 120, true));
+        assert_eq!(s.frame_hold(first.0), 60);
+        s.undo();
+        assert_eq!(s.animation_sequence(), initial);
+        s.set_frame_hold(first.0, 120);
+        assert_eq!(s.frame_hold(first.0), 60);
+    }
+
+    #[test]
+    fn native_long_imported_group_hold_survives_flatten_and_history() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual group animation GPU");
+        let mut doc = Document::new(24, 24);
+        let top = doc.add_layer();
+        let group = doc.combine_down(top).unwrap();
+        assert!(doc.set_current(group));
+        let last = doc.add_layer();
+        let s = CanvasSession::with_document(native_long_hold_artwork(doc, group), String::new(), Vec::new());
+        s.use_gpu(gpu);
+        s.show_in(120, 120);
+        let sequence = [&[0; 121][..], &[1]].concat();
+        assert_eq!(s.animation_frames(), [group.0, last.0]);
+        assert_eq!(s.animation_sequence(), sequence);
+        let flat = s.flatten_group(group.0).unwrap();
+        assert_eq!(s.animation_frames(), [flat, last.0]);
+        assert_eq!(s.frame_hold(flat), 120);
+        assert_eq!(s.animation_sequence(), sequence);
+        s.undo();
+        assert_eq!(s.animation_frames(), [group.0, last.0]);
+        assert_eq!(s.frame_hold(group.0), 120);
+        assert_eq!(s.animation_sequence(), sequence);
+        s.redo();
+        assert_eq!(s.animation_frames(), [flat, last.0]);
+        assert_eq!(s.frame_hold(flat), 120);
+        assert_eq!(s.animation_sequence(), sequence);
     }
 
     #[test]

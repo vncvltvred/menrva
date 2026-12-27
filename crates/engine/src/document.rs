@@ -2159,7 +2159,7 @@ impl Document {
         // an animation's frame still, held as long as it was
         if let Some(a) = self.animation.as_mut() {
             let held = a.hold(id);
-            a.set_hold(new, held);
+            a.set_hold_exact(new, held);
         }
         self.fix_clips();
         Some(new)
@@ -2958,9 +2958,9 @@ mod tests {
         let top = d.add_layer();
         d.animation = Some(crate::animation::Animation::default());
         let group = d.combine_down(top).unwrap();
-        d.animation.as_mut().unwrap().set_hold(group, 3);
+        d.animation.as_mut().unwrap().set_hold_exact(group, 120);
         let flat = d.flatten(group).unwrap();
-        assert_eq!(d.animation.as_ref().unwrap().hold(flat), 3);
+        assert_eq!(d.animation.as_ref().unwrap().hold(flat), 120);
     }
 
     #[test]

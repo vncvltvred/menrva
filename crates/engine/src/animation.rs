@@ -81,10 +81,19 @@ impl Animation {
         self.holds.iter().find(|(l, _)| *l == id).map_or(0, |(_, n)| *n)
     }
 
+    /// An authored slider value. Keep the existing 60-extra-frame editing limit.
     pub fn set_hold(&mut self, id: LayerId, frames: u32) {
+        self.set_hold_exact(id, frames.min(60));
+    }
+
+    /// A structural edit of an existing hold (split, delete one held place,
+    /// or replace a group with its flattened frame). Native artwork can
+    /// already contain longer holds; these edits must not shorten them.
+    /// Not the authored slider setter.
+    pub fn set_hold_exact(&mut self, id: LayerId, frames: u32) {
         self.holds.retain(|(l, _)| *l != id);
         if frames > 0 {
-            self.holds.push((id, frames.min(60)));
+            self.holds.push((id, frames));
         }
     }
 }
@@ -212,6 +221,20 @@ mod tests {
         // pages have a background page but no foreground
         let pages = Animation { pages: true, ..both };
         assert_eq!(played(Some(&pages), 4), 1..4);
+    }
+
+    #[test]
+    fn exact_structural_hold_setter_preserves_long_imported_holds_and_slider_limit() {
+        let a = LayerId(1);
+        let b = LayerId(2);
+        let mut animation = Animation { holds: vec![(a, 120), (a, 12), (b, 81)], ..Default::default() }.repaired();
+        assert_eq!(animation.hold(a), 120, "the native repair retains long holds and first-match identity");
+        animation.set_hold_exact(a, 119);
+        assert_eq!(animation.holds, [(b, 81), (a, 119)]);
+        animation.set_hold_exact(a, 0);
+        assert_eq!(animation.holds, [(b, 81)]);
+        animation.set_hold(a, 120);
+        assert_eq!(animation.holds, [(b, 81), (a, 60)]);
     }
 
     #[test]
