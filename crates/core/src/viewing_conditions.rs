@@ -122,14 +122,34 @@ fn forward(sample: Triple, white: Triple, p: ViewingConditions) -> Option<Appear
     let dr = d * wy / rw + 1.0 - d;
     let dg = d * wy / gw + 1.0 - d;
     let db = d * wy / bw + 1.0 - d;
-    let compress = |v: f64| {
-        let a = (fl * v.abs() / 100.0).powf(0.42);
-        v.signum() * 400.0 * a / (a + 27.13) + 0.1
+    // Li et al. Appendix A: keep response minus its common 0.1 offset.
+    // In A/aw and the opponent signals that offset cancels algebraically;
+    // adding and subtracting it numerically erases near-black responses.
+    let compress = |v: f64, scale: f64| {
+        let base = fl * v.abs() / 100.0 * scale;
+        let a = if v != 0.0 && base.is_finite() && !base.is_normal() {
+            // The power of a positive subnormal product is representable
+            // even when the product itself would round to zero. Apply the
+            // factors' powers separately, without inventing a brightness floor.
+            (fl / 100.0).powf(0.42) * v.abs().powf(0.42) * scale.powf(0.42)
+        } else {
+            base.powf(0.42)
+        };
+        v.signum() * 400.0 * a / (a + 27.13)
     };
-    let response = |[r, g, b]: Triple| [compress(r * dr), compress(g * dg), compress(b * db)];
-    let [raw, gaw, baw] = response([rw, gw, bw]);
-    let [r, g, b] = response(cat16(sample));
-    let achrom = |[rr, gg, bb]: Triple| (2.0 * rr + gg + 0.05 * bb - 0.305) * nbb;
+    let response =
+        |[r, g, b]: Triple, scale| [compress(r * dr, scale), compress(g * dg, scale), compress(b * db, scale)];
+    let [raw, gaw, baw] = response([rw, gw, bw], 1.0);
+    let scale = sample.into_iter().fold(0.0_f64, f64::max);
+    let [r, g, b] = if scale < f64::MIN_POSITIVE / f64::EPSILON {
+        // When the sample's ordinary relative roundoff scale can be
+        // subnormal, normalize before CAT16 and carry the positive scale
+        // into the cone power. All original XYZ and white remain unchanged.
+        response(cat16(sample.map(|v| v / scale)), scale)
+    } else {
+        response(cat16(sample), 1.0)
+    };
+    let achrom = |[rr, gg, bb]: Triple| (2.0 * rr + gg + 0.05 * bb) * nbb;
     let aw = achrom([raw, gaw, baw]);
     let a = achrom([r, g, b]);
     if !aw.is_finite() || aw <= 0.0 || !a.is_finite() || a < 0.0 {
@@ -138,20 +158,25 @@ fn forward(sample: Triple, white: Triple, p: ViewingConditions) -> Option<Appear
     let j = 100.0 * (a / aw).powf(c * z);
     let fl4 = fl.powf(0.25);
     let q = (4.0 / c) * (j / 100.0).sqrt() * (aw + 4.0) * fl4;
-    let oa = r - 12.0 * g / 11.0 + b / 11.0;
-    let ob = (r + g - 2.0 * b) / 9.0;
+    let oa = (r - g) + (b - g) / 11.0;
+    let ob = ((r - b) + (g - b)) / 9.0;
     let h = ob.atan2(oa).to_degrees().rem_euclid(360.0);
     let et = 0.25 * ((h.to_radians() + 2.0).cos() + 3.8);
-    let denom = r + g + 21.0 * b / 20.0;
+    // Unlike A and the opponent signals, t's denominator retains the
+    // original common-offset contribution: 0.1*(1+1+21/20)=0.305.
+    let denom = r + g + 21.0 * b / 20.0 + 0.305;
     if denom <= 0.0 || !denom.is_finite() {
         return None;
     }
-    let t = (50000.0 / 13.0) * nc * nbb * et * oa.hypot(ob) / denom;
+    let opponent = oa.hypot(ob);
+    // Suppress only cancellation at the relative floating-point response
+    // resolution (a few roundoffs across the CAT and compression), not
+    // small absolute chroma. Tiny chromatic stimuli can have defined hue.
+    // This is numerical, not a perceptual or instrument tolerance.
+    let resolution = 8.0 * f64::EPSILON * r.abs().max(g.abs()).max(b.abs());
+    let opponent = if opponent <= resolution { 0.0 } else { opponent };
+    let t = (50000.0 / 13.0) * nc * nbb * et * opponent / denom;
     let chroma = t.powf(0.9) * (j / 100.0).sqrt() * (1.64 - 0.29f64.powf(n)).powf(0.73);
-    // At the mathematical achromatic endpoint, floating-point CAT16
-    // cancellation can leave a meaningless tiny opponent residual; make
-    // all dependent correlates zero consistently with undefined hue.
-    let chroma = if chroma <= 1e-8 { 0.0 } else { chroma };
     let m = chroma * fl4;
     let s = if q > 0.0 {
         100.0 * (m / q).sqrt()
@@ -163,7 +188,7 @@ fn forward(sample: Triple, white: Triple, p: ViewingConditions) -> Option<Appear
     let out = Appearance {
         j,
         c: chroma,
-        h: if chroma <= 1e-8 { None } else { Some(if h == 360.0 { 0.0 } else { h }) },
+        h: if chroma == 0.0 { None } else { Some(if h == 360.0 { 0.0 } else { h }) },
         q,
         m,
         s,
@@ -227,6 +252,139 @@ mod tests {
         let partial = appearance(0x808080, p).unwrap();
         assert!(partial.c > full.c && partial.h.is_some());
     }
+    #[test]
+    fn cam16_centered_response_near_black_and_subnormal_independent_controls() {
+        let p = ViewingConditions::default();
+        let white = [95.05, 100., 108.88];
+        let tiny = f64::from_bits(1);
+        // Independent 250-decimal-place calculation of Li et al. Appendix A
+        // with its original +0.1 offsets (including the t denominator).
+        // Compare relative errors: an absolute ordinary-scale tolerance would
+        // incorrectly accept the former false black floor or all zeros.
+        for (xyz, w, conditions, expected) in [
+            (
+                [1e-70, 2e-70, 3e-70],
+                white,
+                p,
+                [
+                    8.89498772483466e-39,
+                    6.096072094529917e-44,
+                    194.59331743116021,
+                    2.046997500700136e-18,
+                    5.543864329895693e-44,
+                    1.645688523840968e-11,
+                ],
+            ),
+            (
+                [1e-300, 2e-300, 3e-300],
+                white,
+                p,
+                [
+                    3.109212167812532e-167,
+                    4.138115395833785e-195,
+                    194.59331743116021,
+                    1.2102352970706653e-82,
+                    3.763267556586233e-195,
+                    5.576319391288627e-55,
+                ],
+            ),
+            (
+                [tiny, 2. * tiny, 4. * tiny],
+                white,
+                p,
+                [
+                    2.9789487415843395e-180,
+                    2.2867399176782066e-210,
+                    204.7176625050471,
+                    3.7460722653096607e-89,
+                    2.079597430079673e-210,
+                    2.35614253995958e-59,
+                ],
+            ),
+            (
+                [1e-300, 2e-300, 3e-300],
+                [109.85, 100., 35.58],
+                ViewingConditions {
+                    adapting_luminance: 1.,
+                    background_luminance: 1.,
+                    surround: Surround::Dark,
+                    discount_illuminant: true,
+                },
+                [
+                    7.606882425494354e-104,
+                    2.2750976465789703e-163,
+                    228.75307467697898,
+                    5.730724087852275e-51,
+                    1.4640958214755662e-163,
+                    5.054520949387934e-55,
+                ],
+            ),
+            (
+                [1e-200, 2e-200, 3e-200],
+                [95.047, 100., 108.883],
+                ViewingConditions {
+                    adapting_luminance: 1000.,
+                    background_luminance: 100.,
+                    surround: Surround::Dim,
+                    discount_illuminant: false,
+                },
+                [
+                    1.1193513134681796e-122,
+                    6.6393633631969645e-135,
+                    194.61980379264318,
+                    3.529028495322790e-60,
+                    7.592310098413512e-135,
+                    4.6383058906890366e-36,
+                ],
+            ),
+        ] {
+            let got = appearance_sampled_cie1931(xyz, w, conditions).expect("finite admitted near-black model");
+            let actual = [got.j, got.c, got.h.expect("resolved nonzero chromatic direction"), got.q, got.m, got.s];
+            for (i, (v, want)) in actual.into_iter().zip(expected).enumerate() {
+                assert!(v.is_finite() && v > 0., "nonzero correlate {i}");
+                if i == 2 {
+                    assert!((v - want).abs() < 1e-8, "h {v}, expected {want}");
+                } else {
+                    assert!((v / want - 1.).abs() < 5e-12, "correlate {i}: {v:e}, expected {want:e}");
+                }
+            }
+        }
+        let black = appearance_sampled_cie1931([0.; 3], white, p).unwrap();
+        assert_eq!(black, Appearance { j: 0., c: 0., h: None, q: 0., m: 0., s: 0. });
+        // Near-black nonzero XYZ outside the related-color model can
+        // still have a negative A. Do not clamp into a false black.
+        assert!(appearance_sampled_cie1931([0., 0., 1e-300], white, p).is_none());
+    }
+
+    #[test]
+    fn cam16_achromatic_response_guard_is_relative_not_chroma_threshold() {
+        let p = ViewingConditions::default();
+        let white = [95.05, 100., 108.88];
+        let sample = white.map(|v| v * 1e-300);
+        let full =
+            appearance_sampled_cie1931(sample, white, ViewingConditions { discount_illuminant: true, ..p }).unwrap();
+        assert!(full.j > 0. && full.q > 0.);
+        assert_eq!((full.c, full.h, full.m, full.s), (0., None, 0., 0.));
+        let partial = appearance_sampled_cie1931(sample, white, p).unwrap();
+        assert!(partial.c > 0. && partial.c < 1e-8 && partial.h.is_some() && partial.m > 0. && partial.s > 0.);
+        for surround in [Surround::Average, Surround::Dim, Surround::Dark] {
+            for la in [1., 64., 1000.] {
+                for yb in [1., 20., 100.] {
+                    let conditions = ViewingConditions {
+                        surround,
+                        adapting_luminance: la,
+                        background_luminance: yb,
+                        discount_illuminant: true,
+                    };
+                    for gray in 0..=255u32 {
+                        let a = appearance(gray * 0x010101, conditions).unwrap();
+                        assert_eq!((a.c, a.h, a.m, a.s), (0., None, 0., 0.), "gray {gray}, {conditions:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn finite_on_display_cube_and_reject_invalid_conditions() {
         let p = ViewingConditions::default();

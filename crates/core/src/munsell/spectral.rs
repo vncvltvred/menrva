@@ -814,6 +814,29 @@ mod tests {
         close_receipt(&correlates(scaled.a), &correlates(second.a));
         close_receipt(&correlates(scaled.b), &correlates(second.b));
         assert_eq!(first, compare_appearance(&a, &b, &d65, &observer, p).unwrap());
+        // Use the actual hash-verified spectral path, not a fabricated
+        // observer. A scaled copy of the original ramp is a non-black
+        // admitted synthetic stimulus, however small its response.
+        let dark_ramp = rho(std::array::from_fn(|i| (0.15 + 0.6 * i as f64 / (N - 1) as f64) * 1e-300));
+        let near_black = compare_appearance(&rho([0.; N]), &dark_ramp, &d65, &observer, p).unwrap();
+        assert_eq!(near_black.a, Appearance { j: 0., c: 0., h: None, q: 0., m: 0., s: 0. });
+        assert_eq!(near_black.white, first.white);
+        for (actual, original) in near_black.b_xyz.into_iter().zip(first.a_xyz) {
+            assert!((actual / (original * 1e-300) - 1.).abs() < 1e-12);
+        }
+        // Independent 250-digit CAM16 of the published fixture's actual
+        // D65-white and XYZ, scaled down after spectral integration.
+        let want = [
+            1.7968844938546443e-166,
+            6.291744475034967e-195,
+            74.08627466494567,
+            2.9094073886858082e-82,
+            5.72181188592954e-195,
+            4.43470278963792e-55,
+        ];
+        for (i, (actual, want)) in correlates(near_black.b).into_iter().zip(want).enumerate() {
+            assert!(actual > 0. && (actual / want - 1.).abs() < 1e-9, "near-black correlate {i}");
+        }
         let endpoint = compare_appearance(
             &rho([0.0; N]),
             &rho([1.0; N]),
