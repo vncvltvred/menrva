@@ -8,6 +8,9 @@ pub const MAX_BAND_CUTS: usize = 15;
 pub mod ground;
 pub mod structure;
 
+#[cfg(test)]
+mod base_lab_tests;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegionSwatch {
     pub rgb: u32,
@@ -229,8 +232,19 @@ fn decode(c: f64) -> f64 {
 fn y([r, g, b]: [f64; 3]) -> f64 {
     (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0., 1.)
 }
+#[cfg(test)]
+std::thread_local! {
+    static LAB_CALLS:std::cell::Cell<Option<usize>>=const{std::cell::Cell::new(None)};
+}
+
 /// D65 linear sRGB -> rectangular Oklab; no gamut mapping or encoding here.
 fn lab([r, g, b]: [f64; 3]) -> [f64; 3] {
+    #[cfg(test)]
+    LAB_CALLS.with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+        }
+    });
     let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
     let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
     let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
@@ -279,6 +293,13 @@ fn node([r, g, b, a]: [u8; 4], encoding: Encoding, alpha: AlphaPolicy, neutral: 
     Ok(Node { sum: rgb.map(|v| v * weight as f64), weight, area: 1 })
 }
 fn level(nodes: &[Node], w: usize, h: usize) -> Result<Level, AnalysisError> {
+    level_with_mean::<false>(nodes, w, h).map(|(level, _)| level)
+}
+/// The admitted base grid already needs full Oklab for chromatic edges.
+/// Accumulate the original coverage-weighted Lab vector during that same
+/// traversal. Later pyramid levels still compute their own independent
+/// linear-RGB means and edge maps, with no coverage-mean accumulation.
+fn level_with_mean<const MEAN: bool>(nodes: &[Node], w: usize, h: usize) -> Result<(Level, [f64; 3]), AnalysisError> {
     // Even internal dimensions are checked instead of relying on indexing
     // panics: a mismatch indicates a malformed numeric study.
     if w.checked_mul(h) != Some(nodes.len()) || w == 0 || h == 0 {
@@ -287,9 +308,18 @@ fn level(nodes: &[Node], w: usize, h: usize) -> Result<Level, AnalysisError> {
     let mut luminance = Vec::with_capacity(nodes.len());
     let mut coverage = Vec::with_capacity(nodes.len());
     let mut chromatic = Vec::with_capacity(nodes.len());
+    let mut lab_sum = [0.; 3];
     for &n in nodes {
         let rgb = n.rgb();
-        let [_, a, b] = lab(rgb);
+        let measured = lab(rgb);
+        let [_, a, b] = measured;
+        if MEAN && n.weight != 0 {
+            // Exactly the former row-major sum, f64 values and operation
+            // order. Do not derive it from rounded f32 edge/pyramid data.
+            for (s, c) in lab_sum.iter_mut().zip(measured) {
+                *s += c * n.weight as f64;
+            }
+        }
         luminance.push(y(rgb) as f32);
         chromatic.push([a, b]);
         coverage.push(n.weight as f32 / (255. * n.area as f32));
@@ -323,7 +353,7 @@ fn level(nodes: &[Node], w: usize, h: usize) -> Result<Level, AnalysisError> {
             }
         }
     }
-    Ok(Level { width: w as u32, height: h as u32, luminance, luma_edge, chroma_edge, coverage })
+    Ok((Level { width: w as u32, height: h as u32, luminance, luma_edge, chroma_edge, coverage }, lab_sum))
 }
 fn downsample(nodes: &[Node], w: usize, h: usize) -> Result<(Vec<Node>, usize, usize), AnalysisError> {
     if w.checked_mul(h) != Some(nodes.len()) || w == 0 || h == 0 {
@@ -409,6 +439,17 @@ pub fn analyze(
     encoding: Encoding,
     options: &AnalysisOptions,
 ) -> Result<Report, AnalysisError> {
+    analyze_using::<true>(width, height, rgba, encoding, options)
+}
+/// FUSE=false is only instantiated by the exact former-route tests. Both
+/// paths retain the same admission, linear-light Y, bands, ranks and edges.
+fn analyze_using<const FUSE: bool>(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+) -> Result<Report, AnalysisError> {
     let (sw, w, h, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
     let roi = options.roi;
     let mut nodes = Vec::with_capacity(w * h);
@@ -454,8 +495,10 @@ pub fn analyze(
             weight += wt;
             sum += v * wt as f64;
             sq += v * v * wt as f64;
-            for (s, c) in lab_sum.iter_mut().zip(lab(rgb)) {
-                *s += c * wt as f64;
+            if !FUSE {
+                for (s, c) in lab_sum.iter_mut().zip(lab(rgb)) {
+                    *s += c * wt as f64;
+                }
             }
             samples.push((v, wt));
         }
@@ -466,7 +509,13 @@ pub fn analyze(
     samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let quantiles = [0, 25, 50, 75, 100].map(|p| quantile(&samples, weight, p));
     let included = samples.len() as u32;
-    let first = level(&nodes, w, h)?;
+    let first = if FUSE {
+        let (first, measured) = level_with_mean::<true>(&nodes, w, h)?;
+        lab_sum = measured;
+        first
+    } else {
+        level(&nodes, w, h)?
+    };
     let denom = weight as f64;
     let mean = sum / denom;
     let mean_square = sq / denom;
@@ -526,6 +575,15 @@ pub fn analyze_summary(
     encoding: Encoding,
     options: &AnalysisOptions,
 ) -> Result<RegionSummary, AnalysisError> {
+    analyze_summary_using::<true>(width, height, rgba, encoding, options)
+}
+fn analyze_summary_using<const FUSE: bool>(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+) -> Result<RegionSummary, AnalysisError> {
     let (sw, w, h, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
     let roi = options.roi;
     let mut nodes = Vec::with_capacity(w * h);
@@ -558,15 +616,23 @@ pub fn analyze_summary(
             weight += wt;
             sum += v * wt as f64;
             sq += v * v * wt as f64;
-            for (s, c) in lab_sum.iter_mut().zip(lab(rgb)) {
-                *s += c * wt as f64;
+            if !FUSE {
+                for (s, c) in lab_sum.iter_mut().zip(lab(rgb)) {
+                    *s += c * wt as f64;
+                }
             }
         }
     }
     if weight == 0 {
         return Err(AnalysisError::Empty);
     }
-    let first = level(&nodes, w, h)?;
+    let first = if FUSE {
+        let (first, measured) = level_with_mean::<true>(&nodes, w, h)?;
+        lab_sum = measured;
+        first
+    } else {
+        level(&nodes, w, h)?
+    };
     let denom = weight as f64;
     let mean = sum / denom;
     let mean_square = sq / denom;
