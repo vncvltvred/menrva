@@ -967,7 +967,7 @@ mod tests {
             assert_eq!(palettes.list().len(), original_palettes.len() + 2);
             assert!(!file.exists());
         }
-        drop(lock);
+        std::mem::drop(lock);
         frame(&mut colours, pointer(save.center(), true));
         frame(&mut colours, pointer(save.center(), false));
         frame(&mut colours, vec![]);
